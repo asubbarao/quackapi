@@ -66,13 +66,18 @@ struct QuackapiHttpFetch {
 	                                    const string &content_type = "application/x-www-form-urlencoded",
 	                                    const unordered_map<string, string> &extra_headers = {});
 
+	//! GET url, no body. Same pool, deadlines, and receipt shape as Post.
+	//! http:// needs nothing loaded; https:// requires httpfs / curl_httpfs.
+	static QuackapiHttpFetchResult Get(DatabaseInstance &db, const string &url,
+	                                   const unordered_map<string, string> &extra_headers = {});
+
 	//! Per-host pool counters, for tests and quackapi_http_pool().
 	static vector<QuackapiHttpPoolStats> PoolStats();
 	//! Drop every idle connection (test isolation; not needed in production).
 	static void ResetPool();
 };
 
-//! quackapi_post / quackapi_http_pool.
+//! quackapi_post / quackapi_get / quackapi_http_pool.
 void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader);
 
 } // namespace duckdb

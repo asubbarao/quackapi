@@ -1,0 +1,107 @@
+# name: test/sql/quackapi_get.test
+# description: Outbound quackapi_get shares the POST pool and receipt shape
+# group: [sql]
+
+require quackapi
+
+require parquet
+
+# Serve a tiny GET API and then call it from the SAME process. No external
+# network: the pool is exercised against quackapi's own server.
+statement ok
+CREATE ROUTE ping GET '/ping' AS SELECT 'pong' AS msg;
+
+statement ok
+CREATE ROUTE rows_arrow GET '/rows-arrow' FORMAT ARROW AS
+SELECT 42::BIGINT AS big_value, 'hello' AS text_value;
+
+query I
+SELECT * FROM quackapi_serve(29342, host := '127.0.0.1', access_log := false);
+----
+http://127.0.0.1:29342
+
+# --- scalar GET --------------------------------------------------------------
+query I
+SELECT (quackapi_get('http://127.0.0.1:29342/ping')).status;
+----
+200
+
+query I
+SELECT (quackapi_get('http://127.0.0.1:29342/ping')).body;
+----
+[{"msg":"pong"}]
+
+# body_blob preserves the exact bytes; body is the same text here.
+# Compare as BLOB: DuckDB's BLOB::VARCHAR cast escapes '"' as \x22, so a
+# VARCHAR comparison would test the cast, not the bytes.
+query I
+SELECT (quackapi_get('http://127.0.0.1:29342/ping')).body_blob = '[{"msg":"pong"}]'::BLOB;
+----
+true
+
+# Extra headers travel as a MAP argument.
+query I
+SELECT (quackapi_get('http://127.0.0.1:29342/ping', MAP{'X-Test': 'yes'})).status;
+----
+200
+
+# NULL headers means no extras, not a skipped row.
+query I
+SELECT (quackapi_get('http://127.0.0.1:29342/ping', NULL::MAP(VARCHAR, VARCHAR))).status;
+----
+200
+
+# --- table form --------------------------------------------------------------
+query II
+SELECT status, body FROM quackapi_get('http://127.0.0.1:29342/ping');
+----
+200	[{"msg":"pong"}]
+
+# --- native Arrow decode -----------------------------------------------------
+query I
+SELECT (quackapi_get('http://127.0.0.1:29342/rows-arrow', response_format := 'arrow')).rows IS NOT NULL;
+----
+true
+
+query I
+SELECT (quackapi_get('http://127.0.0.1:29342/rows-arrow', response_format := 'arrow')).columns[1].name;
+----
+big_value
+
+query I
+SELECT (quackapi_get('http://127.0.0.1:29342/rows-arrow', response_format := 'arrow')).rows[1].big_value;
+----
+42
+
+# --- shared pool with POST ---------------------------------------------------
+# GETs and POSTs to the same origin share one HostPool entry: the pool is
+# keyed by origin, not method.
+statement ok
+SELECT (quackapi_post('http://127.0.0.1:29342/ping', '')).status;
+
+query I
+SELECT (quackapi_get('http://127.0.0.1:29342/ping')).reused_connection;
+----
+true
+
+query I
+SELECT count(*) FROM quackapi_http_pool() WHERE host = 'http://127.0.0.1:29342';
+----
+1
+
+# --- transport errors are values, not exceptions ------------------------------
+query I
+SELECT (quackapi_get('http://127.0.0.1:29399/nope')).error IS NOT NULL;
+----
+true
+
+# NULL url → NULL struct, no request.
+query I
+SELECT (quackapi_get(NULL::VARCHAR)).status IS NULL;
+----
+true
+
+# stop closes the listener and (via StopServer) drains the free-list so idle
+# keep-alive clients cannot pin httplib workers across process teardown.
+statement ok
+SELECT * FROM quackapi_stop(29342);
