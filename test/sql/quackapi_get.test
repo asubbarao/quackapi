@@ -32,10 +32,12 @@ SELECT (quackapi_get('http://127.0.0.1:29342/ping')).body;
 [{"msg":"pong"}]
 
 # body_blob preserves the exact bytes; body is the same text here.
+# Compare as BLOB: DuckDB's BLOB::VARCHAR cast escapes '"' as \x22, so a
+# VARCHAR comparison would test the cast, not the bytes.
 query I
-SELECT (quackapi_get('http://127.0.0.1:29342/ping')).body_blob::VARCHAR;
+SELECT (quackapi_get('http://127.0.0.1:29342/ping')).body_blob = '[{"msg":"pong"}]'::BLOB;
 ----
-[{"msg":"pong"}]
+true
 
 # Extra headers travel as a MAP argument.
 query I
