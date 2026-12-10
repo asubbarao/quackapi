@@ -424,6 +424,14 @@ bool IsPlainHTTP(const string &url) {
 	return StringUtil::StartsWith(StringUtil::Lower(url), "http://");
 }
 
+//! Only http:// and https:// are fetchable. Anything else (a bare host, ftp://,
+//! a typo) used to fall through to the https path and fail with a misleading
+//! "LOAD curl_httpfs for TLS" error; reject it with a plain scheme error instead.
+bool IsSupportedScheme(const string &url) {
+	const auto lower = StringUtil::Lower(url);
+	return StringUtil::StartsWith(lower, "http://") || StringUtil::StartsWith(lower, "https://");
+}
+
 unique_ptr<quackapi_httplib::Client> DialPlain(const string &origin) {
 	auto client = make_uniq<quackapi_httplib::Client>(origin);
 	client->set_keep_alive(true);
@@ -578,6 +586,11 @@ QuackapiHttpFetchResult WithUtilClient(DatabaseInstance &db, const string &url, 
 QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const string &url, const string &body,
                                                 const string &content_type,
                                                 const unordered_map<string, string> &extra_headers) {
+	if (!IsSupportedScheme(url)) {
+		QuackapiHttpFetchResult out;
+		out.request_error = "quackapi_post url must use http:// or https://";
+		return out;
+	}
 	if (IsPlainHTTP(url)) {
 		// The vendored httplib implements POST, so plain HTTP needs no companion
 		// extension at all — unlike the HTTPUtil path below.
@@ -615,6 +628,11 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const stri
 
 QuackapiHttpFetchResult QuackapiHttpFetch::Get(DatabaseInstance &db, const string &url,
                                                const unordered_map<string, string> &extra_headers) {
+	if (!IsSupportedScheme(url)) {
+		QuackapiHttpFetchResult out;
+		out.request_error = "quackapi_get url must use http:// or https://";
+		return out;
+	}
 	if (IsPlainHTTP(url)) {
 		// The vendored httplib implements GET, so plain HTTP needs no companion
 		// extension at all — unlike the HTTPUtil path below.
@@ -999,14 +1017,13 @@ int64_t PositiveSetting(ClientContext &context, const string &name, int64_t fall
 
 void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHttpFetchResult &response,
                         ResponseFormat format, std::chrono::steady_clock::time_point deadline) {
-	if (format == ResponseFormat::RAW || static_cast<int>(response.status) < 200 ||
-	    static_cast<int>(response.status) >= 300) {
+	if (static_cast<int>(response.status) < 200 || static_cast<int>(response.status) >= 300) {
 		return;
 	}
 	try {
-		if (!HasResponseType(response.headers, format)) {
-			throw InvalidInputException("response Content-Type does not match response_format");
-		}
+		// The response cap applies to every 2xx response, including raw: it used
+		// to be checked only on the typed-decode path, so a raw GET/POST could
+		// pull an unbounded body into memory despite quackapi_max_response_bytes.
 		int64_t serving_timeout = 0, response_limit = 0;
 		if (!QuackapiGetServingBudget(context, serving_timeout, response_limit)) {
 			response_limit = PositiveSetting(context, "quackapi_max_response_bytes", 16 * 1024 * 1024);
@@ -1014,6 +1031,12 @@ void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHt
 		const auto max_bytes = NumericCast<idx_t>(response_limit);
 		if (response.body.size() > max_bytes) {
 			throw InvalidInputException("response body exceeds quackapi_max_response_bytes");
+		}
+		if (format == ResponseFormat::RAW) {
+			return;
+		}
+		if (!HasResponseType(response.headers, format)) {
+			throw InvalidInputException("response Content-Type does not match response_format");
 		}
 		auto typed_result = format == ResponseFormat::ARROW
 		                        ? TypedRowsFromArrowBody(context, db, response.body, max_bytes, deadline)

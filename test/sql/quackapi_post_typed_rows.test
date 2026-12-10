@@ -55,6 +55,9 @@ statement ok
 CREATE ROUTE post_empty_parquet POST '/post-empty-parquet' FORMAT PARQUET AS
 SELECT 1::INTEGER AS empty_i, 1.25::DECIMAL(6, 2) AS empty_d WHERE false;
 
+statement ok
+CREATE ROUTE post_bigrows POST '/post-bigrows' AS SELECT range AS n FROM range(10000);
+
 query I
 SELECT * FROM quackapi_serve(29322, host := '127.0.0.1', access_log := false);
 ----
@@ -248,5 +251,25 @@ FROM (
     FROM (SELECT unnest(['http://127.0.0.1:29322/post-arrow',
                          'http://127.0.0.1:29322/not-found']) AS url) AS endpoints
 );
+----
+true
+
+# --- response cap applies to raw POST responses too -------------------------
+statement ok
+SET quackapi_max_response_bytes = 1000;
+
+query I
+SELECT r.status = 200 AND r.error IS NOT NULL AND r.rows IS NULL
+FROM (SELECT quackapi_post('http://127.0.0.1:29322/post-bigrows', '') AS r);
+----
+true
+
+statement ok
+RESET quackapi_max_response_bytes;
+
+# --- non-http(s) urls are scheme errors, not TLS errors ----------------------
+query I
+SELECT r.status = 0 AND r.error = 'quackapi_post url must use http:// or https://'
+FROM (SELECT quackapi_post('ftp://example.com/x', '') AS r);
 ----
 true
