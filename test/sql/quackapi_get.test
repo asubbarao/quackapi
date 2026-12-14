@@ -180,8 +180,11 @@ FROM (SELECT quackapi_post('http://user:pass@127.0.0.1:29342/ping', '') AS r);
 true
 
 # A fragment on a POST is dropped the same way.
+statement ok
+CREATE ROUTE ping_post POST '/ping-post' AS SELECT 'pong' AS msg;
+
 query I
-SELECT (quackapi_post('http://127.0.0.1:29342/ping#frag', '')).status;
+SELECT (quackapi_post('http://127.0.0.1:29342/ping-post#frag', '')).status;
 ----
 200
 
