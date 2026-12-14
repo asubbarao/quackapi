@@ -146,6 +146,64 @@ FROM (SELECT quackapi_get('ftp://example.com/x') AS r);
 ----
 true
 
+# --- URL normalization: fragment, scheme case, userinfo ---------------------
+# A fragment is client-side only (RFC 9110): it used to leak into the request
+# path, so /ping#frag 404'd. Schemes are case-insensitive (RFC 3986): an
+# uppercase scheme used to be misrouted into the https path and fail to
+# connect. Userinfo has no client support and used to surface as an INTERNAL
+# null-deref error with a stack trace; it is rejected plainly instead.
+query I
+SELECT (quackapi_get('http://127.0.0.1:29342/ping#section')).body;
+----
+[{"msg":"pong"}]
+
+query I
+SELECT (quackapi_get('HTTP://127.0.0.1:29342/ping')).status;
+----
+200
+
+query I
+SELECT (quackapi_get('Http://127.0.0.1:29342/ping')).status;
+----
+200
+
+query I
+SELECT r.status = 0 AND r.error = 'quackapi_get url must not contain userinfo (user:pass@host); pass credentials via an Authorization header instead'
+FROM (SELECT quackapi_get('http://user:pass@127.0.0.1:29342/ping') AS r);
+----
+true
+
+query I
+SELECT r.status = 0 AND r.error = 'quackapi_post url must not contain userinfo (user:pass@host); pass credentials via an Authorization header instead'
+FROM (SELECT quackapi_post('http://user:pass@127.0.0.1:29342/ping', '') AS r);
+----
+true
+
+# A fragment on a POST is dropped the same way.
+query I
+SELECT (quackapi_post('http://127.0.0.1:29342/ping#frag', '')).status;
+----
+200
+
+# --- 204 No Content: no body on the wire, no decode error -------------------
+# A typed decode used to fail on the empty 204 body ("could not read Arrow IPC
+# schema") or on the absent Content-Type; the server also serialized a body
+# ("[]" / an empty Arrow stream) onto the 204, which RFC 9110 forbids.
+statement ok
+CREATE ROUTE empty204 GET '/empty204' STATUS 204 AS SELECT 1 AS x WHERE false;
+
+query I
+SELECT r.status = 204 AND r.error IS NULL AND r.body = ''
+FROM (SELECT quackapi_get('http://127.0.0.1:29342/empty204') AS r);
+----
+true
+
+query I
+SELECT r.status = 204 AND r.error IS NULL AND r.rows IS NULL
+FROM (SELECT quackapi_get('http://127.0.0.1:29342/empty204', response_format := 'arrow') AS r);
+----
+true
+
 # stop closes the listener and (via StopServer) drains the free-list so idle
 # keep-alive clients cannot pin httplib workers across process teardown.
 statement ok

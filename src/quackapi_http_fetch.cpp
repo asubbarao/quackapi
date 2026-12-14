@@ -424,6 +424,42 @@ bool IsPlainHTTP(const string &url) {
 	return StringUtil::StartsWith(StringUtil::Lower(url), "http://");
 }
 
+//! Normalize a fetch URL before dispatch. Lowercases the scheme (RFC 3986:
+//! schemes are case-insensitive, but the plain/https split and the URL parsers
+//! below only recognize lowercase "http://", so "HTTP://host/..." used to be
+//! misrouted into the https path and fail to connect), and drops the fragment
+//! (RFC 9110: a fragment is never sent to the origin — it used to leak into the
+//! request path, so /ping#frag 404'd). Rejects userinfo (http://user:pass@host):
+//! the vendored client has no userinfo support and it used to surface as an
+//! INTERNAL null-deref error with a stack trace; say so plainly instead.
+//! Returns false with `error` set when the URL is rejected.
+bool NormalizeFetchURL(const string &url, const string &caller, string &normalized, string &error) {
+	normalized = url;
+	const auto sep = normalized.find("://");
+	string rest = sep == string::npos ? normalized : normalized.substr(sep + 3);
+	// Fragment first: anything from '#' on is client-side only.
+	const auto hash = rest.find('#');
+	if (hash != string::npos) {
+		rest.erase(hash);
+	}
+	// Userinfo: '@' in the authority (before the first '/' or '?').
+	if (sep != string::npos) {
+		const auto auth_end = rest.find_first_of("/?");
+		if (rest.substr(0, auth_end).find('@') != string::npos) {
+			error = caller + " url must not contain userinfo (user:pass@host); pass credentials via an "
+			                 "Authorization header instead";
+			return false;
+		}
+	}
+	// Lowercase the scheme only; path and query stay case-sensitive.
+	if (sep != string::npos) {
+		normalized = StringUtil::Lower(normalized.substr(0, sep)) + "://" + rest;
+	} else {
+		normalized = rest;
+	}
+	return true;
+}
+
 //! Only http:// and https:// are fetchable. Anything else (a bare host, ftp://,
 //! a typo) used to fall through to the https path and fail with a misleading
 //! "LOAD curl_httpfs for TLS" error; reject it with a plain scheme error instead.
@@ -586,16 +622,22 @@ QuackapiHttpFetchResult WithUtilClient(DatabaseInstance &db, const string &url, 
 QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const string &url, const string &body,
                                                 const string &content_type,
                                                 const unordered_map<string, string> &extra_headers) {
-	if (!IsSupportedScheme(url)) {
+	string fetch_url, url_error;
+	if (!NormalizeFetchURL(url, "quackapi_post", fetch_url, url_error)) {
+		QuackapiHttpFetchResult out;
+		out.request_error = url_error;
+		return out;
+	}
+	if (!IsSupportedScheme(fetch_url)) {
 		QuackapiHttpFetchResult out;
 		out.request_error = "quackapi_post url must use http:// or https://";
 		return out;
 	}
-	if (IsPlainHTTP(url)) {
+	if (IsPlainHTTP(fetch_url)) {
 		// The vendored httplib implements POST, so plain HTTP needs no companion
 		// extension at all — unlike the HTTPUtil path below.
 		string origin, path;
-		SplitURL(url, origin, path);
+		SplitURL(fetch_url, origin, path);
 		auto headers = ToHttplibHeaders(extra_headers);
 		const auto &ct = content_type.empty() ? string("application/octet-stream") : content_type;
 		return WithPlainClient(origin,
@@ -614,13 +656,13 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const stri
 		    util_name);
 	}
 
-	return WithUtilClient(db, url, [&](HTTPUtil &http_util, HTTPParams &params, unique_ptr<HTTPClient> &client) {
+	return WithUtilClient(db, fetch_url, [&](HTTPUtil &http_util, HTTPParams &params, unique_ptr<HTTPClient> &client) {
 		HTTPHeaders headers(db);
 		if (!content_type.empty()) {
 			headers.Insert("Content-Type", content_type);
 		}
 		InsertExtraHeaders(headers, extra_headers);
-		PostRequestInfo request(url, headers, params, const_data_ptr_cast(body.data()), body.size());
+		PostRequestInfo request(fetch_url, headers, params, const_data_ptr_cast(body.data()), body.size());
 		request.try_request = true;
 		return FromResponse(http_util.Request(request, client));
 	});
@@ -628,16 +670,22 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const stri
 
 QuackapiHttpFetchResult QuackapiHttpFetch::Get(DatabaseInstance &db, const string &url,
                                                const unordered_map<string, string> &extra_headers) {
-	if (!IsSupportedScheme(url)) {
+	string fetch_url, url_error;
+	if (!NormalizeFetchURL(url, "quackapi_get", fetch_url, url_error)) {
+		QuackapiHttpFetchResult out;
+		out.request_error = url_error;
+		return out;
+	}
+	if (!IsSupportedScheme(fetch_url)) {
 		QuackapiHttpFetchResult out;
 		out.request_error = "quackapi_get url must use http:// or https://";
 		return out;
 	}
-	if (IsPlainHTTP(url)) {
+	if (IsPlainHTTP(fetch_url)) {
 		// The vendored httplib implements GET, so plain HTTP needs no companion
 		// extension at all — unlike the HTTPUtil path below.
 		string origin, path;
-		SplitURL(url, origin, path);
+		SplitURL(fetch_url, origin, path);
 		auto headers = ToHttplibHeaders(extra_headers);
 		return WithPlainClient(origin, [&](quackapi_httplib::Client &client) { return client.Get(path, headers); });
 	}
@@ -654,10 +702,10 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Get(DatabaseInstance &db, const strin
 		    util_name);
 	}
 
-	return WithUtilClient(db, url, [&](HTTPUtil &http_util, HTTPParams &params, unique_ptr<HTTPClient> &client) {
+	return WithUtilClient(db, fetch_url, [&](HTTPUtil &http_util, HTTPParams &params, unique_ptr<HTTPClient> &client) {
 		HTTPHeaders headers(db);
 		InsertExtraHeaders(headers, extra_headers);
-		GetRequestInfo request(url, headers, params, nullptr, nullptr);
+		GetRequestInfo request(fetch_url, headers, params, nullptr, nullptr);
 		request.try_request = true;
 		return FromResponse(http_util.Request(request, client));
 	});
@@ -1018,6 +1066,13 @@ int64_t PositiveSetting(ClientContext &context, const string &name, int64_t fall
 void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHttpFetchResult &response,
                         ResponseFormat format, std::chrono::steady_clock::time_point deadline) {
 	if (static_cast<int>(response.status) < 200 || static_cast<int>(response.status) >= 300) {
+		return;
+	}
+	// 204 No Content carries no body by definition (RFC 9110 §15.3.5): a typed
+	// decode would fail on the empty body ("could not read Arrow IPC schema")
+	// or on the absent Content-Type. There is no schema to decode — leave rows
+	// unset with no error; status 204 already says the response was empty.
+	if (static_cast<int>(response.status) == 204) {
 		return;
 	}
 	try {

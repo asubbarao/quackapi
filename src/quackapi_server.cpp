@@ -3975,6 +3975,16 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			res.set_header("X-Request-ID", request_id);
 		}
 		ApplyCorsHeaders(req, res);
+		// RFC 9110 §15.3.5/§15.3.6: 204/304 responses MUST NOT carry a body.
+		// Routes with STATUS 204 serialize one anyway ("[]" / an empty Arrow
+		// stream) before reaching here; drop it and the Content-Type so the
+		// wire carries Content-Length: 0 instead of a body httplib then drops.
+		if (res.status == 204 || res.status == 304) {
+			res.body.clear();
+			res.content_length_ = 0;
+			res.headers.erase("Content-Type");
+			res.headers.erase("Content-Length");
+		}
 		MaybeCompressResponse(req, res);
 		auto t1 = std::chrono::steady_clock::now();
 		double latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
