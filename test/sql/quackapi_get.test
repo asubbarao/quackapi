@@ -196,7 +196,7 @@ statement ok
 CREATE ROUTE empty204 GET '/empty204' STATUS 204 AS SELECT 1 AS x WHERE false;
 
 query I
-SELECT r.status = 204 AND r.error IS NULL AND r.body = '' AND NOT list_contains(list_transform(map_keys(r.headers), k -> lower(k)), 'content-length')
+SELECT r.status = 204 AND r.error IS NULL AND r.body = '' AND NOT list_contains(list_transform(map_keys(r.headers), lambda k: lower(k)), 'content-length')
 FROM (SELECT quackapi_get('http://127.0.0.1:29342/empty204') AS r);
 ----
 true
