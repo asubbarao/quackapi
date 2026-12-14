@@ -889,7 +889,7 @@ void FanOutRequests(ClientContext &context, idx_t count, const vector<bool> &ski
 		try {
 			out[i] = perform(i);
 		} catch (std::exception &e) {
-			out[i].request_error = e.what();
+			out[i].request_error = ErrorData(e).RawMessage();
 		} catch (...) {
 			out[i].request_error = "unknown error during outbound HTTP request";
 		}
@@ -1093,15 +1093,27 @@ void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHt
 		if (!HasResponseType(response.headers, format)) {
 			throw InvalidInputException("response Content-Type does not match response_format");
 		}
-		auto typed_result = format == ResponseFormat::ARROW
-		                        ? TypedRowsFromArrowBody(context, db, response.body, max_bytes, deadline)
-		                        : TypedRowsFromParquetBody(context, response.body, max_bytes, deadline);
+		QuackapiTypedResult typed_result;
+		if (format == ResponseFormat::ARROW) {
+			typed_result = TypedRowsFromArrowBody(context, db, response.body, max_bytes, deadline);
+		} else {
+			try {
+				typed_result = TypedRowsFromParquetBody(context, response.body, max_bytes, deadline);
+			} catch (const InterruptException &) {
+				throw;
+			} catch (const std::exception &) {
+				// Native errors may include staging paths and generated SQL.
+				CheckTypedDecodeDeadline(context, deadline);
+				response.request_error = "Parquet response decode failed";
+				return;
+			}
+		}
 		CheckTypedDecodeDeadline(context, deadline);
 		response.typed_result = std::move(typed_result);
 	} catch (const InterruptException &) {
 		throw;
 	} catch (const std::exception &e) {
-		response.request_error = e.what();
+		response.request_error = ErrorData(e).RawMessage();
 	}
 }
 
