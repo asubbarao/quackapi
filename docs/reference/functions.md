@@ -396,6 +396,28 @@ FROM quackapi_post('https://api.example.com/jobs', '{"run":true}',
                   content_type := 'application/json', timeout_ms := 120000);
 ```
 
+### `quackapi_get(url[, headers], response_format := 'raw', timeout_ms := …)`
+
+Outbound GET with the same pooled client, deadlines, receipt shape, and
+native decoding as `quackapi_post`. Both scalar and table forms return
+`status, reason, body, headers, error, reused_connection, body_blob,
+columns, rows`. GETs share the POST connection pool: the pool is keyed by
+origin, not method, so a poll loop GETting and a handler POSTing to the
+same upstream reuse connections instead of each paying the un-pooled
+setup. There is no body parameter — a GET with a body is refused by
+having no way to supply one. `response_format`, `timeout_ms`, and the
+`quackapi_max_response_bytes` cap behave exactly as for POST.
+
+```sql
+SELECT status, body_blob FROM quackapi_get(
+  'https://api.example.com/rows?since=2026-12-01',
+  headers := MAP {'Authorization': 'Bearer ' || $token},
+  timeout_ms := 30000);
+
+SELECT status, columns, rows FROM quackapi_get(
+  'https://api.example.com/export.arrow', response_format := 'arrow');
+```
+
 ### `quackapi_http_pool()`
 
 Reports `host, idle, dialed, reused` per origin. Retention is bounded to 64 idle

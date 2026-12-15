@@ -928,6 +928,63 @@ inline bool parse_url(const std::string &url, UrlComponents &uc) {
   return true;
 }
 
+// Redirect references differ from constructor inputs: "ping" is a path,
+// never a host. Keep query text out of parse_url's scheme detection.
+inline bool parse_redirect_target(std::string target, const std::string &base,
+                                  UrlComponents &uc) {
+  target = target.substr(0, target.find('#'));
+  const auto q = target.find('?');
+  auto query = q == std::string::npos ? std::string() : target.substr(q);
+  target = target.substr(0, q);
+  const auto colon = target.find(':');
+  if (colon < target.find('/')) {
+    if (target.compare(colon, 3, "://") != 0) { return false; }
+    for (size_t i = 0; i < colon; ++i) {
+      if (target[i] >= 'A' && target[i] <= 'Z') { target[i] += 'a' - 'A'; }
+    }
+    if (target.compare(0, 7, "http://") && target.compare(0, 8, "https://")) {
+      return false;
+    }
+  }
+  uc = {};
+  if (colon < target.find('/') || target.compare(0, 2, "//") == 0) {
+    const auto start = target[0] == '/' ? 2 : colon + 3;
+    if (target.find('@', start) < target.find('/', start) ||
+        !parse_url(target, uc) || uc.host.empty()) {
+      return false;
+    }
+  } else {
+    auto path = base.substr(0, base.find('?'));
+    if (path.empty() || path.front() != '/') { path = "/"; }
+    if (target.empty()) {
+      uc.path = path;
+      if (query.empty() && base.find('?') != std::string::npos) {
+        query = base.substr(base.find('?'));
+      }
+    } else if (target.front() == '/') {
+      uc.path = target;
+    } else {
+      uc.path = path.substr(0, path.rfind('/') + 1) + target;
+    }
+  }
+  uc.query = query;
+  // Remove literal dot segments without decoding escaped separators.
+  std::string path;
+  for (size_t i = 0; i < uc.path.size();) {
+    auto end = uc.path.find('/', i + 1);
+    auto part = uc.path.substr(i, end - i);
+    if (part == "/." || part == "/..") {
+      if (part == "/.." && !path.empty()) { path.erase(path.rfind('/')); }
+      if (end == std::string::npos) { path += '/'; }
+    } else {
+      path += part;
+    }
+    i = end;
+  }
+  uc.path = path.empty() ? "/" : path;
+  return true;
+}
+
 } // namespace detail
 
 enum class SSLVerifierResponse {
@@ -1828,6 +1885,7 @@ enum class Error {
   Read,
   Write,
   ExceedRedirectCount,
+  InvalidRedirectTarget,
   Canceled,
   SSLConnection,
   SSLLoadingCerts,
@@ -10507,6 +10565,8 @@ inline std::string to_string(const Error error) {
   case Error::BindIPAddress: return "Failed to bind IP address";
   case Error::Read: return "Failed to read connection";
   case Error::Write: return "Failed to write connection";
+  case Error::InvalidRedirectTarget:
+    return "Invalid redirect target: expected an HTTP(S) URL or relative reference";
   case Error::ExceedRedirectCount: return "Maximum redirect count exceeded";
   case Error::Canceled: return "Connection handling canceled";
   case Error::SSLConnection: return "SSL connection failed";
@@ -12593,6 +12653,13 @@ inline bool Server::write_response_core(Stream &strm, bool close_connection,
 
   if (post_routing_handler_) { post_routing_handler_(req, res); }
 
+  // Empty responses normally receive Content-Length: 0 above. A 204
+  // forbids that header, and 304 must not advertise a synthetic length.
+  if (res.status == 204 || res.status == 304) {
+    res.headers.erase("Content-Length");
+    res.headers.erase("Transfer-Encoding");
+  }
+
   // Response line and headers
   detail::BufferStream bstrm;
   if (!detail::write_response_line(bstrm, res.status)) { return false; }
@@ -14569,10 +14636,8 @@ inline bool ClientImpl::redirect(Request &req, Response &res, Error &error) {
   if (location.empty()) { return true; }
 
   detail::UrlComponents uc;
-  if (!detail::parse_url(location, uc)) { return false; }
-
-  // Only follow http/https redirects
-  if (!uc.scheme.empty() && uc.scheme != "http" && uc.scheme != "https") {
+  if (!detail::parse_redirect_target(location, req.path, uc)) {
+    error = Error::InvalidRedirectTarget;
     return false;
   }
 

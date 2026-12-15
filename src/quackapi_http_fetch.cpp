@@ -424,6 +424,50 @@ bool IsPlainHTTP(const string &url) {
 	return StringUtil::StartsWith(StringUtil::Lower(url), "http://");
 }
 
+//! Normalize a fetch URL before dispatch. Lowercases the scheme (RFC 3986:
+//! schemes are case-insensitive, but the plain/https split and the URL parsers
+//! below only recognize lowercase "http://", so "HTTP://host/..." used to be
+//! misrouted into the https path and fail to connect), and drops the fragment
+//! (RFC 9110: a fragment is never sent to the origin — it used to leak into the
+//! request path, so /ping#frag 404'd). Rejects userinfo (http://user:pass@host):
+//! the vendored client has no userinfo support and it used to surface as an
+//! INTERNAL null-deref error with a stack trace; say so plainly instead.
+//! Returns false with `error` set when the URL is rejected.
+bool NormalizeFetchURL(const string &url, const string &caller, string &normalized, string &error) {
+	normalized = url;
+	const auto sep = normalized.find("://");
+	string rest = sep == string::npos ? normalized : normalized.substr(sep + 3);
+	// Fragment first: anything from '#' on is client-side only.
+	const auto hash = rest.find('#');
+	if (hash != string::npos) {
+		rest.erase(hash);
+	}
+	// Userinfo: '@' in the authority (before the first '/' or '?').
+	if (sep != string::npos) {
+		const auto auth_end = rest.find_first_of("/?");
+		if (rest.substr(0, auth_end).find('@') != string::npos) {
+			error = caller + " url must not contain userinfo (user:pass@host); pass credentials via an "
+			                 "Authorization header instead";
+			return false;
+		}
+	}
+	// Lowercase the scheme only; path and query stay case-sensitive.
+	if (sep != string::npos) {
+		normalized = StringUtil::Lower(normalized.substr(0, sep)) + "://" + rest;
+	} else {
+		normalized = rest;
+	}
+	return true;
+}
+
+//! Only http:// and https:// are fetchable. Anything else (a bare host, ftp://,
+//! a typo) used to fall through to the https path and fail with a misleading
+//! "LOAD curl_httpfs for TLS" error; reject it with a plain scheme error instead.
+bool IsSupportedScheme(const string &url) {
+	const auto lower = StringUtil::Lower(url);
+	return StringUtil::StartsWith(lower, "http://") || StringUtil::StartsWith(lower, "https://");
+}
+
 unique_ptr<quackapi_httplib::Client> DialPlain(const string &origin) {
 	auto client = make_uniq<quackapi_httplib::Client>(origin);
 	client->set_keep_alive(true);
@@ -578,11 +622,22 @@ QuackapiHttpFetchResult WithUtilClient(DatabaseInstance &db, const string &url, 
 QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const string &url, const string &body,
                                                 const string &content_type,
                                                 const unordered_map<string, string> &extra_headers) {
-	if (IsPlainHTTP(url)) {
+	string fetch_url, url_error;
+	if (!NormalizeFetchURL(url, "quackapi_post", fetch_url, url_error)) {
+		QuackapiHttpFetchResult out;
+		out.request_error = url_error;
+		return out;
+	}
+	if (!IsSupportedScheme(fetch_url)) {
+		QuackapiHttpFetchResult out;
+		out.request_error = "quackapi_post url must use http:// or https://";
+		return out;
+	}
+	if (IsPlainHTTP(fetch_url)) {
 		// The vendored httplib implements POST, so plain HTTP needs no companion
 		// extension at all — unlike the HTTPUtil path below.
 		string origin, path;
-		SplitURL(url, origin, path);
+		SplitURL(fetch_url, origin, path);
 		auto headers = ToHttplibHeaders(extra_headers);
 		const auto &ct = content_type.empty() ? string("application/octet-stream") : content_type;
 		return WithPlainClient(origin,
@@ -601,13 +656,56 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const stri
 		    util_name);
 	}
 
-	return WithUtilClient(db, url, [&](HTTPUtil &http_util, HTTPParams &params, unique_ptr<HTTPClient> &client) {
+	return WithUtilClient(db, fetch_url, [&](HTTPUtil &http_util, HTTPParams &params, unique_ptr<HTTPClient> &client) {
 		HTTPHeaders headers(db);
 		if (!content_type.empty()) {
 			headers.Insert("Content-Type", content_type);
 		}
 		InsertExtraHeaders(headers, extra_headers);
-		PostRequestInfo request(url, headers, params, const_data_ptr_cast(body.data()), body.size());
+		PostRequestInfo request(fetch_url, headers, params, const_data_ptr_cast(body.data()), body.size());
+		request.try_request = true;
+		return FromResponse(http_util.Request(request, client));
+	});
+}
+
+QuackapiHttpFetchResult QuackapiHttpFetch::Get(DatabaseInstance &db, const string &url,
+                                               const unordered_map<string, string> &extra_headers) {
+	string fetch_url, url_error;
+	if (!NormalizeFetchURL(url, "quackapi_get", fetch_url, url_error)) {
+		QuackapiHttpFetchResult out;
+		out.request_error = url_error;
+		return out;
+	}
+	if (!IsSupportedScheme(fetch_url)) {
+		QuackapiHttpFetchResult out;
+		out.request_error = "quackapi_get url must use http:// or https://";
+		return out;
+	}
+	if (IsPlainHTTP(fetch_url)) {
+		// The vendored httplib implements GET, so plain HTTP needs no companion
+		// extension at all — unlike the HTTPUtil path below.
+		string origin, path;
+		SplitURL(fetch_url, origin, path);
+		auto headers = ToHttplibHeaders(extra_headers);
+		return WithPlainClient(origin, [&](quackapi_httplib::Client &client) { return client.Get(path, headers); });
+	}
+
+	// The vendored httplib is built without OpenSSL, so the Built-In client
+	// cannot do TLS. Surface a clear error pointing operators at curl_httpfs /
+	// httpfs rather than a raw connect failure deep in the client.
+	auto &util = HTTPUtil::Get(db);
+	const auto util_name = util.GetName();
+	if (util_name == "Built-In") {
+		throw InvalidConfigurationException(
+		    "quackapi outbound GET over https requires an HTTP client with TLS support. "
+		    "LOAD curl_httpfs (recommended) or LOAD httpfs, then retry. Active HTTPUtil is '%s'.",
+		    util_name);
+	}
+
+	return WithUtilClient(db, fetch_url, [&](HTTPUtil &http_util, HTTPParams &params, unique_ptr<HTTPClient> &client) {
+		HTTPHeaders headers(db);
+		InsertExtraHeaders(headers, extra_headers);
+		GetRequestInfo request(fetch_url, headers, params, nullptr, nullptr);
 		request.try_request = true;
 		return FromResponse(http_util.Request(request, client));
 	});
@@ -791,7 +889,7 @@ void FanOutRequests(ClientContext &context, idx_t count, const vector<bool> &ski
 		try {
 			out[i] = perform(i);
 		} catch (std::exception &e) {
-			out[i].request_error = e.what();
+			out[i].request_error = ErrorData(e).RawMessage();
 		} catch (...) {
 			out[i].request_error = "unknown error during outbound HTTP request";
 		}
@@ -907,6 +1005,52 @@ void PostScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 	}
 }
 
+void GetScalar(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &db = *state.GetContext().db;
+	const auto count = args.size();
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+
+	vector<bool> skip(count, false);
+	vector<string> urls(count);
+	vector<ResponseFormat> response_formats(count, ResponseFormat::RAW);
+	vector<unordered_map<string, string>> headers(count);
+	vector<std::chrono::steady_clock::time_point> deadlines(count);
+	const auto positional_count = args.ColumnCount() - 2;
+	for (idx_t i = 0; i < count; i++) {
+		auto url = args.data[0].GetValue(i);
+		if (url.IsNull()) {
+			skip[i] = true;
+			continue;
+		}
+		auto response_format = args.data[args.ColumnCount() - 2].GetValue(i);
+		response_formats[i] = ParseResponseFormat(response_format.IsNull() ? "raw" : response_format.ToString());
+		auto timeout = args.data[args.ColumnCount() - 1].GetValue(i);
+		const auto call_timeout_ms = timeout.IsNull() ? 0 : timeout.GetValue<int64_t>();
+		if (!timeout.IsNull() && call_timeout_ms <= 0) {
+			throw InvalidInputException("timeout_ms must be > 0");
+		}
+		deadlines[i] = OutboundDeadline(state.GetContext(), call_timeout_ms);
+		urls[i] = url.ToString();
+		// NULL headers means no extras, not a skipped row (unlike POST's body).
+		if (positional_count > 1) {
+			headers[i] = HeadersFromValue(args.data[1].GetValue(i));
+		}
+		ApplyResponseAccept(headers[i], response_formats[i]);
+	}
+
+	vector<QuackapiHttpFetchResult> out(count);
+	FanOutRequests(state.GetContext(), count, skip, out, [&](idx_t i) {
+		ScopedOutboundDeadline per_call(deadlines[i]);
+		auto response = QuackapiHttpFetch::Get(db, urls[i], headers[i]);
+		DecodePostResponse(state.GetContext(), db, response, response_formats[i], deadlines[i]);
+		return response;
+	});
+
+	for (idx_t i = 0; i < count; i++) {
+		result.SetValue(i, skip[i] ? Value(FetchResultType()) : ToValue(out[i]));
+	}
+}
+
 int64_t PositiveSetting(ClientContext &context, const string &name, int64_t fallback) {
 	Value setting;
 	if (!context.TryGetCurrentSetting(Identifier(name), setting) || setting.IsNull()) {
@@ -921,14 +1065,20 @@ int64_t PositiveSetting(ClientContext &context, const string &name, int64_t fall
 
 void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHttpFetchResult &response,
                         ResponseFormat format, std::chrono::steady_clock::time_point deadline) {
-	if (format == ResponseFormat::RAW || static_cast<int>(response.status) < 200 ||
-	    static_cast<int>(response.status) >= 300) {
+	if (static_cast<int>(response.status) < 200 || static_cast<int>(response.status) >= 300) {
+		return;
+	}
+	// 204 No Content carries no body by definition (RFC 9110 §15.3.5): a typed
+	// decode would fail on the empty body ("could not read Arrow IPC schema")
+	// or on the absent Content-Type. There is no schema to decode — leave rows
+	// unset with no error; status 204 already says the response was empty.
+	if (static_cast<int>(response.status) == 204) {
 		return;
 	}
 	try {
-		if (!HasResponseType(response.headers, format)) {
-			throw InvalidInputException("response Content-Type does not match response_format");
-		}
+		// The response cap applies to every 2xx response, including raw: it used
+		// to be checked only on the typed-decode path, so a raw GET/POST could
+		// pull an unbounded body into memory despite quackapi_max_response_bytes.
 		int64_t serving_timeout = 0, response_limit = 0;
 		if (!QuackapiGetServingBudget(context, serving_timeout, response_limit)) {
 			response_limit = PositiveSetting(context, "quackapi_max_response_bytes", 16 * 1024 * 1024);
@@ -937,15 +1087,33 @@ void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHt
 		if (response.body.size() > max_bytes) {
 			throw InvalidInputException("response body exceeds quackapi_max_response_bytes");
 		}
-		auto typed_result = format == ResponseFormat::ARROW
-		                        ? TypedRowsFromArrowBody(context, db, response.body, max_bytes, deadline)
-		                        : TypedRowsFromParquetBody(context, response.body, max_bytes, deadline);
+		if (format == ResponseFormat::RAW) {
+			return;
+		}
+		if (!HasResponseType(response.headers, format)) {
+			throw InvalidInputException("response Content-Type does not match response_format");
+		}
+		QuackapiTypedResult typed_result;
+		if (format == ResponseFormat::ARROW) {
+			typed_result = TypedRowsFromArrowBody(context, db, response.body, max_bytes, deadline);
+		} else {
+			try {
+				typed_result = TypedRowsFromParquetBody(context, response.body, max_bytes, deadline);
+			} catch (const InterruptException &) {
+				throw;
+			} catch (const std::exception &) {
+				// Native errors may include staging paths and generated SQL.
+				CheckTypedDecodeDeadline(context, deadline);
+				response.request_error = "Parquet response decode failed";
+				return;
+			}
+		}
 		CheckTypedDecodeDeadline(context, deadline);
 		response.typed_result = std::move(typed_result);
 	} catch (const InterruptException &) {
 		throw;
 	} catch (const std::exception &e) {
-		response.request_error = e.what();
+		response.request_error = ErrorData(e).RawMessage();
 	}
 }
 
@@ -1600,6 +1768,23 @@ void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 	post_set.AddFunction(post4);
 	RegisterFallible(loader, post_set);
 
+	// GET parity with POST: same receipt, same knobs, no body parameter —
+	// a GET with a body is refused by having no way to supply one.
+	ScalarFunctionSet get_set("quackapi_get");
+	ScalarFunction get1("quackapi_get", {LogicalType::VARCHAR}, result_type, GetScalar);
+	get1.SetVolatile();
+	get1.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	get1.GetSignature().AddKeywordOnly("response_format", LogicalType::VARCHAR, Value("raw"));
+	get1.GetSignature().AddKeywordOnly("timeout_ms", LogicalType::BIGINT, Value(LogicalType::BIGINT));
+	ScalarFunction get2("quackapi_get", {LogicalType::VARCHAR, header_type}, result_type, GetScalar);
+	get2.SetVolatile();
+	get2.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	get2.GetSignature().AddKeywordOnly("response_format", LogicalType::VARCHAR, Value("raw"));
+	get2.GetSignature().AddKeywordOnly("timeout_ms", LogicalType::BIGINT, Value(LogicalType::BIGINT));
+	get_set.AddFunction(get1);
+	get_set.AddFunction(get2);
+	RegisterFallible(loader, get_set);
+
 	// Table forms yield the SQL pipeline while DuckDB's async pool performs the
 	// request. Scalar overloads keep their existing receipt and row-alignment contract.
 	TableFunction post_tf(
@@ -1654,6 +1839,53 @@ void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 	AddNamedParameter(post_tf, "response_format", LogicalType::VARCHAR);
 	AddNamedParameter(post_tf, "timeout_ms", LogicalType::BIGINT);
 	loader.RegisterFunction(post_tf);
+
+	TableFunction get_tf(
+	    "quackapi_get", {LogicalType::VARCHAR}, AsyncReceiptExec,
+	    [](ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
+	       vector<Identifier> &names) -> unique_ptr<FunctionData> {
+		    if (input.inputs[0].IsNull()) {
+			    throw InvalidInputException("quackapi_get table argument must be non-NULL");
+		    }
+		    auto bind = make_uniq<FetchTableBindData>();
+		    bind->url = input.inputs[0].GetValue<string>();
+		    auto headers = input.named_parameters.find("headers");
+		    if (headers != input.named_parameters.end() && !headers->second.IsNull()) {
+			    bind->headers = HeadersFromValue(headers->second);
+		    }
+		    auto response_format = input.named_parameters.find("response_format");
+		    if (response_format != input.named_parameters.end() && !response_format->second.IsNull()) {
+			    bind->response_format = ParseResponseFormat(response_format->second.GetValue<string>());
+		    }
+		    ApplyResponseAccept(bind->headers, bind->response_format);
+		    auto timeout = input.named_parameters.find("timeout_ms");
+		    if (timeout != input.named_parameters.end() && !timeout->second.IsNull()) {
+			    bind->timeout_ms = timeout->second.GetValue<int64_t>();
+			    if (bind->timeout_ms <= 0) {
+				    throw InvalidInputException("timeout_ms must be > 0");
+			    }
+		    }
+		    ReceiptColumns(types, names);
+		    return std::move(bind);
+	    },
+	    [](ClientContext &context, TableFunctionInitInput &input) -> unique_ptr<GlobalTableFunctionState> {
+		    auto &bind = input.bind_data->Cast<FetchTableBindData>();
+		    auto state = make_uniq<FetchTableGlobalState>();
+		    const auto deadline = OutboundDeadline(context, bind.timeout_ms);
+		    auto db = context.db;
+		    state->perform = [&bind, db, deadline, &context]() {
+			    ScopedOutboundDeadline scoped(deadline);
+			    ScopedOutboundContext context_scope(context);
+			    auto response = QuackapiHttpFetch::Get(*db, bind.url, bind.headers);
+			    DecodePostResponse(context, *db, response, bind.response_format, deadline);
+			    return response;
+		    };
+		    return std::move(state);
+	    });
+	AddNamedParameter(get_tf, "headers", header_type);
+	AddNamedParameter(get_tf, "response_format", LogicalType::VARCHAR);
+	AddNamedParameter(get_tf, "timeout_ms", LogicalType::BIGINT);
+	loader.RegisterFunction(get_tf);
 
 	// Local execution preserves native result rows in addition to receipt metadata.
 	ScalarFunction exec("quackapi_selfdispatch", {LogicalType::VARCHAR}, result_type, ExecScalar);
