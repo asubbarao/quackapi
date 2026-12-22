@@ -45,6 +45,11 @@ jobs:
           curl -s -H "X-API-Key: $TICKETS_API_KEY" 'localhost:8000/tickets?limit=2'
           echo
           curl -s -H "X-API-Key: $TICKETS_API_KEY" localhost:8000/exports/1
+      - name: Files, shell and network from one statement
+        continue-on-error: true
+        run: |
+          APP_DIR=$PWD duckdb -json < selfdispatch.sql
+          ls -l *.csv
       - name: Two processes over the Quack protocol
         continue-on-error: true
         env:
