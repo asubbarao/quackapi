@@ -118,10 +118,12 @@ def ext(name):
     return f"INSTALL {name}{source}; LOAD {name};\n"
 
 
-def quackapi(db, routes="routes.sql", extra="", serve="", shell=False, quack=False):
+def quackapi(db, routes="routes.sql", extra="", serve="", shell=False, quack=False, more=None):
     port = next_port()
     sql = ext(args.quackapi) + (ext(args.quack) if quack else "") + (ext(args.shellfs) if shell else "")
     sql += extra + (HERE / routes).read_text() + ((HERE / "shell.sql").read_text() if shell else "")
+    if more:
+        sql += (HERE / more).read_text()
     # The log is off on both sides and the outbound client is not under test.
     sql += (f"\nFROM quackapi_serve({port}, access_log := false, http_client := 'httplib', "
             f"max_response_bytes := 268435456{serve});\n")
@@ -332,6 +334,28 @@ def exp_shell():
         s.stop()
     except SystemExit as e:
         note("shell", "after enable_external_access = false", failed=str(e)[-300:])
+
+
+def exp_compose():
+    """One SQL statement that calls APIs, runs shell and Python, creates tables and changes files."""
+    if not args.shellfs:
+        return note("compose", "one statement", skipped="no shellfs extension")
+    api = subprocess.Popen([sys.executable, str(HERE / "compose/mock_api.py"), "8650"])
+    shutil.copy(HERE / "compose/count_lines.py", "/tmp/count_lines.py")
+    blocks = [b.strip().split("\n", 1) for b in (HERE / "compose/blocks.sql").read_text().split("-- ")[1:]]
+    for threads in (4, 16):
+        s = quackapi(DB, extra=f"SET threads = {threads};\n", shell=True, more="compose/quackapi.sql")
+        for _ in range(3):
+            t = time.time()
+            status, body = get(PORT, "/program")
+            note("compose", "one statement: 10 APIs of 0.3 s, 10 transactions, 10 files, chmod, Python",
+                 threads=threads, status=status, seconds=round(time.time() - t, 2), reply=body[:900])
+        for case, sql in blocks:
+            t = time.time()
+            status, body = get(PORT, "/sql", "POST", json.dumps({"sql": sql}))
+            note("compose", case, threads=threads, status=status, seconds=round(time.time() - t, 3), reply=body[:300])
+        s.stop()
+    api.kill()
 
 
 if __name__ == "__main__":
