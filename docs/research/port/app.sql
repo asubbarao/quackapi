@@ -1,14 +1,10 @@
 -- The tickets service on Quack API: one DuckDB process is the database and the HTTP server.
 -- Run:  TICKETS_API_KEY=... APP_DIR=$PWD duckdb -bail tickets.db < app.sql
--- Query.Farm serves shellfs and cronjob for DuckDB 2.0. The community quackapi file is an older
--- build without quackapi_selfdispatch, so this takes the author's signed build (see duckstack).
+-- Query.Farm serves shellfs and cronjob for DuckDB 2.0.
 SET allow_extension_repositories = 'allowed';
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm WITH PREFIX 'https://duckdb-extensions.query.farm';
-CREATE EXTENSION REPOSITORY IF NOT EXISTS asubbarao
-WITH PREFIX 'https://raw.githubusercontent.com/asubbarao/duckdb-extensions/main'
-USING PUBLIC KEY 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsWC1dlQOA5BOjD5huDiGMusvmKpmvV6U8pnAfB5rSY2Gm62p39kziyJIc5fgyZLqrSV05CB9i7jpvVjkOo0EbCD+iRG6RLRHAzXZvq2gc1ukW+8NKLExAkmBBbKUr0SIXDHkmOeCJMcvmHYr+oZq9+U0E7GZrHUemVN0qn3O+oOcxJo2PYbcH6CvFNi4jIVCrYlkoY0fm7F1Z4yqtSkeSF4I4eQTpHd7hrBUWtxynpQc3Msw67tcneynzXNZswfqVDpc+2kIvZDzdap7y56IilUgR2NNpJEY/RnSUnfHqMev7fDpycZrD+F5fPcvgH7C/D3payXpdynAtG+ScrJF8QIDAQAB';
-INSTALL quackapi FROM asubbarao;
-LOAD quackapi FROM asubbarao;
+INSTALL quackapi FROM community;
+LOAD quackapi;
 INSTALL shellfs FROM query_farm;
 LOAD shellfs FROM query_farm;
 INSTALL cronjob FROM query_farm;

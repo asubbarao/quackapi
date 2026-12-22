@@ -45,10 +45,21 @@ jobs:
           curl -s -H "X-API-Key: $TICKETS_API_KEY" 'localhost:8000/tickets?limit=2'
           echo
           curl -s -H "X-API-Key: $TICKETS_API_KEY" localhost:8000/exports/1
+      - name: Two processes over the Quack protocol
+        continue-on-error: true
+        env:
+          QUACK_TOKEN: research-token
+        run: |
+          (sleep 300 | duckdb compute.db -cmd "INSTALL quack; LOAD quack; CREATE OR REPLACE SECRET compute (TYPE quack, TOKEN getenv('QUACK_TOKEN'), SCOPE 'quack:127.0.0.1:9494'); CREATE TABLE events AS SELECT i AS id, i % 97 AS bucket, random() AS v FROM range(50000000) t(i);" -serve quack:compute > compute.log 2>&1 &)
+          sleep 25
+          (duckdb < front.sql > front.log 2>&1 &)
+          for i in $(seq 30); do curl -sf localhost:8001/health > /dev/null && break; sleep 1; done
+          for path in /stats/5 /stats/abc /stats2/5; do curl -s -w ' [%{http_code} %{time_total}s]\n' localhost:8001$path; done
+          echo ---- compute; head -30 compute.log; echo ---- front; grep -v '^|' front.log | head -40
       - name: Server logs
         if: always()
         run: |
           grep -v '^|' quack.log | head -80
           echo ---- restart
           grep -v '^|' quack2.log | head -40
-          duckdb -c "SELECT extension_name, extension_version, installed_from FROM duckdb_extensions() WHERE installed AND NOT built_in"
+          duckdb -c "SELECT extension_name, extension_version, installed_from FROM duckdb_extensions() WHERE installed"
