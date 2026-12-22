@@ -8,9 +8,45 @@ I wrote one small service twice: once on FastAPI + Pydantic, once on Quack API. 
 
 - **The code claim holds, and is bigger than 30%.** The Quack API version is 93 lines of SQL. The FastAPI version is 212 lines of Python, written as lean as I could (raw SQL, no ORM). That is 56% fewer lines. The saving is the parts that exist only because the server and the database are different programs: the models, the row mapping, the connection handling and the worker loop.
 - **The typing claim mostly holds.** `$priority` took its type from the enum column it was inserted into. A bad value came back as a FastAPI-shaped 422 with no model written anywhere. 31 of 33 answers matched FastAPI.
-- **You do lose things, and three of them matter.** Two requests that update the same row at the same time: one of them gets a 500. A database constraint failure is a 500 that prints the constraint. A handler is one statement, so a multi-step transaction means building SQL as text. Details and evidence are in [What you lose](#what-you-lose).
+- **Self-dispatch is what changes service design, and my first draft undersold it.** `quackapi_selfdispatch` runs SQL that a query wrote. So one statement can, for every row, write a file, change its permissions, run Python on it and call an HTTP API, with each stage built from the results of the one before. That replaces a job queue, a worker fleet and an orchestration service. The next section is about it.
+- **You do lose some things.** A plain `UPDATE` route answers 500 when two requests hit the same row at once, unless the route is designed for it (four designs that work are below). A database constraint failure is a 500 that prints the constraint. The generated OpenAPI document has a bug.
 
-It is not the first time a database has been the HTTP server. PostgREST, Oracle ORDS, CouchDB, ClickHouse's predefined HTTP handlers and Datasette all did versions of it, and the README says so. What is new here is the combination: routes are DDL, validation comes from the statement's own types with FastAPI's error shape, and the route body can be anything DuckDB can reach, including a shell.
+Earlier systems put a query endpoint on a database: PostgREST, Oracle ORDS, ClickHouse's HTTP handlers. None of them makes the handler a general program. Here the handler can read the file system, run a shell command, call ten APIs, create and drop tables and return typed rows, all inside the query. The nearest relatives are Postgres stacks such as Omnigres or PostgREST with PL/Python, where that reach comes from procedures written in a second language. I know of no earlier system where the HTTP server, the database and that much compute are one process driven by one declarative statement.
+
+## Self-dispatch: procedural work inside a declarative query
+
+`quackapi_selfdispatch(sql)` takes a SQL program as text, runs it on a fresh connection in the same database, and returns a typed receipt: status, column names and types, and the rows as native values. Because the text is a column, a query can build one program per row and run them. duckstack does this at 88 call sites in 39 files.
+
+Everything below was run on the build at `7281e02` and again on GitHub with the community build ([run](https://github.com/asubbarao/quackapi/actions/runs/51202625542)). The statements are in [`port/patterns.sql`](port/patterns.sql) and [`port/selfdispatch.sql`](port/selfdispatch.sql).
+
+| Building block | What one statement did | Result |
+|---|---|---|
+| Files, shell and network per row | For three tenants: wrote a CSV, ran `chmod 600` on it, read the mode back, counted its lines with Python, then called the tickets API | Every file ended at mode 600 with 6 lines. Two API calls answered 202, and the third answered 422 for a bad priority without stopping the other rows |
+| Parallel fan-out | 16 independent heavy queries dispatched from 16 rows | 5.1 s against 19.8 s one after another on 4 cores, so 3.9 times faster. It follows DuckDB's thread count |
+| Fan-out to APIs | Ten calls to an upstream that takes 300 ms each, one of them down | 0.6 to 1.6 s instead of 3 s. The failed call was one row with a 503, not a failed statement |
+| Ordered procedural steps | CREATE, ALTER, ALTER, INSERT, SELECT, DROP as six rows, run strictly in order, each step taken only if the one before answered 200 | Six receipts, all 200, with the SELECT's answer in the fifth |
+| Sequential DDL across CTEs | First CTE creates, alters and fills a table. Second CTE queries it. Third drops it | Returned the four bucket counts, and no table was left behind |
+| One reader per file type | Walked a folder and chose the reader by CASE on the extension: `read_csv`, `read_csv` with `;` as delimiter, `read_json`, `read_text`, `read_blob` | Each file came back in a receipt with its own columns and types |
+| A route that makes routes | `POST /publish/tenant1` dispatched a `CREATE ROUTE` | `GET /tenant1/tickets` answered on the next request |
+| A transaction of several statements | `BEGIN`, two updates, `COMMIT` as one program | A failed second update rolled the first back |
+
+What this replaces in an ordinary stack:
+
+| Need | Usual answer | Here |
+|---|---|---|
+| Call N services and combine the answers | An async client, a gather, error handling per call | One query with one row per call. Each failure is a row |
+| A multi-step job with dependencies | Celery or Temporal, with a broker and workers | CTE stages, each built from the last stage's receipts |
+| Run a script per item | A worker pool and a queue | A shellfs reader dispatched per row |
+| Read a mixed folder or bucket | A loader per format and a dispatcher | A CASE that picks the reader |
+| Provision per-tenant endpoints | A deploy | A dispatched `CREATE ROUTE` |
+
+Three things to know before building on it.
+
+**An array of dispatches has no order.** The six ordered steps failed when I dispatched them as `array_agg(quackapi_selfdispatch(sql) ORDER BY step)`, and also through `UNNEST … WITH ORDINALITY`: across 6 runs each, the dependent steps answered 422 in varying places, because the rows run in parallel. Three ways gave the right order every time: a recursive CTE that takes one step per iteration, one program built with `string_agg(sql, '; ' ORDER BY step)`, and `SET quackapi_selfdispatch_max_threads = 0` with a sorted subquery. duckstack's own rule says the same: steps that depend on each other go in one statement or in the next CTE's dispatch.
+
+**The receipt is the error handling.** A dispatched program that fails does not fail the outer query. It returns a receipt with status 422. A route that forgets to check it answers 200 with the failure inside.
+
+**The program is text.** Values go in through quoting, so one missed `quote_literal` is SQL injection, and with shellfs it is a shell command. duckstack keeps this safe with fixed templates and prequoted values. That discipline is part of the cost.
 
 ## The problems HTTP servers actually have, and what this does to each
 
@@ -43,14 +79,13 @@ This is the list I would give if asked what costs the most in API services, in e
 | Leaking fields a caller should not see (OWASP API3) | Masking policies on columns | Read. Against that, `SELECT *` and `RETURNING *` return every column by default, and nothing like a response model pins the output |
 | Breaking clients by accident | The spec is derived, so CI could diff `/openapi.json` against the last release and fail on a removed field | Nobody has built the check. Until then a renamed column silently changes the API |
 | Error handling (the largest cause of critical failures) | There is no exception path to forget. Bad input is 422, no row is 404, deadline is 504, with no code | The mapping is coarse. Anything else is a 500, and there is no way to say "unique violation means 409" |
+| Two requests change the same row | DuckDB lets the first writer win and fails the second at once. Four route designs handle it, measured below | A plain `UPDATE` route has no retry of its own, so by default the loser gets a 500 |
 | Outages from deploys and config changes | A route can be replaced while serving, atomically, after validation, with no restart | No rolling restart, no second instance to fail over to, and three startup hazards listed below |
 
 ### Not solved, or made worse
 
 | Problem | What happens |
 |---|---|
-| Concurrent writes to one row | Tested. 8 clients, 400 updates to one row: 150 succeeded, 250 got `500 {"detail":"TransactionContext Error: Conflict on update!"}`. The same test on different rows was 400 of 400. FastAPI on SQLite or Postgres queues these writers instead |
-| Multi-statement business logic | A handler is one statement. A transfer between two accounts has to go through `quackapi_selfdispatch('BEGIN; …; COMMIT')` with the SQL built as text. Tested: it rolls back correctly, but the route answers 200 with the inner 422 inside the body unless you unpack it yourself |
 | Horizontal scale and high availability | One process owns the database file. You cannot run three copies behind a load balancer the way you can with a stateless FastAPI service. A restart is downtime |
 | Authentication beyond keys | API key and HS256 JWT. No OAuth flows, no OIDC, no mTLS, no TLS in the process |
 | Security misconfiguration (OWASP API8) | The default error bodies print database errors, and in one case the handler's SQL. Tested, shown below |
@@ -117,13 +152,22 @@ Under load Quack API is ahead, because 32 real threads beat one Python process. 
 
 These are the answers to "are there any downsides". Each one was reproduced on DuckDB 2.0.1 with the build at `7281e02`, and items 3, 4 and 5 also on the community build `01a72e2`.
 
-1. **Write conflicts are 500s.** Shown above. This is the one that decides whether a service can move. Anything with a counter, a balance, a status that two people can change, or a queue claimed over plain `UPDATE` needs a retry in every client or a rule that writes are serialized.
+1. **A plain `UPDATE` route loses same-row races.** With 8 clients sending 400 updates to one row, 138 to 158 succeeded and the rest got `500 {"detail":"TransactionContext Error: Conflict on update!"}`. Keep-alive made no difference (the settings exist: `keep_alive_max_count`, default 128, and `keep_alive_timeout_sec`, default 10). This is DuckDB's optimistic concurrency, not a Quack API fault, and it is a matter of design. Four designs gave the right final count:
+
+   | Design | Result for 400 same-row writes |
+   |---|---|
+   | Insert an event row and read the state as an aggregate | 400 of 400, and the fastest at 1,781 writes a second |
+   | Enqueue the write and apply the batch in one statement | 400 of 400 accepted, applied in 74 ms |
+   | `worker_threads := 1` on `quackapi_serve` | 400 of 400, at 307 a second, and every request waits its turn |
+   | Client retries on 500 | 400 of 400 after 1,039 requests |
+
+   A retry written inside the route with self-dispatch got 396 of 400 with six attempts. What is missing is a built-in one: Quack API already retries on conflict inside its own queue (`src/quackapi_queue.cpp:611`), and a route cannot ask for the same.
 2. **Database constraints are 500s, and they talk.** `CHECK (length(title) BETWEEN 3 AND 120)` on the table does not validate the request. It answers `500 {"detail":"Constraint Error: CHECK constraint failed on table \"tickets\" with expression CHECK(…)"}`. A duplicate key answers 500 with the key value in it. So length and range rules are written twice after all, once as `PARAM … MIN_LENGTH` for the 422 and once as the constraint. "The database is the validator" is true for types and false for constraints.
 3. **Error bodies leak.** A bad enum in a query string returned a 422 whose message contained the handler's SQL text. Every 500 returns the raw DuckDB error. FastAPI returns `Internal Server Error` and logs the rest.
 4. **The generated OpenAPI document can be invalid JSON.** `PARAM priority DEFAULT 'normal'` on an enum column emits `"default":normal` without quotes, so no client generator can read the spec. The cause is the non-text branch at `src/quackapi_openapi.cpp:414`. The spec also lists JSON body fields as query parameters and does not list enum values.
 5. **Timestamps are not RFC 3339.** Responses carry `2026-12-22 22:47:43.358923+00` while the spec promises `date-time`. Lenient parsers accept it. Strict ones do not.
 6. **Three ways to start a broken server without an error.** The DuckDB CLI keeps going after a failed statement unless you pass `-bail`, so a script with one bad route starts serving the rest (I did this). Routes, auth, queues and middleware are not stored in the database file, so a restart without the script serves nothing. And a second server on a port that is already in use starts happily: I had two processes on one port, and requests alternated between the new routes and 404s from the old ones.
-7. **One process, one writer.** The two-process shape works (tested: front process with the routes, second DuckDB with the data, joined by `quack_query`). It scales the heavy reads. It does not give a second copy of the service.
+7. **One process.** The two-process shape works (tested: front process with the routes, second DuckDB with the data, joined by `quack_query`). It scales the heavy reads. It does not give a second copy of the service.
 8. **The newest build is hard to get.** `INSTALL quackapi FROM community` gave `01a72e2`, not the current `7281e02`. The author's own extension repository has no Linux build (404 in CI). shellfs and cronjob come from another repository again. Every extension is native code with the full rights of the process.
 9. **Small gaps that cost time.** No auth-only group (a group needs a path prefix, so `REQUIRE` is repeated on every route). `PARAM` cannot name an enum type. A JSON column is returned as a quoted string unless cast to `VARIANT`. `BODY TYPE` requires every key and reports errors against the whole body, not the field. `cron()` with constant arguments registers a job twice.
 
@@ -145,20 +189,20 @@ These follow from the route body being a query, and a query being able to reach 
 
 I would use it today for internal tools, data products, dashboards and their APIs, read-heavy services over analytical data, agent tooling, and anything where the alternative is a FastAPI service that is 80% glue around queries.
 
-I would not yet use it for a service where two users edit the same record, where the company requires OIDC, or where the service must survive losing a machine.
+I would not yet use it where the company requires OIDC or where the service must survive losing a machine. A service where two users edit the same record needs one of the four write designs above from the start.
 
 ## What I would fix first
 
 In order of how much each one blocks adoption by someone like me:
 
-1. Map write conflicts and constraint violations to 409 or 422, with an option to retry a conflicted handler.
+1. A `RETRY ON CONFLICT n` option on a route, and constraint violations mapped to 409 or 422.
 2. A production switch that stops error bodies from carrying SQL and database messages.
 3. The OpenAPI defects: quoted defaults, body fields as a request body, enum values.
 4. Fail to start when the port is taken, and make the startup script strict by default.
-5. A handler that can hold several statements in one transaction.
+5. A way for a route to pass a dispatched receipt's status through as its own HTTP status.
 6. RFC 3339 timestamps and an opt-in strict mode for inferred types.
 7. A public Linux build of the current source.
 
 ## What I did not test
 
-Row access and masking policies, JWT, WebSocket and SSE streams, GraphQL, the framework importers, TLS behind a proxy, memory limits under load, and anything on macOS or Windows. Statements about those come from this repository's docs and tests.
+hostfs (no Linux build was reachable, so the folder walk used DuckDB's `glob`), row access and masking policies, JWT, WebSocket and SSE streams, GraphQL, the framework importers, TLS behind a proxy, memory limits under load, and anything on macOS or Windows. Statements about those come from this repository's docs and tests.
