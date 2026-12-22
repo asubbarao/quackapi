@@ -25,13 +25,13 @@ jobs:
         run: |
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"
           uv pip install -q --python "$RUNNER_TEMP/v/bin/python" duckdb==2.0.1 duckdb-cli==2.0.1 fastapi 'uvicorn[standard]'
-          for src in community query_farm; do "$RUNNER_TEMP/v/bin/duckdb" -no-agent -c "SET allow_extension_repositories='allowed'; CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm WITH PREFIX 'https://duckdb-extensions.query.farm'; INSTALL hostfs FROM $src; LOAD hostfs; SELECT function_name, parameters FROM duckdb_functions() WHERE function_name IN ('ls','lsr','file_extension','is_file')" || true; done
           python3 bench/architecture/run.py --duckdb "$RUNNER_TEMP/v/bin/duckdb" --python "$RUNNER_TEMP/v/bin/python" \
             --quackapi quackapi --quack quack --shellfs shellfs --out results.jsonl --only ${{ matrix.only }}
       - name: The same program on Postgres and ClickHouse
         if: always()
         run: |
           python3 bench/architecture/compose/mock_api.py 8650 & sleep 1
+          sudo apt-get update -qq
           sudo apt-get install -y -qq postgresql-plpython3-$(pg_config --version | grep -oE '[0-9]+' | head -1) >/dev/null
           sudo systemctl start postgresql
           sudo -u postgres psql -v ON_ERROR_STOP=1 < bench/architecture/compose/postgres.sql || true
