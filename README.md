@@ -380,6 +380,7 @@ the “PDF service” is a function call in the same address space — not an RP
 | Setting | `SET quackapi_max_response_bytes = N` | default `16777216` uncompressed bytes |
 | Setting | `SET quackapi_max_pending_requests = N` | default `256` |
 | Setting | `SET quackapi_selfdispatch_max_threads = N` | default `256`; past it `quackapi_selfdispatch` rows run on the calling thread; `0` = always |
+| Setting | `SET quackapi_selfdispatch_max_depth = N` | default `32`; a `quackapi_selfdispatch` nested deeper returns a 422 receipt |
 | Setting | `SET quackapi_graphql_allow_all = true\|false` | default `false`; legacy GraphQL open mode |
 
 `access_log` defaults to structured stderr JSON; `false` disables it and a table

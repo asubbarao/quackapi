@@ -45,6 +45,14 @@ removed on success or failure. The staging data and file can grow before this
 final encoded-size check, so DuckDB memory and temporary-storage limits still
 matter.
 
+`quackapi_selfdispatch` calls nest up to `quackapi_selfdispatch_max_depth`
+levels (default 32). A deeper call returns a 422 receipt without running its
+SQL, so a statement that dispatches itself ends instead of overflowing the
+stack. The outermost caller's value applies to the whole chain; a nested
+statement cannot raise it. A dispatch sent through `quackapi_post` starts a new
+chain. Nested scalar calls share one thread's stack, so raise the limit with
+care.
+
 `quackapi_selfdispatch` collects native `rows` and `columns` before JSON
 serialization. The serialized native result is checked incrementally against
 the response cap, including schema and row-list overhead. Typed

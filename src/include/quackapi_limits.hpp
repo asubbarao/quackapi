@@ -62,4 +62,10 @@ std::chrono::steady_clock::time_point QuackapiContextDeadline(ClientContext &con
 void QuackapiSetServingBudget(Connection &connection, int64_t query_timeout_ms, int64_t max_response_bytes);
 //! False outside a served request (and outside a quackapi_selfdispatch row started inside one).
 bool QuackapiGetServingBudget(ClientContext &context, int64_t &query_timeout_ms, int64_t &max_response_bytes);
+
+//! How many quackapi_selfdispatch calls enclose this connection's SQL, and the limit the outermost
+//! caller set. Each row runs on a new connection, so both are handed down explicitly.
+void QuackapiSetSelfDispatchDepth(Connection &connection, int64_t depth, int64_t max_depth);
+//! False outside a quackapi_selfdispatch row.
+bool QuackapiGetSelfDispatchDepth(ClientContext &context, int64_t &depth, int64_t &max_depth);
 } // namespace duckdb
