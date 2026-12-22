@@ -12,12 +12,12 @@ import argparse, http.client, json, os, pathlib, shutil, signal, socket, subproc
 HERE = pathlib.Path(__file__).resolve().parent
 TOKEN = "bench-token-0123456789"
 PORT = 8100  # each server gets the next one: sockets in TIME_WAIT would block a different server on the same port
-out = []
 
 
 def note(experiment, case, **values):
     row = {"experiment": experiment, "case": case, **values}
-    out.append(row)
+    with open(args.out, "a") as f:
+        f.write(json.dumps(row) + "\n")
     print(json.dumps(row), flush=True)
 
 
@@ -40,7 +40,7 @@ class Server:
                 if port == 9494 or get(port, "/hello")[0] == 200:
                     if port != 9494:
                         return
-                    socket.create_connection(("127.0.0.1", port), 1).close()
+                    socket.create_connection(("localhost", port), 1).close()
                     return
             except OSError:
                 pass
@@ -65,7 +65,7 @@ class Server:
         # quackapi listens with SO_REUSEPORT: a server that is still closing would share the next one's traffic.
         for _ in range(100):
             try:
-                socket.create_connection(("127.0.0.1", self.port), 1).close()
+                socket.create_connection(("localhost", self.port), 1).close()
             except OSError:
                 return
             time.sleep(0.1)
@@ -338,6 +338,7 @@ if __name__ == "__main__":
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--out", default="results.jsonl")
     args = ap.parse_args()
+    pathlib.Path(args.out).unlink(missing_ok=True)
     CPUS = os.cpu_count()
     TMP = pathlib.Path(tempfile.mkdtemp(prefix="quackapi-arch-"))
     LOAD, DB, DB2 = str(TMP / "load"), TMP / "bench.duckdb", TMP / "front.duckdb"
@@ -351,5 +352,4 @@ if __name__ == "__main__":
     for name, run in todo.items():
         if not args.only or name in args.only:
             run()
-    pathlib.Path(args.out).write_text("".join(json.dumps(r) + "\n" for r in out))
     shutil.rmtree(TMP)

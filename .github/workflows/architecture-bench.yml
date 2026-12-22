@@ -10,6 +10,10 @@ jobs:
   bench:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        only: [throughput, isolation crash, writes memory, idle_connections deploy shell]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -22,9 +26,9 @@ jobs:
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"
           uv pip install -q --python "$RUNNER_TEMP/v/bin/python" duckdb==2.0.1 duckdb-cli==2.0.1 fastapi 'uvicorn[standard]'
           python3 bench/architecture/run.py --duckdb "$RUNNER_TEMP/v/bin/duckdb" --python "$RUNNER_TEMP/v/bin/python" \
-            --quackapi quackapi --quack quack --shellfs shellfs --out results.jsonl
+            --quackapi quackapi --quack quack --shellfs shellfs --out results.jsonl --only ${{ matrix.only }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: architecture-results
+          name: results ${{ matrix.only }}
           path: results.jsonl
