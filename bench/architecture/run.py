@@ -352,7 +352,7 @@ def exp_compose():
                  threads=threads, status=status, seconds=round(time.time() - t, 2), reply=body[:900])
         for case, sql in blocks:
             t = time.time()
-            status, body = get(PORT, "/sql", "POST", json.dumps({"sql": sql}))
+            status, body = get(PORT, "/sql", "POST", json.dumps({"sql": sql}), timeout=60)
             note("compose", case, threads=threads, status=status, seconds=round(time.time() - t, 3), reply=body[:300])
         s.stop()
     api.kill()

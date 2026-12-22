@@ -30,11 +30,11 @@ jobs:
       - name: The same program on Postgres and ClickHouse
         if: always()
         run: |
+          pkill -f mock_api.py || true
           python3 bench/architecture/compose/mock_api.py 8650 & sleep 1
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-plpython3-$(pg_config --version | grep -oE '[0-9]+' | head -1) >/dev/null
-          sudo systemctl start postgresql
-          sudo -u postgres psql -v ON_ERROR_STOP=1 < bench/architecture/compose/postgres.sql || true
+          docker run -d --name pg --network host -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 >/dev/null
+          docker exec pg sh -c 'apt-get update -qq && apt-get install -y -qq postgresql-plpython3-18' >/dev/null 2>&1
+          docker exec -i pg psql -U postgres -v ON_ERROR_STOP=1 < bench/architecture/compose/postgres.sql || true
           bash bench/architecture/compose/clickhouse.sh || true
       - uses: actions/upload-artifact@v4
         if: always()

@@ -32,8 +32,8 @@ dropped AS MATERIALIZED (SELECT answer, quackapi_selfdispatch(CASE WHEN answer I
 SELECT answer.n::BIGINT AS n, answer.total::BIGINT AS total, s AS dropped FROM dropped;
 -- DuckDB's own DDL inside a CTE
 WITH x AS (CREATE TABLE native AS SELECT 1 AS a) SELECT * FROM x;
--- every file under /usr, each with the reader its type needs
-WITH files AS (SELECT file, chr(39) || replace(file, chr(39), chr(39) || chr(39)) || chr(39) AS q FROM glob('/usr/**') WHERE regexp_matches(file, '\.(py|json|csv|txt|md)$')),
+-- every file under /usr/share, each with the reader its type needs
+WITH files AS (SELECT file, chr(39) || replace(file, chr(39), chr(39) || chr(39)) || chr(39) AS q FROM glob('/usr/share/**') WHERE regexp_matches(file, '\.(py|json|csv|txt|md)$')),
 plan AS (SELECT regexp_extract(file, '[^.]+$') AS kind, CASE
   WHEN file LIKE '%.csv' THEN 'SELECT count(*) AS n FROM read_csv(' || q || ', ignore_errors := true, all_varchar := true)'
   WHEN file LIKE '%.json' THEN 'SELECT count(*) AS n FROM read_json_objects(' || q || ')'
