@@ -92,7 +92,7 @@ Where the lines go (code lines, comments and blanks left out):
 
 The FastAPI column is a steelman. A conventional service would add SQLAlchemy models, Alembic migrations and Celery, and the gap would widen. Dependencies: FastAPI and uvicorn installed 15 Python packages. Quack API is the DuckDB binary plus three extensions from two repositories.
 
-The shell route is the part that surprised me. It is eight lines, the Python script's stdout comes back as typed columns, and a title of `it's $(id) `whoami`; echo ?` went through safely because the SQL passes it base64-encoded. It works. It is also the place where one string concatenation turns into command injection, so it needs the same care as `subprocess` with `shell=True`.
+The shell route is the part that surprised me. It is eight lines, the Python script's stdout comes back as typed columns, and a ticket title full of shell characters (a quote, `$(id)`, backticks, a semicolon) went through safely because the SQL passes it base64-encoded. It works. It is also the place where one string concatenation turns into command injection, so it needs the same care as `subprocess` with `shell=True`.
 
 ### What the 33 checks showed
 
