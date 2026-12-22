@@ -110,6 +110,10 @@ class PeakRss:
 def ext(name):
     if os.path.exists(name):
         return f"LOAD '{os.path.abspath(name)}';\n"
+    if name == "shellfs":  # moved out of the community repository with DuckDB 2.0
+        return ("SET allow_extension_repositories = 'allowed';\n"
+                "CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm WITH PREFIX 'https://duckdb-extensions.query.farm';\n"
+                "INSTALL shellfs FROM query_farm; LOAD shellfs FROM query_farm;\n")
     source = "" if name == "quack" else " FROM community"
     return f"INSTALL {name}{source}; LOAD {name};\n"
 
@@ -304,7 +308,7 @@ def exp_shell():
     s = quackapi(DB, shell=True, serve=", query_timeout_ms := 1000")
     if get(PORT, "/sh/echo")[0] != 200:
         s.stop()
-        return note("shell", "shellfs routes", failed=(TMP / f"quackapi_{PORT}.log").read_text()[-1500:])
+        return note("shell", "shellfs routes", failed=(TMP / f"quackapi_{PORT}.log").read_text()[:1500])
     for path in ("/hello", "/sh/echo", "/sh/python"):
         for c in (1, 32):
             note("shell", path, connections=c, **load(path, c=c))
