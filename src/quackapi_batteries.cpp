@@ -12,6 +12,8 @@
 
 #include "quackapi_state.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 
 QuackapiLogLevel ParseQuackapiLogLevel(const string &raw) {
@@ -55,6 +57,20 @@ static bool RunSet(Connection &con, const string &sql, string &err_out) {
 		return false;
 	}
 	return true;
+}
+
+bool ApplyQuackapiServeThreads(ClientContext &context, const string &threads) {
+	// Accept bare int or quoted.
+	const bool all_digit = std::all_of(threads.begin(), threads.end(), [](char c) { return c >= '0' && c <= '9'; });
+	const auto sql = all_digit ? StringUtil::Format("SET threads = %s", threads)
+	                           : StringUtil::Format("SET threads TO '%s'", StringUtil::Replace(threads, "'", "''"));
+	Connection con(*context.db);
+	string err;
+	if (RunSet(con, sql, err)) {
+		return true;
+	}
+	fprintf(stderr, "quackapi: could not SET threads: %s\n", err.c_str());
+	return false;
 }
 
 string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions &opts) {
@@ -136,30 +152,11 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 
 	// --- threads ---
 	// WHY: default leaves DuckDB at all-cores (correct for a dedicated server).
-	// Override only when the operator passes threads:= so multi-tenant hosts can
-	// cap CPU without editing duckdb config files.
+	// Already applied by ApplyQuackapiServeThreads when the call was bound; only
+	// reported here, because this runs on a scheduler worker.
 	if (!opts.threads.empty()) {
-		auto escaped = StringUtil::Replace(opts.threads, "'", "''");
-		// Accept bare int or quoted.
-		string sql;
-		bool all_digit = !opts.threads.empty();
-		for (char c : opts.threads) {
-			if (c < '0' || c > '9') {
-				all_digit = false;
-				break;
-			}
-		}
-		if (all_digit) {
-			sql = StringUtil::Format("SET threads = %s", opts.threads);
-		} else {
-			sql = StringUtil::Format("SET threads TO '%s'", escaped);
-		}
-		if (RunSet(con, sql, err)) {
-			applied.push_back(StringUtil::Format("threads=%s (WHY: operator-capped worker pool for multi-tenant hosts)",
-			                                     opts.threads));
-		} else {
-			fprintf(stderr, "quackapi: could not SET threads: %s\n", err.c_str());
-		}
+		applied.push_back(
+		    StringUtil::Format("threads=%s (WHY: operator-capped worker pool for multi-tenant hosts)", opts.threads));
 	} else {
 		applied.push_back("threads=<DuckDB default=all cores> (WHY: max parallel query work for server)");
 	}
