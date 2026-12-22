@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        only: [throughput, isolation crash, writes memory, idle_connections deploy shell]
+        only: [shell]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -25,6 +25,7 @@ jobs:
         run: |
           uv venv -q --python 3.12 "$RUNNER_TEMP/v"
           uv pip install -q --python "$RUNNER_TEMP/v/bin/python" duckdb==2.0.1 duckdb-cli==2.0.1 fastapi 'uvicorn[standard]'
+          for v in 2.0.0 2.0.1; do uvx --from duckdb-cli==$v duckdb -no-agent -c "INSTALL shellfs FROM community; LOAD shellfs; SELECT extension_version FROM duckdb_extensions() WHERE extension_name='shellfs'; SELECT * FROM read_csv('echo 1 |', header:=false); SELECT * FROM read_text('echo 1 |')" || true; done
           python3 bench/architecture/run.py --duckdb "$RUNNER_TEMP/v/bin/duckdb" --python "$RUNNER_TEMP/v/bin/python" \
             --quackapi quackapi --quack quack --shellfs shellfs --out results.jsonl --only ${{ matrix.only }}
       - uses: actions/upload-artifact@v4

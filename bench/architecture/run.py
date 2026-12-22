@@ -302,6 +302,9 @@ def exp_shell():
     if not args.shellfs:
         return note("shell", "shellfs routes", skipped="no shellfs extension")
     s = quackapi(DB, shell=True, serve=", query_timeout_ms := 1000")
+    if get(PORT, "/sh/echo")[0] != 200:
+        s.stop()
+        return note("shell", "shellfs routes", failed=(TMP / f"quackapi_{PORT}.log").read_text()[-1500:])
     for path in ("/hello", "/sh/echo", "/sh/python"):
         for c in (1, 32):
             note("shell", path, connections=c, **load(path, c=c))
@@ -319,7 +322,6 @@ def exp_shell():
     note("shell", "request value pasted into a command", reply=get(PORT, "/sh/unsafe/x%3B%20id%20-un"))
     s.stop()
     lock = "SET enable_external_access = false;\nSET lock_configuration = true;\n"
-    sql = (HERE / "routes.sql").read_text()
     try:
         s = quackapi(DB, shell=True, serve="); " + lock + "SELECT ('locked'")
         note("shell", "after enable_external_access = false", hello=get(PORT, "/hello")[0], item=get(PORT, "/items/5")[0], sh=get(PORT, "/sh/echo"))
