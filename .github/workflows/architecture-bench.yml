@@ -2,8 +2,6 @@
 name: Architecture benchmark
 on:
   workflow_dispatch:
-  push:
-    branches: [claude/project-thread-vr2u1x]
 permissions:
   contents: read
 jobs:
@@ -13,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        only: [shell]
+        only: [throughput, isolation crash, writes memory, idle_connections deploy shell]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
