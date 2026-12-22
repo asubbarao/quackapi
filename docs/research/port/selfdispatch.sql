@@ -25,9 +25,9 @@ WITH plan AS (
     FROM written WHERE wrote.status = 200
 ), called AS (       -- network: start an export on the tickets API for this tenant's priority
     SELECT *, quackapi_selfdispatch(format(
-        'SELECT status, body FROM quackapi_post({}, {}, {}, MAP {{{}: {}}})',
+        'SELECT status, body FROM quackapi_post({}, {}, headers := MAP {{{}: {}}})',
         quote_literal('http://127.0.0.1:8000/exports'), quote_literal(json_object('priority', priority)::VARCHAR),
-        quote_literal('application/json'), quote_literal('X-API-Key'), quote_literal(getenv('TICKETS_API_KEY')))) AS api
+        quote_literal('X-API-Key'), quote_literal(getenv('TICKETS_API_KEY')))) AS api
     FROM locked
 )
 SELECT tenant,

@@ -50,6 +50,9 @@ jobs:
         run: |
           APP_DIR=$PWD duckdb -json < selfdispatch.sql
           ls -l *.csv
+      - name: Self-dispatch patterns
+        continue-on-error: true
+        run: APP_DIR=$PWD duckdb -bail < patterns.sql
       - name: Two processes over the Quack protocol
         continue-on-error: true
         env:
