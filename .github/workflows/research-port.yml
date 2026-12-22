@@ -1,0 +1,54 @@
+# Runs the FastAPI-to-Quack-API port from docs/research/port against real extension builds.
+# The shell route and the cron worker need shellfs and cronjob, so this is where they are proven.
+name: Research port
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'docs/research/port/**'
+      - '.github/workflows/research-port.yml'
+permissions:
+  contents: read
+jobs:
+  port:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: docs/research/port
+    env:
+      TICKETS_API_KEY: research-key
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: docs/research/port
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install duckdb-cli==2.0.1 fastapi uvicorn
+      - name: FastAPI version
+        run: |
+          uvicorn app:app --port 8100 --log-level warning &
+          sleep 3
+          python3 check.py http://127.0.0.1:8100 "$TICKETS_API_KEY"
+      - name: Quack API version
+        run: |
+          APP_DIR=$PWD duckdb -bail tickets.db < app.sql > quack.log 2>&1 &
+          for i in $(seq 60); do curl -sf localhost:8000/health > /dev/null && break; sleep 1; done
+          python3 check.py http://127.0.0.1:8000 "$TICKETS_API_KEY" || true
+      - name: Quack API after a restart
+        run: |
+          pkill -f duckdb_cli || true
+          sleep 2
+          APP_DIR=$PWD duckdb -bail tickets.db < app.sql > quack2.log 2>&1 &
+          for i in $(seq 60); do curl -sf localhost:8000/health > /dev/null && break; sleep 1; done
+          curl -s -H "X-API-Key: $TICKETS_API_KEY" 'localhost:8000/tickets?limit=2'
+          echo
+          curl -s -H "X-API-Key: $TICKETS_API_KEY" localhost:8000/exports/1
+      - name: Server logs
+        if: always()
+        run: |
+          grep -v '^|' quack.log | head -80
+          echo ---- restart
+          grep -v '^|' quack2.log | head -40
+          duckdb -c "SELECT extension_name, extension_version, installed_from FROM duckdb_extensions() WHERE installed AND NOT built_in"
