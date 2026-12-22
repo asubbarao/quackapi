@@ -1,0 +1,542 @@
+[
+ {
+  "scenario": "hello",
+  "conc": 1,
+  "stack": "quackapi",
+  "rps": 1526,
+  "p50": 0.62,
+  "p99": 1.04,
+  "ok": 9157,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   118,
+   54
+  ]
+ },
+ {
+  "scenario": "hello",
+  "conc": 1,
+  "stack": "fastapi",
+  "rps": 3786,
+  "p50": 0.23,
+  "p99": 0.55,
+  "ok": 22723,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   116,
+   25
+  ]
+ },
+ {
+  "scenario": "hello",
+  "conc": 32,
+  "stack": "quackapi",
+  "rps": 7940,
+  "p50": 3.08,
+  "p99": 18.01,
+  "ok": 47623,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   119,
+   54
+  ]
+ },
+ {
+  "scenario": "hello",
+  "conc": 32,
+  "stack": "fastapi",
+  "rps": 4231,
+  "p50": 7.12,
+  "p99": 12.67,
+  "ok": 25366,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   117,
+   56
+  ]
+ },
+ {
+  "scenario": "hello",
+  "conc": 128,
+  "stack": "quackapi",
+  "rps": 7800,
+  "p50": 3.16,
+  "p99": 26.64,
+  "ok": 46708,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   119,
+   54
+  ]
+ },
+ {
+  "scenario": "hello",
+  "conc": 128,
+  "stack": "fastapi",
+  "rps": 3432,
+  "p50": 36.47,
+  "p99": 55.43,
+  "ok": 20475,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   119,
+   64
+  ]
+ },
+ {
+  "scenario": "search100",
+  "conc": 1,
+  "stack": "quackapi",
+  "rps": 213,
+  "p50": 4.65,
+  "p99": 6.7,
+  "ok": 1277,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   140,
+   54
+  ]
+ },
+ {
+  "scenario": "search100",
+  "conc": 1,
+  "stack": "fastapi",
+  "rps": 212,
+  "p50": 4.69,
+  "p99": 6.85,
+  "ok": 1269,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   130,
+   26
+  ]
+ },
+ {
+  "scenario": "search100",
+  "conc": 32,
+  "stack": "quackapi",
+  "rps": 962,
+  "p50": 29.54,
+  "p99": 108.82,
+  "ok": 5739,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   174,
+   54
+  ]
+ },
+ {
+  "scenario": "search100",
+  "conc": 32,
+  "stack": "fastapi",
+  "rps": 395,
+  "p50": 80.75,
+  "p99": 124.98,
+  "ok": 2338,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   192,
+   77
+  ]
+ },
+ {
+  "scenario": "search100",
+  "conc": 128,
+  "stack": "quackapi",
+  "rps": 977,
+  "p50": 30.18,
+  "p99": 119.54,
+  "ok": 5737,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   173,
+   54
+  ]
+ },
+ {
+  "scenario": "search100",
+  "conc": 128,
+  "stack": "fastapi",
+  "rps": 354,
+  "p50": 366.88,
+  "p99": 983.15,
+  "ok": 1997,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   208,
+   85
+  ]
+ },
+ {
+  "scenario": "search1000",
+  "conc": 1,
+  "stack": "quackapi",
+  "rps": 96,
+  "p50": 9.8,
+  "p99": 14.92,
+  "ok": 576,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   160,
+   54
+  ]
+ },
+ {
+  "scenario": "search1000",
+  "conc": 1,
+  "stack": "fastapi",
+  "rps": 90,
+  "p50": 10.69,
+  "p99": 36.83,
+  "ok": 539,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   163,
+   26
+  ]
+ },
+ {
+  "scenario": "search1000",
+  "conc": 32,
+  "stack": "quackapi",
+  "rps": 400,
+  "p50": 76.6,
+  "p99": 173.35,
+  "ok": 2369,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   173,
+   54
+  ]
+ },
+ {
+  "scenario": "search1000",
+  "conc": 32,
+  "stack": "fastapi",
+  "rps": 119,
+  "p50": 271.82,
+  "p99": 423.3,
+  "ok": 684,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   214,
+   72
+  ]
+ },
+ {
+  "scenario": "search1000",
+  "conc": 128,
+  "stack": "quackapi",
+  "rps": 367,
+  "p50": 89.11,
+  "p99": 176.15,
+  "ok": 2077,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   178,
+   54
+  ]
+ },
+ {
+  "scenario": "search1000",
+  "conc": 128,
+  "stack": "fastapi",
+  "rps": 119,
+  "p50": 1088.44,
+  "p99": 3787.38,
+  "ok": 585,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   239,
+   79
+  ]
+ },
+ {
+  "scenario": "stats",
+  "conc": 1,
+  "stack": "quackapi",
+  "rps": 149,
+  "p50": 6.43,
+  "p99": 11.38,
+  "ok": 892,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   162,
+   54
+  ]
+ },
+ {
+  "scenario": "stats",
+  "conc": 1,
+  "stack": "fastapi",
+  "rps": 148,
+  "p50": 6.67,
+  "p99": 10.0,
+  "ok": 885,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   210,
+   26
+  ]
+ },
+ {
+  "scenario": "stats",
+  "conc": 32,
+  "stack": "quackapi",
+  "rps": 241,
+  "p50": 132.42,
+  "p99": 231.11,
+  "ok": 1416,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   210,
+   54
+  ]
+ },
+ {
+  "scenario": "stats",
+  "conc": 32,
+  "stack": "fastapi",
+  "rps": 237,
+  "p50": 134.29,
+  "p99": 232.94,
+  "ok": 1389,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   260,
+   75
+  ]
+ },
+ {
+  "scenario": "stats",
+  "conc": 128,
+  "stack": "quackapi",
+  "rps": 264,
+  "p50": 128.56,
+  "p99": 220.08,
+  "ok": 1454,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   211,
+   54
+  ]
+ },
+ {
+  "scenario": "stats",
+  "conc": 128,
+  "stack": "fastapi",
+  "rps": 225,
+  "p50": 544.11,
+  "p99": 2206.0,
+  "ok": 1224,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   276,
+   81
+  ]
+ },
+ {
+  "scenario": "order",
+  "conc": 1,
+  "stack": "quackapi",
+  "rps": 426,
+  "p50": 2.18,
+  "p99": 5.83,
+  "ok": 2555,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   164,
+   54
+  ]
+ },
+ {
+  "scenario": "order",
+  "conc": 1,
+  "stack": "fastapi",
+  "rps": 325,
+  "p50": 3.04,
+  "p99": 4.96,
+  "ok": 1947,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   208,
+   26
+  ]
+ },
+ {
+  "scenario": "order",
+  "conc": 32,
+  "stack": "quackapi",
+  "rps": 1215,
+  "p50": 26.32,
+  "p99": 77.41,
+  "ok": 7263,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   166,
+   54
+  ]
+ },
+ {
+  "scenario": "order",
+  "conc": 32,
+  "stack": "fastapi",
+  "rps": 714,
+  "p50": 44.39,
+  "p99": 66.37,
+  "ok": 4257,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   236,
+   78
+  ]
+ },
+ {
+  "scenario": "order",
+  "conc": 128,
+  "stack": "quackapi",
+  "rps": 1255,
+  "p50": 25.52,
+  "p99": 82.3,
+  "ok": 7409,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   167,
+   54
+  ]
+ },
+ {
+  "scenario": "order",
+  "conc": 128,
+  "stack": "fastapi",
+  "rps": 625,
+  "p50": 207.47,
+  "p99": 503.69,
+  "ok": 3621,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   245,
+   98
+  ]
+ },
+ {
+  "scenario": "item",
+  "conc": 1,
+  "stack": "quackapi",
+  "rps": 518,
+  "p50": 1.87,
+  "p99": 3.37,
+  "ok": 3107,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   178,
+   54
+  ]
+ },
+ {
+  "scenario": "item",
+  "conc": 1,
+  "stack": "fastapi",
+  "rps": 429,
+  "p50": 2.29,
+  "p99": 3.6,
+  "ok": 2576,
+  "non2xx": 0,
+  "errs": 1,
+  "rss_mb_threads": [
+   218,
+   26
+  ]
+ },
+ {
+  "scenario": "item",
+  "conc": 32,
+  "stack": "quackapi",
+  "rps": 2364,
+  "p50": 10.88,
+  "p99": 52.96,
+  "ok": 14161,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   179,
+   54
+  ]
+ },
+ {
+  "scenario": "item",
+  "conc": 32,
+  "stack": "fastapi",
+  "rps": 719,
+  "p50": 43.74,
+  "p99": 65.63,
+  "ok": 4282,
+  "non2xx": 0,
+  "errs": 32,
+  "rss_mb_threads": [
+   237,
+   79
+  ]
+ },
+ {
+  "scenario": "item",
+  "conc": 128,
+  "stack": "quackapi",
+  "rps": 2191,
+  "p50": 12.24,
+  "p99": 72.57,
+  "ok": 13027,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   179,
+   54
+  ]
+ },
+ {
+  "scenario": "item",
+  "conc": 128,
+  "stack": "fastapi",
+  "rps": 631,
+  "p50": 205.18,
+  "p99": 487.92,
+  "ok": 3658,
+  "non2xx": 0,
+  "errs": 128,
+  "rss_mb_threads": [
+   240,
+   88
+  ]
+ }
+]
