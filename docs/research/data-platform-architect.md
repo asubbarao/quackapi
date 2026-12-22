@@ -38,6 +38,7 @@ No, not as stated. SQL-defined endpoints have been built before:
 | System | What it did | How Quack API differs |
 | --- | --- | --- |
 | SQL Server 2005 to 2008 | `CREATE ENDPOINT` served SOAP from the database. Deprecated in 2008 in favour of an application layer | JSON, typed parameters, OpenAPI, embedded engine |
+| Omnigres [omni_httpd](https://docs.omnigres.org/omni_httpd/intro/) | An HTTP server inside Postgres. The closest older relative | An analytical engine that runs from one file, with request types and OpenAPI declared on the route |
 | Oracle REST Data Services | Handlers defined in SQL, PL/SQL or JavaScript | ORDS runs as a separate server |
 | ClickHouse 26.8, August 2026 | `CREATE HANDLER` with typed parameters, replicated across a cluster | ClickHouse does not check the query at creation. Quack API's repository history starts in July 2026 |
 | PostgREST, Hasura | An API generated from the schema | Separate process. Quack API routes are written, not generated |
