@@ -18,6 +18,11 @@
 
 #include "httplib.hpp"
 
+#ifdef _WIN32
+// After httplib, which needs winsock2.h before windows.h.
+#include "duckdb/common/windows_util.hpp"
+#endif
+
 namespace duckdb {
 
 namespace {
@@ -60,10 +65,41 @@ bool RelativePath(const string &url_path, string &relative) {
 	return true;
 }
 
+//! The path as the disk spells it: absolute, symbolic links resolved. False when nothing is there.
+bool RealPath(const string &path, string &resolved) {
+#ifdef _WIN32
+	// httplib asks _fullpath here, which never looks at the disk: links, short names (PRIVAT~1) and the case of the
+	// letters would stay as asked.
+	auto wide = quackapi_httplib::detail::u8string_to_wstring(path.c_str());
+	auto file = CreateFileW(wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+	                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (file == INVALID_HANDLE_VALUE) {
+		return false;
+	}
+	std::wstring name(32768, L'\0');
+	const auto length =
+	    GetFinalPathNameByHandleW(file, &name[0], static_cast<DWORD>(name.size()), FILE_NAME_NORMALIZED);
+	CloseHandle(file);
+	if (length == 0 || length >= name.size()) {
+		return false;
+	}
+	name.resize(length);
+	resolved = WindowsUtil::UnicodeToUTF8(name.c_str());
+	if (StringUtil::StartsWith(resolved, "\\\\?\\UNC\\")) {
+		resolved = "\\\\" + resolved.substr(8);
+	} else if (StringUtil::StartsWith(resolved, "\\\\?\\")) {
+		resolved = resolved.substr(4);
+	}
+	return true;
+#else
+	return quackapi_httplib::detail::canonicalize_path(path.c_str(), resolved);
+#endif
+}
+
 //! Resolves symbolic links; false when the file does not exist or a link leads out of the folder.
 bool ResolveInside(const string &directory, const string &relative, string &path) {
 	string resolved;
-	if (!quackapi_httplib::detail::canonicalize_path((directory + relative).c_str(), resolved)) {
+	if (!RealPath(directory + relative, resolved)) {
 		return false;
 	}
 	// On a disk that ignores case, /files/PRIVATE would miss a folder at /files/private in the same way.
@@ -72,6 +108,12 @@ bool ResolveInside(const string &directory, const string &relative, string &path
 	if (spelled != asked && StringUtil::CIEquals(spelled, asked)) {
 		return false;
 	}
+#ifdef _WIN32
+	// So would its short name, /files/PRIVAT~1.
+	if (spelled != asked && relative.find('~') != string::npos) {
+		return false;
+	}
+#endif
 	const bool root = directory == "/";
 	if (resolved != directory && !root &&
 	    (!StringUtil::StartsWith(resolved, directory) ||
@@ -161,8 +203,7 @@ bool RangeIsCurrent(const quackapi_httplib::Request &req, const string &etag, co
 
 string QuackapiStaticDirectory(const string &path) {
 	string resolved;
-	if (!quackapi_httplib::detail::canonicalize_path(path.c_str(), resolved) ||
-	    !quackapi_httplib::detail::FileStat(resolved).is_dir()) {
+	if (!RealPath(path, resolved) || !quackapi_httplib::detail::FileStat(resolved).is_dir()) {
 		throw IOException("quackapi: \"%s\" is not a directory", path);
 	}
 	while (resolved.size() > 1 && (resolved.back() == '/' || resolved.back() == '\\')) {

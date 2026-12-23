@@ -8,7 +8,7 @@ statement ok
 CREATE STATIC site '/site/' FROM 'test/fixtures/static_site';
 
 query IIIIIIII
-SELECT name, prefix, suffix(directory, '/test/fixtures/static_site'), require_auth, group_name, fallback, download, max_age_sec
+SELECT name, prefix, suffix(replace(directory, '\', '/'), '/test/fixtures/static_site'), require_auth, group_name, fallback, download, max_age_sec
 FROM quackapi_statics();
 ----
 site	/site	true	NULL	NULL	false	false	0
@@ -267,7 +267,8 @@ SELECT status FROM quackapi_request('GET', '/static_site/digits.txt');
 ----
 401
 
-foreach path //static_site/digits.txt /static_site//digits.txt ///static_site/digits.txt
+# Nor is another spelling, on a disk that ignores case or gives long names a short one.
+foreach path //static_site/digits.txt /static_site//digits.txt ///static_site/digits.txt /STATIC_SITE/digits.txt /STATIC~1/digits.txt /STATIC~2/digits.txt /STATIC~3/digits.txt
 
 query I
 SELECT status IN (401, 404) FROM quackapi_request('GET', '{path}');
