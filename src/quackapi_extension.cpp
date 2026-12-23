@@ -387,6 +387,19 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	if (proxies_entry != input.named_parameters.end()) {
 		bind_data->limits.trusted_proxies = ParseQuackapiTrustedProxies(proxies_entry->second);
 	}
+	const std::pair<const char *, string *> admin_options[] = {{"admin_auth", &bind_data->limits.admin.auth},
+	                                                           {"admin_claim", &bind_data->limits.admin.claim}};
+	for (auto &option : admin_options) {
+		auto entry = input.named_parameters.find(option.first);
+		if (entry == input.named_parameters.end()) {
+			continue;
+		}
+		*option.second = entry->second.IsNull() ? string() : entry->second.GetValue<string>();
+		if (option.second->empty()) {
+			throw InvalidInputException("quackapi_serve: %s must not be empty. Leave it out for no admin page",
+			                            option.first);
+		}
+	}
 	auto docs_entry = input.named_parameters.find("docs");
 	if (docs_entry != input.named_parameters.end() && !docs_entry->second.IsNull()) {
 		bind_data->limits.docs = docs_entry->second.GetValue<bool>();
@@ -448,6 +461,7 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 	}
 	// Batteries-included serve options (all ON / server-optimal by default).
 	QuackapiServeOptions opts = bind_data.limits;
+	CheckQuackapiAdminOptions(*context.db, opts.admin);
 	opts.static_dir = bind_data.static_dir;
 	opts.cors_origins = bind_data.cors_origins;
 	opts.memory_limit = bind_data.memory_limit;
@@ -1170,6 +1184,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "restore", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "reuse_port", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "trusted_proxies", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "admin_auth", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "admin_claim", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "cancel_on_disconnect", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "handler_cache", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "docs", LogicalType::BOOLEAN);

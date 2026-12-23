@@ -1,0 +1,42 @@
+# name: test/sql/quackapi_admin.test
+# description: quackapi_serve opens the admin page only when it is told who the administrators are
+# group: [sql]
+
+require quackapi
+
+# Requests are in test/python/test_admin_page.py.
+
+statement error
+SELECT * FROM quackapi_serve(29375, admin_auth := 'admins');
+----
+which does not exist
+
+statement error
+SELECT * FROM quackapi_serve(29375, admin_auth := '');
+----
+admin_auth must not be empty
+
+statement error
+SELECT * FROM quackapi_serve(29375, admin_claim := 'role=admin');
+----
+admin_claim needs admin_auth
+
+statement ok
+CREATE AUTH members AS JWT ( SECRET 'a-secret-for-this-test' );
+
+# Everyone who can sign in has a token.
+statement error
+SELECT * FROM quackapi_serve(29375, admin_auth := 'members');
+----
+everyone with a token would be an administrator
+
+statement error
+SELECT * FROM quackapi_serve(29375, admin_auth := 'members', admin_claim := 'admin');
+----
+admin_claim must look like
+
+# None of these started a server.
+query I
+SELECT count(*) FROM quackapi_servers();
+----
+0

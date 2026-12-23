@@ -34,6 +34,8 @@ set(EXTENSION_SOURCES
     src/quackapi_extension.cpp
     src/quackapi_answer.cpp
     src/quackapi_registry.cpp
+    src/quackapi_admin.cpp
+    src/quackapi_admin_page.cpp
     src/quackapi_saved.cpp
     src/quackapi_server.cpp
     src/quackapi_connection_pool.cpp

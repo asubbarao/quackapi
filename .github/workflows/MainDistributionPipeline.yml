@@ -138,6 +138,9 @@ jobs:
       - name: Verify running requests, cancellation and server load
         run: python3 test/python/test_live_requests.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify who the admin page lets in
+        run: python3 test/python/test_admin_page.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify the README and example commands
         run: python3 test/python/test_examples.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
@@ -176,6 +179,9 @@ jobs:
         run: |
           uv run --with duckdb==2.0.0 python -c "import duckdb; con = duckdb.connect(); con.execute('INSTALL httpfs'); con.close()"
           uv run --with duckdb==2.0.0 python test/python/test_http_pool_shutdown.py build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify the admin page in Chrome
+        run: uv run --with playwright==1.56.0 python test/python/test_admin_page_browser.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Ask the same shop in FastAPI and in Quackapi the same questions
         run: >

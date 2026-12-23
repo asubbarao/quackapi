@@ -3237,7 +3237,8 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		if (req.path == "/openapi.json" || req.path == "/docs" || req.path == "/docs/" || req.path == "/redoc" ||
 		    req.path == "/redoc/" || req.path == "/graphql" || req.path == "/graphql/schema" ||
 		    req.path == "/graphql/schema/" ||
-		    (options.health_routes && (req.path == "/health" || req.path == "/healthz"))) {
+		    (options.health_routes && (req.path == "/health" || req.path == "/healthz")) ||
+		    (!options.admin.auth.empty() && IsQuackapiAdminPath(req.path))) {
 			HandleRequest(req, res);
 			return Response::Handled;
 		}
@@ -4479,7 +4480,10 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		if (!request_id.empty()) {
 			res.set_header("X-Request-ID", request_id);
 		}
-		ApplyCorsHeaders(req, res);
+		// Other sites may read the API's answers, never the admin page's.
+		if (options.admin.auth.empty() || !IsQuackapiAdminPath(req.path)) {
+			ApplyCorsHeaders(req, res);
+		}
 		// RFC 9110 §15.3.5/§15.3.6: 204/304 responses MUST NOT carry a body.
 		// Routes with STATUS 204 serialize one anyway ("[]" / an empty Arrow
 		// stream) before reaching here; drop it and the Content-Type so the
@@ -4555,6 +4559,14 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 	auto finish = [&run]() {
 		run.finish_step(run.finish_argument);
 	};
+
+	if (!options.admin.auth.empty() && IsQuackapiAdminPath(req.path)) {
+		route_name = "admin page";
+		route_path = "/quackapi/admin";
+		AnswerQuackapiAdmin(*db, options.admin, req, res);
+		finish();
+		return true;
+	}
 
 	// Built-in health routes (also registered in quackapi_routes() for listing).
 	// Liveness: process accepting HTTP. Readiness: DB handle + version + uptime.
