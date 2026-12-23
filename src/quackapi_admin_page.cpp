@@ -53,8 +53,6 @@ section { padding: 36px 0 0 }
 .pool i, .key i { box-shadow: inset 0 0 0 1px var(--other) }
 .pool i.busy, .key i.busy { background: var(--other) }
 .pool i.query, .key i.query { background: var(--busy); box-shadow: none }
-.pool i.streaming, .key i.streaming { box-shadow: inset 0 0 0 1px var(--busy);
-  background: repeating-linear-gradient(45deg, var(--busy) 0 3px, transparent 3px 6px) }
 .key { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: .875rem; color: var(--quiet) }
 .key i { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px }
 .facts { display: flex; flex-wrap: wrap; gap: 4px 24px; font-size: .875rem; margin-top: 10px }
@@ -315,26 +313,25 @@ const drawServers = () => {
     if (!block) {
       block = { title: make('h2'), pool: make('div', { class: 'pool', role: 'img' }), facts: make('dl', { class: 'facts' }) }
       block.root = make('div', { class: 'server' }, block.title, block.pool, make('div', { class: 'key' },
-        ...[['query', 'Running SQL'], ['busy', 'Other work'], ['streaming', 'Streaming'], [null, 'Free']].map(([kind, name]) =>
+        ...[['query', 'Running SQL'], ['busy', 'Other work'], [null, 'Free']].map(([kind, name]) =>
           make('span', null, make('i', { class: kind }), name))), block.facts)
       serverBlocks.set(server.port, block)
       box.append(block.root)
     }
     put(block.title, server.busy + ' of ' + server.workers + ' workers busy' + (several() ? ' on port ' + server.port : ''))
-    const running = list(data.running).filter(request => request.port === server.port)
-    const cells = Math.min(server.workers, 256)
+    const running = list(data.running).filter(request => request.port === server.port && request.stage !== 'streaming')
+    const cells = Math.min(Math.max(server.workers, server.busy), 256)
     while (block.pool.childElementCount < cells) block.pool.append(make('i'))
     while (block.pool.childElementCount > cells) block.pool.lastChild.remove()
     // The worker answering this page is counted as busy but is not among the running requests.
     ;[...block.pool.children].forEach((worker, i) => {
       const request = running[i]
-      worker.className = i >= server.busy ? '' : !request ? 'busy' : request.stage === 'query' ? 'busy query'
-        : request.stage === 'streaming' ? 'busy streaming' : 'busy'
+      worker.className = i >= server.busy ? '' : !request ? 'busy' : request.stage === 'query' ? 'busy query' : 'busy'
       worker.title = request ? method(request) + ' ' + request.path + ', ' + time(request.age_ms) : ''
     })
     block.pool.setAttribute('aria-label', server.busy + ' of ' + server.workers + ' workers busy')
     const facts = [['Address', server.url], ['Waiting for a worker', server.waiting], ['Open connections', server.connections],
-      ['Streams', server.streams], ['Turned away', server.rejected]].filter(([, value]) => value !== null)
+      ['Open streams', server.streams], ['Turned away', server.rejected]].filter(([, value]) => value !== null)
     block.facts.replaceChildren(...facts.map(([name, value]) => make('div', null, make('dt', null, name),
       make('dd', name === 'Waiting for a worker' && value > 0 || name === 'Turned away' && value > 0 ? { class: 'error' } : null,
         typeof value === 'number' ? number(value) : value))))

@@ -10,6 +10,7 @@
 
 #include "quackapi_admin.hpp"
 #include "quackapi_live.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
@@ -17,6 +18,7 @@
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_openapi.hpp"
 #include "quackapi_util.hpp"
 
 namespace quackapi_httplib {
@@ -36,6 +38,9 @@ class Connection;
 class DatabaseInstance;
 class QuackapiQueryDeadline;
 class Value;
+struct QuackapiAuthResult;
+struct QuackapiStream;
+struct QuackapiStreamAccess;
 bool QuackapiInRequest();
 void QuackapiLogSqlSubmission(Connection &con, const string &sql, timestamp_t started_at, double duration,
                               const string &origin, bool success, const string &error);
@@ -47,6 +52,7 @@ static constexpr int64_t QUACKAPI_MAX_PAYLOAD_MAX_LENGTH = 1024ll * 1024ll * 102
 //! Default HTTP worker thread-pool size (httplib TaskQueue).
 static constexpr size_t QUACKAPI_DEFAULT_WORKER_THREADS = 32;
 static constexpr int32_t QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS = 10000;
+static constexpr size_t QUACKAPI_MAX_WORKER_THREADS = 128;
 //! Default keep-alive max requests per connection.
 static constexpr size_t QUACKAPI_DEFAULT_KEEP_ALIVE_MAX = 10000;
 //! Default keep-alive idle timeout (seconds).
@@ -85,6 +91,9 @@ struct QuackapiServeOptions {
 	bool cancel_on_disconnect = false;
 	//! Remember each handler's parameters so a repeat request plans its SQL once instead of twice.
 	bool handler_cache = true;
+	//! Serve /docs, /redoc and /openapi.json.
+	bool docs = true;
+	QuackapiApiInfo api_info;
 
 	// --- Batteries: logging (ON by default) ---
 	//! Access log + server log verbosity. Default INFO.
@@ -116,8 +125,11 @@ struct QuackapiServeOptions {
 	bool health_routes = true;
 
 	// --- Batteries: transport (overridable; sensible server defaults) ---
-	//! httplib worker threads (max concurrent handlers). Default 32.
-	int32_t worker_threads = static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
+	//! Requests answered at the same time. 0: QUACKAPI_DEFAULT_WORKER_THREADS, and up to QUACKAPI_MAX_WORKER_THREADS
+	//! while slow ones hold those up. A number is exact.
+	int32_t worker_threads = 0;
+	//! Open SSE streams, WebSockets and streamed answers, each on its own thread besides the workers.
+	int32_t max_streams = 1000;
 	//! Keep-alive max requests per connection. Default 10000.
 	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	//! Keep-alive idle timeout seconds. Default 10.
@@ -283,7 +295,7 @@ struct QuackapiServerLoad {
 	int64_t open_connections = -1;
 	int64_t waiting_requests = -1;
 	int64_t rejected_connections = -1;
-	//! Open SSE streams and WebSocket sessions, each of which holds a worker.
+	//! Open SSE streams, WebSocket sessions and streamed answers.
 	int64_t streaming_sessions = 0;
 };
 
@@ -362,13 +374,24 @@ private:
 	bool PrepareRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool BindRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool ExecuteRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	void StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
+	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	//! Before a WebSocket upgrade: match a WS stream, check policy/Origin and bind
 	//! its parameters. Returns true after answering 4xx over HTTP instead.
 	bool RejectWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	//! After the upgrade: run the stream's SELECT and send each row as a text frame.
 	void HandleWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::ws::WebSocket &ws);
 	bool OriginAllowed(const quackapi_httplib::Request &req) const;
+	bool OriginNamed(const quackapi_httplib::Request &req) const;
+	//! Every credential check of the server goes through here.
+	QuackapiAuthResult Authenticate(DatabaseInstance &db, const string &require_auth,
+	                                const quackapi_httplib::Request &req,
+	                                const case_insensitive_map_t<string> &headers) const;
+	bool OpenStream(DatabaseInstance &db, const QuackapiStream &stream, const quackapi_httplib::Request &req,
+	                const string &request_id, QuackapiStreamAccess &access, quackapi_httplib::Response &res) const;
+	void CloseStream(DatabaseInstance &db, QuackapiStreamAccess &access, int status) const;
 	void ApplyCorsHeaders(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	string NextRequestId(DatabaseInstance &db);
 	//! Hand one finished request to the log sinks and the request ring.
@@ -389,8 +412,8 @@ private:
 	unique_ptr<quackapi_httplib::Server> server;
 	std::vector<std::thread> listen_threads;
 	std::atomic<bool> is_running {false};
-	std::atomic<idx_t> websocket_sessions {0};
-	idx_t websocket_session_limit = 1;
+	std::atomic<idx_t> open_streams {0};
+	idx_t stream_limit = 1;
 	unique_ptr<QuackapiRequestRing> request_ring;
 	QuackapiLive live;
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;

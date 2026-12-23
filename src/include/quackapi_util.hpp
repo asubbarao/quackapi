@@ -61,6 +61,9 @@ private:
 	idx_t row_payload_bytes = 0;
 };
 
+//! group prefix + path, once at CREATE time. Rejects a path that already has the prefix (quackapi_ddl.cpp).
+string QuackapiJoinGroupPrefix(const string &prefix, const string &path);
+
 //===--------------------------------------------------------------------===//
 // DDL from the 2.0 token view
 //
@@ -121,6 +124,10 @@ inline TableFunction WithoutPositionalArguments(TableFunction fn) {
 }
 
 //! DuckDB 2.0 reports an exception from a scalar that is not marked fallible as an INTERNAL error.
+//! Reads one segment of a route's path. True for a capture: :name, {name}, or {name:path}, whose `rest` is set
+//! because it takes the rest of the path, slashes included.
+bool QuackapiPathCapture(const string &segment, string &name, bool &rest);
+
 inline void RegisterFallible(ExtensionLoader &loader, ScalarFunction function) {
 	function.SetFallible();
 	loader.RegisterFunction(std::move(function));

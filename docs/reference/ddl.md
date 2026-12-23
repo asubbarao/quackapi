@@ -18,11 +18,13 @@ CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
   [EMPTY STATUS <n> [BODY '<json>']]
   [TIMEOUT <n>|'30s'|'5m'|'1h']
   [GROUP <group> | IN GROUP <group>]
+  [MCP TOOL '<description>']
   [BODY SCHEMA '<json-schema>']
   [BODY TYPE '<duckdb-json-structure>']
+  [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', …)] [DEPRECATED]
   [PARAM <name> [<type>] [HEADER|COOKIE|QUERY [wire-name]]
-         [DEFAULT <lit>] [GE|GT|LE|LT <n>] [MIN_LENGTH|MAX_LENGTH <n>] …]
-  [WITH (timeout_sec [=|:=] <n>|'30s')]
+         [DEFAULT <lit>] [GE|GT|LE|LT <n>] [MIN_LENGTH|MAX_LENGTH <n>] [PATTERN '<regex>'] …]
+  [WITH (timeout_sec [=|:=] <n>|'30s', stream [=|:=] true)]
   AS <select-or-dml>;
 
 DROP ROUTE <name>;
@@ -31,7 +33,7 @@ DROP ROUTE <name>;
 | Piece | Rules |
 |-------|--------|
 | **METHOD** | `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD` |
-| **pattern** | Quoted. Must start with `/` unless the route is in a GROUP (relative join allowed). Captures: `:id` or `{id}` → `$id` |
+| **pattern** | Quoted. Must start with `/` unless the route is in a GROUP (relative join allowed). Captures: `:id` or `{id}` → `$id`, and `{rest:path}` at the end for the rest of the path. The most specific pattern wins |
 | **STATUS** | Integer 100–599. Default 200 |
 | **REQUIRE** | Auth scheme name (checked at request time) |
 | **RATE LIMIT** | Fixed-window limit; `BY ip` is the default, and `BY token` / `BY key` use the authenticated subject or credential digest. Exceeding the limit returns `429` with `Retry-After`. |
@@ -40,9 +42,12 @@ DROP ROUTE <name>;
 | **EMPTY STATUS** | When the handler returns **0 rows**, respond with this HTTP status instead of success `STATUS` + `[]`/`null`. Optional `BODY '<json>'` (default `{"detail":"Not Found"}`). Works with array or object envelope. Listed in OpenAPI responses. |
 | **TIMEOUT** / **WITH (timeout_sec)** | Per-request httplib socket read/write deadline in seconds (also `'30s'` / `'5m'` / `'1h'`, max 24h). Default omit/`0` = serve defaults (`quackapi_serve` `read_timeout_sec`/`write_timeout_sec`, usually 30). When set, the matched request extends `SocketStream` select timeouts and `SO_RCVTIMEO`/`SO_SNDTIMEO` on that connection through handler + response write. Synonyms: `TIMEOUT 180` or `WITH (timeout_sec := 180)`. |
 | **GROUP / IN GROUP** | Join group prefix + inherit auth/tags |
+| **MCP TOOL** | Offer the route to AI assistants at `POST /mcp`. The description is required. See [routes as tools](../guide/mcp-tools.md) |
 | **BODY SCHEMA** | Quoted JSON Schema string; the `json_schema` extension is loaded when the route is created (from [Query.Farm's repository](../guide/install.md#extensions-that-quackapi-can-use)); may appear before or after PARAM |
 | **BODY TYPE** | Quoted DuckDB `json_transform` structure; native typed body validation; may appear before or after PARAM |
-| **PARAM** | Zero or more. Types: INTEGER/INT, BIGINT, SMALLINT, TINYINT, HUGEINT, UBIGINT, UINTEGER, USMALLINT, UTINYINT, DECIMAL/NUMERIC (without a precision: `DECIMAL(10,2)` is refused), VARCHAR/TEXT/STRING, BOOLEAN/BOOL, DOUBLE, FLOAT/REAL, VARIANT. JSON body VARIANT values preserve their JSON value kinds; text-wire values remain strings. Native default literal types are retained. Numeric/length constraints require matching value kinds. |
+| **PARAM** | Zero or more. Any DuckDB type, also `DECIMAL(10,2)`, an `ENUM` by name, `VARCHAR[]` (repeated query or form values) and `STRUCT(…)` (JSON bodies). `PATTERN` is an RE2 regular expression. JSON body VARIANT values preserve their JSON value kinds; text-wire values remain strings. Native default literal types are retained. Numeric/length constraints require matching value kinds. |
+| **SUMMARY**, **DESCRIPTION**, **TAGS**, **DEPRECATED** | Shown in [the API description](../guide/openapi.md#describe-a-route) |
+| **WITH (stream)** | `stream := true` sends `FORMAT csv` or `ndjson` [while the query runs](../guide/response-formats.md#large-csv-and-ndjson-answers-sent-as-they-are-made), at any size |
 | **AS** | Any SQL returning a result; validated at CREATE time |
 
 **Example:**
@@ -79,7 +84,7 @@ CREATE ROUTE chrome_exhaust POST '/chrome/exhaust'
 -- equivalent: … TIMEOUT 180 AS SELECT …
 ```
 
-**Response control columns:** `html`, `text`, `location`, `set_cookie` / `set-cookie` — see [headers guide](../guide/headers-cookies-redirects.md).
+**Response control columns:** `html`, `text`, `location`, `set_cookie` / `set-cookie`, `response_status`, `response_headers` — see [headers guide](../guide/headers-cookies-redirects.md).
 
 ---
 
@@ -88,9 +93,17 @@ CREATE ROUTE chrome_exhaust POST '/chrome/exhaust'
 ```sql
 CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER '<header-name>' ) ];
 
+-- tokens signed with a shared secret
 CREATE [OR REPLACE] AUTH <name> AS JWT (
-  SECRET '<secret>'
-  [, ALGORITHM HS256]
+  SECRET '<secret>' [, ALGORITHM HS256]
+  [, ISSUER '<iss>'] [, AUDIENCE '<aud>'] [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>]
+);
+
+-- tokens signed by an identity provider
+CREATE [OR REPLACE] AUTH <name> AS JWT (
+  JWKS '<https address>', ALGORITHM RS256 | ES256, ISSUER '<iss>', AUDIENCE '<aud>'
+  [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>] [, REFRESH <seconds>]
+  [, SCOPE '<scopes>']
 );
 
 DROP AUTH <name>;
@@ -99,7 +112,34 @@ DROP AUTH <name>;
 | Kind | Default header | Notes |
 |------|----------------|-------|
 | `API_KEY` | `X-API-Key` | Keys added via `quackapi_add_api_key` (SHA-256 stored) |
-| `JWT` | `Authorization` (Bearer) | **HS256 only** |
+| `JWT` with `SECRET` | `Authorization` (Bearer) | HS256. `quackapi_sign_token` signs for it |
+| `JWT` with `JWKS` | `Authorization` (Bearer) | RS256 or ES256, one per scheme. Keys are fetched from the address and cached |
+
+| JWT option | Meaning |
+|---|---|
+| `ISSUER`, `AUDIENCE` | `iss` must equal the first, `aud` must be or contain the second. Required with `JWKS` |
+| `AUDIENCE_CLAIM` | Check this claim in place of `aud` (Cognito access tokens: `client_id`) |
+| `COOKIE` | Read the token from this cookie when there is no bearer token. Writes and WebSockets then need a known `Origin` |
+| `LEEWAY` | Clock difference allowed on `exp` and `nbf`, 0 to 300 seconds, default 0 |
+| `REFRESH` | Fetch the keys again after this many seconds, 1 to 86400, default 600 |
+| `SCOPE` | With `JWKS`: scopes that [AI assistants](../guide/mcp-tools.md#signing-in-with-oauth) ask the provider for. Not checked on tokens |
+
+See the [auth guide](../guide/auth.md).
+
+### CREATE LOGIN
+
+```text
+CREATE [OR REPLACE] LOGIN <name> AT '<path>' (
+  ISSUER '<iss>', CLIENT_ID '<id>' [, CLIENT_SECRET '<secret>'],
+  CALLBACK '<full address>', SESSION <auth>
+  [, SCOPE '<scopes>'] [, CLAIMS '<a, b>'] [, RETURN_TO '<path>'] [, EXPIRES <seconds>] [, ALGORITHM RS256 | ES256]
+);
+DROP LOGIN <name>;
+```
+
+Signs browsers in with an OpenID Connect provider. Adds the routes `<name>_login` at `AT` and `<name>_callback` at the
+path of `CALLBACK`. `SESSION` names a `JWT` scheme with a `SECRET` and a `COOKIE`. See
+[Signing in from a browser](../guide/auth.md#signing-in-from-a-browser).
 
 **Example:**
 
@@ -142,15 +182,15 @@ CREATE ROUTE items_list GET '/items' GROUP v1 AS SELECT 1 AS id;
 
 ## 4. CREATE API FOR TABLE
 
-The generated list endpoint orders by the configured key and accepts `limit`
-(default 100, maximum 1000) and `offset` (default 0). Use a unique key for
-stable pagination. This bounds generated list responses; existing clients that
-need more than 100 rows must request subsequent pages.
-
 ```sql
 CREATE [OR REPLACE] API FOR TABLE <table>
   [AT '<base_path>']
-  [KEY '<column>'];
+  [KEY '<column>']
+  [WRITABLE [(CREATE | REPLACE | UPDATE | DELETE [, ...])]]
+  [REQUIRE <auth>]
+  [[IN] GROUP <group>];
+
+DROP API FOR TABLE <table>;
 ```
 
 | Clause | Default | Constraint |
@@ -158,19 +198,34 @@ CREATE [OR REPLACE] API FOR TABLE <table>
 | table | — | Bare id or `"quoted""ident"` |
 | `AT` | `'/<table>'` | Quoted path starting with `/` |
 | `KEY` | `'id'` | Bare identifier → path param |
+| `WRITABLE` | read-only | Needs a table, and a `KEY` that is the primary key or has its own unique index. Without a list, all four |
+| `REQUIRE` | the group's auth, or none | An existing `CREATE AUTH`; protects every generated route |
+| `GROUP` | none | An existing `CREATE GROUP`; adds its prefix, auth and tags |
 
-Expands to:
+The clauses after the table may come in any order.
 
-- `GET <base>` → `SELECT * FROM <table> ORDER BY <key> LIMIT $limit OFFSET $offset`
-- `GET <base>/:<key>` → `SELECT * FROM <table> WHERE <key> = $<key>`
+| Route | Name | Made when |
+|-------|------|-----------|
+| `GET <base>` | `<table>_list` | always |
+| `GET <base>/:<key>` | `<table>_get` | always |
+| `POST <base>` → 201 | `<table>_create` | `WRITABLE`, or `CREATE` listed |
+| `PUT <base>/:<key>` | `<table>_replace` | `WRITABLE`, or `REPLACE` listed |
+| `PATCH <base>/:<key>` | `<table>_update` | `WRITABLE`, or `UPDATE` listed |
+| `DELETE <base>/:<key>` → 204 | `<table>_delete` | `WRITABLE`, or `DELETE` listed |
 
-Read-only. Generated names: `<table>_list`, `<table>_get`.
+The list route takes `limit` (default 100, maximum 1000), `offset`, `after`,
+`sort` and a filter for each column. Any other query parameter answers 422.
+
+`OR REPLACE` also removes the generated routes that the new statement does not
+ask for. `DROP API FOR TABLE` removes them all.
 
 **Example:**
 
 ```sql
-CREATE API FOR TABLE documents AT '/api/documents' KEY 'doc_id';
+CREATE API FOR TABLE documents AT '/api/documents' KEY 'doc_id' WRITABLE REQUIRE keys;
 ```
+
+Filters, request bodies, errors and policies: [table API guide](../guide/table-api.md).
 
 ---
 
@@ -267,6 +322,7 @@ CREATE QUEUE emails WITH (max_attempts=5, visibility_timeout='30s');
 
 ```sql
 CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
+  [REQUIRE <auth>] [GROUP <group> | IN GROUP <group>]
   [WITH (interval='1s'|2|'250ms')]
   AS <select>;
 
@@ -278,6 +334,8 @@ DROP STREAM <name>;
 | Method | **GET** (Server-Sent Events) or **WS** (WebSocket; `WEBSOCKET` is an alias). `WSS` is rejected: TLS is the client's scheme, not a different stream |
 | Path | Must start with `/` |
 | interval | Polling period for long-lived streams |
+| REQUIRE | Auth scheme checked before the stream opens; without it (or a group's) the stream is public |
+| GROUP | Join the group's prefix, auth and middleware |
 | `$message` (WS) | A WS SELECT that uses it runs once per client message; without it the rows are pushed |
 
 **Example:**
@@ -356,7 +414,7 @@ DROP MIDDLEWARE <name>;
 ```
 
 `BEFORE` runs after route matching and authentication and before an ordinary
-route handler. `AFTER` runs after the handler. Middleware returns an `allow`
+route handler or a stream. `AFTER` runs after the handler, or when the stream ends. Middleware returns an `allow`
 boolean plus optional `status`, `body`, `header_name`, and `header_value`
 control columns. See [SQL middleware](../MIDDLEWARE.md) for limits and the
 execution paths that are intentionally separate.
@@ -367,7 +425,7 @@ execution paths that are intentionally separate.
 
 | Object | Survives process restart? |
 |--------|---------------------------|
-| Routes, auth, groups, queues (options), streams, policies | **No** — re-run DDL after reopen (instance registry) |
+| Routes, auth, groups, queues (options), streams, policies, middleware, GraphQL | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
 | `quackapi_jobs` rows | **Yes** — normal table in your `.db` file |
 | Table data | **Yes** |
 

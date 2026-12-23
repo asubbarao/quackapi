@@ -5,6 +5,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 
+#include "quackapi_saved.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -85,7 +86,9 @@ private:
 		if (bind_data.finished) {
 			return;
 		}
-		output.data[0].SetValue(0, Value(bind_data.statement.Apply(context)));
+		auto message = bind_data.statement.Apply(context);
+		QuackapiKeepSaved(context);
+		output.data[0].SetValue(0, Value(message));
 		output.SetChildCardinality(1);
 		bind_data.finished = true;
 	}

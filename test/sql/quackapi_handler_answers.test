@@ -1,0 +1,186 @@
+# name: test/sql/quackapi_handler_answers.test
+# description: quackapi_error(), broken constraints, response_status and response_headers
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE owners(id INTEGER PRIMARY KEY);
+
+statement ok
+CREATE TABLE pets(id INTEGER PRIMARY KEY, name VARCHAR NOT NULL UNIQUE, age INTEGER CHECK (age >= 0), owner INTEGER REFERENCES owners(id));
+
+statement ok
+INSERT INTO owners VALUES (1);
+
+statement ok
+INSERT INTO pets VALUES (1, 'Rex', 3, 1);
+
+# quackapi_error: the handler picks the status and the detail at run time.
+statement ok
+CREATE ROUTE pet GET '/pets/:id' ENVELOPE object AS
+SELECT name FROM pets WHERE id = $id::INTEGER
+UNION ALL
+SELECT quackapi_error(404, 'No pet ' || $id) WHERE NOT EXISTS (FROM pets WHERE id = $id::INTEGER);
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets/1');
+----
+200	{"name":"Rex"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets/9');
+----
+404	{"detail":"No pet 9"}
+
+# In a CASE, next to any type, with a structured detail and headers.
+statement ok
+CREATE ROUTE teapot GET '/teapot/:n' AS
+SELECT CASE WHEN $n::INTEGER > 1 THEN quackapi_error(418, {'code': 'short', 'n': $n::INTEGER}, MAP {'X-Pot': 'stout', 'Retry-After': '5'}) ELSE $n::INTEGER END AS n;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/teapot/1');
+----
+200	[{"n":1}]
+
+query IIII
+SELECT status, decode(body), headers['X-Pot'], headers['Retry-After'] FROM quackapi_request('GET', '/teapot/2');
+----
+418	{"detail":{"code":"short","n":2}}	stout	5
+
+# Only errors can be raised, and only with headers that are safe to send.
+statement error
+SELECT quackapi_error(200, 'fine');
+----
+from 400 to 599
+
+statement error
+SELECT quackapi_error(400, 'x', {'Content-Length': '5'});
+----
+cannot set the response header
+
+statement error
+SELECT quackapi_error(404, 'gone');
+----
+HTTP 404: gone
+
+# A client's text cannot pass for a chosen status.
+statement ok
+CREATE ROUTE plain_error GET '/plain-error' AS SELECT error($q) AS x;
+
+query I
+SELECT status FROM quackapi_request('GET', '/plain-error?q=quackapi_status%20404');
+----
+422
+
+# Broken constraints say what the client did wrong, without any code in the handler.
+statement ok
+CREATE ROUTE add_pet POST '/pets' STATUS 201 ENVELOPE object AS
+INSERT INTO pets VALUES ($id::INTEGER, $name, $age::INTEGER, $owner::INTEGER) RETURNING id;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pets', '{"id":2,"name":"Tom","age":1,"owner":1}');
+----
+201	{"id":2}
+
+query II
+SELECT status, contains(decode(body), 'uplicate key') FROM quackapi_request('POST', '/pets', '{"id":2,"name":"Kit","age":1,"owner":1}');
+----
+409	true
+
+query I
+SELECT status FROM quackapi_request('POST', '/pets', '{"id":3,"name":"Tom","age":1,"owner":1}');
+----
+409
+
+query I
+SELECT status FROM quackapi_request('POST', '/pets', '{"id":3,"name":"Kit","age":1,"owner":7}');
+----
+409
+
+query II
+SELECT status, decode(body)->'$.detail[0].loc' FROM quackapi_request('POST', '/pets', '{"id":3,"name":"Kit","age":-1,"owner":1}');
+----
+422	["body"]
+
+statement ok
+CREATE ROUTE unnamed_pet POST '/unnamed-pets' AS INSERT INTO pets(id) VALUES ($id::INTEGER) RETURNING id;
+
+query III
+SELECT status, decode(body)->'$.detail[0].loc', decode(body)->>'$.detail[0].type' FROM quackapi_request('POST', '/unnamed-pets', '{"id":4}');
+----
+422	["body","name"]	not_null
+
+query I
+SELECT count(*) FROM pets;
+----
+2
+
+# response_status and response_headers shape the answer and stay out of the body.
+statement ok
+CREATE ROUTE put_owner PUT '/owners/:id' AS
+SELECT $id::INTEGER AS id,
+       CASE WHEN EXISTS (FROM owners WHERE id = $id::INTEGER) THEN 200 ELSE 201 END AS response_status,
+       {'X-Owner': $id, 'X-Absent': NULL} AS response_headers;
+
+query IIIII
+SELECT status, decode(body), headers['X-Owner'], headers['X-Absent'], headers['Content-Type'] FROM quackapi_request('PUT', '/owners/1');
+----
+200	[{"id":1}]	1	NULL	application/json
+
+query I
+SELECT status FROM quackapi_request('PUT', '/owners/2');
+----
+201
+
+# Any content type, from a text column.
+statement ok
+CREATE ROUTE feed GET '/feed.xml' AS
+SELECT '<feed/>' AS text, MAP {'Content-Type': 'application/xml'} AS response_headers;
+
+query II
+SELECT decode(body), headers['Content-Type'] FROM quackapi_request('GET', '/feed.xml');
+----
+<feed/>	application/xml
+
+statement ok
+CREATE ROUTE no_body DELETE '/owners/:id' AS SELECT 204 AS response_status;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('DELETE', '/owners/1');
+----
+204	(empty)
+
+statement ok
+CREATE ROUTE bad_status GET '/bad-status' AS SELECT 1 AS x, 999 AS response_status;
+
+query I
+SELECT status FROM quackapi_request('GET', '/bad-status');
+----
+500
+
+# A line break in a header would let the value write headers or a body of its own.
+statement ok
+CREATE ROUTE split GET '/split' AS SELECT 1 AS x, {'X-Echo': $v} AS response_headers;
+
+query I
+SELECT status FROM quackapi_request('GET', '/split?v=a%0d%0aX-Evil:%201');
+----
+500
+
+# A middleware that runs before the route can refuse the request the same way.
+statement ok
+CREATE MIDDLEWARE only_json BEFORE AS
+SELECT true AS allow WHERE $path <> '/feed.xml' OR quackapi_error(406, 'No feeds today') IS NULL;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/feed.xml');
+----
+406	{"detail":"No feeds today"}
+
+query I
+SELECT status FROM quackapi_request('GET', '/pets/1');
+----
+200

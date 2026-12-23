@@ -18,6 +18,11 @@
 
 #include "quackapi_handler_cache.hpp"
 #include "quackapi_server.hpp"
+#include "quackapi_table_routes.hpp"
+
+namespace duckdb_re2 {
+class Regex;
+} // namespace duckdb_re2
 
 namespace duckdb {
 
@@ -27,7 +32,16 @@ class DatabaseInstance;
 enum class QuackapiAuthKind : uint8_t {
 	API_KEY = 0,
 	JWT_HS256 = 1,
+	//! Signed by an identity provider; verified with the public keys at a JWKS address.
+	JWT_RS256 = 2,
+	JWT_ES256 = 3,
 };
+
+inline bool QuackapiAuthIsJwt(QuackapiAuthKind kind) {
+	return kind != QuackapiAuthKind::API_KEY;
+}
+//! "API_KEY", "JWT_HS256", "JWT_RS256" or "JWT_ES256".
+const char *QuackapiAuthKindName(QuackapiAuthKind kind);
 
 //! One registered auth scheme. Secret is never exposed via table functions.
 struct QuackapiAuth {
@@ -36,8 +50,28 @@ struct QuackapiAuth {
 	//! For API_KEY: header to read (default "X-API-Key"). Authorization: Bearer
 	//! is always accepted as a fallback for API_KEY.
 	string header = "X-API-Key";
-	//! For JWT_HS256: HMAC secret. Empty for API_KEY.
+	//! For JWT_HS256: HMAC secret. Empty for the other kinds.
 	string secret;
+	//! For JWT_RS256 / JWT_ES256: address of the provider's JSON Web Key Set.
+	string jwks_url;
+	//! JWT: required `iss` and required member of `audience_claim`. Empty = not checked (JWT_HS256 only).
+	string issuer;
+	string audience;
+	string audience_claim = "aud";
+	//! JWT: cookie to read the token from when there is no Authorization header. Empty = none.
+	string cookie;
+	//! JWT: clock difference accepted on exp and nbf.
+	int64_t leeway_seconds = 0;
+	//! JWKS: how old fetched keys get before they are fetched again.
+	int64_t refresh_seconds = 600;
+	//! JWKS: scopes an AI assistant asks the provider for when it signs its user in. Not checked on tokens.
+	string scope;
+
+	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every token must be
+	//! refused: anyone can sign with an empty key.
+	bool NeedsSecret() const {
+		return kind == QuackapiAuthKind::JWT_HS256 && secret.empty();
+	}
 };
 
 //! One stored API key (raw key is never retained — only SHA-256 hash).
@@ -82,6 +116,20 @@ struct QuackapiParamSpec {
 	idx_t min_length = 0;
 	bool has_max_length = false;
 	idx_t max_length = 0;
+	//! PATTERN: a regular expression the text must match somewhere, like Pydantic's.
+	string pattern;
+	//! Set from type_name and pattern when the route is created.
+	LogicalType type;
+	shared_ptr<duckdb_re2::Regex> regex;
+};
+
+//! What the API docs say about a route beyond its SQL.
+struct QuackapiRouteDocs {
+	string summary;
+	string description;
+	//! Comma-separated.
+	string tags;
+	bool deprecated = false;
 };
 
 //! One durable job queue registered via CREATE QUEUE.
@@ -153,8 +201,10 @@ struct QuackapiRoute {
 	bool body_blob = false;
 	//! Group this route joined (empty if none). Pattern/auth already expanded.
 	string group_name;
-	//! OpenAPI tags CSV (from group inheritance or future per-route tags).
-	string tags;
+	//! Its tags fall back to the group's.
+	QuackapiRouteDocs docs;
+	//! Send rows as they are produced instead of collecting the answer first. FORMAT csv or ndjson only.
+	bool stream = false;
 	//! Optional per-route request-body ceiling in bytes. Zero inherits the 8 MiB default.
 	int64_t max_request_bytes = 0;
 	//! RATE LIMIT <n> PER <seconds> [BY ip|token|key]. n==0 disables.
@@ -181,6 +231,11 @@ struct QuackapiRoute {
 	//! Optional six-field cron expression (seconds first), owned by cronjob.
 	//! Empty means this route is not scheduled.
 	string schedule;
+	//! Set for a route made by CREATE API FOR TABLE, whose SQL is written per request. `handler_sql` is then what it
+	//! runs for a plain request, and what quackapi_routes() shows.
+	shared_ptr<const QuackapiTableApi> table_api;
+	//! MCP TOOL '<description>': offer this route to AI assistants at /mcp. Empty means it is not offered.
+	string mcp_description;
 };
 
 //! Row-access policy: predicate over table columns + $claims_* (JWT/auth claims).
@@ -236,6 +291,10 @@ struct QuackapiStream {
 	//! 0 = run SELECT once and close the stream. >0 = re-run after each empty/full cycle.
 	int64_t interval_ms = 0;
 	QuackapiStreamTransport transport = QuackapiStreamTransport::SSE;
+	//! Auth scheme checked before the stream opens (REQUIRE, or the group's). Empty = public.
+	string require_auth;
+	//! Group whose prefix and auth this stream took; its middleware runs too.
+	string group_name;
 };
 
 //! Per-database quackapi state: the route registry, auth registry, and running servers.
@@ -267,6 +326,10 @@ public:
 	//! CREATE [OR REPLACE] ROUTE. Throws on duplicate name unless or_replace.
 	void AddRoute(const QuackapiRoute &route, bool or_replace);
 	void AddRoutes(const vector<QuackapiRoute> &new_routes, bool or_replace);
+	//! Publish the routes of one table's API at once. Replacing an API also removes the routes the new one lacks.
+	void AddTableApi(const string &table, const vector<QuackapiRoute> &new_routes, bool or_replace);
+	//! Remove the generated routes of a table and return how many there were.
+	idx_t DropTableApi(const string &table);
 	//! DROP ROUTE. Returns false if no such route.
 	bool DropRoute(const string &name);
 	vector<QuackapiRoute> SnapshotRoutes();
@@ -303,6 +366,8 @@ public:
 	//! Store a hashed API key for an API_KEY auth. Throws if auth missing / wrong kind.
 	//! Returns the subject on success.
 	string AddApiKey(const string &auth_name, const string &raw_key, const string &subject);
+	//! The same for a key that is already hashed.
+	void AddApiKeyEntry(QuackapiApiKeyEntry entry);
 	//! Snapshot of stored keys for an auth (hashes only — never raw keys).
 	vector<QuackapiApiKeyEntry> SnapshotApiKeys(const string &auth_name);
 
@@ -393,6 +458,7 @@ public:
 	vector<QuackapiGraphqlRoute> SnapshotGraphqlRoutes();
 
 private:
+	void AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes, bool or_replace);
 	void PublishRoutes();
 	void PublishStreams();
 

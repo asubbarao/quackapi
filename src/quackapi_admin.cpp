@@ -57,7 +57,7 @@ declared AS (
 	FROM quackapi_routes() SELECT name, method, pattern, require_auth, handler
 	WHERE NOT starts_with(name, '__quackapi_')
 	UNION ALL BY NAME
-	FROM quackapi_streams() SELECT name, method, pattern, handler
+	FROM quackapi_streams() SELECT name, method, pattern, require_auth, handler
 ),
 routes AS (
 	FROM declared
@@ -191,9 +191,7 @@ static bool LetIn(DatabaseInstance &db, const QuackapiAdminOptions &options, con
 	for (const auto &header : req.headers) {
 		headers.emplace(header.first, header.second);
 	}
-	QuackapiRoute guarded;
-	guarded.require_auth = options.auth;
-	const auto caller = CheckAuth(db, guarded, headers);
+	const auto caller = CheckAuth(db, options.auth, headers);
 	if (!caller.ok) {
 		if (!caller.www_authenticate.empty()) {
 			res.set_header("WWW-Authenticate", caller.www_authenticate);

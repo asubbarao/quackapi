@@ -132,9 +132,6 @@ jobs:
       - name: Verify request body limits
         run: python3 test/python/test_payload_limits.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
-      - name: Verify the README and example commands
-        run: python3 test/python/test_examples.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
-
       - name: Run keep-alive connection regression
         run: python3 test/python/test_keep_alive.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
@@ -143,6 +140,9 @@ jobs:
 
       - name: Verify who the admin page lets in
         run: python3 test/python/test_admin_page.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify the README and example commands
+        run: python3 test/python/test_examples.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify a port in use is reported
         run: python3 test/python/test_port_in_use.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
@@ -158,6 +158,18 @@ jobs:
       - name: Verify concurrent writes to one row
         run: python3 test/python/test_write_conflicts.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify streamed rows
+        run: python3 test/python/test_stream_rows.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify many streams and slow queries at once
+        run: python3 test/python/test_many_connections.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify definitions saved in a database file
+        run: python3 test/python/test_saved_definitions.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify MCP tools refuse web pages
+        run: python3 test/python/test_mcp_tools.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Set up uv for HTTP pool shutdown
         uses: astral-sh/setup-uv@v6
 
@@ -170,6 +182,20 @@ jobs:
 
       - name: Verify the admin page in Chrome
         run: uv run --with playwright==1.56.0 python test/python/test_admin_page_browser.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Ask the same shop in FastAPI and in Quackapi the same questions
+        run: >
+          uv run --with-requirements test/side_by_side/requirements.txt python test/side_by_side/compare.py
+          build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify identity provider tokens and stream auth
+        run: uv run --with cryptography python test/python/test_identity_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension --https
+
+      - name: Verify browser login with an identity provider
+        run: uv run --with cryptography python test/python/test_browser_login.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify that AI assistants can sign in with OAuth
+        run: uv run --with cryptography --with mcp==2.4.1 python test/python/test_mcp_sign_in.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify disconnect cancellation
         run: |

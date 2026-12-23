@@ -30,6 +30,9 @@ FROM quackapi_serve(8000, admin_auth := 'staff', admin_claim := 'role=admin');
 Only tokens with that claim and value get in. A claim that is a list, such as `groups`, needs the value in the list. With
 API keys, `admin_claim := 'sub=alice'` lets in only the keys added for `alice`.
 
+If the scheme reads a [cookie](auth.md), as it does with `CREATE LOGIN`, sign in to your app first. The page then opens
+without asking.
+
 ## What it shows
 
 It refreshes every two seconds, and covers every server of the process:
@@ -46,8 +49,9 @@ The page's own requests are left out, but they are in the access log.
 
 ## When every worker is busy
 
-Then the page has to wait for a worker too. Give administrators a second server in the same process, which has its own
-workers and still sees the first one:
+Then the page has to wait for a worker too. Unless you set `worker_threads`, that takes 128 slow requests at once. To be
+sure of getting in, give administrators a second server in the same process. It has its own workers and still sees the
+first one:
 
 ```sql
 FROM quackapi_serve(8000, host := '0.0.0.0');
@@ -60,6 +64,7 @@ The second one listens on `127.0.0.1` only, so the page is not on the network at
 
 - Without the right credential, the addresses behind the page answer 401 or 403 and show nothing. The page itself is only
   a sign-in form.
+- Tokens and keys are checked again on every request.
 - Cancelling works only from the page: a request that another site's page sends is refused, whatever `cors_origins` says.
 - The page loads nothing from other sites, runs no script but its own, cannot be put in a frame, and shows paths, SQL and
   errors as plain text.

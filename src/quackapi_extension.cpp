@@ -1,8 +1,10 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "quackapi_extension.hpp"
+#include "quackapi_answer.hpp"
 #include "quackapi_query_log.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_password.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -39,9 +41,11 @@
 #include "quackapi_listing.hpp"
 #include "quackapi_queue.hpp"
 #include "quackapi_policy.hpp"
+#include "quackapi_saved.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_stream.hpp"
+#include "quackapi_login.hpp"
 #include "quackapi_table_api.hpp"
 #include "quackapi_util.hpp"
 
@@ -140,7 +144,7 @@ struct ServeBindData : public TableFunctionData {
 	bool preserve_insertion_order = false;
 	bool preserve_insertion_order_explicit = false;
 	bool enable_http_metadata_cache = true;
-	int32_t worker_threads = static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
+	int32_t worker_threads = 0;
 	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	int32_t keep_alive_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_TIMEOUT_SEC);
 	int32_t read_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
@@ -154,6 +158,8 @@ struct ServeBindData : public TableFunctionData {
 	//! When true, hold the query open after listen_url until stop / SIGINT / SIGTERM.
 	//! Default false — serve still returns immediately (backward compatible).
 	bool block = false;
+	//! Register the definitions saved in the database file before listening.
+	bool restore = false;
 	//! First Exec emitted listen_url; second Exec blocks when block=true.
 	bool started = false;
 	bool finished = false;
@@ -224,6 +230,7 @@ static void BindResourceLimits(ClientContext &context, TableFunctionBindInput &i
 	    read("max_request_bytes", static_cast<int64_t>(QUACKAPI_PAYLOAD_MAX_LENGTH), QUACKAPI_MAX_PAYLOAD_MAX_LENGTH);
 	opts.max_pending_requests =
 	    static_cast<int32_t>(read("max_pending_requests", QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS, 100000));
+	opts.max_streams = static_cast<int32_t>(read("max_streams", 1000, 100000));
 	opts.slow_request_ms = read("slow_request_ms", 1000, 86400000);
 }
 
@@ -393,6 +400,18 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 			                            option.first);
 		}
 	}
+	auto docs_entry = input.named_parameters.find("docs");
+	if (docs_entry != input.named_parameters.end() && !docs_entry->second.IsNull()) {
+		bind_data->limits.docs = docs_entry->second.GetValue<bool>();
+	}
+	for (auto &field : {std::make_pair("api_title", &bind_data->limits.api_info.title),
+	                    std::make_pair("api_version", &bind_data->limits.api_info.version),
+	                    std::make_pair("api_description", &bind_data->limits.api_info.description)}) {
+		auto entry = input.named_parameters.find(field.first);
+		if (entry != input.named_parameters.end() && !entry->second.IsNull()) {
+			*field.second = entry->second.GetValue<string>();
+		}
+	}
 	auto cache_entry = input.named_parameters.find("handler_cache");
 	if (cache_entry != input.named_parameters.end()) {
 		if (cache_entry->second.IsNull()) {
@@ -403,6 +422,13 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	auto block_entry = input.named_parameters.find("block");
 	if (block_entry != input.named_parameters.end()) {
 		bind_data->block = block_entry->second.GetValue<bool>();
+	}
+	auto restore_entry = input.named_parameters.find("restore");
+	if (restore_entry != input.named_parameters.end()) {
+		if (restore_entry->second.IsNull()) {
+			throw InvalidInputException("restore must not be NULL");
+		}
+		bind_data->restore = restore_entry->second.GetValue<bool>();
 	}
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("listen_url");
@@ -421,6 +447,17 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		}
 		bind_data.finished = true;
 		return;
+	}
+	if (bind_data.restore) {
+		for (auto &restored : QuackapiRestoreSaved(*context.db)) {
+			if (!restored.problem.empty()) {
+				fprintf(stderr, "quackapi: restored %s \"%s\", but %s\n", restored.kind.c_str(), restored.name.c_str(),
+				        restored.problem.c_str());
+			}
+		}
+	} else if (QuackapiHasUnusedSaved(*context.db)) {
+		fprintf(stderr, "quackapi: this database file has saved definitions that are not in use. List them with "
+		                "FROM quackapi_saved(), and serve them with quackapi_serve(restore := true)\n");
 	}
 	// Batteries-included serve options (all ON / server-optimal by default).
 	QuackapiServeOptions opts = bind_data.limits;
@@ -765,7 +802,8 @@ static TableFunction RoutesFunction() {
 	     {"empty_status", LogicalType::INTEGER},
 	     {"timeout_sec", LogicalType::INTEGER},
 	     {"schedule", LogicalType::VARCHAR},
-	     {"max_request_bytes", LogicalType::BIGINT}},
+	     {"max_request_bytes", LogicalType::BIGINT},
+	     {"mcp_tool", LogicalType::VARCHAR}},
 	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotRoutes(); },
 	    [](const QuackapiRoute &route) -> vector<Value> {
 		    return {Value(route.name),
@@ -775,13 +813,14 @@ static TableFunction RoutesFunction() {
 		            Value(route.handler_sql),
 		            Value(route.require_auth),
 		            Value(route.group_name),
-		            Value(route.tags),
+		            Value(route.docs.tags),
 		            Value(route.response_format.empty() ? "json" : route.response_format),
 		            Value(route.response_envelope.empty() ? "array" : route.response_envelope),
 		            Value::INTEGER(route.empty_status),
 		            Value::INTEGER(route.timeout_sec),
 		            route.schedule.empty() ? Value() : Value(route.schedule),
-		            route.max_request_bytes > 0 ? Value::BIGINT(route.max_request_bytes) : Value()};
+		            route.max_request_bytes > 0 ? Value::BIGINT(route.max_request_bytes) : Value(),
+		            route.mcp_description.empty() ? Value() : Value(route.mcp_description)};
 	    });
 }
 
@@ -1099,6 +1138,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_PAYLOAD_MAX_LENGTH));
 	config.AddExtensionOption("quackapi_max_pending_requests", "Maximum open HTTP connections beyond one per worker",
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS));
+	config.AddExtensionOption("quackapi_max_streams", "Maximum open SSE streams, WebSockets and streamed answers",
+	                          LogicalType::BIGINT, Value::BIGINT(1000));
 	config.AddExtensionOption(
 	    "quackapi_selfdispatch_max_threads",
 	    "quackapi_selfdispatch tasks admitted to DuckDB's native scheduler at once; past it, rows run "
@@ -1140,16 +1181,22 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "http_client", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "pg_dsn", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "block", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "restore", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "reuse_port", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "trusted_proxies", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "admin_auth", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "admin_claim", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "cancel_on_disconnect", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "handler_cache", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "docs", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "api_title", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "api_version", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "api_description", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "query_timeout_ms", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_response_bytes", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_request_bytes", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_pending_requests", LogicalType::BIGINT);
+	AddNamedParameter(serve, "max_streams", LogicalType::BIGINT);
 	serve_set.AddFunction(serve);
 	serve_set.AddFunction(WithoutPositionalArguments(serve));
 	loader.RegisterFunction(serve_set);
@@ -1198,6 +1245,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterWithOptionalPort(loader, TableFunction("quackapi_telemetry_flush", {LogicalType::INTEGER},
 	                                               TelemetryFlushExec, TelemetryFlushBind));
 	loader.RegisterFunction(GetQuackapiGroupsFunction());
+	// Definitions kept in the database file: quackapi_save / _restore / _saved / _forget.
+	RegisterQuackapiSavedFunctions(loader);
 
 	// Auth inspection + API key management (secrets/hashes never exposed).
 	loader.RegisterFunction(GetQuackapiAuthsFunction());
@@ -1208,6 +1257,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// REST route auth verifier (independent of core quack RPC callbacks).
 	RegisterQuackapiVerifyAuthFunction(loader);
+	RegisterQuackapiLogin(loader);
 
 	// CREATE STREAM + quackapi_streams() (SSE and WebSocket push).
 	RegisterQuackapiStreamFunctions(loader);
@@ -1220,6 +1270,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Durable broker-less job queue (CREATE QUEUE + enqueue/dequeue/ack/nack).
 	// Backing store is the plain quackapi_jobs table; worker = compose cronjob.
 	RegisterQuackapiQueueFunctions(loader);
+	RegisterQuackapiErrorFunction(loader);
+	RegisterQuackapiPasswordFunctions(loader);
 	loader.RegisterFunction(GetQuackapiMiddlewaresFunction());
 
 	// quack_from_{fastapi,rails,express,gin}[+_models]: sitting_duck extractors
@@ -1234,6 +1286,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ExtensionCallbackManager::Get(db).Register(RouteDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(GroupDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(AuthDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(LoginDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(TableApiDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(QueueDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(MiddlewareDdlParserExtension());

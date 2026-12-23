@@ -165,6 +165,23 @@ def check_cancel(shell):
     check(request.answer()[0] == 503, "The cancelled request was not told so")
 
 
+def check_cookie(shell):
+    """A scheme with a cookie, as CREATE LOGIN uses, needs no form, and a cookie alone cannot cancel from elsewhere."""
+    shell.query(f"CREATE AUTH session AS JWT (SECRET '{SECRET}', COOKIE 'session')")
+    shell.query(
+        f"SELECT * FROM quackapi_serve({QUIET_PORT}, access_log := false, admin_auth := 'session', "
+        "admin_claim := 'sub=alice')"
+    )
+    here = f"http://127.0.0.1:{QUIET_PORT}"
+    cookie = {"Cookie": f"session={token({'sub': 'alice', 'exp': int(time.time()) + 60})}"}
+    check(call("GET", "/quackapi/admin/data", cookie, port=QUIET_PORT)[0] == 200, "The cookie did not open the page")
+    for origin, expected in [(here, 200), ("https://evil.example", 403), (None, 403)]:
+        headers = {**cookie, "Content-Type": "application/json", **({"Origin": origin} if origin else {})}
+        status, _, _ = call("POST", "/quackapi/admin/cancel", headers, '{"request_id": "none"}', port=QUIET_PORT)
+        check(status == expected, f"A cookie from {origin} got {status}")
+    shell.query(f"SELECT * FROM quackapi_stop({QUIET_PORT})")
+
+
 def check_claims(shell):
     """A second server for administrators sees the first one, and lets in only tokens with the claim."""
     now = int(time.time())
@@ -218,6 +235,7 @@ def main():
         check_numbers(shell)
         check_cancel(shell)
         check_claims(shell)
+        check_cookie(shell)
     finally:
         shell.process.kill()
     print("Passed: sign-in, claims, numbers, cancelling, and requests from other sites")

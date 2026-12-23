@@ -6,7 +6,7 @@ Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ## Server lifecycle
 
-### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, handler_cache := …)`
+### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, docs := …, api_title := …, api_version := …, api_description := …)`
 
 The former `pg_dsn` / `quackapi_pg_dsn` native adapter is removed. Nonempty
 legacy settings fail explicitly; use DuckDB's `postgres` extension and an
@@ -17,7 +17,7 @@ attached catalog instead.
 |--|--|
 | **Kind** | Table function |
 | **Args** | `port INTEGER` optional (default in implementation if omitted — prefer passing explicitly, e.g. `8000`) |
-| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `admin_auth VARCHAR` and `admin_claim VARCHAR` (default: no admin page), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
+| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`, and up to 128 while slow requests hold those up; a number you set is exact), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `restore BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `admin_auth VARCHAR` and `admin_claim VARCHAR` (default: no admin page), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `max_streams BIGINT` (default `1000`; open event streams, WebSockets and streamed answers), `docs BOOLEAN` (default `true`; `false` turns off `/docs`, `/redoc` and `/openapi.json`), `api_title VARCHAR`, `api_version VARCHAR`, `api_description VARCHAR` (what the API description says about itself), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
 | **Returns** | `listen_url VARCHAR` |
 
 ```sql
@@ -42,6 +42,9 @@ SELECT * FROM quackapi_serve(8000, block := true);
 With `block := true`, the query emits `listen_url` then waits until `quackapi_stop`
 (or SIGINT/SIGTERM / query interrupt). It returns once the requests that were running have finished; SIGTERM
 stops every server of the process. Prefer this over shell `sleep` / `lsof` keepalive loops.
+
+**`restore`:** default `false` — `true` first brings back the definitions that `quackapi_save()` keeps in the
+database file. See [Keep your API after a restart](../guide/after-a-restart.md).
 
 **`reuse_port`:** default `false` — serving a port that is already in use is an error, also when the other
 server is a `quackapi_serve` in another process. With `reuse_port := true` on every one of them, several processes
@@ -171,11 +174,11 @@ One row per server, with its load at this moment:
 
 | Column | Meaning |
 |--|--|
-| `busy_workers` | Workers serving a request now, of `worker_threads`. An open SSE stream or WebSocket holds one |
+| `busy_workers` | Workers serving a request now. More than `worker_threads` when others stand in for slow requests. Streams are not counted, except on Windows, where they hold a worker |
 | `waiting_requests` | Connections with a request that no worker has started reading. Above 0 for long means that the server needs more workers or faster handlers |
 | `open_connections` | Connections open now, idle ones included |
 | `rejected_connections` | Connections closed since the server started because `worker_threads + max_pending_requests` were open |
-| `streaming_sessions` | SSE streams and WebSockets open now |
+| `streaming_sessions` | SSE streams, WebSockets and streamed answers open now, of `max_streams` |
 
 `open_connections`, `waiting_requests` and `rejected_connections` are NULL on Windows, where a connection holds its worker.
 
@@ -245,7 +248,7 @@ addresses and SQL, and can stop their requests: put `REQUIRE <scheme>` on any ro
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes` |
+| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes`, `mcp_tool` |
 
 ```sql
 SELECT name, method, pattern FROM quackapi_routes();
@@ -257,7 +260,9 @@ SELECT name, method, pattern FROM quackapi_routes();
 
 | | |
 |--|--|
-| **Returns** | `name`, `kind`, `header` — **never** secrets or key hashes |
+| **Returns** | `name`, `kind`, `header`, `cookie`, `issuer`, `audience`, `jwks`, `keys_loaded`, `keys_error` — **never** secrets or key hashes |
+
+`keys_loaded` and `keys_error` describe the last fetch from a `JWKS` address; 0 and NULL mean no token has needed it yet.
 
 ```sql
 SELECT name, kind, header FROM quackapi_auths();
@@ -294,7 +299,7 @@ SELECT name, depth, in_flight, dead FROM quackapi_queues();
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `transport`, `interval_ms`, `handler` |
+| **Returns** | `name`, `method`, `pattern`, `transport`, `interval_ms`, `handler`, `require_auth`, `group_name` |
 
 ```sql
 SELECT name, pattern, transport, interval_ms FROM quackapi_streams();
@@ -311,6 +316,49 @@ SELECT name, pattern, transport, interval_ms FROM quackapi_streams();
 ```sql
 SELECT name, kind, bound_table FROM quackapi_policies();
 ```
+
+---
+
+## Keeping definitions in the database file
+
+Guide: [Keep your API after a restart](../guide/after-a-restart.md).
+
+### `quackapi_save(include_secrets := …, replace := …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | `include_secrets BOOLEAN` (default: the file's earlier choice, else `false`) also writes JWT secrets, as plain text; `replace BOOLEAN` (default `false`) overwrites saved definitions that this session has not restored |
+| **Returns** | `status VARCHAR` |
+
+Writes every definition to the database file. Later `CREATE`, `DROP` and `quackapi_add_api_key` calls update it.
+
+### `quackapi_restore()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `kind VARCHAR`, `name VARCHAR`, `problem VARCHAR` (NULL when nothing is wrong) |
+
+Registers all saved definitions, or none and an error. Must run before the session creates any of its own.
+
+### `quackapi_saved()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `kind VARCHAR`, `name VARCHAR`, `definition VARCHAR` (JSON, without secrets and key hashes) |
+
+Lists what the file holds without registering or running any of it.
+
+### `quackapi_forget()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `status VARCHAR` |
+
+Removes the saved definitions from the file. Those in use stay until the database closes.
 
 ---
 
@@ -340,12 +388,60 @@ Errors if scheme missing or not `API_KEY`.
 |--|--|
 | **Kind** | Scalar → struct |
 | **Args** | `scheme VARCHAR`, `auth_string VARCHAR` |
-| **Returns** | struct with at least `ok BOOLEAN`, `status INTEGER`, `claims_json VARCHAR` |
+| **Returns** | struct with at least `ok BOOLEAN`, `status INTEGER`, `claims_json VARCHAR`, and `reason VARCHAR`: why a token was refused, which HTTP clients are not told |
 
 ```sql
 SELECT (quackapi_verify_auth('site', 'k-secret')).ok;     -- true
 SELECT (quackapi_verify_auth('site', 'wrong')).status;    -- 401
 ```
+
+---
+
+### `quackapi_logins()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `name`, `path`, `issuer`, `client_id`, `callback`, `session`, `last_error` — **never** the client secret |
+
+`last_error` is why the latest failed login failed.
+
+---
+
+### `quackapi_sign_token(scheme, claims, expires_in_seconds)`
+
+| | |
+|--|--|
+| **Kind** | Scalar |
+| **Args** | `scheme VARCHAR` (a `JWT` scheme with a `SECRET`), `claims` (a JSON object), `expires_in_seconds BIGINT` |
+| **Returns** | `VARCHAR`, a signed HS256 token; NULL when an argument is NULL |
+
+Adds `iat`, `exp`, and the scheme's `ISSUER` and `AUDIENCE`; naming one of those in `claims` is an error.
+
+```sql
+SELECT quackapi_sign_token('session', {'sub': 'alice'}::JSON, 3600);
+```
+
+See [Your own sessions](../guide/auth.md#your-own-sessions).
+
+---
+
+### `quackapi_hash_password(password)`
+
+Scalar. A salted PBKDF2-SHA256 hash in Django's `pbkdf2_sha256` format, 600,000 rounds. See [Passwords](../guide/auth.md#passwords).
+
+### `quackapi_verify_password(password, hash)`
+
+Scalar. `true` when the password made the hash. A hash that is NULL or malformed gives `false`.
+
+---
+
+## Errors
+
+### `quackapi_error(status, detail [, headers])`
+
+Scalar that never returns: it ends the request with this status (400 to 599) and `{"detail": detail}`. `headers` is a
+`MAP` or `STRUCT`. See [Errors from a handler](../guide/headers-cookies-redirects.md#errors-from-a-handler).
 
 ---
 
@@ -556,7 +652,8 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `SET quackapi_query_timeout_ms = N` | Query execution budget; default `30000` |
 | `SET quackapi_max_response_bytes = N` | Uncompressed response cap; default `16777216` |
 | `SET quackapi_max_request_bytes = N` | Server upload ceiling; default `8388608`, maximum `1073741824`; routes without an explicit override still use 8 MiB |
-| `SET quackapi_max_pending_requests = N` | Open connections allowed beyond one per worker; default `10000` |
+| `SET quackapi_max_pending_requests = N` | Open connections beyond the workers; default `10000` |
+| `SET quackapi_max_streams = N` | Open event streams, WebSockets and streamed answers; default `1000` |
 | `SET quackapi_selfdispatch_max_threads = N` | Process-wide self-dispatch task admission cap (no private worker threads); exhausted admission runs inline; default `256`, `0` always inline |
 | `SET quackapi_max_nesting_depth = N` | How many `quackapi_selfdispatch` and `quackapi_request` calls may nest inside one another; a deeper dispatch returns a 422 receipt, a deeper request a 508 response; default `32`, must be positive |
 | `SET quackapi_graphql_allow_all = true\|false` | Legacy global GraphQL open mode; default `false` |
