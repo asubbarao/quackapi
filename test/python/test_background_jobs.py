@@ -120,6 +120,13 @@ CREATE AUTH api AS API_KEY;
 FROM quackapi_add_api_key('api', 'ann-key', 'ann');
 FROM quackapi_add_api_key('api', 'ann-second-key', 'ann');
 FROM quackapi_add_api_key('api', 'bob-key', 'bob');
+CREATE TABLE batches (id INTEGER, rows BIGINT);
+CREATE ROUTE batch POST '/batch' ASYNC PARAM id INTEGER AS $$
+  LET made AS INSERT INTO batches SELECT $id, count(*) FROM range($rows::BIGINT) RETURNING *;
+  UPDATE batches SET rows = rows + 1 WHERE id = $id;
+  SELECT made.rows AS before, batches.rows AS after FROM made JOIN batches USING (id);
+$$;
+CREATE ROUTE measure POST '/measure' ASYNC PARAM file UPLOAD AS SELECT octet_length($file) AS bytes, $file_filename AS name;
 CREATE AUTH other AS API_KEY;
 FROM quackapi_add_api_key('other', 'ann-key', 'ann');
 """
@@ -184,6 +191,15 @@ def test_async(app):
     raw = bytes(range(256))
     path = app.request("POST", "/raw", raw, {"Content-Type": "application/octet-stream"}).headers["Location"]
     assert app.job(path)["result"] == [{"h": raw.hex().upper()}]
+    form = b'--x\r\nContent-Disposition: form-data; name="file"; filename="a.bin"\r\n\r\n' + raw + b"\r\n--x--\r\n"
+    path = app.request("POST", "/measure", form, {"Content-Type": "multipart/form-data; boundary=x"}).headers[
+        "Location"
+    ]
+    assert app.job(path)["result"] == [{"bytes": 256, "name": "a.bin"}]
+
+    # A handler of several statements is one job.
+    path = app.request("POST", "/batch", {"id": 1, "rows": 5}).headers["Location"]
+    assert app.job(path)["result"] == [{"before": 5, "after": 6}]
 
 
 def test_async_failures(app):

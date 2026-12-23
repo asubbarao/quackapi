@@ -1,4 +1,6 @@
 #include "quackapi_handler_cache.hpp"
+
+#include "quackapi_script.hpp"
 #include "quackapi_direct_select.hpp"
 #include "quackapi_tenant.hpp"
 
@@ -129,14 +131,28 @@ const char *QuackapiHandlerCache::Store(Connection &con, const string &handler, 
 	}
 	signature->postgres_call = QuackapiPostgresCall::TryCreate(con, *signature->statement);
 	signature->direct = !QuackapiDirectSelect::Obstacle(*signature->statement);
+	Insert(CacheKey(con, handler), std::move(signature));
+	return nullptr;
+}
 
-	const auto key = CacheKey(con, handler);
+void QuackapiHandlerCache::Store(Connection &con, const string &handler, const QuackapiCatalogStamp &stamp,
+                                 const QuackapiScriptDescription &description) {
+	if (!stamp.valid || !description.versioned) {
+		return;
+	}
+	auto signature = make_shared_ptr<QuackapiHandlerSignature>();
+	signature->named_parameters = description.named_parameters;
+	signature->expected_types = description.expected_types;
+	signature->stamp = stamp;
+	Insert(CacheKey(con, handler), std::move(signature));
+}
+
+void QuackapiHandlerCache::Insert(const string &key, shared_ptr<const QuackapiHandlerSignature> signature) {
 	std::lock_guard<std::mutex> guard(mutex);
 	if (entries.size() >= MAX_ENTRIES && entries.find(key) == entries.end()) {
 		entries.clear();
 	}
 	entries[key] = std::move(signature);
-	return nullptr;
 }
 
 shared_ptr<const Expression> QuackapiHandlerCache::BodyTransform(Connection &con, const string &body_type,

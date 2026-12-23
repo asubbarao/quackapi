@@ -39,6 +39,7 @@
 
 #include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_tenant.hpp"
@@ -1221,6 +1222,30 @@ bool RewritePolicyQueryNode(QueryNode &node, PolicyRewriteContext &ctx) {
 	}
 }
 
+//! The statement with policies in it, or as it was when it touches no protected table.
+string RewritePolicySql(const string &sql, PolicyRewriteContext &ctx) {
+	auto parser = Parser::GetBuiltinParser();
+	parser.ParseQuery(sql);
+	if (parser.statements.size() != 1) {
+		ctx.Reject("policy enforcement supports one statement per handler");
+		return sql;
+	}
+	auto &statement = *parser.statements[0];
+	ctx.con.context->RunFunctionInTransaction([&]() {
+		if (!RewritePolicyStatement(statement, ctx) && ctx.error.empty() && !ctx.deny_unauthenticated) {
+			ctx.Reject("policy enforcement could not inspect the statement");
+		}
+	});
+	if (!ctx.rewritten) {
+		return sql;
+	}
+	auto rewritten_sql = statement.ToString();
+	if (statement.type != StatementType::SELECT_STATEMENT && !PrintsFaithfully(statement, rewritten_sql)) {
+		ctx.Reject("policy enforcement could not print the rewritten statement");
+	}
+	return rewritten_sql;
+}
+
 //! Parse a handler and put policies into every protected table it reads. A handler that touches none keeps its own
 //! text. Callers receive an explicit error when a statement cannot be inspected or writes to a protected table.
 bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_sql, bool authenticated,
@@ -1237,22 +1262,21 @@ bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_s
 	}
 	PolicyRewriteContext ctx(db, rap_bindings, mask_bindings, authenticated, tenant_database);
 	try {
-		auto parser = Parser::GetBuiltinParser();
-		parser.ParseQuery(handler_sql);
-		if (parser.statements.size() != 1) {
-			ctx.Reject("policy enforcement supports one statement per handler");
+		if (!QuackapiScript::Is(handler_sql)) {
+			rewritten_sql = RewritePolicySql(handler_sql, ctx);
 		} else {
-			auto &statement = *parser.statements[0];
-			ctx.con.context->RunFunctionInTransaction([&]() {
-				if (!RewritePolicyStatement(statement, ctx) && ctx.error.empty() && !ctx.deny_unauthenticated) {
-					ctx.Reject("policy enforcement could not inspect the statement");
+			auto script = QuackapiScript::Parse(handler_sql);
+			bool rewritten = false;
+			for (auto &step : script.steps) {
+				ctx.rewritten = false;
+				step.sql = RewritePolicySql(step.sql, ctx);
+				rewritten = rewritten || ctx.rewritten;
+				if (!step.name.empty()) {
+					// Like a common table expression, it holds rows that were already filtered.
+					ctx.cte_names.push_back(step.name);
 				}
-			});
-			rewritten_sql = ctx.rewritten ? statement.ToString() : handler_sql;
-			if (ctx.rewritten && statement.type != StatementType::SELECT_STATEMENT &&
-			    !PrintsFaithfully(statement, rewritten_sql)) {
-				ctx.Reject("policy enforcement could not print the rewritten statement");
 			}
+			rewritten_sql = rewritten ? script.ToString() : handler_sql;
 		}
 	} catch (...) {
 		ctx.Reject("policy enforcement could not parse handler SQL");

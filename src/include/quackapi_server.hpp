@@ -19,6 +19,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
+#include "quackapi_edge.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_stages.hpp"
 #include "quackapi_openapi.hpp"
@@ -52,6 +53,7 @@ struct QuackapiStream;
 struct QuackapiStreamAccess;
 class QuackapiJobLease;
 class QuackapiJobRunner;
+struct QuackapiMount;
 bool QuackapiInRequest();
 void QuackapiLogSqlSubmission(Connection &con, const string &sql, timestamp_t started_at, double duration,
                               const string &origin, bool success, const string &error);
@@ -109,6 +111,7 @@ struct QuackapiServeOptions {
 	//! Empty = CORS disabled. "*" = reflect any Origin (or * when no Origin).
 	//! Otherwise a comma-separated allow-list of origins.
 	string cors_origins;
+	QuackapiEdgeOptions edge;
 	//! Hard maximum request-body bytes accepted by this server. Defaults to 8 MiB.
 	int64_t max_request_bytes = static_cast<int64_t>(QUACKAPI_PAYLOAD_MAX_LENGTH);
 	//! Treat downstream socket EOF as cancellation (opt-in; half-close is otherwise legal).
@@ -402,7 +405,9 @@ public:
 
 private:
 	static void ListenThread(QuackapiHttpServer *server);
-	void HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! `keep_refusals` is for callers that read an error's own "detail": below 500, no error handler replaces it.
+	void HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
+	                   bool keep_refusals = false);
 	//! The stages of HandleRequest, in order. The request state they share is defined in quackapi_server.cpp.
 	bool ServeBuiltInRoute(struct QuackapiRequestRun &run);
 	bool ServeGraphql(struct QuackapiRequestRun &run);
@@ -430,7 +435,7 @@ private:
 	                  shared_ptr<void> place, string first, bool more);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	//! Runs a registered route for the protocols that offer routes under another shape.
-	QuackapiRouteCaller RouteCaller(DatabaseInstance &db);
+	QuackapiRouteCaller RouteCaller(DatabaseInstance &db, bool keep_refusals = false);
 
 	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
 	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
@@ -441,16 +446,24 @@ private:
 	void HandleWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::ws::WebSocket &ws);
 	//! Rewrites an error body when the server answers with problem details.
 	void ApplyErrorFormat(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
-	bool OriginAllowed(const quackapi_httplib::Request &req) const;
-	bool OriginNamed(const quackapi_httplib::Request &req) const;
+	const string &Origins(const string &route_cors) const {
+		return route_cors.empty() ? cors_origins : route_cors;
+	}
+	bool OriginAllowed(const quackapi_httplib::Request &req, const string &route_cors) const;
+	bool OriginNamed(const quackapi_httplib::Request &req, const string &route_cors) const;
 	//! Every credential check of the server goes through here.
 	QuackapiAuthResult Authenticate(DatabaseInstance &db, const string &require_auth,
-	                                const quackapi_httplib::Request &req,
-	                                const case_insensitive_map_t<string> &headers) const;
+	                                const quackapi_httplib::Request &req, const case_insensitive_map_t<string> &headers,
+	                                const string &route_cors = string(), bool optional = false) const;
+	void ServeMount(QuackapiRequestRun &run, const QuackapiMount &mount);
+	bool AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res, const string &request_id,
+	                   const string &route_name, const string &tenant) const;
 	bool OpenStream(DatabaseInstance &db, const QuackapiStream &stream, const quackapi_httplib::Request &req,
 	                const string &request_id, QuackapiStreamAccess &access, quackapi_httplib::Response &res) const;
 	void CloseStream(DatabaseInstance &db, QuackapiStreamAccess &access, int status) const;
-	void ApplyCorsHeaders(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! `route_cors` is what the route or stream says about CORS; empty leaves it to the server's cors_origins.
+	void ApplyCorsHeaders(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
+	                      const string &route_cors = string());
 	string NextRequestId(DatabaseInstance &db);
 	//! Hand one finished request to the log sinks and the request ring.
 	void EmitAccessLog(QuackapiRequestRecord entry);

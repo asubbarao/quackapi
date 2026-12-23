@@ -71,8 +71,29 @@ What the document takes from the route without being told: the type, default, li
 each parameter, body fields as a JSON body, `BODY TYPE` and `BODY SCHEMA`, and the names and types of the columns in
 the answer.
 
+`RETURNS (…)` [declares the answer](response-formats.md#promise-the-columns-of-an-answer). `DESCRIPTION`, `EXAMPLE` and
+`DEPRECATED` after a `PARAM` describe that parameter, and `HIDDEN` leaves out the parameter, or the whole route when it
+stands on the route. Anything else goes in as JSON, merged over what quackapi writes (`null` removes a key):
+
+```sql
+CREATE ROUTE buy POST '/buy'
+  OPENAPI '{"externalDocs": {"url": "https://docs.example/buy"}, "responses": {"402": {"description": "Pay first"}}}'
+AS SELECT true AS ok;
+```
+
 `quackapi_serve` takes `api_title`, `api_version` and `api_description` for the document itself, and
 `docs := false` to serve neither the document nor the two pages.
+
+---
+
+## Move or change the pages
+
+| Option of `quackapi_serve` | Does |
+|---|---|
+| `openapi := '{"servers": […], "info": {"contact": …}, "tags": […], "webhooks": …}'` | Merged into the document |
+| `docs_url`, `redoc_url`, `openapi_url` | Another address for each; `''` turns one off |
+| `docs_assets := '/files/swagger'` | Loads Swagger UI and ReDoc from there instead of unpkg.com, for a network without internet access |
+| `swagger_ui_parameters := '{"docExpansion": "none"}'` | [Swagger UI's own settings](https://swagger.io/docs/open-source-tools/swagger-ui/usage/configuration/) |
 
 ---
 

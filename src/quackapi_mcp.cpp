@@ -7,6 +7,8 @@
 // policies or validation is repeated here.
 //===--------------------------------------------------------------------===//
 #include "quackapi_mcp.hpp"
+#include "quackapi_edge.hpp"
+#include "quackapi_param.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
@@ -206,15 +208,6 @@ string DecodeMcpHeader(const string &value) {
 	}
 }
 
-bool OriginListed(const string &cors_origins, const string &origin) {
-	for (auto &entry : StringUtil::Split(cors_origins, ',')) {
-		if (QuackapiTrim(entry) == origin && origin != "*") {
-			return true;
-		}
-	}
-	return false;
-}
-
 //===--------------------------------------------------------------------===//
 // Sign-in: which identity provider an assistant sends its user to (MCP authorization, RFC 9728)
 //===--------------------------------------------------------------------===//
@@ -232,7 +225,8 @@ struct McpSignIn {
 				continue;
 			}
 			QuackapiAuth auth;
-			if (route.require_auth.empty() || !state.GetAuth(route.require_auth, auth) || auth.jwks_url.empty()) {
+			if (route.require_auth.empty() || route.auth_optional || !state.GetAuth(route.require_auth, auth) ||
+			    auth.jwks_url.empty()) {
 				always = false;
 				continue;
 			}
@@ -271,7 +265,7 @@ QuackapiAuthResult CheckCredential(DatabaseInstance &db, const string &scheme, c
 	for (auto &header : req.headers) {
 		headers.emplace(header.first, header.second);
 	}
-	return CheckAuth(db, scheme, headers);
+	return CheckAuth(db, scheme, headers, [&req](const string &name) { return string(req.get_param_value(name)); });
 }
 
 bool IsLoopbackHost(const string &host) {
@@ -389,7 +383,7 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 	// A browser puts Origin on every cross-site POST, and on a DNS-rebinding one the Host header matches it, so
 	// only origins the operator listed by name pass. cors_origins := '*' lists none.
 	const auto origin = req.get_header_value("Origin");
-	if (req.has_header("Origin") && !OriginListed(cors_origins, origin)) {
+	if (req.has_header("Origin") && !QuackapiOriginListed(cors_origins, origin)) {
 		SetError(res, 403, "null", MCP_INVALID_REQUEST,
 		         "Origin not allowed: list it in cors_origins to call /mcp from a web page");
 		return false;

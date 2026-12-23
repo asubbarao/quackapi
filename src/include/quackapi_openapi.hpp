@@ -13,6 +13,16 @@ struct QuackapiApiInfo {
 	string title;
 	string version;
 	string description;
+	//! openapi := '<json>': merged into the finished document. Contact, licence, servers, tag notes, webhooks, ...
+	string openapi;
+	//! Paths of the pages and the document. Empty: not served.
+	string docs_url = "/docs";
+	string redoc_url = "/redoc";
+	string openapi_url = "/openapi.json";
+	//! Where the pages load Swagger UI's and ReDoc's files from. Empty: public CDNs.
+	string docs_assets;
+	//! JSON object of Swagger UI settings.
+	string swagger_ui_parameters;
 	//! Describe errors as problem details, as error_format := 'problem' sends them.
 	bool problem_errors = false;
 };
@@ -28,9 +38,9 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
                             const QuackapiApiInfo &info = {});
 
 //! Swagger UI HTML shell that loads /openapi.json (CDN assets).
-string OpenApiDocsHtml();
+string OpenApiDocsHtml(const QuackapiApiInfo &info);
 
 //! Optional Redoc shell at /redoc.
-string OpenApiRedocHtml();
+string OpenApiRedocHtml(const QuackapiApiInfo &info);
 
 } // namespace duckdb

@@ -160,7 +160,8 @@ validation and row policies all apply. If it refuses, its field is null, `errors
 is still answered. A route saves its own changes, so one request cannot mix it with the table mutations above. One
 request can call up to 20 routes, one after the other.
 
-Routes that answer with bytes, stream their rows or take `BODY BLOB` cannot be fields.
+Routes that answer with bytes, stream their rows, or take an `UPLOAD`, `BODY BLOB` or `BODY ARROW` cannot be fields. A
+route of [several statements](routes-and-params.md#several-statements-in-one-route) can.
 
 ## Several APIs, and who may use them
 
@@ -238,7 +239,10 @@ A request that asks for `application/graphql-response+json` gets status 400 when
 | `UNAUTHENTICATED`, `FORBIDDEN` | sign in, or a policy says no |
 | `NOT_FOUND`, `RATE_LIMITED` | what a route field's own 404 or 429 becomes |
 | `QUERY_TOO_COMPLEX`, `TIMEOUT` | over a limit |
-| `EXECUTION_FAILED` | anything else |
+| `EXECUTION_FAILED` | anything else; with [`hide_errors`](running-a-server.md#which-sites-and-hosts-may-use-it) only `Internal Server Error` |
+
+[Error handlers](headers-cookies-redirects.md#your-own-error-pages) change the answers of routes, not these messages. A
+route field that fails with a 5xx which a handler replaces only says its status.
 
 ## Keeping and listing
 

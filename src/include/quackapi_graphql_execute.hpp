@@ -18,6 +18,8 @@ struct GraphqlExecution {
 	//! Rows of a list that has no `limit`.
 	idx_t page_size = 100;
 	idx_t max_response_bytes = 16 * 1024 * 1024;
+	//! Say "Internal Server Error" where DuckDB's own words would go.
+	bool hide_errors = false;
 	//! True once the request is out of time or its client has left.
 	std::function<bool()> stop;
 	GraphqlRouteRunner call_route;

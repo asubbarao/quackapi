@@ -76,8 +76,8 @@ string QuackapiHashParts(const vector<string> &parts) {
 }
 
 string QuackapiCallerId(DatabaseInstance &db, const string &scheme, const QuackapiAuthResult &auth_result,
-                        const case_insensitive_map_t<string> &headers) {
-	if (scheme.empty()) {
+                        const case_insensitive_map_t<string> &headers, const QuackapiQueryLookup &query) {
+	if (scheme.empty() || auth_result.anonymous) {
 		return string();
 	}
 	auto claim = [&](const char *name) {
@@ -91,7 +91,8 @@ string QuackapiCallerId(DatabaseInstance &db, const string &scheme, const Quacka
 	// Nothing names the caller, so only the same credential counts as the same caller.
 	QuackapiAuth auth;
 	QuackapiState::Get(db).GetAuth(scheme, auth);
-	return QuackapiHashParts({scheme, "credential", ExtractAuthString(auth, headers), auth_result.tenant_database});
+	return QuackapiHashParts(
+	    {scheme, "credential", ExtractAuthString(auth, headers, query), auth_result.tenant_database});
 }
 
 Value QuackapiKeptAnswer::HeadersValue() const {

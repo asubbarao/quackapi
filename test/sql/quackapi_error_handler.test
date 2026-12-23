@@ -1,0 +1,152 @@
+# name: test/sql/quackapi_error_handler.test
+# description: CREATE ERROR HANDLER replaces the answer of a failed request
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY);
+
+statement ok
+CREATE ROUTE item GET '/items/:id' PARAM id INTEGER AS SELECT * FROM items WHERE id = $id;
+
+statement ok
+CREATE ROUTE teapot GET '/teapot' AS SELECT quackapi_error(418, 'I am a teapot', {'X-Pot': 'full'});
+
+statement ok
+CREATE ROUTE chosen GET '/chosen' AS SELECT 404 AS response_status, 'mine' AS message;
+
+statement ok
+CREATE ERROR HANDLER FOR 404 AS SELECT '<h1>No ' || $path || '</h1>' AS html;
+
+statement ok
+CREATE ERROR HANDLER FOR 4XX AS
+  SELECT $status AS code, $detail AS message, $route AS route, $request_id AS id, {'X-Handled': 'yes'} AS response_headers;
+
+query III
+SELECT status, headers['Content-Type'], decode(body) FROM quackapi_request('GET', '/nowhere');
+----
+404	text/html; charset=utf-8	<h1>No /nowhere</h1>
+
+# The headers of the answer it replaces stay.
+query IIII
+SELECT status, headers['X-Pot'], headers['X-Handled'], decode(body)
+FROM quackapi_request('GET', '/teapot', headers := '{"X-Request-ID": "r1"}'::JSON);
+----
+418	full	yes	{"code":418,"message":"I am a teapot","route":"teapot","id":"r1"}
+
+# A list of validation errors arrives as JSON.
+query I
+SELECT (decode(body)->>'$.message')::JSON->>'$[0].loc[1]' FROM quackapi_request('GET', '/items/x');
+----
+id
+
+query I
+SELECT status FROM quackapi_request('POST', '/items/1');
+----
+405
+
+# What a handler answers itself is no failure.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/chosen');
+----
+404	[{"message":"mine"}]
+
+query I
+SELECT status FROM quackapi_request('GET', '/items/1');
+----
+200
+
+query II
+SELECT status, handler LIKE 'SELECT%' FROM quackapi_error_handlers() ORDER BY status;
+----
+404	true
+4XX	true
+
+# No row leaves the answer as it was, and so does a handler that fails.
+statement ok
+CREATE OR REPLACE ERROR HANDLER FOR 404 AS SELECT 'gone' AS text WHERE $accept LIKE '%text/html%';
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/nowhere');
+----
+404	{"detail":"Not Found"}
+
+query II
+SELECT headers['Content-Type'], decode(body) FROM quackapi_request('GET', '/nowhere', headers := '{"Accept": "text/html"}'::JSON);
+----
+text/plain; charset=utf-8	gone
+
+statement ok
+CREATE OR REPLACE ERROR HANDLER FOR 404 AS SELECT error('broken') AS text;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/nowhere');
+----
+404	{"detail":"Not Found"}
+
+# It can choose another status.
+statement ok
+CREATE OR REPLACE ERROR HANDLER FOR 404 AS SELECT 410 AS response_status, 'gone' AS why;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/nowhere');
+----
+410	{"why":"gone"}
+
+statement ok
+DROP ERROR HANDLER FOR 404;
+
+query I
+SELECT decode(body)->>'$.code' FROM quackapi_request('GET', '/nowhere');
+----
+404
+
+statement error
+DROP ERROR HANDLER FOR 404;
+----
+There is no error handler for 404
+
+statement error
+CREATE ERROR HANDLER FOR 4xx AS SELECT 1 AS n;
+----
+already exists
+
+foreach status 200 600 4X abc 40
+
+statement error
+CREATE ERROR HANDLER FOR {status} AS SELECT 1 AS n;
+----
+ERROR HANDLER expects FOR
+
+endloop
+
+statement error
+CREATE ERROR HANDLER FOR 500 AS SELECT $body AS n;
+----
+not $body
+
+statement error
+CREATE ERROR HANDLER FOR 500 AS INSERT INTO items VALUES (1);
+----
+An error handler is one SELECT
+
+# A policy hides the table from the handler, which then does not answer.
+statement ok
+CREATE ERROR HANDLER FOR ANY AS SELECT count(*) AS n FROM items;
+
+statement ok
+CREATE ROW ACCESS POLICY own_items AS (id INTEGER) RETURNS BOOLEAN USING (id = 1);
+
+statement ok
+ALTER TABLE items ADD ROW ACCESS POLICY own_items ON (id);
+
+statement ok
+DROP ERROR HANDLER FOR 4XX;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/nowhere');
+----
+{"detail":"Not Found"}

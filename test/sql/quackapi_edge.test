@@ -1,0 +1,270 @@
+# name: test/sql/quackapi_edge.test
+# description: CORS per route, trusted hosts, HTTPS redirect, security headers and hidden errors
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE GROUP partner WITH (prefix = '/partner', cors = 'https://*.partner.example');
+
+statement ok
+CREATE ROUTE plain GET '/plain' AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE open_data GET '/open' CORS '*' AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE closed GET '/closed' CORS 'none' AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE partner_read GET '/orders' GROUP partner AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE partner_write POST '/orders' GROUP partner CORS 'https://admin.example' AS SELECT 1 AS n;
+
+statement ok
+CREATE STREAM ticks GET '/ticks' GROUP partner AS SELECT 1 AS n;
+
+query III
+SELECT name, cors, members FROM quackapi_groups();
+----
+partner	https://*.partner.example	partner_read,partner_write
+
+query I
+SELECT cors FROM quackapi_streams();
+----
+https://*.partner.example
+
+statement ok
+CREATE MACRO ask(origin) AS MAP {'Origin': origin};
+
+statement ok
+CREATE MACRO allowed(headers) AS headers['Access-Control-Allow-Origin'];
+
+# ---------------------------------------------------------------------------
+# Which list holds: the route's, else the group's, else the server's
+# ---------------------------------------------------------------------------
+
+query I
+SELECT allowed(headers) FROM quackapi_request('GET', '/plain', headers := ask('https://app.example'));
+----
+NULL
+
+query II
+SELECT allowed(headers), headers['Vary'] FROM quackapi_request('GET', '/plain', headers := ask('https://app.example'),
+  cors_origins := 'https://app.example, https://b.example');
+----
+https://app.example	Origin
+
+# A cache must not give this answer to a page that may read it, so it varies too.
+query II
+SELECT allowed(headers), headers['Vary'] FROM quackapi_request('GET', '/plain', headers := ask('https://evil.example'),
+  cors_origins := 'https://app.example');
+----
+NULL	Origin
+
+query I
+SELECT allowed(headers) FROM quackapi_request('GET', '/open', headers := ask('https://anyone.example'));
+----
+*
+
+query I
+SELECT allowed(headers) FROM quackapi_request('GET', '/closed', headers := ask('https://app.example'), cors_origins := '*');
+----
+NULL
+
+query I
+SELECT allowed(headers) FROM quackapi_request('GET', '/partner/orders', headers := ask('https://eu.partner.example'));
+----
+https://eu.partner.example
+
+query I
+SELECT count(allowed(headers)) FROM (
+  SELECT headers FROM quackapi_request('GET', '/partner/orders', headers := ask('https://partner.example'))
+  UNION ALL
+  SELECT headers FROM quackapi_request('GET', '/partner/orders', headers := ask('https://evilpartner.example'))
+  UNION ALL
+  SELECT headers FROM quackapi_request('GET', '/partner/orders', headers := ask('http://eu.partner.example'))
+  UNION ALL
+  SELECT headers FROM quackapi_request('GET', '/partner/orders', headers := ask('https://evil.example/.partner.example'))
+  UNION ALL
+  SELECT headers FROM quackapi_request('GET', '/partner/orders', headers := ask('null')));
+----
+0
+
+query I
+SELECT allowed(headers) FROM quackapi_request('GET', '/partner/ticks', headers := ask('https://eu.partner.example'));
+----
+https://eu.partner.example
+
+# ---------------------------------------------------------------------------
+# A preflight answers for the route that the request behind it will reach
+# ---------------------------------------------------------------------------
+
+query II
+SELECT status, allowed(headers) FROM quackapi_request('OPTIONS', '/partner/orders',
+  headers := MAP {'Origin': 'https://admin.example', 'Access-Control-Request-Method': 'POST'});
+----
+204	https://admin.example
+
+query II
+SELECT status, allowed(headers) FROM quackapi_request('OPTIONS', '/partner/orders',
+  headers := MAP {'Origin': 'https://admin.example', 'Access-Control-Request-Method': 'GET'});
+----
+204	NULL
+
+query I
+SELECT status FROM quackapi_request('OPTIONS', '/plain', headers := ask('https://app.example'));
+----
+405
+
+query I
+SELECT status FROM quackapi_request('OPTIONS', '/closed', headers := ask('https://app.example'), cors_origins := '*');
+----
+405
+
+query IIIIII
+SELECT status, headers['Access-Control-Allow-Methods'], headers['Access-Control-Allow-Headers'],
+  headers['Access-Control-Expose-Headers'], headers['Access-Control-Allow-Credentials'], headers['Access-Control-Max-Age']
+FROM quackapi_request('OPTIONS', '/plain',
+  headers := MAP {'Origin': 'https://app.example', 'Access-Control-Request-Headers': 'X-Other'},
+  cors_origins := 'https://app.example', cors_methods := 'GET', cors_headers := 'X-Team', cors_credentials := true,
+  cors_expose_headers := 'X-Total', cors_max_age := 60);
+----
+204	GET	X-Team	X-Total	true	60
+
+# '*' never goes with credentials.
+query I
+SELECT headers['Access-Control-Allow-Credentials'] FROM quackapi_request('GET', '/open',
+  headers := ask('https://anyone.example'), cors_origins := 'https://app.example', cors_credentials := true);
+----
+NULL
+
+statement error
+SELECT * FROM quackapi_request('GET', '/plain', cors_origins := '*', cors_credentials := true);
+----
+cors_credentials needs cors_origins to list the origins
+
+statement error
+CREATE ROUTE bad GET '/bad' CORS 'app.example' AS SELECT 1 AS n;
+----
+is not an origin
+
+statement error
+CREATE ROUTE bad GET '/bad' CORS '*, https://app.example' AS SELECT 1 AS n;
+----
+already allows every origin
+
+statement error
+CREATE ROUTE bad GET '/bad' CORS 'https://app.*' AS SELECT 1 AS n;
+----
+is not an origin
+
+statement error
+CREATE GROUP bad WITH (prefix = '/bad', cors = 'nobody');
+----
+is not an origin
+
+# ---------------------------------------------------------------------------
+# trusted_hosts
+# ---------------------------------------------------------------------------
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/plain', headers := MAP {'Host': 'evil.example'},
+  trusted_hosts := 'api.example, *.api.example');
+----
+400	{"detail":"Invalid host header"}
+
+query I
+SELECT list(status) FROM (
+  SELECT status FROM quackapi_request('GET', '/plain', headers := MAP {'Host': 'API.example:8443'}, trusted_hosts := 'api.example')
+  UNION ALL
+  SELECT status FROM quackapi_request('GET', '/plain', headers := MAP {'Host': 'eu.api.example'}, trusted_hosts := '*.api.example')
+  UNION ALL
+  SELECT status FROM quackapi_request('GET', '/plain', headers := MAP {'Host': 'api.example'}, trusted_hosts := '*.api.example')
+  UNION ALL
+  SELECT status FROM quackapi_request('GET', '/plain', headers := MAP {'Host': '[::1]:80'}, trusted_hosts := '[::1]')
+  UNION ALL
+  SELECT status FROM quackapi_request('GET', '/plain', trusted_hosts := 'api.example'));
+----
+[200, 200, 400, 200, 400]
+
+# A load balancer asks by IP address.
+query I
+SELECT status FROM quackapi_request('GET', '/health', headers := MAP {'Host': '10.0.0.7'}, trusted_hosts := 'api.example',
+  https_redirect := true);
+----
+200
+
+statement error
+SELECT * FROM quackapi_request('GET', '/plain', trusted_hosts := 'https://api.example');
+----
+trusted_hosts takes host names
+
+# ---------------------------------------------------------------------------
+# https_redirect and security_headers
+# ---------------------------------------------------------------------------
+
+query II
+SELECT status, headers['Location'] FROM quackapi_request('POST', '/plain?q=a%20b', headers := MAP {'Host': 'api.example:80'},
+  https_redirect := true);
+----
+307	https://api.example/plain?q=a%20b
+
+query I
+SELECT status FROM quackapi_request('GET', '/plain', https_redirect := true,
+  headers := MAP {'Host': 'api.example', 'X-Forwarded-Proto': 'https'});
+----
+200
+
+query I
+SELECT headers['X-Frame-Options'] FROM quackapi_request('GET', '/plain');
+----
+NULL
+
+query IIII
+SELECT headers['X-Content-Type-Options'], headers['X-Frame-Options'], headers['Referrer-Policy'],
+  headers['Strict-Transport-Security'] FROM quackapi_request('GET', '/nowhere', security_headers := true);
+----
+nosniff	DENY	strict-origin-when-cross-origin	NULL
+
+query I
+SELECT headers['Strict-Transport-Security'] FROM quackapi_request('GET', '/plain', security_headers := true,
+  headers := MAP {'X-Forwarded-Proto': 'https'});
+----
+max-age=31536000
+
+# A route's own header stays.
+statement ok
+CREATE ROUTE framed GET '/framed' AS SELECT 1 AS n, MAP {'X-Frame-Options': 'SAMEORIGIN'} AS response_headers;
+
+query I
+SELECT headers['X-Frame-Options'] FROM quackapi_request('GET', '/framed', security_headers := true);
+----
+SAMEORIGIN
+
+# ---------------------------------------------------------------------------
+# hide_errors and strict_content_type
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE secret_plans (id INTEGER);
+
+statement ok
+CREATE ROUTE broken GET '/broken' AS SELECT id FROM secret_plans;
+
+statement ok
+DROP TABLE secret_plans;
+
+query II
+SELECT status, contains(decode(body), 'secret_plans') FROM quackapi_request('GET', '/broken');
+----
+500	true
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/broken', hide_errors := true);
+----
+500	{"detail":"Internal Server Error"}
+
+statement ok
+DROP ROUTE broken;

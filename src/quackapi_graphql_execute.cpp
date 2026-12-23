@@ -1080,9 +1080,14 @@ private:
 			throw GraphqlException(
 			    {{message, GraphqlLocation(), path, status == 409 ? GRAPHQL_CONFLICT : GRAPHQL_BAD_USER_INPUT}});
 		}
-		throw GraphqlException(
-		    {{result.GetError(), GraphqlLocation(), path,
-		      QuackapiIsWriteConflict(result.GetErrorObject()) ? GRAPHQL_CONFLICT : GRAPHQL_EXECUTION_FAILED}});
+		if (QuackapiIsWriteConflict(result.GetErrorObject())) {
+			throw GraphqlException({{result.GetError(), GraphqlLocation(), path, GRAPHQL_CONFLICT}});
+		}
+		if (execution.hide_errors) {
+			fprintf(stderr, "quackapi: internal error: %s\n", result.GetError().c_str());
+		}
+		throw GraphqlException({{execution.hide_errors ? "Internal Server Error" : result.GetError(), GraphqlLocation(),
+		                         path, GRAPHQL_EXECUTION_FAILED}});
 	}
 
 	//! Run a read, with the policies of every table in it applied.

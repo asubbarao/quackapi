@@ -4,6 +4,8 @@
 
 require quackapi
 
+require json
+
 query I
 SELECT count(*) FROM quackapi_check();
 ----
@@ -363,6 +365,61 @@ middleware	log_it
 route	item_stock
 route	set_qty
 stream	ticks
+
+statement ok
+ROLLBACK;
+
+# A handler of several statements, a declared answer, an error handler and a sign-in query are checked too.
+statement ok
+CREATE TABLE notes (id INTEGER, text VARCHAR);
+
+statement ok
+CREATE TABLE users (name VARCHAR, hash VARCHAR);
+
+statement ok
+CREATE ROUTE copy_note POST '/notes' BODY TYPE '{"id":"INTEGER"}' AS $$
+  LET picked AS SELECT $body.id AS id;
+  LET next AS SELECT id + 1 AS id FROM picked;
+  WITH source AS (FROM next) INSERT INTO notes SELECT id, 'copy' FROM source RETURNING id;
+$$;
+
+statement ok
+CREATE ROUTE notes GET '/notes' RETURNS (id INTEGER, text VARCHAR) AS SELECT * FROM notes;
+
+statement ok
+CREATE AUTH password AS BASIC (SELECT hash FROM users WHERE name = $username);
+
+statement ok
+CREATE ERROR HANDLER FOR 404 AS SELECT count(*) AS n FROM users;
+
+query III
+SELECT kind, name, status FROM quackapi_check()
+WHERE name IN ('copy_note', 'notes', 'password', '404') ORDER BY ALL;
+----
+auth	password	ok
+error handler	404	ok
+route	copy_note	ok
+route	notes	ok
+
+statement ok
+BEGIN;
+
+statement ok
+ALTER TABLE notes ADD COLUMN secret VARCHAR;
+
+statement ok
+ALTER TABLE users RENAME COLUMN name TO login;
+
+query III
+SELECT kind, name, detail FROM quackapi_check() WHERE status = 'broken' AND name IN ('copy_note', 'notes', '404') ORDER BY ALL;
+----
+route	copy_note	Binder Error: table "notes" has 3 columns but 2 values were supplied
+route	notes	answers other columns than its RETURNS declares
+
+query II
+SELECT kind, status FROM quackapi_check() WHERE name = 'password';
+----
+auth	broken
 
 statement ok
 ROLLBACK;

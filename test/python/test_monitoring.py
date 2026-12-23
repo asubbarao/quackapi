@@ -203,6 +203,12 @@ def test_metrics(shell):
     check({row["name"] for row in rows} == {name.split("{")[0] for name in samples}, "rows and text agree")
 
 
+def test_next_poll_starts_at_the_last_event(_):
+    with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/counter", timeout=10) as response:
+        ids = [line for line in (next(response) for _ in range(9)) if line.startswith(b"id: ")]
+    check(ids == [b"id: 1\n", b"id: 2\n", b"id: 3\n"], f"sse_id is what $last_id continues from: {ids}")
+
+
 def test_live_tail(_):
     check(get("/tail")[0] == 401, "the tail needs a key")
     events, ready = [], threading.Event()
@@ -290,7 +296,9 @@ CREATE ROUTE rows GET '/rows' AS SELECT i FROM numbers;
 CREATE ROUTE trace GET '/trace/:id' AS SELECT $trace_id AS trace_id, $span_id AS span_id;
 CREATE ROUTE metrics GET '/metrics' REQUIRE scraper AS SELECT quackapi_metrics_text() AS text;
 CREATE STREAM tail GET '/tail' REQUIRE scraper WITH (interval = '100ms') AS
-SELECT seq AS id, method, path, status, duration_ms FROM quackapi_requests(after := $last_id)"""
+SELECT seq AS id, method, path, status, duration_ms FROM quackapi_requests(after := $last_id);
+CREATE STREAM counter GET '/counter' WITH (interval = '20ms') AS
+SELECT coalesce($last_id::BIGINT, 0) + 1 AS sse_id, 'event' AS id"""
         )
         serve(shell)
         for test in (
@@ -302,6 +310,7 @@ SELECT seq AS id, method, path, status, duration_ms FROM quackapi_requests(after
             test_metrics,
             test_collector_down_loses_traces_only,
             test_live_tail,
+            test_next_poll_starts_at_the_last_event,
             test_stopping_ends_the_tail,
             test_sampling,
         ):

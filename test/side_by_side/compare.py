@@ -9,8 +9,10 @@ memory, and a run of mixed requests of that length against each server.
 
 import argparse
 import asyncio
+import base64
 import gzip
 import http.client
+import http.server
 import json
 import re
 import signal
@@ -27,7 +29,7 @@ from pathlib import Path
 import websockets
 
 HERE = Path(__file__).parent
-QUACKAPI_PORT, FASTAPI_PORT = 29381, 29382
+QUACKAPI_PORT, FASTAPI_PORT, OLD_SHOP_PORT = 29381, 29382, 29394
 JSON = {"Content-Type": "application/json"}
 FORM = {"Content-Type": "application/x-www-form-urlencoded"}
 STAFF = {"X-API-Key": "staff-key"}
@@ -91,7 +93,7 @@ class Answer:
 def quackapi(arguments):
     script = f"LOAD '{Path(arguments.extension).resolve()}';\n{(HERE / 'app.sql').read_text()}\n"
     # The shop calls nobody, so there is no need to look for a faster client for outgoing calls, which may download one.
-    script += f"FROM quackapi_serve({QUACKAPI_PORT}, http_client := 'httplib', cors_origins := 'https://shop.example', access_log := false);\n"
+    script += f"FROM quackapi_serve({QUACKAPI_PORT}, http_client := 'httplib', cors_origins := 'https://shop.example', trusted_hosts := '127.0.0.1, localhost', security_headers := true, access_log := false);\n"
     command = [
         str(Path(arguments.duckdb).resolve()),
         "-unsigned",
@@ -200,6 +202,32 @@ def upload(server):
     return answer.json() == {"name": "a.txt", "size": 5}
 
 
+@check("Requests", "Several files in one field")
+def uploads(server):
+    part = '--x\r\nContent-Disposition: form-data; name="photos"; filename="{}"\r\n\r\nhello\r\n'
+    send = {"Content-Type": "multipart/form-data; boundary=x"}
+    good = server.ask("POST", "/photos", part.format("a") + part.format("b") + "--x--\r\n", send)
+    many = server.ask("POST", "/photos", part.format("a") * 4 + "--x--\r\n", send)
+    return good.json() == {"names": ["a", "b"], "size": 10} and many.status == 422
+
+
+@check("Requests", "A field that nobody asked for is refused, on routes that say so")
+def extra(server):
+    answer = server.ask("POST", "/loans", json.dumps({"id": 9, "reader": "ann", "books": [1], "due": 1}), JSON)
+    return answer.status == 422 and answer.error()[0] == ["body", "due"]
+
+
+@check("Requests", "Several statements that all happen or none does")
+def transaction(server):
+    def lend(number, books):
+        return server.ask("POST", "/loans", json.dumps({"id": number, "reader": "ann", "books": books}), JSON)
+
+    good, bad = lend(1, [1]), lend(2, [1, 12345])
+    return (good.status, good.json()) == (201, {"id": 1, "books": 1}) and (
+        bad.status == 409 and server.ask("GET", "/loans").json() == {"loans": 1}
+    )
+
+
 @check("Answers", "Create: 201 with the new row and its Location")
 def create(server):
     answer = server.ask("POST", "/books", json.dumps(BOOK), JSON)
@@ -256,6 +284,22 @@ def events(server):
     answer = server.ask("GET", "/prices")
     data = [json.loads(line[6:]) for line in answer.body.decode().splitlines() if line.startswith("data: ")]
     return answer.headers["Content-Type"].startswith("text/event-stream") and data[0] == {"id": 1, "price": 9.99}
+
+
+@check("Answers", "Server-sent events as the answer to a POST")
+def posted_events(server):
+    answer = server.ask("POST", "/count", '{"upto": 2}', JSON)
+    events = [
+        dict(line.split(": ", 1) for line in event.split("\n")) for event in answer.body.decode().split("\n\n")[:-1]
+    ]
+    return [(event["event"], json.loads(event["data"])) for event in events] == [("tick", {"n": 0}), ("tick", {"n": 1})]
+
+
+@check("Answers", "An error page of your own")
+def error_page(server):
+    page = server.ask("GET", "/nowhere", headers={"Accept": "text/html"})
+    other = server.ask("GET", "/nowhere")
+    return (page.status, page.body) == (404, b"<h1>Nothing here</h1>") and other.json() == {"detail": "Not Found"}
 
 
 @check("Answers", "WebSocket")
@@ -382,6 +426,55 @@ def cors(server):
     return good.headers[allow] == "https://shop.example" and bad.headers[allow] is None
 
 
+@check("Security", "Another list of sites for one route")
+def route_cors(server):
+    answer = server.ask("GET", "/partner", headers={"Origin": "https://partner.example"})
+    other = server.ask("GET", "/books/1", headers={"Origin": "https://partner.example"})
+    allow = "Access-Control-Allow-Origin"
+    return answer.headers[allow] == "https://partner.example" and other.headers[allow] is None
+
+
+@check("Security", "User name and password in the browser's own window (HTTP Basic)")
+def basic(server):
+    def me(credentials):
+        encoded = base64.b64encode(credentials.encode()).decode()
+        return server.ask("GET", "/me", headers={"Authorization": f"Basic {encoded}"})
+
+    nobody = server.ask("GET", "/me")
+    return (
+        (nobody.status, nobody.headers["WWW-Authenticate"].split()[0]) == (401, "Basic")
+        and me("ann:wrong").status == 401
+        and me("ann:correct horse").json() == {"name": "ann"}
+    )
+
+
+@check("Security", "The Authorize button of /docs signs in with a name and password")
+def authorize(server):
+    schemes = server.ask("GET", "/openapi.json").json()["components"]["securitySchemes"].values()
+    flows = [scheme["flows"]["password"] for scheme in schemes if scheme["type"] == "oauth2"]
+    form = "grant_type=password&username=ann&password=correct+horse"
+    answer = server.ask("POST", "/" + flows[0]["tokenUrl"].lstrip("/"), form, FORM).json()
+    signed_in = server.ask("GET", "/hello", headers={"Authorization": f"Bearer {answer['access_token']}"})
+    return answer["token_type"] == "bearer" and signed_in.json() == {"message": "hello ann"}
+
+
+@check("Security", "A route where signing in is optional")
+def optional_login(server):
+    wrong = server.ask("GET", "/hello", headers={"Authorization": "Bearer x"})
+    return server.ask("GET", "/hello").json() == {"message": "hello stranger"} and wrong.status == 401
+
+
+@check("Security", "Only the listed host names are answered")
+def hosts(server):
+    return server.ask("GET", "/books/1", headers={"Host": "evil.example"}).status == 400
+
+
+@check("Security", "Headers against sniffing and framing, with one setting")
+def security_headers(server):
+    headers = server.ask("GET", "/page").headers
+    return headers["X-Content-Type-Options"] == "nosniff" and headers["X-Frame-Options"] is not None
+
+
 @check("Docs", "/docs, /redoc and an OpenAPI 3.1 document")
 def docs(server):
     pages = [server.ask("GET", path).status for path in ("/docs", "/redoc")]
@@ -409,6 +502,11 @@ def background(server):
     return (answer.status, answer.json()) == (202, {"queued": True})
 
 
+@check("Running it", "Part of the API can stay in another running server")
+def mounted(server):
+    return server.ask("GET", "/old/books?page=2").body == b"old shop: /books?page=2"
+
+
 @check("Running it", "Health check without writing one")
 def health(server):
     return server.ask("GET", "/healthz").status == 200
@@ -434,6 +532,18 @@ def runaway(server):
         return server.ask("GET", "/slow", timeout=40).status == 504
     except OSError:
         return False
+
+
+class OldShop(http.server.BaseHTTPRequestHandler):
+    """The other running server."""
+
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(f"old shop: {self.path}".encode())
+
+    def log_message(self, *_):
+        pass
 
 
 def run_checks(server):
@@ -541,6 +651,9 @@ def main():
             results[server.name] = run_checks(server)
         finally:
             server.stop()
+
+    old_shop = http.server.ThreadingHTTPServer(("127.0.0.1", OLD_SHOP_PORT), OldShop)
+    threading.Thread(target=old_shop.serve_forever, daemon=True).start()
 
     # Side by side in time too: most of it is waiting for the query that never ends.
     threads = [threading.Thread(target=compare, args=(start,)) for start in starts]

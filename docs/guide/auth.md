@@ -42,6 +42,16 @@ curl http://127.0.0.1:8000/secure -H 'X-API-Key: wrong'
 
 [API keys](api-keys.md) has the rest: keys that expire, scopes, quotas, rotating, revoking, and usage per key.
 
+### In the address or a cookie
+
+```sql
+CREATE AUTH feed AS API_KEY ( QUERY 'key', COOKIE 'feed_key' );
+```
+
+The key is then read from `?key=…` or that cookie, and from no other header than `Authorization: Bearer`. Name `HEADER` as
+well to accept that too. Addresses end up in histories and in the logs of proxies, so use `QUERY` only for clients that
+cannot send a header, such as feed readers. quackapi's own log leaves the key out.
+
 ### Custom header name
 
 ```sql
@@ -54,6 +64,33 @@ Inspect schemes (secrets never appear):
 SELECT name, kind, header FROM quackapi_auths();
 -- site | API_KEY | X-API-Key
 ```
+
+---
+
+## User name and password (HTTP Basic)
+
+The browser asks for a name and password in its own window, and tools such as `curl -u` send them. The scheme is a
+query that finds the user's hash:
+
+```sql
+CREATE TABLE staff (name VARCHAR PRIMARY KEY, password VARCHAR, role VARCHAR);
+INSERT INTO staff VALUES ('ada', quackapi_hash_password('love:lace'), 'admin');
+
+CREATE AUTH staff AS BASIC (SELECT password, role FROM staff WHERE name = $username);
+
+CREATE ROUTE reports GET '/reports' REQUIRE staff AS SELECT $claims_sub AS name, $claims_role AS role;
+```
+
+```sh
+curl -u ada:love:lace http://127.0.0.1:8000/reports
+# [{"name":"ada","role":"admin"}]
+```
+
+- The first column is a hash from [`quackapi_hash_password`](#passwords) or Django. Every other column is a claim.
+- Checking a hash is slow on purpose, so an accepted password is remembered, in memory and not in readable form, until
+  the hash in the table changes. Deleting a user or changing the hash takes effect on the next request.
+- An unknown name takes as long to refuse as a wrong password.
+- The password travels with every request, so use [HTTPS](https.md).
 
 ---
 
@@ -270,6 +307,8 @@ names no attached database gets **403** `{"detail":"No database for this account
   only ever means the tenant's own table.
 - Attach at least one tenant before creating routes. Handlers and the API description are checked against the first
   one by name, so give every tenant the same tables.
+- An [error page](headers-cookies-redirects.md#your-own-error-pages) reads the caller's own database once the caller is
+  known, and the shared one before that, as for a 404. Name shared tables in full there too.
 - Middleware that runs before the handler, and routes behind a scheme without `TENANT_CLAIM`, are not in a tenant's
   database and can read them all.
 - [Row policies](policies.md) work as before. One bound to a tenant's table protects the table of that name in every
@@ -300,6 +339,46 @@ SELECT coalesce(
 
 Send passwords in the body, never in the URL, and put a [`RATE LIMIT`](../reference/ddl.md) on the route: a hash is
 slow on purpose, for you as well as for someone guessing.
+
+---
+
+## The Authorize button of `/docs`
+
+`TOKEN_URL` names your route that turns a name and password into a token. `/docs` then offers both fields, calls that
+route, and sends the token with every request it tries, as with FastAPI's `OAuth2PasswordBearer`:
+
+```sql
+CREATE TABLE members (name VARCHAR PRIMARY KEY, password VARCHAR);
+INSERT INTO members VALUES ('ann', quackapi_hash_password('correct horse'));
+
+CREATE AUTH session AS JWT ( SECRET 'at least 32 random bytes, not this', TOKEN_URL '/token' );
+
+CREATE ROUTE token POST '/token' ENVELOPE object RATE LIMIT 5 PER 60
+  PARAM username VARCHAR PARAM password VARCHAR AS
+SELECT coalesce(
+    (SELECT quackapi_sign_token('session', {'sub': name}::JSON, 3600) FROM members
+     WHERE name = $username AND quackapi_verify_password($password, password)),
+    quackapi_error(401, 'Wrong name or password')) AS access_token,
+  'bearer' AS token_type;
+```
+
+---
+
+## Signing in is optional
+
+`REQUIRE <scheme> OPTIONAL` lets visitors in without signing in. Their claims are `NULL`:
+
+```sql
+CREATE ROUTE greet GET '/greet' REQUIRE session OPTIONAL AS
+SELECT 'Hello ' || coalesce($claims_sub, 'stranger') AS message;
+```
+
+A wrong or expired token in a header is still a 401, so that a client notices. An expired cookie counts as not signed
+in, because the visitor cannot see it. Tables with a [row policy](policies.md) stay closed to a visitor who has not
+signed in. It works on streams and [mounts](from-fastapi.md#the-statement) too.
+
+It cannot go together with `SCOPE`, which asks for a credential. With [a database per
+tenant](#one-database-per-tenant) a visitor still gets a 401, because there is no database to answer from.
 
 ---
 

@@ -1,0 +1,248 @@
+# name: test/sql/quackapi_returns.test
+# description: RETURNS, WITH (extra := 'forbid') and the PARAM options for limits and docs
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE people (id INTEGER, name VARCHAR);
+
+statement ok
+INSERT INTO people VALUES (1, 'Ann'), (2, 'Bo');
+
+# ---------------------------------------------------------------------------
+# RETURNS is checked when the route is created
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE person GET '/people/:id' RETURNS (id INTEGER, name VARCHAR) ENVELOPE object EMPTY STATUS 404
+  AS SELECT * FROM people WHERE id = $id;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/people/1');
+----
+{"id":1,"name":"Ann"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/people/9');
+----
+404	{"detail":"Not Found"}
+
+statement error
+CREATE ROUTE bad GET '/bad' RETURNS (id INTEGER) AS SELECT * FROM people;
+----
+declares RETURNS (id), but its handler answers: id, name
+
+statement error
+CREATE ROUTE bad GET '/bad' RETURNS (id BIGINT, name VARCHAR) AS SELECT * FROM people;
+----
+declares column id as BIGINT, but its handler answers INTEGER. Change one of them, or cast the column: id::BIGINT
+
+statement error
+CREATE ROUTE bad GET '/bad' RETURNS (name VARCHAR, id INTEGER) AS SELECT * FROM people;
+----
+but its handler answers: id, name
+
+statement error
+CREATE ROUTE bad GET '/bad' RETURNS (id NOTYPE) AS SELECT 1 AS id;
+----
+unknown type "NOTYPE" of column id
+
+statement error
+CREATE ROUTE bad GET '/bad' RETURNS (id) AS SELECT 1 AS id;
+----
+column id needs a type
+
+statement error
+CREATE ROUTE bad GET '/bad' RETURNS (id INTEGER, ID INTEGER) AS SELECT 1 AS id;
+----
+names column ID twice
+
+statement error
+CREATE ROUTE bad GET '/bad' RETURNS (id INTEGER, response_status INTEGER) AS SELECT 1 AS id, 200 AS response_status;
+----
+shapes the answer and is not part of it
+
+# Columns that shape the answer need no mention. A type may have commas and parentheses.
+statement ok
+CREATE ROUTE priced POST '/priced' STATUS 201 RETURNS TABLE (price DECIMAL(10, 2), "tag list" VARCHAR[], place STRUCT(x INTEGER, y INTEGER))
+  AS SELECT 9.5::DECIMAL(10, 2) AS price, ['a'] AS "tag list", {'x': 1, 'y': 2} AS place, '/priced/1' AS location, 201 AS response_status;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/priced');
+----
+201	[{"price":9.50,"tag list":["a"],"place":{"x":1,"y":2}}]
+
+# The type comes from the PARAM when only that knows it.
+statement ok
+CREATE ROUTE echo GET '/echo' RETURNS (n INTEGER) PARAM n INTEGER AS SELECT $n AS n;
+
+statement error
+CREATE ROUTE echo_bad GET '/echo-bad' RETURNS (n VARCHAR) PARAM n INTEGER AS SELECT $n AS n;
+----
+declares column n as VARCHAR, but its handler answers INTEGER
+
+# Writes and handlers of several statements
+statement ok
+CREATE ROUTE person_add POST '/people' STATUS 201 RETURNS (id INTEGER, name VARCHAR) PARAM id INTEGER
+  AS INSERT INTO people VALUES ($id, $name) RETURNING *;
+
+statement ok
+CREATE ROUTE people_two POST '/two' RETURNS (n BIGINT)
+  AS $$ LET a AS SELECT id FROM people; SELECT count(*) AS n FROM a $$;
+
+statement error
+CREATE ROUTE bad POST '/bad' RETURNS (m BIGINT) AS $$ LET a AS SELECT id FROM people; SELECT count(*) AS n FROM a $$;
+----
+declares RETURNS (m), but its handler answers: n
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/people', '{"id":3,"name":"Cy"}');
+----
+[{"id":3,"name":"Cy"}]
+
+# ---------------------------------------------------------------------------
+# ... and on every request: a new column never leaks through SELECT *
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE people_rows GET '/rows' FORMAT ndjson RETURNS (id INTEGER, name VARCHAR) WITH (stream := true) AS SELECT * FROM people;
+
+statement ok
+ALTER TABLE people ADD COLUMN password VARCHAR DEFAULT 'hunter2';
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/people/1');
+----
+500	{"detail":"Route person no longer answers the columns its RETURNS declares"}
+
+query II
+SELECT status, contains(decode(body), 'hunter2') FROM quackapi_request('GET', '/rows');
+----
+500	false
+
+statement ok
+ALTER TABLE people DROP COLUMN password;
+
+query I
+SELECT status FROM quackapi_request('GET', '/people/1');
+----
+200
+
+# ---------------------------------------------------------------------------
+# The API description says the same, also for a route that runs the request's SQL
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE run_sql POST '/run' RETURNS (total BIGINT) AS $query;
+
+query I
+SELECT decode(body)::JSON -> '$.paths."/run".post.responses."200".content."application/json".schema.items'
+FROM quackapi_request('GET', '/openapi.json');
+----
+{"type":"object","properties":{"total":{"type":"integer","format":"int64"}},"required":["total"]}
+
+query I
+SELECT decode(body)::JSON -> '$.paths."/people/{id}".get.responses."200".content."application/json".schema.required'
+FROM quackapi_request('GET', '/openapi.json');
+----
+["id","name"]
+
+# ---------------------------------------------------------------------------
+# WITH (extra := 'forbid')
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE strict_list GET '/strict' PARAM page INTEGER DEFAULT 1 PARAM size INTEGER QUERY page_size DEFAULT 10
+  WITH (extra := 'forbid') AS SELECT $page AS page, $size AS size;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/strict?page=2&page_size=5');
+----
+[{"page":2,"size":5}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/strict?page=2&size=5&x=1');
+----
+422	{"detail":[{"loc":["query","size"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"},{"loc":["query","x"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"}]}
+
+statement ok
+CREATE ROUTE strict_add POST '/strict' WITH (extra := 'forbid') AS SELECT $name AS name;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/strict', '{"name":"a","admin":true}');
+----
+422	{"detail":[{"loc":["body","admin"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/strict', 'name=a&admin=1',
+  headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
+----
+422	{"detail":[{"loc":["body","admin"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/strict', '{"name":"a"}');
+----
+[{"name":"a"}]
+
+statement ok
+CREATE ROUTE strict_typed POST '/strict-typed' BODY TYPE '{"name":"VARCHAR","age":"INTEGER"}' WITH (extra := 'forbid')
+  AS SELECT $body.name AS name;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/strict-typed', '{"name":"a","age":1,"admin":true}');
+----
+422	{"detail":[{"loc":["body","admin"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"}]}
+
+query I
+SELECT status FROM quackapi_request('POST', '/strict-typed', '{"name":"a","age":1}');
+----
+200
+
+statement error
+CREATE ROUTE bad GET '/bad' WITH (extra := 'maybe') AS SELECT 1 AS n;
+----
+extra must be 'forbid' or 'ignore'
+
+# ---------------------------------------------------------------------------
+# MULTIPLE_OF, MIN_ITEMS, MAX_ITEMS and notes for the docs
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE limits GET '/limits'
+  PARAM boxes INTEGER MULTIPLE_OF 6 DEFAULT 6 DESCRIPTION 'Eggs' EXAMPLE '12'
+  PARAM weight DOUBLE MULTIPLE_OF 0.1 DEFAULT 0.3
+  PARAM ids INTEGER[] MIN_ITEMS 2 MAX_ITEMS 3 DEFAULT '[1,2]'
+  PARAM old VARCHAR DEFAULT '' DEPRECATED EXAMPLE '12'
+  PARAM secret VARCHAR DEFAULT 'no' HIDDEN
+  AS SELECT $boxes AS boxes, $weight AS weight, $ids AS ids, $old AS old, $secret AS secret;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/limits?boxes=18&weight=0.7&ids=4&ids=5&secret=yes');
+----
+[{"boxes":18,"weight":0.7,"ids":[4,5],"old":"","secret":"yes"}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/limits?boxes=7&weight=0.25&ids=4');
+----
+{"detail":[{"loc":["query","boxes"],"msg":"Input should be a multiple of 6","type":"multiple_of"},{"loc":["query","weight"],"msg":"Input should be a multiple of 0.1","type":"multiple_of"},{"loc":["query","ids"],"msg":"List should have at least 2 items after validation, not 1","type":"too_short"}]}
+
+query I
+SELECT decode(body)::JSON ->> '$.detail[0].type' FROM quackapi_request('GET', '/limits?ids=[1,2,3,4]');
+----
+too_long
+
+query I
+SELECT unnest(decode(body)::JSON -> '$.paths."/limits".get.parameters[*]') FROM quackapi_request('GET', '/openapi.json');
+----
+{"name":"boxes","in":"query","required":false,"description":"Eggs","example":12,"schema":{"type":"integer","multipleOf":6,"default":6}}
+{"name":"weight","in":"query","required":false,"schema":{"type":"number","format":"double","multipleOf":0.1,"default":0.3}}
+{"name":"ids","in":"query","required":false,"schema":{"type":"array","items":{"type":"integer"},"default":[1,2],"minItems":2,"maxItems":3}}
+{"name":"old","in":"query","required":false,"example":"12","deprecated":true,"schema":{"type":"string","default":""}}
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM n INTEGER MULTIPLE_OF 0 AS SELECT $n AS n;
+----
+MULTIPLE_OF expects a number above 0

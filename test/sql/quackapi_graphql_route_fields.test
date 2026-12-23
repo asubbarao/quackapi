@@ -207,3 +207,50 @@ query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/only', '{"query": "{ _empty __schema { queryType { fields { name } } mutationType { fields { name args { name type { name kind ofType { name } } } } } } }"}');
 ----
 200	{"data":{"_empty":"Query","__schema":{"queryType":{"fields":[{"name":"_empty"}]},"mutationType":{"fields":[{"name":"raise","args":[{"name":"id","type":{"name":null,"kind":"NON_NULL","ofType":{"name":"Int"}}},{"name":"by","type":{"name":null,"kind":"NON_NULL","ofType":{"name":"Decimal"}}}]}]}}}}
+
+# An upload is a file, and an event stream does not end with one answer
+statement ok
+CREATE ROUTE keep_file POST '/files' PARAM doc UPLOAD AS SELECT 1 AS x;
+
+statement error
+CREATE GRAPHQL FOR ROUTE keep_file;
+----
+PARAM UPLOAD takes a file
+
+statement ok
+CREATE ROUTE events GET '/events' FORMAT sse AS SELECT 1 AS x;
+
+statement error
+CREATE GRAPHQL FOR ROUTE events;
+----
+FORMAT sse sends rows while the query runs
+
+# A key in the address signs in the route as well
+statement ok
+CREATE AUTH link AS API_KEY (QUERY 'key');
+
+statement ok
+SELECT quackapi_add_api_key FROM quackapi_add_api_key('link', 'link-key', 'lin');
+
+statement ok
+CREATE ROUTE whoami GET '/whoami' REQUIRE link ENVELOPE object AS SELECT $claims_sub AS who;
+
+statement ok
+CREATE GRAPHQL FOR ROUTE whoami;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql?key=link-key', encode('{"query":"{ whoami { who } }"}'), headers := MAP {'Content-Type': 'application/json'});
+----
+{"data":{"whoami":{"who":"lin"}}}
+
+# hide_errors covers what DuckDB says about tables and views too
+statement ok
+CREATE VIEW broken AS SELECT error('secret ' || i) AS x FROM range(2) t(i);
+
+statement ok
+CREATE GRAPHQL FOR TABLE broken;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', encode('{"query":"{ broken { x } }"}'), headers := MAP {'Content-Type': 'application/json'}, hide_errors := true);
+----
+{"errors":[{"message":"Internal Server Error","extensions":{"code":"EXECUTION_FAILED"}}],"data":null}

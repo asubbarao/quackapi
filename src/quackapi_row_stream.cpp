@@ -51,7 +51,9 @@ QuackapiTextStream::QuackapiTextStream(shared_ptr<Connection> connection, const 
 }
 
 const char *QuackapiTextStream::ContentType() const {
-	return format == QuackapiRowFormat::CSV ? "text/csv; charset=utf-8" : "application/x-ndjson";
+	return format == QuackapiRowFormat::CSV     ? "text/csv; charset=utf-8"
+	       : format == QuackapiRowFormat::EVENT ? "text/event-stream"
+	                                            : "application/x-ndjson";
 }
 
 void QuackapiTextStream::Begin(string &out) {

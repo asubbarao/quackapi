@@ -1,0 +1,90 @@
+# name: test/sql/quackapi_api_extras.test
+# description: HIDDEN, OPENAPI, openapi := and the addresses and look of the docs pages
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE ROUTE shown GET '/shown' TAGS ('a') AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE quiet GET '/quiet' HIDDEN AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE noted POST '/noted' SUMMARY 'Old'
+  OPENAPI '{"summary": "New", "externalDocs": {"url": "https://docs.example"}, "responses": {"402": {"description": "Pay first"}, "422": null}}'
+  AS SELECT 1 AS n;
+
+query I
+SELECT list_sort(list_filter(json_keys(decode(body)::JSON, '$.paths'), lambda path: NOT contains(path, 'health')))
+FROM quackapi_request('GET', '/openapi.json');
+----
+[/noted, /shown]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/quiet');
+----
+[{"n":1}]
+
+query III
+SELECT op ->> 'summary', op ->> '$.externalDocs.url', json_keys(op -> 'responses')
+FROM (SELECT decode(body)::JSON -> '$.paths."/noted".post' AS op FROM quackapi_request('GET', '/openapi.json'));
+----
+New	https://docs.example	[200, 402]
+
+query IIIII
+SELECT doc ->> '$.info.title', doc ->> '$.info.contact.email', doc ->> '$.servers[0].url', doc ->> '$.tags[0].description',
+  json_keys(doc, '$.webhooks')
+FROM (SELECT decode(body)::JSON AS doc FROM quackapi_request('GET', '/openapi.json', api_title := 'Shop',
+  openapi := '{"info":{"contact":{"email":"api@example.com"},"license":{"name":"MIT"}},"servers":[{"url":"https://api.example"}],"tags":[{"name":"a","description":"First"}],"webhooks":{"new-order":{}}}'));
+----
+Shop	api@example.com	https://api.example	First	[new-order]
+
+statement error
+SELECT * FROM quackapi_request('GET', '/openapi.json', openapi := '[1]');
+----
+openapi must be a JSON object
+
+statement error
+CREATE ROUTE bad GET '/bad' OPENAPI 'nope' AS SELECT 1 AS n;
+----
+OPENAPI expects a quoted JSON object
+
+# ---------------------------------------------------------------------------
+# The pages
+# ---------------------------------------------------------------------------
+
+query I
+SELECT list(status) FROM (
+  SELECT status FROM quackapi_request('GET', '/docs') UNION ALL
+  SELECT status FROM quackapi_request('GET', '/docs', docs_url := '/api-docs') UNION ALL
+  SELECT status FROM quackapi_request('GET', '/api-docs/', docs_url := '/api-docs') UNION ALL
+  SELECT status FROM quackapi_request('GET', '/redoc', redoc_url := '') UNION ALL
+  SELECT status FROM quackapi_request('GET', '/openapi.json', openapi_url := '/v1/openapi.json') UNION ALL
+  SELECT status FROM quackapi_request('GET', '/v1/openapi.json', openapi_url := '/v1/openapi.json') UNION ALL
+  SELECT status FROM quackapi_request('GET', '/docs', openapi_url := ''));
+----
+[200, 404, 200, 404, 404, 200, 404]
+
+query IIIII
+SELECT contains(page, '<title>A &lt;b&gt; — interactive API docs</title>'), contains(page, 'src="/files/swagger/swagger-ui-bundle.js"'),
+  contains(page, 'unpkg.com'), contains(page, '{"docExpansion":"none"}'), contains(page, '%')
+FROM (SELECT decode(body) AS page FROM quackapi_request('GET', '/docs', api_title := 'A <b>', docs_assets := '/files/swagger/',
+  swagger_ui_parameters := '{"docExpansion":"none"}'));
+----
+true	true	false	true	false
+
+query II
+SELECT contains(decode(body), 'redoc.standalone.js'), contains(decode(body), '"/v1/openapi.json"')
+FROM quackapi_request('GET', '/redoc', openapi_url := '/v1/openapi.json');
+----
+true	true
+
+# A title cannot close the script or the element around it.
+query I
+SELECT contains(decode(body), '</script><script>alert') FROM quackapi_request('GET', '/docs',
+  api_title := '</script><script>alert(1)</script>', swagger_ui_parameters := '{"x":"</script><script>alert(1)"}');
+----
+false

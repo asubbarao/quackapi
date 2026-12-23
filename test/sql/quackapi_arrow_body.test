@@ -151,7 +151,7 @@ works only in the SQL of a route with BODY ARROW
 statement error
 CREATE ROUTE bad GET '/bad' FORMAT parquet WITH (stream := true) AS SELECT 1;
 ----
-stream := true needs FORMAT json, csv, ndjson or arrow
+stream := true needs FORMAT json, csv, ndjson, sse or arrow
 
 # The API description says what to send.
 query II

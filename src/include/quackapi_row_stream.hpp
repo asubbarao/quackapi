@@ -44,6 +44,9 @@ public:
 	const QuackapiControlColumns &Control() const {
 		return control;
 	}
+	const vector<string> &Names() const {
+		return names;
+	}
 
 protected:
 	vector<string> DataNames() const;

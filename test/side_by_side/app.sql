@@ -17,6 +17,8 @@ INSERT INTO books (title, isbn, genre, price, published) VALUES
 CREATE TABLE users (name VARCHAR PRIMARY KEY, password VARCHAR NOT NULL);
 INSERT INTO users VALUES ('ann', quackapi_hash_password('correct horse'));
 CREATE TABLE sent_mail (address VARCHAR);
+CREATE TABLE loans (id INTEGER PRIMARY KEY, reader VARCHAR);
+CREATE TABLE loan_books (loan INTEGER, book INTEGER REFERENCES books (id));
 
 CREATE TABLE authors (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL);
 INSERT INTO authors SELECT i, 'Author ' || i FROM range(1, 101) t(i);
@@ -31,6 +33,8 @@ INSERT INTO essays SELECT i, 1 + i % 100, 'Essay ' || i, 100 + i, DATE '2020-01-
 
 CREATE AUTH staff AS API_KEY;
 SELECT * FROM quackapi_add_api_key('staff', 'staff-key', 'sam');
+CREATE AUTH people AS BASIC (SELECT password FROM users WHERE name = $username);
+CREATE AUTH session AS JWT (SECRET 'a secret of the side-by-side shop', TOKEN_URL '/token');
 CREATE QUEUE mail;
 
 CREATE ROUTE list_books GET '/books' SUMMARY 'List books' TAGS ('books')
@@ -91,3 +95,32 @@ CREATE GRAPHQL FOR ROUTE get_book;
 
 CREATE STREAM prices GET '/prices' AS SELECT id, price FROM books WHERE id <= 2 ORDER BY id;
 CREATE STREAM echo WS '/echo' AS SELECT upper($message) AS said;
+
+CREATE ROUTE lend POST '/loans' STATUS 201 TAGS ('books') ENVELOPE object
+  PARAM id INTEGER PARAM reader VARCHAR PARAM books INTEGER[] MIN_ITEMS 1 WITH (extra := 'forbid')
+AS $$
+  INSERT INTO loans VALUES ($id, $reader);
+  INSERT INTO loan_books SELECT $id, unnest($books);
+  SELECT $id AS id, len($books) AS books
+$$;
+CREATE ROUTE loans GET '/loans' ENVELOPE object AS SELECT count(*) AS loans FROM loans;
+
+CREATE ROUTE photos POST '/photos' ENVELOPE object PARAM photos UPLOAD[] MAX_ITEMS 3 AS
+SELECT [p.filename FOR p IN $photos] AS names, list_sum([p.size FOR p IN $photos])::BIGINT AS size;
+
+CREATE ROUTE me GET '/me' REQUIRE people ENVELOPE object AS SELECT $claims_sub AS name;
+CREATE ROUTE token POST '/token' ENVELOPE object PARAM username VARCHAR PARAM password VARCHAR AS
+SELECT quackapi_sign_token('session', {'sub': name}::JSON, 3600) AS access_token, 'bearer' AS token_type
+FROM users WHERE name = $username AND quackapi_verify_password($password, password)
+UNION ALL
+SELECT quackapi_error(401, 'Wrong name or password'), NULL
+WHERE NOT EXISTS (FROM users WHERE name = $username AND quackapi_verify_password($password, password));
+CREATE ROUTE hello GET '/hello' REQUIRE session OPTIONAL ENVELOPE object AS
+SELECT 'hello ' || coalesce($claims_sub, 'stranger') AS message;
+
+CREATE ROUTE count POST '/count' FORMAT sse PARAM upto INTEGER AS
+SELECT 'tick' AS sse_event, i AS n FROM range($upto) t(i);
+
+CREATE ROUTE partner GET '/partner' CORS 'https://partner.example' ENVELOPE object AS SELECT 'yes' AS partner;
+CREATE ERROR HANDLER FOR 404 AS SELECT '<h1>Nothing here</h1>' AS html WHERE $accept = 'text/html';
+CREATE MOUNT old_shop AT '/old' TO 'http://127.0.0.1:29394';

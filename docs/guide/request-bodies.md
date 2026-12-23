@@ -43,6 +43,9 @@ curl -X POST http://127.0.0.1:8000/users \
 # HTTP 422
 ```
 
+A JSON body without any `Content-Type` is refused too, because a browser sends such a request to another site without
+asking first. `quackapi_serve(8000, strict_content_type := false)` reads it as JSON.
+
 ### Body field type error
 
 ```sh
@@ -89,6 +92,8 @@ CREATE ROUTE typed_payload POST '/typed-payload'
   BODY TYPE '{"amount":"DECIMAL(24,4)","payload":"VARIANT"}' AS
 SELECT $body.amount AS amount, $body.payload AS payload;
 ```
+
+Each field is also there under its own name: `$amount` is the same `DECIMAL(24,4)` as `$body.amount`.
 
 The amount binds directly to DECIMAL while only the flexible leaf uses VARIANT.
 A body that doesn't fit is a 422 naming the first part that is wrong, such as
@@ -151,6 +156,8 @@ def send(table):
 
 - **The columns are the contract.** Each one is looked up by name and converted to its type; other columns are left
   out. A missing column, or a value that does not convert, is a 422. A user-defined type such as an `ENUM` works.
+- A handler of [several statements](routes-and-params.md#several-statements-in-one-route) can use it, with the list of
+  columns.
 - **Without a list**, `BODY ARROW` gives the handler whatever columns the client sent. The handler is then checked only
   when a request comes.
 - **All or nothing.** The rows are one statement, so a bad row undoes the insert.
@@ -212,6 +219,31 @@ SELECT $title::VARCHAR AS title,
        $file::VARCHAR AS content,
        $filename::VARCHAR AS filename;
 ```
+
+---
+
+### Several files, their names and types
+
+`PARAM <name> UPLOAD` is one file with everything known about it, and `UPLOAD[]` takes any number under one name:
+
+```sql
+CREATE TABLE photos (name VARCHAR, content_type VARCHAR, size BIGINT, content BLOB);
+
+CREATE ROUTE add_photos POST '/photos' STATUS 201
+  PARAM photos UPLOAD[] MIN_ITEMS 1 MAX_ITEMS 5
+  AS
+INSERT INTO photos SELECT p.filename, p.content_type, p.size, p.content FROM unnest($photos) t(p)
+RETURNING name, size;
+```
+
+```sh
+curl -X POST http://127.0.0.1:8000/photos -F photos=@cat.png -F photos=@dog.png
+# [{"name":"cat.png","size":20481},{"name":"dog.png","size":18220}]
+```
+
+A file has `filename`, `content_type`, `size` and `content`, a `BLOB` with the exact bytes. The name and type are what
+the client says, so do not trust them. `PARAM cover UPLOAD DEFAULT NULL` makes a file optional. `/docs` shows a file
+picker for each.
 
 ---
 

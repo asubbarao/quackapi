@@ -59,6 +59,28 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `BODY ARROW` takes many rows in one request from pyarrow, pandas, Polars or JavaScript, and `quackapi_body()` reads
   them. See [Arrow request bodies](docs/guide/request-bodies.md#arrow-many-rows-at-once) ([#109]).
 - `max_streams` (1,000) limits open event streams, WebSockets and streamed answers ([#99]).
+- [Several statements in one route](docs/guide/routes-and-params.md#several-statements-in-one-route), written between
+  `$$` and `$$`: all of them happen or none does ([#99]).
+- [`CREATE MOUNT`](docs/guide/from-fastapi.md) sends requests that no route here answers to another server, so a
+  FastAPI app can move over one route at a time ([#99]).
+- `RETURNS (id INTEGER, …)` on a route [declares its answer](docs/guide/response-formats.md#promise-the-columns-of-an-answer).
+  A column added to the table later is never sent by accident ([#99]).
+- Sign-in with [a name and password](docs/guide/auth.md#user-name-and-password-http-basic) from your own table, with an
+  API key in the address or a cookie, and optionally, with `REQUIRE … OPTIONAL`. `TOKEN_URL` makes the Authorize
+  button of `/docs` ask for a name and password ([#99]).
+- [`FORMAT sse`](docs/guide/stream.md#events-from-a-route) sends events from any route, also from a `POST`. Columns
+  such as `sse_event` name them ([#99]).
+- [`CREATE ERROR HANDLER`](docs/guide/headers-cookies-redirects.md#your-own-error-pages) for your own error pages
+  ([#99]).
+- CORS per route, group and stream, and on `quackapi_serve` the rest of the CORS settings, `trusted_hosts`,
+  `https_redirect`, `security_headers` and `hide_errors`. See
+  [which sites and hosts may use it](docs/guide/running-a-server.md#which-sites-and-hosts-may-use-it) ([#99]).
+- `PARAM x UPLOAD` and `UPLOAD[]` give [uploaded files](docs/guide/request-bodies.md#several-files-their-names-and-types)
+  with name, type and size. A repeated header fills a list ([#99]).
+- `WITH (extra := 'forbid')`, and `MULTIPLE_OF`, `MIN_ITEMS`, `MAX_ITEMS`, `DESCRIPTION`, `EXAMPLE`, `DEPRECATED` and
+  `HIDDEN` on a `PARAM` ([#99]).
+- `HIDDEN` and `OPENAPI '<json>'` on a route, and options to move, change or host `/docs` and `/redoc`. See
+  [the guide](docs/guide/openapi.md#move-or-change-the-pages) ([#99]).
 - A [Docker image](docs/guide/docker.md) that you build yourself, and that runs one SQL file as a server ([#93]).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
   process ([#76]).
@@ -98,6 +120,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 - **A write that breaks a table's own rules no longer answers 500.** A duplicate or a missing referenced row is a 409;
   a broken `NOT NULL` or `CHECK` is a 422 ([#99]).
+- **A JSON body needs `Content-Type: application/json`**, otherwise the answer is a 422. Before, a body without any type
+  was read as JSON, which let a page on another site post one. `strict_content_type := false` brings that back ([#99]).
 - **The most specific route wins**, not the one created first: `/users/me` before `/users/:id` ([#99]).
 - Open streams and slow requests no longer use up the workers. Before, half of `worker_threads` (16) was the most
   streams that could be open, and 32 slow queries stopped every other request. `worker_threads` that you set yourself
@@ -160,6 +184,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - Closing the database right after interrupting `quackapi_selfdispatch` could crash the process ([#86]).
 - Reading models from Gin code gave some fields to the wrong model ([#63]).
 - `PARAM x INTEGER DEFAULT -5` works. It was a syntax error ([#101]).
+- Forms longer than 8 KB were refused ([#99]).
 - `''` inside a quoted value means one quote in every statement, such as a route path or a `HEADER` name ([#101]).
 
 ### Removed

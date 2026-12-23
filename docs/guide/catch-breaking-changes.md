@@ -47,7 +47,7 @@ ROLLBACK;
 | `broken` | Every request to it would fail. `detail` says why |
 | `unknown` | It depends on the request, for example a route that runs the SQL it is sent, or `BODY ARROW` without declared columns |
 
-Outside a transaction there is no "before", so only `ok`, `broken` and `unknown` appear. The check covers event streams, WebSockets, middleware and GraphQL tables too. It applies row policies the way a request does.
+Outside a transaction there is no "before", so only `ok`, `broken` and `unknown` appear. The check covers event streams, WebSockets, middleware, error handlers, the query of a `BASIC` sign-in and GraphQL tables too. A route whose [`RETURNS`](response-formats.md#promise-the-columns-of-an-answer) no longer holds is `broken`. It applies row policies the way a request does.
 
 It finds what DuckDB can know without running the query. A cast that fails on some rows, or a filter that now matches nothing, needs a replay.
 

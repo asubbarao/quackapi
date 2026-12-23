@@ -131,10 +131,62 @@ SELECT count(*) FROM items;
 2
 
 # ---------------------------------------------------------------------------
+# Handlers of several statements
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE sales (id INTEGER PRIMARY KEY, customer VARCHAR);
+
+statement ok
+CREATE TABLE sale_lines (sale_id INTEGER, item VARCHAR);
+
+statement ok
+CREATE ROUTE sell POST '/sell' STATUS 201 IDEMPOTENT (shared_keys = true) PARAM id INTEGER AS $$
+  LET added AS INSERT INTO sales VALUES ($id, $customer) RETURNING id;
+  INSERT INTO sale_lines SELECT id, $item FROM added;
+  SELECT s.id, s.customer, l.item FROM sales s JOIN sale_lines l ON l.sale_id = s.id JOIN added USING (id);
+$$;
+
+loop i 0 2
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/sell', '{"id":1,"customer":"ann","item":"tea"}', headers := MAP {'Idempotency-Key': 's1'});
+----
+201	[{"id":1,"customer":"ann","item":"tea"}]
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM sales), (SELECT count(*) FROM sale_lines);
+----
+1	1
+
+# A failure keeps nothing: neither the rows nor the key.
+query I
+SELECT status FROM quackapi_request('POST', '/sell', '{"id":1,"customer":"bob","item":"cup"}', headers := MAP {'Idempotency-Key': 's2'});
+----
+409
+
+query I
+SELECT status FROM quackapi_request('POST', '/sell', '{"id":2,"customer":"bob","item":"cup"}', headers := MAP {'Idempotency-Key': 's2'});
+----
+201
+
+query II
+SELECT (SELECT count(*) FROM sales), (SELECT count(*) FROM sale_lines);
+----
+2	2
+
+# Everyone who does not sign in shares one set of keys.
+statement error
+CREATE ROUTE bad POST '/bad' REQUIRE site OPTIONAL IDEMPOTENT AS SELECT 1 AS n;
+----
+IDEMPOTENT needs REQUIRE
+
+# ---------------------------------------------------------------------------
 # A replay neither queues a job again nor touches the answers kept for clients
 # ---------------------------------------------------------------------------
 statement ok
-FROM quackapi_record(true);
+FROM quackapi_record();
 
 statement ok
 SELECT status FROM quackapi_request('POST', '/report', '{}', headers := getvariable('full_key'));
@@ -146,7 +198,7 @@ statement ok
 SELECT status FROM quackapi_request('POST', '/load', getvariable('two'), headers := getvariable('upload'));
 
 statement ok
-FROM quackapi_record(false);
+FROM quackapi_record_stop();
 
 query I
 SELECT count(*) FROM quackapi_jobs;

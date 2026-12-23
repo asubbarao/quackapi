@@ -26,6 +26,9 @@ Speed is measured separately, in [`bench/`](../bench/README.md).
 | A path that climbs out with .. is refused before the handler sees it | yes | no |
 | A 64 MB body is refused without any setting | yes | no |
 | File upload | yes | yes |
+| Several files in one field | yes | yes |
+| A field that nobody asked for is refused, on routes that say so | yes | yes |
+| Several statements that all happen or none does | yes | yes |
 | **Answers** | | |
 | Create: 201 with the new row and its Location | yes | yes |
 | A duplicate is a 409 | yes | yes |
@@ -36,6 +39,8 @@ Speed is measured separately, in [`bench/`](../bench/README.md).
 | The same URL as CSV, by asking for text/csv | yes | no |
 | A CSV export arrives while the query still runs | yes | yes |
 | Server-sent events | yes | yes |
+| Server-sent events as the answer to a POST | yes | yes |
+| An error page of your own | yes | yes |
 | WebSocket | yes | yes |
 | 500 WebSockets open at once, and the server still answers others | yes | yes |
 | **GraphQL** | | |
@@ -50,28 +55,35 @@ Speed is measured separately, in [`bench/`](../bench/README.md).
 | An API key guards a route | yes | yes |
 | Login against a salted password hash | yes | yes |
 | Cross-origin requests work for the listed site only | yes | yes |
+| Another list of sites for one route | yes | no |
+| User name and password in the browser's own window (HTTP Basic) | yes | yes |
+| The Authorize button of /docs signs in with a name and password | yes | yes |
+| A route where signing in is optional | yes | yes |
+| Only the listed host names are answered | yes | yes |
+| Headers against sniffing and framing, with one setting | yes | no |
 | **Docs** | | |
 | /docs, /redoc and an OpenAPI 3.1 document | yes | yes |
 | The document describes the body, its limits and its allowed values | yes | yes |
 | **Running it** | | |
 | Work after the answer (sign up now, send mail later) | yes | yes |
+| Part of the API can stay in another running server | yes | no |
 | Health check without writing one | yes | no |
 | 60 clients on a query that never ends do not stop the others | yes | no |
 | A query that never ends is stopped after 30 seconds without any setting | yes | no |
 
 | Measured | Quackapi | FastAPI |
 |---|---|---|
-| Start to first answer, median of 10 | 372 ms | 565 ms |
-| Memory when idle | 71 MB | 117 MB |
-| Memory after the first tenth of 5 minutes, 16 clients | 188 MB | 176 MB |
-| Memory in the last tenth | 203 MB | 195 MB |
-| Requests answered in that time | 514,118 | 143,643 |
+| Start to first answer, median of 10 | 426 ms | 757 ms |
+| Memory when idle | 67 MB | 130 MB |
+| Memory after the first tenth of 5 minutes, 16 clients | 187 MB | 193 MB |
+| Memory in the last tenth | 201 MB | 206 MB |
+| Requests answered in that time | 475,555 | 119,579 |
 | Wrong or missing answers | 0 | 0 |
-| A GraphQL query for 20 authors with 400 essays, 8 clients, median | 24.7 ms | 257.8 ms |
-| Such queries a second | 307 | 30 |
+| A GraphQL query for 20 authors with 400 essays, 8 clients, median | 22.7 ms | 272.2 ms |
+| Such queries a second | 341 | 29 |
 
-Lines of code: app.sql 76, app.py 185, shop_graphql.py 90.
-Run 2026-12-23: fastapi 0.168.4, strawberry-graphql 0.348.0, uvicorn 0.54.0, pydantic 2.13.5, duckdb 2.0.0, Python 3.13.18.
+Lines of code: app.sql 104, app.py 260, shop_graphql.py 90.
+Run 2026-12-23: fastapi 0.168.4, strawberry-graphql 0.348.0, uvicorn 0.58.0, pydantic 2.14.4, duckdb 2.0.0, Python 3.13.18.
 <!-- end -->
 
 The last table comes from one shared 4-core machine, with the load on the same cores and one FastAPI process, as
@@ -87,7 +99,8 @@ These come from what quackapi is, and are not going to be closed:
 
 - **Your handler needs Python.** A quackapi handler is a SQL query. It can call other services
   ([`quackapi_get`, `quackapi_post`](curl_httpfs.md)) and any DuckDB extension, but not a Python library, a model in
-  memory or an SDK. If most of your routes are Python code, use FastAPI.
+  memory or an SDK. If most of your routes are Python code, use FastAPI. If a few are, keep those in FastAPI
+  [behind quackapi](guide/from-fastapi.md).
 - **Validators and dependencies written in Python.** Here a rule is a constraint on a `PARAM`, a JSON Schema, or a
   line of SQL that calls `quackapi_error`, and shared steps are [middleware](MIDDLEWARE.md) or a [group](guide/groups.md).
 - **The ecosystem.** FastAPI has years of answers, plugins and people who know it.
@@ -111,7 +124,9 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `Header()`, `Cookie()` | `PARAM x HEADER`, `PARAM s COOKIE` |
 | Pydantic body model | `$field` for each field, or [`BODY TYPE` or `BODY SCHEMA`](guide/request-bodies.md) for the whole body |
 | `Form()` | the same `$field` |
-| `File()`, `UploadFile` | `$file`, `$filename` |
+| `File()`, `UploadFile`, `list[UploadFile]` | `$file`, `$filename`, or [`PARAM photos UPLOAD[]`](guide/request-bodies.md#several-files-their-names-and-types) |
+| `ConfigDict(extra="forbid")` | `WITH (extra := 'forbid')` |
+| A session with several statements and one commit | [`AS $$ …; …; $$`](guide/routes-and-params.md#several-statements-in-one-route) |
 | `status_code=201` | `STATUS 201` |
 | `HTTPException(409, "…")` | [`quackapi_error(409, '…')`](guide/headers-cookies-redirects.md#errors-from-a-handler) |
 | `HTTPException(404)` for a missing row | `EMPTY STATUS 404` |
@@ -125,28 +140,58 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `RedirectResponse` | `STATUS 307 AS SELECT '/new' AS location` |
 | `Response.set_cookie` | a column named `set_cookie` |
 | `HTMLResponse`, `PlainTextResponse` | a column named `html` or `text` |
-| `response_model` | the columns in your `SELECT` |
-| `Depends(api_key)`, `HTTPBearer` | `CREATE AUTH …` and `REQUIRE …` |
+| `response_model` | the columns in your `SELECT`, and [`RETURNS (…)`](guide/response-formats.md#promise-the-columns-of-an-answer) to promise them |
+| `@app.exception_handler(404)` | [`CREATE ERROR HANDLER FOR 404`](guide/headers-cookies-redirects.md#your-own-error-pages) |
+| `Depends(api_key)`, `HTTPBearer` | [`CREATE AUTH …`](guide/auth.md) and `REQUIRE …` |
+| `APIKeyQuery`, `APIKeyCookie` | `AS API_KEY (QUERY 'key', COOKIE 'key')` |
+| `HTTPBasic` | [`AS BASIC (SELECT …)`](guide/auth.md#user-name-and-password-http-basic) |
+| `OAuth2PasswordBearer(tokenUrl=…)` | [`TOKEN_URL '/token'`](guide/auth.md#the-authorize-button-of-docs) |
+| `auto_error=False` | `REQUIRE … OPTIONAL` |
 | `Security(…, scopes=[…])` | [`REQUIRE … SCOPE '…'`](guide/api-keys.md#scopes) |
 | An API key table with expiry, quotas and usage (your own code) | [built in](guide/api-keys.md) |
 | `APIRouter(prefix=…, dependencies=…)` | `CREATE GROUP v1 WITH (prefix=…, auth=…)` |
 | `@app.middleware("http")` | [`CREATE MIDDLEWARE`](MIDDLEWARE.md) |
-| `CORSMiddleware` | `cors_origins := '…'` in `quackapi_serve` |
+| `CORSMiddleware` | `cors_origins := '…'` in `quackapi_serve`, and `CORS '…'` on one route |
+| `TrustedHostMiddleware`, `HTTPSRedirectMiddleware` | [`trusted_hosts`, `https_redirect`](guide/running-a-server.md#which-sites-and-hosts-may-use-it) |
 | `GZipMiddleware` | built in, see [compression](guide/compression.md) |
 | `BackgroundTasks`, Celery | [`ASYNC` on a route](guide/background-jobs.md), [`CREATE QUEUE`](guide/queue.md) |
 | Strawberry types, resolvers and data loaders | [`CREATE GRAPHQL FOR TABLE`](guide/graphql.md), and `CREATE GRAPHQL FOR ROUTE` for a query of your own |
 | Server-sent events, `WebSocket` | [`CREATE STREAM … GET` and `CREATE STREAM … WS`](guide/stream.md) |
+| `EventSourceResponse` from any route | [`FORMAT sse`](guide/stream.md#events-from-a-route) |
+| `app.mount("/v1", other_app)` | [`CREATE MOUNT v1 AT '/v1' TO 'http://…'`](guide/from-fastapi.md), for an app that runs on its own |
+| `openapi_extra`, `include_in_schema=False` | `OPENAPI '{…}'`, `HIDDEN` |
+| `docs_url`, `redoc_url`, `swagger_ui_parameters` | [the same names](guide/openapi.md#move-or-change-the-pages) |
 | `StaticFiles` | [`CREATE STATIC assets '/assets' FROM './static'`](guide/static-files.md) |
 | `FileResponse(filename=…)` | `CREATE STATIC … WITH (download = true)` |
 | `lifespan` | [`CREATE HOOK … ON START` and `ON STOP`](guide/hooks.md) |
-| fastapi-cache | [`CACHE`](guide/cache.md) |
-| fastapi-pagination | [`PAGINATE BY id`](guide/pagination.md) |
 | `TestClient` | `quackapi_request('GET', '/x')`, called from SQL |
 | `/openapi.json`, `/docs`, `/redoc` | the same addresses |
 | 422 errors | the same `{"detail":[{"loc","msg","type"}]}` shape |
 
 What has no equivalent, such as HTTPS, is under
 [not built](FEATURE_STATUS.md#not-built).
+
+### What people add to FastAPI
+
+| Often added | For | quackapi |
+|---|---|---|
+| python-multipart | Forms and uploads | built in |
+| pwdlib or passlib, PyJWT | Passwords and tokens | [built in](guide/auth.md#passwords) |
+| Authlib | Sign-in through Google, Okta and others | [`CREATE LOGIN`](guide/auth.md#signing-in-from-a-browser) |
+| slowapi | Rate limits | [`RATE LIMIT`](reference/ddl.md) |
+| sse-starlette | Server-sent events | [built in](guide/stream.md) |
+| secure | Security headers | [`security_headers := true`](guide/running-a-server.md#which-sites-and-hosts-may-use-it) |
+| Celery, arq | Work in the background | [`CREATE QUEUE`](guide/queue.md) |
+| APScheduler, fastapi-utils | Work on a timer | [`SCHEDULE`](guide/scheduled-routes.md) |
+| fastapi-crudrouter | A whole API from a table | [`CREATE API FOR TABLE`](guide/table-api.md) |
+| fastapi-cache2 | Keeping answers | [`CACHE`](guide/cache.md), which also notices when the data changes |
+| fastapi-pagination | Lists in pages | [`PAGINATE BY id`](guide/pagination.md) |
+| prometheus-fastapi-instrumentator, OpenTelemetry | Metrics and traces | [built in](guide/monitoring.md) |
+| sqladmin | An admin page | [one for the server](guide/admin-page.md), not for editing tables |
+| fastapi-mcp | Routes as tools for AI assistants | [`MCP TOOL`](guide/mcp-tools.md) |
+| strawberry-graphql | GraphQL | [`CREATE GRAPHQL`](guide/graphql.md), see [below](#graphql) |
+| SQLAlchemy, SQLModel | Talking to the database | not needed: a handler is the query |
+| Alembic | Changing tables over time | nothing; run your migrations as SQL files |
 
 ## GraphQL
 
@@ -171,6 +216,7 @@ Strawberry has these and Quackapi does not:
 | A whole number too large for 64 bits | 422 | accepted, because Python integers have no limit |
 | Which fields are sent | exactly the columns of the `SELECT` | the whole object, unless there is a `response_model` |
 | A missing value that is not a path value | reported in `query`, or in `body` when the request has a JSON body | reported where it was declared |
+| A 500 | says what went wrong in the SQL, unless you set `hide_errors := true` | says `Internal Server Error` |
 | Custom validators in Python | not run; write the check in SQL or JSON Schema | run |
 
 [Validation compared with Pydantic](PYDANTIC_PARITY.md) goes further into body checks.

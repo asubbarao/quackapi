@@ -9,8 +9,9 @@
 // keep-alive after a handler's 4xx/5xx, sending before polling for writability,
 // matching ".*" without a regex, memchr/memcpy in the multipart parser,
 // reading every X-Forwarded-For line, one allocation for an uploaded file, a
-// suffix range longer than the body, and finishing answers in pieces when the
-// server stops.
+// suffix range longer than the body, finishing answers in pieces when the
+// server stops, and in open_stream honoring set_decompress(false) and waiting
+// for data with a limit.
 
 //
 //  httplib.h
@@ -1761,6 +1762,8 @@ struct Request {
   size_t payload_max_length = CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
 
   std::string remote_addr;
+  // quackapi: the connection came from one of the trusted proxies.
+  bool from_trusted_proxy = false;
   int remote_port = -1;
   std::string local_addr;
   int local_port = -1;
@@ -2638,6 +2641,8 @@ public:
     void parse_trailers_if_needed();
     Error get_read_error() const { return body_reader_.last_error; }
     bool has_read_error() const { return body_reader_.has_error(); }
+    // quackapi: false when read() would find nothing for this long.
+    bool wait_readable_for(time_t usec) const;
 
     bool trailers_parsed_ = false;
 
@@ -12848,11 +12853,8 @@ inline bool Server::read_content(Stream &strm, Request &req, Response &res) {
     const auto &content_type = req.get_header_value("Content-Type");
     if (detail::extract_media_type(content_type) ==
         "application/x-www-form-urlencoded") {
-      if (req.body.size() > CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH) {
-        res.status = StatusCode::PayloadTooLarge_413; // NOTE: should be 414?
-        output_error_log(Error::ExceedMaxPayloadSize, &req);
-        return false;
-      }
+      // quackapi: no limit of its own. req.payload_max_length holds for every
+      // body, and a form with a long text in it is an ordinary form.
       detail::parse_query_text(req.body, req.params);
     }
     return true;
@@ -13624,6 +13626,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   auto is_trusted_peer = std::any_of(
       trusted_proxies_.begin(), trusted_proxies_.end(),
       [&](const std::string &proxy) { return proxy == remote_addr; });
+
+  req.from_trusted_proxy = is_trusted_peer;
 
   if (is_trusted_peer && req.has_header("X-Forwarded-For")) {
     // quackapi: a proxy may add its own line after the client's instead of
@@ -14420,7 +14424,8 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
       detail::is_chunked_transfer_encoding(handle.response->headers);
 
   auto content_encoding = handle.response->get_header_value("Content-Encoding");
-  if (!content_encoding.empty()) {
+  // quackapi: only with set_decompress(true), like the buffered calls.
+  if (!content_encoding.empty() && decompress_) {
     // Same policy as prepare_content_receiver(): reject a coding we know about
     // but were not built with, pass an unrecognized one through as-is.
     handle.decompressor_ = detail::create_decompressor(content_encoding);
@@ -14438,6 +14443,15 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
   }
 
   return handle;
+}
+
+// quackapi
+inline bool ClientImpl::StreamHandle::wait_readable_for(time_t usec) const {
+  return !stream_ || body_reader_.eof ||
+         (body_reader_.has_content_length &&
+          body_reader_.bytes_read >= body_reader_.content_length) ||
+         stream_->is_readable() ||
+         detail::select_read(stream_->socket(), 0, usec) != 0;
 }
 
 inline ssize_t ClientImpl::StreamHandle::read(char *buf, size_t len) {

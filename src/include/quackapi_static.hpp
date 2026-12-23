@@ -38,6 +38,9 @@ struct QuackapiStaticFolder {
 //! The absolute path of a directory, with symbolic links resolved. Throws when it is not one.
 string QuackapiStaticDirectory(const string &path);
 
+//! Whether `path` names a file in the folder, or a directory in it with an index.html.
+bool QuackapiStaticHasFile(const QuackapiStaticFolder &folder, const string &path);
+
 //! Answers GET or HEAD `req` with the file its path names in `folder`: 200, 206, 304, 307 to add a slash after a
 //! directory, or 404. Small files, and every file when `in_memory`, are put in the body, where they can be
 //! compressed, if it may hold that many bytes; others are read while they are sent. False: 404.

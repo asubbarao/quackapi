@@ -1,3 +1,4 @@
+#include "quackapi_mount.hpp"
 #include "quackapi_state.hpp"
 
 #include <algorithm>
@@ -150,6 +151,14 @@ idx_t QuackapiState::DropTableApi(const string &table) {
 	return before - routes.size();
 }
 
+//! Without a credential there is nothing that could have a scope.
+static void CheckOptional(const char *kind, const string &name, bool auth_optional, const string &require_scope) {
+	if (auth_optional && !require_scope.empty()) {
+		throw InvalidInputException("%s \"%s\": SCOPE asks for a credential, so sign-in cannot be OPTIONAL", kind,
+		                            name);
+	}
+}
+
 //! Called with routes_mutex held. No route becomes visible on failure.
 void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes,
                                       bool or_replace) {
@@ -158,6 +167,7 @@ void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vect
 			throw InvalidInputException("Route \"%s\": SCOPE needs REQUIRE <auth>, or a group that has one",
 			                            route.name);
 		}
+		CheckOptional("Route", route.name, route.auth_optional, route.require_scope);
 		auto existing = proposed.end();
 		for (auto it = proposed.begin(); it != proposed.end(); ++it) {
 			if (it->name == route.name) {
@@ -213,6 +223,7 @@ void QuackapiState::AddStream(const QuackapiStream &stream, bool or_replace) {
 	if (!stream.require_scope.empty() && stream.require_auth.empty()) {
 		throw InvalidInputException("Stream \"%s\": SCOPE needs REQUIRE <auth>", stream.name);
 	}
+	CheckOptional("Stream", stream.name, stream.auth_optional, stream.require_scope);
 	std::lock_guard<std::mutex> lock(streams_mutex);
 	auto proposed = streams;
 	PutNamed(proposed, stream, or_replace, "Stream", "STREAM");
@@ -246,6 +257,66 @@ shared_ptr<const vector<QuackapiStream>> QuackapiState::LiveStreams() {
 		PublishStreams();
 	}
 	return streams_live;
+}
+
+void QuackapiState::AddMount(const QuackapiMount &mount, bool or_replace) {
+	if (!mount.require_scope.empty() && mount.require_auth.empty()) {
+		throw InvalidInputException("Mount \"%s\": SCOPE needs REQUIRE <auth>", mount.name);
+	}
+	CheckOptional("Mount", mount.name, mount.auth_optional, mount.require_scope);
+	std::lock_guard<std::mutex> lock(mounts_mutex);
+	for (auto &other : mounts) {
+		if (other.path == mount.path && !StringUtil::CIEquals(other.name, mount.name)) {
+			throw InvalidInputException("Path \"%s\" already belongs to mount \"%s\"", mount.path, other.name);
+		}
+	}
+	PutNamed(mounts, mount, or_replace, "Mount", "MOUNT");
+}
+
+bool QuackapiState::DropMount(const string &name) {
+	std::lock_guard<std::mutex> lock(mounts_mutex);
+	return DropNamed(mounts, name);
+}
+
+bool QuackapiState::FindMount(const string &path, QuackapiMount &out) {
+	std::lock_guard<std::mutex> lock(mounts_mutex);
+	const QuackapiMount *best = nullptr;
+	for (auto &mount : mounts) {
+		if (QuackapiMountCovers(mount, path) && (!best || mount.path.size() > best->path.size())) {
+			best = &mount;
+		}
+	}
+	if (best) {
+		out = *best;
+	}
+	return best != nullptr;
+}
+
+vector<QuackapiMount> QuackapiState::SnapshotMounts() {
+	std::lock_guard<std::mutex> lock(mounts_mutex);
+	return mounts;
+}
+
+void QuackapiState::AddErrorHandler(const QuackapiErrorHandler &handler, bool or_replace) {
+	std::lock_guard<std::mutex> lock(error_handlers_mutex);
+	PutNamed(error_handlers, handler, or_replace, "Error handler for", "ERROR HANDLER");
+}
+
+bool QuackapiState::DropErrorHandler(const string &name) {
+	std::lock_guard<std::mutex> lock(error_handlers_mutex);
+	return DropNamed(error_handlers, name);
+}
+
+bool QuackapiState::FindErrorHandler(int status, QuackapiErrorHandler &out) {
+	std::lock_guard<std::mutex> lock(error_handlers_mutex);
+	return !error_handlers.empty() &&
+	       (GetNamed(error_handlers, std::to_string(status), out) ||
+	        GetNamed(error_handlers, std::to_string(status / 100) + "XX", out) || GetNamed(error_handlers, "ANY", out));
+}
+
+vector<QuackapiErrorHandler> QuackapiState::SnapshotErrorHandlers() {
+	std::lock_guard<std::mutex> lock(error_handlers_mutex);
+	return error_handlers;
 }
 
 void QuackapiState::AddStatic(const QuackapiStaticFolder &folder, bool or_replace) {

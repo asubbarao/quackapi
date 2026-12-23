@@ -5,6 +5,7 @@
 
 #include "quackapi_graphql.hpp"
 #include "quackapi_openapi.hpp"
+#include "quackapi_param.hpp"
 #include "quackapi_util.hpp"
 
 #include "httplib.hpp"
@@ -244,6 +245,11 @@ string QuackapiRouteCallError(const QuackapiRoute &route, const string &answer) 
 	if (route.method == "HEAD") {
 		return "a HEAD route has no answer to return";
 	}
+	for (auto &param : route.params) {
+		if (QuackapiIsUpload(param)) {
+			return "PARAM UPLOAD takes a file, and arguments are JSON";
+		}
+	}
 	if (route.body_blob) {
 		return "BODY BLOB takes raw bytes, and arguments are JSON";
 	}
@@ -260,7 +266,8 @@ string QuackapiRouteCallError(const QuackapiRoute &route, const string &answer) 
 		return "IDEMPOTENT (required = true) needs a header of its own for every call, and arguments are JSON";
 	}
 	if (route.stream) {
-		return "WITH (stream := true) sends rows while the query runs, and " + answer + " comes all at once";
+		return string(route.response_format == "sse" ? "FORMAT sse" : "WITH (stream := true)") +
+		       " sends rows while the query runs, and " + answer + " comes all at once";
 	}
 	return string();
 }
@@ -286,6 +293,13 @@ bool QuackapiRouteCaller::Call(const QuackapiRouteCall &route, yyjson_val *argum
 	if (IsBuiltInPath(db, call.path) || !reaches_route(call.method, call.path, route.route.name)) {
 		error = "These arguments address a different route: " + call.method + " " + call.target;
 		return false;
+	}
+	// A key in the address of the caller's request signs this one in too.
+	QuackapiAuth auth;
+	if (!route.route.require_auth.empty() && QuackapiState::Get(db).GetAuth(route.route.require_auth, auth) &&
+	    !auth.query_param.empty() && req.has_param(auth.query_param)) {
+		call.params.erase(auth.query_param);
+		call.params.emplace(auth.query_param, req.get_param_value(auth.query_param));
 	}
 	handle_request(call, answer);
 	return true;

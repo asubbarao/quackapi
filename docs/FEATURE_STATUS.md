@@ -18,6 +18,10 @@ Each row names the test that proves it. Test names without a folder are in `test
 | One object instead of a list, and a status for "no rows" | [Response formats](guide/response-formats.md) | `quackapi_envelope.test` |
 | Any DuckDB type as a parameter, patterns, repeated values, the rest of a path | [Routes](guide/routes-and-params.md) | `quackapi_param_types.test` |
 | Status, headers and errors decided by the handler; 409 and 422 for broken constraints | [Errors](guide/headers-cookies-redirects.md#errors-from-a-handler) | `quackapi_handler_answers.test` |
+| Several statements in one transaction | [Routes](guide/routes-and-params.md#several-statements-in-one-route) | `quackapi_script.test` |
+| Declared answer columns, refusing fields nobody asked for | [Response formats](guide/response-formats.md#promise-the-columns-of-an-answer) | `quackapi_returns.test` |
+| Several uploads with name and type, repeated headers | [Request bodies](guide/request-bodies.md#several-files-their-names-and-types) | `quackapi_uploads.test`, `test/python/test_web_edge.py` |
+| Your own error pages | [Errors](guide/headers-cookies-redirects.md#your-own-error-pages) | `quackapi_error_handler.test` |
 | JSON, CSV, NDJSON and Arrow of any size, sent while the query runs, compressed on the way | [Response formats](guide/response-formats.md) | `test/python/test_stream_rows.py`, `test/python/test_cache_files_pages.py`, `test/python/test_arrow.py` |
 | Lists answered one page at a time, with a `Link` to the next | [Pages](guide/pagination.md) | `quackapi_paginate.test`, `test/python/test_cache_files_pages.py` |
 | Answers kept in memory until the data changes, `ETag` and 304 | [Cache](guide/cache.md) | `quackapi_response_cache.test`, `test/python/test_cache_files_pages.py` |
@@ -25,6 +29,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Many rows in one request as Arrow, from pyarrow, pandas, Polars or JavaScript | [Request bodies](guide/request-bodies.md#arrow-many-rows-at-once) | `quackapi_arrow_body.test`, `test/python/test_arrow.py` |
 | Password hashing | [Auth](guide/auth.md#passwords) | `quackapi_passwords.test` |
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
+| Sign-in with a name and password, optional sign-in, API keys in the address or a cookie | [Auth](guide/auth.md#user-name-and-password-http-basic) | `quackapi_sign_in.test` |
 | API keys that expire, with scopes, quotas and usage; rotating and revoking them | [API keys](guide/api-keys.md) | `quackapi_api_keys.test`, `test/python/test_api_keys.py` |
 | Scopes for keys and tokens on routes, groups, streams, GraphQL and table APIs | [API keys](guide/api-keys.md#scopes) | `quackapi_api_keys.test` |
 | Tokens from Auth0, Okta, Google, Cognito and similar (RS256, ES256), with issuer and audience checks | [Auth](guide/auth.md#tokens-from-an-identity-provider) | `test/python/test_identity_provider.py`, `quackapi_jwt_provider.test` |
@@ -38,6 +43,8 @@ Each row names the test that proves it. Test names without a folder are in `test
 | SQL before and after each request | [Middleware](MIDDLEWARE.md) | `quackapi_middleware.test` |
 | Rate limits | [DDL reference](reference/ddl.md) | `quackapi_rate_limit.test` |
 | Server-sent events and WebSockets | [Streams](guide/stream.md) | `quackapi_stream.test`, `test/cpp/quackapi_websocket_test.cpp` |
+| Events from ordinary routes, named events | [Streams](guide/stream.md#events-from-a-route) | `quackapi_events.test` |
+| Sending the rest of an API to another running server | [Moving over](guide/from-fastapi.md) | `quackapi_mount.test`, `test/python/test_mount.py` |
 | Job queue with retries | [Queues](guide/queue.md) | `quackapi_queue.test` |
 | Long requests as background jobs: 202, then status and result | [Background jobs](guide/background-jobs.md) | `test/python/test_background_jobs.py`, `quackapi_async_routes.test` |
 | Idempotency keys | [Repeating a request](guide/idempotency.md) | `test/python/test_background_jobs.py`, `quackapi_async_routes.test` |
@@ -52,6 +59,8 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Routes as GraphQL fields | [GraphQL](guide/graphql.md#routes-as-fields) | `quackapi_graphql_route_fields.test` |
 | `/openapi.json`, `/docs`, `/redoc` | [OpenAPI](guide/openapi.md) | `quackapi_openapi_contract_regression.test` |
 | Summaries, tags, limits and body fields in the API description | [OpenAPI](guide/openapi.md) | `quackapi_api_docs.test` |
+| Hidden routes, extra OpenAPI, other addresses and assets for the docs pages | [OpenAPI](guide/openapi.md#move-or-change-the-pages) | `quackapi_api_extras.test` |
+| CORS per route, trusted hosts, HTTPS redirect, security headers, hidden errors | [Running a server](guide/running-a-server.md#which-sites-and-hosts-may-use-it) | `quackapi_edge.test`, `test/python/test_web_edge.py` |
 | Many open streams and slow queries without holding up other requests | [Running a server](guide/running-a-server.md) | `test/python/test_many_connections.py` |
 | Running requests, cancelling one, counts per route | [Functions](reference/functions.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
 | The same app in FastAPI and here, asked the same questions | [FastAPI](fastapi-parity.md) | `test/side_by_side/compare.py` |
@@ -70,7 +79,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Limits on time, size and memory | [Request budgets](RESOURCE_LIMITS.md) | `quackapi_resource_limits.test` |
 | Calling a route from SQL, for tests | [`test/README.md`](../test/README.md) | `quackapi_request.test` |
 | Reading routes and models out of FastAPI, Rails, Express and Gin code | [Import](from-fastapi.md) | `quackapi_from_x_native.test` |
-| SQL files that write a route out as FastAPI and TypeScript | [`quack_to_fastapi`](../bridges/to_fastapi/README.md) | `bridges/to_fastapi/example/test_app.py`, not run by CI |
+| SQL files that write a route out as FastAPI and TypeScript | [`quack_to_fastapi`](../bridges/to_fastapi/README.md) | `bridges/to_fastapi/example/test_app.py` |
 
 ## Not built
 
@@ -81,7 +90,6 @@ Each row names the test that proves it. Test names without a folder are in `test
 | HTTPS | Put nginx, Caddy or similar in front |
 | Create, update and delete endpoints made from a table | Write the route yourself, as in the [orders example](../examples/orders/README.md) |
 | GraphQL subscriptions, Relay connections and stored queries | A [stream](guide/stream.md) for live data; `limit` and `after` for pages |
-| Checking an answer against a declared schema | The `SELECT` list decides which fields are sent |
 | Sending a Parquet file piece by piece | Use JSON, CSV, NDJSON or Arrow [`WITH (stream := true)`](guide/response-formats.md) |
 
 What is planned next, and what was considered and turned down, is decided in the [roadmap](ROADMAP.md). Older design

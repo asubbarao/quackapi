@@ -378,6 +378,7 @@ GraphqlHttpResponse GraphqlServe(DatabaseInstance &db, const QuackapiGraphqlRout
 		                            LimitsOf(*con.context, endpoint),
 		                            endpoint.limit,
 		                            request.max_response_bytes,
+		                            request.hide_errors,
 		                            [&]() { return deadline.Expired(); },
 		                            request.call_route,
 		                            {}};
@@ -396,7 +397,13 @@ GraphqlHttpResponse GraphqlServe(DatabaseInstance &db, const QuackapiGraphqlRout
 		errors = std::move(ex.errors);
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
-		auto text = deadline.Expired() ? "The query took longer than this server allows." : error.RawMessage();
+		auto text = error.RawMessage();
+		if (deadline.Expired()) {
+			text = "The query took longer than this server allows.";
+		} else if (request.hide_errors) {
+			fprintf(stderr, "quackapi: internal error: %s\n", text.c_str());
+			text = "Internal Server Error";
+		}
 		errors = {{text, GraphqlLocation(), string(), deadline.Expired() ? GRAPHQL_TIMEOUT : GRAPHQL_EXECUTION_FAILED}};
 	}
 	if (response.status == 200 && !started && (new_type || !well_formed)) {

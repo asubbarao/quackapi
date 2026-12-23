@@ -199,7 +199,8 @@ static bool LetIn(DatabaseInstance &db, const QuackapiAdminOptions &options, con
 	for (const auto &header : req.headers) {
 		headers.emplace(header.first, header.second);
 	}
-	const auto caller = CheckAuth(db, options.auth, headers);
+	const auto caller =
+	    CheckAuth(db, options.auth, headers, [&req](const string &name) { return string(req.get_param_value(name)); });
 	if (!caller.ok) {
 		if (!caller.www_authenticate.empty()) {
 			res.set_header("WWW-Authenticate", caller.www_authenticate);

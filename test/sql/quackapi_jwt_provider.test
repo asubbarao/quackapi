@@ -20,7 +20,7 @@ CREATE AUTH provider_es AS JWT (ALGORITHM es256, AUDIENCE 'a', ISSUER 'i', JWKS 
 Auth provider_es: JWT_ES256
 
 query IIIIIIIIII
-SELECT * FROM quackapi_auths() WHERE name = 'provider';
+SELECT * EXCLUDE (query_param, token_url, users) FROM quackapi_auths() WHERE name = 'provider';
 ----
 provider	JWT_RS256	Authorization	NULL	https://login.example/	it's (mine)	https://login.example/keys	0	NULL	NULL
 

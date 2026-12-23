@@ -45,6 +45,8 @@ set(EXTENSION_SOURCES
     src/quackapi_group.cpp
     src/quackapi_handler_cache.cpp
     src/quackapi_ddl.cpp
+    src/quackapi_edge.cpp
+    src/quackapi_returns.cpp
     src/quackapi_api_keys.cpp
     src/quackapi_dependencies.cpp
     src/quackapi_auth.cpp
@@ -68,7 +70,10 @@ set(EXTENSION_SOURCES
     src/quackapi_openapi.cpp
     src/quackapi_param.cpp
     src/quackapi_password.cpp
+    src/quackapi_script.cpp
     src/quackapi_graphql.cpp
+    src/quackapi_error_handler.cpp
+    src/quackapi_json.cpp
     src/quackapi_graphql_execute.cpp
     src/quackapi_graphql_http.cpp
     src/quackapi_graphql_introspection.cpp
@@ -76,6 +81,7 @@ set(EXTENSION_SOURCES
     src/quackapi_graphql_operation.cpp
     src/quackapi_graphql_schema.cpp
     src/quackapi_mcp.cpp
+    src/quackapi_mount.cpp
     src/quackapi_queue.cpp
     src/quackapi_recording.cpp
     src/quackapi_replay.cpp

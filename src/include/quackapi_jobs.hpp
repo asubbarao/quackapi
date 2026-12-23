@@ -49,7 +49,7 @@ struct QuackapiKeptAnswer {
 //! Who sent an authenticated request: the same for every credential of one subject, different for any other caller.
 //! Empty for a public route. Never contains the credential itself.
 string QuackapiCallerId(DatabaseInstance &db, const string &scheme, const QuackapiAuthResult &auth_result,
-                        const case_insensitive_map_t<string> &headers);
+                        const case_insensitive_map_t<string> &headers, const QuackapiQueryLookup &query);
 //! SHA-256 in hex over the parts and their lengths, so that no two lists give the same text.
 string QuackapiHashParts(const vector<string> &parts);
 //! `bytes` unpredictable bytes from the operating system, in hex.
