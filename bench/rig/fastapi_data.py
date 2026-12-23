@@ -140,6 +140,15 @@ class Added(BaseModel):
     Count: int  # DuckDB's own name for the number of rows an INSERT added
 
 
+class MoveTotal(BaseModel):
+    moves: int
+    stock_ids: int | None
+    changes: int | None
+
+
+MOVES = (
+    "SELECT count(*) AS moves, sum(stock_id)::BIGINT AS stock_ids, sum(change)::BIGINT AS changes FROM stock_moves"
+)
 PAGE = "WHERE id >= $1 ORDER BY id LIMIT $2"
 ACCOUNTS = (
     "SELECT id, active, visits, ledger, balance, score, opened, updated_at, seen_at, alarm, token, "
@@ -271,6 +280,10 @@ def add_writable_routes(app: FastAPI, query) -> None:
     def remove_stock(id: int) -> None:
         write("DELETE FROM stock WHERE id = $1", id)
 
+    @app.get("/stock-moves/total")
+    def total_moves() -> MoveTotal:
+        return MoveTotal(**one(query(MOVES)))
+
     # Not measured: the rig puts the tables back with these before each repeat.
     @app.post("/stock/refill")
     def refill_stock() -> Added:
@@ -283,6 +296,53 @@ def add_writable_routes(app: FastAPI, query) -> None:
     @app.delete("/stock-moves")
     def clear_moves() -> Added:
         return Added(**one(write("DELETE FROM stock_moves")))
+
+
+def add_sqlite_writable_routes(app: FastAPI, query, connection) -> None:
+    """add_writable_routes on SQLite. Writers wait for each other inside SQLite, so none has to try again."""
+
+    @app.get("/stock/{id}")
+    def stock(id: int) -> Stock:
+        return Stock(**one(query("SELECT id, quantity FROM stock WHERE id = $1", id)))
+
+    @app.post("/stock-moves", status_code=201)
+    def add_move(move: Move) -> Move:
+        sql = "INSERT INTO stock_moves VALUES ($1, $2) RETURNING stock_id, change"
+        return Move(**one(query(sql, move.stock_id, move.change)))
+
+    @app.post("/stock-moves/batch", status_code=201)
+    def add_moves(batch: Batch) -> Added:
+        rows = [(move.stock_id, move.change) for move in batch.moves]
+        with connection() as con:
+            con.execute("BEGIN IMMEDIATE")
+            con.executemany("INSERT INTO stock_moves VALUES (?, ?)", rows)
+        return Added(Count=len(rows))
+
+    @app.put("/stock/{id}")
+    def set_stock(id: int, level: StockLevel) -> Stock:
+        sql = "UPDATE stock SET quantity = $2 WHERE id = $1 RETURNING id, quantity"
+        return Stock(**one(query(sql, id, level.quantity)))
+
+    @app.delete("/stock/{id}", status_code=204)
+    def remove_stock(id: int) -> None:
+        query("DELETE FROM stock WHERE id = $1", id)
+
+    @app.get("/stock-moves/total")
+    def total_moves() -> MoveTotal:
+        return MoveTotal(**one(query(MOVES)))
+
+    # Not measured: the rig puts the tables back with these before each repeat.
+    @app.post("/stock/refill")
+    def refill_stock() -> Added:
+        sql = (
+            "WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 2000000) "
+            "INSERT INTO stock SELECT id, 0 FROM ids WHERE id NOT IN (SELECT id FROM stock)"
+        )
+        return Added(Count=connection().execute(sql).rowcount)
+
+    @app.delete("/stock-moves")
+    def clear_moves() -> Added:
+        return Added(Count=connection().execute("DELETE FROM stock_moves").rowcount)
 
 
 def one(rows: list[dict]) -> dict:

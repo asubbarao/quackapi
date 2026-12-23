@@ -1,7 +1,11 @@
 -- The tests and servers for the richer data, in the shape setup.sql declares its own. Load this before setup.sql, which adds them to its lists.
--- duckdb and postgres serve seed_rich.sql. Two backends exist only here:
+-- duckdb and postgres serve seed_rich.sql. These backends exist only here:
 --   duckdb writable  each server owns a fresh DuckDB file, seed_writable.sql. One process, because processes cannot share a file they write.
 --   duckdb big       seed_big.sql, with 512 MB of memory for the whole server including what the kernel caches for it.
+--   sqlite           the same tables in a SQLite file. FastAPI reads it with Python's sqlite3, quackapi through DuckDB's sqlite extension.
+--   sqlite writable  each server owns a fresh SQLite file. FastAPI has two processes, because SQLite lets processes share a file.
+--   mysql            the same tables in MySQL. FastAPI uses asyncmy, quackapi DuckDB's mysql extension. Reads only.
+--   parquet          the DuckDB routes over views of Parquet files, on both sides.
 
 CREATE OR REPLACE VIEW data_servers AS
 SELECT UNNEST([
@@ -10,7 +14,19 @@ SELECT UNNEST([
     {server: 'fastapi', backend: 'duckdb writable', port: 8502, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 1, threads: 32, memory: NULL, route_files: []},
     {server: 'quackapi', backend: 'duckdb big', port: 8700, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, memory: '256MB', route_files: ['quackapi_big.sql']},
     {server: 'quackapi candidate', backend: 'duckdb big', port: 8701, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, memory: '256MB', route_files: ['quackapi_big.sql']},
-    {server: 'fastapi', backend: 'duckdb big', port: 8702, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, memory: '128MB', route_files: []}
+    {server: 'fastapi', backend: 'duckdb big', port: 8702, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, memory: '128MB', route_files: []},
+    {server: 'quackapi', backend: 'sqlite', port: 8900, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 8, memory: NULL, route_files: ['generated_sqlite.sql', 'quackapi_data_sqlite.sql']},
+    {server: 'quackapi candidate', backend: 'sqlite', port: 8901, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 8, memory: NULL, route_files: ['generated_sqlite.sql', 'quackapi_data_sqlite.sql']},
+    {server: 'fastapi', backend: 'sqlite', port: 8902, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 2, threads: 8, memory: NULL, route_files: []},
+    {server: 'quackapi', backend: 'sqlite writable', port: 9100, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 8, memory: NULL, route_files: ['quackapi_writable_sqlite.sql']},
+    {server: 'quackapi candidate', backend: 'sqlite writable', port: 9101, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 8, memory: NULL, route_files: ['quackapi_writable_sqlite.sql']},
+    {server: 'fastapi', backend: 'sqlite writable', port: 9102, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 2, threads: 8, memory: NULL, route_files: []},
+    {server: 'quackapi', backend: 'mysql', port: 9500, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, memory: NULL, route_files: ['generated_mysql.sql', 'quackapi_data_mysql.sql']},
+    {server: 'quackapi candidate', backend: 'mysql', port: 9501, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, memory: NULL, route_files: ['generated_mysql.sql', 'quackapi_data_mysql.sql']},
+    {server: 'fastapi', backend: 'mysql', port: 9502, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, memory: NULL, route_files: []},
+    {server: 'quackapi', backend: 'parquet', port: 9300, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 8, memory: NULL, route_files: ['generated_duckdb.sql', 'quackapi_data.sql']},
+    {server: 'quackapi candidate', backend: 'parquet', port: 9301, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 8, memory: NULL, route_files: ['generated_duckdb.sql', 'quackapi_data.sql']},
+    {server: 'fastapi', backend: 'parquet', port: 9302, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 2, threads: 8, memory: NULL, route_files: []}
 ], recursive := true);
 
 -- `during` is a second load, {method, target, body, connections, rate}, that runs beside the measured one.
@@ -20,8 +36,8 @@ SELECT UNNEST([
 -- That is Zipf's law with exponent 1.
 CREATE OR REPLACE VIEW data_tests AS
 SELECT UNNEST([
-    {test: 'every type', area: 'data', target: '/accounts\?after=[1-4][0-9]{3}', sample: '/accounts?after=1&n=1000'},
-    {test: 'every type with NULLs', area: 'data', target: '/accounts\?after=[5-9][0-9]{3}', sample: '/accounts?after=5001&n=1000'},
+    {test: 'every type', area: 'data', target: '/accounts\?after=[1-4][0-9]{3}', sample: '/accounts?after=1&n=1000', backends: ['duckdb', 'postgres', 'parquet']},
+    {test: 'every type with NULLs', area: 'data', target: '/accounts\?after=[5-9][0-9]{3}', sample: '/accounts?after=5001&n=1000', backends: ['duckdb', 'postgres', 'parquet']},
     {test: '50 columns', area: 'data', target: '/wide\?after=[1-9][0-9]{3}', sample: '/wide?after=1'},
     {test: 'hard text', area: 'data', target: '/texts\?after=[1-9][0-9]{2}', sample: '/texts?after=1&n=1000'},
     {test: 'filtered search', area: 'data', target: '/order-search\?region=(north|south|east|west)&min_amount=[1-9][0-9]{3}', sample: '/order-search?region=east&min_amount=5000&n=1000'},
@@ -39,19 +55,25 @@ SELECT UNNEST([
     {test: 'emoji over the length limit', area: 'errors', kind: 'answer', sample: '/items', body: concat('{"name":"', repeat('😀', 33), '","price":1,"quantity":1}'), expected: '422', backends: ['duckdb']},
     {test: 'escapes in a body', area: 'bodies', kind: 'answer', sample: '/items', body: '{"name":"\ud83d\ude00 \u0001 \u2028 \"q\" \\ a\u0000b","price":1,"quantity":1}', expected: '201', backends: ['duckdb']},
     {test: 'empty page', area: 'data', kind: 'answer', sample: '/orders?after=999999'},
-    {test: 'nested values', area: 'data', target: '/customers\?after=[1-4][0-9]{3}', sample: '/customers?after=1&n=1000', backends: ['duckdb']},
-    {test: 'vectors', area: 'data', target: '/vectors\?after=[1-9][0-9]{2}', sample: '/vectors?after=1&n=1000', backends: ['duckdb']},
-    {test: 'insert a row', area: 'writes', method: 'POST', target: '/stock-moves', sample: '/stock-moves', body: '{"stock_id":5,"change":-3}', expected: '201', backends: ['duckdb writable'], before_load: 'curl -s -o /dev/null -X DELETE $url/stock-moves'},
-    {test: 'insert 1000 rows', area: 'writes', method: 'POST', target: '/stock-moves/batch', sample: '/stock-moves/batch', expected: '201', backends: ['duckdb writable'], before_load: 'curl -s -o /dev/null -X DELETE $url/stock-moves',
+    {test: 'nested values', area: 'data', target: '/customers\?after=[1-4][0-9]{3}', sample: '/customers?after=1&n=1000', backends: ['duckdb', 'parquet']},
+    {test: 'vectors', area: 'data', target: '/vectors\?after=[1-9][0-9]{2}', sample: '/vectors?after=1&n=1000', backends: ['duckdb', 'parquet']},
+    {test: 'insert a row', area: 'writes', method: 'POST', target: '/stock-moves', sample: '/stock-moves', body: '{"stock_id":5,"change":-3}', expected: '201', backends: ['duckdb writable', 'sqlite writable'], before_load: 'curl -s -o /dev/null -X DELETE $url/stock-moves'},
+    {test: 'insert 1000 rows', area: 'writes', method: 'POST', target: '/stock-moves/batch', sample: '/stock-moves/batch', expected: '201', backends: ['duckdb writable', 'sqlite writable'], before_load: 'curl -s -o /dev/null -X DELETE $url/stock-moves',
      body: to_json({moves: list_transform(range(1, 1001), lambda i: {stock_id: i, change: i % 7 - 3})})::VARCHAR},
-    {test: 'update a row', area: 'writes', method: 'PUT', target: '/stock/[1-9][0-9]{5}', sample: '/stock/9', body: '{"quantity":5}', backends: ['duckdb writable']},
-    {test: 'update 5 hot rows', area: 'writes', method: 'PUT', target: '/stock/[1-5]', sample: '/stock/5', body: '{"quantity":5}', backends: ['duckdb writable']},
-    {test: 'delete a row', area: 'writes', method: 'DELETE', target: '/stock/1[0-9]{6}', sample: '/stock/2000000', expected: '204', backends: ['duckdb writable'], before_load: 'curl -s -o /dev/null -X POST $url/stock/refill'},
-    {test: 'lookup, nothing writing', area: 'writes', target: '/stock/[1-9][0-9]{5}', sample: '/stock/77', backends: ['duckdb writable']},
-    {test: 'lookup during 200 writes/s', area: 'writes', target: '/stock/[1-9][0-9]{5}', sample: '/stock/77', backends: ['duckdb writable'],
+    {test: 'update a row', area: 'writes', method: 'PUT', target: '/stock/[1-9][0-9]{5}', sample: '/stock/9', body: '{"quantity":5}', backends: ['duckdb writable', 'sqlite writable']},
+    {test: 'update 5 hot rows', area: 'writes', method: 'PUT', target: '/stock/[1-5]', sample: '/stock/5', body: '{"quantity":5}', backends: ['duckdb writable', 'sqlite writable']},
+    {test: 'delete a row', area: 'writes', method: 'DELETE', target: '/stock/1[0-9]{6}', sample: '/stock/2000000', expected: '204', backends: ['duckdb writable', 'sqlite writable'], before_load: 'curl -s -o /dev/null -X POST $url/stock/refill'},
+    {test: 'lookup, nothing writing', area: 'writes', target: '/stock/[1-9][0-9]{5}', sample: '/stock/77', backends: ['duckdb writable', 'sqlite writable']},
+    {test: 'lookup during 200 writes/s', area: 'writes', target: '/stock/[1-9][0-9]{5}', sample: '/stock/77', backends: ['duckdb writable', 'sqlite writable'],
      during: {method: 'PUT', target: '/stock/[1-9][0-9]{5}', body: '{"quantity":5}', connections: 4, rate: 200}},
-    {test: 'update a missing row', area: 'writes', kind: 'answer', method: 'PUT', sample: '/stock/9000000', body: '{"quantity":5}', expected: '404', backends: ['duckdb writable']},
-    {test: 'bad row in a batch', area: 'errors', kind: 'answer', method: 'POST', sample: '/stock-moves/batch', body: '{"moves":[{"stock_id":1,"change":1},{"stock_id":"x","change":1}]}', expected: '422', backends: ['duckdb writable']},
+    -- What was written, read back: 8 clients at once insert 40 times 1,000 rows and 200 single ones, and one row is deleted.
+    {test: 'moves are stored', area: 'writes', kind: 'answer', sample: '/stock-moves/total', backends: ['duckdb writable', 'sqlite writable'],
+     before_load: concat('curl -s -o /dev/null -X DELETE $url/stock-moves; json="Content-Type: application/json"; echo ''', to_json({moves: list_transform(range(1, 1001), lambda i: {stock_id: i, change: i % 7 - 3})}), ''' > /tmp/rig-moves.json; ',
+        'seq 40 | xargs -P 8 -I{} curl -s -o /dev/null -H "$json" -d @/tmp/rig-moves.json $url/stock-moves/batch; ',
+        'seq 200 | xargs -P 8 -I{} curl -s -o /dev/null -H "$json" -d ''{"stock_id":{},"change":2}'' $url/stock-moves')},
+    {test: 'deleted row is gone', area: 'writes', kind: 'answer', sample: '/stock/1500000', expected: '404', backends: ['duckdb writable', 'sqlite writable'], before_load: 'curl -s -o /dev/null -X DELETE $url/stock/1500000'},
+    {test: 'update a missing row', area: 'writes', kind: 'answer', method: 'PUT', sample: '/stock/9000000', body: '{"quantity":5}', expected: '404', backends: ['duckdb writable', 'sqlite writable']},
+    {test: 'bad row in a batch', area: 'errors', kind: 'answer', method: 'POST', sample: '/stock-moves/batch', body: '{"moves":[{"stock_id":1,"change":1},{"stock_id":"x","change":1}]}', expected: '422', backends: ['duckdb writable', 'sqlite writable']},
     {test: 'lookup in 10 million rows', area: 'larger than memory', target: '/events/[1-9][0-9]{6}', sample: '/events/7777777', backends: ['duckdb big'], before_load: 'echo 1 > /proc/sys/vm/drop_caches'},
     {test: 'skewed lookup in 10 million rows', area: 'larger than memory', target: '/events/([1-9]|[1-9][0-9]|[1-9][0-9]{2}|[1-9][0-9]{3}|[1-9][0-9]{4}|[1-9][0-9]{5}|[1-9][0-9]{6})', sample: '/events/1',
      backends: ['duckdb big'], before_load: 'echo 1 > /proc/sys/vm/drop_caches'}

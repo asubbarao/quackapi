@@ -209,7 +209,7 @@ The newest tuning run shows on every page, as speed and latency by number of req
 
 ## Where quackapi's routes come from
 
-`generate.sql` writes them from the FastAPI app, into `generated_duckdb.sql` and `generated_postgres.sql`. quackapi's
+`generate.sql` writes them from the FastAPI app, into `generated_duckdb.sql` and its neighbours for Postgres, SQLite and MySQL. quackapi's
 `quack_from_routes` and `quack_from_models` read the routes and Pydantic models, and the community extension
 `sitting_duck` reads the function signatures. Methods, paths, parameters, limits, defaults, status codes and the 404 answer
 all come from the Python file. A function body cannot be turned into SQL, so the SQL of each route is a row in
@@ -226,8 +226,8 @@ It also lists any FastAPI route that has no SQL yet.
 | | Every server |
 |---|---|
 | Load | The same `oha` command: same URLs, bodies, connections, duration and warmup |
-| CPU | Pinned to the same two cores. The load generator and the runner have a core each; Postgres shares the runner's, which only waits during a measurement |
-| Data | `duckdb`: the same DuckDB file, read by DuckDB 2.0.0. `postgres`: the same SQL text to the same Postgres |
+| CPU | Pinned to the same two cores. The load generator and the runner have a core each; Postgres and MySQL share the runner's, which only waits during a measurement |
+| Data | `duckdb`: the same DuckDB file, read by DuckDB 2.0.0. `postgres`, `mysql`: the same SQL text to the same database. `sqlite`: the same SQL text on the same file. `parquet`: the same DuckDB views of the same files |
 | Concurrency | The best total for each side in a tuning run from 2 to 32 handlers: 8 for quackapi and 16 for FastAPI on DuckDB, 32 for both on Postgres |
 | DuckDB engine threads | 1 per process |
 | Extras | No access log, no compression except in the gzip test, no TLS, HTTP/1.1 keep-alive |
@@ -243,6 +243,10 @@ It also lists any FastAPI route that has no SQL yet.
 - **Error bodies.** A rejected request lists the same fields on both sides, but the wording differs. For malformed
   JSON, quackapi reports `["body"]` and FastAPI `["body", 1]`, so that one test is always `not valid`.
 - **Postgres client.** quackapi goes through DuckDB's `postgres` extension; FastAPI uses psycopg or asyncpg.
+- **SQLite client.** FastAPI uses Python's own `sqlite3`, with a connection per thread that stays open. DuckDB's `sqlite` extension opens
+  the file again for every query.
+- **MySQL client.** FastAPI uses asyncmy, which sends one message for a query. DuckDB's `mysql` extension sends seven: a ping, `START
+  TRANSACTION`, a prepare, an execute, `COMMIT` and two to reset the connection.
 - **Writes** to a DuckDB file: FastAPI has one process there, not two, because several cannot write one file.
 
 Everything runs on one machine over loopback. Treat results from a four-core machine as preliminary.
@@ -271,6 +275,26 @@ quackapi get the same CPU, memory and file. FastAPI writes from one process, bec
 they write, so there it can use only one of the two cores for Python. Every server has 32 handlers in both setups; the tuning run has
 not covered them yet.
 
+### SQLite, MySQL and Parquet
+
+| Store | How quackapi reads it | What is left out |
+|---|---|---|
+| `sqlite` | `sqlite_query`, with a cast for each number because it answers in text | `accounts`, `customers` with its nested columns, `vectors`: SQLite has no date, decimal, UUID or list type |
+| `sqlite writable` | The same, on a file with write-ahead logging. Both FastAPI processes write it, which SQLite allows | |
+| `mysql` | `mysql_query` | The same tables as for `sqlite`, and writes |
+| `parquet` | The DuckDB routes unchanged, over views of Parquet files. FastAPI reads the same views | Writes |
+
+Three things about `sqlite_query` are easy to get wrong, and each gives a wrong answer without an error:
+
+- Write parameters as `?1`, `?2`. SQLite takes `$2` for a name and numbers it by where it first stands, so
+  `SET quantity = $2 WHERE id = $1` swaps the two.
+- Give an `INSERT`, `UPDATE` or `DELETE` that has parameters a `RETURNING`. Without it, version e223dc0149 of the extension runs
+  the statement with NULL in place of each parameter.
+- Reading an attached SQLite table works, but the extension sends no `WHERE`, `ORDER BY` or `LIMIT` to SQLite. Finding one row reads the
+  whole table. The `mysql` extension does send them.
+
+This is why `moves are stored` and `deleted row is gone` read back what was written: a status of 201 or 204 does not show that.
+
 The routes over this data are written by hand on both sides (`fastapi_data.py`, `quackapi_data.sql` and its neighbours), unlike the
 rest, which `generate.sql` writes from the FastAPI app. The answer checks show that they match.
 
@@ -283,16 +307,20 @@ The JSON column, map and timestamp answers need a quackapi that writes them as t
 
 ## Set up
 
-Linux, DuckDB 2.0 with quackapi, tera, shellfs and postgres, [`oha`](https://github.com/hatoo/oha), `curl`, `jq`,
+Linux, DuckDB 2.0 with quackapi, tera, shellfs, postgres, sqlite and mysql, [`oha`](https://github.com/hatoo/oha), `curl`, `jq`,
 `psql`,
-`taskset`, `setsid`, `pgrep`, a Postgres you can write to, and a Python environment. Copy `env.example` to `env` and edit it.
+`taskset`, `setsid`, `pgrep`, a Postgres and a MySQL 8 you can write to, and a Python environment. Copy `env.example` to `env` and edit it.
 
 ```bash
 uv venv venv
 uv pip install --python venv/bin/python fastapi==0.168.4 'uvicorn[standard]==0.58.0' pydantic==2.14.4 python-multipart==0.0.37 \
-  asyncpg==0.32.0 'psycopg[binary]==3.3.10' psycopg_pool duckdb==2.0.0 pytz
+  asyncpg==0.32.0 'psycopg[binary]==3.3.10' psycopg_pool duckdb==2.0.0 pytz asyncmy==0.3.0
 "$RUNNER_BIN" "$BENCH_DB" -f seed.sql -f seed_rich.sql
 "$RUNNER_BIN" "$BIG_DB" -f seed_big.sql   # about 20 seconds and 800 MB
+"$RUNNER_BIN" "$BENCH_DB" -cmd "LOAD $LOAD_SQLITE" -cmd "ATTACH '$SQLITE_DB' AS lite (TYPE sqlite, JOURNAL_MODE 'WAL')" -f seed_sqlite.sql
+"$RUNNER_BIN" "$BENCH_DB" -cmd "LOAD $LOAD_MYSQL" -cmd "ATTACH '$MYSQL_DSN' AS my (TYPE mysql)" -f seed_mysql.sql
+mkdir -p "$PARQUET_DIR"
+"$RUNNER_BIN" "$PARQUET_DB" -cmd "LOAD quackapi" -cmd "ATTACH '$BENCH_DB' AS source (READ_ONLY)" -f seed_parquet.sql
 ```
 
 Then copy the data to Postgres:
@@ -307,5 +335,6 @@ CALL postgres_execute('pg', 'ALTER TABLE orders ADD PRIMARY KEY (id)');
 CALL postgres_execute('pg', 'ANALYZE');
 ```
 
-`seed_rich_postgres.sql` copies the richer tables the same way. The `duckdb big` servers need root, or a memory cgroup you may write
+`seed_rich_postgres.sql` copies the richer tables the same way. Where DuckDB's own download site is blocked, PyPI carries its signed
+extensions as `duckdb-extension-sqlite-scanner` and `duckdb-extension-mysql-scanner`; DuckDB checks the signature when it loads them. The `duckdb big` servers need root, or a memory cgroup you may write
 to (`MEMORY_CGROUP`), because the rig limits their memory and empties the page cache before each of their measurements.
