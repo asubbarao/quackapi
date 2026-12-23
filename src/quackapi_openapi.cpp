@@ -1,4 +1,7 @@
 #include "quackapi_openapi.hpp"
+#include "quackapi_answer.hpp"
+#include "quackapi_middleware.hpp"
+#include "quackapi_param.hpp"
 
 #include "quackapi_arrow.hpp"
 
@@ -48,10 +51,10 @@ vector<string> SplitPath(const string &path) {
 vector<string> PathParamNames(const string &pattern) {
 	vector<string> names;
 	for (auto &ps : SplitPath(pattern)) {
-		if (!ps.empty() && ps[0] == ':') {
-			names.push_back(ps.substr(1));
-		} else if (ps.size() >= 2 && ps.front() == '{' && ps.back() == '}') {
-			names.push_back(ps.substr(1, ps.size() - 2));
+		string name;
+		bool rest;
+		if (QuackapiPathCapture(ps, name, rest)) {
+			names.push_back(name);
 		}
 	}
 	return names;
@@ -66,13 +69,9 @@ string OasPath(const string &pattern) {
 	}
 	for (auto &ps : segments) {
 		out += "/";
-		if (!ps.empty() && ps[0] == ':') {
-			out += "{" + ps.substr(1) + "}";
-		} else if (ps.size() >= 2 && ps.front() == '{' && ps.back() == '}') {
-			out += ps; // already OAS form
-		} else {
-			out += ps;
-		}
+		string name;
+		bool rest;
+		out += QuackapiPathCapture(ps, name, rest) ? "{" + name + "}" : ps;
 	}
 	if (out.empty()) {
 		out = "/";
@@ -125,6 +124,13 @@ string DuckTypeToOas(const LogicalType &type) {
 	case LogicalTypeId::TIMESTAMP_MS:
 	case LogicalTypeId::TIMESTAMP_NS:
 		return "{\"type\":\"string\",\"format\":\"date-time\"}";
+	case LogicalTypeId::ENUM: {
+		string values;
+		for (idx_t i = 0; i < EnumType::GetSize(type); i++) {
+			values += (i > 0 ? "," : "") + JsonString(EnumType::GetString(type, i).GetString());
+		}
+		return "{\"type\":\"string\",\"enum\":[" + values + "]}";
+	}
 	case LogicalTypeId::LIST:
 		return "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ListType::GetChildType(type)) + "}";
 	case LogicalTypeId::STRUCT: {
@@ -250,7 +256,7 @@ string AuthKindString(QuackapiAuthKind kind) {
 
 } // namespace
 
-string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
+string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 	auto routes = QuackapiState::Get(db).SnapshotRoutes();
 	auto auths = QuackapiState::Get(db).SnapshotAuths();
 
@@ -290,6 +296,40 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			}
 		}
 
+		// Document parameters in the order the route declares them, then in the order its SQL uses them.
+		auto position = [&](const string &name) {
+			for (idx_t i = 0; i < route.params.size(); i++) {
+				if (StringUtil::CIEquals(route.params[i].name, name)) {
+					return std::make_pair(i, idx_t(0));
+				}
+			}
+			return std::make_pair(idx_t(route.params.size()), idx_t(route.handler_sql.find("$" + name)));
+		};
+		std::sort(named_params.begin(), named_params.end(),
+		          [&](const string &left, const string &right) { return position(left) < position(right); });
+
+		if (!exec_route && col_names.size() == 1 && col_names[0] == "unknown") {
+			// DuckDB cannot type the columns while a parameter has no type, so give it a NULL of the type it will have.
+			auto typed = con.Prepare(QuackapiReplaceParameters(route.handler_sql, [&](const string &name) {
+				LogicalType type = LogicalType::VARCHAR;
+				auto expected = expected_types.find(name);
+				if (expected != expected_types.end() && expected->second.id() != LogicalTypeId::UNKNOWN &&
+				    expected->second.id() != LogicalTypeId::ANY) {
+					type = expected->second;
+				}
+				for (auto &param : route.params) {
+					if (StringUtil::CIEquals(param.name, name)) {
+						type = QuackapiParamType(&param, type);
+					}
+				}
+				return "CAST(NULL AS " + type.ToString() + ")";
+			}));
+			if (!typed->HasError()) {
+				col_names = QuackapiNames(typed->GetNames());
+				col_types = typed->GetTypes();
+			}
+		}
+
 		// DuckDB can defer binding a parameterized SELECT and report a placeholder
 		// column named "unknown". Recover explicit SELECT aliases from the AST.
 		if (!exec_route && col_names.size() == 1 && col_names[0] == "unknown") {
@@ -315,8 +355,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 		// Filter special response columns from response schema mode.
 		vector<string> data_col_names;
 		for (auto &n : col_names) {
-			auto lower = StringUtil::Lower(n);
-			if (lower == "location" || lower == "set_cookie" || lower == "set-cookie") {
+			if (QuackapiControlColumns::IsControl(n)) {
 				continue;
 			}
 			data_col_names.push_back(n);
@@ -348,27 +387,21 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			return s.name;
 		};
 
-		auto ParamSchema = [&](LogicalType ptype, const QuackapiParamSpec *spec, bool text_wire) {
-			if (spec && !spec->type_name.empty()) {
-				auto t = StringUtil::Upper(spec->type_name);
-				if (t == "INTEGER" || t == "INT")
-					ptype = LogicalType::INTEGER;
-				else if (t == "BIGINT")
-					ptype = LogicalType::BIGINT;
-				else if (t == "SMALLINT")
-					ptype = LogicalType::SMALLINT;
-				else if (t == "TINYINT")
-					ptype = LogicalType::TINYINT;
-				else if (t == "DOUBLE")
-					ptype = LogicalType::DOUBLE;
-				else if (t == "FLOAT" || t == "REAL")
-					ptype = LogicalType::FLOAT;
-				else if (t == "BOOLEAN" || t == "BOOL")
-					ptype = LogicalType::BOOLEAN;
-				else if (t == "VARCHAR" || t == "TEXT" || t == "STRING")
-					ptype = LogicalType::VARCHAR;
-				else if (t == "VARIANT")
-					ptype = LogicalType::VARIANT();
+		std::function<string(LogicalType, const QuackapiParamSpec *, bool)> ParamSchema;
+		ParamSchema = [&](LogicalType ptype, const QuackapiParamSpec *spec, bool text_wire) -> string {
+			ptype = QuackapiParamType(spec, ptype);
+			if (spec && ptype.id() == LogicalTypeId::LIST) {
+				// The constraints apply to each value of the list.
+				QuackapiParamSpec element = *spec;
+				element.has_default = false;
+				element.type_name.clear();
+				auto schema =
+				    "{\"type\":\"array\",\"items\":" + ParamSchema(ListType::GetChildType(ptype), &element, text_wire);
+				auto value = Value(spec->default_raw).DefaultTryCastAs(ptype);
+				if (spec->has_default && !spec->default_is_null && value) {
+					AppendOasProperty(schema, "default", QuackapiValueToJson(*value));
+				}
+				return schema + "}";
 			}
 			const bool impossible_text_numeric_variant =
 			    text_wire && ptype.id() == LogicalTypeId::VARIANT && spec && HasNumericParamBounds(*spec);
@@ -402,6 +435,8 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 					AppendOasProperty(schema, "minLength", std::to_string(spec->min_length));
 				if (spec->has_max_length)
 					AppendOasProperty(schema, "maxLength", std::to_string(spec->max_length));
+				if (!spec->pattern.empty())
+					AppendOasProperty(schema, "pattern", JsonString(spec->pattern));
 			}
 			if (spec->has_default) {
 				if (spec->default_is_null && !text_wire && ptype.id() == LogicalTypeId::VARIANT) {
@@ -437,6 +472,24 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			       spec->external_name.empty() && ListContains(named_params, spec->name);
 		};
 
+		// A field of the body rather than a query parameter: an undeclared name on a method with a body, unless a
+		// declared body leaves it out.
+		const bool declared_body = !route.body_schema.empty() || !route.body_type.empty();
+		auto IsBodyField = [&](const string &n) {
+			if (!body_capable || route.body_blob || StringUtil::CIEquals(n, "body") || ListContains(path_params, n)) {
+				return false;
+			}
+			auto spec = FindSpec(n);
+			if (spec && (spec->source == QuackapiParamSource::HEADER || spec->source == QuackapiParamSource::COOKIE ||
+			             !spec->external_name.empty() || HasVariantBodyAlternative(spec))) {
+				return false;
+			}
+			auto key = JsonString(n);
+			return !declared_body || StringUtil::Contains(route.body_schema, key) ||
+			       StringUtil::Contains(route.body_type, key);
+		};
+		vector<string> body_fields;
+
 		// parameters: path + header + cookie + query
 		string params_json = "[";
 		bool first_param = true;
@@ -458,7 +511,15 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			if (route.body_blob && StringUtil::CIEquals(n, "body")) {
 				continue;
 			}
-			if (IsClaimsParamName(n) || ListContains(path_params, n)) {
+			if (IsClaimsParamName(n) || ListContains(path_params, n) || n == "request_id" || n == "trace_id" ||
+			    n == "span_id") {
+				continue;
+			}
+			if (body_capable && StringUtil::CIEquals(n, "body")) {
+				continue;
+			}
+			if (IsBodyField(n)) {
+				body_fields.push_back(n);
 				continue;
 			}
 			if (!first_param) {
@@ -608,7 +669,30 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			    ",\"content\":{\"application/json\":{\"schema\":" + body_schema + "}}},";
 		}
 
-		// response schema (exclude location / set_cookie control columns)
+		if (request_body_json.empty() && body_capable && !body_fields.empty()) {
+			// No declared body: describe the fields the handler reads. A form sends the same ones.
+			string properties, required;
+			for (auto &field : body_fields) {
+				auto spec = FindSpec(field);
+				auto type = expected_types.find(field);
+				properties +=
+				    (properties.empty() ? "" : ",") + JsonString(field) + ":" +
+				    ParamSchema(type == expected_types.end() ? LogicalType::VARCHAR : type->second, spec, false);
+				if (!spec || !spec->has_default) {
+					required += (required.empty() ? "" : ",") + JsonString(field);
+				}
+			}
+			string schema = "{\"type\":\"object\",\"properties\":{" + properties + "}" +
+			                (required.empty() ? string() : ",\"required\":[" + required + "]") + "}";
+			request_body_json = "\"requestBody\":{\"required\":" + string(required.empty() ? "false" : "true") +
+			                    ",\"content\":{\"application/json\":{\"schema\":" + schema +
+			                    "},\"application/x-www-form-urlencoded\":{\"schema\":" + schema + "}}},";
+		} else if (request_body_json.empty() && body_capable && ListContains(named_params, "body")) {
+			request_body_json =
+			    "\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{}}}},";
+		}
+
+		// response schema (exclude the columns that shape the answer)
 		string response_schema;
 		string content_type;
 		string response_desc;
@@ -647,8 +731,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			string props = "{";
 			bool first_p = true;
 			for (idx_t i = 0; i < col_names.size(); i++) {
-				auto lower = StringUtil::Lower(col_names[i]);
-				if (lower == "location" || lower == "set_cookie" || lower == "set-cookie") {
+				if (QuackapiControlColumns::IsControl(col_names[i])) {
 					continue;
 				}
 				if (!first_p) {
@@ -704,25 +787,31 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 		string method_lc = StringUtil::Lower(route.method);
 		string op = "{";
 		op += "\"operationId\":" + JsonString(route.name) + ",";
-		op += "\"summary\":" + JsonString(route.name) + ",";
+		op += "\"summary\":" + JsonString(route.docs.summary.empty() ? route.name : route.docs.summary) + ",";
+		if (!route.docs.description.empty()) {
+			op += "\"description\":" + JsonString(route.docs.description) + ",";
+		}
+		if (route.docs.deprecated) {
+			op += "\"deprecated\":true,";
+		}
 		// OpenAPI tags from group inheritance (CSV → JSON array)
-		if (!route.tags.empty()) {
+		if (!route.docs.tags.empty()) {
 			string tags_json = "[";
 			bool first_tag = true;
 			idx_t ti = 0;
-			while (ti < route.tags.size()) {
-				while (ti < route.tags.size() &&
-				       (StringUtil::CharacterIsSpace(route.tags[ti]) || route.tags[ti] == ',')) {
+			while (ti < route.docs.tags.size()) {
+				while (ti < route.docs.tags.size() &&
+				       (StringUtil::CharacterIsSpace(route.docs.tags[ti]) || route.docs.tags[ti] == ',')) {
 					ti++;
 				}
-				if (ti >= route.tags.size()) {
+				if (ti >= route.docs.tags.size()) {
 					break;
 				}
 				idx_t te = ti;
-				while (te < route.tags.size() && route.tags[te] != ',') {
+				while (te < route.docs.tags.size() && route.docs.tags[te] != ',') {
 					te++;
 				}
-				string tag = route.tags.substr(ti, te - ti);
+				string tag = route.docs.tags.substr(ti, te - ti);
 				// trim trailing space
 				while (!tag.empty() && StringUtil::CharacterIsSpace(tag.back())) {
 					tag.pop_back();
@@ -801,14 +890,17 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 	string doc = "{";
 	doc += "\"openapi\":\"3.1.0\",";
 	doc += "\"info\":{";
-	doc += "\"title\":\"quackapi\",";
-	doc += "\"version\":\"0.2.0\",";
+	doc += "\"title\":" + JsonString(info.title.empty() ? "quackapi" : info.title) + ",";
+	doc += "\"version\":" + JsonString(info.version.empty() ? "0.2.0" : info.version) + ",";
 	doc += "\"description\":" +
-	       JsonString("Generated from the live quackapi_routes() + quackapi_auths() registries. "
-	                  "Response schemas come from Prepare() column metadata. Path params :id → {id}. "
-	                  "require_auth maps to security schemes.") +
+	       JsonString(!info.description.empty()
+	                      ? info.description
+	                      : "Generated from the live quackapi_routes() + quackapi_auths() registries. "
+	                        "Response schemas come from Prepare() column metadata. Path params :id → {id}. "
+	                        "require_auth maps to security schemes.") +
 	       "},";
-	doc += "\"servers\":[{\"url\":" + JsonString(server_url) + ",\"description\":\"quackapi_serve\"}],";
+	// The host the document came from, so that "Try it out" also works behind a proxy or a public name.
+	doc += "\"servers\":[{\"url\":\"/\"}],";
 	doc += "\"paths\":" + paths + ",";
 	doc += "\"components\":{\"securitySchemes\":" + schemes + "}";
 	doc += "}";
@@ -847,7 +939,8 @@ string OpenApiDocsHtml() {
   <script>
     window.onload = function () {
       window.ui = SwaggerUIBundle({
-        url: "/openapi.json",
+        // Next to this page, wherever a proxy has put it.
+        url: window.location.pathname.replace(/\/docs\/?$/, "/openapi.json"),
         dom_id: "#swagger-ui",
         deepLinking: true,
         presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],

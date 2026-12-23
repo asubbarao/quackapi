@@ -373,7 +373,7 @@ bool QuackapiArrowBody::HasColumn(const string &name) const {
 
 vector<QuackapiBodyColumn> QuackapiParseBodyColumns(const string &text) {
 	// DuckDB's own parser reads it, so every type it knows works.
-	Parser parser;
+	auto parser = Parser::GetBuiltinParser();
 	parser.ParseQuery("CREATE TABLE body (" + text + ")");
 	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::CREATE_STATEMENT) {
 		throw ParserException("expected (<name> <type>, ...)");
@@ -439,7 +439,7 @@ unique_ptr<TableRef> BodyColumns(const vector<QuackapiBodyColumn> &columns, uniq
 		auto name = QuackapiQuoteIdentifier(columns[i].name);
 		sql += (i ? ", CAST(" : "CAST(") + (source ? name : string("NULL")) + " AS " + columns[i].type + ") AS " + name;
 	}
-	Parser parser;
+	auto parser = Parser::GetBuiltinParser();
 	parser.ParseQuery(sql + (source ? " FROM source" : " LIMIT 0"));
 	auto select = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
 	if (source) {
@@ -490,6 +490,13 @@ void QuackapiSetRequestBody(Connection &connection, const QuackapiRoute &route, 
 	state->columns =
 	    route.body_columns.empty() ? vector<QuackapiBodyColumn>() : QuackapiParseBodyColumns(route.body_columns);
 	state->body = std::move(body);
+}
+
+void QuackapiCopyRequestBody(Connection &from, Connection &to) {
+	auto source = from.context->registered_state->Get<QuackapiBodyState>(QuackapiBodyState::KEY);
+	auto target = to.context->registered_state->GetOrCreate<QuackapiBodyState>(QuackapiBodyState::KEY);
+	target->columns = source->columns;
+	target->body = source->body;
 }
 
 vector<QuackapiBodyColumn> QuackapiGetBodyColumns(Connection &connection) {

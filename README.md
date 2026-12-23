@@ -74,6 +74,7 @@ RETURNING *;
 | Sign-in by API key or JWT | `CREATE AUTH …`, then `REQUIRE …` on a route | [Auth](docs/guide/auth.md) |
 | Rows each caller may see | `CREATE ROW ACCESS POLICY …` | [Policies](docs/guide/policies.md) |
 | Endpoints that share a prefix and sign-in | `CREATE GROUP …` | [Groups](docs/guide/groups.md) |
+| Its own errors, status and headers | `quackapi_error(404, 'No such order')`, a column named `response_status` | [Errors](docs/guide/headers-cookies-redirects.md#errors-from-a-handler) |
 | HTML, CSV, Parquet, Arrow or files | a column named `html`, or `FORMAT …` | [Response formats](docs/guide/response-formats.md) |
 | Live updates | `CREATE STREAM …` | [Streams and WebSockets](docs/guide/stream.md) |
 | Background jobs | `CREATE QUEUE …` | [Queues](docs/guide/queue.md) |
@@ -115,6 +116,8 @@ stay in the database file.
 
 - [Guide and reference](docs/index.md)
 - [What is built and what is not](docs/FEATURE_STATUS.md)
+- [Roadmap](docs/ROADMAP.md): what is planned, and what was turned down and why
+- [Compared with FastAPI](docs/fastapi-parity.md), by running both
 - [Install without the community repository, or build from source](docs/guide/install.md)
 - [Changelog](CHANGELOG.md), and [how to upgrade to 0.2.0](docs/MIGRATION.md)
 

@@ -17,12 +17,12 @@ SELECT status, body FROM quackapi_request(
 );
 ```
 
-The defaults are a 30-second execution budget, a 16 MiB response cap, and 10,000
-open connections beyond one per worker. Configure the defaults with
-`quackapi_query_timeout_ms`, `quackapi_max_response_bytes`, and
-`quackapi_max_pending_requests`, or pass the named server options. In-process
+The defaults are a 30-second execution budget, a 16 MiB response cap, 10,000
+open connections beyond one per worker and 1,000 open streams. Configure the
+defaults with `quackapi_query_timeout_ms`, `quackapi_max_response_bytes`,
+`quackapi_max_pending_requests` and `quackapi_max_streams`, or pass the named server options. In-process
 requests accept the execution and response options too. All limits must be
-positive; their maximum values are one day, 1 GiB, and 100,000 pending requests.
+positive; their maximum values are one day, 1 GiB, and 100,000 pending requests or streams.
 
 A shared watchdog interrupts an active DuckDB connection when its budget
 expires. Middleware and GraphQL inherit the request budget; outbound HTTP
@@ -79,21 +79,23 @@ PostgreSQL access uses DuckDB's `postgres` extension and its connection and
 query controls. The former quackapi-specific `pg_dsn` execution path is removed.
 
 The HTTP server keeps at most `worker_threads + max_pending_requests` connections
-open. On Linux and macOS it also stays 64 below the number of files the process may
-open, so that queries can still open theirs: with the common `ulimit -n` of 1024
-that is 960 connections, and with the macOS default of 256 it is 192. Raise
-`ulimit -n` (`LimitNOFILE=` under systemd) to serve more. Connections past the limit
-are closed; the admission mechanism does not promise an HTTP 503 response.
+open, and up to `max_streams` streams besides. On Linux and macOS `quackapi_serve`
+raises the process's own limit on open files (`ulimit -n`) as far as the system lets
+it. If that is still too low for all of these, it accepts fewer connections, so that
+queries can always open the files they need. Connections past the limit are closed;
+the admission mechanism does not promise an HTTP 503 response. A stream past
+`max_streams` gets one.
 
-Active requests remain bounded by `worker_threads`. The others wait for a worker for
-as long as it takes; `keep_alive_timeout_sec` closes only connections with no request
-waiting. Lower `max_pending_requests` to turn clients away instead of letting them
-wait.
+The others wait for a worker for as long as it takes; `keep_alive_timeout_sec` closes
+only connections with no request waiting. Lower `max_pending_requests` to turn clients
+away instead of letting them wait. What happens when slow requests hold up the workers
+is in [Running a server](guide/running-a-server.md#how-many-requests-at-once).
 
 SSE applies a finite execution budget to each query/fetch operation and a
 cumulative output cap. Once headers have been sent, a limit closes the stream;
 it cannot change its HTTP status. The initial result is retained for streaming,
-so starting a stream executes its query once. Long-lived idle streams are not
+so starting a stream executes its query once. An answer from a route `WITH (stream := true)` has the execution
+budget for each piece and no output cap. Long-lived idle streams are not
 terminated merely because the ordinary request budget elapsed.
 
 Cancellation is cooperative. DuckDB operators must observe interruption, and

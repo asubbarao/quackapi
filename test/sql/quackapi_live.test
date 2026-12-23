@@ -1,0 +1,64 @@
+# name: test/sql/quackapi_live.test
+# description: quackapi_servers, quackapi_active_requests, quackapi_route_stats and quackapi_cancel_request
+# group: [sql]
+
+require quackapi
+
+# Nothing is served yet.
+query I
+SELECT count(*) FROM quackapi_active_requests();
+----
+0
+
+query I
+SELECT count(*) FROM quackapi_route_stats();
+----
+0
+
+query II
+SELECT quackapi_cancel_request('unknown'), quackapi_cancel_request(NULL);
+----
+false	NULL
+
+statement ok
+CREATE ROUTE hello GET '/hello/:id' AS SELECT $id::INTEGER AS id;
+
+# A handler that asks about running requests finds itself.
+statement ok
+CREATE ROUTE running GET '/running' AS
+SELECT method, path, route_name, route_path, stage, cancelled, contains(sql, 'quackapi_active_requests') AS own_sql
+FROM quackapi_active_requests();
+
+query I
+SELECT * FROM quackapi_serve(29372, host := '127.0.0.1', http_client := 'httplib', access_log := false, worker_threads := 3);
+----
+http://127.0.0.1:29372
+
+query IIII
+SELECT worker_threads, busy_workers, streaming_sessions, coalesce(rejected_connections, 0) FROM quackapi_servers() WHERE port = 29372;
+----
+3	0	0	0
+
+query I
+SELECT (quackapi_get('http://127.0.0.1:29372/running')).body;
+----
+[{"method":"GET","path":"/running","route_name":"running","route_path":"/running","stage":"query","cancelled":false,"own_sql":true}]
+
+query I
+SELECT [(quackapi_get('http://127.0.0.1:29372/hello/1')).status, (quackapi_get('http://127.0.0.1:29372/hello/x')).status];
+----
+[200, 422]
+
+query IIIIIII
+SELECT port, route_path, requests, client_errors, server_errors, error_rate, p50_ms > 0 AND p50_ms <= p99_ms AND p99_ms <= max_ms
+FROM quackapi_route_stats() WHERE route_name = 'hello';
+----
+29372	/hello/:id	2	1	0	0.0	true
+
+statement ok
+SELECT * FROM quackapi_stop(29372);
+
+query I
+SELECT count(*) FROM quackapi_servers();
+----
+0

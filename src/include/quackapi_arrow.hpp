@@ -2,7 +2,9 @@
 
 #include "duckdb/common/arrow/arrow.hpp"
 #include "duckdb/common/arrow/arrow_appender.hpp"
+#include "duckdb/common/arrow/arrow_wrapper.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/function/function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 
@@ -97,6 +99,8 @@ struct QuackapiBodyState : public ClientContextState {
 
 //! Makes quackapi_body() work on this connection. No `body` stands for one without rows, to plan the handler with.
 void QuackapiSetRequestBody(Connection &connection, const QuackapiRoute &route, shared_ptr<QuackapiArrowBody> body);
+//! Makes quackapi_body() return the same on `to` as on `from`.
+void QuackapiCopyRequestBody(Connection &from, Connection &to);
 //! The columns quackapi_body() was declared with; empty without a declaration.
 vector<QuackapiBodyColumn> QuackapiGetBodyColumns(Connection &connection);
 //! True for the scan that quackapi_body() turns into. It gives the same rows however often it runs.

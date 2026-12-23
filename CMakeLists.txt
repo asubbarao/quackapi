@@ -32,6 +32,7 @@ include_directories(src/include)
 
 set(EXTENSION_SOURCES
     src/quackapi_extension.cpp
+    src/quackapi_answer.cpp
     src/quackapi_registry.cpp
     src/quackapi_server.cpp
     src/quackapi_connection_pool.cpp
@@ -45,9 +46,13 @@ set(EXTENSION_SOURCES
     src/quackapi_clause.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_limits.cpp
+    src/quackapi_live.cpp
+    src/quackapi_live_functions.cpp
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
     src/quackapi_openapi.cpp
+    src/quackapi_param.cpp
+    src/quackapi_password.cpp
     src/quackapi_graphql.cpp
     src/quackapi_queue.cpp
     src/quackapi_policy.cpp
@@ -56,6 +61,7 @@ set(EXTENSION_SOURCES
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp
     src/quackapi_write_conflict.cpp
+    src/quackapi_row_stream.cpp
     src/quackapi_row_writer.cpp
     src/quackapi_arrow.cpp
     src/quackapi_arrow_codecs.cpp

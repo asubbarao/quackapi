@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "quackapi_live.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
@@ -15,6 +16,7 @@
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_openapi.hpp"
 #include "quackapi_util.hpp"
 
 namespace quackapi_httplib {
@@ -45,6 +47,7 @@ static constexpr int64_t QUACKAPI_MAX_PAYLOAD_MAX_LENGTH = 1024ll * 1024ll * 102
 //! Default HTTP worker thread-pool size (httplib TaskQueue).
 static constexpr size_t QUACKAPI_DEFAULT_WORKER_THREADS = 32;
 static constexpr int32_t QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS = 10000;
+static constexpr size_t QUACKAPI_MAX_WORKER_THREADS = 128;
 //! Default keep-alive max requests per connection.
 static constexpr size_t QUACKAPI_DEFAULT_KEEP_ALIVE_MAX = 10000;
 //! Default keep-alive idle timeout (seconds).
@@ -83,6 +86,9 @@ struct QuackapiServeOptions {
 	bool cancel_on_disconnect = false;
 	//! Remember each handler's parameters so a repeat request plans its SQL once instead of twice.
 	bool handler_cache = true;
+	//! Serve /docs, /redoc and /openapi.json.
+	bool docs = true;
+	QuackapiApiInfo api_info;
 
 	// --- Batteries: logging (ON by default) ---
 	//! Access log + server log verbosity. Default INFO.
@@ -114,8 +120,11 @@ struct QuackapiServeOptions {
 	bool health_routes = true;
 
 	// --- Batteries: transport (overridable; sensible server defaults) ---
-	//! httplib worker threads (max concurrent handlers). Default 32.
-	int32_t worker_threads = static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
+	//! Requests answered at the same time. 0: QUACKAPI_DEFAULT_WORKER_THREADS, and up to QUACKAPI_MAX_WORKER_THREADS
+	//! while slow ones hold those up. A number is exact.
+	int32_t worker_threads = 0;
+	//! Open SSE streams, WebSockets and streamed answers, each on its own thread besides the workers.
+	int32_t max_streams = 1000;
 	//! Keep-alive max requests per connection. Default 10000.
 	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	//! Keep-alive idle timeout seconds. Default 10.
@@ -268,6 +277,21 @@ private:
 	size_t count = 0;
 };
 
+//! How loaded one server is, as quackapi_servers() lists it. -1 where the platform's pool cannot tell.
+struct QuackapiServerLoad {
+	string host;
+	int port = 0;
+	string http_client;
+	string http_client_reason;
+	int64_t workers = 0;
+	int64_t busy_workers = 0;
+	int64_t open_connections = -1;
+	int64_t waiting_requests = -1;
+	int64_t rejected_connections = -1;
+	//! Open SSE streams, WebSocket sessions and streamed answers.
+	int64_t streaming_sessions = 0;
+};
+
 //! Parse log_level named param / setting. Accepts silent|error|warn|info|debug
 //! (case-insensitive). Unknown → INFO.
 QuackapiLogLevel ParseQuackapiLogLevel(const string &raw);
@@ -317,6 +341,11 @@ public:
 	}
 	//! Copy the retained records oldest-first while holding only the ring lock.
 	std::vector<QuackapiRequestRecord> SnapshotRequests() const;
+	//! Requests in progress and per-route counters.
+	QuackapiLive &Live() {
+		return live;
+	}
+	QuackapiServerLoad Load();
 	//! Keep per-sink counters queryable without exposing sink ownership to the registry.
 	std::vector<QuackapiTelemetryStatus> SnapshotTelemetryStatus() const;
 	//! Flush queued telemetry without stopping the server.
@@ -338,6 +367,9 @@ private:
 	bool PrepareRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool BindRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool ExecuteRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	void StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	void SendInPieces(struct QuackapiRequestRun &run, shared_ptr<class QuackapiBodySource> source,
+	                  shared_ptr<void> place, string first, bool more);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	//! Before a WebSocket upgrade: match a WS stream, check policy/Origin and bind
 	//! its parameters. Returns true after answering 4xx over HTTP instead.
@@ -365,9 +397,10 @@ private:
 	unique_ptr<quackapi_httplib::Server> server;
 	std::vector<std::thread> listen_threads;
 	std::atomic<bool> is_running {false};
-	std::atomic<idx_t> websocket_sessions {0};
-	idx_t websocket_session_limit = 1;
+	std::atomic<idx_t> open_streams {0};
+	idx_t stream_limit = 1;
 	unique_ptr<QuackapiRequestRing> request_ring;
+	QuackapiLive live;
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;
 };
 

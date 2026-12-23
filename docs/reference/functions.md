@@ -6,7 +6,7 @@ Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ## Server lifecycle
 
-### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, reuse_port := …, trusted_proxies := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, handler_cache := …)`
+### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, reuse_port := …, trusted_proxies := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, docs := …, api_title := …, api_version := …, api_description := …)`
 
 The former `pg_dsn` / `quackapi_pg_dsn` native adapter is removed. Nonempty
 legacy settings fail explicitly; use DuckDB's `postgres` extension and an
@@ -17,7 +17,7 @@ attached catalog instead.
 |--|--|
 | **Kind** | Table function |
 | **Args** | `port INTEGER` optional (default in implementation if omitted — prefer passing explicitly, e.g. `8000`) |
-| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
+| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`, and up to 128 while slow requests hold those up; a number you set is exact), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `max_streams BIGINT` (default `1000`; open event streams, WebSockets and streamed answers), `docs BOOLEAN` (default `true`; `false` turns off `/docs`, `/redoc` and `/openapi.json`), `api_title VARCHAR`, `api_version VARCHAR`, `api_description VARCHAR` (what the API description says about itself), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
 | **Returns** | `listen_url VARCHAR` |
 
 ```sql
@@ -161,11 +161,77 @@ SELECT * FROM quackapi_stop();
 | | |
 |--|--|
 | **Kind** | Table function |
-| **Returns** | `host`, `port`, `listen_url`, `http_client` (`curl` or `httplib`), `http_client_reason` |
+| **Returns** | `host`, `port`, `listen_url`, `http_client` (`curl` or `httplib`), `http_client_reason`, `worker_threads`, `busy_workers`, `open_connections`, `waiting_requests`, `rejected_connections`, `streaming_sessions` |
+
+One row per server, with its load at this moment:
+
+| Column | Meaning |
+|--|--|
+| `busy_workers` | Workers serving a request now. More than `worker_threads` when others stand in for slow requests. Streams are not counted, except on Windows, where they hold a worker |
+| `waiting_requests` | Connections with a request that no worker has started reading. Above 0 for long means that the server needs more workers or faster handlers |
+| `open_connections` | Connections open now, idle ones included |
+| `rejected_connections` | Connections closed since the server started because `worker_threads + max_pending_requests` were open |
+| `streaming_sessions` | SSE streams, WebSockets and streamed answers open now, of `max_streams` |
+
+`open_connections`, `waiting_requests` and `rejected_connections` are NULL on Windows, where a connection holds its worker.
 
 ```sql
-SELECT * FROM quackapi_servers();
+SELECT port, busy_workers, worker_threads, waiting_requests FROM quackapi_servers();
 ```
+
+---
+
+### `quackapi_active_requests()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `port`, `request_id`, `method`, `path`, `route_name`, `route_path`, `client_ip`, `stage`, `age_ms`, `stage_ms`, `sql`, `cancelled` |
+
+One row per request that a server is working on now. `stage` is `reading` (the request is arriving), `handling`
+(routing, authentication and checks), `query` (the handler's SQL), `writing` (the answer is leaving) or `streaming` (an
+SSE stream or WebSocket). `age_ms` counts from the start of the request and `stage_ms` from the start of its stage. `sql`
+is the handler as `quackapi_routes()` shows it, without parameter values, and `path` has no query string.
+
+```sql
+FROM quackapi_active_requests() WHERE age_ms > 1000 ORDER BY age_ms DESC;
+```
+
+### `quackapi_cancel_request(request_id)`
+
+| | |
+|--|--|
+| **Kind** | Scalar function |
+| **Returns** | `BOOLEAN`: `true` if a request with this ID was running its query or streaming, `false` if not |
+
+Interrupts the request's SQL. The client gets `503 {"detail":"Request cancelled"}`; a stream or WebSocket ends
+once the query it is running, if any, has finished. A request
+that sent its own `X-Request-ID` keeps it, so two requests can share an ID, and both are cancelled.
+
+```sql
+SELECT quackapi_cancel_request(request_id) FROM quackapi_active_requests() WHERE route_name = 'report' AND age_ms > 10000;
+```
+
+### `quackapi_route_stats()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `port`, `route_name`, `route_path`, `window_sec`, `requests`, `requests_per_sec`, `client_errors`, `server_errors`, `error_rate`, `p50_ms`, `p90_ms`, `p99_ms`, `max_ms`, `requests_total`, `client_errors_total`, `server_errors_total` |
+
+One row per route that has been called since its server started; requests that matched no route have a NULL name. The
+`_total` columns count from the start, the others cover the last minute (`window_sec` is at most 65, and shorter just after
+the start). `client_errors` are 4xx and `server_errors` 5xx; `error_rate` is the share of 5xx. Percentiles are within about
+5%, and NULL for a route without a request in the window. They are counters, so a busy server cannot push requests out of
+them as it does with `quackapi_requests()`, and they do not depend on the access log.
+
+```sql
+FROM quackapi_route_stats() ORDER BY p99_ms DESC;
+```
+
+**Asking a full server.** These functions run in the server's own process. When every worker is busy, a route that calls
+them has to wait too, but SQL in the shell that started the server answers at once. They show other clients' paths, IP
+addresses and SQL, and can stop their requests: put `REQUIRE <scheme>` on any route that calls them.
 
 ---
 
@@ -276,6 +342,25 @@ Errors if scheme missing or not `API_KEY`.
 SELECT (quackapi_verify_auth('site', 'k-secret')).ok;     -- true
 SELECT (quackapi_verify_auth('site', 'wrong')).status;    -- 401
 ```
+
+---
+
+### `quackapi_hash_password(password)`
+
+Scalar. A salted PBKDF2-SHA256 hash in Django's `pbkdf2_sha256` format, 600,000 rounds. See [Passwords](../guide/auth.md#passwords).
+
+### `quackapi_verify_password(password, hash)`
+
+Scalar. `true` when the password made the hash. A hash that is NULL or malformed gives `false`.
+
+---
+
+## Errors
+
+### `quackapi_error(status, detail [, headers])`
+
+Scalar that never returns: it ends the request with this status (400 to 599) and `{"detail": detail}`. `headers` is a
+`MAP` or `STRUCT`. See [Errors from a handler](../guide/headers-cookies-redirects.md#errors-from-a-handler).
 
 ---
 
@@ -486,7 +571,8 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `SET quackapi_query_timeout_ms = N` | Query execution budget; default `30000` |
 | `SET quackapi_max_response_bytes = N` | Uncompressed response cap; default `16777216` |
 | `SET quackapi_max_request_bytes = N` | Server upload ceiling; default `8388608`, maximum `1073741824`; routes without an explicit override still use 8 MiB |
-| `SET quackapi_max_pending_requests = N` | Open connections allowed beyond one per worker; default `10000` |
+| `SET quackapi_max_pending_requests = N` | Open connections beyond the workers; default `10000` |
+| `SET quackapi_max_streams = N` | Open event streams, WebSockets and streamed answers; default `1000` |
 | `SET quackapi_selfdispatch_max_threads = N` | Process-wide self-dispatch task admission cap (no private worker threads); exhausted admission runs inline; default `256`, `0` always inline |
 | `SET quackapi_max_nesting_depth = N` | How many `quackapi_selfdispatch` and `quackapi_request` calls may nest inside one another; a deeper dispatch returns a 422 receipt, a deeper request a 508 response; default `32`, must be positive |
 | `SET quackapi_graphql_allow_all = true\|false` | Legacy global GraphQL open mode; default `false` |
