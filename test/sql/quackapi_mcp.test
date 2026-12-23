@@ -1,0 +1,518 @@
+# name: test/sql/quackapi_mcp.test
+# description: Routes offered as Model Context Protocol tools at /mcp (CREATE ROUTE … MCP TOOL)
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE orders AS SELECT * FROM (SELECT 1 AS id, 'acme' AS tenant, 12.50::DECIMAL(10,2) AS total
+  UNION ALL SELECT 2, 'beta', 99.00 UNION ALL SELECT 3, 'acme', 7.25) ORDER BY id;
+
+statement ok
+CREATE ROUTE hidden GET '/hidden' AS SELECT 1 AS secret;
+
+# ---------------------------------------------------------------------------
+# Nothing is offered until a route asks for it
+# ---------------------------------------------------------------------------
+statement ok
+CREATE MACRO rpc(method, params) AS
+  json_object('jsonrpc', '2.0', 'id', 7, 'method', method, 'params', params::JSON)::VARCHAR;
+
+statement ok
+CREATE MACRO call_tool(name, arguments) AS
+  rpc('tools/call', json_object('name', name, 'arguments', arguments::JSON));
+
+query I
+SELECT status FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'));
+----
+404
+
+statement ok
+CREATE ROUTE order_get GET '/orders/:id' ENVELOPE object EMPTY STATUS 404
+  MCP TOOL 'Look up one order by its number. It''s exact.'
+  PARAM id INTEGER GE 1 AS SELECT id, total FROM orders WHERE id = $id::INTEGER;
+
+statement ok
+CREATE ROUTE order_find GET '/orders' MCP TOOL 'Orders of at least a given total'
+  PARAM min_total DOUBLE DEFAULT 0 PARAM lim INTEGER DEFAULT 10 LE 50
+  AS SELECT id, $request_id IS NOT NULL AS stamped FROM orders WHERE total >= $min_total ORDER BY id LIMIT $lim;
+
+query II
+SELECT name, mcp_tool FROM quackapi_routes() WHERE mcp_tool IS NOT NULL ORDER BY name;
+----
+order_find	Orders of at least a given total
+order_get	Look up one order by its number. It's exact.
+
+# Only the routes with the clause are listed, and server-stamped names are not arguments
+query II
+SELECT t.tool ->> 'name', t.tool ->> 'description'
+FROM (SELECT unnest((decode(body)::JSON -> '$.result.tools')::JSON[]) AS tool
+      FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'))) t;
+----
+order_get	Look up one order by its number. It's exact.
+order_find	Orders of at least a given total
+
+query I
+SELECT decode(body)::JSON -> '$.result.tools[0].inputSchema'
+FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'));
+----
+{"type":"object","properties":{"id":{"type":"integer","minimum":1}},"required":["id"],"additionalProperties":false}
+
+query III
+SELECT json_keys(schema, '$.properties').list_sort(), schema -> '$.required', schema -> '$.properties.lim'
+FROM (SELECT decode(body)::JSON -> '$.result.tools[1].inputSchema' AS schema
+      FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}')));
+----
+[lim, min_total]	NULL	{"type":"integer","maximum":50,"default":10}
+
+# ---------------------------------------------------------------------------
+# Calls answer what the route answers
+# ---------------------------------------------------------------------------
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/mcp', call_tool('order_get', '{"id": 1}'));
+----
+200	{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"{\"id\":1,\"total\":12.50}"}],"isError":false}}
+
+statement ok
+CREATE MACRO answer(body) AS decode(body)::JSON ->> '$.result.content[0].text';
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('order_find', '{"min_total": 10, "lim": null}'));
+----
+[{"id":1,"stamped":true},{"id":2,"stamped":true}]
+
+# The route validates: a wrong type, a bound and an empty result come back as errors the model can read
+query II
+SELECT decode(body)::JSON -> '$.result.isError', starts_with(answer(body), 'HTTP 422')
+FROM quackapi_request('POST', '/mcp', call_tool('order_get', '{"id": "one"}'));
+----
+true	true
+
+query I
+SELECT contains(answer(body), 'greater than or equal to 1')
+FROM quackapi_request('POST', '/mcp', call_tool('order_get', '{"id": 0}'));
+----
+true
+
+query I
+SELECT replace(answer(body), chr(10), ' ') FROM quackapi_request('POST', '/mcp', call_tool('order_get', '{"id": 44}'));
+----
+HTTP 404 {"detail":"Not Found"}
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('order_get', '{}'));
+----
+Missing required argument "id"
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('order_get', '{"id": 1, "nope": 2}'));
+----
+Unknown argument "nope". This tool takes: id
+
+# A route without the clause cannot be called, and its name is not confirmed
+query I
+SELECT decode(body)::JSON -> 'error' FROM quackapi_request('POST', '/mcp', call_tool('hidden', '{}'));
+----
+{"code":-32602,"message":"Unknown tool: hidden"}
+
+# Arguments cannot steer a call to a route that is not a tool
+statement ok
+CREATE ROUTE order_secret GET '/orders/secret' AS SELECT 'leaked' AS x;
+
+statement ok
+CREATE ROUTE order_admin GET '/orders/:id/admin' AS SELECT 'leaked' AS x;
+
+statement ok
+CREATE ROUTE page GET '/:slug' MCP TOOL 'A page' AS SELECT $slug AS slug;
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('order_get', '{"id": "secret"}'));
+----
+These arguments address a different route: GET /orders/secret
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('order_get', '{"id": "1/admin"}'));
+----
+Argument "id" must be a non-empty value without "/"
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('page', '{"slug": "openapi.json"}'));
+----
+These arguments address a different route: GET /openapi.json
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('page', '{"slug": "a b?c=d%2F"}'));
+----
+[{"slug":"a b?c=d%2F"}]
+
+# ---------------------------------------------------------------------------
+# Bodies
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE order_add POST '/orders' STATUS 201 MCP TOOL 'Add an order'
+  PARAM total DECIMAL PARAM note VARCHAR DEFAULT 'none'
+  AS INSERT INTO orders VALUES ($id::BIGINT % 1000, concat($tenant::VARCHAR, ' ', $note), $total::DECIMAL(10,2))
+     RETURNING id, tenant, total;
+
+query II
+SELECT tool -> 'annotations', json_keys(tool, '$.inputSchema.properties').list_sort()
+FROM (SELECT unnest((decode(body)::JSON -> '$.result.tools')::JSON[]) AS tool
+      FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'))) t WHERE tool ->> 'name' IN ('order_add', 'page');
+----
+{"readOnlyHint":true}	[slug]
+{"readOnlyHint":false}	[id, note, tenant, total]
+
+# Digits past a double's precision reach the handler as sent
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp',
+  call_tool('order_add', '{"id": 9007199254740993, "tenant": "it''s \"x\"", "total": 3.10}'));
+----
+[{"id":993,"tenant":"it's \"x\" none","total":3.10}]
+
+statement ok
+CREATE ROUTE typed POST '/typed/:id' MCP TOOL 'Count the items'
+  BODY TYPE '{"items":[{"sku":"VARCHAR","qty":"INTEGER"}]}' PARAM scale INTEGER DEFAULT 1
+  AS SELECT $id AS id, list_sum(list_transform($body.items, lambda i: i.qty)) * $scale AS qty;
+
+query II
+SELECT json_extract_string(tool, '$.inputSchema.properties.body.properties.items.type'), tool -> '$.inputSchema.required'
+FROM (SELECT unnest((decode(body)::JSON -> '$.result.tools')::JSON[]) AS tool
+      FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'))) t WHERE tool ->> 'name' = 'typed';
+----
+array	["id","body"]
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp',
+  call_tool('typed', '{"id": "a", "scale": 10, "body": {"items": [{"sku": "x", "qty": 2}, {"sku": "y", "qty": 3}]}}'));
+----
+[{"id":"a","qty":50}]
+
+query I
+SELECT starts_with(answer(body), 'HTTP 422') FROM quackapi_request('POST', '/mcp',
+  call_tool('typed', '{"id": "a", "body": {"items": [{"sku": "x", "qty": "two"}]}}'));
+----
+true
+
+# Header parameters belong to the client: they are sent with the MCP request, never listed or taken as arguments
+statement ok
+CREATE ROUTE region GET '/region' MCP TOOL 'The region' PARAM x_region VARCHAR HEADER AS SELECT $x_region AS region;
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('region', '{}'), headers := MAP {'X-Region': 'eu'});
+----
+[{"region":"eu"}]
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('region', '{"x_region": "us"}'), headers := MAP {'X-Region': 'eu'});
+----
+Unknown argument "x_region". This tool takes: none
+
+# ---------------------------------------------------------------------------
+# The same sign-in, row policy, middleware and rate limit as over HTTP
+# ---------------------------------------------------------------------------
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+SELECT * FROM quackapi_add_api_key('keys', 'k-acme', 'acme');
+
+statement ok
+SELECT * FROM quackapi_add_api_key('keys', 'k-beta', 'beta');
+
+statement ok
+CREATE TABLE invoices AS SELECT 1 AS id, 'acme' AS tenant UNION ALL SELECT 2, 'beta';
+
+statement ok
+CREATE ROW ACCESS POLICY own_rows AS (tenant VARCHAR) RETURNS BOOLEAN USING (tenant = $claims_sub);
+
+statement ok
+ALTER TABLE invoices ADD ROW ACCESS POLICY own_rows ON (tenant);
+
+statement ok
+CREATE GROUP billing WITH (prefix='/billing', auth=keys);
+
+statement ok
+CREATE ROUTE invoice_list GET '/invoices' GROUP billing MCP TOOL 'The caller''s invoices' AS SELECT id, tenant FROM invoices ORDER BY id;
+
+query I
+SELECT starts_with(answer(body), 'HTTP 401') FROM quackapi_request('POST', '/mcp', call_tool('invoice_list', '{}'));
+----
+true
+
+query I
+SELECT starts_with(answer(body), 'HTTP 401')
+FROM quackapi_request('POST', '/mcp', call_tool('invoice_list', '{}'), headers := MAP {'X-API-Key': 'wrong'});
+----
+true
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('invoice_list', '{}'), headers := MAP {'X-API-Key': 'k-acme'});
+----
+[{"id":1,"tenant":"acme"}]
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('invoice_list', '{}'), headers := MAP {'Authorization': 'Bearer k-beta'});
+----
+[{"id":2,"tenant":"beta"}]
+
+statement ok
+CREATE MIDDLEWARE no_beta BEFORE GROUP billing AS
+  SELECT $auth_subject <> 'beta' AS allow, CASE WHEN $auth_subject = 'beta' THEN 403 END AS status,
+         CASE WHEN $auth_subject = 'beta' THEN '{"detail":"suspended"}' END AS body;
+
+query I
+SELECT replace(answer(body), chr(10), ' ') FROM quackapi_request('POST', '/mcp', call_tool('invoice_list', '{}'), headers := MAP {'X-API-Key': 'k-beta'});
+----
+HTTP 403 {"detail":"suspended"}
+
+statement ok
+CREATE ROUTE limited GET '/limited' RATE LIMIT 1 PER 60 MCP TOOL 'Once a minute' AS SELECT 1 AS n;
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('limited', '{}'));
+----
+[{"n":1}]
+
+query I
+SELECT starts_with(answer(body), 'HTTP 429 Retry-After: ') FROM quackapi_request('POST', '/mcp', call_tool('limited', '{}'));
+----
+true
+
+# ---------------------------------------------------------------------------
+# Browsers and transport
+# ---------------------------------------------------------------------------
+
+# Any Origin is refused unless listed, also one that equals Host (DNS rebinding) and an empty one
+query I
+SELECT status FROM quackapi_request('POST', '/mcp', call_tool('page', '{"slug":"x"}'), headers := MAP {'Origin': 'https://evil.example'});
+----
+403
+
+query I
+SELECT status FROM quackapi_request('POST', '/mcp', call_tool('page', '{"slug":"x"}'),
+  headers := MAP {'Origin': 'http://evil.example:8000', 'Host': 'evil.example:8000'});
+----
+403
+
+query I
+SELECT status FROM quackapi_request('POST', '/mcp', call_tool('page', '{"slug":"x"}'), headers := MAP {'Origin': 'null'});
+----
+403
+
+# The types a form can post without a preflight
+query I
+SELECT status FROM quackapi_request('POST', '/mcp', call_tool('page', '{"slug":"x"}'), headers := MAP {'Content-Type': 'text/plain'});
+----
+415
+
+query II
+SELECT status, headers['Allow'] FROM quackapi_request('GET', '/mcp');
+----
+405	POST
+
+query II
+SELECT status, decode(body)::JSON -> '$.error.code' FROM quackapi_request('POST', '/mcp', '{"jsonrpc":');
+----
+400	-32700
+
+query II
+SELECT status, decode(body)::JSON -> '$.error.code' FROM quackapi_request('POST', '/mcp', '[' || rpc('ping', '{}') || ']');
+----
+400	-32600
+
+# ---------------------------------------------------------------------------
+# Revisions up to 2025-11-25: initialize first
+# ---------------------------------------------------------------------------
+query III
+SELECT r ->> 'protocolVersion', r -> 'capabilities', r ->> '$.serverInfo.name'
+FROM (SELECT decode(body)::JSON -> 'result' AS r FROM quackapi_request('POST', '/mcp', rpc('initialize', '{"protocolVersion":"2025-06-18"}')));
+----
+2025-06-18	{"tools":{}}	quackapi
+
+query I
+SELECT decode(body)::JSON ->> '$.result.protocolVersion' FROM quackapi_request('POST', '/mcp', rpc('initialize', '{"protocolVersion":"2024-11-05"}'));
+----
+2025-11-25
+
+query II
+SELECT status, octet_length(body) FROM quackapi_request('POST', '/mcp', '{"jsonrpc":"2.0","method":"notifications/initialized"}');
+----
+202	0
+
+# A call without an id is a notification, so it runs nothing
+query I
+SELECT status FROM quackapi_request('POST', '/mcp',
+  '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"order_add","arguments":{"id":555,"tenant":"t","total":1}}}');
+----
+202
+
+query I
+SELECT count(*) FROM orders WHERE id = 555;
+----
+0
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/mcp', rpc('ping', '{}'), headers := MAP {'MCP-Protocol-Version': '2025-11-25'});
+----
+200	{"jsonrpc":"2.0","id":7,"result":{}}
+
+query II
+SELECT status, decode(body)::JSON -> '$.error.code' FROM quackapi_request('POST', '/mcp', rpc('resources/list', '{}'));
+----
+200	-32601
+
+# ---------------------------------------------------------------------------
+# Revision 2026-07-28: every request names its version, and headers must match the body
+# ---------------------------------------------------------------------------
+statement ok
+CREATE MACRO meta(version) AS json_object('io.modelcontextprotocol/protocolVersion', version);
+
+query III
+SELECT status, r -> 'supportedVersions', r ->> 'resultType'
+FROM (SELECT status, decode(body)::JSON -> 'result' AS r
+      FROM quackapi_request('POST', '/mcp', rpc('server/discover', json_object('_meta', meta('2026-07-28'))),
+        headers := MAP {'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'server/discover'}));
+----
+200	["2026-07-28"]	complete
+
+query III
+SELECT status, decode(body)::JSON ->> '$.result.resultType', answer(body)
+FROM quackapi_request('POST', '/mcp', rpc('tools/call', json_object('name', 'page', 'arguments', {slug: 'x'}, '_meta', meta('2026-07-28'))),
+  headers := MAP {'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call', 'Mcp-Name': '=?base64?cGFnZQ==?='});
+----
+200	complete	[{"slug":"x"}]
+
+query II
+SELECT status, decode(body)::JSON -> '$.error.code'
+FROM quackapi_request('POST', '/mcp', rpc('tools/call', json_object('name', 'page', 'arguments', {slug: 'x'}, '_meta', meta('2026-07-28'))),
+  headers := MAP {'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call', 'Mcp-Name': 'region'});
+----
+400	-32020
+
+query II
+SELECT status, decode(body)::JSON -> '$.error.code'
+FROM quackapi_request('POST', '/mcp', rpc('tools/list', json_object('_meta', meta('2026-07-28'))),
+  headers := MAP {'MCP-Protocol-Version': '2025-11-25', 'Mcp-Method': 'tools/list'});
+----
+400	-32020
+
+query II
+SELECT status, decode(body)::JSON -> '$.error'
+FROM quackapi_request('POST', '/mcp', rpc('tools/list', json_object('_meta', meta('1900-01-01'))),
+  headers := MAP {'MCP-Protocol-Version': '1900-01-01', 'Mcp-Method': 'tools/list'});
+----
+400	{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28","2025-11-25","2025-06-18","2025-03-26"],"requested":"1900-01-01"}}
+
+query II
+SELECT status, decode(body)::JSON -> '$.error.code'
+FROM quackapi_request('POST', '/mcp', rpc('ping', json_object('_meta', meta('2026-07-28'))),
+  headers := MAP {'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'ping'});
+----
+404	-32601
+
+# ---------------------------------------------------------------------------
+# DDL
+# ---------------------------------------------------------------------------
+statement error
+CREATE ROUTE bad GET '/bad' MCP TOOL AS SELECT 1 AS n;
+----
+MCP TOOL expects a quoted description
+
+statement error
+CREATE ROUTE bad GET '/bad' MCP TOOL ' ' AS SELECT 1 AS n;
+----
+MCP TOOL expects a quoted description
+
+statement error
+CREATE ROUTE bad GET '/bad' FORMAT parquet MCP TOOL 'x' AS SELECT 1 AS n;
+----
+a tool result is text
+
+statement error
+CREATE ROUTE bad PUT '/bad' MCP TOOL 'x' BODY BLOB AS SELECT octet_length($body) AS n;
+----
+BODY BLOB takes raw bytes
+
+# Replacing a route without the clause withdraws the tool
+statement ok
+CREATE OR REPLACE ROUTE page GET '/:slug' AS SELECT $slug AS slug;
+
+query I
+SELECT decode(body)::JSON ->> '$.error.message' FROM quackapi_request('POST', '/mcp', call_tool('page', '{"slug":"x"}'));
+----
+Unknown tool: page
+
+# An app's own /mcp route keeps the path
+statement ok
+CREATE ROUTE own_mcp POST '/mcp' AS SELECT 'mine' AS server;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'));
+----
+[{"server":"mine"}]
+
+statement ok
+DROP ROUTE own_mcp;
+
+# ---------------------------------------------------------------------------
+# With the rest of the route options
+# ---------------------------------------------------------------------------
+
+# The more specific route answers a path, whichever was created first, and so does a stream.
+statement ok
+CREATE ROUTE item GET '/item/:id' MCP TOOL 'One item' AS SELECT $id AS id;
+
+statement ok
+CREATE ROUTE item_latest GET '/item/latest' AS SELECT 'private' AS id;
+
+statement ok
+CREATE STREAM item_feed GET '/item/feed' AS SELECT 1 AS n;
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('item', '{"id": "latest"}'));
+----
+These arguments address a different route: GET /item/latest
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('item', '{"id": "feed"}'));
+----
+These arguments address a different route: GET /item/feed
+
+# The rest of a path may have slashes, but does not leave it.
+statement ok
+CREATE ROUTE file_get GET '/files/{name:path}' MCP TOOL 'One file' AS SELECT $name AS name;
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('file_get', '{"name": "a b/c%2F.txt"}'));
+----
+[{"name":"a b/c%2F.txt"}]
+
+query I
+SELECT answer(body) LIKE 'These arguments address a different route%'
+FROM quackapi_request('POST', '/mcp', call_tool('file_get', '{"name": "../orders"}'));
+----
+true
+
+# Body fields that the API description lists as a body are arguments all the same.
+statement ok
+CREATE ROUTE note_add POST '/notes' MCP TOOL 'Add a note' PARAM stars INTEGER DEFAULT 1
+  AS SELECT $title AS title, $stars AS stars;
+
+query II
+SELECT t.tool -> '$.inputSchema.required', list_sort(json_keys(t.tool, '$.inputSchema.properties'))
+FROM (SELECT unnest((decode(body)::JSON -> '$.result.tools')::JSON[]) AS tool
+      FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'))) t WHERE tool ->> 'name' = 'note_add';
+----
+["title"]	[stars, title]
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('note_add', '{"title": "hello"}'));
+----
+[{"title":"hello","stars":1}]
+
+statement error
+CREATE ROUTE all_rows GET '/all' FORMAT csv MCP TOOL 'Everything' WITH (stream := true) AS SELECT 1 AS n;
+----
+a tool result comes all at once

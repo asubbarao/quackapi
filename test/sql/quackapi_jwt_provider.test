@@ -55,6 +55,16 @@ CREATE AUTH bad AS JWT (JWKS 'https://login.example/keys', SECRET 's', ISSUER 'i
 and not both
 
 statement error
+CREATE AUTH bad AS JWT (SECRET 's', SCOPE 'orders:read');
+----
+SCOPE applies to JWKS only
+
+statement error
+CREATE AUTH bad AS JWT (JWKS 'https://login.example/keys', ALGORITHM RS256, ISSUER 'i', AUDIENCE 'a', SCOPE 'a"b');
+----
+SCOPE must be scope names
+
+statement error
 CREATE AUTH bad AS JWT (SECRET 's', ALGORITHM RS256);
 ----
 Only ALGORITHM HS256

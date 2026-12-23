@@ -68,7 +68,7 @@ void Fields(V &v, SavedFormat &format) {
 template <class V>
 void Fields(V &v, QuackapiAuth &auth) {
 	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, leeway_seconds,
-	       refresh_seconds, previous_secret, signature_style, tolerance_sec] = auth;
+	       refresh_seconds, scope, previous_secret, signature_style, tolerance_sec] = auth;
 	v.Field("name", name);
 	v.Field("kind", kind);
 	v.Field("header", header);
@@ -80,6 +80,7 @@ void Fields(V &v, QuackapiAuth &auth) {
 	v.Field("cookie", cookie);
 	v.Field("leeway_seconds", leeway_seconds);
 	v.Field("refresh_seconds", refresh_seconds);
+	v.Field("scope", scope);
 	v.Secret("previous_secret", previous_secret);
 	v.Field("signature_style", signature_style);
 	v.Field("tolerance_sec", tolerance_sec);
@@ -204,9 +205,9 @@ template <class V>
 void Fields(V &v, QuackapiRoute &route) {
 	auto &[name, method, pattern, handler_sql, status, require_auth, params, body_schema, body_type, body_blob,
 	       group_name, docs, stream, max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by,
-	       response_format, response_envelope, empty_status, empty_body, timeout_sec, schedule, table_api, async_queue,
-	       async_timeout_sec, async_keep_sec, idempotency_header, idempotency_required, idempotency_shared,
-	       idempotency_keep_sec] = route;
+	       response_format, response_envelope, empty_status, empty_body, timeout_sec, schedule, table_api,
+	       mcp_description, async_queue, async_timeout_sec, async_keep_sec, idempotency_header, idempotency_required,
+	       idempotency_shared, idempotency_keep_sec] = route;
 	auto &[summary, description, tags, deprecated] = docs;
 	v.Field("name", name);
 	v.Field("method", method);
@@ -235,6 +236,7 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("timeout_sec", timeout_sec);
 	v.Field("schedule", schedule);
 	v.Field("table_api", table_api);
+	v.Field("mcp_description", mcp_description);
 	v.Field("async_queue", async_queue);
 	v.Field("async_timeout_sec", async_timeout_sec);
 	v.Field("async_keep_sec", async_keep_sec);

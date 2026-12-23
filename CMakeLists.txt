@@ -58,6 +58,7 @@ set(EXTENSION_SOURCES
     src/quackapi_param.cpp
     src/quackapi_password.cpp
     src/quackapi_graphql.cpp
+    src/quackapi_mcp.cpp
     src/quackapi_queue.cpp
     src/quackapi_jobs.cpp
     src/quackapi_idempotency.cpp

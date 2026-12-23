@@ -28,21 +28,23 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 13. [Background jobs](guide/queue.md)
 14. [Routes that also run on a schedule](guide/scheduled-routes.md)
 15. [Endpoints that run the SQL they are sent](guide/sql-over-http.md)
-16. [Calling other services](curl_httpfs.md)
-17. [Data from Postgres](guide/postgres.md)
-18. [Recipes with other DuckDB extensions](guide/extension-composition.md)
+16. [Routes as tools for AI assistants (MCP)](guide/mcp-tools.md)
+17. [Calling other services](curl_httpfs.md)
+18. [Data from Postgres](guide/postgres.md)
+19. [Recipes with other DuckDB extensions](guide/extension-composition.md)
 
 **Run it**
 
-19. [Install](guide/install.md)
-20. [Running a server](guide/running-a-server.md)
-21. [HTTPS](guide/https.md)
-22. [Keeping your API after a restart](guide/after-a-restart.md)
-23. [Running the server fast](guide/performance.md)
-24. [Limits on time, size and memory](RESOURCE_LIMITS.md)
-25. [Compression](guide/compression.md)
-26. [Static files](guide/static-files.md)
-27. [Logging the SQL that runs](../QUERY_LOGGING.md)
+20. [Install](guide/install.md)
+21. [Running a server](guide/running-a-server.md)
+22. [Docker](guide/docker.md)
+23. [HTTPS](guide/https.md)
+24. [Keeping your API after a restart](guide/after-a-restart.md)
+25. [Running the server fast](guide/performance.md)
+26. [Limits on time, size and memory](RESOURCE_LIMITS.md)
+27. [Compression](guide/compression.md)
+28. [Static files](guide/static-files.md)
+29. [Logging the SQL that runs](../QUERY_LOGGING.md)
 
 ## Reference
 

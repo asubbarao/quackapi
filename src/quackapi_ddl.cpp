@@ -12,6 +12,7 @@
 #include "quackapi_ddl.hpp"
 #include "quackapi_idempotency.hpp"
 #include "quackapi_jobs.hpp"
+#include "quackapi_mcp.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -212,6 +213,7 @@ private:
 	string Description();
 	string Tags();
 	string Deprecated();
+	string McpTool();
 	string Body();
 	string Param();
 	void ParamSource(QuackapiParamSpec &spec);
@@ -462,6 +464,20 @@ string RouteClauses::Tags() {
 //! DEPRECATED
 string RouteClauses::Deprecated() {
 	route.docs.deprecated = true;
+	return string();
+}
+
+//! MCP TOOL '<description>'
+string RouteClauses::McpTool() {
+	if (!QuackapiConsumeKeyword(rest, "TOOL")) {
+		return "Expected MCP TOOL '<description>'";
+	}
+	if (!route.mcp_description.empty()) {
+		return "MCP TOOL specified more than once";
+	}
+	if (!QuackapiConsumeQuoted(rest, route.mcp_description) || QuackapiTrim(route.mcp_description).empty()) {
+		return "MCP TOOL expects a quoted description: it is how an assistant decides when to call the route";
+	}
 	return string();
 }
 
@@ -766,7 +782,7 @@ string RouteClauses::Parse() {
 	        Consume("ASYNC", &RouteClauses::Async, error) || Consume("IDEMPOTENT", &RouteClauses::Idempotent, error) ||
 	        Consume("SUMMARY", &RouteClauses::Summary, error) ||
 	        Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
-	        Consume("DEPRECATED", &RouteClauses::Deprecated, error))) {
+	        Consume("DEPRECATED", &RouteClauses::Deprecated, error) || Consume("MCP", &RouteClauses::McpTool, error))) {
 	}
 	if (!error.empty()) {
 		return error;
@@ -805,6 +821,12 @@ string RouteClauses::Parse() {
 		return "Expected AS <select> in CREATE ROUTE";
 	}
 	route.handler_sql = rest;
+	if (!route.mcp_description.empty()) {
+		auto tool_error = QuackapiMcpToolError(route);
+		if (!tool_error.empty()) {
+			return "Route \"" + route.name + "\" cannot be an MCP TOOL: " + tool_error;
+		}
+	}
 	return string();
 }
 
@@ -816,7 +838,7 @@ string RouteClauses::Parse() {
 //!     [GROUP <name> | IN GROUP <name>]
 //!     [ASYNC [(queue = <name>, timeout = '1h', keep = '24h')]]
 //!     [IDEMPOTENT [(header = '<name>', required = true, keep = '24h', shared_keys = true)]]
-//!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED]
+//!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED] [MCP TOOL '<description>']
 //!     [BODY SCHEMA '<json-schema>'] [BODY TYPE '<duckdb-json-structure>']
 //!     [PARAM <name> [<type>] [HEADER|COOKIE [wire-name]]
 //!              [DEFAULT <lit>] [GE/GT/LE/LT/MIN_LENGTH/MAX_LENGTH <n>] [PATTERN '<regex>'] ... ]

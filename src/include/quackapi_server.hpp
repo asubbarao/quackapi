@@ -388,6 +388,8 @@ private:
 	bool ExecuteRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	void StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
+	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	//! Before a WebSocket upgrade: match a WS stream, check policy/Origin and bind
 	//! its parameters. Returns true after answering 4xx over HTTP instead.
 	bool RejectWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);

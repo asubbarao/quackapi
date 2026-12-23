@@ -1,0 +1,16 @@
+# Only what the Dockerfile compiles, so that editing docs or tests does not rebuild the image.
+*
+!CMakeLists.txt
+!Makefile
+!docker
+!duckdb
+!extension-ci-tools
+!extension_config.cmake
+!src
+!test/cpp
+!third_party
+**/.git
+duckdb/benchmark
+duckdb/build
+duckdb/data
+duckdb/test
