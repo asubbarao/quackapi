@@ -27,7 +27,7 @@ statement ok
 CREATE API FOR TABLE items WRITABLE REQUIRE keys;
 
 statement ok
-CREATE ROUTE checked GET '/checked' SUMMARY 'Sizes' DESCRIPTION 'By code' TAGS 'a,b' DEPRECATED
+CREATE ROUTE checked GET '/checked' SUMMARY 'Sizes' DESCRIPTION 'By code' TAGS ('a', 'b') DEPRECATED
   PARAM code VARCHAR PATTERN '^[a-z]+$' PARAM size size
   AS SELECT $code AS code, $size::VARCHAR AS size;
 
@@ -114,7 +114,7 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/items?name=pen',
 200	[{"id":1,"name":"pen"}]
 
 query I
-SELECT status FROM quackapi_request('POST', '/items', body := '{"id":2,"name":"ink"}',
+SELECT status FROM quackapi_request('POST', '/items', '{"id":2,"name":"ink"}',
   headers := MAP {'X-API-Key': 'saved-routes-key', 'Content-Type': 'application/json'});
 ----
 201
