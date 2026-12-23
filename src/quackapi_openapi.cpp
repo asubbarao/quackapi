@@ -175,6 +175,44 @@ string ParamTypeToOas(const LogicalType &type) {
 	return DuckTypeToOas(type);
 }
 
+//! {"type":"object","properties":{...}} for the columns or body fields of a table route.
+string TableFieldsToOas(const vector<QuackapiTableField> &fields, bool is_body) {
+	string properties, required;
+	for (auto &field : fields) {
+		auto schema = DuckTypeToOas(field.type);
+		if (is_body && field.type.IsJSONType()) {
+			schema = "{}";
+		} else if (is_body && field.type.id() == LogicalTypeId::ARRAY) {
+			schema = "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ArrayType::GetChildType(field.type)) + "}";
+		} else if (!is_body && (field.type.id() == LogicalTypeId::MAP || field.type.id() == LogicalTypeId::UNION ||
+		                        field.type.IsJSONType())) {
+			// The row writer answers with their text.
+			schema = "{\"type\":\"string\"}";
+		}
+		if (field.nullable && schema != "{}") {
+			// OpenAPI 3.1 uses JSON Schema null, not the 3.0 nullable keyword.
+			schema = "{\"anyOf\":[" + schema + ",{\"type\":\"null\"}]}";
+		}
+		if (!field.description.empty()) {
+			schema.pop_back();
+			schema += string(schema.size() > 1 ? "," : "") + "\"description\":" + JsonString(field.description) + "}";
+		}
+		properties += (properties.empty() ? "" : ",") + JsonString(field.name) + ":" + schema;
+		if (field.required) {
+			required += (required.empty() ? "" : ",") + JsonString(field.name);
+		}
+	}
+	return "{\"type\":\"object\",\"properties\":{" + properties + "}" +
+	       (required.empty() ? "" : ",\"required\":[" + required + "]") +
+	       (is_body ? ",\"additionalProperties\":false}" : "}");
+}
+
+string ErrorResponseOas(const char *status, const char *description) {
+	return string(",\"") + status + "\":{\"description\":" + JsonString(description) +
+	       ",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":"
+	       "\"string\"}}}}}}";
+}
+
 enum class ResponseMode { JSON, HTML, TEXT };
 
 ResponseMode ModeFor(const vector<string> &names) {
@@ -244,20 +282,13 @@ void AppendOasProperty(string &schema, const string &name, const string &json_va
 	schema += JsonString(name) + ":" + json_value;
 }
 
-string AuthKindString(QuackapiAuthKind kind) {
-	switch (kind) {
-	case QuackapiAuthKind::API_KEY:
-		return "API_KEY";
-	case QuackapiAuthKind::JWT_HS256:
-		return "JWT_HS256";
-	}
-	return "API_KEY";
-}
-
 } // namespace
 
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
-	auto routes = QuackapiState::Get(db).SnapshotRoutes();
+	return BuildOpenApiDocument(db, QuackapiState::Get(db).SnapshotRoutes(), info);
+}
+
+string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes, const QuackapiApiInfo &info) {
 	auto auths = QuackapiState::Get(db).SnapshotAuths();
 
 	// path → method_lc → operation JSON object
@@ -272,6 +303,14 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 	Connection con(db);
 
 	for (auto &route : routes) {
+		QuackapiTableDescription table;
+		if (route.table_api) {
+			try {
+				table = QuackapiDescribeTableRoute(con, *route.table_api);
+			} catch (std::exception &) {
+				// The table was dropped. Its routes answer with an error; the rest of the document stands.
+			}
+		}
 		vector<string> col_names;
 		vector<LogicalType> col_types;
 		case_insensitive_map_t<LogicalType> expected_types;
@@ -292,7 +331,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 			}
 			expected_types = prepared->GetExpectedParameterTypes();
 			for (auto &entry : prepared->GetNamedParameterMap()) {
-				named_params.push_back(entry.first.GetIdentifierName());
+				auto &name = entry.first.GetIdentifierName();
+				// The parameters of a generated write are its body fields.
+				if (!route.table_api || route.table_api->operation == QuackapiTableOperation::LIST) {
+					named_params.push_back(name);
+				}
 			}
 		}
 
@@ -472,9 +515,12 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 			       spec->external_name.empty() && ListContains(named_params, spec->name);
 		};
 
-		// A field of the body rather than a query parameter: an undeclared name on a method with a body, unless a
-		// declared body leaves it out.
-		const bool declared_body = !route.body_schema.empty() || !route.body_type.empty();
+		// A field of the body rather than a query parameter: an undeclared name on a method with a body, unless the
+		// body is described by something that leaves it out: a declaration, or the VARIANT parameters.
+		const bool described_body =
+		    !route.body_schema.empty() || !route.body_type.empty() ||
+		    std::any_of(route.params.begin(), route.params.end(),
+		                [&](const QuackapiParamSpec &spec) { return HasVariantBodyAlternative(&spec); });
 		auto IsBodyField = [&](const string &n) {
 			if (!body_capable || route.body_blob || StringUtil::CIEquals(n, "body") || ListContains(path_params, n)) {
 				return false;
@@ -485,7 +531,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 				return false;
 			}
 			auto key = JsonString(n);
-			return !declared_body || StringUtil::Contains(route.body_schema, key) ||
+			return !described_body || StringUtil::Contains(route.body_schema, key) ||
 			       StringUtil::Contains(route.body_type, key);
 		};
 		vector<string> body_fields;
@@ -571,6 +617,12 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 			    ",\"required\":" + (required ? "true" : "false") +
 			    (input_description.empty() ? string() : ",\"description\":" + JsonString(input_description)) +
 			    ",\"schema\":" + ParamSchema(ptype, spec, true) + "}";
+		}
+		for (auto &field : table.query) {
+			params_json += string(first_param ? "" : ",") + "{\"name\":" + JsonString(field.name) +
+			               ",\"in\":\"query\",\"required\":false,\"description\":" + JsonString(field.description) +
+			               ",\"schema\":" + DuckTypeToOas(field.type) + "}";
+			first_param = false;
 		}
 		params_json += "]";
 
@@ -669,6 +721,10 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 			    ",\"content\":{\"application/json\":{\"schema\":" + body_schema + "}}},";
 		}
 
+		if (!table.body.empty()) {
+			request_body_json = "\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":" +
+			                    TableFieldsToOas(table.body, true) + "}}},";
+		}
 		if (request_body_json.empty() && body_capable && !body_fields.empty()) {
 			// No declared body: describe the fields the handler reads. A form sends the same ones.
 			string properties, required;
@@ -697,7 +753,15 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 		string content_type;
 		string response_desc;
 		auto response_format = StringUtil::Lower(route.response_format);
-		if (response_format == "binary") {
+		if (route.table_api) {
+			content_type = "application/json";
+			const bool object_envelope = route.response_envelope == "object";
+			response_desc = object_envelope ? "The row" : "The rows";
+			response_schema = TableFieldsToOas(table.columns, false);
+			if (!object_envelope) {
+				response_schema = "{\"type\":\"array\",\"items\":" + response_schema + "}";
+			}
+		} else if (response_format == "binary") {
 			content_type = "application/octet-stream";
 			response_desc = "Raw binary body; the handler may provide a different content_type";
 			response_schema = "{\"type\":\"string\",\"format\":\"binary\"}";
@@ -776,6 +840,17 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 			             ","
 			             "\"content\":{\"application/json\":{\"schema\":" +
 			             empty_schema + "}}}";
+		}
+		if (route.table_api && route.status == 204) {
+			// No body, and nothing to validate but the path.
+			responses = "{\"204\":{\"description\":\"Deleted\"}," + responses.substr(responses.rfind("\"422\":"));
+		}
+		if (route.table_api && route.table_api->operation != QuackapiTableOperation::LIST &&
+		    route.table_api->operation != QuackapiTableOperation::GET) {
+			responses += ErrorResponseOas("403", "A row access or masking policy denies the write");
+			responses +=
+			    ErrorResponseOas("409", "Another row has the same unique value, another table refers to the row, "
+			                            "or other requests kept writing it");
 		}
 		responses += "}";
 
@@ -878,12 +953,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 		}
 		auto &a = auths[i];
 		schemes += JsonString(a.name) + ":";
-		if (a.kind == QuackapiAuthKind::JWT_HS256) {
+		if (QuackapiAuthIsJwt(a.kind)) {
 			schemes += "{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"}";
 		} else {
 			schemes += "{\"type\":\"apiKey\",\"in\":\"header\",\"name\":" + JsonString(a.header) + "}";
 		}
-		(void)AuthKindString;
 	}
 	schemes += "}";
 

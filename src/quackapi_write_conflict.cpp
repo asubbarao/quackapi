@@ -35,8 +35,8 @@ constexpr idx_t QUACKAPI_DUPLICATE_KEY_RUNS = 3;
 //! Volatile only because each call gives a new value, or raises. Running them again has no effect outside the
 //! statement.
 bool OnlyGeneratesValues(const string &function_name) {
-	static const char *const NAMES[] = {"random", "uuid",    "gen_random_uuid", "uuidv4",
-	                                    "uuidv7", "nextval", "currval",         "quackapi_error"};
+	static const char *const NAMES[] = {"random",  "uuid",    "gen_random_uuid", "uuidv4",        "uuidv7",
+	                                    "nextval", "currval", "error",           "quackapi_error"};
 	for (auto name : NAMES) {
 		if (StringUtil::CIEquals(function_name, name)) {
 			return true;

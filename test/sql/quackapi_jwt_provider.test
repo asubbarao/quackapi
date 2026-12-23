@@ -1,0 +1,207 @@
+# name: test/sql/quackapi_jwt_provider.test
+# description: CREATE AUTH ... JWT options, quackapi_sign_token, REQUIRE and GROUP on streams (tokens: test/python/test_identity_provider.py)
+# group: [sql]
+
+require quackapi
+
+require json
+
+# ---------------------------------------------------------------------------
+# Provider schemes: everything that decides who gets in must be written down
+# ---------------------------------------------------------------------------
+query I
+CREATE AUTH provider AS JWT (JWKS 'https://login.example/keys', ALGORITHM RS256, ISSUER 'https://login.example/', AUDIENCE 'it''s (mine)', REFRESH 60);
+----
+Auth provider: JWT_RS256
+
+query I
+CREATE AUTH provider_es AS JWT (ALGORITHM es256, AUDIENCE 'a', ISSUER 'i', JWKS 'http://localhost:1/keys', COOKIE '__Host-sid', LEEWAY 30, AUDIENCE_CLAIM 'client_id');
+----
+Auth provider_es: JWT_ES256
+
+query IIIIIIIII
+SELECT * FROM quackapi_auths() WHERE name = 'provider';
+----
+provider	JWT_RS256	Authorization	NULL	https://login.example/	it's (mine)	https://login.example/keys	0	NULL
+
+statement error
+CREATE AUTH bad AS JWT (JWKS 'https://login.example/keys', ALGORITHM RS256, AUDIENCE 'a');
+----
+requires ISSUER and AUDIENCE
+
+statement error
+CREATE AUTH bad AS JWT (JWKS 'https://login.example/keys', ALGORITHM RS256, ISSUER 'i');
+----
+requires ISSUER and AUDIENCE
+
+statement error
+CREATE AUTH bad AS JWT (JWKS 'https://login.example/keys', ISSUER 'i', AUDIENCE 'a');
+----
+requires ALGORITHM RS256 or ES256
+
+statement error
+CREATE AUTH bad AS JWT (JWKS 'https://login.example/keys', ALGORITHM HS256, ISSUER 'i', AUDIENCE 'a');
+----
+requires ALGORITHM RS256 or ES256
+
+statement error
+CREATE AUTH bad AS JWT (JWKS 'https://login.example/keys', ALGORITHM RS256, ALGORITHM ES256, ISSUER 'i', AUDIENCE 'a');
+----
+specified more than once
+
+statement error
+CREATE AUTH bad AS JWT (JWKS 'https://login.example/keys', SECRET 's', ISSUER 'i', AUDIENCE 'a');
+----
+and not both
+
+statement error
+CREATE AUTH bad AS JWT (SECRET 's', SCOPE 'orders:read');
+----
+SCOPE applies to JWKS only
+
+statement error
+CREATE AUTH bad AS JWT (JWKS 'https://login.example/keys', ALGORITHM RS256, ISSUER 'i', AUDIENCE 'a', SCOPE 'a"b');
+----
+SCOPE must be scope names
+
+statement error
+CREATE AUTH bad AS JWT (SECRET 's', ALGORITHM RS256);
+----
+Only ALGORITHM HS256
+
+statement error
+CREATE AUTH bad AS JWT (SECRET '');
+----
+must not be empty
+
+statement error
+CREATE AUTH bad AS JWT (SECRET 's', COOKIE 'a b');
+----
+valid cookie name
+
+statement error
+CREATE AUTH bad AS JWT (SECRET 's', LEEWAY 301);
+----
+0 to 300
+
+statement error
+CREATE AUTH bad AS JWT (SECRET 's', COLOUR 'red');
+----
+JWT options
+
+# Keys travel over https, or stay on this machine
+foreach address http://login.example/keys http://localhost.evil.example/keys http://127.0.0.1.evil.example/keys http://127.0.0.1@evil.example/keys https://user:pw@login.example/keys ftp://login.example/keys file:///etc/keys login.example/keys https:///keys
+
+statement error
+CREATE AUTH bad AS JWT (JWKS '${address}', ALGORITHM RS256, ISSUER 'i', AUDIENCE 'a');
+----
+JWKS
+
+endloop
+
+# ---------------------------------------------------------------------------
+# quackapi_sign_token
+# ---------------------------------------------------------------------------
+statement ok
+CREATE AUTH session AS JWT (SECRET 'a-test-secret-of-at-least-32-bytes', ISSUER 'me', AUDIENCE 'app');
+
+query IIIII
+SELECT v.ok, c->>'sub', c->>'iss', c->>'aud', (c->>'exp')::BIGINT - (c->>'iat')::BIGINT
+FROM (SELECT quackapi_verify_auth('session', quackapi_sign_token('session', {'sub': 'alice'}::JSON, 60)) AS v),
+     LATERAL (SELECT v.claims_json::JSON AS c);
+----
+true	alice	me	app	60
+
+# A token for one scheme is no use to another, even with the same secret
+statement ok
+CREATE AUTH other AS JWT (SECRET 'a-test-secret-of-at-least-32-bytes', AUDIENCE 'other');
+
+query II
+SELECT v.ok, v.reason FROM (SELECT quackapi_verify_auth('other', quackapi_sign_token('session', '{}', 60)) AS v);
+----
+false	the audience (aud) does not include other
+
+query I
+SELECT quackapi_sign_token('session', NULL, 60) IS NULL;
+----
+true
+
+statement error
+SELECT quackapi_sign_token('provider', '{}', 60);
+----
+nothing to sign with
+
+statement error
+SELECT quackapi_sign_token('nobody', '{}', 60);
+----
+does not exist
+
+statement error
+SELECT quackapi_sign_token('session', '[1]', 60);
+----
+must be a JSON object
+
+statement error
+SELECT quackapi_sign_token('session', '{"sub":"a","sub":"b"}', 60);
+----
+unique names
+
+foreach claim exp iat iss aud
+
+statement error
+SELECT quackapi_sign_token('session', '{"${claim}":1}', 60);
+----
+is set by the function
+
+endloop
+
+foreach seconds 0 -1 9999999999
+
+statement error
+SELECT quackapi_sign_token('session', '{}', ${seconds});
+----
+expires_in_seconds
+
+endloop
+
+# ---------------------------------------------------------------------------
+# REQUIRE and GROUP on streams
+# ---------------------------------------------------------------------------
+statement ok
+CREATE GROUP api WITH (prefix='/api', auth=session);
+
+statement ok
+CREATE STREAM one GET '/one' REQUIRE other WITH (interval='1s') AS SELECT 1 AS n;
+
+statement ok
+CREATE STREAM two WS 'two' WITH (interval='1s') IN GROUP api AS SELECT 1 AS n;
+
+statement ok
+CREATE STREAM three GET '/three' GROUP api REQUIRE other AS SELECT 1 AS n;
+
+query IIII
+SELECT name, pattern, require_auth, group_name FROM quackapi_streams() ORDER BY name;
+----
+one	/one	other	(empty)
+three	/api/three	other	api
+two	/api/two	session	api
+
+query I
+SELECT status FROM quackapi_request('GET', '/api/three');
+----
+401
+
+statement error
+CREATE STREAM bad GET '/bad' REQUIRE AS SELECT 1 AS n;
+----
+expects a name
+
+statement error
+CREATE STREAM bad GET '/bad' REQUIRE a REQUIRE b AS SELECT 1 AS n;
+----
+more than once
+
+statement error
+CREATE STREAM bad GET '/bad' GROUP nobody AS SELECT 1 AS n;
+----
+does not exist

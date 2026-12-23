@@ -22,9 +22,13 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Many rows in one request as Arrow, from pyarrow, pandas, Polars or JavaScript | [Request bodies](guide/request-bodies.md#arrow-many-rows-at-once) | `quackapi_arrow_body.test`, `test/python/test_arrow.py` |
 | Password hashing | [Auth](guide/auth.md#passwords) | `quackapi_passwords.test` |
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
+| Tokens from Auth0, Okta, Google, Cognito and similar (RS256, ES256), with issuer and audience checks | [Auth](guide/auth.md#tokens-from-an-identity-provider) | `test/python/test_identity_provider.py`, `quackapi_jwt_provider.test` |
+| Browser sign-in through those providers (OpenID Connect) | [Auth](guide/auth.md#signing-in-from-a-browser) | `test/python/test_browser_login.py`, `quackapi_login.test` |
+| Browser sessions in a cookie, with an `Origin` check on writes | [Auth](guide/auth.md#your-own-sessions) | `test/python/test_identity_provider.py` |
+| `REQUIRE`, groups and middleware on event streams and WebSockets | [Streams](guide/stream.md#who-may-open-a-stream) | `test/python/test_identity_provider.py` |
 | Row access and masking policies | [Policies](guide/policies.md) | `quackapi_policy.test` |
 | Route groups with a shared prefix and sign-in | [Groups](guide/groups.md) | `quackapi_group.test` |
-| List and get endpoints made from a table | [Table API](guide/table-api.md) | `quackapi_table_api.test` |
+| A whole API made from a table: list, filter, sort, get, create, replace, update, delete | [Table API](guide/table-api.md) | `quackapi_table_api*.test`, `test/python/test_write_conflicts.py` |
 | SQL before and after each request | [Middleware](MIDDLEWARE.md) | `quackapi_middleware.test` |
 | Rate limits | [DDL reference](reference/ddl.md) | `quackapi_rate_limit.test` |
 | Server-sent events and WebSockets | [Streams](guide/stream.md) | `quackapi_stream.test`, `test/cpp/quackapi_websocket_test.cpp` |
@@ -39,9 +43,12 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Many open streams and slow queries without holding up other requests | [Running a server](guide/running-a-server.md) | `test/python/test_many_connections.py` |
 | Running requests, cancelling one, counts per route | [Functions](reference/functions.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
 | The same app in FastAPI and here, asked the same questions | [FastAPI](fastapi-parity.md) | `test/side_by_side/compare.py` |
+| Routes as tools for AI assistants (MCP) | [Routes as tools](guide/mcp-tools.md) | `quackapi_mcp.test`, `test/python/test_mcp_tools.py` |
+| OAuth sign-in for AI assistants | [Routes as tools](guide/mcp-tools.md#signing-in-with-oauth) | `test/python/test_mcp_sign_in.py` |
 | Static files, CORS | [Static files](guide/static-files.md) | `quackapi_static_precedence.test`, `test/ultra/` |
 | gzip and zstd | [Compression](guide/compression.md) | `quackapi_compression.test` |
 | Request log, recent requests, request ids | [Running a server](guide/running-a-server.md) | `quackapi_access_log.test`, `quackapi_requests_ring.test` |
+| Routes, sign-in and the rest kept in the database file | [After a restart](guide/after-a-restart.md) | `quackapi_saved.test`, `quackapi_saved_versions.test`, `test/python/test_saved_definitions.py` |
 | Limits on time, size and memory | [Request budgets](RESOURCE_LIMITS.md) | `quackapi_resource_limits.test` |
 | Calling a route from SQL, for tests | [`test/README.md`](../test/README.md) | `quackapi_request.test` |
 | Reading routes and models out of FastAPI, Rails, Express and Gin code | [Import](from-fastapi.md) | `quackapi_from_x_native.test` |
@@ -51,10 +58,8 @@ Each row names the test that proves it. Test names without a folder are in `test
 
 | Missing | What to do today |
 |---|---|
-| Sign-in through Google, Okta and similar (OpenID Connect) | Sign in at a proxy or another service that issues HS256 JWTs |
-| RS256 and other JWT signatures; checks of a JWT's issuer and audience | Compare the claims you need in the handler, as `$claims_iss` and so on |
-| Browser sessions and CSRF tokens | |
-| `REQUIRE` and middleware on event streams and WebSockets | Protect the path at a proxy |
+| Issuing OAuth tokens to AI assistants without an identity provider | Use a provider, or an API key |
+| Sign-in with SAML, or OAuth2 without OpenID Connect (GitHub) | Sign in at a proxy or another service that issues JWTs |
 | HTTPS | Put nginx, Caddy or similar in front |
 | `ETag` and cached answers | Cache at a proxy |
 | A URL prefix for static files | Put the files in a subfolder of `static_dir` |
@@ -65,5 +70,5 @@ Each row names the test that proves it. Test names without a folder are in `test
 | RFC 9457 "problem details" errors | Errors use FastAPI's shape |
 | Sending a large JSON list or Parquet file piece by piece | Use CSV, NDJSON or Arrow [`WITH (stream := true)`](guide/response-formats.md) |
 
-What is planned next, and what was considered and turned down, is decided in the project's roadmap. Older design
+What is planned next, and what was considered and turned down, is decided in the [roadmap](ROADMAP.md). Older design
 notes for some of these are in the [archive](archive/README.md).

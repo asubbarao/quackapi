@@ -74,4 +74,5 @@ SELECT concat('<h1>Orders</h1><p>', count(id), ' orders. <a href="/docs">Try the
 FROM orders;
 
 .print Orders API: http://127.0.0.1:8000 (press Ctrl-C to stop)
-FROM quackapi_serve(8000, block := true);
+-- Only this machine can reach the server, unless QUACKAPI_HOST says otherwise. The Docker image sets it.
+FROM quackapi_serve(8000, host := coalesce(nullif(getenv('QUACKAPI_HOST'), ''), '127.0.0.1'), block := true);

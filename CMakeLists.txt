@@ -34,6 +34,7 @@ set(EXTENSION_SOURCES
     src/quackapi_extension.cpp
     src/quackapi_answer.cpp
     src/quackapi_registry.cpp
+    src/quackapi_saved.cpp
     src/quackapi_server.cpp
     src/quackapi_connection_pool.cpp
     src/quackapi_validation.cpp
@@ -43,6 +44,8 @@ set(EXTENSION_SOURCES
     src/quackapi_handler_cache.cpp
     src/quackapi_ddl.cpp
     src/quackapi_auth.cpp
+    src/quackapi_jwt.cpp
+    src/quackapi_login.cpp
     src/quackapi_clause.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_limits.cpp
@@ -50,10 +53,12 @@ set(EXTENSION_SOURCES
     src/quackapi_live_functions.cpp
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
+    src/quackapi_table_routes.cpp
     src/quackapi_openapi.cpp
     src/quackapi_param.cpp
     src/quackapi_password.cpp
     src/quackapi_graphql.cpp
+    src/quackapi_mcp.cpp
     src/quackapi_queue.cpp
     src/quackapi_policy.cpp
     src/quackapi_postgres_call.cpp
@@ -65,7 +70,8 @@ set(EXTENSION_SOURCES
     src/quackapi_row_writer.cpp
     src/quackapi_arrow.cpp
     src/quackapi_arrow_codecs.cpp
-    ${NANOARROW_SOURCES})
+    ${NANOARROW_SOURCES}
+    third_party/p256-m/p256-m.c)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
@@ -115,6 +121,15 @@ target_compile_definitions(${EXTENSION_NAME}
                            PRIVATE CPPHTTPLIB_LISTEN_BACKLOG=SOMAXCONN)
 target_compile_definitions(${LOADABLE_EXTENSION_NAME}
                            PRIVATE CPPHTTPLIB_LISTEN_BACKLOG=SOMAXCONN)
+
+# ES256 signature checks: DuckDB's bundled mbedtls has no elliptic curves, so
+# the P-256 verifier of the same mbedtls release is vendored (see its
+# VENDORED.md).
+target_include_directories(
+  ${EXTENSION_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/p256-m)
+target_include_directories(
+  ${LOADABLE_EXTENSION_NAME}
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/p256-m)
 
 # Auth crypto uses DuckDB's bundled mbedtls (third_party/mbedtls), the SAME
 # static library httpfs and parquet link as `duckdb_mbedtls`.
