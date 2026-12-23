@@ -392,11 +392,12 @@ negotiates client q-values with zstd winning ties, skips bodies below 1024 bytes
 and adds `Vary: Accept-Encoding` to responses eligible for compression.
 
 HTTP concurrency is server-wide: by default up to 32 requests are active at
-once (`worker_threads`), and up to 256 accepted connections can wait for a
-worker (`max_pending_requests`). These are configurable server-wide limits,
-not per-route limits; all routes share the same pool. Requests
-that arrive after the pending queue fills are closed at the connection
-admission layer, without a guaranteed HTTP error response. This is separate
+once (`worker_threads`). On Linux and macOS a worker is taken per request, so an
+open connection that is not sending anything costs no worker; on Windows each open
+connection holds one. Up to `worker_threads + max_pending_requests` connections
+(32 + 256) can be open. These are configurable server-wide limits,
+not per-route limits; all routes share the same pool. Connections past the limit
+are closed without a guaranteed HTTP error response. This is separate
 from DuckDB's `threads` setting, which controls query execution.
 
 Access-log headers are opt-in through the `log_headers` allowlist (empty by
@@ -490,6 +491,28 @@ The former quackapi `pg_dsn` option and `quackapi_pg_dsn` setting are retired:
 nonempty values now fail explicitly. Attach the database with the PostgreSQL
 extension and use the attached catalog in route SQL. PostgreSQL-specific SQL can
 also use the extension's `postgres_query` and `postgres_execute` functions.
+
+The fastest Postgres route is a single `postgres_query` call. DuckDB has nothing
+to plan in it, so a repeat request goes straight to Postgres, which also does the
+filtering, ordering and limiting:
+
+```sql
+CREATE ROUTE order_fast GET '/orders-fast/:id' AS
+  SELECT * FROM postgres_query('pg', 'SELECT * FROM orders WHERE id = $1',
+                               params := row($id::BIGINT));
+```
+
+It runs inside `BEGIN … COMMIT` like any other handler. Add
+`use_transaction := false` to let the one statement be its own transaction, which
+saves two round trips. Each request still starts with a clean Postgres session.
+
+`quackapi_serve` keeps one Postgres connection per HTTP worker and turns off the
+pool's `SELECT 1` health check, unless the pool's settings were changed. After
+Postgres drops idle connections, a request takes a new one. The exception is a
+`POST`, `PUT`, `PATCH` or `DELETE` whose SQL uses attached tables: it can fail
+once, because DuckDB may already have run another part of it. Set
+`pg_pool_health_check_query` to any other query, such as `SELECT 2`, to keep the
+check.
 
 ### Table API (read-only scaffold)
 

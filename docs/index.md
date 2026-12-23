@@ -182,6 +182,7 @@ Handler SQL is validated at `CREATE` time. Broken SQL fails at create — not on
 13. [Thin GraphQL v0 (catalog tables)](guide/graphql-v0.md)
 14. [Response compression](guide/compression.md)
 15. [SQL middleware](MIDDLEWARE.md)
+16. [Running the server fast (allocator setting)](guide/performance.md)
 
 ### Reference
 

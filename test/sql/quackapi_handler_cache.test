@@ -4,6 +4,8 @@
 
 require quackapi
 
+require json
+
 statement ok
 CREATE TABLE items AS SELECT i AS id, 'item ' || i AS name FROM range(3) t(i);
 
@@ -191,3 +193,42 @@ query I
 SELECT decode(body) FROM quackapi_request('GET', '/hc/attached?v=one');
 ----
 [{"v":"one"}]
+
+# A BODY TYPE's transform is kept between requests, and bound again when a type it names changes.
+statement ok
+CREATE TYPE shade AS ENUM ('red', 'blue');
+
+statement ok
+CREATE ROUTE paint POST '/paint' BODY TYPE '{"shade":"shade","coats":"INTEGER"}' AS
+  SELECT $body.shade AS shade, $body.coats AS coats;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/paint', '{"shade":"red","coats":1}');
+----
+200	[{"shade":"red","coats":1}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/paint', '{"shade":"blue","coats":"2"}');
+----
+200	[{"shade":"blue","coats":2}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/paint', '{"shade":"green","coats":1}');
+----
+422
+
+statement ok
+DROP TYPE shade;
+
+statement ok
+CREATE TYPE shade AS ENUM ('green');
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/paint', '{"shade":"green","coats":3}');
+----
+200	[{"shade":"green","coats":3}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/paint', '{"shade":"red","coats":1}');
+----
+422
