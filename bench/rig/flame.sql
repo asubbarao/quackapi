@@ -1,5 +1,5 @@
 -- A flame graph of one saved profile, as a web page: width is CPU time per request, colour is the layer.
--- RUN_ID, BACKEND and TEST pick the profile. Needs tera and the views in profile_views.sql.
+-- RUN_ID, BACKEND and TEST pick the profile. Needs tera and the runner's database, where profile_log.sql put the views.
 COPY (
     WITH picked AS (                            -- sorting the stacks puts the parts of every box side by side
         SELECT *, sum(us_per_request) OVER (ORDER BY frames, stack_id) - us_per_request AS starts_at
@@ -21,4 +21,4 @@ COPY (
     SELECT tera_render('flame.tera', {title: title, boxes: replace(boxes::VARCHAR, '<', '\u003c')}::JSON,
                        autoescape := false, template_path := 'templates/*.tera') AS html
     FROM page
-) TO (concat(getenv('RIG_DIR'), '/profiles/flame-', getenv('BACKEND'), '-', replace(getenv('TEST'), ' ', '-'), '.html')) (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\0', ESCAPE '');
+) TO (concat(getenv('RIG_DIR'), '/flame-', getenv('BACKEND'), '-', replace(getenv('TEST'), ' ', '-'), '.html')) (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\0', ESCAPE '');

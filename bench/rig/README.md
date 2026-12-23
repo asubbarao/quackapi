@@ -67,20 +67,21 @@ Each run empties the Postgres table `writes`, which only the insert test uses.
 ## See where the time goes
 
 `profile.sql` runs the same tests on the same servers with a profiler attached. Profiling slows a server down, so its
-results go to `profiles/`, never to `calls/`, and are not compared with FastAPI.
+results go to the table `profiles`, never to `calls`, and are not compared with FastAPI.
 
 ```bash
 taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" \
-  -cmd "LOAD $LOAD_FLAMEGRAPH" -f runner.sql -f setup.sql -f profile.sql -f profile_views.sql
+  -cmd "LOAD $LOAD_FLAMEGRAPH" -f runner.sql -f setup.sql -f log.sql -f profile_log.sql -f profile.sql
 ```
 
-It picks tests and servers in its first two CTEs, like `rig.sql`. `perf` counts CPU time, context switches and system calls
+It picks tests and servers in its first two CTEs and logs its run, servers and statements like `rig.sql`. `perf` counts CPU time, context switches and system calls
 over the whole load and samples the server's stacks in the middle of it. The community extension
-[`quack_flamegraph`](https://github.com/kevintruong/quack-flamegraph) reads the stacks. `profile_views.sql` reads the
-saved Parquet:
+[`quack_flamegraph`](https://github.com/kevintruong/quack-flamegraph) reads the stacks. `profiles`
+has the same key columns as `calls`, and these views read it:
 
 | View | What it shows |
 |---|---|
+| `profiled_loads` | Each profiled load: samples, sampling rate, rate reached, and `times_unprofiled`, the part of its normal speed it kept |
 | `layer_time` | CPU per request in HTTP, parsing, binding, optimizing, executing, the Postgres client and so on, and how much of it is memory allocation |
 | `function_time` | CPU per request in each function: itself, and with everything it calls |
 | `request_counts` | System calls, context switches and CPU milliseconds per request, counted rather than sampled |
@@ -94,7 +95,7 @@ PIVOT (SELECT backend, test, layer, us_per_request FROM layer_time WHERE run_id 
 changes old runs. `flame.sql` draws one profile as a flame graph page:
 
 ```bash
-RUN_ID=... BACKEND=duckdb TEST='point lookup' "$RUNNER_BIN" -unsigned -cmd "LOAD $LOAD_TERA" -f profile_views.sql -f flame.sql
+RUN_ID=... BACKEND=duckdb TEST='point lookup' "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" -cmd "LOAD $LOAD_TERA" -f flame.sql
 ```
 
 CPU time is not the whole wait: time spent waiting for Postgres shows up as context switches and `recvfrom` calls, not as
