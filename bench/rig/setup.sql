@@ -60,7 +60,8 @@ SELECT * REPLACE (coalesce(environment, '') AS environment), concat(getenv('RIG_
                 ELSE [concat('-cmd "LOAD ', getenv('LOAD_POSTGRES'), '"'), concat('-cmd "SET pg_pool_max_connections = ', threads, '"'),
                       '-cmd "SET pg_pool_health_check_query = ''''"', '-cmd "ATTACH ''$PG_DSN'' AS bench (TYPE postgres)"'] END,
            list_transform(list_concat(route_files, CASE getenv('LIVE') WHEN 'inside' THEN ['quackapi_live.sql'] ELSE [] END), lambda f: concat('-f ', f)),
-           [concat('-c "FROM quackapi_serve(', port, ', worker_threads := ', threads, ', access_log := false, static_dir := ''', getenv('RIG_DIR'), '/public'', block := true)"')])
+           [concat('-c "CREATE STATIC files ''/static'' FROM ''', getenv('RIG_DIR'), '/public/static''"'),
+            concat('-c "FROM quackapi_serve(', port, ', worker_threads := ', threads, ', access_log := false, block := true)"')])
        ELSE list_concat(inside, ['env', environment, 'DUCKDB_THREADS=1', concat('DATA=', CASE WHEN ends_with(backend, 'writable') THEN 'writable' WHEN backend = 'duckdb big' THEN 'big' ELSE 'rich' END),
              coalesce('DUCKDB_MEMORY=' || memory, ''), concat('STATIC_DIR=', getenv('RIG_DIR'), '/public/static'), concat('BACKEND=', CASE WHEN starts_with(backend, 'sqlite') THEN 'sqlite' WHEN backend = 'mysql' THEN 'mysql' ELSE replace(replace(setup, 'fastapi ', ''), 'fastapi', 'duckdb') END),
              concat('BENCH_DB=', database), 'PG_DSN="$PG_DSN" MYSQL_DSN="$MYSQL_DSN"', concat('THREADS=', threads), concat('POOL=', threads),
@@ -84,7 +85,7 @@ CREATE OR REPLACE VIEW tests AS
 WITH declared AS (
     SELECT UNNEST([
         {test: 'plaintext', area: 'small answers', target: '/plaintext', sample: '/plaintext', method: NULL, before_load: NULL, backends: ['duckdb']},
-        {test: 'json', area: 'small answers', target: '/json', sample: '/json', connections: [1, 32, 256, 1000]},
+        {test: 'json', area: 'small answers', target: '/json', sample: '/json', connections: [1, 32, 256, 1000], backends: ['duckdb', 'postgres']},
         {test: 'api key', area: 'small answers', target: '/secure', sample: '/secure', key: 'bench-secret', backends: ['duckdb']},
         {test: 'unknown path', area: 'errors', target: '/nope', sample: '/nope', expected: '404', backends: ['duckdb']},
         {test: 'validated post', area: 'bodies', target: '/items', sample: '/items', body: '{"name":"widget","price":12.5,"quantity":3}', expected: '201', backends: ['duckdb']},

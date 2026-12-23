@@ -12,6 +12,8 @@ taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" \
 
 While it runs, http://127.0.0.1:8200/live shows what every server is doing, and http://127.0.0.1:8200/ the results so far.
 
+The latest full comparison is in [RESULTS.md](RESULTS.md).
+
 ## Pick what runs
 
 Tests and servers are rows (`FROM tests; FROM servers;`). The first two CTEs of `rig.sql` choose them:

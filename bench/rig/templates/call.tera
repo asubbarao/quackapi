@@ -1,10 +1,12 @@
 {# One call to one server, logged as one row of `calls`. It is the same text for every server; only the holes differ.
    The shell part starts the other clients if the test has any, warms the server up, loads it with the CPU counters read before and after, and asks for one sample answer.
+   An answer over 100 KB is logged as its md5, which compares as well and keeps a long run's log small.
    Row: a row of planned_calls. #}
 INSERT OR REPLACE INTO calls BY NAME
 SELECT '{{ run_id }}' AS run_id, '{{ backend }}' AS backend, '{{ test }}' AS test, {{ connections }} AS connections, '{{ server }}' AS server,
        {{ repeat_no }} AS repeat_no, '{{ against }}' AS against, '{{ expected }}' AS expected, '{{ load_cpus }}' AS load_cpus,
-       $cmd${{ load }} -z {{ seconds }}s {{ request }}$cmd$ AS load_command, $cmd${{ sample_command }}$cmd$ AS sample_command, *
+       $cmd${{ load }} -z {{ seconds }}s {{ request }}$cmd$ AS load_command, $cmd${{ sample_command }}$cmd$ AS sample_command,
+       * REPLACE (CASE WHEN strlen(answer) > 100000 THEN concat('md5 ', md5(array_to_string(string_split(answer, chr(10))[:-2], chr(10))), chr(10), string_split(answer, chr(10))[-1]) ELSE answer END AS answer)
 FROM read_json($src$
     server() { pgrep -s "$(cat {{ state_path }}.pid)" | xargs -I{} cat /proc/{}/stat; }
     machine() { grep -E '^cpu[0-9]' /proc/stat; }
