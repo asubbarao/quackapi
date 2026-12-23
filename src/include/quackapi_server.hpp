@@ -308,6 +308,8 @@ struct QuackapiServerLoad {
 	int64_t rejected_connections = -1;
 	//! Open SSE streams, WebSocket sessions and streamed answers.
 	int64_t streaming_sessions = 0;
+	//! Microseconds since 1970.
+	int64_t started_at_micros = 0;
 };
 
 //! Parse log_level named param / setting. Accepts silent|error|warn|info|debug
@@ -408,6 +410,7 @@ private:
 	string cors_origins;
 	QuackapiServeOptions options;
 	std::chrono::steady_clock::time_point started_at;
+	const int64_t started_at_micros = Timestamp::GetCurrentTimestamp().value;
 	QuackapiCompressionMode compression = QuackapiCompressionMode::AUTO;
 	idx_t compression_min_bytes = 1024;
 	unique_ptr<quackapi_httplib::Server> server;
@@ -421,6 +424,17 @@ private:
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;
 	unique_ptr<QuackapiTelemetrySink> trace_sink;
 };
+
+struct QuackapiRoute;
+
+//! How a route's handler runs, and why. No path: it cannot run, and the reason says so.
+struct QuackapiHandlerPath {
+	QuackapiExecutionPath path = QuackapiExecutionPath::NONE;
+	string reason;
+};
+
+//! Plans the handler as a request would, with sample values, and runs nothing.
+QuackapiHandlerPath QuackapiDescribeHandler(DatabaseInstance &db, const QuackapiRoute &route);
 
 //! In-process HTTP-shape invoke (no TCP). Builds a Request, runs Dispatch, returns
 //! status + body + response headers. path may include ?query.

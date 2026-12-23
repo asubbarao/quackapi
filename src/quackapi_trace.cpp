@@ -9,6 +9,26 @@
 
 namespace duckdb {
 
+string QuackapiTraceUrl(const string &endpoint) {
+	static constexpr const char *PATH = "/v1/traces";
+	auto lower = StringUtil::Lower(endpoint);
+	const idx_t host = StringUtil::StartsWith(lower, "http://") ? 7 : 8;
+	if (host == 8 && !StringUtil::StartsWith(lower, "https://")) {
+		throw InvalidInputException("otlp_endpoint must start with http:// or https://");
+	}
+	const auto host_end = MinValue<idx_t>(endpoint.find('/', host), endpoint.size());
+	if (host_end == host || endpoint.find_first_of("?#", host) != string::npos ||
+	    endpoint.substr(host, host_end - host).find('@') != string::npos) {
+		throw InvalidInputException("otlp_endpoint must be a plain URL such as http://localhost:4318. Credentials go "
+		                            "in otlp_headers");
+	}
+	auto url = endpoint;
+	while (url.back() == '/') {
+		url.pop_back();
+	}
+	return StringUtil::EndsWith(url, PATH) ? url : url + PATH;
+}
+
 static string Hex(uint64_t value) {
 	static constexpr const char *DIGITS = "0123456789abcdef";
 	string result(16, '0');

@@ -8,6 +8,14 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
+- **Monitoring** ([guide](docs/guide/monitoring.md), [#NEW]):
+  - `quackapi_requests()` splits each request's time into nine stages, and `after :=` returns only newer requests.
+  - `quackapi_routes()` says how each handler runs and what keeps it from a faster path.
+  - `quackapi_metrics_text()` for a Prometheus `/metrics` route, and `quackapi_metrics()` as rows.
+  - `otlp_endpoint` on `quackapi_serve` sends OpenTelemetry traces, and joins the caller's trace. `quackapi_spans()`
+    shows them without a collector.
+- An event stream with an interval binds `$last_id` to the last event it sent, so it can send each row once
+  ([#NEW]).
 - `quackapi_get` calls another service with GET, with the same options and answer columns as `quackapi_post` ([#70]).
 - `BODY BLOB` gives a route the exact bytes of the request ([#60]).
 - [`quack_to_fastapi`](bridges/to_fastapi/README.md), SQL files that write a route out as FastAPI, Pydantic and

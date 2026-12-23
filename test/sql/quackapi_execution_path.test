@@ -1,0 +1,172 @@
+# name: test/sql/quackapi_execution_path.test
+# description: quackapi_routes() says how each handler runs, and why it is not faster
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+INSERT INTO items SELECT i, 'item ' || i FROM range(1000) t(i);
+
+statement ok
+CREATE VIEW item_view AS FROM items;
+
+statement ok
+CREATE ROUTE a_direct GET '/a' AS SELECT $x::INTEGER + 1 AS n;
+
+statement ok
+CREATE ROUTE b_lookup GET '/b/:id' AS SELECT id, upper(name) AS name FROM items WHERE id = $id LIMIT $n;
+
+statement ok
+CREATE ROUTE c_scan GET '/c' AS SELECT id FROM items WHERE name = $name;
+
+statement ok
+CREATE ROUTE d_order GET '/d' AS SELECT id FROM items WHERE id = $id ORDER BY name;
+
+statement ok
+CREATE ROUTE e_all GET '/e' AS SELECT id FROM items;
+
+statement ok
+CREATE ROUTE f_count GET '/f' AS SELECT count(*) AS n FROM items WHERE id = 1;
+
+statement ok
+CREATE ROUTE g_function GET '/g' AS SELECT current_setting('threads') AS n;
+
+statement ok
+CREATE ROUTE h_insert POST '/h' AS INSERT INTO items VALUES ($id, $name) RETURNING id;
+
+statement ok
+CREATE ROUTE i_sql POST '/i' AS $sql;
+
+statement ok
+CREATE ROUTE j_arrow GET '/j' FORMAT arrow AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE k_view GET '/k' AS SELECT id FROM item_view WHERE id = $id;
+
+statement ok
+CREATE ROUTE l_join GET '/l' AS SELECT a.id FROM items a JOIN items b USING (id);
+
+statement ok
+CREATE ROUTE m_body POST '/m' BODY TYPE '{"n":"INTEGER"}' AS SELECT $body.n + 1 AS n;
+
+query TT
+SELECT name, execution_path FROM quackapi_routes() ORDER BY name;
+----
+a_direct	direct
+b_lookup	index_lookup
+c_scan	planned
+d_order	planned
+e_all	planned
+f_count	planned
+g_function	planned
+h_insert	planned
+i_sql	request_sql
+j_arrow	planned
+k_view	planned
+l_join	planned
+m_body	direct
+
+query TT
+SELECT name, execution_path_reason FROM quackapi_routes() ORDER BY name;
+----
+a_direct	Reads no table, so it is computed without running a query.
+b_lookup	Finds its rows through an index, without DuckDB's optimizer.
+c_scan	DuckDB plans it once per request, because no indexed column is compared with =.
+d_order	DuckDB plans it once per request, because it has ORDER BY or DISTINCT.
+e_all	DuckDB plans it once per request, because it reads a table without a WHERE clause.
+f_count	DuckDB plans it once per request, because DuckDB plans it as more than one filtered table.
+g_function	DuckDB plans it once per request, because it calls current_setting, which is not on quackapi's list of functions that only compute a value.
+h_insert	DuckDB plans it once per request, because it is not a SELECT.
+i_sql	Each request brings its own SQL in $sql.
+j_arrow	DuckDB plans it once per request, because FORMAT arrow needs a whole query result.
+k_view	DuckDB plans it once per request, because DuckDB plans it as more than one filtered table.
+l_join	DuckDB plans it once per request, because it reads something other than one table, such as a join, subquery or table function.
+m_body	Reads no table, so it is computed without running a query.
+
+# Listing them ran none of them.
+query I
+SELECT count(*) FROM items;
+----
+1000
+
+# What a request says it did agrees with what the listing said it would.
+statement ok
+CREATE TABLE log (route_name VARCHAR, execution_path VARCHAR, route_ms DOUBLE, auth_ms DOUBLE, setup_ms DOUBLE, params_ms DOUBLE, sql_prepare_ms DOUBLE, bind_ms DOUBLE, sql_execute_ms DOUBLE, encode_ms DOUBLE, finish_ms DOUBLE, duration_ms DOUBLE);
+
+# The table changed the catalog, after which a route's first request plans twice. Listing the paths does that too.
+statement ok
+SELECT execution_path FROM quackapi_routes();
+
+foreach url /a?x=1 /b/7?n=5 /c?name=q /d?id=1 /e /f /g /j /k?id=3 /l /nowhere
+
+statement ok
+SELECT status FROM quackapi_request('GET', '{url}', access_log := 'log');
+
+endloop
+
+statement ok
+SELECT status FROM quackapi_request('POST', '/h', '{"id":5000,"name":"new"}', access_log := 'log');
+
+statement ok
+SELECT status FROM quackapi_request('POST', '/i', '{"sql":"SELECT 1"}', access_log := 'log');
+
+statement ok
+SELECT status FROM quackapi_request('POST', '/m', '{"n":1}', access_log := 'log');
+
+query I
+SELECT count(*) FROM log JOIN quackapi_routes() r ON r.name = log.route_name AND r.execution_path = log.execution_path;
+----
+13
+
+# No handler ran: no path, and no time in the stages it never reached.
+query IIII
+SELECT execution_path IS NULL, route_ms > 0, sql_execute_ms IS NULL, finish_ms IS NOT NULL FROM log WHERE route_name IS NULL;
+----
+true	true	true	true
+
+# The stages are all of the request's time.
+query I
+SELECT bool_and(abs(route_ms + coalesce(auth_ms + setup_ms + params_ms + sql_prepare_ms + bind_ms + sql_execute_ms, 0) + coalesce(encode_ms, 0) + finish_ms - duration_ms) < 0.5) FROM log;
+----
+true
+
+# A new index moves a route to the faster path, and a dropped table shows as a route that cannot run.
+statement ok
+CREATE INDEX by_name ON items(name);
+
+query T
+SELECT execution_path FROM quackapi_routes() WHERE name = 'c_scan';
+----
+index_lookup
+
+statement ok
+DROP VIEW item_view;
+
+query TI
+SELECT execution_path, starts_with(execution_path_reason, 'Answers 500: ') FROM quackapi_routes() WHERE name = 'k_view';
+----
+NULL	true
+
+# Not asking for the path plans nothing.
+query I
+SELECT count(*) FROM quackapi_routes();
+----
+13
+
+# A row access policy turns a lookup into a query over a filtered table, and denies a route without REQUIRE.
+statement ok
+CREATE ROW ACCESS POLICY own AS (id INTEGER) RETURNS BOOLEAN USING (id < 10);
+
+statement ok
+ALTER TABLE items ADD ROW ACCESS POLICY own ON (id);
+
+query TT
+SELECT execution_path, execution_path_reason FROM quackapi_routes() WHERE name IN ('b_lookup', 'h_insert') ORDER BY name;
+----
+NULL	Answers 403: a protected table needs a login
+NULL	Answers 403: policy enforcement rejects a write to a protected table

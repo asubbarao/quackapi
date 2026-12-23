@@ -14,6 +14,10 @@ struct QuackapiTraceContext {
 	bool sampled = true;
 };
 
+//! The URL traces are sent to, from a collector's base URL or its trace URL. Throws when it is not http(s), or holds
+//! credentials, which would show up in quackapi_telemetry_status().
+string QuackapiTraceUrl(const string &endpoint);
+
 //! 32 and 16 random hexadecimal digits.
 string QuackapiNewTraceId();
 string QuackapiNewSpanId();

@@ -76,36 +76,97 @@ static Value PathValue(const QuackapiRequestRecord &record) {
 const vector<QuackapiRequestColumn> &QuackapiRequestColumns() {
 	using Record = QuackapiRequestRecord;
 	static const vector<QuackapiRequestColumn> COLUMNS = {
-	    {"request_id", LogicalType::VARCHAR, [](const Record &record) { return Value(record.request_id); }},
+	    {"request_id", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return Value(record.request_id);
+	     }},
 	    {"received_at", LogicalType::TIMESTAMP,
-	     [](const Record &record) { return Value::TIMESTAMP(timestamp_t(record.received_at_micros)); }},
-	    {"method", LogicalType::VARCHAR, [](const Record &record) { return Value(record.method); }},
-	    {"path", LogicalType::VARCHAR, [](const Record &record) { return Value(record.path); }},
-	    {"route_name", LogicalType::VARCHAR, [](const Record &record) { return TextOrNull(record.route_name); }},
-	    {"route_path", LogicalType::VARCHAR, [](const Record &record) { return TextOrNull(record.route_path); }},
-	    {"status", LogicalType::INTEGER, [](const Record &record) { return Value::INTEGER(record.status); }},
-	    {"duration_ms", LogicalType::DOUBLE, [](const Record &record) { return Value::DOUBLE(record.duration_ms); }},
+	     [](const Record &record) {
+		     return Value::TIMESTAMP(timestamp_t(record.received_at_micros));
+	     }},
+	    {"method", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return Value(record.method);
+	     }},
+	    {"path", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return Value(record.path);
+	     }},
+	    {"route_name", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return TextOrNull(record.route_name);
+	     }},
+	    {"route_path", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return TextOrNull(record.route_path);
+	     }},
+	    {"status", LogicalType::INTEGER,
+	     [](const Record &record) {
+		     return Value::INTEGER(record.status);
+	     }},
+	    {"duration_ms", LogicalType::DOUBLE,
+	     [](const Record &record) {
+		     return Value::DOUBLE(record.duration_ms);
+	     }},
 	    {"sql_prepare_ms", LogicalType::DOUBLE, StageValue<QuackapiStage::PREPARE>},
 	    {"sql_execute_ms", LogicalType::DOUBLE, StageValue<QuackapiStage::EXECUTE>},
 	    {"rows_out", LogicalType::BIGINT,
-	     [](const Record &record) { return record.rows_out < 0 ? Value() : Value::BIGINT(record.rows_out); }},
-	    {"bytes_in", LogicalType::BIGINT, [](const Record &record) { return Value::BIGINT(record.bytes_in); }},
-	    {"bytes_out", LogicalType::BIGINT, [](const Record &record) { return Value::BIGINT(record.bytes_out); }},
-	    {"client_ip", LogicalType::VARCHAR, [](const Record &record) { return Value(record.client_ip); }},
-	    {"user_agent", LogicalType::VARCHAR, [](const Record &record) { return Value(record.user_agent); }},
-	    {"http_version", LogicalType::VARCHAR, [](const Record &record) { return TextOrNull(record.http_version); }},
-	    {"error_type", LogicalType::VARCHAR, [](const Record &record) { return TextOrNull(record.error_type); }},
-	    {"error_message", LogicalType::VARCHAR, [](const Record &record) { return TextOrNull(record.error_message); }},
-	    {"trace_id", LogicalType::VARCHAR, [](const Record &record) { return TextOrNull(record.trace_id); }},
-	    {"span_id", LogicalType::VARCHAR, [](const Record &record) { return TextOrNull(record.span_id); }},
+	     [](const Record &record) {
+		     return record.rows_out < 0 ? Value() : Value::BIGINT(record.rows_out);
+	     }},
+	    {"bytes_in", LogicalType::BIGINT,
+	     [](const Record &record) {
+		     return Value::BIGINT(record.bytes_in);
+	     }},
+	    {"bytes_out", LogicalType::BIGINT,
+	     [](const Record &record) {
+		     return Value::BIGINT(record.bytes_out);
+	     }},
+	    {"client_ip", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return Value(record.client_ip);
+	     }},
+	    {"user_agent", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return Value(record.user_agent);
+	     }},
+	    {"http_version", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return TextOrNull(record.http_version);
+	     }},
+	    {"error_type", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return TextOrNull(record.error_type);
+	     }},
+	    {"error_message", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return TextOrNull(record.error_message);
+	     }},
+	    {"trace_id", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return TextOrNull(record.trace_id);
+	     }},
+	    {"span_id", LogicalType::VARCHAR,
+	     [](const Record &record) {
+		     return TextOrNull(record.span_id);
+	     }},
 	    {"parent_span_id", LogicalType::VARCHAR,
-	     [](const Record &record) { return TextOrNull(record.parent_span_id); }},
-	    {"sampled", LogicalType::BOOLEAN, [](const Record &record) { return Value::BOOLEAN(record.sampled); }},
+	     [](const Record &record) {
+		     return TextOrNull(record.parent_span_id);
+	     }},
+	    {"sampled", LogicalType::BOOLEAN,
+	     [](const Record &record) {
+		     return Value::BOOLEAN(record.sampled);
+	     }},
 	    {"headers", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR), HeadersValue},
 	    {"query", LogicalType::VARCHAR,
-	     [](const Record &record) { return record.query_logged ? Value(record.query) : Value(); }},
+	     [](const Record &record) {
+		     return record.query_logged ? Value(record.query) : Value();
+	     }},
 	    {"seq", LogicalType::BIGINT,
-	     [](const Record &record) { return record.seq == 0 ? Value() : Value::BIGINT(record.seq); }},
+	     [](const Record &record) {
+		     return record.seq == 0 ? Value() : Value::BIGINT(record.seq);
+	     }},
 	    {"execution_path", LogicalType::VARCHAR, PathValue},
 	    {"route_ms", LogicalType::DOUBLE, StageValue<QuackapiStage::ROUTE>},
 	    {"auth_ms", LogicalType::DOUBLE, StageValue<QuackapiStage::AUTH>},

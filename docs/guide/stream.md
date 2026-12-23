@@ -81,6 +81,17 @@ Each poll reads the latest row. This is useful for long-running work started by
 a queue worker or another process; a normal `quackapi_post` call waits for the
 whole upstream response and does not forward its incremental output as SSE.
 
+### Send only what is new
+
+`$last_id` is the `id` of the last event the client got. A stream that filters on it sends each row once: every poll
+goes on from the event before, and a browser that reconnects sends the id back as `Last-Event-ID`. It is NULL until
+the first event, unless the client passes one.
+
+```sql
+CREATE STREAM new_orders GET '/orders/new' WITH (interval='250ms') AS
+SELECT id, item, total FROM orders WHERE id > coalesce($last_id::BIGINT, 0) ORDER BY id;
+```
+
 ---
 
 ## WebSocket

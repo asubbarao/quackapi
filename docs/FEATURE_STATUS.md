@@ -40,6 +40,8 @@ Each row names the test that proves it. Test names without a folder are in `test
 | The same app in FastAPI and here, asked the same questions | [FastAPI](fastapi-parity.md) | `test/side_by_side/compare.py` |
 | Static files, CORS | [Static files](guide/static-files.md) | `quackapi_static_precedence.test`, `test/ultra/` |
 | gzip and zstd | [Compression](guide/compression.md) | `quackapi_compression.test` |
+| Stage times, `/metrics`, traces, live tail | [Monitoring](guide/monitoring.md) | `test/python/test_monitoring.py` |
+| Which path each handler runs on, and why | [Monitoring](guide/monitoring.md#why-a-route-is-fast-or-slow) | `quackapi_execution_path.test` |
 | Request log, recent requests, request ids | [Running a server](guide/running-a-server.md) | `quackapi_access_log.test`, `quackapi_requests_ring.test` |
 | Limits on time, size and memory | [Request budgets](RESOURCE_LIMITS.md) | `quackapi_resource_limits.test` |
 | Calling a route from SQL, for tests | [`test/README.md`](../test/README.md) | `quackapi_request.test` |

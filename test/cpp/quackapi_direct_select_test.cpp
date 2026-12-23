@@ -26,7 +26,7 @@ void Check(bool ok, const string &sql, const string &what) {
 unique_ptr<QuackapiDirectResult> Direct(Connection &con, const string &sql, const Parameters &parameters,
                                         bool &applicable) {
 	auto statements = con.ExtractStatements(sql);
-	applicable = QuackapiDirectSelect::IsCandidate(*statements[0]);
+	applicable = !QuackapiDirectSelect::Obstacle(*statements[0]);
 	return applicable ? QuackapiDirectSelect::TryRun(con, *statements[0], parameters, applicable) : nullptr;
 }
 

@@ -138,6 +138,9 @@ jobs:
       - name: Verify running requests, cancellation and server load
         run: python3 test/python/test_live_requests.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify stage times, metrics, traces and the live tail
+        run: python3 test/python/test_monitoring.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify the README and example commands
         run: python3 test/python/test_examples.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 

@@ -1499,7 +1499,8 @@ string RowJsonObject(const vector<string> &names, const vector<Value> &cols) {
 
 //! Format one SSE event from a result row. Includes `id:` when a column named
 //! `id` (case-insensitive) is present and non-null.
-string FormatSseEvent(const vector<string> &names, const vector<Value> &cols) {
+//! `last_id` receives the event's id, if it has one.
+string FormatSseEvent(const vector<string> &names, const vector<Value> &cols, Value &last_id) {
 	string event;
 	idx_t id_col = names.size();
 	for (idx_t c = 0; c < names.size(); c++) {
@@ -1509,8 +1510,9 @@ string FormatSseEvent(const vector<string> &names, const vector<Value> &cols) {
 		}
 	}
 	if (id_col < cols.size() && !cols[id_col].IsNull()) {
+		last_id = cols[id_col];
 		event += "id: ";
-		event += cols[id_col].ToString();
+		event += last_id.ToString();
 		event += "\n";
 	}
 	event += "data: " + RowJsonObject(names, cols) + "\n\n";
@@ -2554,14 +2556,13 @@ static constexpr const char *QUACKAPI_STATIC_LOG_STARTED = "X-Quackapi-Static-St
 static constexpr const char *QUACKAPI_STATIC_LOG_RECEIVED = "X-Quackapi-Static-Received";
 
 string SanitizeClientRequestId(const string &s);
-static void MakeTraceContext(const quackapi_httplib::Request &req, const QuackapiServeOptions &options, string &trace_id,
-                             string &span_id, string &parent_span_id, bool &sampled);
+static void MakeTraceContext(const quackapi_httplib::Request &req, const QuackapiServeOptions &options,
+                             string &trace_id, string &span_id, string &parent_span_id, bool &sampled);
 static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &req,
                                                const quackapi_httplib::Response &res, const string &request_id,
                                                const string &route_name, const string &route_path, double latency_ms,
-                                               int64_t received_at_micros,
-                                               int64_t rows_out, const string &trace_id, const string &span_id,
-                                               const string &parent_span_id, bool sampled,
+                                               int64_t received_at_micros, int64_t rows_out, const string &trace_id,
+                                               const string &span_id, const string &parent_span_id, bool sampled,
                                                const QuackapiServeOptions &options);
 
 void QuackapiHttpServer::SetRequestPayloadLimit(quackapi_httplib::Request &req) const {
@@ -2945,8 +2946,8 @@ string SanitizeClientRequestId(const string &s) {
 	return out;
 }
 
-static void MakeTraceContext(const quackapi_httplib::Request &req, const QuackapiServeOptions &options, string &trace_id,
-                             string &span_id, string &parent_span_id, bool &sampled) {
+static void MakeTraceContext(const quackapi_httplib::Request &req, const QuackapiServeOptions &options,
+                             string &trace_id, string &span_id, string &parent_span_id, bool &sampled) {
 	auto context = QuackapiStartTrace(req.get_header_value("traceparent"), options.trace.sample_rate);
 	trace_id = std::move(context.trace_id);
 	span_id = std::move(context.span_id);
@@ -3077,9 +3078,8 @@ static string RedactRawQuery(const string &target) {
 static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &req,
                                                const quackapi_httplib::Response &res, const string &request_id,
                                                const string &route_name, const string &route_path, double latency_ms,
-                                               int64_t received_at_micros,
-                                               int64_t rows_out, const string &trace_id, const string &span_id,
-                                               const string &parent_span_id, bool sampled,
+                                               int64_t received_at_micros, int64_t rows_out, const string &trace_id,
+                                               const string &span_id, const string &parent_span_id, bool sampled,
                                                const QuackapiServeOptions &options) {
 	QuackapiRequestRecord entry;
 	entry.request_id = request_id;
@@ -3123,6 +3123,7 @@ QuackapiServerLoad QuackapiHttpServer::Load() {
 	load.port = port;
 	load.http_client = options.http_client_active.empty() ? string("httplib") : options.http_client_active;
 	load.http_client_reason = options.http_client_reason;
+	load.started_at_micros = started_at_micros;
 	load.workers =
 	    options.worker_threads > 0 ? options.worker_threads : NumericCast<int64_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
 	for (auto &request : live.ActiveRequests()) {
@@ -3439,8 +3440,7 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 	auto pending = make_uniq<QuackapiPendingWebSocket>();
 	pending->started = std::chrono::steady_clock::now();
 	pending->received_at_micros = Timestamp::GetCurrentTimestamp().value;
-	MakeTraceContext(req, options, pending->trace_id, pending->span_id, pending->parent_span_id,
-	                 pending->sampled);
+	MakeTraceContext(req, options, pending->trace_id, pending->span_id, pending->parent_span_id, pending->sampled);
 	auto reject = [&](int status, const string &body) {
 		if (status > 0) {
 			SetJson(res, status, body);
@@ -3813,9 +3813,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		MaybeCompressResponse(req, res);
 		auto t1 = std::chrono::steady_clock::now();
 		double latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-		auto record =
-		    MakeRequestRecord(req, res, request_id.empty() ? string("-") : request_id, route_name, route_path, latency_ms,
-		                      received_at_micros, rows_out, trace_id, span_id, parent_span_id, sampled, options);
+		auto record = MakeRequestRecord(req, res, request_id.empty() ? string("-") : request_id, route_name, route_path,
+		                                latency_ms, received_at_micros, rows_out, trace_id, span_id, parent_span_id,
+		                                sampled, options);
 		record.stages = stages.Stop(t1);
 		record.execution_path = execution_path;
 		EmitAccessLog(std::move(record));
@@ -4453,6 +4453,8 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 				string handler_sql;
 				identifier_map_t<BoundParameterData> named_values;
 				int64_t interval_ms = 0;
+				//! The id of the last event sent.
+				Value last_id;
 				unique_ptr<PreparedStatement> prepared;
 				unique_ptr<QueryResult> result;
 				bool need_execute = false;
@@ -4505,6 +4507,11 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 				    try {
 					    QuackapiQueryDeadline deadline(*state->con, state->query_timeout_ms);
 					    if (state->need_execute) {
+						    // Each poll goes on where the last one ended, as a client that reconnects does.
+						    auto last_id = state->named_values.find(Identifier("last_id"));
+						    if (last_id != state->named_values.end() && !state->last_id.IsNull()) {
+							    last_id->second = BoundParameterData(state->last_id);
+						    }
 						    state->result = state->prepared->Execute(state->named_values);
 						    if (state->result->HasError()) {
 							    fprintf(stderr, "quackapi stream execute error: %s\n",
@@ -4549,7 +4556,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 						    for (idx_t col = 0; col < chunk->ColumnCount(); col++) {
 							    cols[col] = chunk->GetValue(col, row);
 						    }
-						    auto event = FormatSseEvent(names, cols);
+						    auto event = FormatSseEvent(names, cols, state->last_id);
 						    if (state->sent_bytes + buf.size() + event.size() > state->max_bytes) {
 							    state->closed = true;
 							    return false;
@@ -5832,7 +5839,9 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	const auto span_id = run.span_id;
 	const auto parent_span_id = run.parent_span_id;
 	const auto sampled = run.sampled;
-	const auto sql_prepare_ms = run.sql_prepare_ms;
+	run.execution_path = QuackapiExecutionPath::PLANNED;
+	// The handler runs until the last row is sent, so the rest of the request is its execute stage.
+	auto stages = run.stages;
 	auto finish = [&run]() {
 		run.finish_step(run.finish_argument);
 	};
@@ -5912,14 +5921,18 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 		    return true;
 	    },
 	    [this, rows, sent_bytes, status, req, t0, received_at_micros, request_id, route_name, route_path, trace_id,
-	     span_id, parent_span_id, sampled, sql_prepare_ms](bool) {
+	     span_id, parent_span_id, sampled, stages](bool) mutable {
 		    quackapi_httplib::Response completed;
 		    completed.status = status;
 		    completed.set_header("Content-Length", std::to_string(*sent_bytes));
-		    auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-		    EmitAccessLog(MakeRequestRecord(
-		        req, completed, request_id, route_name, route_path, elapsed, received_at_micros, sql_prepare_ms,
-		        elapsed, NumericCast<int64_t>(rows->RowCount()), trace_id, span_id, parent_span_id, sampled, options));
+		    const auto now = std::chrono::steady_clock::now();
+		    auto elapsed = std::chrono::duration<double, std::milli>(now - t0).count();
+		    auto record = MakeRequestRecord(req, completed, request_id, route_name, route_path, elapsed,
+		                                    received_at_micros, NumericCast<int64_t>(rows->RowCount()), trace_id,
+		                                    span_id, parent_span_id, sampled, options);
+		    record.stages = stages.Stop(now);
+		    record.execution_path = QuackapiExecutionPath::PLANNED;
+		    EmitAccessLog(std::move(record));
 	    });
 }
 
@@ -6252,6 +6265,72 @@ QuackapiHttpServer::~QuackapiHttpServer() {
 			trace_sink->Flush();
 		}
 	} catch (std::exception &) {
+	}
+}
+
+QuackapiHandlerPath QuackapiDescribeHandler(DatabaseInstance &db, const QuackapiRoute &route) {
+	using Path = QuackapiExecutionPath;
+	string parameter;
+	if (QuackapiExecRouteParam(route.handler_sql, parameter)) {
+		return {Path::REQUEST_SQL, "Each request brings its own SQL in $" + parameter + "."};
+	}
+	string error;
+	try {
+		bool denied = false;
+		auto sql = RewriteHandlerWithPolicies(db, route.handler_sql, !route.require_auth.empty(), denied, error);
+		if (denied || !error.empty()) {
+			return {Path::NONE, "Answers 403: " + (error.empty() ? string("a protected table needs a login") : error)};
+		}
+		Connection con(db);
+		QuackapiQueryDeadline deadline(con, 5000);
+		if (route.body_blob) {
+			sql = RewriteTypedBodyParameter(sql, "BLOB");
+		} else if (!route.body_type.empty()) {
+			string type;
+			if (!ResolveTypedBodySqlType(con, route.body_type, type, error)) {
+				return {Path::NONE, "Answers 500: " + error};
+			}
+			sql = RewriteTypedBodyParameter(sql, type);
+		}
+		auto &cache = QuackapiState::Get(db).HandlerCache();
+		const auto stamp = QuackapiHandlerCache::Stamp(con);
+		auto signature = cache.Find(sql);
+		if (!signature || !(signature->stamp == stamp)) {
+			auto prepared = con.Prepare(sql);
+			if (prepared->HasError()) {
+				return {Path::NONE, "Answers 500: " + prepared->GetError()};
+			}
+			auto obstacle = cache.Store(con, sql, stamp, *prepared);
+			if (obstacle) {
+				return {Path::REPLANNED, string("DuckDB plans it twice per request, because ") + obstacle + "."};
+			}
+			signature = cache.Find(sql);
+		}
+		if (route.stream) {
+			return {Path::PLANNED, "DuckDB plans it once per request, because it streams its rows."};
+		}
+		if (signature && signature->postgres_call) {
+			return {Path::POSTGRES, "One postgres_query call, sent without planning a DuckDB query."};
+		}
+		if (route.response_format == "arrow" || route.response_format == "parquet") {
+			return {Path::PLANNED, "DuckDB plans it once per request, because FORMAT " + route.response_format +
+			                           " needs a whole query result."};
+		}
+		bool reads_table = false;
+		string obstacle = "another definition replaced it just now";
+		if (signature) {
+			obstacle =
+			    QuackapiDirectSelect::Describe(con, *signature->statement, signature->expected_types, reads_table);
+		}
+		if (!obstacle.empty()) {
+			return {Path::PLANNED, "DuckDB plans it once per request, because " + obstacle + "."};
+		}
+		if (reads_table) {
+			return {Path::INDEX_LOOKUP, "Finds its rows through an index, without DuckDB's optimizer."};
+		}
+		return {Path::DIRECT, "Reads no table, so it is computed without running a query."};
+	} catch (std::exception &ex) {
+		return {Path::NONE, "Answers 500: " + ErrorData(ex).Message()};
 	}
 }
 

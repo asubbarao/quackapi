@@ -62,8 +62,14 @@ private:
 //! DuckDB's own binder resolves names, types, casts, parameters and macros, its own index scan finds the
 //! rows the transaction can see, and its own expression executor filters and computes them.
 struct QuackapiDirectSelect {
-	//! Whether the parsed statement has the right shape. Binding can still rule it out.
-	static bool IsCandidate(const SQLStatement &statement);
+	//! Why the parsed statement has the wrong shape, or null. Binding can still rule it out.
+	static const char *Obstacle(const SQLStatement &statement);
+
+	//! Why the statement cannot run this way, or empty when it can, judged with sample values of these parameter
+	//! types. Throws what binding throws. The values of a request can still make DuckDB run it, for example when they
+	//! match more rows than an index lookup is good for.
+	static string Describe(Connection &con, const SQLStatement &statement,
+	                       const case_insensitive_map_t<LogicalType> &types, bool &reads_table);
 
 	//! The statement's result, or null when DuckDB must run it: it needs more than an index lookup, calls a
 	//! function that is not known to be pure, failed, or something is observing queries.
