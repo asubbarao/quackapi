@@ -40,7 +40,7 @@ string QuackapiStaticDirectory(const string &path);
 //! directory, or 404. Small files, and every file when `in_memory`, are put in the body, where they can be
 //! compressed, if it may hold that many bytes; others are read while they are sent. False: 404.
 bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_httplib::Request &req,
-                             quackapi_httplib::Response &res, idx_t max_body, bool in_memory);
+                             quackapi_httplib::Response &res, idx_t max_body, bool in_memory, bool everyone);
 
 //! Parser extension for CREATE [OR REPLACE] / DROP STATIC.
 ParserExtension StaticDdlParserExtension();

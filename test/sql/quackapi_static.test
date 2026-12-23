@@ -252,6 +252,46 @@ SELECT status FROM ask('/site/digits.txt');
 ----
 404
 
+# A doubled slash is no way around a folder that needs a sign-in, and a redirect does not go back and forth.
+statement ok
+CREATE AUTH door AS API_KEY;
+
+statement ok
+CREATE STATIC outer '/' FROM 'test/fixtures';
+
+statement ok
+CREATE STATIC inner '/static_site' FROM 'test/fixtures/static_site' REQUIRE door;
+
+query I
+SELECT status FROM quackapi_request('GET', '/static_site/digits.txt');
+----
+401
+
+foreach path //static_site/digits.txt /static_site//digits.txt ///static_site/digits.txt
+
+query I
+SELECT status IN (401, 404) FROM quackapi_request('GET', '{path}');
+----
+true
+
+endloop
+
+statement ok
+DROP STATIC inner;
+
+statement ok
+CREATE ROUTE post_only POST '/static_site' AS SELECT 1;
+
+query II
+SELECT status, headers['Location'] FROM quackapi_request('GET', '/static_site');
+----
+307	/static_site/
+
+query I
+SELECT status FROM quackapi_request('GET', '/static_site/');
+----
+200
+
 # What the session's SQL may not read cannot be served either.
 statement ok
 SET enable_external_access = false;

@@ -365,6 +365,9 @@ public:
 
 	//! CREATE [OR REPLACE] STATIC. Throws on a duplicate name unless or_replace, and on a prefix that is taken.
 	void AddStatic(const QuackapiStaticFolder &folder, bool or_replace);
+	//! Answers 404 for everything in a restored folder that this session may not read, until it is created again.
+	void CloseStatic(const string &name);
+	bool StaticIsClosed(const string &name);
 	//! DROP STATIC. Returns false if no such folder.
 	bool DropStatic(const string &name);
 	//! Shared immutable view, the longest prefix first.
@@ -512,6 +515,7 @@ private:
 	shared_ptr<const vector<QuackapiStream>> streams_live;
 
 	std::mutex statics_mutex;
+	case_insensitive_set_t closed_statics;
 	shared_ptr<const vector<QuackapiStaticFolder>> live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>();
 
 	std::mutex hooks_mutex;

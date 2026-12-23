@@ -8,7 +8,8 @@
 // connection after an unparsable request or a "Connection: close" response,
 // keep-alive after a handler's 4xx/5xx, sending before polling for writability,
 // matching ".*" without a regex, memchr/memcpy in the multipart parser, and
-// reading every X-Forwarded-For line.
+// reading every X-Forwarded-For line, a suffix range longer than the body, and
+// finishing answers in pieces when the server stops.
 
 //
 //  httplib.h
@@ -9484,6 +9485,9 @@ inline bool range_error(Request &req, Response &res) {
       }
 
       if (first_pos == -1) {
+        // quackapi: "the last 500 bytes" of a shorter body is all of it (RFC
+        // 9110, 14.1.2)
+        if (last_pos > content_len) { last_pos = content_len; }
         first_pos = content_len - last_pos;
         last_pos = content_len - 1;
       }
@@ -12720,9 +12724,9 @@ inline bool
 Server::write_content_with_provider(Stream &strm, const Request &req,
                                     Response &res, const std::string &boundary,
                                     const std::string &content_type) {
-  auto is_shutting_down = [this]() {
-    return this->svr_sock_ == INVALID_SOCKET;
-  };
+  // quackapi: a stopping server finishes the answers it has begun. A provider
+  // that never ends returns false by itself.
+  auto is_shutting_down = []() { return false; };
 
   if (res.content_length_ > 0) {
     // Only a 206 response is served as a partial representation, matching the

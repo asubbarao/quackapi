@@ -258,6 +258,10 @@ void QuackapiPaginateHandler(Connection &con, QuackapiRoute &route) {
 		route.params.push_back(std::move(spec));
 
 		auto column = "page." + QuackapiQuoteIdentifier(key.column);
+		if (type.id() == LogicalTypeId::VARCHAR) {
+			// default_collation could make different texts equal, and the next page would skip one of them.
+			column += " COLLATE \"binary\"";
+		}
 		auto value = "$" + QuackapiPageKeyParameter(i) + "::" + type.ToString();
 		// NULLs come last in either direction.
 		condition += (i == 0 ? "" : " OR ") + string("(") + same_so_far + value + " IS NOT NULL AND (" + column +

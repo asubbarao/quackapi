@@ -203,7 +203,7 @@ SELECT cache FROM ask('/brief');
 ----
 MISS
 
-foreach call random() now() uuid() current_timestamp nextval('seq')
+foreach call random() now() uuid() current_timestamp nextval('seq') age(TIMESTAMP'2020-01-01')
 
 statement error
 CREATE ROUTE bad GET '/bad' CACHE AS SELECT {call};
@@ -541,3 +541,16 @@ query I
 SELECT cache FROM ask('/wide?n=1');
 ----
 BYPASS
+
+# A handler's own ETag is the only one.
+statement ok
+CREATE ROUTE own_tag GET '/own_tag' CACHE TTL '1h' AS SELECT 1 AS n, {'ETag': '"mine"'} AS response_headers;
+
+foreach outcome MISS HIT
+
+query II
+SELECT headers['ETag'], headers['X-Cache'] FROM quackapi_request('GET', '/own_tag');
+----
+"mine"	{outcome}
+
+endloop

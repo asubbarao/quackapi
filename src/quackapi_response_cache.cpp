@@ -108,6 +108,12 @@ void CheckFunctions(const SET &functions, const string &name, QuackapiReadSet &r
 	if (name == "error" || name == "quackapi_error") {
 		return;
 	}
+	// DuckDB marks these as if they only depended on their arguments. age(x) compares with today.
+	static const case_insensitive_set_t MISMARKED {"current_localtime", "current_localtimestamp", "age", "getenv"};
+	if (MISMARKED.count(name)) {
+		reads.untracked = "it calls " + name + "()";
+		return;
+	}
 	for (auto &function : functions.functions) {
 		if (function->GetStability() != FunctionStability::CONSISTENT) {
 			reads.untracked = "it calls " + name + "()";
@@ -251,7 +257,7 @@ QuackapiResponseCache::FindOrClaim(const string &key, const std::function<bool()
 			}
 			Remove(entry);
 		}
-		if (computing.insert(key).second) {
+		if (computing.emplace(key, clears).second) {
 			claimed = true;
 			return nullptr;
 		}
@@ -271,12 +277,15 @@ void QuackapiResponseCache::Publish(const string &key, shared_ptr<const Quackapi
 	}
 	{
 		std::lock_guard<std::mutex> guard(mutex);
+		auto claim = computing.find(key);
+		// Somebody cleared the cache while this was computed, so it may be what they wanted gone.
+		const bool cleared = claim == computing.end() || claim->second != clears;
 		computing.erase(key);
 		auto old = entries.find(key);
 		if (old != entries.end()) {
 			Remove(old);
 		}
-		if (bytes <= max_bytes) {
+		if (bytes <= max_bytes && !cleared) {
 			while (total_bytes + bytes > max_bytes) {
 				Remove(entries.find(ages.front()));
 			}
@@ -299,6 +308,7 @@ void QuackapiResponseCache::Abandon(const string &key) {
 idx_t QuackapiResponseCache::Clear(const string &route) {
 	std::lock_guard<std::mutex> guard(mutex);
 	idx_t count = 0;
+	clears++;
 	for (auto entry = entries.begin(); entry != entries.end();) {
 		auto current = entry++;
 		if (route.empty() || current->second.answer->route == route) {

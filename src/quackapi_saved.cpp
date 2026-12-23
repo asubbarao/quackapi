@@ -742,8 +742,25 @@ void Register(DatabaseInstance &db, const QuackapiLoginOptions &login) {
 void Register(DatabaseInstance &db, const QuackapiStream &stream) {
 	QuackapiState::Get(db).AddStream(stream, false);
 }
+//! Why this session's own SQL may not read a directory, such as enable_external_access = false. Empty: it may.
+string MayRead(Connection &con, const string &directory) {
+	try {
+		con.context->RunFunctionInTransaction(
+		    [&]() { FileSystem::GetFileSystem(*con.context).DirectoryExists(directory); });
+	} catch (const std::exception &ex) {
+		return ErrorData(ex).RawMessage();
+	}
+	return string();
+}
+
 void Register(DatabaseInstance &db, const QuackapiStaticFolder &folder) {
-	QuackapiState::Get(db).AddStatic(folder, false);
+	auto &state = QuackapiState::Get(db);
+	state.AddStatic(folder, false);
+	Connection con(db);
+	if (!MayRead(con, folder.directory).empty()) {
+		// It stays among the definitions, so that saving again does not lose it.
+		state.CloseStatic(folder.name);
+	}
 }
 void Register(DatabaseInstance &db, const QuackapiHook &hook) {
 	QuackapiState::Get(db).AddHook(hook, false);
@@ -1099,7 +1116,11 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiStream &stre
 	auto problem = AuthProblem(db, stream.require_auth);
 	return problem.empty() ? HandlerProblem(con, stream.handler_sql) : problem;
 }
-string Problem(DatabaseInstance &db, Connection &, const QuackapiStaticFolder &folder) {
+string Problem(DatabaseInstance &db, Connection &con, const QuackapiStaticFolder &folder) {
+	auto refused = MayRead(con, folder.directory);
+	if (!refused.empty()) {
+		return refused;
+	}
 	try {
 		QuackapiStaticDirectory(folder.directory);
 	} catch (const std::exception &ex) {

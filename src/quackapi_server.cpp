@@ -1872,6 +1872,10 @@ bool FindHeaderValue(const case_insensitive_map_t<string> &headers, const string
 
 void SetJson(quackapi_httplib::Response &res, int status, string body) {
 	res.status = status;
+	// The body replaces one that would have been sent in pieces. What that one releases stays in place.
+	res.content_provider_ = nullptr;
+	res.content_length_ = 0;
+	res.is_chunked_content_provider_ = false;
 	res.set_content(std::move(body), "application/json");
 }
 
@@ -4299,14 +4303,15 @@ struct QuackapiCacheClaim {
 	QuackapiCacheClaim(QuackapiResponseCache &cache_p, string key_p) : cache(cache_p), key(std::move(key_p)) {
 	}
 	~QuackapiCacheClaim() {
-		if (answer) {
+		if (!published) {
 			cache.Abandon(key);
 		}
 	}
 
 	QuackapiResponseCache &cache;
 	const string key;
-	//! What is known before the handler ran. Given away when it is published.
+	bool published = false;
+	//! What is known before the handler ran.
 	shared_ptr<QuackapiCachedAnswer> answer = make_shared_ptr<QuackapiCachedAnswer>();
 	idx_t max_bytes = 0;
 	//! The finish step this one runs before.
@@ -5018,9 +5023,12 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 				alt_path = req.path + "/";
 			}
 			bool alt_matches = false;
+			// Between a folder /contact/ and a route POST /contact, a redirect would go back and forth.
+			const bool may_be_file = run.static_folder && (req.method == "GET" || req.method == "HEAD");
 			for (auto &route : *routes) {
 				vector<std::pair<string, string>> captures;
-				if (!MatchPattern(route.pattern, alt_path, captures)) {
+				if ((may_be_file && route.method != "GET" && route.method != "HEAD") ||
+				    !MatchPattern(route.pattern, alt_path, captures)) {
 					continue;
 				}
 				// Any method registration is enough to redirect (Starlette).
@@ -5602,7 +5610,18 @@ void QuackapiHttpServer::ServeStaticFolder(QuackapiRequestRun &run) {
 	// A download this large may take a slow client minutes, so it gets a thread besides the workers, if one is left.
 	static constexpr size_t LONG_DOWNLOAD = 1024 * 1024;
 	auto &res = run.res;
-	QuackapiServeStaticFile(*run.static_folder, run.req, res, NumericCast<idx_t>(options.max_response_bytes), !server);
+	if (run.state->StaticIsClosed(run.static_folder->name)) {
+		SetJson(res, 404, "{\"detail\":\"Not Found\"}");
+		run.finish_step(run.finish_argument);
+		return;
+	}
+	// A proxy may only share a file that nothing guards.
+	const bool everyone = run.static_folder->require_auth.empty() &&
+	                      QuackapiMiddlewareRegistry::Get(*run.db)
+	                          .Snapshot(QuackapiMiddlewarePhase::BEFORE, run.static_folder->group_name)
+	                          .empty();
+	QuackapiServeStaticFile(*run.static_folder, run.req, res, NumericCast<idx_t>(options.max_response_bytes), !server,
+	                        everyone);
 	if (res.content_provider_ && res.content_length_ > LONG_DOWNLOAD && run.req.method != "HEAD") {
 		if (open_streams.fetch_add(1) < stream_limit) {
 			StartStreaming(run.live_request);
@@ -6495,7 +6514,9 @@ static bool MiddlewareMayChangeSession(Connection &con, DatabaseInstance &db, co
 
 static void SetCacheHeaders(quackapi_httplib::Response &res, const QuackapiRoute &route, const string &etag,
                             const char *outcome) {
-	res.set_header("ETag", etag);
+	if (!res.has_header("ETag")) {
+		res.set_header("ETag", etag);
+	}
 	res.set_header("X-Cache", outcome);
 	if (!res.has_header("Cache-Control")) {
 		// Browsers and proxies may keep it, but ask each time; the answer to that is a short 304.
@@ -6515,7 +6536,7 @@ static void KeepAnswer(void *argument) {
 	auto &res = run.res;
 	// A cookie is for one client only.
 	if (res.status >= 200 && res.status < 300 && !res.has_header("Set-Cookie")) {
-		auto answer = std::move(claim->answer);
+		auto &answer = claim->answer;
 		answer->status = res.status;
 		for (auto &header : res.headers) {
 			answer->headers.emplace_back(header.first, header.second);
@@ -6523,7 +6544,8 @@ static void KeepAnswer(void *argument) {
 		answer->body = res.body;
 		answer->etag = QuackapiMakeETag(res.body);
 		SetCacheHeaders(res, run.match.route, answer->etag, "MISS");
-		claim->cache.Publish(claim->key, std::move(answer), claim->max_bytes);
+		claim->cache.Publish(claim->key, answer, claim->max_bytes);
+		claim->published = true;
 	}
 	claim.reset();
 	run.finish_step(run.finish_argument);
@@ -6963,7 +6985,8 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 	     more](size_t, quackapi_httplib::DataSink &sink) mutable -> bool {
 		    // Returning false drops the connection without the closing chunk, so that a client can tell a
 		    // failed answer from a complete one.
-		    if (!is_running.load() || QuackapiServingScope::Cancelled()) {
+		    // A stopping server finishes what it has begun, until the drain time is over and cancels it.
+		    if (QuackapiServingScope::Cancelled()) {
 			    return false;
 		    }
 		    try {

@@ -275,3 +275,26 @@ query I
 SELECT status FROM page('/notes');
 ----
 401
+
+# A default collation makes 'a' and 'A' equal elsewhere, but a page must not skip one of them.
+statement ok
+CREATE TABLE letters AS FROM (VALUES ('a'), ('A'), ('b')) t(letter);
+
+statement ok
+CREATE ROUTE letters GET '/letters' PAGINATE BY letter LIMIT 1 AS SELECT letter FROM letters;
+
+statement ok
+SET GLOBAL default_collation = 'nocase';
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/letters?limit=2');
+----
+[{"letter":"A"},{"letter":"a"}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/letters?after=MTpB');
+----
+[{"letter":"a"}]
+
+statement ok
+RESET GLOBAL default_collation;

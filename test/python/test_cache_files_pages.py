@@ -55,6 +55,11 @@ CREATE ROUTE big GET '/big' WITH (stream := true) AS SELECT i, 'name ' || i AS n
 CREATE ROUTE page GET '/page' WITH (stream := true) AS SELECT '<p>' || i || '</p>' AS html FROM range(3) t(i);
 CREATE ROUTE paged GET '/paged' PAGINATE BY id LIMIT 7 AS SELECT i AS id FROM range(50) t(i) WHERE i % 2 = $odd::INTEGER;
 CREATE STATIC files '/files' FROM '{folder}';
+CREATE STATIC nested '/files/nested' FROM '{folder}' REQUIRE keys;
+CREATE ROUTE clear POST '/clear' AS SELECT cleared FROM quackapi_clear_cache();
+CREATE GROUP closed WITH (prefix = '/closed');
+CREATE MIDDLEWARE refuse AFTER GROUP closed AS SELECT false AS allow, 403 AS status, '{{"detail":"no"}}' AS body;
+CREATE STATIC closed '/f' FROM '{folder}' GROUP closed;
 CREATE STATIC private '/private' FROM '{folder}' REQUIRE keys;
 CREATE HOOK up ON START AS COPY (SELECT 'up' AS x) TO '{folder}/up.csv';
 CREATE HOOK down ON STOP AS COPY (SELECT 'down' AS x) TO '{folder}/down.csv';
@@ -107,9 +112,19 @@ def check_cache():
     response = get("/slow?k=1", {"If-None-Match": etag})
     check((response.status, response.read()) == (304, b""), response.status)
 
+    # An answer that was under way when somebody cleared the cache is not kept.
+    running = threading.Thread(target=lambda: get("/slow?k=2").read())
+    running.start()
+    time.sleep(0.2)
+    check(running.is_alive(), "the query is too fast for this test")
+    get("/clear", method="POST").read()
+    running.join()
+    check(get("/slow?k=2").getheader("X-Cache") == "MISS", "kept an answer from before the clear")
+
 
 def check_files(folder):
     data = random.Random(1).randbytes(5_000_000)
+    Path(folder, "large.bin").write_bytes(data * 8)
     Path(folder, "data.bin").write_bytes(data)
     Path(folder, "text.txt").write_text("quack " * 1000)
     outside = Path(folder).parent / (Path(folder).name + "-outside.txt")
@@ -144,6 +159,20 @@ def check_files(folder):
     check((response.getheader("Content-Length"), response.read()) == ("5000000", b""), response.getheaders())
     check(get("/private/data.bin", {"Range": "bytes=0-9"}).status == 401, "a range needs the sign-in too")
     check(get("/private/data.bin", {"Range": "bytes=0-9", **KEY}).read() == data[:10], "signed in")
+
+    check(get("/files/nested/data.bin").status == 401, "a folder inside a public one")
+    for path in (
+        "/files//nested/data.bin",
+        "//files/nested/data.bin",
+        "/files/nested//data.bin",
+        "/files/%2Fnested/data.bin",
+    ):
+        check(get(path).status in (401, 404), path)
+    response = get("/closed/f/data.bin")
+    check((response.status, response.read()) == (403, b'{"detail":"no"}'), "refused after a large file was found")
+
+    response = get("/files/text.txt", {"Range": "bytes=-9000000"})
+    check((response.status, response.read()) == (206, b"quack " * 1000), "a longer range from the end")
 
     # Text is compressed, a range of it is not.
     response = get("/files/text.txt", {"Accept-Encoding": "gzip"})
@@ -237,8 +266,14 @@ def main():
             waiting = threading.Thread(target=lambda: answer.append(get("/sleepy").status))
             waiting.start()
             time.sleep(0.5)
+            download, stream = get("/files/large.bin"), get("/big?n=1000000")
+            head = download.read(1000), stream.read(1000)
             started = time.monotonic()
             server.send_signal(signal.SIGTERM)
+            time.sleep(0.2)
+            size = len(head[0]) + len(download.read())
+            check(size == 40_000_000, f"a download is finished before the server stops, not {size} bytes")
+            check(len(json.loads(head[1] + stream.read())) == 1000000, "and so is a streamed answer")
             waiting.join()
             waited = time.monotonic() - started
             check(answer == [503] and 0.5 < waited < 10, (answer, waited))

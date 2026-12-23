@@ -253,7 +253,18 @@ void QuackapiState::AddStatic(const QuackapiStaticFolder &folder, bool or_replac
 	std::sort(folders.begin(), folders.end(), [](const QuackapiStaticFolder &left, const QuackapiStaticFolder &right) {
 		return left.prefix.size() > right.prefix.size();
 	});
+	closed_statics.erase(folder.name);
 	live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(folders));
+}
+
+void QuackapiState::CloseStatic(const string &name) {
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	closed_statics.insert(name);
+}
+
+bool QuackapiState::StaticIsClosed(const string &name) {
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	return closed_statics.count(name) > 0;
 }
 
 bool QuackapiState::DropStatic(const string &name) {
@@ -495,6 +506,8 @@ void QuackapiState::RetireServer(unique_ptr<QuackapiHttpServer> server) {
 		    if (db) {
 			    QuackapiRunStopHooks(*db, host, port);
 		    }
+		    // Whoever waits for this may close the database next, and expects to hold the last reference.
+		    db.reset();
 		    completion->set_value();
 	    },
 	    std::move(server), std::move(completed))

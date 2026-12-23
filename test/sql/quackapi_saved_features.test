@@ -106,3 +106,27 @@ query I
 SELECT name FROM quackapi_saved() WHERE kind IN ('hook', 'static folder');
 ----
 down
+
+# A session that may not read files does not serve a restored folder either, and does not forget it.
+statement ok
+CREATE STATIC site '/site' FROM 'test/fixtures/static_site';
+
+restart
+
+statement ok
+SET enable_external_access = false;
+
+query II
+SELECT name, problem LIKE '%disabled by configuration%' FROM quackapi_restore() WHERE kind = 'static folder';
+----
+site	true
+
+query I
+SELECT status FROM quackapi_request('GET', '/site/digits.txt');
+----
+404
+
+query I
+SELECT name FROM quackapi_statics();
+----
+site

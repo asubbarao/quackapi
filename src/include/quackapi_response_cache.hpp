@@ -134,7 +134,9 @@ private:
 	//! Keys, the longest unused first.
 	std::list<string> ages;
 	idx_t total_bytes = 0;
-	unordered_set<string> computing;
+	//! What is being computed, and how often the cache had been cleared when that began.
+	unordered_map<string, uint64_t> computing;
+	uint64_t clears = 0;
 };
 
 //! A weak ETag for a body: compression may change its bytes on the way.

@@ -1,5 +1,7 @@
 #include "quackapi_static.hpp"
 
+#include "quackapi_live.hpp"
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -30,11 +32,19 @@ FileSystem &LocalFiles() {
 }
 
 //! Turns the decoded URL path after the prefix into a path below the folder. False for anything but plain names:
-//! no "..", no hidden files (.git, .env), nothing that another platform reads as a separator or a drive.
+//! no "..", no hidden files (.git, .env), nothing that another platform reads as a separator, a drive or another
+//! spelling of a name. A doubled slash is refused too: /files//private/x would miss a folder at /files/private that
+//! asks for a sign-in.
 bool RelativePath(const string &url_path, string &relative) {
+	if (url_path.find("//") != string::npos) {
+		return false;
+	}
 	for (auto &segment : StringUtil::Split(url_path, '/')) {
 		if (segment.empty()) {
 			continue;
+		}
+		if (segment.back() == '.' || segment.back() == ' ') {
+			return false;
 		}
 		if (segment[0] == '.' && segment != ".well-known") {
 			return false;
@@ -53,6 +63,12 @@ bool RelativePath(const string &url_path, string &relative) {
 bool ResolveInside(const string &directory, const string &relative, string &path) {
 	string resolved;
 	if (!quackapi_httplib::detail::canonicalize_path((directory + relative).c_str(), resolved)) {
+		return false;
+	}
+	// On a disk that ignores case, /files/PRIVATE would miss a folder at /files/private in the same way.
+	const auto spelled = StringUtil::Replace(resolved, "\\", "/");
+	const auto asked = StringUtil::Replace(directory, "\\", "/") + relative;
+	if (spelled != asked && StringUtil::CIEquals(spelled, asked)) {
 		return false;
 	}
 	const bool root = directory == "/";
@@ -160,7 +176,7 @@ bool QuackapiStaticFolder::Covers(const string &path) const {
 }
 
 bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_httplib::Request &req,
-                             quackapi_httplib::Response &res, idx_t max_body, bool in_memory) {
+                             quackapi_httplib::Response &res, idx_t max_body, bool in_memory, bool everyone) {
 	string relative, path;
 	int status = 200;
 	auto below = folder.prefix == "/" ? req.path : req.path.substr(folder.prefix.size());
@@ -223,10 +239,10 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 	}
 	// A page names the scripts it needs, so an old page would ask for files that a new version no longer has.
 	if (folder.max_age_sec > 0 && status == 200 && !StringUtil::StartsWith(type, "text/html")) {
-		res.set_header("Cache-Control", string(folder.require_auth.empty() ? "public" : "private") +
-		                                    ", max-age=" + std::to_string(folder.max_age_sec));
+		res.set_header("Cache-Control",
+		               string(everyone ? "public" : "private") + ", max-age=" + std::to_string(folder.max_age_sec));
 	} else {
-		res.set_header("Cache-Control", folder.require_auth.empty() ? "no-cache" : "private, no-cache");
+		res.set_header("Cache-Control", everyone ? "no-cache" : "private, no-cache");
 	}
 	if (folder.download) {
 		res.set_header("Content-Disposition", Attachment(path.substr(path.find_last_of("/\\") + 1)));
@@ -252,6 +268,9 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 	auto buffer = make_shared_ptr<string>();
 	res.set_content_provider(
 	    size, type, [file, buffer](size_t offset, size_t length, quackapi_httplib::DataSink &sink) -> bool {
+		    if (QuackapiServingScope::Cancelled()) {
+			    return false;
+		    }
 		    buffer->resize(MinValue<size_t>(length, SEND_PIECE));
 		    try {
 			    LocalFiles().Read(*file, &(*buffer)[0], NumericCast<int64_t>(buffer->size()), offset);
