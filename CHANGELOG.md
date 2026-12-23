@@ -32,9 +32,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   `docs` on `quackapi_serve`. The API description shows body fields as a body, with limits and allowed values
   ([#99]).
 - `quackapi_hash_password` and `quackapi_verify_password` ([#99]).
-- `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#99]), and Arrow ([#ARROW]).
+- `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#99]), and Arrow ([#109]).
 - `BODY ARROW` takes many rows in one request from pyarrow, pandas, Polars or JavaScript, and `quackapi_body()` reads
-  them. See [Arrow request bodies](docs/guide/request-bodies.md#arrow-many-rows-at-once) ([#ARROW]).
+  them. See [Arrow request bodies](docs/guide/request-bodies.md#arrow-many-rows-at-once) ([#109]).
 - `max_streams` (1,000) limits open event streams, WebSockets and streamed answers ([#99]).
 - A [Docker image](docs/guide/docker.md) that you build yourself, and that runs one SQL file as a server ([#93]).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
@@ -82,7 +82,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 ### Fixed
 
 - An Arrow answer with an `ENUM` column works; it answered 500. Rows go out in batches of about 1 MiB instead of 2,048
-  rows, which clients read faster ([#ARROW]).
+  rows, which clients read faster ([#109]).
 - **Row policies could be bypassed** by naming a table as `database.table`, and in five similar ways. All six are
   closed ([#100]).
 - One row policy no longer blocks every route that writes. Routes that touch no protected table now run; writes to a
@@ -179,6 +179,7 @@ DuckDB 1.5.4.
 [#96]: https://github.com/asubbarao/quackapi/pull/96
 [#101]: https://github.com/asubbarao/quackapi/pull/101
 [#104]: https://github.com/asubbarao/quackapi/pull/104
+[#109]: https://github.com/asubbarao/quackapi/pull/109
 [#97]: https://github.com/asubbarao/quackapi/pull/97
 [#92]: https://github.com/asubbarao/quackapi/pull/92
 [#100]: https://github.com/asubbarao/quackapi/pull/100

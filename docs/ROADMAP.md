@@ -107,7 +107,7 @@ has an owner and is being built on PR 101, which combines everything above; add 
 
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
-| A1 | Arrow both ways: streamed answers, and `BODY ARROW` with `quackapi_body()` | `INSERT INTO t SELECT * FROM quackapi_body()` loads an upload in one statement. Done, PR ARROWPR. | M | F7's streaming |
+| A1 | Arrow both ways: streamed answers, and `BODY ARROW` with `quackapi_body()` | `INSERT INTO t SELECT * FROM quackapi_body()` loads an upload in one statement. Done, PR 109. | M | F7's streaming |
 | A2 | Parquet, CSV and NDJSON request bodies through `quackapi_body()` | The same for people who have files. DuckDB's readers want a file, so the body needs an in-memory one that only its own request can open. | M | A1 |
 | G1 | GraphQL: mutations, nested relations from foreign keys, `__schema` introspection, variables. In progress. | Today it is read-only, flat, and has no introspection, so GraphiQL and client generators cannot use it. Introspection first: it is what makes tools work. | L | none |
 | N1 | Handlers with several statements in one transaction. In progress. | A handler is one statement, and DuckDB has no data-modifying CTEs, so "insert an order and its lines" cannot be one route. In FastAPI that is ordinary code. Check first what an exec route already does with several statements. | M | R1 |
