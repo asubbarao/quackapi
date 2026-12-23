@@ -155,7 +155,8 @@ void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vect
                                       bool or_replace) {
 	for (const auto &route : new_routes) {
 		if (route.require_auth.empty() && !route.require_scope.empty()) {
-			throw InvalidInputException("Route \"%s\": SCOPE needs REQUIRE <auth>, or a group that has one", route.name);
+			throw InvalidInputException("Route \"%s\": SCOPE needs REQUIRE <auth>, or a group that has one",
+			                            route.name);
 		}
 		auto existing = proposed.end();
 		for (auto it = proposed.begin(); it != proposed.end(); ++it) {

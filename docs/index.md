@@ -37,11 +37,12 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 19. [Install](guide/install.md)
 20. [Running a server](guide/running-a-server.md)
 21. [HTTPS](guide/https.md)
-22. [Running the server fast](guide/performance.md)
-23. [Limits on time, size and memory](RESOURCE_LIMITS.md)
-24. [Compression](guide/compression.md)
-25. [Static files](guide/static-files.md)
-26. [Logging the SQL that runs](../QUERY_LOGGING.md)
+22. [Keeping your API after a restart](guide/after-a-restart.md)
+23. [Running the server fast](guide/performance.md)
+24. [Limits on time, size and memory](RESOURCE_LIMITS.md)
+25. [Compression](guide/compression.md)
+26. [Static files](guide/static-files.md)
+27. [Logging the SQL that runs](../QUERY_LOGGING.md)
 
 ## Reference
 

@@ -17,6 +17,7 @@
 #include "duckdb/common/vector.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_openapi.hpp"
+#include "quackapi_saved.hpp"
 #include "quackapi_util.hpp"
 
 namespace quackapi_httplib {
@@ -400,6 +401,7 @@ private:
 	unique_ptr<QuackapiRequestRing> request_ring;
 	QuackapiLive live;
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;
+	unique_ptr<QuackapiUsageSaver> usage_saver;
 };
 
 //! In-process HTTP-shape invoke (no TCP). Builds a Request, runs Dispatch, returns

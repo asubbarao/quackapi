@@ -470,7 +470,7 @@ QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_n
 			return Fail401("Not authenticated", "ApiKey");
 		}
 		auto match = QuackapiState::Get(db).ApiKeys().Find(auth.name, QuackapiSha256(auth_string),
-		                                                  Timestamp::GetCurrentTimestamp().value);
+		                                                   Timestamp::GetCurrentTimestamp().value);
 		if (match.status != QuackapiApiKeyMatch::Status::VALID) {
 			// The client does not learn that a key was once good.
 			return Fail401("Invalid authentication credentials");
@@ -488,6 +488,9 @@ QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_n
 	}
 
 	if (auth.kind == QuackapiAuthKind::JWT_HS256) {
+		if (auth.NeedsSecret()) {
+			return FailClosedUnconfiguredScheme();
+		}
 		if (auth_string.empty()) {
 			return Fail401("Not authenticated", "Bearer");
 		}

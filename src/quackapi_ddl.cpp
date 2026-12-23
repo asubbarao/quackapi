@@ -718,11 +718,10 @@ string RouteClauses::Parse() {
 	while (error.empty() &&
 	       (Consume("STATUS", &RouteClauses::Status, error) || Consume("RATE", &RouteClauses::RateLimit, error) ||
 	        Consume("REQUIRE", &RouteClauses::Require, error) || Consume("SCOPE", &RouteClauses::Scope, error) ||
-	        Consume("FORMAT", &RouteClauses::Format, error) ||
-	        Consume("ENVELOPE", &RouteClauses::Envelope, error) || Consume("EMPTY", &RouteClauses::Empty, error) ||
-	        Consume("TIMEOUT", &RouteClauses::Timeout, error) || Consume("GROUP", &RouteClauses::Group, error) ||
-	        Consume("IN GROUP", &RouteClauses::Group, error) || Consume("SCHEDULE", &RouteClauses::Schedule, error) ||
-	        Consume("SUMMARY", &RouteClauses::Summary, error) ||
+	        Consume("FORMAT", &RouteClauses::Format, error) || Consume("ENVELOPE", &RouteClauses::Envelope, error) ||
+	        Consume("EMPTY", &RouteClauses::Empty, error) || Consume("TIMEOUT", &RouteClauses::Timeout, error) ||
+	        Consume("GROUP", &RouteClauses::Group, error) || Consume("IN GROUP", &RouteClauses::Group, error) ||
+	        Consume("SCHEDULE", &RouteClauses::Schedule, error) || Consume("SUMMARY", &RouteClauses::Summary, error) ||
 	        Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
 	        Consume("DEPRECATED", &RouteClauses::Deprecated, error))) {
 	}

@@ -176,18 +176,18 @@ ParserExtension GroupDdlParserExtension() {
 }
 
 TableFunction GetQuackapiGroupsFunction() {
-	return QuackapiListing<GroupEntry>::Function("quackapi_groups", {},
-	                                             {{"name", LogicalType::VARCHAR},
-	                                              {"prefix", LogicalType::VARCHAR},
-	                                              {"require_auth", LogicalType::VARCHAR},
-	                                              {"tags", LogicalType::VARCHAR},
-	                                              {"members", LogicalType::VARCHAR},
-	                                              {"require_scope", LogicalType::VARCHAR}},
-	                                             SnapshotGroupEntries, [](const GroupEntry &entry) -> vector<Value> {
-		                                             return {Value(entry.group.name), Value(entry.group.prefix),
-		                                                     Value(entry.group.require_auth), Value(entry.group.tags),
-		                                                     Value(entry.members), Value(entry.group.require_scope)};
-	                                             });
+	return QuackapiListing<GroupEntry>::Function(
+	    "quackapi_groups", {},
+	    {{"name", LogicalType::VARCHAR},
+	     {"prefix", LogicalType::VARCHAR},
+	     {"require_auth", LogicalType::VARCHAR},
+	     {"tags", LogicalType::VARCHAR},
+	     {"members", LogicalType::VARCHAR},
+	     {"require_scope", LogicalType::VARCHAR}},
+	    SnapshotGroupEntries, [](const GroupEntry &entry) -> vector<Value> {
+		    return {Value(entry.group.name), Value(entry.group.prefix), Value(entry.group.require_auth),
+		            Value(entry.group.tags), Value(entry.members),      Value(entry.group.require_scope)};
+	    });
 }
 
 } // namespace duckdb

@@ -103,8 +103,9 @@ see [running the server fast](docs/guide/performance.md).
   Connect, RS256 and browser sessions do not. A JWT's issuer and audience are not checked.
 - **A finished, stable product.** quackapi is experimental. The [changelog](CHANGELOG.md) lists what changed.
 
-Endpoints live in memory, so keep your `CREATE ROUTE` statements in a file and run it at each start. Your tables
-stay in the database file.
+Endpoints live in memory unless you save them. `FROM quackapi_save()` keeps them in the database file, next to your
+tables, and `quackapi_serve(8000, restore := true)` brings them back. See
+[keep your API after a restart](docs/guide/after-a-restart.md).
 
 ## Security
 

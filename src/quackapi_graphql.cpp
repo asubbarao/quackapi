@@ -480,7 +480,8 @@ string ParseGraphqlRoute(string &rest, QuackapiGraphqlRoute &route) {
 	if (!QuackapiConsumeKeyword(rest, "FROM")) {
 		return "Expected FROM <table> [, …] after path";
 	}
-	if (rest.empty() || QuackapiStartsWithKeyword(rest, "REQUIRE") || QuackapiStartsWithKeyword(rest, "SCOPE") || QuackapiStartsWithKeyword(rest, "LIMIT")) {
+	if (rest.empty() || QuackapiStartsWithKeyword(rest, "REQUIRE") || QuackapiStartsWithKeyword(rest, "SCOPE") ||
+	    QuackapiStartsWithKeyword(rest, "LIMIT")) {
 		return "CREATE GRAPHQL ROUTE: expected at least one table name";
 	}
 	auto error = ParseTableList(rest, route.tables);
