@@ -42,6 +42,10 @@ WITH latest AS (
                       cpu: format('{:,.0f}', cpu_us_per_request), result: CASE WHEN all_correct THEN 'all correct' ELSE 'errors' END, css: CASE WHEN all_correct THEN 'quiet' ELSE 'error' END} ORDER BY finished_at DESC)[:12] AS calls,
            count(m) AS calls_done
     FROM measurements m SEMI JOIN latest USING (run_id)
+), running AS (                                 -- started and not finished; an old one was cut off
+    SELECT array_agg({test: test, backend: backend, connections: connections, server: server, repeat_no: repeat_no} ORDER BY started_at DESC)[:1] AS running
+    FROM call_starts s SEMI JOIN latest USING (run_id) ANTI JOIN calls c USING (run_id, backend, test, connections, server, repeat_no)
+    WHERE started_at > current_timestamp - to_seconds(seconds + 60)
 ), inside AS (
     SELECT array_agg({server: server, backend: backend, workers: said.servers[1], requests: coalesce(said.requests[:12], []), routes: coalesce(said.routes, []), memory: list_transform(coalesce(said.memory, []), lambda m: {tag: lower(replace(m.tag, '_', ' ')), mb: format('{:.1f}', m.bytes / 1e6)}),
                       status: status, error: error} ORDER BY sampled_at DESC)[:1] AS inside
@@ -49,9 +53,9 @@ WITH latest AS (
 ), wrong AS (
     SELECT array_agg({test: test, server: server, backend: backend, problem: left(problem, 300)})[:8] AS problems FROM problems SEMI JOIN latest USING (run_id)
 )
-SELECT tera_render('live_now.tera', {run_id: run_id, sampled: coalesce(sampled, 'not yet'), calls_done: calls_done, servers: coalesce(servers, []), charts: coalesce(charts, []), calls: coalesce(calls, []),
+SELECT tera_render('live_now.tera', {run_id: run_id, sampled: coalesce(sampled, 'not yet'), calls_done: calls_done, running: coalesce(running, []), servers: coalesce(servers, []), charts: coalesce(charts, []), calls: coalesce(calls, []),
                                      inside: coalesce(inside, []), problems: coalesce(problems, [])}::JSON, template_path := 'templates/*.tera') AS html
-FROM latest CROSS JOIN servers_now CROSS JOIN charts CROSS JOIN finished CROSS JOIN inside CROSS JOIN wrong;
+FROM latest CROSS JOIN servers_now CROSS JOIN charts CROSS JOIN finished CROSS JOIN running CROSS JOIN inside CROSS JOIN wrong;
 
 -- The statements of one sample: one for every server from outside, then one for each Quackapi under load when LIVE=inside.
 CREATE OR REPLACE VIEW live_statements AS

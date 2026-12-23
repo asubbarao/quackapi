@@ -10,14 +10,16 @@ const databases = { duckdb: 'DuckDB', postgres: 'Postgres' }
 const database = name => databases[name] ?? capital(name)
 const buildOf = version => (version ?? '').split(', ')[0].split(' ')[1] ?? ''
 const isQuackapi = server => server.startsWith('quackapi')
-const colour = server => server === 'quackapi' ? 'quackapi' : isQuackapi(server) ? 'candidate' : server === 'fastapi sync' ? 'other' : 'fastapi'
-const nameOf = server => ({ 'quackapi': 'Quackapi', 'quackapi candidate': 'Quackapi, new build', 'fastapi': 'FastAPI', 'fastapi async': 'FastAPI', 'fastapi sync': 'FastAPI, sync' })[server] ?? capital(server)
-const testName = test => test.label ?? capital(test.test).replace('Json', 'JSON').replace('Api', 'API')
+const colour = server => /^quackapi(,|$)/.test(server) ? 'quackapi' : isQuackapi(server) ? 'candidate' : server === 'fastapi sync' ? 'other' : 'fastapi'
+const names = { 'quackapi': 'Quackapi', 'quackapi candidate': 'Quackapi, new build', 'fastapi': 'FastAPI', 'fastapi async': 'FastAPI', 'fastapi sync': 'FastAPI, sync' }
+// A variant is named after its server: 'quackapi, jemalloc'.
+const nameOf = server => { const [base, ...variant] = server.split(', '); return [names[base] ?? capital(base), ...variant].join(', ') }
+const testName = test => test.label ?? capital(test.test).replace(/\bjson\b/i, 'JSON').replace('Api', 'API').replace('post', 'POST')
 const clients = test => plural(test.connections, 'connection')
 
 const tests = data.tests ?? [], history = data.history ?? [], profile = data.profile ?? []
-const versions = {}
-for (const s of data.servers) versions[s.server] = buildOf(s.version)
+const versions = {}, labels = {}
+for (const s of data.servers) { versions[s.server] = buildOf(s.version); labels[s.server] = s.label }
 const builds = data.servers.map(s => s.server).filter((s, i, all) => isQuackapi(s) && all.indexOf(s) === i)
 const forBuild = (build, html, tag = 'div', kind = '') => `<${tag} class="for-build ${kind}" data-build="${escape(build)}"${build === builds[0] ? '' : ' hidden'}>${html}</${tag}>`
 
@@ -33,7 +35,7 @@ const scaleOf = values => {
       `<div class="row axis" aria-hidden="true"><span></span><span class="track">${ticks.map(p => `<b style="left:${place(2 ** p)}%">${p < 0 ? '1/' + 2 ** -p : 2 ** p}×</b>`).join('')}</span><span></span></div>` }
 }
 const rangesOf = list => list.flatMap(t => t.servers.filter(s => isQuackapi(s.server)).flatMap(s => [s.low, s.high]))
-const main = scaleOf(rangesOf(tests.filter(t => !t.fixed_rate)).concat(history.filter(h => !h.test.endsWith('/s')).map(h => h.ratio)))
+const main = scaleOf(rangesOf(tests.filter(t => !t.fixed_rate)).concat(history.filter(h => tests.some(t => !t.fixed_rate && t.test === h.test)).map(h => h.ratio)))
 const pacedScale = scaleOf(rangesOf(tests.filter(t => t.fixed_rate)))
 const kindOf = verdict => ({ faster: 'faster', slower: 'slower', 'not valid': 'broken' })[verdict] ?? 'even'
 
@@ -43,22 +45,31 @@ const ratioMark = (s, { place, grid }) => {
     `<span class="result"><b class="number">${times(s.ratio)}</b> <em class="${kindOf(s.verdict)}">${escape(s.verdict)}</em></span>`
 }
 
+// A line per server over a few named steps. A log scale has a grid line per power of ten; the other starts at 0.
+const plot = ({ title, about, labels, unit, log, lines }) => {
+  const values = lines.flatMap(l => l.values).filter(v => v != null)
+  const bottom = log ? Math.floor(Math.log10(Math.min(...values))) : 0
+  const step = log ? 1 : [1, 2, 5, 10].map(n => n * 10 ** Math.floor(Math.log10(Math.max(...values) / 4))).find(n => Math.max(...values) / n <= 5)
+  const top = log ? Math.max(bottom + 1, Math.ceil(Math.log10(Math.max(...values)))) : step * Math.ceil(Math.max(...values) / step)
+  const x = i => +(48 + i * 296 / Math.max(1, labels.length - 1)).toFixed(1), y = v => +(150 - 134 * ((log ? Math.log10(v) : v) - bottom) / (top - bottom)).toFixed(1)
+  const marks = Array.from({ length: Math.round((top - bottom) / step) + 1 }, (_, i) => log ? 10 ** (bottom + i) : bottom + i * step)
+  return `<figure><h3>${escape(title)}</h3><svg viewBox="0 0 372 176" role="img" aria-label="${escape(`${title}, ${about}`)}">` +
+    marks.map(v => `<line class="rule" x1="48" x2="344" y1="${y(v)}" y2="${y(v)}"/><text x="40" y="${y(v) + 4}" text-anchor="end">${number(+v.toPrecision(3))}</text>`).join('') +
+    labels.map((label, i) => `<text x="${x(i)}" y="170" text-anchor="middle">${escape(label)}</text>`).join('') +
+    lines.map(l => { const at = l.values.map((v, i) => [i, v]).filter(([, v]) => v != null)
+      return `<polyline class="${colour(l.server)}" points="${at.map(([i, v]) => `${x(i)},${y(v)}`).join(' ')}"/>` +
+        at.map(([i, v]) => `<circle class="${colour(l.server)}" cx="${x(i)}" cy="${y(v)}" r="4" data-tip="${escape(`${nameOf(l.server)}, ${labels[i]}\n${number(v)} ${unit}`)}"/>`).join('') }).join('') + '</svg></figure>'
+}
+
 // What opens under a test: every server's numbers, latency by percentile, every repeat, and where the time went.
 const details = t => {
   const rows = t.servers.map(s => `<tr><td><i class="key ${colour(s.server)}"></i>${escape(nameOf(s.server))}${isQuackapi(s.server) ? ` <code>${escape(versions[s.server])}</code>` : ''}</td>` +
-    [s.rps, s.p50, s.p99, s.max, s.cpu, s.memory].map(v => `<td>${number(v)}</td>`).join('') + `<td>${s.failed > 0 ? `<span class="error">${number(s.failed)} failed</span>` : 'none'}</td></tr>`).join('')
-  const table = `<div class="scroll"><table><thead><tr><th>Server</th><th>Requests per second</th><th>Median latency, ms</th><th>99th percentile latency, ms</th><th>Slowest, ms</th><th>CPU per request, µs</th><th>Memory, MB</th><th>Errors</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    [s.rps, s.p50, s.p99, s.max, s.cpu].map(v => `<td>${number(v)}</td>`).join('') + `<td>${number(s.memory)}${s.growth >= 1 ? ` (+${number(s.growth)})` : ''}</td>` + `<td>${s.failed > 0 ? `<span class="error">${number(s.failed)} failed</span>` : 'none'}</td></tr>`).join('')
+  const table = `<div class="scroll"><table><thead><tr><th>Server</th><th>Requests per second</th><th>Median latency, ms</th><th>99th percentile latency, ms</th><th>Slowest, ms</th><th>CPU per request, µs</th><th>Memory, MB (growth)</th><th>Errors</th></tr></thead><tbody>${rows}</tbody></table></div>`
 
   const steps = [['p50', 'Median'], ['p90', '90%'], ['p99', '99%'], ['p999', '99.9%'], ['max', 'Slowest']].filter(([key]) => t.servers.every(s => s[key] > 0))
-  const latencies = t.servers.flatMap(s => steps.map(([key]) => s[key]))
-  const bottom = Math.floor(Math.log10(Math.min(...latencies))), top = Math.max(bottom + 1, Math.ceil(Math.log10(Math.max(...latencies))))
-  const x = i => 44 + i * 300 / Math.max(1, steps.length - 1), y = v => 150 - 134 * (Math.log10(v) - bottom) / (top - bottom)
-  const powers = Array.from({ length: top - bottom + 1 }, (_, i) => bottom + i)
-  const latency = steps.length < 2 ? '' : `<figure><h3>Latency, ms</h3><svg viewBox="0 0 372 176" role="img" aria-label="Latency by percentile, ${escape(testName(t))}">` +
-    powers.map(p => `<line class="rule" x1="44" x2="344" y1="${y(10 ** p)}" y2="${y(10 ** p)}"/><text x="36" y="${y(10 ** p) + 4}" text-anchor="end">${+(10 ** p).toPrecision(1)}</text>`).join('') +
-    steps.map(([, label], i) => `<text x="${x(i)}" y="170" text-anchor="middle">${label}</text>`).join('') +
-    t.servers.map(s => `<polyline class="${colour(s.server)}" points="${steps.map(([key], i) => `${x(i).toFixed(1)},${y(s[key]).toFixed(1)}`).join(' ')}"/>` +
-      steps.map(([key, label], i) => `<circle class="${colour(s.server)}" cx="${x(i).toFixed(1)}" cy="${y(s[key]).toFixed(1)}" r="4" data-tip="${escape(`${nameOf(s.server)}\n${label}: ${number(s[key])} ms`)}"/>`).join('')).join('') + '</svg></figure>'
+  const latency = steps.length < 2 ? '' : plot({ title: 'Latency, ms', about: testName(t), labels: steps.map(([, label]) => label), unit: 'ms', log: true,
+    lines: t.servers.map(s => ({ server: s.server, values: steps.map(([key]) => s[key]) })) })
 
   const highest = Math.max(...t.servers.flatMap(s => s.repeats))
   const unit = t.fixed_rate ? 'ms, 99th percentile latency' : 'requests per second'
@@ -109,7 +120,7 @@ const answer = build => {
 }
 
 const buildButtons = builds.length < 2 ? '' : `<div class="builds" role="group" aria-label="Quackapi build">${builds.map((b, i) =>
-  `<button type="button" data-pick="${escape(b)}" aria-pressed="${i === 0}">${i === 0 ? 'Current build' : 'New build'} <code>${escape(versions[b])}</code></button>`).join('')}</div>`
+  `<button type="button" data-pick="${escape(b)}" aria-pressed="${i === 0}">${escape(nameOf(b).replace(/^Quackapi, new build/, 'New build').replace(/^Quackapi/, 'Current build'))}${labels[b] ? `: ${escape(labels[b])}` : ''} <code>${escape(versions[b])}</code></button>`).join('')}</div>`
 const doubts = data.doubts ?? []
 const status = doubts.length ? `<p class="status"><b>Preliminary.</b> ${escape(capital(doubts.join('; ')))}.</p>` : ''
 const header = `<header class="answer"><div class="wide"><p class="small run">Run ${escape(data.run)}, ${escape(data.started)}</p>${buildButtons}${builds.map(b => forBuild(b, answer(b))).join('')}${status}</div></header>`
@@ -136,6 +147,19 @@ const progress = order.length < 2 ? `<section><h2>Change by build</h2><p class="
 const profiled = [...new Set(times_by_test.map(t => buildOf(t.version)))]
 const costs = times_by_test.length ? `<section><h2>Where the time goes</h2><p class="quiet">CPU time per request inside Quackapi, from a profiler, measured apart from the speed tests on build ${profiled.map(b => `<code>${escape(b)}</code>`).join(', ')}.</p>${timeKey}` +
   times_by_test.sort((a, b) => a.backend < b.backend ? -1 : a.backend > b.backend ? 1 : a.total - b.total).map(t => `<div class="row"><span class="name">${escape(testName(t))}<small>${database(t.backend)}</small></span>${timeBar(t)}<span class="result number"><b>${number(t.total)}</b> µs</span></div>`).join('') + '</section>' : ''
+
+// The newest tuning run: the same servers with more and more request handlers.
+const tuning = data.tuning ?? []
+const uniqueBy = (list, key) => list.filter((a, i) => list.findIndex(b => key(b) === key(a)) === i)
+const handlers = [...new Set(tuning.map(t => t.handlers))].sort((a, b) => a - b)
+const tuningPlots = (backend, i) => {
+  const rows = tuning.filter(t => t.backend === backend), servers = [...new Set(rows.map(t => t.server))]
+  const plots = uniqueBy(rows, t => `${t.test} ${t.connections}`).flatMap(t => [['rps', 'requests per second', false], ['p99_ms', '99th percentile latency, ms', true]].map(([key, words, log]) =>
+    plot({ title: `${testName(t)}, ${words}`, about: database(backend), labels: handlers.map(String), unit: words, log,
+      lines: servers.map(server => ({ server, values: handlers.map(h => rows.find(r => r.server === server && r.test === t.test && r.connections === t.connections && r.handlers === h)?.[key]) })) })))
+  return `<details class="test"${i ? '' : ' open'}><summary><span class="name">${database(backend)} data</span></summary><p class="keys small">${servers.map(s => `<span><i class="key ${colour(s)}"></i>${escape(nameOf(s))}</span>`).join('')}</p><div class="figures">${plots.join('')}</div></details>`
+}
+const threads = tuning.length ? `<section><h2>How many request handlers</h2><p class="quiet">The same servers with ${handlers[0]} to ${handlers[handlers.length - 1]} request handlers in total, ${clients(tuning[0])}. The best setting for each side goes into the comparison. Run ${escape(tuning[0].run_id)}, Quackapi build <code>${escape(buildOf(tuning.find(t => isQuackapi(t.server))?.version))}</code>.</p>${[...new Set(tuning.map(t => t.backend))].map(tuningPlots).join('')}</section>` : ''
 
 const problems = data.problems ?? [], answers = data.answers ?? [], wrong = tests.flatMap(t => t.servers.filter(s => s.failed > 0).map(s => ({ t, s })))
 const different = answers.filter(a => a.verdict === 'not valid')
@@ -164,7 +188,7 @@ const style = `<style>
 [hidden] { display: none !important }
 .row { display: grid; grid-template-columns: 210px minmax(0, 1fr) 190px; gap: 4px 20px; align-items: center; padding: 7px 0 } .pair { display: contents }
 .test { border-bottom: 1px solid var(--rule) } .test summary { cursor: pointer; list-style: none; min-height: 44px } .test summary::-webkit-details-marker { display: none } .test summary:hover { background: var(--soft) }
-.name { font-weight: 500; line-height: 1.25 } .name small { display: block; font-weight: 400; color: var(--quiet); font-size: .8125rem }
+.test summary:not(.row) { padding: 10px 0 } .test > .figures { padding: 8px 0 24px } .name { font-weight: 500; line-height: 1.25 } .name small { display: block; font-weight: 400; color: var(--quiet); font-size: .8125rem }
 .test .name::before { content: "+"; float: left; width: 1.1em; color: var(--quiet) } .test[open] .name::before { content: "–" }
 .track { position: relative; height: 24px; display: block } .track > * { position: absolute }
 .line { top: -8px; bottom: -8px; width: 1px; background: var(--rule) } .line.even { background: var(--quiet) }
@@ -191,4 +215,4 @@ for (const button of document.querySelectorAll('[data-pick]')) button.addEventLi
   for (const part of document.querySelectorAll('.for-build')) part.hidden = part.dataset.build !== button.dataset.pick
 })
 </script>`
-style + header + `<main class="wide">${speed}${steady}${progress}${costs}${checks}${method}</main>` + script
+style + header + `<main class="wide">${speed}${steady}${progress}${costs}${threads}${checks}${method}</main>` + script

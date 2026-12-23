@@ -1,4 +1,4 @@
-"""FastAPI half of the comparison. The routes match quackapi_routes.sql one for one.
+"""FastAPI half of the comparison. generate.sql writes quackapi's routes from this file.
 
 Written the way the FastAPI docs recommend: typed Pydantic models, no custom response class.
 BACKEND picks the data path, so both ends of a track read the same store:

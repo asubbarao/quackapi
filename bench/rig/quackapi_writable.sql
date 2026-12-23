@@ -20,3 +20,7 @@ CREATE ROUTE set_stock PUT '/stock/:id' ENVELOPE object EMPTY STATUS 404 BODY '{
 
 CREATE ROUTE remove_stock DELETE '/stock/:id' STATUS 204 AS
   DELETE FROM bench.stock WHERE id = $id::INTEGER;
+
+-- The rig asks for /json to see that the server is up.
+CREATE ROUTE json_message GET '/json' ENVELOPE object AS
+  SELECT 'Hello, World!' AS message;

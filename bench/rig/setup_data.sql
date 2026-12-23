@@ -5,11 +5,11 @@
 
 CREATE OR REPLACE VIEW data_servers AS
 SELECT UNNEST([
-    {server: 'quackapi', backend: 'duckdb writable', port: 8500, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, memory: NULL, route_files: ['quackapi_routes.sql', 'quackapi_writable.sql']},
-    {server: 'quackapi candidate', backend: 'duckdb writable', port: 8501, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, memory: NULL, route_files: ['quackapi_routes.sql', 'quackapi_writable.sql']},
+    {server: 'quackapi', backend: 'duckdb writable', port: 8500, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, memory: NULL, route_files: ['quackapi_writable.sql']},
+    {server: 'quackapi candidate', backend: 'duckdb writable', port: 8501, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, memory: NULL, route_files: ['quackapi_writable.sql']},
     {server: 'fastapi', backend: 'duckdb writable', port: 8502, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 1, threads: 32, memory: NULL, route_files: []},
-    {server: 'quackapi', backend: 'duckdb big', port: 8700, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, memory: '256MB', route_files: ['quackapi_routes.sql', 'quackapi_big.sql']},
-    {server: 'quackapi candidate', backend: 'duckdb big', port: 8701, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, memory: '256MB', route_files: ['quackapi_routes.sql', 'quackapi_big.sql']},
+    {server: 'quackapi', backend: 'duckdb big', port: 8700, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, memory: '256MB', route_files: ['quackapi_big.sql']},
+    {server: 'quackapi candidate', backend: 'duckdb big', port: 8701, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, memory: '256MB', route_files: ['quackapi_big.sql']},
     {server: 'fastapi', backend: 'duckdb big', port: 8702, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, memory: '128MB', route_files: []}
 ], recursive := true);
 
@@ -34,9 +34,9 @@ SELECT UNNEST([
     {test: 'response 1 MB', area: 'large answers', target: '/export\?n=10000', sample: '/export?n=10000'},
     {test: 'response 12 MB', area: 'large answers', target: '/export\?n=100000', sample: '/export?n=100000', connections: [4]},
     {test: 'lookup during a report', area: 'data', target: '/world/[1-9][0-9]{0,3}', sample: '/world/7', during: {method: 'GET', target: '/tiers', connections: 2}},
-    {test: 'emoji up to the length limit', area: 'errors', kind: 'answer', sample: '/items', body: concat('{"name":"', repeat('😀', 32), '","price":1,"quantity":1}'), expected: '201'},
-    {test: 'emoji over the length limit', area: 'errors', kind: 'answer', sample: '/items', body: concat('{"name":"', repeat('😀', 33), '","price":1,"quantity":1}'), expected: '422'},
-    {test: 'escapes in a body', area: 'bodies', kind: 'answer', sample: '/items', body: '{"name":"\ud83d\ude00 \u0001 \u2028 \"q\" \\ a\u0000b","price":1,"quantity":1}', expected: '201'},
+    {test: 'emoji up to the length limit', area: 'errors', kind: 'answer', sample: '/items', body: concat('{"name":"', repeat('😀', 32), '","price":1,"quantity":1}'), expected: '201', backends: ['duckdb']},
+    {test: 'emoji over the length limit', area: 'errors', kind: 'answer', sample: '/items', body: concat('{"name":"', repeat('😀', 33), '","price":1,"quantity":1}'), expected: '422', backends: ['duckdb']},
+    {test: 'escapes in a body', area: 'bodies', kind: 'answer', sample: '/items', body: '{"name":"\ud83d\ude00 \u0001 \u2028 \"q\" \\ a\u0000b","price":1,"quantity":1}', expected: '201', backends: ['duckdb']},
     {test: 'empty page', area: 'data', kind: 'answer', sample: '/orders?after=999999'},
     {test: 'nested values', area: 'data', target: '/customers\?after=[1-4][0-9]{3}', sample: '/customers?after=1&n=1000', backends: ['duckdb']},
     {test: 'vectors', area: 'data', target: '/vectors\?after=[1-9][0-9]{2}', sample: '/vectors?after=1&n=1000', backends: ['duckdb']},

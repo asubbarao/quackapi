@@ -1,7 +1,7 @@
 {# What the live page shows at one moment. Row: the columns of live_page's last SELECT. Text is escaped; only the charts are HTML. #}
 <section>
 <h1>Run {{ run_id }}</h1>
-<p><span id="state">Sampled at {{ sampled }} UTC.</span> <span class="quiet">{{ calls_done }} calls finished.</span></p>
+<p><span id="state">Sampled at {{ sampled }} UTC.</span> <span class="quiet">{{ calls_done }} calls finished.</span>{% for r in running %} Now: {{ r.test }}, {{ r.backend }}, {{ r.connections }} connections, {{ r.server }}, repeat {{ r.repeat_no }}.{% endfor %}</p>
 <div class="scroll"><table>
 <tr><th>Server</th><th>State</th><th>Requests/s</th><th>Mean latency, ms</th><th>Connections</th><th>Waiting</th><th>CPU cores</th><th>Memory, MB</th><th>Threads running</th></tr>
 {% for s in servers %}<tr><td><span class="dot" style="background: {{ s.color }}"></span>{{ s.server }}, {{ s.backend }}</td><td>{{ s.state }}</td><td>{{ s.rps }}</td><td>{{ s.mean_ms }}</td><td>{{ s.connections }}</td><td>{{ s.waiting }}</td><td>{{ s.cores }}</td><td>{{ s.memory }}</td><td>{{ s.threads }}</td></tr>

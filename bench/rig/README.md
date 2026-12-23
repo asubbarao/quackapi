@@ -177,7 +177,8 @@ Only one process can open `rig.duckdb`. To serve the page without the runner, re
 With `-f dashboard_page.sql` in place of the last part, it saves the page as `$RIG_DIR/dashboard.html`, one file that opens anywhere.
 
 A run is marked preliminary, with the reasons, if it has fewer than 5 repeats, ran on 4 cores or fewer, lost CPU time to the
-host, or was limited by the load generator. Tests named `... /s` have a fixed request rate, so they compare 99th percentile latency.
+host, or was limited by the load generator. Tests with a fixed request rate compare 99th percentile latency.
+The newest tuning run shows on every page, as speed and latency by number of request handlers.
 
 ## What is the same on both sides
 
@@ -222,6 +223,9 @@ row number, so everyone who builds it with the same DuckDB version gets the same
 quackapi get the same CPU, memory and file. FastAPI writes from one process, because processes cannot share a DuckDB file
 they write, so there it can use only one of the two cores for Python. Every server has 32 handlers in both setups; the tuning run has
 not covered them yet.
+
+The routes over this data are written by hand on both sides (`fastapi_data.py`, `quackapi_data.sql` and its neighbours), unlike the
+rest, which `generate.sql` writes from the FastAPI app. The answer checks show that they match.
 
 Two values have no JSON form that everyone agrees on, so the routes settle them: money is sent as text, which is what
 Pydantic does with a `Decimal`, and bytes as base64. quackapi repeats a write that loses a conflict for up to five seconds;
