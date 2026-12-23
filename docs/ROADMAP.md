@@ -97,7 +97,7 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 | F13 | Browser login with an identity provider: OIDC code flow | F1 already gives cookie sessions and the `Origin` check; this adds the redirect, callback and token exchange. | M | F1 |
 | F14 | TLS in the server | uvicorn can serve HTTPS itself; quackapi needs a proxy. First find out whether the vendored httplib can use the bundled mbedtls. If it needs OpenSSL, move this to Not doing and document the proxy. | L, or S for the finding | none |
 | F15 | Export traces as OpenTelemetry | Trace and span IDs are already recorded per request. | M | I1 |
-| F16 | Serve routes as MCP tools | The OpenAPI description already has what a tool needs. Check first whether `duckdb_mcp` does this with no new code. | M | none |
+| F16 | Serve routes as MCP tools | The OpenAPI description already has what a tool needs. `duckdb_mcp` does not cover it: by its docs it runs a separate server with one shared token, so quackapi's auth and row policies never apply. In progress, PR 95. Left out there: OAuth login for hosted assistants, resources, prompts. | M | none |
 
 ## Refactor, release and upstream
 
