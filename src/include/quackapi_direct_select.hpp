@@ -8,16 +8,17 @@
 namespace duckdb {
 class Connection;
 
-//! Runs `SELECT <expressions>` handlers that read nothing, such as `SELECT 'world' AS msg`.
+//! Runs two shapes of handler without DuckDB's optimizer, physical plan and task scheduler, which cost
+//! more than the work itself: `SELECT <expressions>`, which reads nothing, and
+//! `SELECT <expressions> FROM <table> WHERE <indexed column> = <value> [AND ...] [LIMIT n]`.
 //!
-//! DuckDB's own binder resolves names, types, casts, parameters and macros, and its own expression
-//! executor computes the row. What is skipped is the optimizer, the physical plan and the task
-//! scheduler, which cannot change a single row of scalar expressions but cost more than computing it.
+//! DuckDB's own binder resolves names, types, casts, parameters and macros, its own index scan finds the
+//! rows the transaction can see, and its own expression executor filters and computes them.
 struct QuackapiDirectSelect {
 	//! Whether the parsed statement has the right shape. Binding can still rule it out.
 	static bool IsCandidate(const SQLStatement &statement);
 
-	//! The statement's result, or null when DuckDB must run it: the statement reads something, calls a
+	//! The statement's result, or null when DuckDB must run it: it needs more than an index lookup, calls a
 	//! function that is not known to be pure, failed, or something is observing queries.
 	//! Only an interrupt is reported as an error result, because running it again would lose it.
 	//! `applicable` is cleared when the statement can never run this way.
