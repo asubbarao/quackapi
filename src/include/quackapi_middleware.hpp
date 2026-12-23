@@ -37,6 +37,9 @@ struct QuackapiMiddleware {
 
 //! Types every unprotected `$body` reference as `($body::<sql_type>)` (quackapi_server.cpp).
 string QuackapiRewriteTypedBody(const string &sql, const string &sql_type);
+//! The SQL type that a BODY TYPE declaration gives `$body` (quackapi_server.cpp). False with an error when it is
+//! invalid.
+bool QuackapiTypedBodySqlType(Connection &con, const string &body_type, string &sql_type, string &error);
 
 //! The SQL with each $name outside quotes and comments replaced by what `replacement` returns for the name.
 string QuackapiReplaceParameters(const string &sql, const std::function<string(const string &name)> &replacement);

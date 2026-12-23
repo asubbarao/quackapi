@@ -285,6 +285,25 @@ static string ClaimsToJson(const unordered_map<string, string> &claims) {
 	return out;
 }
 
+//! `accepted`, in the database that its claim names under a scheme with a TENANT_CLAIM. Refused when there is
+//! none.
+static QuackapiAuthResult ChooseTenant(DatabaseInstance &db, const QuackapiAuth &auth, QuackapiAuthResult accepted) {
+	if (auth.tenant_claim.empty()) {
+		return accepted;
+	}
+	auto claim = accepted.claims.find(auth.tenant_claim);
+	accepted.tenant_database =
+	    claim == accepted.claims.end() ? string() : QuackapiFindTenantDatabase(db, claim->second);
+	if (!accepted.tenant_database.empty()) {
+		return accepted;
+	}
+	QuackapiAuthResult refused;
+	refused.status = 403;
+	refused.body = DetailJson("No database for this account");
+	refused.reason = "claim \"" + auth.tenant_claim + "\" does not name an attached tenant database";
+	return refused;
+}
+
 static QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const QuackapiAuth &auth, const string &auth_string) {
 	if (auth.kind == QuackapiAuthKind::API_KEY) {
 		if (auth_string.empty()) {
@@ -336,18 +355,7 @@ static QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const QuackapiA
 	ok.status = 200;
 	ok.claims = std::move(token.claims);
 	ok.expires_at = token.expires_at;
-	if (!auth.tenant_claim.empty()) {
-		auto claim = ok.claims.find(auth.tenant_claim);
-		ok.tenant_database = claim == ok.claims.end() ? string() : QuackapiFindTenantDatabase(db, claim->second);
-		if (ok.tenant_database.empty()) {
-			QuackapiAuthResult refused;
-			refused.status = 403;
-			refused.body = DetailJson("No database for this account");
-			refused.reason = "claim \"" + auth.tenant_claim + "\" does not name an attached tenant database";
-			return refused;
-		}
-	}
-	return ok;
+	return ChooseTenant(db, auth, std::move(ok));
 }
 
 QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_name, const string &auth_string) {
@@ -381,6 +389,17 @@ QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
 	auto result = VerifyAuthScheme(db, auth, auth_string);
 	result.from_cookie = from_cookie;
 	return result;
+}
+
+QuackapiAuthResult QuackapiAcceptRecordedClaims(DatabaseInstance &db, const string &require_auth,
+                                                const unordered_map<string, string> &claims) {
+	QuackapiAuthResult accepted;
+	accepted.ok = true;
+	accepted.status = 200;
+	accepted.claims = claims;
+	QuackapiAuth auth;
+	QuackapiState::Get(db).GetAuth(require_auth, auth);
+	return ChooseTenant(db, auth, std::move(accepted));
 }
 
 bool QuackapiAuthHasTenants(DatabaseInstance &db, const string &require_auth) {

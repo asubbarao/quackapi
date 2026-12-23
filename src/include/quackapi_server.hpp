@@ -40,6 +40,7 @@ class ClientContext;
 class Connection;
 class DatabaseInstance;
 class QuackapiQueryDeadline;
+struct QuackapiReplayedRequest;
 class Value;
 struct QuackapiAuthResult;
 struct QuackapiStream;
@@ -95,6 +96,8 @@ struct QuackapiTraceOptions {
 struct QuackapiServeOptions {
 	//! Set only for quackapi_request, whose handler runs inside the caller's query.
 	QuackapiNesting nesting;
+	//! Set only for a request that quackapi_replay() sends.
+	QuackapiReplayedRequest *replay = nullptr;
 	string static_dir;
 	//! Empty = CORS disabled. "*" = reflect any Origin (or * when no Origin).
 	//! Otherwise a comma-separated allow-list of origins.
@@ -465,6 +468,10 @@ void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const 
                               const unordered_map<string, string> *req_headers = nullptr,
                               unordered_map<string, string> *headers_out = nullptr,
                               const QuackapiServeOptions *request_options = nullptr);
+
+//! Sends the recorded request in options.replay through the same handler path, signed in as it was.
+void QuackapiSendRecorded(DatabaseInstance &db, const QuackapiServeOptions &options, int &status, string &answer_type,
+                          string &answer, string &location);
 
 //! What an exec route (`AS $sql`) with default STATUS/FORMAT/ENVELOPE answers for one SQL text.
 struct QuackapiExecResponse {

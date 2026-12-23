@@ -81,6 +81,9 @@ string ExtractAuthString(const QuackapiAuth &auth, const case_insensitive_map_t<
 QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
                              const case_insensitive_map_t<string> &headers);
 
+//! What the scheme says about a caller whose credential was accepted when the request was recorded.
+QuackapiAuthResult QuackapiAcceptRecordedClaims(DatabaseInstance &db, const string &require_auth,
+                                                const unordered_map<string, string> &claims);
 //! Whether callers under this scheme each have a database of their own.
 bool QuackapiAuthHasTenants(DatabaseInstance &db, const string &require_auth);
 //! For checking a handler at CREATE time: with such a scheme, enter the database of any tenant, because the tables are

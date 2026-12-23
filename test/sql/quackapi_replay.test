@@ -1,0 +1,432 @@
+# name: test/sql/quackapi_replay.test
+# description: quackapi_replay sends recorded requests to the current routes and reports the answers that changed
+# group: [sql]
+
+require quackapi
+
+require json
+
+query I
+SELECT count(*) FROM quackapi_replay();
+----
+0
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR, price INTEGER);
+
+statement ok
+INSERT INTO items VALUES (1, 'duck', 5), (2, 'pond', 50);
+
+statement ok
+CREATE ROUTE item GET '/items/:id' AS SELECT id, name, price FROM items WHERE id = $id::INTEGER;
+
+statement ok
+CREATE ROUTE items GET '/items' AS SELECT id, name FROM items ORDER BY id;
+
+statement ok
+CREATE ROUTE clock GET '/clock' AS SELECT uuid()::VARCHAR AS now, 1 AS one;
+
+statement ok
+CREATE ROUTE add_item POST '/items' STATUS 201 AS INSERT INTO items VALUES ($id, $name, $price) RETURNING id, name;
+
+statement ok
+CREATE ROUTE login POST '/login' AS SELECT length($password) AS size;
+
+statement ok
+CREATE AUTH site AS JWT (SECRET 'top-secret');
+
+statement ok
+CREATE ROUTE mine GET '/mine' REQUIRE site RATE LIMIT 2 PER 3600 AS SELECT $claims_sub AS me;
+
+statement ok
+FROM quackapi_record();
+
+statement ok
+FROM quackapi_request('GET', '/items/1');
+
+statement ok
+FROM quackapi_request('GET', '/items');
+
+statement ok
+FROM quackapi_request('GET', '/clock');
+
+statement ok
+FROM quackapi_request('POST', '/items', '{"id": 3, "name": "reed", "price": 1}');
+
+statement ok
+FROM quackapi_request('GET', '/items/3');
+
+statement ok
+FROM quackapi_request('POST', '/login', '{"password": "hunter22"}');
+
+statement ok
+FROM quackapi_request('GET', '/mine', headers := MAP {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbm4ifQ.r5GQw8kp_pkQdJv9gY73OOpt_nq2QMY5QurdeZTiSq0'});
+
+statement ok
+FROM quackapi_request('GET', '/items/99');
+
+statement ok
+FROM quackapi_record_stop();
+
+query IIII
+SELECT id, route, outcome, detail FROM quackapi_replay();
+----
+1	item	same	NULL
+2	items	changed	$ has 3 items, was 2
+3	clock	unstable	<REGEX>:answers differently each time: \$\[0\]\.now is .*
+4	add_item	skipped	writes: use writes := true to run it on a copy of the database
+5	item	same	NULL
+6	login	skipped	recorded without its secrets: body password
+7	mine	same	NULL
+8	item	same	NULL
+
+# Nothing was written, and replaying again and again does not run into the rate limit or get recorded.
+query I
+SELECT count(*) FROM items;
+----
+3
+
+query II
+SELECT outcome, status FROM quackapi_replay() WHERE route = 'mine';
+----
+same	200
+
+query I
+SELECT requests FROM quackapi_record_status();
+----
+8
+
+# A field that differs on purpose.
+query II
+SELECT outcome, detail FROM quackapi_replay(ignore := ['now']) WHERE route = 'clock';
+----
+same	NULL
+
+# The data as it was when the recording started: then writes can run too, in order, on a copy.
+statement ok
+DELETE FROM items WHERE id = 3;
+
+query IIII
+SELECT id, route, outcome, status FROM quackapi_replay(writes := true) WHERE route <> 'clock';
+----
+1	item	same	200
+2	items	same	200
+4	add_item	same	201
+5	item	same	200
+6	login	skipped	NULL
+7	mine	same	200
+8	item	same	200
+
+query I
+SELECT count(*) FROM items;
+----
+2
+
+# The copy is gone.
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name LIKE 'quackapi_replay%';
+----
+0
+
+# Saved to a table, replayed against new code.
+statement ok
+CREATE TABLE traffic AS FROM quackapi_recorded();
+
+statement ok
+CREATE OR REPLACE ROUTE item GET '/items/:id' AS SELECT id, name, price::VARCHAR AS price, true AS in_stock FROM items WHERE id = $id::INTEGER;
+
+statement ok
+CREATE OR REPLACE ROUTE items GET '/items' AS SELECT id, name FROM items ORDER BY id DESC;
+
+statement ok
+CREATE OR REPLACE ROUTE add_item POST '/items' STATUS 200 AS INSERT INTO items VALUES ($id, $name, $price) RETURNING id;
+
+statement ok
+DROP ROUTE clock;
+
+query IIIII
+SELECT id, outcome, detail, recorded_status, status FROM quackapi_replay('traffic', writes := true);
+----
+1	changed	$[0].price is "5", was 5; $[0].in_stock is new	200	200
+2	reordered	the same rows in another order	200	200
+3	changed	status is 404, was 200	200	404
+4	changed	status is 200, was 201	201	200
+5	changed	$[0].price is "1", was 1; $[0].in_stock is new	200	200
+6	skipped	recorded without its secrets: body password	200	NULL
+7	same	NULL	200	200
+8	same	NULL	200	200
+
+# The check for CI in docs/guide/catch-breaking-changes.md.
+statement error
+SELECT CASE WHEN count(*) > 0 THEN error(count(*) || ' answers changed') END FROM quackapi_replay('traffic') WHERE outcome IN ('changed', 'broken');
+----
+answers changed
+
+# A file works too.
+statement ok
+COPY traffic TO '{TEST_DIR}/traffic.json';
+
+query I
+SELECT count(*) FROM quackapi_replay('{TEST_DIR}/traffic.json');
+----
+8
+
+# A route that a migration broke never runs.
+statement ok
+CREATE TABLE tags (id INTEGER, tag VARCHAR);
+
+statement ok
+CREATE ROUTE tags GET '/tags' AS SELECT tag FROM tags;
+
+statement ok
+FROM quackapi_record(routes := ['tags']);
+
+statement ok
+FROM quackapi_request('GET', '/tags');
+
+statement ok
+ALTER TABLE tags RENAME COLUMN tag TO label;
+
+query II
+SELECT outcome, contains(detail, '"tag"') FROM quackapi_replay();
+----
+broken	true
+
+# What decides is what the route does now, not its method or what it did then.
+statement ok
+CREATE OR REPLACE ROUTE tags GET '/tags' AS INSERT INTO tags VALUES (1, 'x') RETURNING label;
+
+query II
+SELECT outcome, starts_with(detail, 'writes') FROM quackapi_replay();
+----
+skipped	true
+
+query I
+SELECT count(*) FROM tags;
+----
+0
+
+# A SELECT can write through a sequence or a function.
+statement ok
+CREATE SEQUENCE seq;
+
+statement ok
+CREATE OR REPLACE ROUTE tags GET '/tags' AS SELECT nextval('seq') AS label;
+
+query I
+SELECT outcome FROM quackapi_replay();
+----
+skipped
+
+query I
+SELECT nextval('seq');
+----
+1
+
+statement ok
+CREATE OR REPLACE ROUTE tags GET '/tags' AS SELECT (quackapi_selfdispatch('INSERT INTO tags VALUES (1, ''x'')')).status AS label;
+
+query II
+SELECT outcome, detail FROM quackapi_replay();
+----
+skipped	calls quackapi_selfdispatch, which may do more than read: add it to trust_functions if it does not
+
+query I
+SELECT outcome FROM quackapi_replay(writes := true);
+----
+skipped
+
+query I
+SELECT count(*) FROM tags;
+----
+0
+
+query I
+SELECT outcome FROM quackapi_replay(trust_functions := ['quackapi_selfdispatch']);
+----
+changed
+
+query I
+SELECT count(*) FROM tags;
+----
+1
+
+# Quackapi's own functions that only answer need no permission.
+statement ok
+CREATE OR REPLACE ROUTE tags GET '/tags' AS SELECT quackapi_error(404, 'none') AS label;
+
+query II
+SELECT outcome, detail FROM quackapi_replay();
+----
+changed	status is 404, was 200
+
+# Hidden in a macro.
+statement ok
+CREATE MACRO sneaky() AS (quackapi_selfdispatch('DELETE FROM tags')).status;
+
+statement ok
+CREATE OR REPLACE ROUTE tags GET '/tags' AS SELECT sneaky() AS label;
+
+query I
+SELECT outcome FROM quackapi_replay(writes := true);
+----
+skipped
+
+query I
+SELECT count(*) FROM tags;
+----
+1
+
+# A write that names the live database, or another one, is not sent to it.
+statement ok
+ATTACH ':memory:' AS elsewhere;
+
+statement ok
+CREATE TABLE elsewhere.log (x INTEGER);
+
+statement ok
+CREATE OR REPLACE ROUTE tags GET '/tags' AS INSERT INTO elsewhere.log VALUES (1) RETURNING x;
+
+query II
+SELECT outcome, detail FROM quackapi_replay(writes := true);
+----
+skipped	writes to elsewhere, which is not in the copy
+
+query I
+SELECT count(*) FROM elsewhere.log;
+----
+0
+
+statement ok
+SET VARIABLE live = current_database();
+
+statement ok
+CREATE OR REPLACE ROUTE tags GET '/tags' AS SELECT count(*) AS label FROM tags;
+
+# Nor does anything run that a copy of the database would not contain.
+statement ok
+CREATE ROUTE out1 POST '/out1' AS COPY tags TO '{TEST_DIR}/leak.csv';
+
+statement ok
+CREATE ROUTE out2 POST '/out2' AS ATTACH '{TEST_DIR}/leak.db';
+
+statement ok
+CREATE ROUTE out3 POST '/out3' AS DETACH elsewhere;
+
+statement ok
+CREATE ROUTE out4 POST '/out4' AS CREATE SECRET leak (TYPE http);
+
+statement ok
+CREATE ROUTE out5 POST '/out5' AS SET GLOBAL threads=3;
+
+statement ok
+CREATE ROUTE out6 POST '/out6' AS EXPORT DATABASE '{TEST_DIR}/leak';
+
+statement ok
+CREATE ROUTE out7 POST '/out7' AS EXPLAIN ANALYZE COPY tags TO '{TEST_DIR}/leak.csv';
+
+statement ok
+CREATE TABLE outside AS SELECT i AS id, NULL AS request_id, 'out' || i AS route, 'POST' AS method, '/out' || i AS path, NULL AS query, MAP {} AS headers, NULL AS body, false AS signed_in, MAP {} AS claims, 200 AS status, 'application/json' AS answer_type, '[]' AS answer, 'x' AS answer_sha256, NULL AS location, 1.0 AS duration_ms, []::VARCHAR[] AS left_out FROM range(1, 8) r(i);
+
+query III
+SELECT outcome, detail, count(*) FROM quackapi_replay('outside', writes := true) GROUP BY ALL;
+----
+skipped	changes more than tables, which a copy of the database would not contain	7
+
+query II
+SELECT count(*), (SELECT count(*) FROM glob('{TEST_DIR}/leak*')) FROM duckdb_secrets() WHERE name = 'leak';
+----
+0	0
+
+# Middleware runs around the route, so it counts.
+statement ok
+CREATE TABLE seen (path VARCHAR);
+
+statement ok
+CREATE MIDDLEWARE audit AFTER AS INSERT INTO seen VALUES ($path);
+
+query II
+SELECT outcome, detail FROM quackapi_replay();
+----
+skipped	middleware audit writes: use writes := true to run it on a copy of the database
+
+query I
+SELECT outcome FROM quackapi_replay(writes := true);
+----
+changed
+
+query I
+SELECT count(*) FROM seen;
+----
+0
+
+statement ok
+DROP MIDDLEWARE audit;
+
+# Triggers fire in the copy as well.
+statement ok
+CREATE TABLE history (what VARCHAR);
+
+statement ok
+CREATE TRIGGER log_tags AFTER INSERT ON tags FOR EACH STATEMENT INSERT INTO history SELECT 'tag';
+
+statement ok
+CREATE OR REPLACE ROUTE tags GET '/tags' AS INSERT INTO tags VALUES (2, 'y') RETURNING label;
+
+statement ok
+FROM quackapi_replay(writes := true);
+
+query II
+SELECT (SELECT count(*) FROM tags), (SELECT count(*) FROM history);
+----
+1	0
+
+# Row policies apply to the copy.
+statement ok
+CREATE TABLE notes (owner VARCHAR, note VARCHAR);
+
+statement ok
+INSERT INTO notes VALUES ('ann', 'mine'), ('bob', 'his');
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE notes ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+CREATE ROUTE notes GET '/notes' REQUIRE site AS SELECT note FROM notes;
+
+statement ok
+FROM quackapi_record(routes := ['notes']);
+
+statement ok
+FROM quackapi_request('GET', '/notes', headers := MAP {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbm4ifQ.r5GQw8kp_pkQdJv9gY73OOpt_nq2QMY5QurdeZTiSq0'});
+
+query I
+SELECT answer FROM quackapi_recorded();
+----
+[{"note":"mine"}]
+
+query I
+SELECT outcome FROM quackapi_replay();
+----
+same
+
+query II
+SELECT outcome, detail FROM quackapi_replay(writes := true);
+----
+same	NULL
+
+statement error
+FROM quackapi_replay('no_such_table');
+----
+could not read the recording "no_such_table"
+
+statement ok
+CREATE TEMP TABLE temp_traffic AS FROM quackapi_recorded();
+
+statement error
+FROM quackapi_replay('temp_traffic');
+----
+save the recording to a regular table or a file
