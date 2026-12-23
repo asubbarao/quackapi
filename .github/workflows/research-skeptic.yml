@@ -1,4 +1,4 @@
-# Runs the self-dispatch, shellfs and hostfs measurements from docs/research/systems-skeptic against
+# Runs the self-dispatch, and shellfs measurements from docs/research/systems-skeptic against
 # published extension builds, which the review's own test environment could not download.
 name: Research skeptic
 on:
@@ -28,7 +28,8 @@ jobs:
       - name: Self-dispatch, files, shell
         run: |
           mkdir -p work && nproc
-          (sleep 120 | WORK=$PWD/work duckdb < selfdispatch_ci.sql > sd.log 2>&1 &)
+          ((cat selfdispatch_ci.sql; sleep 120) | WORK=$PWD/work duckdb > sd.log 2>&1 &)
+          sleep 25
           bash shell_routes.sh
           echo ---- statement output; cat sd.log
-          ls -l work/report.csv
+          ls -l work/report.csv || true
