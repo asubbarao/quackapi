@@ -24,5 +24,5 @@ if [[ "${FULL:-0}" == "1" ]]; then
     bash "${ROOT}/test/conformance/run.sh"
   python3 "${ROOT}/test/conformance/render_scorecard.py"
   echo "==> full SQL/C++/benchmark gates are run by the repository CI and can be
-repeated with the commands in docs/FASTAPI_ULTRA_MATRIX.md"
+repeated with the commands in test/README.md"
 fi

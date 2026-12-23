@@ -1,0 +1,244 @@
+# name: test/sql/quackapi_postgres_call.test
+# description: A handler that is one postgres_query call behaves the same when it skips DuckDB's planner
+# group: [sql]
+
+require quackapi
+
+require-env QUACKAPI_TEST_PG_DSN
+
+statement ok
+INSTALL postgres;
+
+statement ok
+LOAD postgres;
+
+statement ok
+ATTACH '{QUACKAPI_TEST_PG_DSN}' AS qc_pg (TYPE postgres);
+
+statement ok
+CALL postgres_execute('qc_pg', 'DROP TABLE IF EXISTS qc_items, qc_later');
+
+statement ok
+CALL postgres_execute('qc_pg', 'CREATE TABLE qc_items (id INTEGER PRIMARY KEY, name TEXT, price NUMERIC(12,2), at TIMESTAMP, raw BYTEA)');
+
+statement ok
+CALL postgres_execute('qc_pg', 'CREATE TABLE qc_later (id INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED)');
+
+statement ok
+CALL postgres_execute('qc_pg', 'INSERT INTO qc_items VALUES (1, ''one'', 1.50, ''2026-01-02 03:04:05'', ''\x0102''), (2, NULL, NULL, NULL, NULL)');
+
+# The first request to a handler plans it. Later ones call postgres_query directly. The WHERE keeps the second route planned.
+statement ok
+CREATE ROUTE qc_item GET '/qc/item/:id' AS SELECT * FROM postgres_query('qc_pg', 'SELECT * FROM qc_items WHERE id = $1', params := row($id::INTEGER));
+
+statement ok
+CREATE ROUTE qc_planned GET '/qc/planned/:id' AS SELECT * FROM postgres_query('qc_pg', 'SELECT * FROM qc_items WHERE id = $1', params := row($id::INTEGER)) WHERE true;
+
+loop i 0 3
+
+query I
+SELECT count(DISTINCT (status, body, headers['Content-Type'])) FROM (
+  SELECT * FROM quackapi_request('GET', '/qc/item/1') UNION ALL SELECT * FROM quackapi_request('GET', '/qc/planned/1'));
+----
+1
+
+query I
+SELECT count(DISTINCT (status, body)) FROM (
+  SELECT * FROM quackapi_request('GET', '/qc/item/2') UNION ALL SELECT * FROM quackapi_request('GET', '/qc/planned/2'));
+----
+1
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/item/3');
+----
+200	[]
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/item/one');
+----
+422
+
+endloop
+
+query I
+SELECT decode(body) LIKE '[{"id":1,"name":"one","price":1.5%' FROM quackapi_request('GET', '/qc/item/1');
+----
+true
+
+# ---------------------------------------------------------------------------
+# The attached isolation level, unless the handler opts out of a transaction.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE qc_level GET '/qc/level' AS SELECT * FROM postgres_query('qc_pg', 'SELECT current_setting(''transaction_isolation'') AS level');
+
+statement ok
+CREATE ROUTE qc_level_auto GET '/qc/level-auto' AS SELECT * FROM postgres_query('qc_pg', 'SELECT current_setting(''transaction_isolation'') AS level', use_transaction := false);
+
+loop i 0 3
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/level');
+----
+[{"level":"repeatable read"}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/level-auto');
+----
+[{"level":"read committed"}]
+
+endloop
+
+# ---------------------------------------------------------------------------
+# Nothing one request does to its Postgres session reaches another request.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE qc_leak GET '/qc/leak' AS SELECT * FROM postgres_query('qc_pg', 'SELECT set_config(''qc.user'', ''alice'', false) AS set, pg_advisory_lock(4242)::TEXT AS locked', use_transaction := false);
+
+statement ok
+CREATE ROUTE qc_seen GET '/qc/seen' AS SELECT * FROM postgres_query('qc_pg', 'SELECT coalesce(current_setting(''qc.user'', true), '''') AS seen, (SELECT count(*) FROM pg_locks WHERE locktype = ''advisory'' AND objid = 4242) AS locks', use_transaction := false);
+
+loop i 0 4
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/leak');
+----
+200
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/seen');
+----
+[{"seen":"","locks":0}]
+
+endloop
+
+# ---------------------------------------------------------------------------
+# A write commits before the response, and not at all when the request fails.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE qc_write POST '/qc/write' AS SELECT * FROM postgres_query('qc_pg', 'INSERT INTO qc_items (id, name) VALUES ($1, $2) RETURNING id', params := row($id::INTEGER, $name::VARCHAR));
+
+# DuckDB cannot read a two-dimensional array as INTEGER[], so reading the response fails after Postgres ran the INSERT.
+statement ok
+CREATE ROUTE qc_unreadable POST '/qc/unreadable' AS SELECT * FROM postgres_query('qc_pg', 'INSERT INTO qc_items (id) VALUES ($1) RETURNING ARRAY[[1,2],[3,4]] AS n', params := row($id::INTEGER));
+
+# Postgres only checks the constraint at COMMIT.
+statement ok
+CREATE ROUTE qc_deferred POST '/qc/deferred' AS SELECT * FROM postgres_query('qc_pg', 'INSERT INTO qc_later VALUES (1), (1) RETURNING id');
+
+statement ok
+CREATE ROUTE qc_touch POST '/qc/touch' AS SELECT * FROM postgres_query('qc_pg', 'UPDATE qc_items SET name = ''touched'' WHERE id >= 100');
+
+loop i 100 104
+
+query II
+SELECT status, decode(body) = '[{"id":' || {i} || '}]' FROM quackapi_request('POST', '/qc/write', '{"id": {i}, "name": "n"}', headers := MAP {'Content-Type': 'application/json'});
+----
+200	true
+
+query I
+SELECT count(*) FROM postgres_query('qc_pg', 'SELECT 1 FROM qc_items WHERE id = {i}');
+----
+1
+
+# A duplicate key fails, and the connection it failed on still works afterwards.
+query I
+SELECT status >= 400 FROM quackapi_request('POST', '/qc/write', '{"id": {i}, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
+----
+true
+
+query I
+SELECT status >= 400 FROM quackapi_request('POST', '/qc/unreadable', '{"id": 500}', headers := MAP {'Content-Type': 'application/json'});
+----
+true
+
+query I
+SELECT status >= 400 FROM quackapi_request('POST', '/qc/deferred');
+----
+true
+
+endloop
+
+query II
+SELECT * FROM postgres_query('qc_pg', 'SELECT (SELECT count(*) FROM qc_items WHERE id = 500), (SELECT count(*) FROM qc_later)');
+----
+0	0
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/qc/touch');
+----
+200	[{"rowcount":4}]
+
+endloop
+
+# ---------------------------------------------------------------------------
+# A served pool keeps a connection per worker and does not ping, so a request finds out that Postgres dropped its
+# idle connection only when it uses it. Neither a read nor a write fails, or happens twice.
+# ---------------------------------------------------------------------------
+statement ok
+SELECT * FROM quackapi_serve(29471, worker_threads := 40, access_log := false);
+
+query II
+SELECT max_connections, health_check_query FROM postgres_configure_pool(catalog_name := 'qc_pg');
+----
+40	(empty)
+
+statement ok
+CREATE ROUTE qc_table GET '/qc/table/:id' AS SELECT name FROM qc_pg.public.qc_items WHERE id = $id;
+
+loop i 200 204
+
+foreach path /qc/item/1 /qc/table/1
+
+statement ok
+SELECT * FROM quackapi_request('GET', '{path}');
+
+statement ok
+CALL postgres_execute('qc_pg', 'SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND usename = current_user AND pid <> pg_backend_pid()');
+
+query I
+SELECT status FROM quackapi_request('GET', '{path}');
+----
+200
+
+endloop
+
+statement ok
+CALL postgres_execute('qc_pg', 'SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND usename = current_user AND pid <> pg_backend_pid()');
+
+query I
+SELECT status FROM quackapi_request('POST', '/qc/write', '{"id": {i}, "name": "n"}', headers := MAP {'Content-Type': 'application/json'});
+----
+200
+
+endloop
+
+query I
+SELECT count(*) FROM qc_pg.public.qc_items WHERE id >= 200;
+----
+4
+
+statement ok
+SELECT * FROM quackapi_stop(29471);
+
+# ---------------------------------------------------------------------------
+# A pool with a hard limit is waited for as before.
+# ---------------------------------------------------------------------------
+statement ok
+SELECT * FROM postgres_configure_pool(catalog_name := 'qc_pg', acquire_mode := 'wait', max_connections := 1);
+
+statement ok
+CREATE ROUTE qc_waits GET '/qc/waits' AS SELECT * FROM postgres_query('qc_pg', 'SELECT 1 AS one');
+
+loop i 0 3
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/waits');
+----
+[{"one":1}]
+
+endloop
+
+statement ok
+CALL postgres_execute('qc_pg', 'DROP TABLE qc_items, qc_later');

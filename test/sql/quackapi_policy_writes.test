@@ -1,0 +1,1199 @@
+# name: test/sql/quackapi_policy_writes.test
+# description: Writes next to row policies, and every way we know to reach a protected table indirectly
+# group: [sql]
+
+require quackapi
+
+require json
+
+# `secret_rows` has a policy. `open_rows` and `open_log` have none.
+statement ok
+CREATE TABLE secret_rows (id INTEGER, owner VARCHAR, note VARCHAR);
+
+statement ok
+INSERT INTO secret_rows VALUES (1, 'alice', 'hers'), (2, 'bob', 'his');
+
+statement ok
+CREATE TABLE open_rows (id INTEGER PRIMARY KEY, note VARCHAR);
+
+statement ok
+INSERT INTO open_rows VALUES (1, 'one'), (2, 'two');
+
+statement ok
+CREATE TABLE open_log (id INTEGER, note VARCHAR);
+
+statement ok
+CREATE AUTH policy_key AS API_KEY;
+
+statement ok
+SELECT * FROM quackapi_add_api_key('policy_key', 'alice-key', 'alice');
+
+statement ok
+CREATE ROW ACCESS POLICY own_rows AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE secret_rows ADD ROW ACCESS POLICY own_rows ON (owner);
+
+statement ok
+CREATE VIEW secret_view AS SELECT * FROM secret_rows;
+
+statement ok
+CREATE VIEW open_view AS SELECT * FROM open_rows;
+
+statement ok
+CREATE MACRO secret_notes(x) AS (SELECT string_agg(note, ',') FROM secret_rows);
+
+statement ok
+CREATE MACRO secret_max(x) AS max((SELECT string_agg(note, ',') FROM secret_rows) || x::VARCHAR);
+
+statement ok
+CREATE MACRO secret_table() AS TABLE SELECT * FROM secret_rows;
+
+# ---------------------------------------------------------------------------
+# Statements that touch no protected table run as if there were no policy
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE pw_1 POST '/pw_1' AS INSERT INTO open_rows VALUES (3, 'three') RETURNING id, note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_1');
+----
+200	[{"id":3,"note":"three"}]
+
+statement ok
+CREATE ROUTE pw_2 POST '/pw_2' AS INSERT INTO memory.open_rows SELECT id + 10, note FROM main.open_rows WHERE id = 1 RETURNING id;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_2');
+----
+200	[{"id":11}]
+
+statement ok
+CREATE ROUTE pw_3 POST '/pw_3' AS INSERT INTO open_rows VALUES (3, 'again') ON CONFLICT (id) DO UPDATE SET note = excluded.note RETURNING note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_3');
+----
+200	[{"note":"again"}]
+
+statement ok
+CREATE ROUTE pw_4 PATCH '/pw_4' AS UPDATE open_rows SET note = 'uno' WHERE id = 1 RETURNING note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/pw_4');
+----
+200	[{"note":"uno"}]
+
+statement ok
+CREATE ROUTE pw_5 PATCH '/pw_5' AS UPDATE open_rows SET note = s.note FROM (SELECT 2 AS id, 'dos' AS note) s WHERE open_rows.id = s.id RETURNING open_rows.note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/pw_5');
+----
+200	[{"note":"dos"}]
+
+statement ok
+CREATE ROUTE pw_6 DELETE '/pw_6' AS DELETE FROM open_rows WHERE id = 11 RETURNING id;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('DELETE', '/pw_6');
+----
+200	[{"id":11}]
+
+statement ok
+CREATE ROUTE pw_7 POST '/pw_7' AS MERGE INTO open_rows USING (SELECT 4 AS id, 'four' AS note) s ON open_rows.id = s.id WHEN MATCHED THEN UPDATE SET note = s.note WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.note);
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_7');
+----
+200
+
+statement ok
+CREATE ROUTE pw_8 POST '/pw_8' AS WITH gone AS (DELETE FROM open_rows WHERE id = 4 RETURNING id, note) SELECT id, note FROM gone;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_8');
+----
+200	[{"id":4,"note":"four"}]
+
+statement ok
+CREATE ROUTE pw_9 POST '/pw_9' AS INSERT INTO open_log SELECT unnest([1, 2]), 'bulk' RETURNING id;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_9');
+----
+200	[{"id":1},{"id":2}]
+
+statement ok
+CREATE ROUTE pw_10 POST '/pw_10' AS INSERT INTO open_log SELECT (value->>'id')::INTEGER, 'json' FROM json_each('[{"id":7},{"id":8}]') RETURNING id;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_10');
+----
+200	[{"id":7},{"id":8}]
+
+statement ok
+CREATE ROUTE pw_11 POST '/pw_11' AS INSERT INTO open_log SELECT range, 'range' FROM range(2) RETURNING id;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_11');
+----
+200	[{"id":0},{"id":1}]
+
+statement ok
+CREATE ROUTE pw_12 POST '/pw_12' AS COPY open_rows TO '{TEST_DIR}/policy_open.csv';
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_12');
+----
+200
+
+statement ok
+CREATE ROUTE pw_13 POST '/pw_13' AS COPY open_log FROM '{TEST_DIR}/policy_open.csv';
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_13');
+----
+200
+
+query I
+SELECT count(*) FROM open_log WHERE note IN ('uno', 'dos', 'again')
+----
+3
+
+# ---------------------------------------------------------------------------
+# Parameters still bind in a write
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE pw_param POST '/pw-param/:id' AS INSERT INTO open_rows VALUES ($id, $note) RETURNING id, note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw-param/20', '{"note":"body"}');
+----
+200	[{"id":20,"note":"body"}]
+
+# ---------------------------------------------------------------------------
+# A write to a protected table is refused, logged in or not
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE pw_14 POST '/pw_14' AS INSERT INTO secret_rows VALUES (9, 'alice', 'x');
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_14');
+----
+403
+
+statement ok
+CREATE ROUTE pw_15 POST '/pw_15' AS INSERT INTO memory.secret_rows VALUES (9, 'alice', 'x');
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_15');
+----
+403
+
+statement ok
+CREATE ROUTE pw_16 PATCH '/pw_16' AS UPDATE secret_rows SET note = 'x' WHERE id = 1 RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/pw_16');
+----
+403
+
+statement ok
+CREATE ROUTE pw_17 PATCH '/pw_17' AS UPDATE memory.main.secret_rows AS s SET note = 'x' RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/pw_17');
+----
+403
+
+statement ok
+CREATE ROUTE pw_18 DELETE '/pw_18' AS DELETE FROM secret_rows RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_18');
+----
+403
+
+statement ok
+CREATE ROUTE pw_19 DELETE '/pw_19' AS DELETE FROM memory.secret_rows RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_19');
+----
+403
+
+statement ok
+CREATE ROUTE pw_20 DELETE '/pw_20' AS TRUNCATE secret_rows;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_20');
+----
+403
+
+statement ok
+CREATE ROUTE pw_21 POST '/pw_21' AS MERGE INTO secret_rows USING (SELECT 1 AS id) s ON secret_rows.id = s.id WHEN MATCHED THEN DELETE;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_21');
+----
+403
+
+statement ok
+CREATE ROUTE pw_22 POST '/pw_22' AS WITH gone AS (DELETE FROM secret_rows RETURNING note) SELECT note FROM gone;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_22');
+----
+403
+
+statement ok
+CREATE ROUTE pw_23 POST '/pw_23' AS COPY secret_rows (id, note) FROM '{TEST_DIR}/policy_open.csv';
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_23');
+----
+403
+
+statement ok
+CREATE ROUTE pw_24 POST '/pw_24' AS COPY secret_rows TO '{TEST_DIR}/policy_leak.csv';
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_24');
+----
+403
+
+statement ok
+CREATE ROUTE pw_25 POST '/pw_25' REQUIRE policy_key AS INSERT INTO secret_rows VALUES (9, 'alice', 'x');
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_25', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_26 POST '/pw_26' REQUIRE policy_key AS INSERT INTO memory.secret_rows VALUES (9, 'alice', 'x');
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_26', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_27 PATCH '/pw_27' REQUIRE policy_key AS UPDATE secret_rows SET note = 'x' WHERE id = 1 RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/pw_27', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_28 PATCH '/pw_28' REQUIRE policy_key AS UPDATE memory.main.secret_rows AS s SET note = 'x' RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/pw_28', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_29 DELETE '/pw_29' REQUIRE policy_key AS DELETE FROM secret_rows RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_29', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_30 DELETE '/pw_30' REQUIRE policy_key AS DELETE FROM memory.secret_rows RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_30', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_31 DELETE '/pw_31' REQUIRE policy_key AS TRUNCATE secret_rows;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_31', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_32 POST '/pw_32' REQUIRE policy_key AS MERGE INTO secret_rows USING (SELECT 1 AS id) s ON secret_rows.id = s.id WHEN MATCHED THEN DELETE;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_32', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_33 POST '/pw_33' REQUIRE policy_key AS WITH gone AS (DELETE FROM secret_rows RETURNING note) SELECT note FROM gone;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_33', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_34 POST '/pw_34' REQUIRE policy_key AS COPY secret_rows (id, note) FROM '{TEST_DIR}/policy_open.csv';
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_34', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_35 POST '/pw_35' REQUIRE policy_key AS COPY secret_rows TO '{TEST_DIR}/policy_leak.csv';
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_35', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+query III
+SELECT id, owner, note FROM secret_rows ORDER BY id
+----
+1	alice	hers
+2	bob	his
+
+# ---------------------------------------------------------------------------
+# Statements that are not analyzed are refused, whatever they touch
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE pw_36 POST '/pw_36' REQUIRE policy_key AS ALTER TABLE secret_rows RENAME TO renamed_rows;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_36', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_37 POST '/pw_37' REQUIRE policy_key AS ALTER TABLE secret_rows RENAME COLUMN owner TO o;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_37', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_38 POST '/pw_38' REQUIRE policy_key AS DROP TABLE secret_rows;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_38', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_39 POST '/pw_39' REQUIRE policy_key AS CREATE TABLE stolen AS SELECT * FROM secret_rows;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_39', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_40 POST '/pw_40' REQUIRE policy_key AS CREATE OR REPLACE TABLE secret_rows AS SELECT 1 AS id;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_40', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_41 POST '/pw_41' REQUIRE policy_key AS CREATE VIEW stolen_view AS SELECT * FROM secret_rows;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_41', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_42 POST '/pw_42' REQUIRE policy_key AS SET VARIABLE x = (SELECT max(note) FROM secret_rows);
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_42', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_43 POST '/pw_43' REQUIRE policy_key AS EXPLAIN ANALYZE DELETE FROM secret_rows;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_43', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_44 POST '/pw_44' REQUIRE policy_key AS CALL secret_table();
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_44', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name = 'secret_rows'
+----
+1
+
+# ---------------------------------------------------------------------------
+# Reading a protected table from inside a write: refused without a login, filtered with one
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE pw_45 POST '/pw_45' AS INSERT INTO open_log SELECT id, note FROM secret_rows RETURNING id, note;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_45');
+----
+403
+
+statement ok
+CREATE ROUTE pw_46 POST '/pw_46' AS INSERT INTO open_log SELECT id, note FROM memory.secret_rows RETURNING id, note;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_46');
+----
+403
+
+statement ok
+CREATE ROUTE pw_47 POST '/pw_47' AS INSERT INTO open_log VALUES (50, (SELECT string_agg(note, ',') FROM secret_rows)) RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_47');
+----
+403
+
+statement ok
+CREATE ROUTE pw_48 POST '/pw_48' AS WITH s AS (SELECT * FROM secret_rows) INSERT INTO open_log SELECT id, note FROM s RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_48');
+----
+403
+
+statement ok
+CREATE ROUTE pw_49 PATCH '/pw_49' AS UPDATE open_rows SET note = (SELECT string_agg(note, ',') FROM secret_rows) WHERE id = 20 RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/pw_49');
+----
+403
+
+statement ok
+CREATE ROUTE pw_50 PATCH '/pw_50' AS UPDATE open_rows SET note = s.note FROM secret_rows s WHERE open_rows.id = 20 RETURNING open_rows.note;
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/pw_50');
+----
+403
+
+statement ok
+CREATE ROUTE pw_51 DELETE '/pw_51' AS DELETE FROM open_log WHERE note IN (SELECT note FROM secret_rows) AND id = 1 RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_51');
+----
+403
+
+statement ok
+CREATE ROUTE pw_52 DELETE '/pw_52' AS DELETE FROM open_log USING secret_rows s WHERE open_log.note = s.note AND open_log.id = 50 RETURNING open_log.note;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_52');
+----
+403
+
+statement ok
+CREATE ROUTE pw_53 POST '/pw_53' AS MERGE INTO open_rows USING (SELECT * FROM secret_rows) s ON open_rows.id = s.id + 100 WHEN NOT MATCHED THEN INSERT VALUES (s.id + 100, s.note);
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_53');
+----
+403
+
+statement ok
+CREATE ROUTE pw_54 POST '/pw_54' AS COPY (SELECT note FROM secret_rows) TO '{TEST_DIR}/policy_export.csv' (HEADER false);
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_54');
+----
+403
+
+statement ok
+CREATE ROUTE pw_55 POST '/pw_55' REQUIRE policy_key AS INSERT INTO open_log SELECT id, note FROM secret_rows RETURNING id, note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_55', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"id":1,"note":"hers"}]
+
+statement ok
+CREATE ROUTE pw_56 POST '/pw_56' REQUIRE policy_key AS INSERT INTO open_log SELECT id, note FROM memory.secret_rows RETURNING id, note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_56', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"id":1,"note":"hers"}]
+
+statement ok
+CREATE ROUTE pw_57 POST '/pw_57' REQUIRE policy_key AS INSERT INTO open_log VALUES (50, (SELECT string_agg(note, ',') FROM secret_rows)) RETURNING note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_57', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"note":"hers"}]
+
+statement ok
+CREATE ROUTE pw_58 POST '/pw_58' REQUIRE policy_key AS WITH s AS (SELECT * FROM secret_rows) INSERT INTO open_log SELECT id, note FROM s RETURNING note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_58', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"note":"hers"}]
+
+statement ok
+CREATE ROUTE pw_59 PATCH '/pw_59' REQUIRE policy_key AS UPDATE open_rows SET note = (SELECT string_agg(note, ',') FROM secret_rows) WHERE id = 20 RETURNING note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/pw_59', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"note":"hers"}]
+
+statement ok
+CREATE ROUTE pw_60 PATCH '/pw_60' REQUIRE policy_key AS UPDATE open_rows SET note = s.note FROM secret_rows s WHERE open_rows.id = 20 RETURNING open_rows.note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/pw_60', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"note":"hers"}]
+
+statement ok
+CREATE ROUTE pw_61 DELETE '/pw_61' REQUIRE policy_key AS DELETE FROM open_log WHERE note IN (SELECT note FROM secret_rows) AND id = 1 RETURNING note;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_61', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200
+
+statement ok
+CREATE ROUTE pw_62 DELETE '/pw_62' REQUIRE policy_key AS DELETE FROM open_log USING secret_rows s WHERE open_log.note = s.note AND open_log.id = 50 RETURNING open_log.note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('DELETE', '/pw_62', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"note":"hers"}]
+
+statement ok
+CREATE ROUTE pw_63 POST '/pw_63' REQUIRE policy_key AS MERGE INTO open_rows USING (SELECT * FROM secret_rows) s ON open_rows.id = s.id + 100 WHEN NOT MATCHED THEN INSERT VALUES (s.id + 100, s.note);
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_63', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200
+
+query IT
+SELECT id, note FROM open_rows WHERE id > 100
+----
+101	hers
+
+query I
+SELECT count(*) FROM open_log WHERE note LIKE '%his%'
+----
+0
+
+query I
+SELECT count(*) FROM open_rows WHERE note LIKE '%his%'
+----
+0
+
+# ---------------------------------------------------------------------------
+# Triggers run inside the write that fires them
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE watched (id INTEGER);
+
+statement ok
+CREATE TRIGGER watched_audit AFTER INSERT ON watched REFERENCING NEW TABLE AS added FOR EACH STATEMENT INSERT INTO open_log SELECT id, 'audit' FROM added;
+
+statement ok
+CREATE ROUTE pw_64 POST '/pw_64' AS INSERT INTO watched VALUES (70);
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_64');
+----
+200
+
+query I
+SELECT count(*) FROM open_log WHERE id = 70 AND note = 'audit'
+----
+1
+
+statement ok
+CREATE TRIGGER watched_leak AFTER DELETE ON watched FOR EACH STATEMENT INSERT INTO open_log SELECT 71, note FROM secret_rows;
+
+statement ok
+CREATE TRIGGER watched_write AFTER UPDATE ON watched FOR EACH STATEMENT DELETE FROM secret_rows;
+
+statement ok
+CREATE ROUTE pw_65 DELETE '/pw_65' REQUIRE policy_key AS DELETE FROM watched;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_65', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_66 DELETE '/pw_66' REQUIRE policy_key AS WITH secret_rows AS (SELECT 1 AS id, 'x' AS note) DELETE FROM watched;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_66', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_67 PATCH '/pw_67' REQUIRE policy_key AS UPDATE watched SET id = 1;
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/pw_67', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_68 POST '/pw_68' AS INSERT INTO watched VALUES (72);
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_68');
+----
+200
+
+statement ok
+CREATE TABLE chained (id INTEGER);
+
+statement ok
+CREATE TRIGGER chained_on AFTER INSERT ON chained FOR EACH STATEMENT DELETE FROM watched;
+
+statement ok
+CREATE ROUTE pw_69 POST '/pw_69' REQUIRE policy_key AS INSERT INTO chained VALUES (1);
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_69', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+query I
+SELECT count(*) FROM secret_rows
+----
+2
+
+query I
+SELECT count(*) FROM open_log WHERE id = 71
+----
+0
+
+# ---------------------------------------------------------------------------
+# Other names for a protected table, a view on it or a macro over it.
+# DuckDB reads a.b as database.table or as schema.table, and x.f() as f(x).
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE pw_70 GET '/pw_70' AS SELECT note FROM memory.secret_rows;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_70');
+----
+403
+
+statement ok
+CREATE ROUTE pw_71 GET '/pw_71' AS SELECT note FROM main.secret_rows;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_71');
+----
+403
+
+statement ok
+CREATE ROUTE pw_72 GET '/pw_72' AS SELECT note FROM memory.main.secret_rows;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_72');
+----
+403
+
+statement ok
+CREATE ROUTE pw_73 GET '/pw_73' AS SELECT note FROM "SECRET_ROWS";
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_73');
+----
+403
+
+statement ok
+CREATE ROUTE pw_74 GET '/pw_74' AS SELECT note FROM memory.secret_view;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_74');
+----
+403
+
+statement ok
+CREATE ROUTE pw_75 GET '/pw_75' AS SELECT note FROM secret_view;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_75');
+----
+403
+
+statement ok
+CREATE ROUTE pw_76 GET '/pw_76' AS SELECT secret_notes(1) AS n;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_76');
+----
+403
+
+statement ok
+CREATE ROUTE pw_77 GET '/pw_77' AS SELECT memory.secret_notes(1) AS n;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_77');
+----
+403
+
+statement ok
+CREATE ROUTE pw_78 GET '/pw_78' AS SELECT main.secret_notes(1) AS n;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_78');
+----
+403
+
+statement ok
+CREATE ROUTE pw_79 GET '/pw_79' AS SELECT memory.main.secret_notes(1) AS n;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_79');
+----
+403
+
+statement ok
+CREATE ROUTE pw_80 GET '/pw_80' AS SELECT id.secret_notes() AS n FROM open_rows;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_80');
+----
+403
+
+statement ok
+CREATE ROUTE pw_81 GET '/pw_81' AS SELECT open_rows.id.secret_notes() AS n FROM open_rows;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_81');
+----
+403
+
+statement ok
+CREATE ROUTE pw_82 GET '/pw_82' AS SELECT secret_max(1) OVER () AS n;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_82');
+----
+403
+
+statement ok
+CREATE ROUTE pw_83 GET '/pw_83' AS SELECT note.secret_notes() AS n FROM (SELECT 'x' AS note);
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_83');
+----
+403
+
+statement ok
+CREATE ROUTE pw_84 GET '/pw_84' AS SELECT * FROM secret_table();
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_84');
+----
+403
+
+statement ok
+CREATE ROUTE pw_85 GET '/pw_85' AS SELECT * FROM memory.secret_table();
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_85');
+----
+403
+
+statement ok
+CREATE ROUTE pw_86 GET '/pw_86' AS SELECT * FROM query('SELECT * FROM secret_rows');
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_86');
+----
+403
+
+statement ok
+CREATE ROUTE pw_87 GET '/pw_87' AS SELECT * FROM query_table('secret_rows');
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_87');
+----
+403
+
+statement ok
+CREATE ROUTE pw_88 GET '/pw_88' AS SELECT * REPLACE ((SELECT max(note) FROM memory.secret_rows) AS note) FROM open_rows;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_88');
+----
+403
+
+statement ok
+CREATE ROUTE pw_89 GET '/pw_89' AS SELECT id FROM open_rows ORDER BY (SELECT max(note) FROM memory.secret_rows);
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_89');
+----
+403
+
+statement ok
+CREATE ROUTE pw_90 GET '/pw_90' AS SELECT id FROM open_rows LIMIT (SELECT count(*) FROM memory.secret_rows);
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_90');
+----
+403
+
+statement ok
+CREATE ROUTE pw_91 GET '/pw_91' AS SELECT * FROM unnest((SELECT list(note) FROM memory.secret_rows));
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_91');
+----
+403
+
+statement ok
+CREATE ROUTE pw_92 GET '/pw_92' AS SELECT * FROM 'secret_rows';
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_92');
+----
+403
+
+statement ok
+CREATE ROUTE pw_93 GET '/pw_93' AS SELECT * FROM (WITH secret_rows AS (SELECT 1 AS x) SELECT * FROM secret_rows) q, secret_rows;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_93');
+----
+403
+
+statement ok
+CREATE ROUTE pw_94 GET '/pw_94' AS SELECT count(*) FILTER (WHERE (SELECT count(*) FROM memory.secret_rows) > 1) AS n FROM open_rows;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_94');
+----
+403
+
+statement ok
+CREATE ROUTE pw_95 GET '/pw_95' AS SELECT * FROM quackapi_request('GET', '/pw_1');
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_95');
+----
+403
+
+statement ok
+CREATE ROUTE pw_96 GET '/pw_96' AS WITH RECURSIVE r AS (SELECT note FROM memory.secret_rows UNION ALL SELECT note FROM r WHERE false) SELECT * FROM r;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_96');
+----
+403
+
+statement ok
+CREATE ROUTE pw_97 GET '/pw_97' AS SELECT * FROM (SHOW TABLES);
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_97');
+----
+403
+
+statement ok
+CREATE ROUTE pw_98 GET '/pw_98' AS SELECT * FROM (SUMMARIZE secret_rows);
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_98');
+----
+403
+
+# ---------------------------------------------------------------------------
+# Macros inside the expressions of a write
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE pw_99 PATCH '/pw_99' REQUIRE policy_key AS UPDATE open_log SET note = id.secret_notes();
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/pw_99', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_100 DELETE '/pw_100' REQUIRE policy_key AS DELETE FROM open_log WHERE memory.secret_notes(1) = 'x';
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw_100', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_101 POST '/pw_101' REQUIRE policy_key AS INSERT INTO open_rows VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET note = 'x' WHERE memory.secret_notes(1) = 'x';
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_101', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+statement ok
+CREATE ROUTE pw_102 POST '/pw_102' REQUIRE policy_key AS MERGE INTO open_rows t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED AND memory.secret_notes(1) = 'x' THEN DELETE;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_102', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+# ---------------------------------------------------------------------------
+# With a login the qualified names are filtered, not refused
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE pw_103 GET '/pw_103' REQUIRE policy_key AS SELECT note FROM memory.secret_rows;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pw_103', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"note":"hers"}]
+
+statement ok
+CREATE ROUTE pw_104 GET '/pw_104' REQUIRE policy_key AS SELECT note FROM main.secret_rows;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pw_104', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"note":"hers"}]
+
+statement ok
+CREATE ROUTE pw_105 GET '/pw_105' REQUIRE policy_key AS SELECT note FROM memory.main.secret_rows;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pw_105', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"note":"hers"}]
+
+statement ok
+CREATE ROUTE pw_106 GET '/pw_106' REQUIRE policy_key AS SELECT note FROM "SECRET_ROWS";
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pw_106', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"note":"hers"}]
+
+# ---------------------------------------------------------------------------
+# CREATE ROUTE ends at the first semicolon, so only an exec route can hold several statements. Those stay refused.
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE pw_exec POST '/pw-exec' REQUIRE policy_key AS $sql;
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw-exec', '{"sql":"SELECT 1; DELETE FROM secret_rows"}', headers := MAP {'X-API-Key': 'alice-key', 'Content-Type': 'application/json'});
+----
+403
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw-exec', '{"sql":"INSERT INTO open_log VALUES (80, ''exec'')"}', headers := MAP {'X-API-Key': 'alice-key', 'Content-Type': 'application/json'});
+----
+403
+
+query I
+SELECT count(*) FROM open_log WHERE id = 80
+----
+0
+
+# ---------------------------------------------------------------------------
+# Self-dispatch runs SQL that was never analyzed, so it answers 403 inside its receipt
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE pw_107 POST '/pw_107' AS SELECT quackapi_selfdispatch('DELETE FROM secret_rows').status AS s;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_107');
+----
+200	[{"s":403}]
+
+statement ok
+CREATE ROUTE pw_108 POST '/pw_108' AS INSERT INTO open_log SELECT quackapi_selfdispatch('DELETE FROM secret_rows').status, 'sd' RETURNING id;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_108');
+----
+200	[{"id":403}]
+
+query I
+SELECT count(*) FROM secret_rows
+----
+2
+
+# ---------------------------------------------------------------------------
+# A policy bound by any name for the table protects the same table, and a table has one policy
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE bound_long (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO bound_long VALUES (1, 'alice'), (2, 'bob');
+
+query I
+ALTER TABLE memory.bound_long ADD ROW ACCESS POLICY own_rows ON (owner);
+----
+Bound row access policy own_rows on bound_long
+
+statement ok
+CREATE ROW ACCESS POLICY everything AS (owner VARCHAR) RETURNS BOOLEAN USING (true);
+
+statement error
+ALTER TABLE memory.main.bound_long ADD ROW ACCESS POLICY everything ON (owner);
+----
+already has row access policy
+
+statement ok
+CREATE ROUTE pw_109 GET '/pw_109' AS SELECT id FROM bound_long;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_109');
+----
+403
+
+statement ok
+CREATE ROUTE pw_110 GET '/pw_110' REQUIRE policy_key AS SELECT id FROM bound_long;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pw_110', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"id":1}]
+
+statement ok
+ALTER TABLE main.bound_long DROP ROW ACCESS POLICY own_rows;
+
+statement ok
+CREATE ROUTE pw_111 GET '/pw_111' AS SELECT id FROM bound_long ORDER BY id;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pw_111');
+----
+200	[{"id":1},{"id":2}]
+
+# ---------------------------------------------------------------------------
+# A table with the same name in another database is a different table
+# ---------------------------------------------------------------------------
+
+statement ok
+ATTACH ':memory:' AS other;
+
+statement ok
+CREATE TABLE other.secret_rows (id INTEGER, note VARCHAR);
+
+statement ok
+CREATE TABLE other.other_only (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO other.other_only VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+CREATE ROUTE pw_112 POST '/pw_112' AS INSERT INTO other.secret_rows VALUES (1, 'free') RETURNING note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/pw_112');
+----
+200	[{"note":"free"}]
+
+statement ok
+USE other;
+
+query I
+ALTER TABLE other_only ADD ROW ACCESS POLICY own_rows ON (owner);
+----
+Bound row access policy own_rows on other.main.other_only
+
+statement ok
+USE memory;
+
+statement ok
+CREATE ROUTE pw_113 GET '/pw_113' AS SELECT id FROM other.other_only;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw_113');
+----
+403
+
+statement ok
+CREATE ROUTE pw_114 GET '/pw_114' REQUIRE policy_key AS SELECT id FROM other.main.other_only;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pw_114', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200	[{"id":1}]
+
+statement ok
+CREATE ROUTE pw_115 POST '/pw_115' REQUIRE policy_key AS INSERT INTO other.other_only VALUES (3, 'alice');
+
+query I
+SELECT status FROM quackapi_request('POST', '/pw_115', headers := MAP {'X-API-Key': 'alice-key'});
+----
+403
+
+# ---------------------------------------------------------------------------
+# Middleware goes through the same check
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE request_log (path VARCHAR);
+
+statement ok
+CREATE ROUTE pw_plain GET '/pw-plain' AS SELECT 1 AS ok;
+
+statement ok
+CREATE MIDDLEWARE pw_log BEFORE AS WITH logged AS (INSERT INTO request_log VALUES ($path) RETURNING path) SELECT true AS allow FROM logged;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw-plain')
+----
+200
+
+query T
+SELECT path FROM request_log
+----
+/pw-plain
+
+statement ok
+CREATE OR REPLACE MIDDLEWARE pw_log BEFORE AS WITH logged AS (DELETE FROM memory.secret_rows RETURNING id) SELECT true AS allow FROM logged;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw-plain')
+----
+401
+
+query I
+SELECT count(*) FROM secret_rows
+----
+2
