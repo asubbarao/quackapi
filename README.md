@@ -363,7 +363,7 @@ the “PDF service” is a function call in the same address space — not an RP
 
 | Surface | Signature / form | Returns |
 |---------|------------------|---------|
-| `quackapi_serve` | `([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, handler_cache := …)` | `listen_url` |
+| `quackapi_serve` | `([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, reuse_port := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, handler_cache := …)` | `listen_url` |
 | `quackapi_wait` | `(port [, timeout_ms], host := …)` — TCP readiness | `ready`, `listen_url` |
 | `quackapi_stop` | `([port])` — omit port to stop all | `status` |
 | `quackapi_telemetry_flush` | `([port])` — drain pending sink rows without stopping | `status` |
@@ -380,6 +380,7 @@ the “PDF service” is a function call in the same address space — not an RP
 | Setting | `SET quackapi_max_response_bytes = N` | default `16777216` uncompressed bytes |
 | Setting | `SET quackapi_max_pending_requests = N` | default `256` |
 | Setting | `SET quackapi_selfdispatch_max_threads = N` | default `256`; past it `quackapi_selfdispatch` rows run on the calling thread; `0` = always |
+| Setting | `SET quackapi_max_nesting_depth = N` | default `32`; how many `quackapi_selfdispatch` and `quackapi_request` calls may nest; a deeper dispatch returns a 422 receipt, a deeper request a 508 response |
 | Setting | `SET quackapi_graphql_allow_all = true\|false` | default `false`; legacy GraphQL open mode |
 
 `access_log` defaults to structured stderr JSON; `false` disables it and a table

@@ -62,4 +62,26 @@ std::chrono::steady_clock::time_point QuackapiContextDeadline(ClientContext &con
 void QuackapiSetServingBudget(Connection &connection, int64_t query_timeout_ms, int64_t max_response_bytes);
 //! False outside a served request (and outside a quackapi_selfdispatch row started inside one).
 bool QuackapiGetServingBudget(ClientContext &context, int64_t &query_timeout_ms, int64_t &max_response_bytes);
+
+//! How many quackapi_selfdispatch and quackapi_request calls enclose some SQL, and how many may.
+//! Both run SQL inside the process, possibly on the caller's stack, so unbounded nesting would
+//! overflow it. Every call opens a new connection, so the count is handed down explicitly.
+struct QuackapiNesting {
+	int64_t depth = 0;
+	//! Fixed by the outermost caller; inner SQL cannot raise it.
+	int64_t max_depth = 0;
+
+	bool AtLimit() const {
+		return depth >= max_depth;
+	}
+	QuackapiNesting Inner() const {
+		QuackapiNesting inner = *this;
+		inner.depth++;
+		return inner;
+	}
+};
+//! Records the nesting that SQL on `connection` runs at. A default value (a request from a socket) starts a new count.
+void QuackapiSetNesting(Connection &connection, const QuackapiNesting &nesting);
+//! The caller's nesting. Outside any such call: depth 0 and the session's quackapi_max_nesting_depth.
+QuackapiNesting QuackapiGetNesting(ClientContext &context);
 } // namespace duckdb

@@ -1175,6 +1175,8 @@ struct ExecCall {
 	//! A served request's budgets, passed on so nested calls apply them too (0: none).
 	int64_t serving_timeout_ms = 0;
 	int64_t serving_max_response_bytes = 0;
+	//! The caller's nesting; rows run one level deeper.
+	QuackapiNesting nesting;
 	std::mutex mutex;
 	std::condition_variable finished;
 	unordered_set<Connection *> running;
@@ -1206,7 +1208,13 @@ std::shared_ptr<ExecCall> NewExecCall(ClientContext &context, idx_t count) {
 	call->max_response_bytes = NumericCast<idx_t>(max_response_bytes);
 	call->deadline = std::min(QuackapiContextDeadline(context),
 	                          std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
+	call->nesting = QuackapiGetNesting(context);
 	return call;
+}
+
+QuackapiExecResponse ExecTooDeepResponse(const ExecCall &call) {
+	return QuackapiExecErrorResponse(StringUtil::Format(
+	    "quackapi_selfdispatch nested past quackapi_max_nesting_depth (%lld)", call.nesting.max_depth));
 }
 
 //! Keep interrupted operations alive until DuckDB's executor has retired their
@@ -1261,6 +1269,7 @@ void RunExecRow(ExecCall &call, idx_t i, ClientContext *parent) {
 			}
 		}
 		Connection con(*call.db);
+		QuackapiSetNesting(con, call.nesting.Inner());
 		if (call.serving_timeout_ms > 0) {
 			QuackapiSetServingBudget(con, call.serving_timeout_ms, call.serving_max_response_bytes);
 		}
@@ -1347,6 +1356,7 @@ public:
 			}
 			if (!connection) {
 				connection = make_uniq<Connection>(*call.db);
+				QuackapiSetNesting(*connection, call.nesting.Inner());
 				QuackapiBeginSqlSubmission(*connection, "selfdispatch", call.parent_query_id,
 				                           call.parent_connection_id);
 				if (call.serving_timeout_ms > 0) {
@@ -1526,6 +1536,14 @@ void ExecScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 		for (idx_t i = 0; i < count; i++) {
 			result.SetValue(i, call->skip[i] ? Value(FetchResultType())
 			                                 : ToValue(ExecReceipt(QuackapiExecPolicyDeniedResponse())));
+		}
+		return;
+	}
+
+	if (call->nesting.AtLimit()) {
+		for (idx_t i = 0; i < count; i++) {
+			result.SetValue(i, call->skip[i] ? Value(FetchResultType())
+			                                 : ToValue(ExecReceipt(ExecTooDeepResponse(*call))));
 		}
 		return;
 	}
@@ -1916,6 +1934,10 @@ void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 		    state->step = [call, operation, denied](QuackapiHttpFetchResult &receipt) {
 			    if (denied) {
 				    receipt = ExecReceipt(QuackapiExecPolicyDeniedResponse());
+				    return true;
+			    }
+			    if (call->nesting.AtLimit()) {
+				    receipt = ExecReceipt(ExecTooDeepResponse(*call));
 				    return true;
 			    }
 			    if (!operation->Step()) {
