@@ -69,6 +69,8 @@ struct QuackapiAsyncJob {
 	//! QuackapiCallerId() of the client that made it.
 	string caller;
 	bool authenticated = false;
+	//! The caller's own database, for a scheme with TENANT_CLAIM.
+	string tenant;
 	unordered_map<string, string> claims;
 	//! The handler's parameters, checked and cast when the request arrived.
 	vector<std::pair<string, Value>> arguments;

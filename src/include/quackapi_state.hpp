@@ -65,6 +65,8 @@ struct QuackapiAuth {
 	string audience_claim = "aud";
 	//! JWT: cookie to read the token from when there is no Authorization header. Empty = none.
 	string cookie;
+	//! JWT: claim that names the caller's tenant, whose own database the request then uses. Empty = no tenants.
+	string tenant_claim;
 	//! JWT: clock difference accepted on exp and nbf.
 	int64_t leeway_seconds = 0;
 	//! JWKS: how old fetched keys get before they are fetched again.

@@ -13,6 +13,7 @@
 #include "quackapi_statement.hpp"
 #include "quackapi_table_api.hpp"
 #include "quackapi_table_routes.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -166,7 +167,13 @@ string TableApiStatement::Apply(ClientContext &context) {
 		throw InvalidInputException("Auth \"%s\" does not exist", require_auth);
 	}
 
+	auto scheme = require_auth;
+	QuackapiGroup group;
+	if (scheme.empty() && !group_name.empty() && state.GetGroup(group_name, group)) {
+		scheme = group.require_auth;
+	}
 	Connection con(*context.db);
+	QuackapiEnterExampleTenant(con, scheme);
 	auto routes = QuackapiMakeTableRoutes(con, table, base == "/" ? string() : base, key, writes);
 	string message;
 	for (auto &route : routes) {

@@ -62,7 +62,7 @@ public:
 	static QuackapiCatalogStamp Stamp(Connection &con);
 
 	//! What was last remembered for `sql`. Use it only if its stamp equals the current one.
-	shared_ptr<const QuackapiHandlerSignature> Find(const string &sql);
+	shared_ptr<const QuackapiHandlerSignature> Find(Connection &con, const string &sql);
 	//! Remember `sql`, prepared after `stamp` was taken. Ignores a handler that is unsafe to describe once.
 	void Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
 	           const PreparedStatement &prepared);

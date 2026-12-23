@@ -1,5 +1,6 @@
 #include "quackapi_handler_cache.hpp"
 #include "quackapi_direct_select.hpp"
+#include "quackapi_tenant.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/function/function_binder.hpp"
@@ -15,14 +16,26 @@
 
 namespace duckdb {
 
+//! The same text means other tables, perhaps with other types, in each tenant's database.
+static string CacheKey(Connection &con, const string &text) {
+	auto tenant = QuackapiGetTenant(*con.context);
+	return tenant.empty() ? text : tenant + '\0' + text;
+}
+
 QuackapiCatalogStamp QuackapiHandlerCache::Stamp(Connection &con) {
 	QuackapiCatalogStamp stamp;
 	auto &context = *con.context;
+	const auto tenant = QuackapiGetTenant(context);
 	try {
 		context.RunFunctionInTransaction([&]() {
 			stamp.default_database = DatabaseManager::GetDefaultDatabase(context);
 			bool default_versioned = false;
 			for (auto &database : DatabaseManager::Get(context).GetDatabases()) {
+				// A handler never uses another tenant's database, and there may be thousands.
+				if (!tenant.empty() && database->GetName() != Identifier(tenant) &&
+				    QuackapiIsTenantDatabase(database->GetName().GetIdentifierName())) {
+					continue;
+				}
 				auto &catalog = database->GetCatalog();
 				// Asking an external catalog could open a remote transaction. A handler that reads one
 				// expires or is never stored, so it only matters here as the place unqualified names resolve.
@@ -48,9 +61,10 @@ QuackapiCatalogStamp QuackapiHandlerCache::Stamp(Connection &con) {
 	return stamp;
 }
 
-shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(const string &sql) {
+shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(Connection &con, const string &sql) {
+	const auto key = CacheKey(con, sql);
 	std::lock_guard<std::mutex> guard(mutex);
-	auto entry = entries.find(sql);
+	auto entry = entries.find(key);
 	if (entry == entries.end() || std::chrono::steady_clock::now() >= entry->second->expires) {
 		return nullptr;
 	}
@@ -116,18 +130,20 @@ void QuackapiHandlerCache::Store(Connection &con, const string &sql, const Quack
 	signature->postgres_call = QuackapiPostgresCall::TryCreate(con, *signature->statement);
 	signature->direct = QuackapiDirectSelect::IsCandidate(*signature->statement);
 
+	const auto key = CacheKey(con, sql);
 	std::lock_guard<std::mutex> guard(mutex);
-	if (entries.size() >= MAX_ENTRIES && entries.find(sql) == entries.end()) {
+	if (entries.size() >= MAX_ENTRIES && entries.find(key) == entries.end()) {
 		entries.clear();
 	}
-	entries[sql] = std::move(signature);
+	entries[key] = std::move(signature);
 }
 
 shared_ptr<const Expression> QuackapiHandlerCache::BodyTransform(Connection &con, const string &body_type,
                                                                  const QuackapiCatalogStamp &stamp) {
+	const auto key = CacheKey(con, body_type);
 	if (stamp.valid) {
 		std::lock_guard<std::mutex> guard(mutex);
-		auto entry = body_transforms.find(body_type);
+		auto entry = body_transforms.find(key);
 		if (entry != body_transforms.end() && entry->second.first == stamp) {
 			return entry->second.second;
 		}
@@ -143,10 +159,10 @@ shared_ptr<const Expression> QuackapiHandlerCache::BodyTransform(Connection &con
 	});
 	if (stamp.valid) {
 		std::lock_guard<std::mutex> guard(mutex);
-		if (body_transforms.size() >= MAX_ENTRIES && body_transforms.find(body_type) == body_transforms.end()) {
+		if (body_transforms.size() >= MAX_ENTRIES && body_transforms.find(key) == body_transforms.end()) {
 			body_transforms.clear();
 		}
-		body_transforms[body_type] = {stamp, transform};
+		body_transforms[key] = {stamp, transform};
 	}
 	return transform;
 }

@@ -15,6 +15,7 @@
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
+#include "quackapi_tenant.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -217,13 +218,15 @@ QuackapiQueue RequireQueue(DatabaseInstance &db, const Value &name) {
 
 int64_t InsertJob(Connection &con, const string &queue_name, const string &payload_json, int32_t max_att) {
 	// Store payload as JSON text (VARCHAR). Callers may pass JSON or VARCHAR.
+	const auto shared = QuackapiSharedPrefix(con);
 	string sql =
-	    StringUtil::Format("INSERT INTO quackapi_jobs "
+	    StringUtil::Format("INSERT INTO %squackapi_jobs "
 	                       "(id, queue, payload, status, attempts, max_attempts, visible_at, created_at, updated_at) "
-	                       "SELECT nextval('quackapi_job_seq'), %s, %s, 'pending', 0, %d, "
+	                       "SELECT nextval(%s), %s, %s, 'pending', 0, %d, "
 	                       "now()::TIMESTAMP, now()::TIMESTAMP, now()::TIMESTAMP "
 	                       "RETURNING id",
-	                       QuackapiQuoteLiteral(queue_name), QuackapiQuoteLiteral(payload_json), max_att);
+	                       shared, QuackapiQuoteLiteral(shared + "quackapi_job_seq"), QuackapiQuoteLiteral(queue_name),
+	                       QuackapiQuoteLiteral(payload_json), max_att);
 	auto res = con.Query(sql);
 	CheckQuery(res, "enqueue");
 	if (res->RowCount() == 0) {

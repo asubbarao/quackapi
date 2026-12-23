@@ -8,6 +8,7 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/literal.hpp"
 
+#include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
 #include "quackapi_idempotency.hpp"
@@ -940,6 +941,13 @@ void ValidateHandler(Connection &con, const QuackapiRoute &route) {
 	if (route.body_blob && QuackapiExecRouteParam(route.handler_sql, exec_param)) {
 		throw InvalidInputException("BODY BLOB cannot supply executable SQL");
 	}
+	if (QuackapiAuthHasTenants(*con.context->db, route.require_auth) &&
+	    QuackapiExecRouteParam(route.handler_sql, exec_param)) {
+		throw InvalidInputException("Route \"%s\" runs its caller's SQL, which auth \"%s\" cannot keep to one tenant's "
+		                            "database: SQL can open files",
+		                            route.name, route.require_auth);
+	}
+	QuackapiEnterExampleTenant(con, route.require_auth);
 	auto prepared = QuackapiExecRouteParam(route.handler_sql, exec_param) ? unique_ptr<PreparedStatement>()
 	                                                                      : con.Prepare(route.handler_sql);
 	if (prepared && prepared->HasError()) {

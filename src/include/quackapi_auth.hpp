@@ -11,6 +11,7 @@
 
 namespace duckdb {
 
+class Connection;
 class DatabaseInstance;
 class ExtensionLoader;
 
@@ -53,6 +54,9 @@ struct QuackapiAuthResult {
 	int64_t expires_at = 0;
 	//! The credential came from a cookie, which a browser also sends for other sites' pages.
 	bool from_cookie = false;
+	//! The caller's own database, for a scheme with TENANT_CLAIM. Everything the request runs must go through
+	//! QuackapiEnterTenant with it.
+	string tenant_database;
 };
 
 //! Policy engine for one CREATE AUTH scheme against a raw credential string
@@ -73,6 +77,12 @@ string ExtractAuthString(const QuackapiAuth &auth, const case_insensitive_map_t<
 //! `body` is the request body as it arrived, which an HMAC scheme checks. Without it, such a scheme refuses.
 QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
                              const case_insensitive_map_t<string> &headers, const string *body = nullptr);
+
+//! Whether callers under this scheme each have a database of their own.
+bool QuackapiAuthHasTenants(DatabaseInstance &db, const string &require_auth);
+//! For checking a handler at CREATE time: with such a scheme, enter the database of any tenant, because the tables are
+//! theirs and not the shared database's. Throws when no tenant's database is attached.
+void QuackapiEnterExampleTenant(Connection &connection, const string &require_auth);
 
 //===--------------------------------------------------------------------===//
 // CREATE AUTH / DROP AUTH parser extension (mirrors CREATE ROUTE pattern)

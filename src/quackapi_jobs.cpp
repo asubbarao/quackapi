@@ -14,6 +14,7 @@
 
 #include "quackapi_clause.hpp"
 #include "quackapi_idempotency.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_webhook.hpp"
 
@@ -85,12 +86,12 @@ string QuackapiCallerId(DatabaseInstance &db, const string &scheme, const Quacka
 	};
 	const auto subject = claim("sub");
 	if (!subject.empty()) {
-		return QuackapiHashParts({scheme, "subject", claim("iss"), subject});
+		return QuackapiHashParts({scheme, "subject", claim("iss"), subject, auth_result.tenant_database});
 	}
 	// Nothing names the caller, so only the same credential counts as the same caller.
 	QuackapiAuth auth;
 	QuackapiState::Get(db).GetAuth(scheme, auth);
-	return QuackapiHashParts({scheme, "credential", ExtractAuthString(auth, headers)});
+	return QuackapiHashParts({scheme, "credential", ExtractAuthString(auth, headers), auth_result.tenant_database});
 }
 
 Value QuackapiKeptAnswer::HeadersValue() const {
@@ -176,6 +177,8 @@ void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route)
 	                  "auth_scheme VARCHAR NOT NULL, "
 	                  "caller VARCHAR NOT NULL, "
 	                  "authenticated BOOLEAN NOT NULL, "
+	                  // The database the handler works in; empty without TENANT_CLAIM.
+	                  "tenant VARCHAR NOT NULL, "
 	                  // Cleared once the job has ended.
 	                  "request BLOB, "
 	                  "accept VARCHAR NOT NULL, "
@@ -188,12 +191,14 @@ void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route)
 void QuackapiSubmitAsyncJob(Connection &con, const QuackapiQueue &queue, QuackapiAsyncJob &job) {
 	job.id = JOB_ID_PREFIX + QuackapiSecureRandomHex(JOB_ID_RANDOM_BYTES);
 	const auto job_id = QuackapiInsertJob(con, queue, job.id);
-	Checked(con.Query("INSERT INTO quackapi_async_jobs "
-	                  "(id, job_id, route, auth_scheme, caller, authenticated, request, accept, keep_seconds) "
-	                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-	                  Value(job.id), Value::BIGINT(job_id), Value(job.route), Value(job.auth_scheme), Value(job.caller),
-	                  Value::BOOLEAN(job.authenticated), PackRequest(job), Value(job.accept),
-	                  Value::BIGINT(job.keep_sec)));
+	Checked(
+	    con.Query("INSERT INTO " + QuackapiSharedPrefix(con) +
+	                  "quackapi_async_jobs "
+	                  "(id, job_id, route, auth_scheme, caller, authenticated, tenant, request, accept, keep_seconds) "
+	                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+	              Value(job.id), Value::BIGINT(job_id), Value(job.route), Value(job.auth_scheme), Value(job.caller),
+	              Value::BOOLEAN(job.authenticated), Value(job.tenant), PackRequest(job), Value(job.accept),
+	              Value::BIGINT(job.keep_sec)));
 }
 
 bool QuackapiParseJobPath(const string &path, string &id, bool &result_only) {
@@ -505,7 +510,8 @@ bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 		QuackapiAsyncJob job;
 		try {
 			Connection con(*db);
-			auto stored = Checked(con.Query("SELECT id, route, auth_scheme, caller, authenticated, request, accept "
+			auto stored = Checked(con.Query("SELECT id, route, auth_scheme, caller, authenticated, request, accept, "
+			                                "tenant "
 			                                "FROM quackapi_async_jobs WHERE job_id = ?",
 			                                Value::BIGINT(lease->delivery.job_id)));
 			if (stored->RowCount() == 0) {
@@ -521,6 +527,7 @@ bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 			job.authenticated = get(4).GetValue<bool>();
 			UnpackRequest(get(5), job);
 			job.accept = get(6).GetValue<string>();
+			job.tenant = get(7).GetValue<string>();
 			auto route = std::find_if(routes->begin(), routes->end(),
 			                          [&](const QuackapiRoute &entry) { return entry.name == job.route; });
 			outcome = run_handler(db, *route, job, *lease);

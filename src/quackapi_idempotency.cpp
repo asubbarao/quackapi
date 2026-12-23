@@ -6,6 +6,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "quackapi_tenant.hpp"
 
 namespace duckdb {
 
@@ -25,8 +26,9 @@ unique_ptr<QueryResult> Checked(unique_ptr<QueryResult> result) {
 void Keep(Connection &con, const string &key, const string &fingerprint, optional_ptr<const QuackapiKeptAnswer> answer,
           int64_t keep_sec) {
 	const QuackapiKeptAnswer none;
-	Checked(con.Query("INSERT OR REPLACE INTO quackapi_idempotency_keys "
-	                  "VALUES (?, ?, ?, ?, ?, " QUACKAPI_UTC_NOW ", " QUACKAPI_UTC_NOW " + to_seconds(?))",
+	Checked(con.Query("INSERT OR REPLACE INTO " + QuackapiSharedPrefix(con) +
+	                      "quackapi_idempotency_keys "
+	                      "VALUES (?, ?, ?, ?, ?, " QUACKAPI_UTC_NOW ", " QUACKAPI_UTC_NOW " + to_seconds(?))",
 	                  Value(key), Value(fingerprint),
 	                  answer ? Value::INTEGER(answer->status) : Value(LogicalType::INTEGER),
 	                  answer ? answer->HeadersValue() : none.HeadersValue(),
@@ -37,7 +39,7 @@ void Keep(Connection &con, const string &key, const string &fingerprint, optiona
 bool WroteElsewhere(Connection &con) {
 	auto &context = *con.context;
 	auto modified = MetaTransaction::Get(context).ModifiedDatabase();
-	return modified && modified->GetName() != DatabaseManager::GetDefaultDatabase(context);
+	return modified && modified->GetName() != DatabaseManager::Get(context).GetDefaultDatabase();
 }
 
 } // namespace
@@ -83,8 +85,9 @@ QuackapiKeyStatus QuackapiIdempotentRequest::Begin(Connection &con, QuackapiKept
 		running = true;
 	}
 	// Only now: an answer is stored before its key stops running, so none can appear after this read.
-	auto kept = Checked(con.Query("SELECT request_hash, status, headers, body FROM quackapi_idempotency_keys "
-	                              "WHERE key_hash = ? AND expires_at > " QUACKAPI_UTC_NOW,
+	auto kept = Checked(con.Query("SELECT request_hash, status, headers, body FROM " + QuackapiSharedPrefix(con) +
+	                                  "quackapi_idempotency_keys "
+	                                  "WHERE key_hash = ? AND expires_at > " QUACKAPI_UTC_NOW,
 	                              Value(key)));
 	if (kept->RowCount() == 0) {
 		return QuackapiKeyStatus::NEW;

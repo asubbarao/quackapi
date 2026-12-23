@@ -64,6 +64,7 @@
 #include "quackapi_mcp.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
 #include "quackapi_connection_pool.hpp"
@@ -4178,11 +4179,12 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		bool policy_denied = false;
 		string policy_error;
 		auto sql = RewriteHandlerWithPolicies(*db, pending->stream.handler_sql, access.authenticated, policy_denied,
-		                                      policy_error);
+		                                      policy_error, access.auth.tenant_database);
 		if (policy_denied || !policy_error.empty()) {
 			return reject(403, "{\"detail\":\"Policy denies unauthenticated access\"}");
 		}
 		pending->con = make_shared_ptr<Connection>(*db);
+		QuackapiEnterTenant(*pending->con, access.auth.tenant_database);
 		QuackapiQueryDeadline deadline(*pending->con, options.query_timeout_ms);
 		QuackapiSetServingBudget(*pending->con, options.query_timeout_ms, options.max_response_bytes);
 		pending->prepared = pending->con->Prepare(sql);
@@ -4715,6 +4717,7 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 				opts.query_timeout_ms = options.query_timeout_ms;
 				opts.max_response_bytes = options.max_response_bytes;
 				opts.nesting = options.nesting;
+				opts.tenant_database = auth_result.tenant_database;
 				opts.limit = gql_route.limit == 0 ? QUACKAPI_GRAPHQL_DEFAULT_LIMIT : gql_route.limit;
 				SetJson(res, 200, ExecuteGraphqlQuery(*db, gql_query, opts));
 			} catch (std::exception &ex) {
@@ -4753,6 +4756,7 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 				opts.query_timeout_ms = options.query_timeout_ms;
 				opts.max_response_bytes = options.max_response_bytes;
 				opts.route_name = gql_route.name;
+				opts.tenant_database = auth_result.tenant_database;
 				SetJson(res, 200, BuildGraphqlSchema(*db, opts));
 			} catch (std::exception &ex) {
 				SetJson(res, 200, string("{\"errors\":[{\"message\":\"") + QuackapiJsonEscape(ex.what()) + "\"}]}");
@@ -5145,8 +5149,9 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 			};
 			bool policy_denied = false;
 			string stream_policy_error;
-			const auto stream_sql = RewriteHandlerWithPolicies(
-			    *db, stream_match.stream.handler_sql, access->authenticated, policy_denied, stream_policy_error);
+			const auto stream_sql =
+			    RewriteHandlerWithPolicies(*db, stream_match.stream.handler_sql, access->authenticated, policy_denied,
+			                               stream_policy_error, access->auth.tenant_database);
 			if (policy_denied || !stream_policy_error.empty()) {
 				SetJson(res, 403, "{\"detail\":\"Policy denies unauthenticated access\"}");
 				finish();
@@ -5170,6 +5175,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 			run.live_request.Querying(initial_deadline);
 			QuackapiSetServingBudget(*con, options.query_timeout_ms, options.max_response_bytes);
 			QuackapiSetNesting(*con, options.nesting);
+			QuackapiEnterTenant(*con, access->auth.tenant_database);
 			auto prepared = con->Prepare(stream_sql);
 			if (prepared->HasError()) {
 				SetInternalError(res, prepared->GetError());
@@ -5437,14 +5443,21 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	bool deny_unauth = false;
 	string policy_error;
 	// A table route applies them when it writes its SQL, below.
-	string handler_sql = match.route.table_api ? match.route.handler_sql
-	                                           : RewriteHandlerWithPolicies(*db, match.route.handler_sql, authenticated,
-	                                                                        deny_unauth, policy_error);
+	string handler_sql = match.route.table_api
+	                         ? match.route.handler_sql
+	                         : RewriteHandlerWithPolicies(*db, match.route.handler_sql, authenticated, deny_unauth,
+	                                                      policy_error, auth_result.tenant_database);
 	// Exec route (`AS $sql`): the bound parameter is the SQL to run. With row
 	// access or masking policies bound, the handler cannot be policy-rewritten,
 	// so the check above already fails closed (403) before any request SQL runs.
 	string exec_param;
 	const bool exec_route = QuackapiExecRouteParam(match.route.handler_sql, exec_param);
+	// CREATE ROUTE refuses this too, but the scheme may have got its TENANT_CLAIM later.
+	if (exec_route && !auth_result.tenant_database.empty()) {
+		SetJson(res, 403, "{\"detail\":\"This route cannot keep SQL to one tenant's database\"}");
+		finish();
+		return;
+	}
 	if (deny_unauth || !policy_error.empty()) {
 		SetJson(res, 403, "{\"detail\":\"Policy denies unauthenticated access\"}");
 		finish();
@@ -5578,6 +5591,8 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 		if (run.job) {
 			return ServeJob(run, route);
 		}
+		// Middleware has run by now, in the shared database.
+		QuackapiEnterTenant(con, auth_result.tenant_database);
 		string table_read_back;
 		route.table_read_back = &table_read_back;
 		if (match.route.table_api) {
@@ -5763,6 +5778,7 @@ bool QuackapiHttpServer::SubmitJob(QuackapiRequestRun &run, QuackapiRouteRun &ro
 	job.auth_scheme = definition.require_auth;
 	job.caller = QuackapiCallerId(*run.db, definition.require_auth, *route.auth_result, *route.headers);
 	job.authenticated = *route.authenticated;
+	job.tenant = route.auth_result->tenant_database;
 	job.claims = route.auth_result->claims;
 	for (auto &argument : *route.named_values) {
 		string claim;
@@ -5844,11 +5860,20 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 	QuackapiSetServingBudget(con, timeout_ms, options.max_response_bytes);
 	QuackapiSetNesting(con, options.nesting);
 	try {
+		// The scheme may have got its TENANT_CLAIM, or the tenant lost its database, since the request.
+		QuackapiAuth scheme;
+		if (job.tenant.empty() && run.state->GetAuth(definition.require_auth, scheme) && !scheme.tenant_claim.empty()) {
+			throw InvalidInputException("the route now needs a tenant, which this job was not given");
+		}
+		if (!job.tenant.empty() && !db->GetDatabaseManager().GetDatabase(Identifier(job.tenant))) {
+			throw InvalidInputException("the database of this job's tenant is not attached");
+		}
+		QuackapiEnterTenant(con, job.tenant);
 		// Policies are applied now, so a change to one holds for jobs already queued.
 		bool deny_unauthenticated = false;
 		string policy_error;
 		auto handler_sql = RewriteHandlerWithPolicies(*db, definition.handler_sql, job.authenticated,
-		                                              deny_unauthenticated, policy_error);
+		                                              deny_unauthenticated, policy_error, job.tenant);
 		if (deny_unauthenticated || !policy_error.empty()) {
 			SetJson(res, 403, "{\"detail\":\"Policy denies unauthenticated access\"}");
 		} else {
@@ -5885,6 +5910,7 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 			QuackapiAuthResult auth_result;
 			auth_result.ok = true;
 			auth_result.claims = job.claims;
+			auth_result.tenant_database = job.tenant;
 			bool authenticated = job.authenticated;
 			const bool exec_route = false;
 			string exec_param, table_read_back;
@@ -6266,7 +6292,7 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		shared_ptr<const QuackapiHandlerSignature> signature;
 		const bool use_cache = options.handler_cache && !exec_route && !run.in_transaction;
 		if (use_cache) {
-			signature = qa_state.HandlerCache().Find(handler_sql);
+			signature = qa_state.HandlerCache().Find(con, handler_sql);
 			if (!catalog_stamp.valid) {
 				if (signature && signature->direct) {
 					transaction.Rollback();
@@ -6995,6 +7021,7 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	stream_con->context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
 	QuackapiSetServingBudget(*stream_con, options.query_timeout_ms, options.max_response_bytes);
 	QuackapiSetNesting(*stream_con, options.nesting);
+	QuackapiEnterTenant(*stream_con, QuackapiGetTenant(*route.con->context));
 	const bool csv = *route.body_format == BodyFormat::CSV;
 	string text;
 	shared_ptr<QuackapiRowStream> rows;

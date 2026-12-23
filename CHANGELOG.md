@@ -41,6 +41,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   ES256, and checks the issuer and audience ([#96]). See [sign-in](docs/guide/auth.md).
 - `CREATE LOGIN` signs browsers in through those providers and starts a session in a cookie ([#96]).
 - `quackapi_sign_token` signs a token with a scheme's secret, and `COOKIE` reads one from a cookie ([#96]).
+- `TENANT_CLAIM` on `CREATE AUTH … AS JWT` runs each request in its tenant's own database, named by a claim in the
+  token, and refuses the other tenants' ([#110]). See
+  [one database per tenant](docs/guide/auth.md#one-database-per-tenant).
 - `REQUIRE`, groups and middleware on event streams and WebSockets ([#96]).
 - `trusted_proxies := '127.0.0.1'` on `quackapi_serve` gives rate limits and logs each visitor's address when a proxy is
   in front. The new [HTTPS guide](docs/guide/https.md) has tested Caddy and nginx setups ([#97]).
@@ -175,6 +178,7 @@ DuckDB 1.5.4.
 [#96]: https://github.com/asubbarao/quackapi/pull/96
 [#101]: https://github.com/asubbarao/quackapi/pull/101
 [#104]: https://github.com/asubbarao/quackapi/pull/104
+[#110]: https://github.com/asubbarao/quackapi/pull/110
 [#97]: https://github.com/asubbarao/quackapi/pull/97
 [#92]: https://github.com/asubbarao/quackapi/pull/92
 [#100]: https://github.com/asubbarao/quackapi/pull/100
