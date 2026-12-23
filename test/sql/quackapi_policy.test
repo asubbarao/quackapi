@@ -156,8 +156,8 @@ CREATE ROUTE auth_orders_macro GET '/auth_orders_macro' REQUIRE jwt_pol AS
 ----
 Route auth_orders_macro: GET /auth_orders_macro
 
-# Policy enforcement is read-only today. Reject protected-table mutations
-# rather than executing an update without a row-level write policy.
+# A row policy says which rows a caller may see, not which they may change, so
+# a write to a protected table is refused. See quackapi_policy_writes.test.
 query I
 CREATE ROUTE mutate_orders POST '/mutate_orders' REQUIRE jwt_pol AS
   UPDATE policy_orders SET amount = 0 WHERE id = 1 RETURNING id;
