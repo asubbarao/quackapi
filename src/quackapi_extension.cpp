@@ -836,7 +836,8 @@ struct ListedRoute {
 
 static vector<ListedRoute> ListRoutes(ClientContext &context, const QuackapiListingCall &call) {
 	// Working out how a handler runs plans it, so only do that for a query that looks.
-	const bool describe = call.Reads(15) || call.Reads(16);
+	constexpr idx_t EXECUTION_PATH = 16;
+	const bool describe = call.Reads(EXECUTION_PATH) || call.Reads(EXECUTION_PATH + 1);
 	vector<ListedRoute> result;
 	for (auto &route : QuackapiState::Get(*context.db).SnapshotRoutes()) {
 		QuackapiHandlerPath handler;
