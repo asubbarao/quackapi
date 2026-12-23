@@ -11,6 +11,7 @@ taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" \
 ```
 
 While it runs, http://127.0.0.1:8200/live shows what every server is doing, and http://127.0.0.1:8200/ the results so far.
+When it ends, the last step of the query has already saved the results as a web page, `$RIG_DIR/dashboard.html`: one file that opens anywhere.
 
 The latest full comparison is in [RESULTS.md](RESULTS.md).
 
@@ -202,7 +203,10 @@ Only one process can open `rig.duckdb`. To serve the page without the runner, re
   -f log.sql -f profile_log.sql -f dashboard_files.sql -f dashboard.sql -c "FROM quackapi_serve(8200, block := true)"
 ```
 
-With `-f dashboard_page.sql` in place of the last part, it saves the page as `$RIG_DIR/dashboard.html`, one file that opens anywhere.
+`rig.sql` saves the same page as `$RIG_DIR/dashboard.html` at the end of every run and every `BATCH`: its last two CTEs render
+`templates/save_page.tera` and self-dispatch it, once the measurements are in. It needs `dashboard.sql` and quickjs loaded, as in the usual command.
+Without them the run still finishes, and the missing page is a row in `problems`. After a tuning run the page shows the newest run that compares with FastAPI.
+To save an older run's page, set `RUN_ID` and use `-f dashboard_page.sql` in place of the last part of the command above.
 
 The ratio, its 95% range and the verdict are those of `comparison`. A run that is still going is marked partial. A run is marked
 preliminary, with the reasons, if it has fewer than 6 repeats, ran on 4 cores or fewer, or if in more than 5% of its measurements

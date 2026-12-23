@@ -1,4 +1,4 @@
--- The whole comparison in one query: log the run, start the servers, send each the same calls, copy the rows to Parquet.
+-- The whole comparison in one query: log the run, start the servers, send each the same calls, copy the rows to Parquet, save the web page.
 -- Pick what runs in the first two CTEs. Safe to stop and run again: every call is saved as it finishes, and a run with
 -- the same RUN_ID restarts the servers and makes only the calls that are missing. Every statement it sends ends up in `dispatches`, with its status and error.
 INSERT INTO dispatches BY NAME
@@ -37,6 +37,11 @@ WITH picked_tests AS (
     FROM run_logged CROSS JOIN called
 ), copied AS MATERIALIZED (
     SELECT run_id, executable_sql, array_agg(quackapi_selfdispatch(executable_sql)) AS receipts FROM copies GROUP BY ALL
+), page_to_save AS (                            -- last step: the metrics as a web page, $RIG_DIR/dashboard.html (dashboard.sql, templates/page.tera)
+    SELECT run_id, tera_render('save_page.tera', {wanted_run: '', rig_dir: rig_dir}::JSON, autoescape := false, template_path := 'templates/*.tera') AS executable_sql
+    FROM run_logged SEMI JOIN copied USING (run_id)
+), page_saved AS MATERIALIZED (
+    SELECT run_id, executable_sql, array_agg(quackapi_selfdispatch(executable_sql)) AS receipts FROM page_to_save GROUP BY ALL
 )
 SELECT run_id, 'run' AS step, receipt.status, coalesce(receipt.error, CASE WHEN receipt.status <> 200 THEN receipt.body END) AS error, executable_sql FROM run_logged CROSS JOIN UNNEST(receipts) AS u(receipt)
 UNION ALL BY NAME
@@ -44,7 +49,9 @@ SELECT run_id, 'start' AS step, backend, server, receipt.status, coalesce(receip
 UNION ALL BY NAME
 SELECT UNNEST(r.call), r.receipt.status, coalesce(r.receipt.error, CASE WHEN r.receipt.status <> 200 THEN r.receipt.body END) AS error FROM called CROSS JOIN UNNEST(receipts) AS u(r)
 UNION ALL BY NAME
-SELECT run_id, 'copy' AS step, receipt.status, coalesce(receipt.error, CASE WHEN receipt.status <> 200 THEN receipt.body END) AS error, executable_sql FROM copied CROSS JOIN UNNEST(receipts) AS u(receipt);
+SELECT run_id, 'copy' AS step, receipt.status, coalesce(receipt.error, CASE WHEN receipt.status <> 200 THEN receipt.body END) AS error, executable_sql FROM copied CROSS JOIN UNNEST(receipts) AS u(receipt)
+UNION ALL BY NAME
+SELECT run_id, 'page' AS step, receipt.status, coalesce(receipt.error, CASE WHEN receipt.status <> 200 THEN receipt.body END) AS error, executable_sql FROM page_saved CROSS JOIN UNNEST(receipts) AS u(receipt);
 
 -- The answer for the run that just finished, and anything that went wrong in it.
 WITH latest AS (SELECT max_by(run_id, started_at) AS run_id FROM runs) SELECT comparison.* FROM comparison SEMI JOIN latest USING (run_id);
