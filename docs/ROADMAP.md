@@ -101,24 +101,24 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 
 ### Net new: each row is one pull request
 
-Checked against `docs/FEATURE_STATUS.md` and the source at main `0e14bdd`: none of these exists today. Rows are in
-the order I would build them. All can run in parallel unless the last column says otherwise.
+Checked against `docs/FEATURE_STATUS.md` and the source at main `0e14bdd`: none of these exists today. Every row
+has an owner and is being built on the combined branch that follows PR 101; add the PR number to a row when it opens.
 
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
-| A1 | Arrow both ways, and a request body as a table | Arrow answers exist (`FORMAT ARROW`, `Accept`). Missing: Arrow sent in pieces for large results, and Arrow, Parquet, CSV and NDJSON request bodies read as a table, so `INSERT INTO t SELECT * FROM body` loads an upload in one statement. FastAPI needs pandas for that. | M | F7's streaming |
-| G1 | GraphQL: mutations, nested relations from foreign keys, `__schema` introspection, variables | Today it is read-only, flat, and has no introspection, so GraphiQL and client generators cannot use it. Introspection first: it is what makes tools work. | L | none |
-| N1 | Handlers with several statements in one transaction | A handler is one statement, and DuckDB has no data-modifying CTEs, so "insert an order and its lines" cannot be one route. In FastAPI that is ordinary code. Check first what an exec route already does with several statements. | M | R1 |
-| N2 | API key lifecycle and usage | Keys can only be added. Add expiry, scopes, revoke, rotate and a listing; quotas per key per day or month; and a usage table per key and route. FastAPI needs three add-ons for this. Here usage is a table anyone can query. | M | none |
-| N3 | Idempotency keys and signed webhooks | `IDEMPOTENT` on a route: a repeated `Idempotency-Key` gets the stored answer, not a second insert. `CREATE AUTH … HMAC` checks Stripe- and GitHub-style signatures on incoming webhooks. Outgoing webhooks are signed and retried through the existing queue. | M | none |
-| N4 | A declared answer type, checked when the route is created | FastAPI's `response_model`, but checked at `CREATE` time, not on each request: `RETURNS (id INTEGER, name VARCHAR)` fails if the handler's columns differ. OpenAPI uses it. Also run the `quack_to_fastapi` and TypeScript writers in CI, which they are not today. | S to M | none |
-| N5 | Which routes a schema change breaks | `quackapi_route_dependencies()` lists the tables and columns each route reads. `quackapi_check()` plans every route again against the current catalog and lists the broken ones, so a migration can be tested before it ships. Only the database can know this. | S to M | none |
-| N6 | Record and replay | The request log can already be a table. Add opt-in body capture with redaction, and `quackapi_replay()` to run recorded requests against the current routes and report answers that changed. A regression test made from real traffic. | M | none |
-| N7 | Long requests as jobs | `ASYNC` on a route: answer 202 with a job id at once, run the handler on the existing queue, and serve status and result at `/jobs/:id`. FastAPI needs Celery. | S to M | none |
-| N8 | Admin page | A built-in page, behind auth, with routes, requests running now, rates and errors per route, the log, and queue depth. It reads the same table functions anyone can query. FastAPI has none. | M | 92 |
-| N9 | Per-route CORS, trusted hosts and security headers | CORS is one setting for the whole server. Add it per route and group, a `Host` allowlist, and a preset for HSTS, `nosniff` and frame headers. FastAPI ships these as middleware. | S | 97 |
-| N10 | One database per tenant | Each request already has its own connection. Pick the attached database from a JWT claim, so tenants are separate files. | M | F1 |
-| T6 | SQLite and MySQL tracks in the rig | Both servers read the same SQLite file, quackapi through DuckDB's `sqlite` extension and FastAPI through `sqlite3`. Then the same for MySQL. With a guide page for each, like the Postgres one. | S to M each | 82 |
+| A1 | Arrow both ways, and a request body as a table. In progress. | Arrow answers exist (`FORMAT ARROW`, `Accept`). Missing: Arrow sent in pieces for large results, and Arrow, Parquet, CSV and NDJSON request bodies read as a table, so `INSERT INTO t SELECT * FROM body` loads an upload in one statement. FastAPI needs pandas for that. | M | F7's streaming |
+| G1 | GraphQL: mutations, nested relations from foreign keys, `__schema` introspection, variables. In progress. | Today it is read-only, flat, and has no introspection, so GraphiQL and client generators cannot use it. Introspection first: it is what makes tools work. | L | none |
+| N1 | Handlers with several statements in one transaction. In progress. | A handler is one statement, and DuckDB has no data-modifying CTEs, so "insert an order and its lines" cannot be one route. In FastAPI that is ordinary code. Check first what an exec route already does with several statements. | M | R1 |
+| N2 | API key lifecycle and usage. In progress. | Keys can only be added. Add expiry, scopes, revoke, rotate and a listing; quotas per key per day or month; and a usage table per key and route. FastAPI needs three add-ons for this. Here usage is a table anyone can query. | M | none |
+| N3 | Idempotency keys and signed webhooks. In progress. | `IDEMPOTENT` on a route: a repeated `Idempotency-Key` gets the stored answer, not a second insert. `CREATE AUTH … HMAC` checks Stripe- and GitHub-style signatures on incoming webhooks. Outgoing webhooks are signed and retried through the existing queue. | M | none |
+| N4 | A declared answer type, checked when the route is created. In progress. | FastAPI's `response_model`, but checked at `CREATE` time, not on each request: `RETURNS (id INTEGER, name VARCHAR)` fails if the handler's columns differ. OpenAPI uses it. Also run the `quack_to_fastapi` and TypeScript writers in CI, which they are not today. | S to M | none |
+| N5 | Which routes a schema change breaks. In progress. | `quackapi_route_dependencies()` lists the tables and columns each route reads. `quackapi_check()` plans every route again against the current catalog and lists the broken ones, so a migration can be tested before it ships. Only the database can know this. | S to M | none |
+| N6 | Record and replay. In progress. | The request log can already be a table. Add opt-in body capture with redaction, and `quackapi_replay()` to run recorded requests against the current routes and report answers that changed. A regression test made from real traffic. | M | none |
+| N7 | Long requests as jobs. In progress. | `ASYNC` on a route: answer 202 with a job id at once, run the handler on the existing queue, and serve status and result at `/jobs/:id`. FastAPI needs Celery. | S to M | none |
+| N8 | Admin page. In progress. | A built-in page, behind auth, with routes, requests running now, rates and errors per route, the log, and queue depth. It reads the same table functions anyone can query. FastAPI has none. | M | 92 |
+| N9 | Per-route CORS, trusted hosts and security headers. In progress. | CORS is one setting for the whole server. Add it per route and group, a `Host` allowlist, and a preset for HSTS, `nosniff` and frame headers. FastAPI ships these as middleware. | S | 97 |
+| N10 | One database per tenant. In progress. | Each request already has its own connection. Pick the attached database from a JWT claim, so tenants are separate files. | M | F1 |
+| T6 | SQLite and MySQL tracks in the rig. In progress. | Both servers read the same SQLite file, quackapi through DuckDB's `sqlite` extension and FastAPI through `sqlite3`. Then the same for MySQL. With a guide page for each, like the Postgres one. | S to M each | 82 |
 
 ## Refactor, release and upstream
 
