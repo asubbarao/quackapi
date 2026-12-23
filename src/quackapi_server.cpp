@@ -580,17 +580,19 @@ bool TryExtractFlatJsonObject(const string &raw_body, case_insensitive_map_t<Jso
 		if (s >= end || *s != '"') {
 			return false;
 		}
-		s++;
+		// Find the end first and copy once: a byte at a time, a 1 MB string cost more than the query.
+		const char *start = ++s;
 		while (s < end && *s != '"') {
 			const auto ch = static_cast<unsigned char>(*s);
 			if (ch < 0x20 || *s == '\\') {
 				return false;
 			}
-			out.push_back(*s++);
+			s++;
 		}
 		if (s >= end) {
 			return false;
 		}
+		out.assign(start, s - start);
 		s++;
 		return true;
 	};
@@ -690,7 +692,7 @@ bool TryExtractFlatJsonObject(const string &raw_body, case_insensitive_map_t<Jso
 			// nested object/array — not flat; fall back
 			return false;
 		}
-		fields[key] = {val, explicit_null, string(json_start, s - json_start)};
+		fields[key] = {std::move(val), explicit_null, string(json_start, s - json_start)};
 		skip_ws();
 		if (s < end && *s == ',') {
 			s++;
@@ -5043,8 +5045,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 					// Body fields fill missing names only (path/query win).
 					for (auto &kv : body_fields) {
 						if (provided.find(kv.first) == provided.end()) {
-							provided[kv.first] = {"body", kv.second.value};
-							json_body_values[kv.first] = kv.second.json_value;
+							// body_fields is done with after this loop, and a field can be the whole body.
+							provided[kv.first] = {"body", std::move(kv.second.value)};
+							json_body_values[kv.first] = std::move(kv.second.json_value);
 							if (kv.second.explicit_null) {
 								explicit_json_nulls[kv.first] = true;
 							}
@@ -5321,10 +5324,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			// escape as a 500 with a serialized-exception body. Probe once
 			// here so malformed bytes become a 422 on the parameter that
 			// carried them.
-			try {
-				Value utf8_probe(raw);
-				(void)utf8_probe;
-			} catch (std::exception &) {
+			if (!Value::StringIsValid(raw)) {
 				validation_issues.push_back(
 				    {ValidationLocJson(loc_kind, param_name), "Input should be valid UTF-8 text", "type_error"});
 				continue;
@@ -5350,27 +5350,28 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				// `$param::INTEGER` cannot round. Plain non-numeric strings
 				// ("abc") still reach execute and become 422 with the real name.
 				if (!raw.empty() && !IsStrictIntegerString(raw, true)) {
-					Value probe(raw);
-					Value as_int;
-					string cerr;
-					if (QuackapiTryCast(probe, LogicalType::INTEGER, as_int, &cerr)) {
-						// Would cast — only reject number-like non-integers
-						// (contain digit and non-digit). Pure text like "abc"
-						// fails TryCast and is left for later.
-						bool has_digit = false;
-						bool has_non_digit = false;
-						for (unsigned char c : raw) {
-							if (c >= '0' && c <= '9') {
-								has_digit = true;
-							} else if (c != '-' && c != '+') {
-								has_non_digit = true;
-							}
+					// Only number-like non-integers (a digit and a non-digit) are rejected, so look
+					// for those first: the cast below copies the value, which may be a whole upload.
+					// Pure text like "abc" fails the cast anyway and is left for later.
+					bool has_digit = false;
+					bool has_non_digit = false;
+					for (unsigned char c : raw) {
+						if (c >= '0' && c <= '9') {
+							has_digit = true;
+						} else if (c != '-' && c != '+') {
+							has_non_digit = true;
 						}
 						if (has_digit && has_non_digit) {
-							validation_issues.push_back({ValidationLocJson(loc_kind, param_name),
-							                             "Input should be a valid integer", "type_error"});
-							continue;
+							break;
 						}
+					}
+					Value as_int;
+					string cerr;
+					if (has_digit && has_non_digit &&
+					    QuackapiTryCast(Value(raw), LogicalType::INTEGER, as_int, &cerr)) {
+						validation_issues.push_back(
+						    {ValidationLocJson(loc_kind, param_name), "Input should be a valid integer", "type_error"});
+						continue;
 					}
 				}
 			}
@@ -5487,7 +5488,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			}
 
 			named_values[Identifier(param_name)] = bound;
-			bound_raw[param_name] = {loc_kind, raw};
+			bound_raw[param_name] = {loc_kind, std::move(raw)};
 			(void)from_default;
 		}
 		if (!validation_issues.empty()) {

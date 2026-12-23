@@ -104,6 +104,35 @@ def test_errors_keep_the_connection():
     check(client.get("/item/2")[2] == b'[{"id":2}]', "request after a rejected body")
 
 
+def test_slow_requests_do_not_hold_workers():
+    # More half-sent requests than workers: each used to hold a worker until its client finished.
+    stalled = [Client() for _ in range(6)]
+    for client in stalled:
+        client.socket.sendall(b"GET /hello HTTP/1.1\r\nHost: localhost\r\n")
+    time.sleep(0.2)
+    started = time.monotonic()
+    check(Client().get("/hello")[0] == 200, "request beside half-sent requests")
+    elapsed = time.monotonic() - started
+    check(elapsed < 1, f"a request waited {elapsed:.2f}s behind half-sent requests")
+    # A request that arrives in pieces is still answered.
+    pieces = stalled[0]
+    pieces.socket.sendall(b"X-Late: 1\r\n")
+    time.sleep(0.2)
+    pieces.socket.sendall(b"\r\n")
+    check(pieces.read()[2] == b'[{"msg":"world"}]', "request sent in three pieces")
+    whole = Client.encode("/missing", "POST", b"x" * 300)
+    pieces.socket.sendall(whole[:-200])
+    time.sleep(0.2)
+    pieces.socket.sendall(whole[-200:])
+    check(pieces.read()[0] == 404, "body sent in two pieces")
+    check(pieces.get("/item/7")[2] == b'[{"id":7}]', "request after a body sent in pieces")
+    # One that never finishes is closed once the idle timeout passes.
+    started = time.monotonic()
+    check(stalled[1].closed(), "half-sent request was served")
+    elapsed = time.monotonic() - started
+    check(elapsed < 6, f"half-sent request stayed open for {elapsed:.1f}s, expected about 2")
+
+
 def test_unparsable_request_closes():
     for request in (b"NONSENSE\r\n\r\n", b"GET / HTTP/1.1\r\nbad header\r\n\r\n"):
         client = Client()
@@ -175,6 +204,7 @@ SELECT * FROM quackapi_serve({PORT}, host := '127.0.0.1', access_log := false, w
             test_idle_connections_do_not_hold_workers,
             test_pipelined_requests,
             test_errors_keep_the_connection,
+            test_slow_requests_do_not_hold_workers,
             test_unparsable_request_closes,
             test_max_count_and_idle_timeout,
         ):
