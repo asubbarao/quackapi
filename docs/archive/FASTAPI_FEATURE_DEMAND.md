@@ -21,7 +21,7 @@ for sharing cached dependencies between middleware and routes was opened July
 
 **Delivered QuackAPI capability.** QuackAPI now has database-scoped SQL
 middleware. Its exact grammar, bindings, output protocol, bounds, and endpoint
-scope are documented in [the middleware reference](MIDDLEWARE.md):
+scope are documented in [the middleware reference](../MIDDLEWARE.md):
 
 ```sql
 CREATE [OR REPLACE] MIDDLEWARE <name>

@@ -21,7 +21,7 @@ browser  ──►  quackapi (SQL handlers + thin GraphQL)
 
 **Dual surface:** GraphQL + ordinary HTTP on the same session — both resolve to SQL ([graphql-v0.md](graphql-v0.md)). Companions run *inside* handlers; they are not a second API product.
 
-Full DDL and function tables stay in the [README](../../README.md) and
+Every statement and function is in the [DDL reference](../reference/ddl.md) and
 [function reference](../reference/functions.md). This page is **recipes only**.
 
 ---
@@ -59,7 +59,7 @@ curl -sS "http://127.0.0.1:18080/http_util"
 # [{"http_util":"MultiCurl"}]   # when curl_httpfs is active
 ```
 
-`quackapi_post` provides pooled outbound POST. The former `quackapi_fetch` SQL function has been removed. For remote data
+`quackapi_get` and `quackapi_post` call other services and reuse connections ([outbound HTTP](../curl_httpfs.md)). For remote data
 files, DuckDB's `read_json`, `read_csv`, and `read_parquet` are alternatives
 that parse the data directly. For general HTTP calls, community extensions
 `http_client` and `http_request` are separate alternatives; `http_request`
@@ -75,11 +75,9 @@ SELECT content AS body, 'image/png' AS content_type
 FROM read_blob('/srv/www/logo.png');
 ```
 
-When the upstream response status or headers are needed, the community
-`http_request` extension's `http_get` returns a response struct with a BLOB
-body; it is an optional extension, not a DuckDB core function. `read_blob(url)`
-is the simpler path when only bytes are needed. Neither requires the removed
-`quackapi_fetch` function.
+When the upstream response status or headers are needed, `quackapi_get` returns
+them with the exact bytes in `body_blob`. `read_blob(url)` is the simpler path
+when only bytes are needed.
 
 For an outbound POST, both scalar receipts and the table form include
 `body_blob`, preserving bytes even when they are not valid UTF-8. The text
@@ -288,7 +286,7 @@ servers you already run.
 
 ## Recipe 5 — PDF companion (one process)
 
-README showcase: Closure-style PDF review is **one DuckDB process** — routes +
+Closure-style PDF review is **one DuckDB process** — routes +
 community `pdf` + optional `tera` + tables. Function names come from the **`pdf`**
 extension you load (not from quackapi).
 
@@ -325,7 +323,7 @@ These are **out of scope** for quackapi composition stories and this guide:
 
 | Non-goal | Why |
 |----------|-----|
-| GraphQL | Not a quackapi transport; stay REST + SQL |
+| GraphQL beyond read-only queries | The built-in endpoint reads tables; write with REST routes ([guide](graphql-v0.md)) |
 | Asio / custom async server rewrite | Inbound remains httplib |
 | `WITH HISTORY` / time-travel as a product feature | Ordinary DuckDB time-travel if *you* enable it; not a quackapi API |
 
