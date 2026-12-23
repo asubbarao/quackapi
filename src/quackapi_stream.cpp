@@ -8,6 +8,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 
+#include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_edge.hpp"
 #include "quackapi_listing.hpp"
@@ -53,9 +54,17 @@ string ParseStreamOptions(string &rest, QuackapiStream &stream) {
 	});
 }
 
-//! Reads REQUIRE <auth> [OPTIONAL], CORS '<origins>' and [IN] GROUP <group>, in any order. Returns an error, or "".
+//! Reads REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>', CORS '<origins>' and [IN] GROUP <group>, in any order. Returns
+//! an error, or "".
 string ParseStreamAccess(string &rest, QuackapiStream &stream) {
 	while (true) {
+		if (QuackapiConsumeKeyword(rest, "SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, stream.require_scope);
+			if (!error.empty()) {
+				return error;
+			}
+			continue;
+		}
 		if (QuackapiConsumeKeyword(rest, "CORS")) {
 			auto error = QuackapiParseCors(rest, stream.cors);
 			if (!error.empty()) {
@@ -85,7 +94,8 @@ string ParseStreamAccess(string &rest, QuackapiStream &stream) {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
-//!     [WITH (interval='1s'|1000)] [REQUIRE <auth>] [GROUP <group> | IN GROUP <group>] [CORS '<origins>'|'none']
+//!     [WITH (interval='1s'|1000)] [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scopes>'] [GROUP <group> | IN GROUP <group>]
+//!     [CORS '<origins>'|'none']
 //!     AS <select>
 //!   DROP STREAM <name>
 ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &query) {
@@ -175,6 +185,9 @@ string StreamStatement::Apply(ClientContext &context) {
 		if (stream.require_auth.empty()) {
 			stream.require_auth = group.require_auth;
 		}
+		if (StringUtil::CIEquals(stream.require_auth, group.require_auth)) {
+			stream.require_scope = QuackapiNormalizeScopes(stream.require_scope + " " + group.require_scope);
+		}
 		if (stream.cors.empty()) {
 			stream.cors = group.cors;
 		}
@@ -182,6 +195,7 @@ string StreamStatement::Apply(ClientContext &context) {
 		throw InvalidInputException("Stream path must start with '/'");
 	}
 	Connection con(*context.db);
+	QuackapiEnterExampleTenant(con, stream.require_auth);
 	auto prepared = con.Prepare(stream.handler_sql);
 	if (prepared->HasError()) {
 		throw InvalidInputException("Invalid handler SQL for stream \"%s\": %s", stream.name, prepared->GetError());
@@ -212,6 +226,7 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 	     {"handler", LogicalType::VARCHAR},
 	     {"require_auth", LogicalType::VARCHAR},
 	     {"group_name", LogicalType::VARCHAR},
+	     {"require_scope", LogicalType::VARCHAR},
 	     {"cors", LogicalType::VARCHAR},
 	     {"auth_optional", LogicalType::BOOLEAN}},
 	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotStreams(); },
@@ -224,6 +239,7 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 		            Value(stream.handler_sql),
 		            Value(stream.require_auth),
 		            Value(stream.group_name),
+		            Value(stream.require_scope),
 		            Value(stream.cors),
 		            Value::BOOLEAN(stream.auth_optional)};
 	    }));

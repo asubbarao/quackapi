@@ -7,9 +7,11 @@
 // at the first of a host's addresses whose port is in use, closing the
 // connection after an unparsable request or a "Connection: close" response,
 // keep-alive after a handler's 4xx/5xx, sending before polling for writability,
-// matching ".*" without a regex, memchr/memcpy in the multipart parser, and
-// reading every X-Forwarded-For line, and in open_stream honoring
-// set_decompress(false) and waiting for data with a limit.
+// matching ".*" without a regex, memchr/memcpy in the multipart parser,
+// reading every X-Forwarded-For line, one allocation for an uploaded file, a
+// suffix range longer than the body, finishing answers in pieces when the
+// server stops, and in open_stream honoring set_decompress(false) and waiting
+// for data with a limit.
 
 //
 //  httplib.h
@@ -9491,6 +9493,9 @@ inline bool range_error(Request &req, Response &res) {
       }
 
       if (first_pos == -1) {
+        // quackapi: "the last 500 bytes" of a shorter body is all of it (RFC
+        // 9110, 14.1.2)
+        if (last_pos > content_len) { last_pos = content_len; }
         first_pos = content_len - last_pos;
         last_pos = content_len - 1;
       }
@@ -12727,9 +12732,9 @@ inline bool
 Server::write_content_with_provider(Stream &strm, const Request &req,
                                     Response &res, const std::string &boundary,
                                     const std::string &content_type) {
-  auto is_shutting_down = [this]() {
-    return this->svr_sock_ == INVALID_SOCKET;
-  };
+  // quackapi: a stopping server finishes the answers it has begun. A provider
+  // that never ends returns false by itself.
+  auto is_shutting_down = []() { return false; };
 
   if (res.content_length_ > 0) {
     // Only a 206 response is served as a partial representation, matching the
@@ -12830,6 +12835,17 @@ inline bool Server::read_content(Stream &strm, Request &req, Response &res) {
             } else {
               auto &content = cur_file->second.content;
               if (content.size() + n > content.max_size()) { return false; }
+              // quackapi: one allocation for the file, where growing it step by
+              // step copied a 1 MB upload about twice. Only once data arrives, never
+              // more than the payload limit, and only for the first file: a body of many
+              // tiny files must not reserve its whole length for each.
+              if (content.empty() && req.form.files.size() == 1) {
+                auto declared = req.get_header_value_u64("Content-Length");
+                auto limit = req.payload_max_length > 0 ? req.payload_max_length : (size_t(256) << 20);
+                if (declared > n && declared <= (std::min)(limit, size_t(256) << 20)) {
+                  content.reserve(declared);
+                }
+              }
               content.append(buf, n);
             }
             return true;

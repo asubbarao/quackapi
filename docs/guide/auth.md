@@ -3,7 +3,7 @@
 Protect a route with three steps:
 
 1. **`CREATE AUTH`** — register a scheme  
-2. **Issue credentials** — API keys via `quackapi_add_api_key`, or mint a JWT with your secret  
+2. **Issue credentials** — [API keys](api-keys.md) via `quackapi_create_api_key`, or mint a JWT with your secret  
 3. **`REQUIRE <scheme>`** on the route (or inherit from a [GROUP](groups.md))
 
 All examples run against `build/release/duckdb -unsigned` with `LOAD quackapi;`.
@@ -18,6 +18,7 @@ CREATE AUTH site AS API_KEY;
 
 SELECT * FROM quackapi_add_api_key('site', 'k-secret', 'alice');
 -- stores SHA-256 of the key only; returns subject 'alice'
+-- 'k-secret' is for trying it out. For a real client: FROM quackapi_create_api_key('site', 'alice');
 
 CREATE ROUTE secure GET '/secure' REQUIRE site AS
 SELECT true AS ok, 'alice' AS sub;
@@ -36,6 +37,8 @@ curl http://127.0.0.1:8000/secure
 curl http://127.0.0.1:8000/secure -H 'X-API-Key: wrong'
 # HTTP 401
 ```
+
+[API keys](api-keys.md) has the rest: keys that expire, scopes, quotas, rotating, revoking, and usage per key.
 
 ### In the address or a cookie
 
@@ -273,6 +276,49 @@ SELECT $claims_sub AS user;
 
 ---
 
+## One database per tenant
+
+When each customer's data must stay apart, give each customer a database file, and let the token pick it. With
+`TENANT_CLAIM '<claim>'` the scheme reads the tenant from that claim, and every route behind the scheme runs in the
+attached database named `tenant_<value>`:
+
+```sql
+ATTACH 'acme.db' AS tenant_acme;       -- for tokens with "org": "acme"
+ATTACH 'globex.db' AS tenant_globex;   -- for tokens with "org": "globex"
+-- each has its own table: CREATE TABLE tenant_acme.orders (id INTEGER, item VARCHAR), and so on
+
+CREATE AUTH staff AS JWT ( SECRET 'at-least-32-random-bytes-go-here', TENANT_CLAIM 'org' );
+
+CREATE ROUTE orders GET '/orders' REQUIRE staff AS
+SELECT id, item FROM orders ORDER BY id;     -- tenant_acme.orders for acme, tenant_globex.orders for globex
+```
+
+The tenant comes only from the verified token, never from a header or a parameter. A token whose claim is missing or
+names no attached database gets **403** `{"detail":"No database for this account"}`.
+
+- A claim value may use letters, digits, `_` and `-`, up to 64 characters, and must match the attached name exactly,
+  capitals included.
+- **Another tenant's database is refused** wherever the SQL names it, also through a parameter, as in
+  `query_table($name)`. This holds for routes, streamed answers, event streams, WebSockets, GraphQL, table APIs,
+  AI assistants' tools and nested `quackapi_selfdispatch` calls.
+- Tables outside the tenants' databases are shared. Name them in full, such as `memory.main.products`: a bare name
+  only ever means the tenant's own table.
+- Attach at least one tenant before creating routes. Handlers and the API description are checked against the first
+  one by name, so give every tenant the same tables.
+- An [error page](headers-cookies-redirects.md#your-own-error-pages) reads the caller's own database once the caller is
+  known, and the shared one before that, as for a 404. Name shared tables in full there too.
+- Middleware that runs before the handler, and routes behind a scheme without `TENANT_CLAIM`, are not in a tenant's
+  database and can read them all.
+- [Row policies](policies.md) work as before. One bound to a tenant's table protects the table of that name in every
+  tenant.
+
+The separation covers attached databases, not files. So a route that runs its caller's SQL (`AS $sql`) is refused
+behind such a scheme, and a handler must not pass request values to functions that open files or run SQL text, such as
+`read_csv($path)` or `query($text)`. Functions that list metadata, such as `duckdb_tables()`, still show the names in
+every database, so keep them out of these routes.
+
+---
+
 ## Passwords
 
 `quackapi_hash_password(password)` makes a salted PBKDF2-SHA256 hash with 600,000 rounds, and
@@ -329,6 +375,9 @@ A wrong or expired token in a header is still a 401, so that a client notices. A
 in, because the visitor cannot see it. Tables with a [row policy](policies.md) stay closed to a visitor who has not
 signed in. It works on streams and [mounts](from-fastapi.md#the-statement) too.
 
+It cannot go together with `SCOPE`, which asks for a credential. With [a database per
+tenant](#one-database-per-tenant) a visitor still gets a 401, because there is no database to answer from.
+
 ---
 
 ## Claims in handlers
@@ -376,7 +425,7 @@ DROP AUTH site;
 ```
 
 ```sql
-SELECT * FROM quackapi_add_api_key('site', 'raw-key', 'alice');
+FROM quackapi_create_api_key('site', 'alice');
 -- error if scheme missing or not API_KEY
 ```
 
@@ -395,5 +444,6 @@ SELECT (quackapi_verify_auth('jwt_auth', 'x')).reason;     -- the token is not h
 
 ## Next
 
+- [API keys](api-keys.md) — scopes, expiry, quotas, rotating and revoking  
 - [CREATE GROUP](groups.md) — shared auth on a prefix  
 - [Policies](policies.md) — claims-keyed row filters and masks

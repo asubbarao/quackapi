@@ -148,13 +148,19 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 				return "REQUIRE expects an auth name";
 			}
 			mount.auth_optional = QuackapiConsumeKeyword(rest, "OPTIONAL");
+		} else if (mount.require_scope.empty() && QuackapiConsumeKeyword(rest, "SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, mount.require_scope);
+			if (!error.empty()) {
+				return error;
+			}
 		} else if (mount.cors.empty() && QuackapiConsumeKeyword(rest, "CORS")) {
 			auto error = QuackapiParseCors(rest, mount.cors);
 			if (!error.empty()) {
 				return error;
 			}
 		} else {
-			return "Unexpected token in CREATE MOUNT, expected REQUIRE <auth> [OPTIONAL] or CORS '<origins>'";
+			return "Unexpected token in CREATE MOUNT, expected REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>' or "
+			       "CORS '<origins>'";
 		}
 	}
 	return "";
@@ -162,7 +168,7 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
-//!     [REQUIRE <auth> [OPTIONAL]] [CORS '<origins>'|'none'];
+//!     [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scopes>'] [CORS '<origins>'|'none'];
 //!   DROP MOUNT <name>;
 ParserExtensionParseResult MountParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -309,7 +315,8 @@ void RegisterQuackapiMountFunctions(ExtensionLoader &loader) {
 	     {"target", LogicalType::VARCHAR},
 	     {"require_auth", LogicalType::VARCHAR},
 	     {"auth_optional", LogicalType::BOOLEAN},
-	     {"cors", LogicalType::VARCHAR}},
+	     {"cors", LogicalType::VARCHAR},
+	     {"require_scope", LogicalType::VARCHAR}},
 	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotMounts(); },
 	    [](const QuackapiMount &mount) -> vector<Value> {
 		    return {Value(mount.name),
@@ -317,7 +324,8 @@ void RegisterQuackapiMountFunctions(ExtensionLoader &loader) {
 		            Value(mount.target),
 		            Value(mount.require_auth),
 		            Value::BOOLEAN(mount.auth_optional),
-		            Value(mount.cors)};
+		            Value(mount.cors),
+		            Value(mount.require_scope)};
 	    }));
 }
 

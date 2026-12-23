@@ -22,13 +22,20 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Declared answer columns, refusing fields nobody asked for | [Response formats](guide/response-formats.md#promise-the-columns-of-an-answer) | `quackapi_returns.test` |
 | Several uploads with name and type, repeated headers | [Request bodies](guide/request-bodies.md#several-files-their-names-and-types) | `quackapi_uploads.test`, `test/python/test_web_edge.py` |
 | Your own error pages | [Errors](guide/headers-cookies-redirects.md#your-own-error-pages) | `quackapi_error_handler.test` |
-| CSV and NDJSON of any size, sent while the query runs | [Response formats](guide/response-formats.md) | `test/python/test_stream_rows.py` |
+| JSON, CSV, NDJSON and Arrow of any size, sent while the query runs, compressed on the way | [Response formats](guide/response-formats.md) | `test/python/test_stream_rows.py`, `test/python/test_cache_files_pages.py`, `test/python/test_arrow.py` |
+| Lists answered one page at a time, with a `Link` to the next | [Pages](guide/pagination.md) | `quackapi_paginate.test`, `test/python/test_cache_files_pages.py` |
+| Answers kept in memory until the data changes, `ETag` and 304 | [Cache](guide/cache.md) | `quackapi_response_cache.test`, `test/python/test_cache_files_pages.py` |
+| RFC 9457 problem details, when switched on | [Errors](guide/headers-cookies-redirects.md#errors-as-problemjson) | `quackapi_problem.test` |
+| Many rows in one request as Arrow, from pyarrow, pandas, Polars or JavaScript | [Request bodies](guide/request-bodies.md#arrow-many-rows-at-once) | `quackapi_arrow_body.test`, `test/python/test_arrow.py` |
 | Password hashing | [Auth](guide/auth.md#passwords) | `quackapi_passwords.test` |
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
 | Sign-in with a name and password, optional sign-in, API keys in the address or a cookie | [Auth](guide/auth.md#user-name-and-password-http-basic) | `quackapi_sign_in.test` |
+| API keys that expire, with scopes, quotas and usage; rotating and revoking them | [API keys](guide/api-keys.md) | `quackapi_api_keys.test`, `test/python/test_api_keys.py` |
+| Scopes for keys and tokens on routes, groups, streams, GraphQL and table APIs | [API keys](guide/api-keys.md#scopes) | `quackapi_api_keys.test` |
 | Tokens from Auth0, Okta, Google, Cognito and similar (RS256, ES256), with issuer and audience checks | [Auth](guide/auth.md#tokens-from-an-identity-provider) | `test/python/test_identity_provider.py`, `quackapi_jwt_provider.test` |
 | Browser sign-in through those providers (OpenID Connect) | [Auth](guide/auth.md#signing-in-from-a-browser) | `test/python/test_browser_login.py`, `quackapi_login.test` |
 | Browser sessions in a cookie, with an `Origin` check on writes | [Auth](guide/auth.md#your-own-sessions) | `test/python/test_identity_provider.py` |
+| One database per tenant, chosen by a claim in the token | [Auth](guide/auth.md#one-database-per-tenant) | `test/python/test_tenants.py` |
 | `REQUIRE`, groups and middleware on event streams and WebSockets | [Streams](guide/stream.md#who-may-open-a-stream) | `test/python/test_identity_provider.py` |
 | Row access and masking policies | [Policies](guide/policies.md) | `quackapi_policy.test` |
 | Route groups with a shared prefix and sign-in | [Groups](guide/groups.md) | `quackapi_group.test` |
@@ -42,6 +49,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Routes that also run on a schedule | [Schedules](guide/scheduled-routes.md) | `quackapi_schedule_cronjob.test` |
 | Endpoints that run the SQL they are sent | [SQL over HTTP](guide/sql-over-http.md) | `quackapi_exec_route.test`, `quackapi_selfdispatch.test` |
 | What a server is doing now, cancelling a request, numbers per route | [Running a server](guide/running-a-server.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
+| Admin page | [The admin page](guide/admin-page.md) | `quackapi_admin.test`, `test/python/test_admin_page.py`, `test/python/test_admin_page_browser.py` |
 | Calls to other services | [Outbound HTTP](curl_httpfs.md) | `quackapi_get.test`, `quackapi_post_typed_rows.test` |
 | Read-only GraphQL over chosen tables | [GraphQL](guide/graphql-v0.md) | `quackapi_graphql.test` |
 | `/openapi.json`, `/docs`, `/redoc` | [OpenAPI](guide/openapi.md) | `quackapi_openapi_contract_regression.test` |
@@ -53,10 +61,16 @@ Each row names the test that proves it. Test names without a folder are in `test
 | The same app in FastAPI and here, asked the same questions | [FastAPI](fastapi-parity.md) | `test/side_by_side/compare.py` |
 | Routes as tools for AI assistants (MCP) | [Routes as tools](guide/mcp-tools.md) | `quackapi_mcp.test`, `test/python/test_mcp_tools.py` |
 | OAuth sign-in for AI assistants | [Routes as tools](guide/mcp-tools.md#signing-in-with-oauth) | `test/python/test_mcp_sign_in.py` |
-| Static files, CORS | [Static files](guide/static-files.md) | `quackapi_static_precedence.test`, `test/ultra/` |
+| Folders of files under a path, with sign-in, ranges and single-page apps | [Static files](guide/static-files.md) | `quackapi_static.test`, `quackapi_static_precedence.test`, `test/python/test_cache_files_pages.py` |
+| CORS | [Functions](reference/functions.md) | `test/ultra/` |
+| SQL at server start and stop, and a limit on how long a stop takes | [Hooks](guide/hooks.md) | `quackapi_hooks.test`, `test/python/test_cache_files_pages.py` |
 | gzip and zstd | [Compression](guide/compression.md) | `quackapi_compression.test` |
+| Stage times, `/metrics`, traces, live tail | [Monitoring](guide/monitoring.md) | `test/python/test_monitoring.py` |
+| Which path each handler runs on, and why | [Monitoring](guide/monitoring.md#why-a-route-is-fast-or-slow) | `quackapi_execution_path.test` |
 | Request log, recent requests, request ids | [Running a server](guide/running-a-server.md) | `quackapi_access_log.test`, `quackapi_requests_ring.test` |
 | Routes, sign-in and the rest kept in the database file | [After a restart](guide/after-a-restart.md) | `quackapi_saved.test`, `quackapi_saved_versions.test`, `test/python/test_saved_definitions.py` |
+| Which routes a schema change breaks | [Catching breaking changes](guide/catch-breaking-changes.md) | `quackapi_check.test` |
+| Recorded requests, replayed against new code | [Catching breaking changes](guide/catch-breaking-changes.md#record-real-requests) | `quackapi_record.test`, `quackapi_replay.test`, `test/python/test_record_replay.py` |
 | Limits on time, size and memory | [Request budgets](RESOURCE_LIMITS.md) | `quackapi_resource_limits.test` |
 | Calling a route from SQL, for tests | [`test/README.md`](../test/README.md) | `quackapi_request.test` |
 | Reading routes and models out of FastAPI, Rails, Express and Gin code | [Import](from-fastapi.md) | `quackapi_from_x_native.test` |
@@ -69,13 +83,9 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Issuing OAuth tokens to AI assistants without an identity provider | Use a provider, or an API key |
 | Sign-in with SAML, or OAuth2 without OpenID Connect (GitHub) | Sign in at a proxy or another service that issues JWTs |
 | HTTPS | Put nginx, Caddy or similar in front |
-| `ETag` and cached answers | Cache at a proxy |
-| A URL prefix for static files | Put the files in a subfolder of `static_dir` |
 | Create, update and delete endpoints made from a table | Write the route yourself, as in the [orders example](../examples/orders/README.md) |
 | GraphQL mutations, nested relations and schema introspection | |
-| Hooks at server start and stop | Run SQL before `quackapi_serve` and after `quackapi_stop` |
-| RFC 9457 "problem details" errors | Errors use FastAPI's shape |
-| Sending a large JSON list, Parquet or Arrow answer piece by piece | Use CSV or NDJSON [`WITH (stream := true)`](guide/response-formats.md) |
+| Sending a Parquet file piece by piece | Use JSON, CSV, NDJSON or Arrow [`WITH (stream := true)`](guide/response-formats.md) |
 
 What is planned next, and what was considered and turned down, is decided in the [roadmap](ROADMAP.md). Older design
 notes for some of these are in the [archive](archive/README.md).

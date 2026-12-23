@@ -12,10 +12,10 @@ CREATE AUTH login AS API_KEY;
 statement ok
 CREATE MOUNT legacy AT '/legacy' TO 'http://127.0.0.1:9/v1' REQUIRE login OPTIONAL CORS 'https://app.example.com';
 
-query IIIIII
+query IIIIIII
 SELECT * FROM quackapi_mounts();
 ----
-legacy	/legacy	http://127.0.0.1:9/v1	login	true	https://app.example.com
+legacy	/legacy	http://127.0.0.1:9/v1	login	true	https://app.example.com	(empty)
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/legacy/x');
@@ -77,3 +77,80 @@ query I
 SELECT status FROM quackapi_request('GET', '/legacy/x');
 ----
 404
+
+statement error
+CREATE MOUNT scoped AT '/scoped' TO 'http://127.0.0.1:9' REQUIRE login OPTIONAL SCOPE 'app:read';
+----
+sign-in cannot be OPTIONAL
+
+statement error
+CREATE MOUNT scoped AT '/scoped' TO 'http://127.0.0.1:9' SCOPE 'app:read';
+----
+SCOPE needs REQUIRE
+
+statement ok
+CREATE MOUNT scoped AT '/scoped' TO 'http://127.0.0.1:9' REQUIRE login SCOPE 'app:read';
+
+statement ok
+SET VARIABLE reader = (SELECT api_key FROM quackapi_create_api_key('login', 'ada', scopes := ['app:read']));
+
+statement ok
+SET VARIABLE writer = (SELECT api_key FROM quackapi_create_api_key('login', 'bob', scopes := ['app:write'], quota := 1, quota_per := 'day'));
+
+query I
+SELECT status FROM quackapi_request('GET', '/scoped/x', headers := MAP {'X-API-Key': getvariable('reader')});
+----
+502
+
+query I
+SELECT status FROM quackapi_request('GET', '/scoped/x', headers := MAP {'X-API-Key': getvariable('writer')});
+----
+403
+
+# A quota counts what goes through a mount.
+statement ok
+CREATE MOUNT open AT '/open' TO 'http://127.0.0.1:9' REQUIRE login;
+
+query I
+SELECT status FROM quackapi_request('GET', '/open/x', headers := MAP {'X-API-Key': getvariable('writer')});
+----
+502
+
+query I
+SELECT status FROM quackapi_request('GET', '/open/x', headers := MAP {'X-API-Key': getvariable('writer')});
+----
+429
+
+# Next to a folder, the longer path wins. On the same path, the folder has the files that exist.
+statement ok
+CREATE STATIC site '/site' FROM 'test/fixtures/static_site' WITH (fallback = true);
+
+statement ok
+CREATE MOUNT app AT '/site' TO 'http://127.0.0.1:9';
+
+foreach path digits.txt docs/
+
+query I
+SELECT status FROM quackapi_request('GET', '/site/{path}');
+----
+200
+
+endloop
+
+query I
+SELECT status FROM quackapi_request('GET', '/site/nothing', headers := MAP {'Accept': 'text/html'});
+----
+502
+
+query I
+SELECT status FROM quackapi_request('POST', '/site/digits.txt');
+----
+502
+
+statement ok
+CREATE MOUNT inner_app AT '/site/docs' TO 'http://127.0.0.1:9';
+
+query I
+SELECT status FROM quackapi_request('GET', '/site/docs/');
+----
+502

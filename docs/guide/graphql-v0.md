@@ -201,7 +201,7 @@ CREATE GRAPHQL ROUTE public_api POST '/api/gql'
   LIMIT 50;
 
 SELECT * FROM quackapi_graphql_routes();
--- name, method, path, tables, require_auth, limit
+-- name, method, path, tables, require_auth, limit, require_scope
 
 -- Query:
 --   POST /api/gql          body {"query":"{ users { id } }"}
@@ -217,6 +217,7 @@ DROP GRAPHQL ROUTE public_api;
 | **path** | Absolute `/…`; not `/graphql` or `/graphql/schema`; unique among GraphQL routes |
 | **FROM tables** | Required ≥1; must exist in the current database's `main` schema at CREATE; **per-route only** (does not flip global allowlist) |
 | **REQUIRE** | Optional `CREATE AUTH` scheme (auth scheme must exist at CREATE); required for row/masking-protected tables |
+| **SCOPE** | Optional [scopes](api-keys.md#scopes) that the key or token needs, as in `REQUIRE site SCOPE 'graph:read'` |
 | **LIMIT** | Optional row cap (default 100; range 1..100000) |
 
 Independence:

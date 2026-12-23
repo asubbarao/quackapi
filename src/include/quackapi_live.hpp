@@ -5,6 +5,8 @@
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/vector.hpp"
 
+#include "quackapi_stages.hpp"
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -51,6 +53,8 @@ struct QuackapiLiveSlot {
 	std::weak_ptr<QuackapiDeadlineState> query;
 };
 
+static constexpr idx_t QUACKAPI_LATENCY_OCTAVES = 28;
+
 //! One route over the last minute, as quackapi_route_stats() lists it.
 struct QuackapiRouteStats {
 	string route_name;
@@ -66,6 +70,10 @@ struct QuackapiRouteStats {
 	idx_t requests_total = 0;
 	idx_t client_errors_total = 0;
 	idx_t server_errors_total = 0;
+	double duration_total_ms = 0;
+	std::array<double, QUACKAPI_STAGES> stage_total_ms {};
+	//! Requests since the server started, by duration. Bucket i ends at 2^(i+1) microseconds; the last has no end.
+	std::array<idx_t, QUACKAPI_LATENCY_OCTAVES> latency_total {};
 };
 
 //! What one server is doing now and did over the last minute.
@@ -78,8 +86,11 @@ public:
 	std::vector<QuackapiActiveRequest> ActiveRequests() const;
 	//! Interrupts the query of every request with this ID. False when none is running one.
 	bool Cancel(const string &request_id);
+	//! Interrupts the query of every request.
+	void CancelAll();
 
-	void CountRequest(const string &route_name, const string &route_path, int status, double duration_ms);
+	void CountRequest(const string &route_name, const string &route_path, int status, double duration_ms,
+	                  const QuackapiStageTimes &stages);
 	std::vector<QuackapiRouteStats> RouteStats() const;
 
 private:
@@ -87,7 +98,7 @@ private:
 	//! Twelve complete slices, and the one being filled.
 	static constexpr idx_t SLICES = 13;
 	//! Eight latency buckets per doubling from 1 microsecond, so a percentile is within about 5%.
-	static constexpr idx_t BUCKETS = 8 * 28;
+	static constexpr idx_t BUCKETS = 8 * QUACKAPI_LATENCY_OCTAVES;
 
 	struct Slice {
 		int64_t index = -1;
@@ -98,9 +109,14 @@ private:
 	struct Route {
 		string path;
 		idx_t requests = 0, client_errors = 0, server_errors = 0;
+		double duration_ms = 0;
+		std::array<double, QUACKAPI_STAGES> stage_ms {};
+		std::array<idx_t, QUACKAPI_LATENCY_OCTAVES> latency {};
 		std::array<Slice, SLICES> slices;
 	};
 
+	//! With no ID, every request.
+	bool CancelRequests(const string *request_id);
 	static idx_t BucketOf(double duration_ms);
 	static double BucketMillis(idx_t bucket);
 	int64_t SliceNow() const;

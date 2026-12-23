@@ -63,12 +63,13 @@ public:
 	static QuackapiCatalogStamp Stamp(Connection &con);
 
 	//! What was last remembered for `sql`. Use it only if its stamp equals the current one.
-	shared_ptr<const QuackapiHandlerSignature> Find(const string &sql);
-	//! Remember `sql`, prepared after `stamp` was taken. Ignores a handler that is unsafe to describe once.
-	void Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
-	           const PreparedStatement &prepared);
+	shared_ptr<const QuackapiHandlerSignature> Find(Connection &con, const string &sql);
+	//! Remember `sql`, prepared after `stamp` was taken. Returns why not when it is unsafe to describe once, or null.
+	const char *Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
+	                  const PreparedStatement &prepared);
 	//! Remember a handler of several statements.
-	void Store(const string &sql, const QuackapiCatalogStamp &stamp, const QuackapiScriptDescription &description);
+	void Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
+	           const QuackapiScriptDescription &description);
 
 	//! json_transform_strict bound to a BODY TYPE, with the request body as its one input column.
 	//! Binding parses every type name in the declaration with DuckDB's SQL parser, so it is done
@@ -77,7 +78,7 @@ public:
 	                                           const QuackapiCatalogStamp &stamp);
 
 private:
-	void Insert(const string &sql, shared_ptr<const QuackapiHandlerSignature> signature);
+	void Insert(const string &key, shared_ptr<const QuackapiHandlerSignature> signature);
 
 	std::mutex mutex;
 	unordered_map<string, shared_ptr<const QuackapiHandlerSignature>> entries;

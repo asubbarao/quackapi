@@ -151,10 +151,23 @@ idx_t QuackapiState::DropTableApi(const string &table) {
 	return before - routes.size();
 }
 
+//! Without a credential there is nothing that could have a scope.
+static void CheckOptional(const char *kind, const string &name, bool auth_optional, const string &require_scope) {
+	if (auth_optional && !require_scope.empty()) {
+		throw InvalidInputException("%s \"%s\": SCOPE asks for a credential, so sign-in cannot be OPTIONAL", kind,
+		                            name);
+	}
+}
+
 //! Called with routes_mutex held. No route becomes visible on failure.
 void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes,
                                       bool or_replace) {
 	for (const auto &route : new_routes) {
+		if (route.require_auth.empty() && !route.require_scope.empty()) {
+			throw InvalidInputException("Route \"%s\": SCOPE needs REQUIRE <auth>, or a group that has one",
+			                            route.name);
+		}
+		CheckOptional("Route", route.name, route.auth_optional, route.require_scope);
 		auto existing = proposed.end();
 		for (auto it = proposed.begin(); it != proposed.end(); ++it) {
 			if (it->name == route.name) {
@@ -178,6 +191,7 @@ void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vect
 	PublishRoutes();
 	for (const auto &route : new_routes) {
 		ClearRouteRateLimit(route.name);
+		response_cache.Clear(route.name);
 	}
 }
 
@@ -188,6 +202,7 @@ bool QuackapiState::DropRoute(const string &name) {
 	}
 	PublishRoutes();
 	ClearRouteRateLimit(name);
+	response_cache.Clear(name);
 	return true;
 }
 
@@ -205,6 +220,10 @@ shared_ptr<const vector<QuackapiRoute>> QuackapiState::LiveRoutes() {
 }
 
 void QuackapiState::AddStream(const QuackapiStream &stream, bool or_replace) {
+	if (!stream.require_scope.empty() && stream.require_auth.empty()) {
+		throw InvalidInputException("Stream \"%s\": SCOPE needs REQUIRE <auth>", stream.name);
+	}
+	CheckOptional("Stream", stream.name, stream.auth_optional, stream.require_scope);
 	std::lock_guard<std::mutex> lock(streams_mutex);
 	auto proposed = streams;
 	PutNamed(proposed, stream, or_replace, "Stream", "STREAM");
@@ -241,6 +260,10 @@ shared_ptr<const vector<QuackapiStream>> QuackapiState::LiveStreams() {
 }
 
 void QuackapiState::AddMount(const QuackapiMount &mount, bool or_replace) {
+	if (!mount.require_scope.empty() && mount.require_auth.empty()) {
+		throw InvalidInputException("Mount \"%s\": SCOPE needs REQUIRE <auth>", mount.name);
+	}
+	CheckOptional("Mount", mount.name, mount.auth_optional, mount.require_scope);
 	std::lock_guard<std::mutex> lock(mounts_mutex);
 	for (auto &other : mounts) {
 		if (other.path == mount.path && !StringUtil::CIEquals(other.name, mount.name)) {
@@ -296,6 +319,65 @@ vector<QuackapiErrorHandler> QuackapiState::SnapshotErrorHandlers() {
 	return error_handlers;
 }
 
+void QuackapiState::AddStatic(const QuackapiStaticFolder &folder, bool or_replace) {
+	if (!folder.require_scope.empty() && folder.require_auth.empty()) {
+		throw InvalidInputException("Static folder \"%s\": SCOPE needs REQUIRE <auth>", folder.name);
+	}
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	auto folders = *live_statics;
+	PutNamed(folders, folder, or_replace, "Static folder", "STATIC");
+	for (auto &other : folders) {
+		if (other.name != folder.name && other.prefix == folder.prefix) {
+			throw InvalidInputException("Static folder \"%s\" already serves %s", other.name, other.prefix);
+		}
+	}
+	std::sort(folders.begin(), folders.end(), [](const QuackapiStaticFolder &left, const QuackapiStaticFolder &right) {
+		return left.prefix.size() > right.prefix.size();
+	});
+	closed_statics.erase(folder.name);
+	live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(folders));
+}
+
+void QuackapiState::CloseStatic(const string &name) {
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	closed_statics.insert(name);
+}
+
+bool QuackapiState::StaticIsClosed(const string &name) {
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	return closed_statics.count(name) > 0;
+}
+
+bool QuackapiState::DropStatic(const string &name) {
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	auto folders = *live_statics;
+	if (!DropNamed(folders, name)) {
+		return false;
+	}
+	live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(folders));
+	return true;
+}
+
+shared_ptr<const vector<QuackapiStaticFolder>> QuackapiState::LiveStatics() {
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	return live_statics;
+}
+
+void QuackapiState::AddHook(const QuackapiHook &hook, bool or_replace) {
+	std::lock_guard<std::mutex> lock(hooks_mutex);
+	PutNamed(hooks, hook, or_replace, "Hook", "HOOK");
+}
+
+bool QuackapiState::DropHook(const string &name) {
+	std::lock_guard<std::mutex> lock(hooks_mutex);
+	return DropNamed(hooks, name);
+}
+
+vector<QuackapiHook> QuackapiState::SnapshotHooks() {
+	std::lock_guard<std::mutex> lock(hooks_mutex);
+	return hooks;
+}
+
 void QuackapiState::AddGroup(const QuackapiGroup &group, bool or_replace) {
 	std::lock_guard<std::mutex> lock(groups_mutex);
 	PutNamed(groups, group, or_replace, "Group", "GROUP");
@@ -329,18 +411,10 @@ void QuackapiState::AddAuth(const QuackapiAuth &auth, bool or_replace) {
 			// Hashed API keys must not outlive an API_KEY scheme (OR REPLACE to JWT
 			// used to leave keys that resurrected after OR REPLACE back to API_KEY).
 			if (old_kind == QuackapiAuthKind::API_KEY && auth.kind != QuackapiAuthKind::API_KEY) {
-				api_keys.erase(std::remove_if(api_keys.begin(), api_keys.end(),
-				                              [&](const QuackapiApiKeyEntry &e) {
-					                              return StringUtil::CIEquals(e.auth_name, old_name);
-				                              }),
-				               api_keys.end());
+				api_keys.RemoveScheme(old_name);
 			} else if (old_name != auth.name) {
 				// Preserve keys across casing-only renames of the same API_KEY scheme.
-				for (auto &entry : api_keys) {
-					if (StringUtil::CIEquals(entry.auth_name, old_name)) {
-						entry.auth_name = auth.name;
-					}
-				}
+				api_keys.RenameScheme(old_name, auth.name);
 			}
 			*it = auth;
 			return;
@@ -364,11 +438,7 @@ bool QuackapiState::DropAuth(const string &name) {
 	if (found) {
 		// Drop associated API keys so hashes cannot outlive their scheme.
 		// Case-insensitive: DROP AUTH site must clear keys for CREATE AUTH Site.
-		api_keys.erase(std::remove_if(api_keys.begin(), api_keys.end(),
-		                              [&](const QuackapiApiKeyEntry &e) {
-			                              return StringUtil::CIEquals(e.auth_name, dropped_name);
-		                              }),
-		               api_keys.end());
+		api_keys.RemoveScheme(dropped_name);
 	}
 	return found;
 }
@@ -392,60 +462,21 @@ vector<QuackapiAuth> QuackapiState::SnapshotAuths() {
 	return auths;
 }
 
-string QuackapiState::AddApiKey(const string &auth_name, const string &raw_key, const string &subject) {
-	if (raw_key.empty()) {
-		throw InvalidInputException("quackapi_add_api_key: raw_key must not be empty");
-	}
-	if (subject.empty()) {
-		throw InvalidInputException("quackapi_add_api_key: subject must not be empty");
-	}
-	QuackapiApiKeyEntry entry;
-	entry.auth_name = auth_name;
-	entry.key_hash = QuackapiSha256(raw_key);
-	entry.subject = subject;
-	AddApiKeyEntry(std::move(entry));
-	return subject;
-}
-
-void QuackapiState::AddApiKeyEntry(QuackapiApiKeyEntry entry) {
-	// Validate auth scheme under the same lock as the key insert.
+void QuackapiState::AddApiKey(QuackapiApiKeyEntry &entry) {
+	// The scheme must still exist when the key goes in, or the key would outlive it.
 	std::lock_guard<std::mutex> lock(auths_mutex);
-	const QuackapiAuth *auth_ptr = nullptr;
 	for (auto &auth : auths) {
-		if (StringUtil::CIEquals(auth.name, entry.auth_name)) {
-			auth_ptr = &auth;
-			break;
+		if (!StringUtil::CIEquals(auth.name, entry.auth_name)) {
+			continue;
 		}
-	}
-	if (!auth_ptr) {
-		throw InvalidInputException("Auth \"%s\" does not exist", entry.auth_name);
-	}
-	if (auth_ptr->kind != QuackapiAuthKind::API_KEY) {
-		throw InvalidInputException("Auth \"%s\" is not an API_KEY scheme", entry.auth_name);
-	}
-	// Store the canonical scheme name from the registry (not the caller's casing).
-	entry.auth_name = auth_ptr->name;
-	// Replace existing key with the same hash (same raw key re-added).
-	for (auto &existing : api_keys) {
-		if (StringUtil::CIEquals(existing.auth_name, entry.auth_name) &&
-		    QuackapiConstantTimeEquals(existing.key_hash, entry.key_hash)) {
-			existing.subject = entry.subject;
-			existing.auth_name = entry.auth_name;
-			return;
+		if (auth.kind != QuackapiAuthKind::API_KEY) {
+			throw InvalidInputException("Auth \"%s\" is not an API_KEY scheme", entry.auth_name);
 		}
+		entry.auth_name = auth.name;
+		api_keys.Add(entry);
+		return;
 	}
-	api_keys.push_back(std::move(entry));
-}
-
-vector<QuackapiApiKeyEntry> QuackapiState::SnapshotApiKeys(const string &auth_name) {
-	std::lock_guard<std::mutex> lock(auths_mutex);
-	vector<QuackapiApiKeyEntry> result;
-	for (auto &entry : api_keys) {
-		if (StringUtil::CIEquals(entry.auth_name, auth_name)) {
-			result.push_back(entry);
-		}
-	}
-	return result;
+	throw InvalidInputException("Auth \"%s\" does not exist", entry.auth_name);
 }
 
 void QuackapiState::AddQueue(const QuackapiQueue &queue, bool or_replace) {
@@ -495,7 +526,18 @@ void QuackapiState::RetireServer(unique_ptr<QuackapiHttpServer> server) {
 	    [](unique_ptr<QuackapiHttpServer> srv, std::shared_ptr<std::promise<void>> completion) {
 		    // A route may stop its own listener before writing its response.
 		    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		    srv->Drain();
+		    const auto host = srv->Host();
+		    const auto port = srv->Port();
+		    auto weak_db = srv->Database();
 		    srv.reset();
+		    // Gone when the whole database is closing, which nothing could still run SQL in.
+		    auto db = weak_db.lock();
+		    if (db) {
+			    QuackapiRunStopHooks(*db, host, port);
+		    }
+		    // Whoever waits for this may close the database next, and expects to hold the last reference.
+		    db.reset();
 		    completion->set_value();
 	    },
 	    std::move(server), std::move(completed))
@@ -595,10 +637,10 @@ void QuackapiState::ForEachServer(const std::function<void(QuackapiHttpServer &)
 	}
 }
 
-vector<QuackapiRequestRecord> QuackapiState::SnapshotRequests(int port) {
+vector<QuackapiRequestRecord> QuackapiState::SnapshotRequests(int port, int64_t after) {
 	std::lock_guard<std::mutex> lock(servers_mutex);
 	auto server = SelectServer(servers, port, "quackapi_requests");
-	return server ? server->SnapshotRequests() : vector<QuackapiRequestRecord>();
+	return server ? server->SnapshotRequests(after) : vector<QuackapiRequestRecord>();
 }
 
 vector<QuackapiTelemetryStatus> QuackapiState::SnapshotTelemetryStatus(int port) {

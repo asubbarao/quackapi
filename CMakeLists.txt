@@ -34,6 +34,8 @@ set(EXTENSION_SOURCES
     src/quackapi_extension.cpp
     src/quackapi_answer.cpp
     src/quackapi_registry.cpp
+    src/quackapi_admin.cpp
+    src/quackapi_admin_page.cpp
     src/quackapi_saved.cpp
     src/quackapi_server.cpp
     src/quackapi_connection_pool.cpp
@@ -45,17 +47,25 @@ set(EXTENSION_SOURCES
     src/quackapi_ddl.cpp
     src/quackapi_edge.cpp
     src/quackapi_returns.cpp
+    src/quackapi_api_keys.cpp
+    src/quackapi_dependencies.cpp
     src/quackapi_auth.cpp
     src/quackapi_jwt.cpp
     src/quackapi_login.cpp
+    src/quackapi_tenant.cpp
     src/quackapi_clause.cpp
+    src/quackapi_hook.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_limits.cpp
     src/quackapi_live.cpp
     src/quackapi_live_functions.cpp
+    src/quackapi_metrics.cpp
+    src/quackapi_telemetry_functions.cpp
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
     src/quackapi_table_routes.cpp
+    src/quackapi_telemetry.cpp
+    src/quackapi_trace.cpp
     src/quackapi_openapi.cpp
     src/quackapi_param.cpp
     src/quackapi_password.cpp
@@ -66,14 +76,23 @@ set(EXTENSION_SOURCES
     src/quackapi_mcp.cpp
     src/quackapi_mount.cpp
     src/quackapi_queue.cpp
+    src/quackapi_recording.cpp
+    src/quackapi_replay.cpp
     src/quackapi_policy.cpp
+    src/quackapi_problem.cpp
     src/quackapi_postgres_call.cpp
+    src/quackapi_paginate.cpp
+    src/quackapi_static.cpp
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp
+    src/quackapi_body_error.cpp
     src/quackapi_write_conflict.cpp
+    src/quackapi_response_cache.cpp
     src/quackapi_row_stream.cpp
     src/quackapi_row_writer.cpp
+    src/quackapi_arrow.cpp
+    src/quackapi_arrow_codecs.cpp
     ${NANOARROW_SOURCES}
     third_party/p256-m/p256-m.c)
 
@@ -109,13 +128,14 @@ target_compile_definitions(${EXTENSION_NAME}
 target_compile_definitions(${LOADABLE_EXTENSION_NAME}
                            PRIVATE NANOARROW_NAMESPACE=QuackapiNanoarrow)
 
-# nanoarrow 0.9.0's bundled flatcc pendian.h maps bswap32/64 to TinyCC's
+# nanoarrow's bundled flatcc pendian.h maps bswap32/64 to TinyCC's
 # tcc_bswap32/64 under GCC, which nothing defines; libduckdb.so then fails to
 # link on Linux. Its #ifndef guards take these compiler builtins instead.
 set_source_files_properties(
   ${NANOARROW_SOURCES}
-  PROPERTIES COMPILE_DEFINITIONS
-             "bswap32=__builtin_bswap32;bswap64=__builtin_bswap64")
+  PROPERTIES
+    COMPILE_DEFINITIONS
+    "bswap32=__builtin_bswap32;bswap64=__builtin_bswap64;QUACKAPI_ARROW_CODECS")
 
 # The vendored httplib default backlog is 5. That drops loopback connections
 # when the outbound pool fans out to its 32-client cap before the server can

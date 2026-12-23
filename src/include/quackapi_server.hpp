@@ -8,17 +8,22 @@
 #include <utility>
 #include <vector>
 
+#include "quackapi_admin.hpp"
+#include "quackapi_static.hpp"
 #include "quackapi_live.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
 #include "quackapi_edge.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_stages.hpp"
 #include "quackapi_openapi.hpp"
+#include "quackapi_saved.hpp"
 #include "quackapi_util.hpp"
 
 namespace quackapi_httplib {
@@ -37,6 +42,7 @@ class ClientContext;
 class Connection;
 class DatabaseInstance;
 class QuackapiQueryDeadline;
+struct QuackapiReplayedRequest;
 class Value;
 struct QuackapiAuthResult;
 struct QuackapiStream;
@@ -73,6 +79,17 @@ enum class QuackapiLogLevel : uint8_t {
 //! Response compression policy. AUTO negotiates zstd/gzip from Accept-Encoding.
 enum class QuackapiCompressionMode : uint8_t { OFF = 0, GZIP = 1, ZSTD = 2, AUTO = 3 };
 
+//! Where finished requests go as OpenTelemetry traces, and how many.
+struct QuackapiTraceOptions {
+	//! The collector's trace URL. Empty (default): traces are recorded and not sent.
+	string endpoint;
+	//! Extra request headers, such as the collector's credentials.
+	unordered_map<string, string> headers;
+	string service_name = "quackapi";
+	//! The share of traces that start here to export. A caller's trace follows the caller's choice.
+	double sample_rate = 1;
+};
+
 //! Serve options (static files, CORS, batteries-included server defaults,
 //! response compression). Defaults are correct-by-default for a server
 //! process: logging on, health routes on, throughput-oriented DuckDB SETs
@@ -82,6 +99,8 @@ enum class QuackapiCompressionMode : uint8_t { OFF = 0, GZIP = 1, ZSTD = 2, AUTO
 struct QuackapiServeOptions {
 	//! Set only for quackapi_request, whose handler runs inside the caller's query.
 	QuackapiNesting nesting;
+	//! Set only for a request that quackapi_replay() sends.
+	QuackapiReplayedRequest *replay = nullptr;
 	string static_dir;
 	//! Empty = CORS disabled. "*" = reflect any Origin (or * when no Origin).
 	//! Otherwise a comma-separated allow-list of origins.
@@ -121,6 +140,7 @@ struct QuackapiServeOptions {
 	//! Number of completed TCP requests retained for quackapi_requests().
 	//! Zero disables the ring and its allocation.
 	int64_t request_ring = 10000;
+	QuackapiTraceOptions trace;
 
 	// --- Batteries: health routes (ON by default) ---
 	//! Auto-register GET /health + GET /healthz. Default true.
@@ -140,6 +160,8 @@ struct QuackapiServeOptions {
 	int32_t read_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
 	//! Socket write timeout seconds. Default 30.
 	int32_t write_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
+	//! How long a stopping server waits for running requests before it cancels them. Below 0: until they are done.
+	int32_t drain_timeout_sec = -1;
 	//! Query deadline is distinct from socket I/O timeouts. Always finite.
 	int64_t query_timeout_ms = 30000;
 	int64_t max_response_bytes = 16 * 1024 * 1024;
@@ -149,6 +171,8 @@ struct QuackapiServeOptions {
 	bool reuse_port = false;
 	//! Addresses whose X-Forwarded-For header names the client (trusted_proxies). Empty: believe no one.
 	std::vector<std::string> trusted_proxies;
+	//! Who the admin page lets in (admin_auth, admin_claim). Without admin_auth there is no page.
+	QuackapiAdminOptions admin;
 
 	// --- Batteries: DuckDB SETs applied at serve (overridable) ---
 	//! Empty = leave DuckDB memory_limit alone. Else SET memory_limit to it.
@@ -199,8 +223,8 @@ struct QuackapiRequestRecord {
 	string route_path;
 	int status;
 	double duration_ms;
-	double sql_prepare_ms = -1;
-	double sql_execute_ms = -1;
+	QuackapiStageTimes stages;
+	QuackapiExecutionPath execution_path = QuackapiExecutionPath::NONE;
 	int64_t rows_out = -1;
 	int64_t bytes_in;
 	int64_t bytes_out;
@@ -217,6 +241,8 @@ struct QuackapiRequestRecord {
 	unordered_map<string, string> headers;
 	bool query_logged = false;
 	string query;
+	//! When it entered the ring, in microseconds since 1970, and later than the one before it.
+	int64_t seq = 0;
 };
 
 struct QuackapiTelemetryStatus {
@@ -239,10 +265,6 @@ public:
 	virtual QuackapiTelemetryStatus Status() const = 0;
 };
 
-//! Convert the opt-in request fields to the access-log MAP/VARCHAR values.
-Value QuackapiRequestHeadersValue(const QuackapiRequestRecord &entry);
-Value QuackapiRequestQueryValue(const QuackapiRequestRecord &entry);
-
 //! Fixed storage keeps request recording bounded while the mutex makes snapshots
 //! safe without holding the request path behind a reader's work.
 class QuackapiRequestRing {
@@ -256,6 +278,9 @@ public:
 		if (records.empty()) {
 			return;
 		}
+		// A clock, not a counter, so that a reader's place outlives the server and the process.
+		last_seq = MaxValue(last_seq + 1, Timestamp::GetCurrentTimestamp().value);
+		record.seq = last_seq;
 		std::swap(records[head], record);
 		head = (head + 1) % records.size();
 		if (count < records.size()) {
@@ -263,16 +288,18 @@ public:
 		}
 	}
 
-	std::vector<QuackapiRequestRecord> Snapshot() const {
+	//! The requests with a `seq` above `after`, oldest first.
+	std::vector<QuackapiRequestRecord> Snapshot(int64_t after = 0) const {
 		std::lock_guard<std::mutex> lock(mutex);
 		std::vector<QuackapiRequestRecord> result;
-		result.reserve(count);
-		if (records.empty()) {
-			return result;
+		const auto size = records.size();
+		size_t newer = 0;
+		while (newer < count && records[(head + size - newer - 1) % size].seq > after) {
+			newer++;
 		}
-		const auto first = count == records.size() ? head : 0;
-		for (size_t i = 0; i < count; i++) {
-			result.push_back(records[(first + i) % records.size()]);
+		result.reserve(newer);
+		for (size_t i = newer; i > 0; i--) {
+			result.push_back(records[(head + size - i) % size]);
 		}
 		return result;
 	}
@@ -282,6 +309,7 @@ private:
 	mutable std::mutex mutex;
 	size_t head = 0;
 	size_t count = 0;
+	int64_t last_seq = 0;
 };
 
 //! How loaded one server is, as quackapi_servers() lists it. -1 where the platform's pool cannot tell.
@@ -297,6 +325,8 @@ struct QuackapiServerLoad {
 	int64_t rejected_connections = -1;
 	//! Open SSE streams, WebSocket sessions and streamed answers.
 	int64_t streaming_sessions = 0;
+	//! Microseconds since 1970.
+	int64_t started_at_micros = 0;
 };
 
 //! Parse log_level named param / setting. Accepts silent|error|warn|info|debug
@@ -334,6 +364,8 @@ public:
 	//! worker thread (httplib's listen teardown joins all workers).
 	//! Mirrors QuackServer::Close.
 	void Close();
+	//! Gives running requests the drain time to finish, then cancels their queries. Call after StopAccepting.
+	void Drain();
 	//! Same handler path as the TCP server — for quackapi_request() tests.
 	void Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 
@@ -343,11 +375,14 @@ public:
 	int Port() const {
 		return port;
 	}
+	weak_ptr<DatabaseInstance> Database() const {
+		return db_ptr;
+	}
 	const QuackapiServeOptions &Options() const {
 		return options;
 	}
 	//! Copy the retained records oldest-first while holding only the ring lock.
-	std::vector<QuackapiRequestRecord> SnapshotRequests() const;
+	std::vector<QuackapiRequestRecord> SnapshotRequests(int64_t after = 0) const;
 	//! Requests in progress and per-route counters.
 	QuackapiLive &Live() {
 		return live;
@@ -373,8 +408,12 @@ private:
 	bool CollectRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool PrepareRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool BindRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	bool AnswerFromCache(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	void ServeStaticFolder(struct QuackapiRequestRun &run);
 	bool ExecuteRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	void StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	void SendInPieces(struct QuackapiRequestRun &run, shared_ptr<class QuackapiBodySource> source,
+	                  shared_ptr<void> place, string first, bool more);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
 	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
@@ -383,6 +422,8 @@ private:
 	bool RejectWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	//! After the upgrade: run the stream's SELECT and send each row as a text frame.
 	void HandleWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::ws::WebSocket &ws);
+	//! Rewrites an error body when the server answers with problem details.
+	void ApplyErrorFormat(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	const string &Origins(const string &route_cors) const {
 		return route_cors.empty() ? cors_origins : route_cors;
 	}
@@ -393,8 +434,8 @@ private:
 	                                const quackapi_httplib::Request &req, const case_insensitive_map_t<string> &headers,
 	                                const string &route_cors = string(), bool optional = false) const;
 	void ServeMount(QuackapiRequestRun &run, const QuackapiMount &mount);
-	void AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res, const string &request_id,
-	                   const string &route_name) const;
+	bool AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res, const string &request_id,
+	                   const string &route_name, const string &tenant) const;
 	bool OpenStream(DatabaseInstance &db, const QuackapiStream &stream, const quackapi_httplib::Request &req,
 	                const string &request_id, QuackapiStreamAccess &access, quackapi_httplib::Response &res) const;
 	void CloseStream(DatabaseInstance &db, QuackapiStreamAccess &access, int status) const;
@@ -414,7 +455,10 @@ private:
 	int port;
 	string cors_origins;
 	QuackapiServeOptions options;
+	//! The folder of static_dir. Its directory is empty without one.
+	QuackapiStaticFolder static_root;
 	std::chrono::steady_clock::time_point started_at;
+	const int64_t started_at_micros = Timestamp::GetCurrentTimestamp().value;
 	QuackapiCompressionMode compression = QuackapiCompressionMode::AUTO;
 	idx_t compression_min_bytes = 1024;
 	unique_ptr<quackapi_httplib::Server> server;
@@ -424,8 +468,22 @@ private:
 	idx_t stream_limit = 1;
 	unique_ptr<QuackapiRequestRing> request_ring;
 	QuackapiLive live;
+	//! The access log. Obeys access_log and log_level.
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;
+	unique_ptr<QuackapiTelemetrySink> trace_sink;
+	unique_ptr<QuackapiUsageSaver> usage_saver;
 };
+
+struct QuackapiRoute;
+
+//! How a route's handler runs, and why. No path: it cannot run, and the reason says so.
+struct QuackapiHandlerPath {
+	QuackapiExecutionPath path = QuackapiExecutionPath::NONE;
+	string reason;
+};
+
+//! Plans the handler as a request would, with sample values, and runs nothing.
+QuackapiHandlerPath QuackapiDescribeHandler(DatabaseInstance &db, const QuackapiRoute &route);
 
 //! In-process HTTP-shape invoke (no TCP). Builds a Request, runs Dispatch, returns
 //! status + body + response headers. path may include ?query.
@@ -437,6 +495,10 @@ void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const 
                               const unordered_map<string, string> *req_headers = nullptr,
                               unordered_map<string, string> *headers_out = nullptr,
                               const QuackapiServeOptions *request_options = nullptr);
+
+//! Sends the recorded request in options.replay through the same handler path, signed in as it was.
+void QuackapiSendRecorded(DatabaseInstance &db, const QuackapiServeOptions &options, int &status, string &answer_type,
+                          string &answer, string &location);
 
 //! What an exec route (`AS $sql`) with default STATUS/FORMAT/ENVELOPE answers for one SQL text.
 struct QuackapiExecResponse {

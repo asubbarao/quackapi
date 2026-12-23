@@ -25,7 +25,7 @@ mount can be written in anything that speaks HTTP.
 
 ```sql
 CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
-  [REQUIRE <auth> [OPTIONAL]] [CORS '<origins>' | CORS 'none'];
+  [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>' | CORS 'none'];
 
 DROP MOUNT <name>;
 FROM quackapi_mounts();
@@ -36,9 +36,11 @@ FROM quackapi_mounts();
 - A route or stream of yours always wins. A mount gets what none of them answers, also another method of the same path.
   When several mounts fit, the longest path wins. `/health`, `/docs` and the other
   [built-in addresses](../reference/functions.md#built-in-http-paths-not-functions) stay quackapi's.
+- Next to a [folder of files](static-files.md), the longer path wins too. On the same path, the folder answers for the
+  files it has and the mount gets the rest.
 - Requests and answers pass through unchanged and piece by piece, so uploads, downloads and event streams work.
   WebSockets do not.
-- `REQUIRE` checks the sign-in here. The app then finds who it is in `X-Auth-Subject`, and can trust that header if only
+- `REQUIRE` checks the sign-in here, and the [scopes, quotas and usage](api-keys.md) of an API key. The app then finds who it is in `X-Auth-Subject`, and can trust that header if only
   quackapi can reach it, because one that a client sends is removed.
 - The app also gets `X-Request-ID`, `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and
   `X-Forwarded-Prefix`. Start uvicorn with `--proxy-headers`, which it needs behind any proxy.

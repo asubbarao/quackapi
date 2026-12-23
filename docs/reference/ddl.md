@@ -11,12 +11,14 @@ Drop forms exist for each noun unless noted.
 ```sql
 CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
   [STATUS <n>]
-  [REQUIRE <auth> [OPTIONAL]]
+  [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …']
   [CORS '<origins>'|'*'|'none']
   [RETURNS (<column> <type>, …)]
   [RATE LIMIT <n> PER <seconds> [BY ip|token|key]]
   [FORMAT json|ndjson|csv|parquet|arrow|binary|sse]
   [ENVELOPE array|object]
+  [CACHE [TTL <seconds>|'30s'|'5m']]
+  [PAGINATE BY <column> [ASC|DESC] [, …] [LIMIT <n> [MAX <m>]]]
   [EMPTY STATUS <n> [BODY '<json>']]
   [TIMEOUT <n>|'30s'|'5m'|'1h']
   [GROUP <group> | IN GROUP <group>]
@@ -42,12 +44,15 @@ DROP ROUTE <name>;
 | **pattern** | Quoted. Must start with `/` unless the route is in a GROUP (relative join allowed). Captures: `:id` or `{id}` → `$id`, and `{rest:path}` at the end for the rest of the path. The most specific pattern wins |
 | **STATUS** | Integer 100–599. Default 200 |
 | **REQUIRE** | Auth scheme name (checked at request time). `OPTIONAL` also [lets visitors in who have not signed in](../guide/auth.md#signing-in-is-optional) |
+| **SCOPE** | What the key or token must be allowed to do, separated by spaces; it needs all of them, or the answer is 403. See [scopes](../guide/api-keys.md#scopes) |
 | **CORS** | Sites whose pages may read this route, instead of the [group's or server's list](../guide/running-a-server.md#which-sites-and-hosts-may-use-it) |
 | **RETURNS** | The [columns of the answer](../guide/response-formats.md#promise-the-columns-of-an-answer), checked when the route is created and on each request |
 | **RATE LIMIT** | Fixed-window limit; `BY ip` is the default, and `BY token` / `BY key` use the authenticated subject or credential digest. Exceeding the limit returns `429` with `Retry-After`. |
 | **FORMAT** | Response body for row data: `json` (default, array of objects), `ndjson` (`application/x-ndjson`), `csv` (`text/csv`), `parquet` (`application/vnd.apache.parquet` file bytes, magic `PAR1`), `arrow` (Arrow IPC stream using the vendored nanoarrow encoder, `application/vnd.apache.arrow.stream`, magic `0xFFFFFFFF`). Explicit `ndjson`/`csv`/`parquet`/`arrow` win over `Accept`; default/`json` allows Accept negotiation (`application/x-ndjson`, `application/jsonl`, `text/csv`, `application/vnd.apache.parquet`, `application/parquet`, `application/vnd.apache.arrow.stream`, `application/vnd.apache.arrow.file`). `sse` sends [server-sent events](../guide/stream.md#events-from-a-route). `binary` sends one row’s `body` BLOB unchanged, with optional `content_type` (default `application/octet-stream`). It requires exactly one row and rejects invalid content types. Column modes `html`/`text` apply to other formats. |
 | **ENVELOPE** | JSON shape for `FORMAT json`: `array` (default, `[{…}]`) or `object` (exactly one row → `{…}`; 0 rows → `null` unless `EMPTY STATUS`; >1 rows → 500). Only valid with `FORMAT json`. OpenAPI advertises `type: object` when set. |
 | **EMPTY STATUS** | When the handler returns **0 rows**, respond with this HTTP status instead of success `STATUS` + `[]`/`null`. Optional `BODY '<json>'` (default `{"detail":"Not Found"}`). Works with array or object envelope. Listed in OpenAPI responses. |
+| **CACHE** | Keep the answer in memory until its data changes, or for the `TTL`. GET and HEAD. See [cached answers](../guide/cache.md) |
+| **PAGINATE** | One page at a time, with a `Link` header to the next. GET. See [pages](../guide/pagination.md) |
 | **TIMEOUT** / **WITH (timeout_sec)** | Per-request httplib socket read/write deadline in seconds (also `'30s'` / `'5m'` / `'1h'`, max 24h). Default omit/`0` = serve defaults (`quackapi_serve` `read_timeout_sec`/`write_timeout_sec`, usually 30). When set, the matched request extends `SocketStream` select timeouts and `SO_RCVTIMEO`/`SO_SNDTIMEO` on that connection through handler + response write. Synonyms: `TIMEOUT 180` or `WITH (timeout_sec := 180)`. |
 | **GROUP / IN GROUP** | Join group prefix + inherit auth/tags |
 | **MCP TOOL** | Offer the route to AI assistants at `POST /mcp`. The description is required. See [routes as tools](../guide/mcp-tools.md) |
@@ -55,7 +60,7 @@ DROP ROUTE <name>;
 | **BODY TYPE** | Quoted DuckDB `json_transform` structure; native typed body validation; may appear before or after PARAM |
 | **PARAM** | Zero or more. Any DuckDB type, also `DECIMAL(10,2)`, an `ENUM` by name, `VARCHAR[]` (repeated query or form values) and `STRUCT(…)` (JSON bodies). `PATTERN` is an RE2 regular expression. JSON body VARIANT values preserve their JSON value kinds; text-wire values remain strings. Native default literal types are retained. Numeric/length constraints require matching value kinds. |
 | **SUMMARY**, **DESCRIPTION**, **TAGS**, **DEPRECATED** | Shown in [the API description](../guide/openapi.md#describe-a-route) |
-| **WITH (stream)** | `stream := true` sends `FORMAT csv` or `ndjson` [while the query runs](../guide/response-formats.md#large-csv-and-ndjson-answers-sent-as-they-are-made), at any size |
+| **WITH (stream)** | `stream := true` sends `FORMAT json`, `csv`, `ndjson` or `arrow` [while the query runs](../guide/response-formats.md#large-answers-sent-as-they-are-made), at any size |
 | **PARAM … UPLOAD** | One [uploaded file](../guide/request-bodies.md#several-files-their-names-and-types), or with `UPLOAD[]` any number, as `STRUCT(filename, content_type, size, content)` |
 | **HIDDEN**, **OPENAPI** | Leave the route out of the API description, or [add JSON to it](../guide/openapi.md#describe-a-route) |
 | **WITH (extra)** | `'forbid'` answers 422 to query values and body fields that the route does not use |
@@ -111,6 +116,7 @@ CREATE [OR REPLACE] AUTH <name> AS BASIC ( SELECT <hash> [, <claim>, …] FROM �
 CREATE [OR REPLACE] AUTH <name> AS JWT (
   SECRET '<secret>' [, ALGORITHM HS256]
   [, ISSUER '<iss>'] [, AUDIENCE '<aud>'] [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>]
+  [, TENANT_CLAIM '<claim>']
   [, TOKEN_URL '<path>']
 );
 
@@ -118,7 +124,7 @@ CREATE [OR REPLACE] AUTH <name> AS JWT (
 CREATE [OR REPLACE] AUTH <name> AS JWT (
   JWKS '<https address>', ALGORITHM RS256 | ES256, ISSUER '<iss>', AUDIENCE '<aud>'
   [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>] [, REFRESH <seconds>]
-  [, SCOPE '<scopes>']
+  [, SCOPE '<scopes>'] [, TENANT_CLAIM '<claim>']
 );
 
 DROP AUTH <name>;
@@ -126,7 +132,7 @@ DROP AUTH <name>;
 
 | Kind | Default header | Notes |
 |------|----------------|-------|
-| `API_KEY` | `X-API-Key` | Keys added via `quackapi_add_api_key` (SHA-256 stored) |
+| `API_KEY` | `X-API-Key` | Keys from `quackapi_create_api_key` (only the SHA-256 is stored). See [API keys](../guide/api-keys.md) |
 | `BASIC` | `Authorization` (Basic) | The query's first column is a hash from `quackapi_hash_password`; the others are claims |
 | `JWT` with `SECRET` | `Authorization` (Bearer) | HS256. `quackapi_sign_token` signs for it |
 | `JWT` with `JWKS` | `Authorization` (Bearer) | RS256 or ES256, one per scheme. Keys are fetched from the address and cached |
@@ -136,6 +142,7 @@ DROP AUTH <name>;
 | `ISSUER`, `AUDIENCE` | `iss` must equal the first, `aud` must be or contain the second. Required with `JWKS` |
 | `AUDIENCE_CLAIM` | Check this claim in place of `aud` (Cognito access tokens: `client_id`) |
 | `COOKIE` | Read the token from this cookie when there is no bearer token. Writes and WebSockets then need a known `Origin` |
+| `TENANT_CLAIM` | Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
 | `LEEWAY` | Clock difference allowed on `exp` and `nbf`, 0 to 300 seconds, default 0 |
 | `TOKEN_URL` | Your route that gives out tokens, for [the Authorize button of `/docs`](../guide/auth.md#the-authorize-button-of-docs) |
 | `REFRESH` | Fetch the keys again after this many seconds, 1 to 86400, default 600 |
@@ -174,6 +181,7 @@ CREATE [OR REPLACE] [API] GROUP <name>
   WITH (
     prefix='/absolute/path'
     [, auth=<auth-name> | require=<auth-name>]
+    [, scope='<scope> …']
     [, tags='csv,tags']
   );
 
@@ -181,7 +189,7 @@ CREATE [OR REPLACE] [API] GROUP <name>
 CREATE [OR REPLACE] API GROUP <name>
   PREFIX '/p'
   [TAGS 't']
-  [REQUIRE <auth>];
+  [REQUIRE <auth>] [SCOPE '<scope> …'];
 
 DROP [API] GROUP <name>;
 ```
@@ -204,7 +212,7 @@ CREATE [OR REPLACE] API FOR TABLE <table>
   [AT '<base_path>']
   [KEY '<column>']
   [WRITABLE [(CREATE | REPLACE | UPDATE | DELETE [, ...])]]
-  [REQUIRE <auth>]
+  [REQUIRE <auth>] [SCOPE '<scope> …'] [READ SCOPE '<scope> …'] [WRITE SCOPE '<scope> …']
   [[IN] GROUP <group>];
 
 DROP API FOR TABLE <table>;
@@ -217,6 +225,7 @@ DROP API FOR TABLE <table>;
 | `KEY` | `'id'` | Bare identifier → path param |
 | `WRITABLE` | read-only | Needs a table, and a `KEY` that is the primary key or has its own unique index. Without a list, all four |
 | `REQUIRE` | the group's auth, or none | An existing `CREATE AUTH`; protects every generated route |
+| `SCOPE`, `READ SCOPE`, `WRITE SCOPE` | none | Scopes for every route, for the list and get routes, and for the routes that write |
 | `GROUP` | none | An existing `CREATE GROUP`; adds its prefix, auth and tags |
 
 The clauses after the table may come in any order.
@@ -286,7 +295,7 @@ Named path mounts independent of the built-in `/graphql` allowlist. See [graphql
 CREATE [OR REPLACE] GRAPHQL ROUTE <name>
   POST '<path>'
   FROM <table> [, <table> ...]
-  [REQUIRE <auth>]
+  [REQUIRE <auth>] [SCOPE '<scope> …']
   [LIMIT <n>];
 
 DROP GRAPHQL ROUTE <name>;
@@ -297,13 +306,14 @@ DROP GRAPHQL ROUTE <name>;
 | **path** | Absolute; not reserved (`/graphql`, `/graphql/schema`); unique among GraphQL routes |
 | **FROM** | Required; tables must exist in `main` |
 | **REQUIRE** | Optional; auth scheme must already exist |
+| **SCOPE** | Optional; [scopes](../guide/api-keys.md#scopes) that the key or token needs |
 | **LIMIT** | Optional 1..100000 (default 100) |
 
 Inspect:
 
 ```sql
 SELECT * FROM quackapi_graphql_routes();
--- name, method, path, tables, require_auth, limit
+-- name, method, path, tables, require_auth, limit, require_scope
 ```
 
 HTTP: `POST <path>` (query body) and `GET <path>/schema`.
@@ -339,7 +349,7 @@ CREATE QUEUE emails WITH (max_attempts=5, visibility_timeout='30s');
 
 ```sql
 CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
-  [REQUIRE <auth> [OPTIONAL]] [CORS '<origins>'] [GROUP <group> | IN GROUP <group>]
+  [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>'] [GROUP <group> | IN GROUP <group>]
   [WITH (interval='1s'|2|'250ms')]
   AS <select>;
 
@@ -352,6 +362,7 @@ DROP STREAM <name>;
 | Path | Must start with `/` |
 | interval | Polling period for long-lived streams |
 | REQUIRE | Auth scheme checked before the stream opens; without it (or a group's) the stream is public |
+| SCOPE | [Scopes](../guide/api-keys.md#scopes) that the key or token needs |
 | GROUP | Join the group's prefix, auth and middleware |
 | `$message` (WS) | A WS SELECT that uses it runs once per client message; without it the rows are pushed |
 
@@ -456,7 +467,7 @@ of the failed request. See [your own error pages](../guide/headers-cookies-redir
 
 ```sql
 CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
-  [REQUIRE <auth> [OPTIONAL]] [CORS '<origins>'];
+  [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>'];
 
 DROP MOUNT <name>;
 ```
@@ -466,11 +477,39 @@ Sends requests that no route or stream here answers to another server. See
 
 ---
 
+## 13. CREATE STATIC
+
+```sql
+CREATE [OR REPLACE] STATIC <name> '<path>' FROM '<folder>'
+  [REQUIRE <auth>] [SCOPE '<scopes>']
+  [GROUP <group>]
+  [WITH (fallback = true, download = true, max_age = '1h')];
+
+DROP STATIC <name>;
+```
+
+Serves the files of a folder. See [static files](../guide/static-files.md).
+
+---
+
+## 14. CREATE HOOK
+
+```sql
+CREATE [OR REPLACE] HOOK <name> ON START|ON STOP
+  AS <one statement>;
+
+DROP HOOK <name>;
+```
+
+Runs SQL when a server starts or stops, with `$host`, `$port` and `$url`. See [hooks](../guide/hooks.md).
+
+---
+
 ## Lifecycle reminder
 
 | Object | Survives process restart? |
 |--------|---------------------------|
-| Routes, auth, groups, queues (options), streams, policies, middleware, error handlers, mounts, GraphQL | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
+| Routes, auth, groups, queues (options), streams, policies, middleware, error handlers, mounts, GraphQL, static folders, hooks | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
 | `quackapi_jobs` rows | **Yes** — normal table in your `.db` file |
 | Table data | **Yes** |
 
@@ -508,3 +547,14 @@ FROM quackapi_request('PUT', '/raw/a90a10503fbfc95789ff38a1bb5039cb71869ab9c0eb1
 ```
 
 Middleware on a `BODY BLOB` route also sees `$body` as the exact BLOB.
+
+### Arrow request bodies
+
+`BODY ARROW [(<name> <type>, ...)]` declares an Arrow IPC stream or file as the input of a POST, PUT or PATCH route.
+Inside the handler, `quackapi_body()` is a table with its rows, which can be read more than once. The request must have
+one of the Arrow media types that `Accept` takes (415 otherwise). Data that is not valid Arrow answers 422, and so do
+declared columns that are missing and values that do not convert to the declared type. A file must start with its schema, as pyarrow, pandas and Polars
+write it; the JavaScript library puts it only at the end, so send a stream from there. A client's extension types count
+only where DuckDB can trust them (`arrow.uuid`, `arrow.bool8`, `geoarrow.wkb`, `HUGEINT` and `UHUGEINT`); others arrive
+as the type they are stored in. Middleware sees `$body` as the exact BLOB. See
+[the guide](../guide/request-bodies.md#arrow-many-rows-at-once) for an example with pyarrow.

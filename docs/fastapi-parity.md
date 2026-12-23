@@ -116,7 +116,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `Query(pattern=…)`, `list[str] = Query()`, `date`, `Decimal`, `Enum` | `PATTERN '…'`, `PARAM tag VARCHAR[]`, any DuckDB type |
 | `{name:path}` | `{name:path}` |
 | `Response(status_code=…, headers=…)` | columns `response_status` and `response_headers` |
-| `StreamingResponse` for an export | [`WITH (stream := true)`](guide/response-formats.md#large-csv-and-ndjson-answers-sent-as-they-are-made) |
+| `StreamingResponse` for an export | [`WITH (stream := true)`](guide/response-formats.md#large-answers-sent-as-they-are-made) |
 | `summary=`, `description=`, `tags=`, `deprecated=` | `SUMMARY`, `DESCRIPTION`, `TAGS`, `DEPRECATED` |
 | passlib or pwdlib | [`quackapi_hash_password`, `quackapi_verify_password`](guide/auth.md#passwords) |
 | Returning one object | `ENVELOPE object` |
@@ -130,6 +130,8 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `HTTPBasic` | [`AS BASIC (SELECT …)`](guide/auth.md#user-name-and-password-http-basic) |
 | `OAuth2PasswordBearer(tokenUrl=…)` | [`TOKEN_URL '/token'`](guide/auth.md#the-authorize-button-of-docs) |
 | `auto_error=False` | `REQUIRE … OPTIONAL` |
+| `Security(…, scopes=[…])` | [`REQUIRE … SCOPE '…'`](guide/api-keys.md#scopes) |
+| An API key table with expiry, quotas and usage (your own code) | [built in](guide/api-keys.md) |
 | `APIRouter(prefix=…, dependencies=…)` | `CREATE GROUP v1 WITH (prefix=…, auth=…)` |
 | `@app.middleware("http")` | [`CREATE MIDDLEWARE`](MIDDLEWARE.md) |
 | `CORSMiddleware` | `cors_origins := '…'` in `quackapi_serve`, and `CORS '…'` on one route |
@@ -141,7 +143,9 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `app.mount("/v1", other_app)` | [`CREATE MOUNT v1 AT '/v1' TO 'http://…'`](guide/from-fastapi.md), for an app that runs on its own |
 | `openapi_extra`, `include_in_schema=False` | `OPENAPI '{…}'`, `HIDDEN` |
 | `docs_url`, `redoc_url`, `swagger_ui_parameters` | [the same names](guide/openapi.md#move-or-change-the-pages) |
-| `StaticFiles` | `static_dir := '…'` in `quackapi_serve` |
+| `StaticFiles` | [`CREATE STATIC assets '/assets' FROM './static'`](guide/static-files.md) |
+| `FileResponse(filename=…)` | `CREATE STATIC … WITH (download = true)` |
+| `lifespan` | [`CREATE HOOK … ON START` and `ON STOP`](guide/hooks.md) |
 | `TestClient` | `quackapi_request('GET', '/x')`, called from SQL |
 | `/openapi.json`, `/docs`, `/redoc` | the same addresses |
 | 422 errors | the same `{"detail":[{"loc","msg","type"}]}` shape |
@@ -162,6 +166,10 @@ What has no equivalent, such as HTTPS, is under
 | Celery, arq | Work in the background | [`CREATE QUEUE`](guide/queue.md) |
 | APScheduler, fastapi-utils | Work on a timer | [`SCHEDULE`](guide/scheduled-routes.md) |
 | fastapi-crudrouter | A whole API from a table | [`CREATE API FOR TABLE`](guide/table-api.md) |
+| fastapi-cache2 | Keeping answers | [`CACHE`](guide/cache.md), which also notices when the data changes |
+| fastapi-pagination | Lists in pages | [`PAGINATE BY id`](guide/pagination.md) |
+| prometheus-fastapi-instrumentator, OpenTelemetry | Metrics and traces | [built in](guide/monitoring.md) |
+| sqladmin | An admin page | [one for the server](guide/admin-page.md), not for editing tables |
 | fastapi-mcp | Routes as tools for AI assistants | [`MCP TOOL`](guide/mcp-tools.md) |
 | strawberry-graphql | GraphQL | [read-only](guide/graphql-v0.md) |
 | SQLAlchemy, SQLModel | Talking to the database | not needed: a handler is the query |

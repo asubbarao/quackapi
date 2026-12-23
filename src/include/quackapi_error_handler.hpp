@@ -28,9 +28,10 @@ struct QuackapiErrorPage {
 };
 
 //! Answers a failed request with the handler for its status, if there is one: FastAPI's exception_handler. False
-//! leaves the answer as it is, also when the handler returns no row or fails itself.
+//! leaves the answer as it is, also when the handler returns no row or fails itself. It works in the database of
+//! `tenant`, the caller's, unless that is empty.
 bool QuackapiHandleError(DatabaseInstance &db, const QuackapiFailedRequest &request, int64_t timeout_ms,
-                         int64_t max_response_bytes, QuackapiErrorPage &page);
+                         int64_t max_response_bytes, const string &tenant, QuackapiErrorPage &page);
 
 //! The text of `detail` in an error body, or the whole body when it has none.
 string QuackapiErrorDetail(const string &body);

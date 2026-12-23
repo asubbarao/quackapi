@@ -304,6 +304,26 @@ curl -X POST 'http://127.0.0.1:8000/users?name=dave&age=35' \
 
 ---
 
+## How values are written as JSON
+
+The [OpenAPI document](openapi.md) describes the same forms, and they are the same at any depth inside a `STRUCT`,
+`LIST` or `MAP`.
+
+| DuckDB type | JSON |
+|-------------|------|
+| Integers, `DECIMAL`, `DOUBLE` | Number; NaN and infinity are `null` |
+| `JSON` | The value itself, not a string holding it |
+| `STRUCT`, `MAP` | Object; map keys that aren't strings are written as strings |
+| `LIST`, `ARRAY` | Array |
+| `UNION`, `VARIANT` | The JSON of the value it holds |
+| `TIMESTAMP` | `"2026-02-28T21:59:59.500000"`, with no fraction when it is zero |
+| `TIMESTAMPTZ` | The same in UTC, ending in `Z` |
+| `TIME`, `TIMETZ` | `"01:02:03.250000"`, `"01:02:03+05:30"` |
+| Everything else | String, as DuckDB prints it |
+
+To send another form, return a string: `strftime(ts, '%d %b %Y')`, or `payload::VARCHAR` for JSON as text. `text`, `html`
+and top-level CSV values keep DuckDB's own text.
+
 ## 404, 405, trailing slash
 
 ```sh

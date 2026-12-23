@@ -16,9 +16,15 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
+#include "quackapi_api_keys.hpp"
 #include "quackapi_handler_cache.hpp"
 #include "quackapi_password.hpp"
+#include "quackapi_hook.hpp"
+#include "quackapi_paginate.hpp"
+#include "quackapi_response_cache.hpp"
+#include "quackapi_recording.hpp"
 #include "quackapi_server.hpp"
+#include "quackapi_static.hpp"
 #include "quackapi_table_routes.hpp"
 
 namespace duckdb_re2 {
@@ -63,6 +69,8 @@ struct QuackapiAuth {
 	string audience_claim = "aud";
 	//! JWT and API_KEY: cookie to read the credential from when no header carries one. Empty = none.
 	string cookie;
+	//! JWT: claim that names the caller's tenant, whose own database the request then uses. Empty = no tenants.
+	string tenant_claim;
 	//! JWT: clock difference accepted on exp and nbf.
 	int64_t leeway_seconds = 0;
 	//! JWKS: how old fetched keys get before they are fetched again.
@@ -82,13 +90,6 @@ struct QuackapiAuth {
 	bool NeedsSecret() const {
 		return kind == QuackapiAuthKind::JWT_HS256 && secret.empty();
 	}
-};
-
-//! One stored API key (raw key is never retained — only SHA-256 hash).
-struct QuackapiApiKeyEntry {
-	string auth_name;
-	string key_hash; // 32 raw SHA-256 bytes
-	string subject;
 };
 
 //! Where a route param is bound from (FastAPI Query / Header / Cookie).
@@ -189,6 +190,8 @@ struct QuackapiMount {
 	string target;
 	string require_auth;
 	bool auth_optional = false;
+	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
+	string require_scope;
 	//! As on a route.
 	string cors;
 };
@@ -208,6 +211,8 @@ struct QuackapiGroup {
 	string prefix;
 	//! Default auth scheme name. Empty = public. Inherited when route omits REQUIRE.
 	string require_auth;
+	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
+	string require_scope;
 	//! OpenAPI tags CSV (e.g. "items,v1"). Inherited by routes that join the group.
 	string tags;
 	//! Seam for future shared policy / middleware name. Unused in v1 — do not depend.
@@ -228,6 +233,8 @@ struct QuackapiGraphqlRoute {
 	vector<string> tables;
 	//! Empty = public. Non-empty = CREATE AUTH scheme name.
 	string require_auth;
+	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
+	string require_scope;
 	//! Row cap for each root field SELECT; 0 means default at execute time.
 	idx_t limit = 100;
 };
@@ -244,6 +251,8 @@ struct QuackapiRoute {
 	string require_auth;
 	//! REQUIRE ... OPTIONAL: a request without a credential is served too, with every claim NULL.
 	bool auth_optional = false;
+	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
+	string require_scope;
 	//! PARAM specs: optional defaults + FastAPI-style numeric/string constraints.
 	vector<QuackapiParamSpec> params;
 	//! Optional JSON Schema (draft) for the request body. Empty = no schema check.
@@ -257,12 +266,21 @@ struct QuackapiRoute {
 	string body_type;
 	//! Explicit BODY BLOB: reserved $body binds exact application/octet-stream bytes.
 	bool body_blob = false;
+	//! BODY ARROW: quackapi_body() returns the rows of an Arrow IPC request body.
+	bool body_arrow = false;
+	//! The text of BODY ARROW (<name> <type>, ...). Empty = the columns the client sends.
+	string body_columns;
 	//! Group this route joined (empty if none). Pattern/auth already expanded.
 	string group_name;
 	//! Its tags fall back to the group's.
 	QuackapiRouteDocs docs;
-	//! Send rows as they are produced instead of collecting the answer first. FORMAT csv or ndjson only.
+	//! Send rows as they are produced instead of collecting the answer first. Not for parquet and binary.
 	bool stream = false;
+	//! CACHE: answer again from memory until the data changes, or with a TTL, for that long.
+	bool cache = false;
+	int64_t cache_ttl_ms = 0;
+	//! PAGINATE BY: the answer is one page of rows in the order of these columns. handler_sql is already rewritten.
+	vector<QuackapiPageKey> page_keys;
 	//! Optional per-route request-body ceiling in bytes. Zero inherits the 8 MiB default.
 	int64_t max_request_bytes = 0;
 	//! RATE LIMIT <n> PER <seconds> [BY ip|token|key]. n==0 disables.
@@ -359,6 +377,8 @@ struct QuackapiStream {
 	string require_auth;
 	//! REQUIRE ... OPTIONAL, as on a route.
 	bool auth_optional = false;
+	//! Scopes the credential must all have (SCOPE), separated by spaces. Empty = none.
+	string require_scope;
 	//! Group whose prefix and auth this stream took; its middleware runs too.
 	string group_name;
 	//! As for a route.
@@ -409,6 +429,12 @@ public:
 	QuackapiHandlerCache &HandlerCache() {
 		return handler_cache;
 	}
+	QuackapiResponseCache &ResponseCache() {
+		return response_cache;
+	}
+	QuackapiRecorder &Recorder() {
+		return recorder;
+	}
 
 	//! CREATE [OR REPLACE] STREAM. Throws on duplicate name unless or_replace.
 	void AddStream(const QuackapiStream &stream, bool or_replace);
@@ -417,6 +443,23 @@ public:
 	vector<QuackapiStream> SnapshotStreams();
 	//! Shared immutable view for the HTTP hot path (refcount only — no deep copy).
 	shared_ptr<const vector<QuackapiStream>> LiveStreams();
+
+	//! CREATE [OR REPLACE] STATIC. Throws on a duplicate name unless or_replace, and on a prefix that is taken.
+	void AddStatic(const QuackapiStaticFolder &folder, bool or_replace);
+	//! Answers 404 for everything in a restored folder that this session may not read, until it is created again.
+	void CloseStatic(const string &name);
+	bool StaticIsClosed(const string &name);
+	//! DROP STATIC. Returns false if no such folder.
+	bool DropStatic(const string &name);
+	//! Shared immutable view, the longest prefix first.
+	shared_ptr<const vector<QuackapiStaticFolder>> LiveStatics();
+
+	//! CREATE [OR REPLACE] HOOK. Throws on duplicate name unless or_replace.
+	void AddHook(const QuackapiHook &hook, bool or_replace);
+	//! DROP HOOK. Returns false if no such hook.
+	bool DropHook(const string &name);
+	//! In the order they were created.
+	vector<QuackapiHook> SnapshotHooks();
 
 	//! CREATE [OR REPLACE] GROUP. Throws on duplicate name unless or_replace.
 	void AddMount(const QuackapiMount &mount, bool or_replace);
@@ -446,13 +489,11 @@ public:
 	bool GetAuth(const string &name, QuackapiAuth &out);
 	vector<QuackapiAuth> SnapshotAuths();
 
-	//! Store a hashed API key for an API_KEY auth. Throws if auth missing / wrong kind.
-	//! Returns the subject on success.
-	string AddApiKey(const string &auth_name, const string &raw_key, const string &subject);
-	//! The same for a key that is already hashed.
-	void AddApiKeyEntry(QuackapiApiKeyEntry entry);
-	//! Snapshot of stored keys for an auth (hashes only — never raw keys).
-	vector<QuackapiApiKeyEntry> SnapshotApiKeys(const string &auth_name);
+	//! Store an issued key. Throws if its scheme is missing or not API_KEY. Fills in what the caller left out.
+	void AddApiKey(QuackapiApiKeyEntry &entry);
+	QuackapiApiKeys &ApiKeys() {
+		return api_keys;
+	}
 
 	//! CREATE [OR REPLACE] QUEUE. Throws on duplicate name unless or_replace.
 	void AddQueue(const QuackapiQueue &queue, bool or_replace);
@@ -491,7 +532,7 @@ public:
 	void ForEachServer(const std::function<void(QuackapiHttpServer &)> &callback);
 	//! Snapshot one server's request ring; port 0 means the only running server.
 	//! A port is required when more than one server is running.
-	vector<QuackapiRequestRecord> SnapshotRequests(int port = 0);
+	vector<QuackapiRequestRecord> SnapshotRequests(int port = 0, int64_t after = 0);
 	//! Snapshot telemetry sinks; port 0 means the only running server.
 	//! A port is required when more than one server is running.
 	vector<QuackapiTelemetryStatus> SnapshotTelemetryStatus(int port = 0);
@@ -558,10 +599,19 @@ private:
 	shared_ptr<const vector<QuackapiRoute>> routes_live;
 
 	QuackapiHandlerCache handler_cache;
+	QuackapiResponseCache response_cache;
+	QuackapiRecorder recorder;
 
 	std::mutex streams_mutex;
 	vector<QuackapiStream> streams;
 	shared_ptr<const vector<QuackapiStream>> streams_live;
+
+	std::mutex statics_mutex;
+	case_insensitive_set_t closed_statics;
+	shared_ptr<const vector<QuackapiStaticFolder>> live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>();
+
+	std::mutex hooks_mutex;
+	vector<QuackapiHook> hooks;
 
 	std::mutex groups_mutex;
 	vector<QuackapiGroup> groups;
@@ -574,7 +624,7 @@ private:
 
 	std::mutex auths_mutex;
 	vector<QuackapiAuth> auths;
-	vector<QuackapiApiKeyEntry> api_keys;
+	QuackapiApiKeys api_keys;
 
 	std::mutex queues_mutex;
 	vector<QuackapiQueue> queues;

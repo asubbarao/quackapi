@@ -1,0 +1,106 @@
+# name: test/sql/quackapi_tenant_joins.test
+# description: Scripts, optional sign-in, error handlers, RETURNS and the schema check for callers with a database of their own
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+ATTACH ':memory:' AS tenant_acme;
+
+statement ok
+ATTACH ':memory:' AS tenant_globex;
+
+foreach tenant acme globex
+
+statement ok
+CREATE TABLE tenant_{tenant}.orders (id INTEGER, item VARCHAR);
+
+endloop
+
+statement ok
+INSERT INTO tenant_globex.orders VALUES (1, 'tea');
+
+statement ok
+CREATE AUTH staff AS JWT (SECRET 'at-least-32-random-bytes-go-here', TENANT_CLAIM 'org');
+
+statement ok
+SET VARIABLE globex = MAP {'Authorization': 'Bearer ' || quackapi_sign_token('staff', '{"sub":"x","org":"globex"}', 600)};
+
+# A handler of several statements is checked and run in a tenant's database.
+statement ok
+CREATE ROUTE add_order POST '/orders' REQUIRE staff RETURNS (item VARCHAR, orders BIGINT) PARAM id INTEGER AS $$
+  LET added AS INSERT INTO orders VALUES ($id, $item) RETURNING *;
+  SELECT item, (SELECT count(*) FROM orders) AS orders FROM added;
+$$;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/orders?id=2&item=milk', headers := getvariable('globex'));
+----
+200	[{"item":"milk","orders":2}]
+
+query I
+SELECT count(*) FROM tenant_acme.orders;
+----
+0
+
+# Nobody has no database, so an optional sign-in is not optional here.
+statement ok
+CREATE ROUTE count_orders GET '/count' REQUIRE staff OPTIONAL AS SELECT count(*) AS n FROM orders;
+
+query I
+SELECT status FROM quackapi_request('GET', '/count');
+----
+401
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/count', headers := getvariable('globex'));
+----
+[{"n":2}]
+
+# An error handler works in the caller's database once the caller is known.
+statement ok
+CREATE ROUTE broken GET '/broken' REQUIRE staff AS SELECT error('no') AS x;
+
+statement ok
+CREATE ERROR HANDLER FOR ANY AS SELECT $status AS status, current_database() AS db;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/broken', headers := getvariable('globex'));
+----
+{"status":500,"db":"tenant_globex"}
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/broken');
+----
+{"status":401,"db":"memory"}
+
+# The schema check and the list of dependencies follow every statement, also through a LET.
+query III
+SELECT kind, name, status FROM quackapi_check() ORDER BY ALL;
+----
+error handler	ANY	ok
+route	add_order	ok
+route	broken	ok
+route	count_orders	ok
+
+query III
+SELECT object_name, column_name, access FROM quackapi_route_dependencies() WHERE name = 'add_order' ORDER BY ALL;
+----
+orders	id	write
+orders	item	write
+orders	NULL	read
+
+query II
+SELECT execution_path, execution_path_reason LIKE '%each of its statements%' FROM quackapi_routes() WHERE name = 'add_order';
+----
+planned	true
+
+statement ok
+ALTER TABLE tenant_acme.orders RENAME COLUMN item TO product;
+
+query II
+SELECT name, detail LIKE '%"item"%' FROM quackapi_check() WHERE status = 'broken';
+----
+add_order	true

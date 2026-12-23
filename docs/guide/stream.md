@@ -116,6 +116,17 @@ Each poll reads the latest row. This is useful for long-running work started by
 a queue worker or another process; a normal `quackapi_post` call waits for the
 whole upstream response and does not forward its incremental output as SSE.
 
+### Send only what is new
+
+`$last_id` is the `sse_id`, or `id`, of the last event the client got. A stream that filters on it sends each row once:
+every poll goes on from the event before, and a browser that reconnects sends the id back as `Last-Event-ID`. It is NULL until
+the first event, unless the client passes one.
+
+```sql
+CREATE STREAM new_orders GET '/orders/new' WITH (interval='250ms') AS
+SELECT id, item, total FROM orders WHERE id > coalesce($last_id::BIGINT, 0) ORDER BY id;
+```
+
 ---
 
 ## WebSocket
@@ -145,7 +156,7 @@ ws.onopen = () => ws.send('hello');
 - An upgrade that cannot proceed is answered over HTTP before switching protocols:
   404 (no WS stream at the path, even where a GET route or static file exists),
   401 (no valid credential where the stream has `REQUIRE`),
-  403 (policy, or a browser `Origin` that is neither this server nor in `cors_origins`),
+  403 (policy, a missing [scope](api-keys.md#scopes), or a browser `Origin` that is neither this server nor in `cors_origins`),
   422 (a missing or invalid parameter), 503 (too many open sessions).
   A plain HTTP request to a WS path gets 426.
 - Open SSE and WebSocket sessions do not use up the workers that answer requests. Up to `max_streams` (1,000 unless
@@ -160,7 +171,8 @@ ws.onopen = () => ws.send('hello');
 
 ## Who may open a stream
 
-`REQUIRE` and `GROUP` work as on a route. A group gives the stream its prefix, its auth and its middleware.
+`REQUIRE`, [`SCOPE`](api-keys.md#scopes) and `GROUP` work as on a route. A group gives the stream its prefix, its auth,
+its scopes and its middleware.
 
 ```sql
 CREATE AUTH session AS JWT ( SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session' );
@@ -172,8 +184,9 @@ SELECT id, status FROM jobs WHERE owner = $claims_sub;
 - The credential is checked before anything runs. Without a valid one the answer is 401, for a WebSocket too.
 - A browser's `EventSource` and `WebSocket` cannot send an `Authorization` header. Give the scheme a
   [cookie](auth.md#your-own-sessions).
-- When the token that opened a stream expires, the stream ends: SSE closes, a WebSocket closes with 1008
-  `token expired`. The client signs in again and reconnects.
+- When the token or API key that opened a stream expires, or the key is revoked, the stream ends: SSE closes, a
+  WebSocket closes with 1008 `token expired` or `API key expired or revoked`. The client signs in again and reconnects.
+- Opening a stream counts as one request of an [API key](api-keys.md)'s quota, however long it stays open.
 - `$claims_<name>` comes only from the checked credential. On a public stream it is NULL, whatever the query says.
 - [Policies](policies.md) see the claims, so a stream can read a protected table.
 - [Middleware](../MIDDLEWARE.md) runs too: `BEFORE` when a stream opens, and it can refuse it; `AFTER` once when it

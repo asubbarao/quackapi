@@ -8,6 +8,23 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
+- [`CACHE`](docs/guide/cache.md) keeps a route's answer until its data changes, or for a time with `CACHE TTL '30s'`.
+  Answers have an `ETag`, and a client whose copy is current gets a 304 ([#112]).
+- [`PAGINATE BY id`](docs/guide/pagination.md) answers a list one page at a time, with a `Link` to the next ([#112]).
+- [`CREATE STATIC`](docs/guide/static-files.md) serves a folder under any path, with sign-in, ranges, downloads and
+  single-page apps ([#112]).
+- [`CREATE HOOK … ON START` and `ON STOP`](docs/guide/hooks.md) run SQL with the server, and `drain_timeout_sec` limits
+  how long a stop waits for requests ([#112]).
+- `WITH (stream := true)` also sends JSON lists of any size, and streamed answers are compressed ([#112]).
+- `error_format := 'problem'` answers errors as [RFC 9457 problem details](docs/guide/headers-cookies-redirects.md#errors-as-problemjson) ([#112]).
+- **Monitoring** ([guide](docs/guide/monitoring.md), [#107]):
+  - `quackapi_requests()` splits each request's time into nine stages, and `after :=` returns only newer requests.
+  - `quackapi_routes()` says how each handler runs and what keeps it from a faster path.
+  - `quackapi_metrics_text()` for a Prometheus `/metrics` route, and `quackapi_metrics()` as rows.
+  - `otlp_endpoint` on `quackapi_serve` sends OpenTelemetry traces, and joins the caller's trace. `quackapi_spans()`
+    shows them without a collector.
+- An event stream with an interval binds `$last_id` to the last event it sent, so it can send each row once
+  ([#107]).
 - [`CREATE API FOR TABLE … WRITABLE`](docs/guide/table-api.md) also makes create, replace, update and delete routes.
   Every list route made from a table filters by any column, sorts, and pages by key. The statement takes `REQUIRE`
   and `GROUP`, and `DROP API FOR TABLE` removes its routes ([#98]).
@@ -23,6 +40,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `quackapi_active_requests()` lists the requests a server is working on and `quackapi_cancel_request` stops one.
   `quackapi_route_stats()` has speed and errors per route for the last minute, and `quackapi_servers()` now says how
   busy each server is ([#92]). See [the reference](docs/reference/functions.md#quackapi_active_requests).
+- [An admin page](docs/guide/admin-page.md) at `/quackapi/admin` shows the same in a browser, with a button to cancel a
+  request. It exists only when `admin_auth` and `admin_claim` on `quackapi_serve` say who may see it ([#92]).
 - A handler decides its own answer: `quackapi_error(404, 'No such book')` ends the request with that status and
   message, and columns named `response_status` and `response_headers` set the rest. See
   [Errors](docs/guide/headers-cookies-redirects.md#errors-from-a-handler) ([#99]).
@@ -32,7 +51,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   `docs` on `quackapi_serve`. The API description shows body fields as a body, with limits and allowed values
   ([#99]).
 - `quackapi_hash_password` and `quackapi_verify_password` ([#99]).
-- `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#99]).
+- `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#99]), and Arrow ([#ARROW]).
+- `BODY ARROW` takes many rows in one request from pyarrow, pandas, Polars or JavaScript, and `quackapi_body()` reads
+  them. See [Arrow request bodies](docs/guide/request-bodies.md#arrow-many-rows-at-once) ([#ARROW]).
 - `max_streams` (1,000) limits open event streams, WebSockets and streamed answers ([#99]).
 - [Several statements in one route](docs/guide/routes-and-params.md#several-statements-in-one-route), written between
   `$$` and `$$`: all of them happen or none does ([#99]).
@@ -63,12 +84,25 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   ES256, and checks the issuer and audience ([#96]). See [sign-in](docs/guide/auth.md).
 - `CREATE LOGIN` signs browsers in through those providers and starts a session in a cookie ([#96]).
 - `quackapi_sign_token` signs a token with a scheme's secret, and `COOKIE` reads one from a cookie ([#96]).
+- `TENANT_CLAIM` on `CREATE AUTH … AS JWT` runs each request in its tenant's own database, named by a claim in the
+  token, and refuses the other tenants' ([#110]). See
+  [one database per tenant](docs/guide/auth.md#one-database-per-tenant).
 - `REQUIRE`, groups and middleware on event streams and WebSockets ([#96]).
 - `trusted_proxies := '127.0.0.1'` on `quackapi_serve` gives rate limits and logs each visitor's address when a proxy is
   in front. The new [HTTPS guide](docs/guide/https.md) has tested Caddy and nginx setups ([#97]).
 - `quackapi_save()` keeps routes, auth schemes, groups, streams and the rest in the database file, and
   `quackapi_serve(8000, restore := true)` brings them back ([#94]). JWT secrets are left out unless you ask for them.
   See [Keep your API after a restart](docs/guide/after-a-restart.md).
+- API keys that quackapi makes, limits and counts: `quackapi_create_api_key`, `quackapi_rotate_api_key` and
+  `quackapi_revoke_api_key`, with expiry, scopes, and quotas per day or month. `quackapi_api_keys()` and
+  `quackapi_api_key_usage()` list the keys and what they use ([#111]). See [API keys](docs/guide/api-keys.md).
+- `SCOPE 'orders:read'` after `REQUIRE`, on routes, groups, streams, GraphQL mounts and table APIs, for API keys and for
+  tokens from an identity provider ([#111]).
+- `quackapi_check()` names the routes that a schema change breaks, before you commit it, and
+  `quackapi_route_dependencies()` lists the tables and columns that each route reads and writes ([#105]).
+- `quackapi_record()` keeps real requests and answers, without passwords and tokens, and `quackapi_replay()` sends them
+  to changed routes and lists the answers that differ ([#105]). See
+  [Catch breaking changes](docs/guide/catch-breaking-changes.md).
 
 ### Changed
 
@@ -90,9 +124,19 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   run several processes on one port, pass `reuse_port := true` to each ([#78]).
 - **Writes that collide on one row are tried again** when that is safe, and answer 409 when it is not. They used to
   answer 500 ([#78]).
+- **`JSON`, `MAP`, `ARRAY`, `UNION`, `UHUGEINT` and `BIGNUM` columns are sent as JSON values**, not as strings. Remove
+  a second decode of a `JSON` column from clients, or select `payload::VARCHAR` to keep the string ([#108]).
+- **Timestamps are sent as RFC 3339**, `"2026-02-28T21:59:59.500000Z"`, and times with six digits, as FastAPI does
+  ([#108]). See [How values are written as JSON](docs/guide/routes-and-params.md#how-values-are-written-as-json).
+- A body that doesn't fit its `BODY TYPE` is rejected with the place that is wrong, such as
+  `["body","moves",0,"stock_id"]`, instead of `["body"]` ([#108]).
+- Checking an API key takes the same time with one key as with ten thousand. It used to copy every key ([#111]).
 - Less work per request: handlers are planned once instead of twice, handlers that read no table skip planning, and
   rows and JSON bodies are converted without extra queries ([#74], [#77], [#81]). Lookups by an indexed column and
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
+- Routes that are one `mysql_query` or `sqlite_query` call skip most of DuckDB's planning too, and may name, cast and
+  rename columns instead of `SELECT *` ([#101]).
+- JSON bodies of 100 KB and more, and uploads, are read once and bound without another copy ([#101]).
 - On Linux and macOS, an open connection that sends nothing no longer holds one of the `worker_threads`. A connection
   can now carry 10,000 requests before it is closed, up from 128 ([#87]).
 - 10,000 connections can be open at once instead of 256, as far as the system lets the process open files ([#104],
@@ -112,9 +156,13 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   so stopping can take as long as the slowest one ([#88]).
 - Hostile requests found by a fuzzer: deeply nested JSON could end the process, `GET //host/path/` could redirect to
   another site, and JSON that is not UTF-8 was a 500. It is now a 422, and bodies nest at most 256 levels ([#90]).
+- An Arrow answer with an `ENUM` column works; it answered 500. Rows go out in batches of about 1 MiB instead of 2,048
+  rows, which clients read faster ([#ARROW]).
 - A request that waited for a free worker longer than `keep_alive_timeout_sec` was dropped without an answer ([#104]).
 - "Try it out" in `/docs` did not work on a page loaded over HTTPS or from another machine: `/openapi.json` named the
   server's own address ([#97]).
+- Requests that write an attached SQLite file at the same time are tried again, and answer 409 if the file stays
+  locked. They used to answer 500 ([#108]).
 - `/openapi.json` was invalid JSON when a parameter had certain defaults, such as a date ([#78]).
 - The process could crash on exit after an HTTPS call ([#66]).
 - Outbound calls handle relative redirects, 204 answers and the response size limit correctly ([#70]).
@@ -200,10 +248,16 @@ DuckDB 1.5.4.
 [#96]: https://github.com/asubbarao/quackapi/pull/96
 [#101]: https://github.com/asubbarao/quackapi/pull/101
 [#104]: https://github.com/asubbarao/quackapi/pull/104
+[#110]: https://github.com/asubbarao/quackapi/pull/110
 [#97]: https://github.com/asubbarao/quackapi/pull/97
 [#92]: https://github.com/asubbarao/quackapi/pull/92
 [#100]: https://github.com/asubbarao/quackapi/pull/100
+[#112]: https://github.com/asubbarao/quackapi/pull/112
 [#99]: https://github.com/asubbarao/quackapi/pull/99
+[#107]: https://github.com/asubbarao/quackapi/pull/107
 [#98]: https://github.com/asubbarao/quackapi/pull/98
+[#111]: https://github.com/asubbarao/quackapi/pull/111
 [#94]: https://github.com/asubbarao/quackapi/pull/94
 [#93]: https://github.com/asubbarao/quackapi/pull/93
+[#108]: https://github.com/asubbarao/quackapi/pull/108
+[#105]: https://github.com/asubbarao/quackapi/pull/105

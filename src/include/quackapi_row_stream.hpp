@@ -4,23 +4,41 @@
 #include "duckdb/main/query_result_stream.hpp"
 
 #include "quackapi_answer.hpp"
+#include "quackapi_arrow.hpp"
 #include "quackapi_row_writer.hpp"
 
 namespace duckdb {
 
-//! The answer of a WITH (stream := true) route: text made as DuckDB produces the rows, so that a large one needs
-//! neither memory for all of it nor a limit.
-class QuackapiRowStream {
+//! An answer that is made and sent piece by piece. QuackapiHttpServer::SendInPieces is the one sender.
+class QuackapiBodySource {
+public:
+	virtual ~QuackapiBodySource() = default;
+
+	//! Appends the next piece. False when that was the last one, which may be empty. Throws when it cannot be made.
+	virtual bool Next(string &out) = 0;
+	virtual const char *ContentType() const = 0;
+	//! For the access log.
+	virtual idx_t RowCount() const = 0;
+	//! The connection to interrupt when a piece takes too long, if there is one.
+	virtual Connection *RunsOn() {
+		return nullptr;
+	}
+};
+
+//! The answer of a WITH (stream := true) route, made as DuckDB produces the rows, so that a large one needs neither
+//! memory for all of it nor a limit. A subclass per format turns the rows into bytes.
+class QuackapiRowStream : public QuackapiBodySource {
 public:
 	//! Submits the handler. Throws when it cannot be planned.
 	QuackapiRowStream(shared_ptr<Connection> connection, const string &sql,
-	                  identifier_map_t<BoundParameterData> &values, QuackapiRowFormat format);
+	                  identifier_map_t<BoundParameterData> &values);
 
-	//! Appends the text of the next rows. False at the end. Throws when the query fails.
-	bool Next(string &out);
-
-	Connection &GetConnection() {
-		return *connection;
+	bool Next(string &out) override;
+	idx_t RowCount() const override {
+		return row_count;
+	}
+	Connection *RunsOn() override {
+		return connection.get();
 	}
 	//! What the first rows said about status and headers; later rows come too late to change them.
 	const QuackapiControlColumns &Control() const {
@@ -29,19 +47,84 @@ public:
 	const vector<string> &Names() const {
 		return names;
 	}
-	idx_t RowCount() const {
-		return row_count;
+
+protected:
+	vector<string> DataNames() const;
+	//! What goes before the first row.
+	virtual void Begin(string &out) {
+	}
+	//! May keep the rows for a later piece.
+	virtual void Write(DataChunk &chunk, string &out) = 0;
+	//! What goes after the last row.
+	virtual void End(string &out) {
 	}
 
 private:
 	shared_ptr<Connection> connection;
+
+protected:
 	QueryResultStream<> rows;
 	vector<string> names;
+
+private:
 	QuackapiControlColumns control;
-	QuackapiRowWriter writer;
-	QuackapiRowFormat format;
 	bool started = false;
 	idx_t row_count = 0;
+};
+
+//! CSV, or JSON objects one per line.
+class QuackapiTextStream : public QuackapiRowStream {
+public:
+	QuackapiTextStream(shared_ptr<Connection> connection, const string &sql,
+	                   identifier_map_t<BoundParameterData> &values, QuackapiRowFormat format);
+	const char *ContentType() const override;
+
+protected:
+	void Begin(string &out) override;
+	void Write(DataChunk &chunk, string &out) override;
+
+private:
+	QuackapiRowFormat format;
+	QuackapiRowWriter writer;
+};
+
+//! One JSON array of objects, or the page itself for a handler whose one column is named html or text.
+class QuackapiJsonStream : public QuackapiRowStream {
+public:
+	QuackapiJsonStream(shared_ptr<Connection> connection, const string &sql,
+	                   identifier_map_t<BoundParameterData> &values);
+	const char *ContentType() const override;
+
+protected:
+	void Begin(string &out) override;
+	void Write(DataChunk &chunk, string &out) override;
+	void End(string &out) override;
+
+private:
+	ResponseMode mode;
+	QuackapiRowWriter writer;
+	bool any = false;
+};
+
+//! An Arrow IPC stream, one record batch per piece.
+class QuackapiArrowStream : public QuackapiRowStream {
+public:
+	QuackapiArrowStream(shared_ptr<Connection> connection, const string &sql,
+	                    identifier_map_t<BoundParameterData> &values);
+	const char *ContentType() const override {
+		return QUACKAPI_ARROW_STREAM_TYPE;
+	}
+
+protected:
+	void Write(DataChunk &chunk, string &out) override {
+		writer.Append(chunk, out);
+	}
+	void End(string &out) override {
+		writer.Finish(out);
+	}
+
+private:
+	QuackapiArrowWriter writer;
 };
 
 } // namespace duckdb

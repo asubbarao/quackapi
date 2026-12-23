@@ -90,6 +90,14 @@ std::vector<QuackapiActiveRequest> QuackapiLive::ActiveRequests() const {
 }
 
 bool QuackapiLive::Cancel(const string &request_id) {
+	return !request_id.empty() && CancelRequests(&request_id);
+}
+
+void QuackapiLive::CancelAll() {
+	CancelRequests(nullptr);
+}
+
+bool QuackapiLive::CancelRequests(const string *request_id) {
 	bool found = false;
 	std::lock_guard<std::mutex> guard(slots_mutex);
 	for (auto &item : slots) {
@@ -98,7 +106,7 @@ bool QuackapiLive::Cancel(const string &request_id) {
 			continue;
 		}
 		std::lock_guard<std::mutex> slot_guard(slot->mutex);
-		if (!slot->active || request_id.empty() || slot->request.request_id != request_id) {
+		if (!slot->active || (request_id && slot->request.request_id != *request_id)) {
 			continue;
 		}
 		auto query = slot->query.lock();
@@ -128,7 +136,8 @@ int64_t QuackapiLive::SliceNow() const {
 	       static_cast<int64_t>(SLICE_SEC);
 }
 
-void QuackapiLive::CountRequest(const string &route_name, const string &route_path, int status, double duration_ms) {
+void QuackapiLive::CountRequest(const string &route_name, const string &route_path, int status, double duration_ms,
+                                const QuackapiStageTimes &stages) {
 	const auto bucket = BucketOf(duration_ms);
 	const auto index = SliceNow();
 	const bool client_error = status >= 400 && status < 500;
@@ -144,6 +153,11 @@ void QuackapiLive::CountRequest(const string &route_name, const string &route_pa
 	route->requests++;
 	route->client_errors += client_error;
 	route->server_errors += server_error;
+	route->duration_ms += duration_ms;
+	route->latency[bucket / 8]++;
+	for (idx_t i = 0; i < QUACKAPI_STAGES; i++) {
+		route->stage_ms[i] += MaxValue<double>(0, stages.ms[i]);
+	}
 	auto &slice = route->slices[static_cast<idx_t>(index) % SLICES];
 	if (slice.index != index) {
 		slice = Slice();
@@ -172,6 +186,9 @@ std::vector<QuackapiRouteStats> QuackapiLive::RouteStats() const {
 		stats.requests_total = route.requests;
 		stats.client_errors_total = route.client_errors;
 		stats.server_errors_total = route.server_errors;
+		stats.duration_total_ms = route.duration_ms;
+		stats.stage_total_ms = route.stage_ms;
+		stats.latency_total = route.latency;
 		std::array<idx_t, BUCKETS> buckets {};
 		for (auto &slice : route.slices) {
 			if (slice.index < oldest) {

@@ -23,6 +23,8 @@ struct QuackapiApiInfo {
 	string docs_assets;
 	//! JSON object of Swagger UI settings.
 	string swagger_ui_parameters;
+	//! Describe errors as problem details, as error_format := 'problem' sends them.
+	bool problem_errors = false;
 };
 
 //! Build an OpenAPI 3.1 document from the live route + auth registries.

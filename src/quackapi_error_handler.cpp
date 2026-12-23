@@ -12,6 +12,7 @@
 #include "quackapi_query_log.hpp"
 #include "quackapi_row_writer.hpp"
 #include "quackapi_statement.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "yyjson.hpp"
 
@@ -174,7 +175,7 @@ string ErrorHandlerStatement::Apply(ClientContext &context) {
 } // namespace
 
 bool QuackapiHandleError(DatabaseInstance &db, const QuackapiFailedRequest &request, int64_t timeout_ms,
-                         int64_t max_response_bytes, QuackapiErrorPage &page) {
+                         int64_t max_response_bytes, const string &tenant, QuackapiErrorPage &page) {
 	QuackapiErrorHandler handler;
 	if (!QuackapiState::Get(db).FindErrorHandler(request.status, handler)) {
 		return false;
@@ -183,12 +184,13 @@ bool QuackapiHandleError(DatabaseInstance &db, const QuackapiFailedRequest &requ
 		bool denied = false;
 		string policy_error;
 		// Whoever failed to get an answer has not proven who they are.
-		const auto sql = RewriteHandlerWithPolicies(db, handler.handler_sql, false, denied, policy_error);
+		const auto sql = RewriteHandlerWithPolicies(db, handler.handler_sql, false, denied, policy_error, tenant);
 		if (denied || !policy_error.empty()) {
 			throw InvalidInputException("a row access or masking policy denies what it reads");
 		}
 		Connection con(db);
 		con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
+		QuackapiEnterTenant(con, tenant);
 		QuackapiQueryDeadline deadline(con, std::max<int64_t>(1, timeout_ms));
 		auto prepared = con.Prepare(sql);
 		if (prepared->HasError()) {
