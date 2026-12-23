@@ -18,9 +18,13 @@
 #include "duckdb/common/file_open_flags.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/helper.hpp"
+#include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/type_visitor.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/function_binder.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/value_operations/value_operations.hpp"
@@ -49,6 +53,7 @@
 #include "quackapi_graphql.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_policy.hpp"
+#include "quackapi_row_writer.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_state.hpp"
@@ -56,6 +61,7 @@
 
 #include "httplib.hpp"
 #include "miniz_wrapper.hpp"
+#include "yyjson.hpp"
 #include "zstd.h"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
@@ -63,9 +69,18 @@
 #include "nanoarrow/nanoarrow.h"
 #include "nanoarrow/nanoarrow_ipc.h"
 
+using namespace duckdb_yyjson; // NOLINT
+
 namespace duckdb {
 
 namespace {
+
+//! A new uuidv7. DuckDB's argument-free overload asks the kernel for a seed on every call;
+//! one seeded engine per thread gives every request its ids without system calls.
+string QuackapiRandomUuid() {
+	static thread_local RandomEngine engine;
+	return UUID::ToString(UUIDv7::GenerateRandomUUID(engine));
+}
 
 //! Active connection for this httplib worker — set around process_request so a
 //! matched CREATE ROUTE … TIMEOUT can extend SocketStream + SO_*TIMEO deadlines.
@@ -328,8 +343,15 @@ bool CompressZstd(const string &input, string &output) {
 		return false;
 	}
 	output.resize(bound);
-	auto written = duckdb_zstd::ZSTD_compress(&output[0], bound, input.data(), input.size(),
-	                                          /*level=*/3);
+	// A compression context is about a megabyte of tables. Keep one per worker thread
+	// instead of allocating and clearing it for every response.
+	static thread_local std::unique_ptr<duckdb_zstd::ZSTD_CCtx, decltype(&duckdb_zstd::ZSTD_freeCCtx)> context(
+	    duckdb_zstd::ZSTD_createCCtx(), duckdb_zstd::ZSTD_freeCCtx);
+	if (!context) {
+		return false;
+	}
+	auto written = duckdb_zstd::ZSTD_compressCCtx(context.get(), &output[0], bound, input.data(), input.size(),
+	                                              /*level=*/3);
 	if (duckdb_zstd::ZSTD_isError(written)) {
 		return false;
 	}
@@ -348,71 +370,6 @@ bool CompressGzip(const string &input, string &output) {
 		return true;
 	} catch (...) {
 		return false;
-	}
-}
-
-//! Render a DuckDB Value as JSON. The database typed the column — the JSON
-//! representation follows the type, not string-formatting heuristics.
-string ValueToJson(const Value &value) {
-	if (value.IsNull()) {
-		return "null";
-	}
-	auto &type = value.type();
-	switch (type.id()) {
-	case LogicalTypeId::VARIANT:
-		// DuckDB owns the VARIANT representation. Unwrap it to native Values so
-		// nested objects, lists, scalars and variant null retain their JSON types.
-		return ValueToJson(VariantValue::GetValue(value));
-	case LogicalTypeId::BOOLEAN:
-		return value.GetValue<bool>() ? "true" : "false";
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::DECIMAL:
-		return value.ToString();
-	case LogicalTypeId::FLOAT:
-	case LogicalTypeId::DOUBLE: {
-		auto d = value.GetValue<double>();
-		if (std::isnan(d) || std::isinf(d)) {
-			// JSON has no NaN/Infinity — mirror FastAPI/ujson and emit null
-			return "null";
-		}
-		return value.ToString();
-	}
-	case LogicalTypeId::LIST: {
-		auto &children = ListValue::GetChildren(value);
-		string result = "[";
-		for (idx_t i = 0; i < children.size(); i++) {
-			if (i > 0) {
-				result += ",";
-			}
-			result += ValueToJson(children[i]);
-		}
-		result += "]";
-		return result;
-	}
-	case LogicalTypeId::STRUCT: {
-		auto &children = StructValue::GetChildren(value);
-		auto &child_types = StructType::GetChildTypes(type);
-		string result = "{";
-		for (idx_t i = 0; i < children.size(); i++) {
-			if (i > 0) {
-				result += ",";
-			}
-			result +=
-			    "\"" + QuackapiJsonEscape(child_types[i].first.GetIdentifierName()) + "\":" + ValueToJson(children[i]);
-		}
-		result += "}";
-		return result;
-	}
-	default:
-		return "\"" + QuackapiJsonEscape(value.ToString()) + "\"";
 	}
 }
 
@@ -697,10 +654,15 @@ bool TryExtractFlatJsonObject(const string &raw_body, case_insensitive_map_t<Jso
 	return false;
 }
 
+using JsonDocument = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
+
+//! JSONCommon::READ_FLAG of DuckDB's json extension.
+constexpr yyjson_read_flag QUACKAPI_JSON_READ_FLAGS =
+    YYJSON_READ_ALLOW_INF_AND_NAN | YYJSON_READ_ALLOW_TRAILING_COMMAS | YYJSON_READ_BIGNUM_AS_RAW;
+
 //! Extract top-level JSON object fields as string values for binding.
 //! On invalid JSON sets err_json and returns false. Arrays/non-objects → model_attributes_type.
-bool ExtractJsonBodyFields(Connection &con, const string &raw_body, case_insensitive_map_t<JsonBodyField> &fields,
-                           string &err_json) {
+bool ExtractJsonBodyFields(const string &raw_body, case_insensitive_map_t<JsonBodyField> &fields, string &err_json) {
 	fields.clear();
 	if (raw_body.empty()) {
 		err_json = ValidationErrorJsonBody("JSON decode error", "json_invalid");
@@ -710,79 +672,73 @@ bool ExtractJsonBodyFields(Connection &con, const string &raw_body, case_insensi
 	if (TryExtractFlatJsonObject(raw_body, fields)) {
 		return true;
 	}
-	// json_each lives in the JSON extension and is not available when automatic
-	// extension loading is disabled. Loading a bundled extension is idempotent.
-	auto json_load = con.Query("LOAD json");
-	if (json_load->HasError()) {
-		err_json = ValidationErrorJsonBody("JSON extension unavailable", "value_error");
-		return false;
-	}
-	// Validate JSON parse first (TRY_CAST → NULL on failure).
-	auto check = con.Query("SELECT TRY_CAST(? AS JSON) IS NOT NULL", Value(raw_body));
-	if (check->HasError()) {
+	// Everything else goes through the JSON parser DuckDB's own json extension uses, with the
+	// same flags, so a member reads as json_each would return it without a query per request.
+	JsonDocument document(yyjson_read(raw_body.data(), raw_body.size(), QUACKAPI_JSON_READ_FLAGS), yyjson_doc_free);
+	if (!document) {
 		err_json = ValidationErrorJsonBody("JSON decode error", "json_invalid");
 		return false;
 	}
-	auto check_chunk = check->Fetch();
-	if (!check_chunk || check_chunk->size() == 0 || !check_chunk->GetValue(0, 0).GetValue<bool>()) {
-		err_json = ValidationErrorJsonBody("JSON decode error", "json_invalid");
-		return false;
-	}
+	auto root = yyjson_doc_get_root(document.get());
 	// Must be an object to extract named fields (FastAPI body model).
-	auto type_res = con.Query("SELECT json_type(?::JSON)", Value(raw_body));
-	if (type_res->HasError()) {
-		err_json = ValidationErrorJsonBody("JSON decode error", "json_invalid");
-		return false;
-	}
-	auto type_chunk = type_res->Fetch();
-	string jtype = type_chunk && type_chunk->size() > 0 && !type_chunk->GetValue(0, 0).IsNull()
-	                   ? type_chunk->GetValue(0, 0).GetValue<string>()
-	                   : string();
-	if (jtype != "OBJECT") {
+	if (!yyjson_is_obj(root)) {
 		err_json = ValidationErrorJsonBody("Input should be a valid dictionary or object to extract fields from",
 		                                   "model_attributes_type");
 		return false;
 	}
-	// json_each supplies the literal key, so keys containing dots or other JSONPath
-	// metacharacters cannot be reinterpreted as a path expression.
-	auto fields_res = con.Query("SELECT key, "
-	                            "  CASE type "
-	                            "    WHEN 'VARCHAR' THEN json_extract_string(value, '$') "
-	                            "    WHEN 'NULL' THEN NULL "
-	                            "    ELSE CAST(value AS VARCHAR) "
-	                            "  END AS val, CAST(value AS VARCHAR) AS json_value "
-	                            "FROM json_each(?::JSON)",
-	                            Value(raw_body));
-	if (fields_res->HasError()) {
-		err_json = ValidationErrorJsonBody("JSON decode error", "json_invalid");
-		return false;
-	}
-	while (true) {
-		auto chunk = fields_res->Fetch();
-		if (!chunk || chunk->size() == 0) {
-			break;
+	size_t index, count;
+	yyjson_val *key, *member;
+	yyjson_obj_foreach(root, index, count, key, member) {
+		string name(yyjson_get_str(key), yyjson_get_len(key));
+		if (yyjson_is_null(member)) {
+			fields[name] = {string(), true, "null"};
+			continue;
 		}
-		for (idx_t row = 0; row < chunk->size(); row++) {
-			auto key_v = chunk->GetValue(0, row);
-			if (key_v.IsNull()) {
-				continue;
-			}
-			string key = key_v.GetValue<string>();
-			auto val_v = chunk->GetValue(1, row);
-			if (val_v.IsNull()) {
-				fields[key] = {string(), true, "null"};
-				continue;
-			}
-			auto json_v = chunk->GetValue(2, row);
-			fields[key] = {val_v.GetValue<string>(), false, json_v.IsNull() ? string() : json_v.GetValue<string>()};
+		size_t json_size = 0;
+		std::unique_ptr<char, decltype(&free)> json(
+		    yyjson_val_write_opts(member, YYJSON_WRITE_ALLOW_INF_AND_NAN, nullptr, &json_size, nullptr), free);
+		if (!json) {
+			err_json = ValidationErrorJsonBody("JSON decode error", "json_invalid");
+			return false;
 		}
+		string json_value(json.get(), json_size);
+		string value = yyjson_is_str(member) ? string(yyjson_get_str(member), yyjson_get_len(member)) : json_value;
+		fields[name] = {std::move(value), false, std::move(json_value)};
 	}
 	return true;
+}
+
+//! Call a two-argument JSON function directly, without parsing and planning a query around it.
+//! False on any failure or NULL: the caller then runs the query that explains what was wrong.
+bool TryCallJsonFunction(Connection &con, const char *function, const string &first, const string &second, Value &out) {
+	try {
+		Value result;
+		con.context->RunFunctionInTransaction([&]() {
+			vector<unique_ptr<Expression>> arguments;
+			arguments.push_back(make_uniq<BoundConstantExpression>(Value(first)));
+			arguments.push_back(make_uniq<BoundConstantExpression>(Value(second)));
+			FunctionBinder binder(*con.context);
+			auto call = binder.BindScalarFunction(DEFAULT_SCHEMA, function, std::move(arguments));
+			result = ExpressionExecutor::EvaluateScalar(*con.context, *call, true);
+		});
+		if (result.IsNull()) {
+			return false;
+		}
+		out = std::move(result);
+		return true;
+	} catch (std::exception &) {
+		return false;
+	}
 }
 
 //! Validate body against BODY SCHEMA using community json_schema extension.
 //! json_schema_validate returns true on pass and THROWS on fail — wrap with try().
 bool ValidateBodySchema(Connection &con, const string &schema, const string &raw_body, string &err_json) {
+	Value valid;
+	if (TryCallJsonFunction(con, "json_schema_validate", schema, raw_body, valid) &&
+	    valid.type().id() == LogicalTypeId::BOOLEAN && valid.GetValue<bool>()) {
+		return true;
+	}
 	// CREATE ROUTE resolves this dependency before requests start. LOAD is
 	// idempotent on the database instance; never install from a request path.
 	auto load = con.Query("LOAD json_schema");
@@ -828,6 +784,9 @@ bool ValidateBodySchema(Connection &con, const string &schema, const string &raw
 //! is a DuckDB type structure and validates/coerces through the engine itself.
 bool TransformTypedBody(Connection &con, const string &body_type, const string &raw_body, Value &out,
                         string &err_json) {
+	if (TryCallJsonFunction(con, "json_transform_strict", raw_body, body_type, out)) {
+		return true;
+	}
 	auto result = con.Query("SELECT try(json_transform_strict(?::JSON, ?::JSON))", Value(raw_body), Value(body_type));
 	// json_transform is supplied by DuckDB's bundled json extension. Test and
 	// embedded deployments may turn automatic extension loading off, so load it
@@ -1324,7 +1283,7 @@ string RowJsonObject(const vector<string> &names, const vector<Value> &cols) {
 			json += ",";
 		}
 		first = false;
-		json += "\"" + QuackapiJsonEscape(names[c]) + "\":" + ValueToJson(cols[c]);
+		json += "\"" + QuackapiJsonEscape(names[c]) + "\":" + QuackapiValueToJson(cols[c]);
 	}
 	json += "}";
 	return json;
@@ -1506,9 +1465,9 @@ bool IsSpecialResponseColumn(const string &name) {
 	return lower == "location" || lower == "set_cookie" || lower == "set-cookie";
 }
 
-void SetJson(quackapi_httplib::Response &res, int status, const string &body) {
+void SetJson(quackapi_httplib::Response &res, int status, string body) {
 	res.status = status;
-	res.set_content(body, "application/json");
+	res.set_content(std::move(body), "application/json");
 }
 
 //! Response mode inferred from the single output column's name — the database
@@ -1650,110 +1609,11 @@ BodyFormat ResolveBodyFormat(const QuackapiRoute &route, const quackapi_httplib:
 	return saw_recognized ? best : BodyFormat::JSON;
 }
 
-//! RFC 4180-style CSV field escape (quote when needed).
-string CsvEscapeField(const string &input) {
-	bool need_quote = false;
-	for (unsigned char c : input) {
-		if (c == '"' || c == ',' || c == '\n' || c == '\r') {
-			need_quote = true;
-			break;
-		}
-	}
-	if (!need_quote) {
-		return input;
-	}
-	string out;
-	out.reserve(input.size() + 2);
-	out += '"';
-	for (unsigned char c : input) {
-		if (c == '"') {
-			out += "\"\"";
-		} else {
-			out += static_cast<char>(c);
-		}
-	}
-	out += '"';
-	return out;
-}
-
-//! Cell text for CSV: null → empty; scalars ToString; nested → JSON text.
-string ValueToCsvCell(const Value &value) {
-	if (value.IsNull()) {
-		return "";
-	}
-	auto id = value.type().id();
-	if (id == LogicalTypeId::LIST || id == LogicalTypeId::STRUCT || id == LogicalTypeId::MAP) {
-		return ValueToJson(value);
-	}
-	return value.ToString();
-}
-
-//! Single-row JSON object (ENVELOPE object). Caller guarantees rows.size() == 1.
-string SerializeRowJsonObject(const vector<string> &names, const vector<idx_t> &data_cols, const vector<Value> &cols) {
-	string body = "{";
-	bool first_col = true;
-	for (auto col : data_cols) {
-		if (!first_col) {
-			body += ",";
-		}
-		first_col = false;
-		body += "\"" + QuackapiJsonEscape(names[col]) + "\":" + ValueToJson(cols[col]);
-	}
-	body += "}";
-	return body;
-}
-
 string EmptyResultBody(const QuackapiRoute &route) {
 	if (!route.empty_body.empty()) {
 		return route.empty_body;
 	}
 	return "{\"detail\":\"Not Found\"}";
-}
-
-string SerializeRowsNdjson(const vector<string> &names, const vector<idx_t> &data_cols,
-                           const vector<vector<Value>> &rows) {
-	string body;
-	for (auto &cols : rows) {
-		body += "{";
-		bool first_col = true;
-		for (auto col : data_cols) {
-			if (!first_col) {
-				body += ",";
-			}
-			first_col = false;
-			body += "\"" + QuackapiJsonEscape(names[col]) + "\":" + ValueToJson(cols[col]);
-		}
-		body += "}\n";
-	}
-	return body;
-}
-
-string SerializeRowsCsv(const vector<string> &names, const vector<idx_t> &data_cols,
-                        const vector<vector<Value>> &rows) {
-	string body;
-	// header
-	for (idx_t i = 0; i < data_cols.size(); i++) {
-		if (i > 0) {
-			body += ",";
-		}
-		body += CsvEscapeField(names[data_cols[i]]);
-	}
-	body += "\n";
-	for (auto &cols : rows) {
-		for (idx_t i = 0; i < data_cols.size(); i++) {
-			if (i > 0) {
-				body += ",";
-			}
-			auto col = data_cols[i];
-			string cell;
-			if (col < cols.size()) {
-				cell = ValueToCsvCell(cols[col]);
-			}
-			body += CsvEscapeField(cell);
-		}
-		body += "\n";
-	}
-	return body;
 }
 
 //! Create the typed staging table used by the native Parquet writer.
@@ -2233,38 +2093,35 @@ QuackapiExecResponse QuackapiExecResult(QueryResult &result, idx_t max_response_
 			                                                                    : "text/plain; charset=utf-8");
 		}
 		string location;
+		QuackapiRowWriter writer(json ? QuackapiRowFormat::JSON_OBJECT : QuackapiRowFormat::TEXT, names,
+		                         result.GetTypes(), data_cols);
 		while (auto chunk = result.Fetch()) {
+			if (typed_rows) {
+				typed_rows->AppendChunk(*chunk);
+			}
+			writer.SetChunk(*chunk);
 			for (idx_t row = 0; row < chunk->size(); row++) {
-				vector<Value> cols;
-				child_list_t<Value> typed_columns;
-				for (idx_t col = 0; col < chunk->ColumnCount(); col++) {
-					auto value = chunk->GetValue(col, row);
-					cols.push_back(value);
+				if (json && out.rows) {
+					out.body += ',';
 				}
-				if (typed_rows)
-					typed_rows->AppendRow(cols);
-				if (json) {
-					auto encoded = SerializeRowJsonObject(names, data_cols, cols);
-					if (out.body.size() + encoded.size() + (out.rows ? 1 : 0) + 1 > max_response_bytes) {
-						return ExecJsonResponse(507, "{\"detail\":\"Response exceeds configured byte limit\"}");
-					}
-					if (out.rows) {
-						out.body += ',';
-					}
-					out.body += encoded;
-				} else if (!data_cols.empty() && !cols[data_cols[0]].IsNull()) {
-					out.body += cols[data_cols[0]].ToString();
-				}
-				if (location_col < cols.size() && !cols[location_col].IsNull() && location.empty()) {
-					location = cols[location_col].ToString();
-				}
-				if (set_cookie_col < cols.size() && !cols[set_cookie_col].IsNull()) {
-					out.headers.emplace_back("Set-Cookie", cols[set_cookie_col].ToString());
-				}
-				out.rows++;
-				if (out.body.size() > max_response_bytes) {
+				writer.AppendRow(row, out.body);
+				// The closing bracket counts towards the limit too.
+				if (out.body.size() + (json ? 1 : 0) > max_response_bytes) {
 					return ExecJsonResponse(507, "{\"detail\":\"Response exceeds configured byte limit\"}");
 				}
+				if (location_col < names.size() && location.empty()) {
+					auto value = chunk->GetValue(location_col, row);
+					if (!value.IsNull()) {
+						location = value.ToString();
+					}
+				}
+				if (set_cookie_col < names.size()) {
+					auto value = chunk->GetValue(set_cookie_col, row);
+					if (!value.IsNull()) {
+						out.headers.emplace_back("Set-Cookie", value.ToString());
+					}
+				}
+				out.rows++;
 			}
 		}
 		if (json) {
@@ -2393,7 +2250,7 @@ bool IsPlainExecRoute(const QuackapiRoute &route, BodyFormat body_format) {
 	       body_format == BodyFormat::JSON;
 }
 
-void ApplyExecResponse(quackapi_httplib::Response &res, const QuackapiExecResponse &response) {
+void ApplyExecResponse(quackapi_httplib::Response &res, QuackapiExecResponse response) {
 	res.status = response.status;
 	string content_type;
 	for (auto &header : response.headers) {
@@ -2407,7 +2264,7 @@ void ApplyExecResponse(quackapi_httplib::Response &res, const QuackapiExecRespon
 	if (content_type.empty()) {
 		res.body.clear();
 	} else {
-		res.set_content(response.body, content_type);
+		res.set_content(std::move(response.body), content_type);
 	}
 }
 
@@ -3205,7 +3062,7 @@ string QuackapiHttpServer::NextRequestId(DatabaseInstance &db) {
 	// Always C++ uuidv7 — never SELECT per request (tsid() was a multi-ms tax
 	// on every route including /hello). request_id_source is informational.
 	(void)db;
-	return UUID::ToString(UUIDv7::GenerateRandomUUID());
+	return QuackapiRandomUuid();
 }
 
 //! Client-supplied X-Request-ID: strip controls / non-printable, cap at 128 chars.
@@ -3243,7 +3100,7 @@ static bool IsAllZero(const string &value) {
 }
 
 static string RandomTraceHex(idx_t length) {
-	auto raw = StringUtil::Replace(UUID::ToString(UUIDv7::GenerateRandomUUID()), "-", "");
+	auto raw = StringUtil::Replace(QuackapiRandomUuid(), "-", "");
 	return length == 16 ? raw.substr(16, length) : raw.substr(0, length);
 }
 
@@ -4951,7 +4808,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 					// A native BODY TYPE bound only through $body can be an object or
 					// array. It does not need the flat-field extractor; the native
 					// transform below validates the complete payload directly.
-					if (needs_json_field_extraction && !ExtractJsonBodyFields(con, req.body, body_fields, err_json)) {
+					if (needs_json_field_extraction && !ExtractJsonBodyFields(req.body, body_fields, err_json)) {
 						SetJson(res, 422, err_json);
 						finish();
 						return;
@@ -5446,7 +5303,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started)
 				        .count();
 				rows_out = NumericCast<int64_t>(response.rows);
-				ApplyExecResponse(res, response);
+				ApplyExecResponse(res, std::move(response));
 				finish();
 				return;
 			}
@@ -5573,9 +5430,6 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		const bool object_envelope =
 		    StringUtil::Lower(match.route.response_envelope.empty() ? "array" : match.route.response_envelope) ==
 		    "object";
-		const bool count_json_bytes =
-		    body_format == BodyFormat::JSON && mode == ResponseMode::JSON && !data_cols.empty();
-
 		if (body_format == BodyFormat::ARROW && mode == ResponseMode::JSON && !data_cols.empty()) {
 			idx_t row_count = 0;
 			string location;
@@ -5664,59 +5518,77 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			return;
 		}
 
-		// Encode JSON as native chunks are fetched; retain row Values only for other formats.
+		// Encode the body as native chunks are fetched; only FORMAT binary keeps row Values.
+		const bool binary = body_format == BodyFormat::BINARY;
+		const bool json_array = body_format == BodyFormat::JSON && mode == ResponseMode::JSON && !object_envelope;
+		auto row_format = QuackapiRowFormat::JSON_OBJECT;
+		if (mode != ResponseMode::JSON) {
+			row_format = QuackapiRowFormat::TEXT;
+		} else if (body_format == BodyFormat::CSV) {
+			row_format = QuackapiRowFormat::CSV;
+		}
+		const bool line_per_row =
+		    mode == ResponseMode::JSON && (body_format == BodyFormat::CSV || body_format == BodyFormat::NDJSON);
+		QuackapiRowWriter writer(row_format, names, result->GetTypes(), data_cols);
 		vector<vector<Value>> rows;
-		string json_body = object_envelope ? string() : "[";
+		string body;
+		if (json_array) {
+			body = "[";
+		} else if (row_format == QuackapiRowFormat::CSV) {
+			writer.AppendCsvHeader(body);
+			body += '\n';
+		}
 		string location_value;
 		vector<string> set_cookie_values;
 		idx_t row_count = 0;
-		idx_t response_value_bytes = count_json_bytes && !object_envelope ? 2 : 0;
+		idx_t binary_bytes = 0;
 		while (true) {
 			auto chunk = result->Fetch();
 			if (!chunk || chunk->size() == 0) {
 				break;
 			}
+			if (!binary && !data_cols.empty()) {
+				writer.SetChunk(*chunk);
+			}
 			for (idx_t row = 0; row < chunk->size(); row++) {
-				vector<Value> cols;
-				cols.resize(chunk->ColumnCount());
-				for (idx_t col = 0; col < chunk->ColumnCount(); col++) {
-					cols[col] = chunk->GetValue(col, row);
-					if (!count_json_bytes) {
-						response_value_bytes += cols[col].type().id() == LogicalTypeId::BLOB && !cols[col].IsNull()
-						                            ? cols[col].GetValueUnsafe<string>().size()
-						                            : cols[col].ToString().size();
+				if (binary) {
+					vector<Value> cols;
+					for (idx_t col = 0; col < chunk->ColumnCount(); col++) {
+						cols.push_back(chunk->GetValue(col, row));
+						binary_bytes += cols[col].type().id() == LogicalTypeId::BLOB && !cols[col].IsNull()
+						                    ? cols[col].GetValueUnsafe<string>().size()
+						                    : cols[col].ToString().size();
 					}
-					if (response_value_bytes > static_cast<idx_t>(options.max_response_bytes)) {
-						SetJson(res, 507, "{\"detail\":\"Response exceeds configured byte limit\"}");
-						finish();
-						return;
+					rows.push_back(std::move(cols));
+				} else if (!data_cols.empty()) {
+					if (json_array && row_count != 0) {
+						body += ',';
+					}
+					writer.AppendRow(row, body);
+					if (line_per_row) {
+						body += '\n';
 					}
 				}
-				if (count_json_bytes) {
-					auto encoded_row = SerializeRowJsonObject(names, data_cols, cols);
-					response_value_bytes += encoded_row.size();
-					if (!object_envelope && row_count != 0)
-						response_value_bytes++;
-					if (response_value_bytes > static_cast<idx_t>(options.max_response_bytes)) {
-						SetJson(res, 507, "{\"detail\":\"Response exceeds configured byte limit\"}");
-						finish();
-						return;
-					}
-					if (!object_envelope && row_count != 0) {
-						json_body += ',';
-					}
-					json_body += encoded_row;
+				// The closing bracket of a JSON array counts towards the limit too.
+				if (std::max<idx_t>(binary_bytes, body.size() + (json_array ? 1 : 0)) >
+				    static_cast<idx_t>(options.max_response_bytes)) {
+					SetJson(res, 507, "{\"detail\":\"Response exceeds configured byte limit\"}");
+					finish();
+					return;
 				}
-				if (location_col < cols.size() && !cols[location_col].IsNull() && location_value.empty()) {
-					location_value = cols[location_col].ToString();
+				if (location_col < names.size() && location_value.empty()) {
+					auto value = chunk->GetValue(location_col, row);
+					if (!value.IsNull()) {
+						location_value = value.ToString();
+					}
 				}
-				if (set_cookie_col < cols.size() && !cols[set_cookie_col].IsNull()) {
-					set_cookie_values.push_back(cols[set_cookie_col].ToString());
+				if (set_cookie_col < names.size()) {
+					auto value = chunk->GetValue(set_cookie_col, row);
+					if (!value.IsNull()) {
+						set_cookie_values.push_back(value.ToString());
+					}
 				}
 				row_count++;
-				if (!count_json_bytes) {
-					rows.push_back(std::move(cols));
-				}
 			}
 		}
 		rows_out = static_cast<int64_t>(row_count);
@@ -5794,15 +5666,8 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		// concatenated in order, so a query returning fragments streams a page.
 		// Column-name modes win over FORMAT / Accept.
 		if (mode != ResponseMode::JSON) {
-			string body;
-			idx_t col = data_cols[0];
-			for (auto &cols : rows) {
-				if (col < cols.size() && !cols[col].IsNull()) {
-					body += cols[col].ToString();
-				}
-			}
 			res.status = match.route.status;
-			res.set_content(body,
+			res.set_content(std::move(body),
 			                mode == ResponseMode::HTML ? "text/html; charset=utf-8" : "text/plain; charset=utf-8");
 			// Keep body so Content-Length is correct; httplib omits the body for HEAD.
 			finish();
@@ -5810,13 +5675,10 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		}
 
 		// Serialize rows: json array | json object | ndjson | csv | parquet | arrow.
-		string body;
 		const char *content_type = "application/json";
 		if (body_format == BodyFormat::NDJSON) {
-			body = SerializeRowsNdjson(names, data_cols, rows);
 			content_type = "application/x-ndjson";
 		} else if (body_format == BodyFormat::CSV) {
-			body = SerializeRowsCsv(names, data_cols, rows);
 			content_type = "text/csv; charset=utf-8";
 		} else if (body_format == BodyFormat::PARQUET) {
 			body.clear(); // Non-empty Parquet results are handled from native chunks above.
@@ -5832,21 +5694,18 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			if (row_count == 0) {
 				// No EMPTY STATUS → JSON null (array default remains []).
 				body = "null";
-			} else {
-				body = std::move(json_body);
 			}
-			SetJson(res, match.route.status, body);
+			SetJson(res, match.route.status, std::move(body));
 			finish();
 			return;
 		} else {
-			json_body += ']';
-			body = std::move(json_body);
-			SetJson(res, match.route.status, body);
+			body += ']';
+			SetJson(res, match.route.status, std::move(body));
 			finish();
 			return;
 		}
 		res.status = match.route.status;
-		res.set_content(body, content_type);
+		res.set_content(std::move(body), content_type);
 		// Keep body so Content-Length is correct; httplib omits the body for HEAD.
 	} catch (std::exception &ex) {
 		SetInternalError(res, ex.what());
