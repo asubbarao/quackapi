@@ -1,0 +1,207 @@
+# name: test/sql/quackapi_param_types.test
+# description: PARAM with any DuckDB type, PATTERN, repeated values, {name:path} and which route wins
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TYPE mood AS ENUM ('happy', 'sad', 'calm');
+
+statement ok
+CREATE ROUTE typed GET '/typed'
+  PARAM day DATE
+  PARAM id UUID DEFAULT '00000000-0000-0000-0000-000000000001'
+  PARAM feeling mood DEFAULT 'calm'
+  PARAM price DECIMAL(6, 2) DEFAULT 1 GE 0
+  PARAM at TIMESTAMPTZ DEFAULT NULL
+AS SELECT $day AS day, $id AS id, $feeling AS feeling, $price AS price, $at IS NULL AS no_time;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/typed?day=2026-01-31&feeling=sad&price=9.5');
+----
+200	[{"day":"2026-01-31","id":"00000000-0000-0000-0000-000000000001","feeling":"sad","price":9.50,"no_time":true}]
+
+query III
+SELECT status, decode(body)->'$.detail[*].loc', decode(body)->>'$.detail[2].msg'
+FROM quackapi_request('GET', '/typed?day=2026-02-31&id=7&feeling=angry');
+----
+422	[["query","day"], ["query","id"], ["query","feeling"]]	Input should be 'happy', 'sad' or 'calm'
+
+query II
+SELECT status, decode(body)->>'$.detail[0].msg' FROM quackapi_request('GET', '/typed?day=2026-01-31&price=-1');
+----
+422	Input should be greater than or equal to 0
+
+statement error
+CREATE ROUTE unknown_type GET '/unknown-type' PARAM x WIBBLE AS SELECT $x AS x;
+----
+unknown type or option "WIBBLE"
+
+# A pattern matches anywhere unless it is anchored, as in Pydantic.
+statement ok
+CREATE ROUTE zip GET '/zip/:code' PARAM code VARCHAR PATTERN '^[0-9]{5}$' AS SELECT $code AS code;
+
+query I
+SELECT status FROM quackapi_request('GET', '/zip/02139');
+----
+200
+
+query IIII
+SELECT status, decode(body)->'$.detail[0].loc', decode(body)->>'$.detail[0].msg', decode(body)->>'$.detail[0].type' FROM quackapi_request('GET', '/zip/0213x');
+----
+422	["path","code"]	String should match pattern '^[0-9]{5}$'	string_pattern_mismatch
+
+statement error
+CREATE ROUTE bad_pattern GET '/bad-pattern' PARAM x VARCHAR PATTERN '(' AS SELECT $x AS x;
+----
+invalid PATTERN
+
+# ?tag=a&tag=b
+statement ok
+CREATE ROUTE tags GET '/tags' PARAM tag VARCHAR[] MIN_LENGTH 2 DEFAULT '[]' AS SELECT $tag AS tags, len($tag) AS n;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/tags?tag=red&tag=a%2Cb&other=1&tag=blue');
+----
+[{"tags":["red","a,b","blue"],"n":3}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/tags?tag=red');
+----
+[{"tags":["red"],"n":1}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/tags');
+----
+[{"tags":[],"n":0}]
+
+query II
+SELECT status, decode(body)->'$.detail[*].loc' FROM quackapi_request('GET', '/tags?tag=red&tag=x&tag=y');
+----
+422	[["query","tag",1], ["query","tag",2]]
+
+statement ok
+CREATE ROUTE ids GET '/ids' PARAM id INTEGER[] AS SELECT list_sum($id)::INTEGER AS total;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/ids?id=1&id=2');
+----
+[{"total":3}]
+
+# The whole list in one value still works.
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/ids?id=[1,2,3]');
+----
+[{"total":6}]
+
+query II
+SELECT status, decode(body)->'$.detail[0].loc' FROM quackapi_request('GET', '/ids?id=1&id=2.5');
+----
+422	["query","id",1]
+
+query II
+SELECT status, decode(body)->'$.detail[0].loc' FROM quackapi_request('GET', '/ids');
+----
+422	["query","id"]
+
+# Lists and objects in a JSON body are read as JSON, escapes included.
+statement ok
+CREATE ROUTE order POST '/order' PARAM notes VARCHAR[] PARAM address STRUCT(city VARCHAR, zip INTEGER) AS
+SELECT $notes AS notes, $address.city AS city;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/order', '{"notes":["say \"hi\", twice","caf\u00e9"],"address":{"city":"O''Hara, IL","zip":60018}}');
+----
+[{"notes":["say \"hi\", twice","café"],"city":"O'Hara, IL"}]
+
+query II
+SELECT status, decode(body)->'$.detail[0].loc' FROM quackapi_request('POST', '/order', '{"notes":[],"address":{"city":"X","zip":"no"}}');
+----
+422	["body","address","zip"]
+
+# The rest of the path, slashes included.
+statement ok
+CREATE ROUTE files GET '/files/{name:path}' AS SELECT $name AS name;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/files/a/b%20c/d.txt');
+----
+[{"name":"a/b c/d.txt"}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/files/');
+----
+[{"name":""}]
+
+query I
+SELECT status FROM quackapi_request('GET', '/files');
+----
+307
+
+query I
+SELECT status FROM quackapi_request('GET', '/files/a/%2e%2e/secret');
+----
+404
+
+statement error
+CREATE ROUTE files_middle GET '/files/{name:path}/size' AS SELECT $name AS name;
+----
+must come last
+
+# The route that says more about the path wins, whichever came first.
+statement ok
+CREATE ROUTE me GET '/users/me' AS SELECT 'me' AS who;
+
+statement ok
+CREATE ROUTE user_by_id GET '/users/:id' AS SELECT 'user ' || $id AS who;
+
+statement ok
+CREATE ROUTE everything GET '/{rest:path}' AS SELECT 'rest ' || $rest AS who;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/users/me');
+----
+[{"who":"me"}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/users/7');
+----
+[{"who":"user 7"}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/users/7/pets');
+----
+[{"who":"rest users/7/pets"}]
+
+# Mistakes inside a nested body are named at their own place, all of them.
+statement ok
+CREATE ROUTE order_items POST '/orders' BODY TYPE '{"customer":"VARCHAR","items":[{"id":"INTEGER","due":"DATE"}]}'
+AS SELECT len($body.items) AS items;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/orders',
+  '{"items":[{"id":1,"due":"2026-02-01"},{"id":"one","due":"2026-02-31"},{"due":null},7]}');
+----
+422	{"detail":[{"loc":["body","customer"],"msg":"Field required","type":"missing"},{"loc":["body","items",1,"id"],"msg":"Input should be a valid INTEGER","type":"type_error"},{"loc":["body","items",1,"due"],"msg":"Input should be a valid DATE","type":"type_error"},{"loc":["body","items",2,"id"],"msg":"Field required","type":"missing"},{"loc":["body","items",3],"msg":"Input should be a valid dictionary or object","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/orders', '{"items":');
+----
+422	{"detail":[{"loc":["body"],"msg":"JSON decode error","type":"json_invalid"}]}
+
+query II
+SELECT status, len(decode(body)::JSON->'detail'->>'$[*].loc')
+FROM quackapi_request('POST', '/orders', '{"customer":"x","items":[' || repeat('1,', 5000) || '1]}');
+----
+422	100
+
+statement ok
+CREATE ROUTE struct_param POST '/struct-param' PARAM items STRUCT(id INTEGER, qty INTEGER)[] AS SELECT len($items) AS n;
+
+query II
+SELECT status, decode(body)::JSON->'$.detail[*].loc'
+FROM quackapi_request('POST', '/struct-param', '{"items":[{"id":1,"qty":2},{"id":2,"qty":"lots"}]}');
+----
+422	[["body","items",1,"qty"]]

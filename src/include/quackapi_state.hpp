@@ -9,6 +9,7 @@
 #include <thread>
 #include <tuple>
 
+#include <functional>
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -18,6 +19,10 @@
 #include "quackapi_api_keys.hpp"
 #include "quackapi_handler_cache.hpp"
 #include "quackapi_server.hpp"
+
+namespace duckdb_re2 {
+class Regex;
+} // namespace duckdb_re2
 
 namespace duckdb {
 
@@ -75,6 +80,20 @@ struct QuackapiParamSpec {
 	idx_t min_length = 0;
 	bool has_max_length = false;
 	idx_t max_length = 0;
+	//! PATTERN: a regular expression the text must match somewhere, like Pydantic's.
+	string pattern;
+	//! Set from type_name and pattern when the route is created.
+	LogicalType type;
+	shared_ptr<duckdb_re2::Regex> regex;
+};
+
+//! What the API docs say about a route beyond its SQL.
+struct QuackapiRouteDocs {
+	string summary;
+	string description;
+	//! Comma-separated.
+	string tags;
+	bool deprecated = false;
 };
 
 //! One durable job queue registered via CREATE QUEUE.
@@ -146,8 +165,10 @@ struct QuackapiRoute {
 	bool body_blob = false;
 	//! Group this route joined (empty if none). Pattern/auth already expanded.
 	string group_name;
-	//! OpenAPI tags CSV (from group inheritance or future per-route tags).
-	string tags;
+	//! Its tags fall back to the group's.
+	QuackapiRouteDocs docs;
+	//! Send rows as they are produced instead of collecting the answer first. FORMAT csv or ndjson only.
+	bool stream = false;
 	//! Optional per-route request-body ceiling in bytes. Zero inherits the 8 MiB default.
 	int64_t max_request_bytes = 0;
 	//! RATE LIMIT <n> PER <seconds> [BY ip|token|key]. n==0 disables.
@@ -331,7 +352,9 @@ public:
 	//! Host for the server on port, if any. Returns false if none.
 	bool GetServerHost(int port, string &host_out);
 	//! (host, port, http_client_active, http_client_reason) for each running server.
-	vector<std::tuple<string, int, string, string>> ListServers();
+	vector<QuackapiServerLoad> ListServers();
+	//! Runs `callback` on every running server while none can stop.
+	void ForEachServer(const std::function<void(QuackapiHttpServer &)> &callback);
 	//! Snapshot one server's request ring; port 0 means the only running server.
 	//! A port is required when more than one server is running.
 	vector<QuackapiRequestRecord> SnapshotRequests(int port = 0);

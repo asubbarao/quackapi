@@ -16,6 +16,10 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Headers, cookies, redirects, status codes | [Headers](guide/headers-cookies-redirects.md) | `test/conformance/` |
 | JSON, NDJSON, CSV, Parquet, Arrow, HTML and text answers | [Response formats](guide/response-formats.md) | `quackapi_format.test`, `quackapi_arrow.test`, `quackapi_parquet_native.test` |
 | One object instead of a list, and a status for "no rows" | [Response formats](guide/response-formats.md) | `quackapi_envelope.test` |
+| Any DuckDB type as a parameter, patterns, repeated values, the rest of a path | [Routes](guide/routes-and-params.md) | `quackapi_param_types.test` |
+| Status, headers and errors decided by the handler; 409 and 422 for broken constraints | [Errors](guide/headers-cookies-redirects.md#errors-from-a-handler) | `quackapi_handler_answers.test` |
+| CSV and NDJSON of any size, sent while the query runs | [Response formats](guide/response-formats.md) | `test/python/test_stream_rows.py` |
+| Password hashing | [Auth](guide/auth.md#passwords) | `quackapi_passwords.test` |
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
 | Row access and masking policies | [Policies](guide/policies.md) | `quackapi_policy.test` |
 | Route groups with a shared prefix and sign-in | [Groups](guide/groups.md) | `quackapi_group.test` |
@@ -26,9 +30,14 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Job queue with retries | [Queues](guide/queue.md) | `quackapi_queue.test` |
 | Routes that also run on a schedule | [Schedules](guide/scheduled-routes.md) | `quackapi_schedule_cronjob.test` |
 | Endpoints that run the SQL they are sent | [SQL over HTTP](guide/sql-over-http.md) | `quackapi_exec_route.test`, `quackapi_selfdispatch.test` |
+| What a server is doing now, cancelling a request, numbers per route | [Running a server](guide/running-a-server.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
 | Calls to other services | [Outbound HTTP](curl_httpfs.md) | `quackapi_get.test`, `quackapi_post_typed_rows.test` |
 | Read-only GraphQL over chosen tables | [GraphQL](guide/graphql-v0.md) | `quackapi_graphql.test` |
 | `/openapi.json`, `/docs`, `/redoc` | [OpenAPI](guide/openapi.md) | `quackapi_openapi_contract_regression.test` |
+| Summaries, tags, limits and body fields in the API description | [OpenAPI](guide/openapi.md) | `quackapi_api_docs.test` |
+| Many open streams and slow queries without holding up other requests | [Running a server](guide/running-a-server.md) | `test/python/test_many_connections.py` |
+| Running requests, cancelling one, counts per route | [Functions](reference/functions.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
+| The same app in FastAPI and here, asked the same questions | [FastAPI](fastapi-parity.md) | `test/side_by_side/compare.py` |
 | Static files, CORS | [Static files](guide/static-files.md) | `quackapi_static_precedence.test`, `test/ultra/` |
 | gzip and zstd | [Compression](guide/compression.md) | `quackapi_compression.test` |
 | Request log, recent requests, request ids | [Running a server](guide/running-a-server.md) | `quackapi_access_log.test`, `quackapi_requests_ring.test` |
@@ -53,7 +62,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Checking an answer against a declared schema | The `SELECT` list decides which fields are sent |
 | Hooks at server start and stop | Run SQL before `quackapi_serve` and after `quackapi_stop` |
 | RFC 9457 "problem details" errors | Errors use FastAPI's shape |
-| Sending a large answer piece by piece | Answers are built in memory first; see [request budgets](RESOURCE_LIMITS.md) |
+| Sending a large JSON list, Parquet or Arrow answer piece by piece | Use CSV or NDJSON [`WITH (stream := true)`](guide/response-formats.md) |
 
 What is planned next, and what was considered and turned down, is decided in the project's roadmap. Older design
 notes for some of these are in the [archive](archive/README.md).

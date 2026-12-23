@@ -10,6 +10,7 @@
 
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
+#include "quackapi_param.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
@@ -85,20 +86,18 @@ idx_t ParseLengthParamBound(const string &literal_text) {
 }
 
 bool HasRoutePathParams(const string &pattern) {
-	idx_t start = 0;
-	while (start <= pattern.size()) {
-		auto end = pattern.find('/', start);
-		auto segment = pattern.substr(start, end == string::npos ? string::npos : end - start);
-		if ((!segment.empty() && segment[0] == ':') ||
-		    (segment.size() >= 2 && segment.front() == '{' && segment.back() == '}')) {
-			return true;
+	bool found = false;
+	bool rest = false;
+	for (auto &segment : StringUtil::Split(pattern, '/')) {
+		string name;
+		if (rest && !segment.empty()) {
+			throw InvalidInputException("{name:path} takes the rest of the path, so it must come last: %s", pattern);
 		}
-		if (end == string::npos) {
-			break;
+		if (!segment.empty() && QuackapiPathCapture(segment, name, rest)) {
+			found = true;
 		}
-		start = end + 1;
 	}
-	return false;
+	return found;
 }
 
 bool ValidateRouteSchedule(const string &schedule, string &error) {
@@ -210,6 +209,10 @@ private:
 	string Timeout();
 	string Group();
 	string Schedule();
+	string Summary();
+	string Description();
+	string Tags();
+	string Deprecated();
 	string Body();
 	string Param();
 	void ParamSource(QuackapiParamSpec &spec);
@@ -421,6 +424,48 @@ string RouteClauses::Schedule() {
 	return error;
 }
 
+//! SUMMARY '<text>'
+string RouteClauses::Summary() {
+	return QuackapiConsumeQuoted(rest, route.docs.summary) ? string() : "SUMMARY expects a quoted string";
+}
+
+//! DESCRIPTION '<text>'
+string RouteClauses::Description() {
+	return QuackapiConsumeQuoted(rest, route.docs.description) ? string() : "DESCRIPTION expects a quoted string";
+}
+
+//! TAGS ('users', 'admin')
+string RouteClauses::Tags() {
+	const string expected = "TAGS expects a list of quoted strings, such as TAGS ('users', 'admin')";
+	string list;
+	if (!QuackapiConsumeParens(rest, list)) {
+		return expected;
+	}
+	while (true) {
+		string tag;
+		if (!QuackapiConsumeQuoted(list, tag)) {
+			return expected;
+		}
+		if (StringUtil::Contains(tag, ",")) {
+			return "A tag cannot contain a comma";
+		}
+		route.docs.tags += (route.docs.tags.empty() ? "" : ",") + tag;
+		if (list.empty()) {
+			return string();
+		}
+		if (list[0] != ',') {
+			return expected;
+		}
+		list = QuackapiTrim(list.substr(1));
+	}
+}
+
+//! DEPRECATED
+string RouteClauses::Deprecated() {
+	route.docs.deprecated = true;
+	return string();
+}
+
 //! BODY BLOB | BODY SCHEMA '<json-schema>' | BODY TYPE '<duckdb-json-structure>'. BODY TYPE is DuckDB's
 //! json_transform structure syntax, not a second application-model language.
 string RouteClauses::Body() {
@@ -442,15 +487,16 @@ string RouteClauses::Body() {
 }
 
 //! PARAM <name> [<type>] followed by any of HEADER|COOKIE|QUERY [wire-name], DEFAULT <literal>,
-//! GE|GT|LE|LT|MIN_LENGTH|MAX_LENGTH <n>
+//! GE|GT|LE|LT|MIN_LENGTH|MAX_LENGTH <n>, PATTERN '<regular expression>'
 string RouteClauses::Param() {
 	if (rest.empty()) {
 		return "PARAM expects a parameter name";
 	}
 	QuackapiParamSpec spec;
 	spec.name = QuackapiConsumeToken(rest);
-	if (IsParamTypeName(rest.substr(0, QuackapiTokenLength(rest)))) {
-		spec.type_name = QuackapiCanonicalTypeName(StringUtil::Upper(QuackapiConsumeToken(rest)));
+	spec.type_name = QuackapiTakeParamType(rest);
+	if (IsParamTypeName(spec.type_name)) {
+		spec.type_name = QuackapiCanonicalTypeName(StringUtil::Upper(spec.type_name));
 	}
 	while (!rest.empty()) {
 		auto key = StringUtil::Upper(rest.substr(0, QuackapiTokenLength(rest)));
@@ -464,13 +510,16 @@ string RouteClauses::Param() {
 		string error;
 		if (QuackapiConsumeKeyword(rest, "DEFAULT")) {
 			error = ParamDefault(spec);
+		} else if (QuackapiConsumeKeyword(rest, "PATTERN")) {
+			error =
+			    QuackapiConsumeQuoted(rest, spec.pattern) ? "" : "PARAM PATTERN expects a quoted regular expression";
 		} else if (key == "GE" || key == "GT" || key == "LE" || key == "LT" || key == "MIN_LENGTH" ||
 		           key == "MAX_LENGTH") {
 			QuackapiConsumeToken(rest);
 			error = ParamBound(key, spec);
 		} else {
 			error = "Unknown PARAM option \"" + key +
-			        "\" — expected HEADER, COOKIE, DEFAULT, GE, GT, LE, LT, MIN_LENGTH, MAX_LENGTH";
+			        "\" — expected HEADER, COOKIE, DEFAULT, GE, GT, LE, LT, MIN_LENGTH, MAX_LENGTH, PATTERN";
 		}
 		if (!error.empty()) {
 			return error;
@@ -494,11 +543,8 @@ void RouteClauses::ParamSource(QuackapiParamSpec &spec) {
 		return;
 	}
 	// A bare wire name is any word that cannot start the next clause.
-	static const case_insensitive_set_t KEYWORDS {"DEFAULT",    "GE",         "GT",    "LE",      "LT",
-	                                              "MIN_LENGTH", "MAX_LENGTH", "PARAM", "BODY",    "AS",
-	                                              "HEADER",     "COOKIE",     "QUERY", "SCHEDULE"};
 	auto name = rest.substr(0, QuackapiTokenLength(rest));
-	if (KEYWORDS.find(name) == KEYWORDS.end() && !IsParamTypeName(name)) {
+	if (!QuackapiIsParamKeyword(name) && !IsParamTypeName(name)) {
 		spec.external_name = QuackapiConsumeToken(rest);
 	}
 }
@@ -568,7 +614,7 @@ string RouteClauses::ParamBound(const string &key, QuackapiParamSpec &spec) {
 	return string();
 }
 
-//! WITH (timeout_sec [=|:=] <n>|'30s', max_request_bytes [=|:=] <bytes>)
+//! WITH (timeout_sec [=|:=] <n>|'30s', max_request_bytes [=|:=] <bytes>, stream [=|:=] true|false)
 string RouteClauses::With() {
 	bool any = false;
 	auto error = QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
@@ -592,13 +638,22 @@ string RouteClauses::With() {
 				return "max_request_bytes specified more than once";
 			}
 			route.max_request_bytes = bytes;
+		} else if (key == "stream") {
+			auto flag = StringUtil::Lower(value);
+			if (flag != "true" && flag != "false") {
+				return "stream must be true or false";
+			}
+			route.stream = flag == "true";
+			if (route.stream && route.response_format != "csv" && route.response_format != "ndjson") {
+				return "stream := true needs FORMAT csv or FORMAT ndjson";
+			}
 		} else {
-			return "Unknown WITH option \"" + key + "\" — expected timeout_sec or max_request_bytes";
+			return "Unknown WITH option \"" + key + "\" — expected timeout_sec, max_request_bytes or stream";
 		}
 		return string();
 	});
 	if (error.empty() && !any) {
-		return "WITH (...) is empty — expected timeout_sec or max_request_bytes";
+		return "WITH (...) is empty — expected timeout_sec, max_request_bytes or stream";
 	}
 	return error;
 }
@@ -619,7 +674,9 @@ string RouteClauses::CheckBodyBlob() const {
 		}
 	}
 	for (auto &segment : StringUtil::Split(route.pattern, '/')) {
-		if (StringUtil::CIEquals(segment, ":body") || StringUtil::CIEquals(segment, "{body}")) {
+		string name;
+		bool rest_of_path;
+		if (QuackapiPathCapture(segment, name, rest_of_path) && StringUtil::CIEquals(name, "body")) {
 			return "BODY BLOB reserves $body; a path capture named body is not allowed";
 		}
 	}
@@ -634,7 +691,10 @@ string RouteClauses::Parse() {
 	        Consume("REQUIRE", &RouteClauses::Require, error) || Consume("FORMAT", &RouteClauses::Format, error) ||
 	        Consume("ENVELOPE", &RouteClauses::Envelope, error) || Consume("EMPTY", &RouteClauses::Empty, error) ||
 	        Consume("TIMEOUT", &RouteClauses::Timeout, error) || Consume("GROUP", &RouteClauses::Group, error) ||
-	        Consume("IN GROUP", &RouteClauses::Group, error) || Consume("SCHEDULE", &RouteClauses::Schedule, error))) {
+	        Consume("IN GROUP", &RouteClauses::Group, error) || Consume("SCHEDULE", &RouteClauses::Schedule, error) ||
+	        Consume("SUMMARY", &RouteClauses::Summary, error) ||
+	        Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
+	        Consume("DEPRECATED", &RouteClauses::Deprecated, error))) {
 	}
 	if (!error.empty()) {
 		return error;
@@ -682,10 +742,11 @@ string RouteClauses::Parse() {
 //!     [ENVELOPE array|object] [EMPTY STATUS <n> [BODY '<json>']]
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
 //!     [GROUP <name> | IN GROUP <name>]
+//!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED]
 //!     [BODY SCHEMA '<json-schema>'] [BODY TYPE '<duckdb-json-structure>']
 //!     [PARAM <name> [<type>] [HEADER|COOKIE [wire-name]]
-//!              [DEFAULT <lit>] [GE/GT/LE/LT/MIN_LENGTH/MAX_LENGTH <n>] ... ]
-//!     [WITH (timeout_sec [=|:=] <n>|'30s', max_request_bytes [=|:=] <bytes>)]
+//!              [DEFAULT <lit>] [GE/GT/LE/LT/MIN_LENGTH/MAX_LENGTH <n>] [PATTERN '<regex>'] ... ]
+//!     [WITH (timeout_sec [=|:=] <n>|'30s', max_request_bytes [=|:=] <bytes>, stream [=|:=] true)]
 //!     AS <select>
 //!   DROP ROUTE <name>
 //!
@@ -733,8 +794,8 @@ void ExpandGroup(QuackapiState &state, QuackapiRoute &route) {
 	if (route.require_auth.empty()) {
 		route.require_auth = group.require_auth;
 	}
-	if (route.tags.empty()) {
-		route.tags = group.tags;
+	if (route.docs.tags.empty()) {
+		route.docs.tags = group.tags;
 	}
 	// policy seam: group.policy reserved for future shared policy; unused in v1.
 }
@@ -818,8 +879,11 @@ string RouteStatement::Apply(ClientContext &context) {
 		}
 		return StringUtil::Format("Dropped route %s", route.name);
 	}
+	QuackapiResolveParams(context, route.params);
 	ExpandGroup(state, route);
-	if (!route.schedule.empty() && HasRoutePathParams(route.pattern)) {
+	// Also rejects a path that is not well formed.
+	const bool has_path_params = HasRoutePathParams(route.pattern);
+	if (!route.schedule.empty() && has_path_params) {
 		throw InvalidInputException("Scheduled route \"%s\" cannot have path parameters; use a parameter-free route",
 		                            route.name);
 	}

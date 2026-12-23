@@ -1,0 +1,106 @@
+# name: test/sql/quackapi_api_docs.test
+# description: What CREATE ROUTE puts in /openapi.json
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TYPE size AS ENUM ('s', 'm');
+
+statement ok
+CREATE ROUTE add_shirt POST '/shirts/:shop'
+  SUMMARY 'Add a shirt' DESCRIPTION 'It''s in the shop at once.' TAGS ('shirts', 'stock') DEPRECATED
+  PARAM size size
+  PARAM code VARCHAR PATTERN '^[A-Z]+$'
+  PARAM colors VARCHAR[] DEFAULT NULL
+  PARAM x_token VARCHAR HEADER
+AS SELECT $shop AS shop, $size AS size, $code AS code, $colors AS colors, $x_token AS token, $request_id AS request,
+          201 AS response_status, MAP {'X-A': 'b'} AS response_headers;
+
+statement ok
+CREATE VIEW operation AS
+SELECT decode(body)::JSON->'$.paths."/shirts/{shop}".post' AS op FROM quackapi_request('GET', '/openapi.json');
+
+query IIII
+SELECT op->>'summary', op->>'description', op->'tags', op->'deprecated' FROM operation;
+----
+Add a shirt	It's in the shop at once.	["shirts","stock"]	true
+
+# Only the path and header values are parameters. The rest is the body, and the request id is the server's.
+query I
+SELECT op->'$.parameters[*].name' FROM operation;
+----
+["shop", "x-token"]
+
+query I
+SELECT op->'$.requestBody.content."application/json".schema' FROM operation;
+----
+{"type":"object","properties":{"size":{"type":"string","enum":["s","m"]},"code":{"type":"string","pattern":"^[A-Z]+$"},"colors":{"type":"array","items":{"type":"string"}}},"required":["size","code"]}
+
+query I
+SELECT json_keys(op->'$.responses."200".content."application/json".schema.items.properties') FROM operation;
+----
+[shop, size, code, colors, token, request]
+
+# "Try it out" calls the host that served the page.
+query I
+SELECT decode(body)::JSON->'servers' FROM quackapi_request('GET', '/openapi.json');
+----
+[{"url":"/"}]
+
+# A declared body describes itself; names it leaves out stay query parameters.
+statement ok
+CREATE ROUTE typed_body POST '/typed-body' BODY TYPE '{"qty":"INTEGER"}' AS SELECT $qty::INTEGER AS qty, $dry_run::BOOLEAN AS dry_run;
+
+query I
+SELECT decode(body)::JSON->'$.paths."/typed-body".post.parameters[*].name' FROM quackapi_request('GET', '/openapi.json');
+----
+["dry_run"]
+
+statement ok
+CREATE ROUTE download GET '/files/{name:path}' AS SELECT $name AS name;
+
+query I
+SELECT decode(body)::JSON->'$.paths."/files/{name}".get.parameters[0]' FROM quackapi_request('GET', '/openapi.json');
+----
+{"name":"name","in":"path","required":true,"schema":{"type":"string"}}
+
+statement error
+CREATE ROUTE bad_tags GET '/bad-tags' TAGS 'one' AS SELECT 1 AS x;
+----
+TAGS expects a list
+
+statement error
+CREATE ROUTE bad_summary GET '/bad-summary' SUMMARY oops AS SELECT 1 AS x;
+----
+SUMMARY expects a quoted string
+
+# What a server says about its API, and a server that says nothing.
+statement ok
+SELECT * FROM quackapi_serve(29376, access_log := false, api_title := 'Shop', api_version := '2.1', api_description := 'Books');
+
+query I
+SELECT decode(body_blob)::JSON->'info' FROM (SELECT unnest(quackapi_get('http://127.0.0.1:29376/openapi.json')));
+----
+{"title":"Shop","version":"2.1","description":"Books"}
+
+statement ok
+SELECT * FROM quackapi_stop(29376);
+
+statement ok
+SELECT * FROM quackapi_serve(29376, access_log := false, docs := false);
+
+query I
+SELECT list(quackapi_get('http://127.0.0.1:29376' || path).status) FROM (VALUES ('/docs'), ('/redoc'), ('/openapi.json')) t(path);
+----
+[404, 404, 404]
+
+statement ok
+SELECT * FROM quackapi_stop(29376);
+
+statement error
+SELECT * FROM quackapi_serve(29376, max_streams := 0);
+----
+max_streams must be between 1 and
