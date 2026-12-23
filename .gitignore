@@ -25,7 +25,6 @@ agent_signature/
 bench/bench_*.duckdb
 bench/bench_*.duckdb.wal
 bench/__pycache__/
-bench/compare/__pycache__/
 bench/rig/__pycache__/
 bench/rig/env
 bench/.tmp/
