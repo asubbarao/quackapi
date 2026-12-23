@@ -209,6 +209,10 @@ def check_streams_end(port, admin):
     # Take the close frame and answer it, or the server waits for its half of the goodbye.
     session.settimeout(5)
     frame = session.recv(4096)
+    while len(frame) < 2 or len(frame) < 2 + frame[1]:
+        chunk = session.recv(4096)
+        assert chunk, frame
+        frame += chunk
     assert frame[0] == 0x88 and b"revoked" in frame, frame
     session.close()
     events.close()
