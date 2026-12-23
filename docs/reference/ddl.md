@@ -97,13 +97,14 @@ CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER '<header-name>' ) ];
 CREATE [OR REPLACE] AUTH <name> AS JWT (
   SECRET '<secret>' [, ALGORITHM HS256]
   [, ISSUER '<iss>'] [, AUDIENCE '<aud>'] [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>]
+  [, TENANT_CLAIM '<claim>']
 );
 
 -- tokens signed by an identity provider
 CREATE [OR REPLACE] AUTH <name> AS JWT (
   JWKS '<https address>', ALGORITHM RS256 | ES256, ISSUER '<iss>', AUDIENCE '<aud>'
   [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>] [, REFRESH <seconds>]
-  [, SCOPE '<scopes>']
+  [, SCOPE '<scopes>'] [, TENANT_CLAIM '<claim>']
 );
 
 DROP AUTH <name>;
@@ -120,6 +121,7 @@ DROP AUTH <name>;
 | `ISSUER`, `AUDIENCE` | `iss` must equal the first, `aud` must be or contain the second. Required with `JWKS` |
 | `AUDIENCE_CLAIM` | Check this claim in place of `aud` (Cognito access tokens: `client_id`) |
 | `COOKIE` | Read the token from this cookie when there is no bearer token. Writes and WebSockets then need a known `Origin` |
+| `TENANT_CLAIM` | Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
 | `LEEWAY` | Clock difference allowed on `exp` and `nbf`, 0 to 300 seconds, default 0 |
 | `REFRESH` | Fetch the keys again after this many seconds, 1 to 86400, default 600 |
 | `SCOPE` | With `JWKS`: scopes that [AI assistants](../guide/mcp-tools.md#signing-in-with-oauth) ask the provider for. Not checked on tokens |

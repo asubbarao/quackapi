@@ -236,6 +236,47 @@ SELECT $claims_sub AS user;
 
 ---
 
+## One database per tenant
+
+When each customer's data must stay apart, give each customer a database file, and let the token pick it. With
+`TENANT_CLAIM '<claim>'` the scheme reads the tenant from that claim, and every route behind the scheme runs in the
+attached database named `tenant_<value>`:
+
+```sql
+ATTACH 'acme.db' AS tenant_acme;       -- for tokens with "org": "acme"
+ATTACH 'globex.db' AS tenant_globex;   -- for tokens with "org": "globex"
+-- each has its own table: CREATE TABLE tenant_acme.orders (id INTEGER, item VARCHAR), and so on
+
+CREATE AUTH staff AS JWT ( SECRET 'at-least-32-random-bytes-go-here', TENANT_CLAIM 'org' );
+
+CREATE ROUTE orders GET '/orders' REQUIRE staff AS
+SELECT id, item FROM orders ORDER BY id;     -- tenant_acme.orders for acme, tenant_globex.orders for globex
+```
+
+The tenant comes only from the verified token, never from a header or a parameter. A token whose claim is missing or
+names no attached database gets **403** `{"detail":"No database for this account"}`.
+
+- A claim value may use letters, digits, `_` and `-`, up to 64 characters, and must match the attached name exactly,
+  capitals included.
+- **Another tenant's database is refused** wherever the SQL names it, also through a parameter, as in
+  `query_table($name)`. This holds for routes, streamed answers, event streams, WebSockets, GraphQL, table APIs,
+  AI assistants' tools and nested `quackapi_selfdispatch` calls.
+- Tables outside the tenants' databases are shared. Name them in full, such as `memory.main.products`: a bare name
+  only ever means the tenant's own table.
+- Attach at least one tenant before creating routes. Handlers and the API description are checked against the first
+  one by name, so give every tenant the same tables.
+- Middleware that runs before the handler, and routes behind a scheme without `TENANT_CLAIM`, are not in a tenant's
+  database and can read them all.
+- [Row policies](policies.md) work as before. One bound to a tenant's table protects the table of that name in every
+  tenant.
+
+The separation covers attached databases, not files. So a route that runs its caller's SQL (`AS $sql`) is refused
+behind such a scheme, and a handler must not pass request values to functions that open files or run SQL text, such as
+`read_csv($path)` or `query($text)`. Functions that list metadata, such as `duckdb_tables()`, still show the names in
+every database, so keep them out of these routes.
+
+---
+
 ## Passwords
 
 `quackapi_hash_password(password)` makes a salted PBKDF2-SHA256 hash with 600,000 rounds, and

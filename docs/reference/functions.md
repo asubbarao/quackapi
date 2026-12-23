@@ -256,7 +256,7 @@ SELECT name, method, pattern FROM quackapi_routes();
 
 | | |
 |--|--|
-| **Returns** | `name`, `kind`, `header`, `cookie`, `issuer`, `audience`, `jwks`, `keys_loaded`, `keys_error` — **never** secrets or key hashes |
+| **Returns** | `name`, `kind`, `header`, `cookie`, `issuer`, `audience`, `jwks`, `keys_loaded`, `keys_error`, `tenant_claim` — **never** secrets or key hashes |
 
 `keys_loaded` and `keys_error` describe the last fetch from a `JWKS` address; 0 and NULL mean no token has needed it yet.
 

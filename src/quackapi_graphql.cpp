@@ -12,12 +12,14 @@
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
 
+#include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
@@ -599,6 +601,7 @@ string GraphqlStatement::DropTables(QuackapiState &state) const {
 }
 
 string GraphqlStatement::CreateRoute(QuackapiState &state, Connection &con) {
+	QuackapiEnterExampleTenant(con, route.require_auth);
 	for (auto &table : route.tables) {
 		if (!TableExists(con, table)) {
 			throw InvalidInputException("CREATE GRAPHQL ROUTE: table or view \"%s\" not found in schema main", table);
@@ -701,6 +704,7 @@ string ExecuteGraphqlQuery(DatabaseInstance &db, const string &query, const Grap
 	const bool route_mode = options.allowed_tables != nullptr;
 	Connection con(db);
 	QuackapiSetNesting(con, options.nesting);
+	QuackapiEnterTenant(con, options.tenant_database);
 	const bool legacy_open = !route_mode && GraphqlLegacyOpenEnabled(con);
 	const auto global_tables = state.SnapshotGraphqlTables();
 	const bool global_allowlist = !route_mode && !legacy_open;
@@ -744,8 +748,8 @@ string ExecuteGraphqlQuery(DatabaseInstance &db, const string &query, const Grap
 		source_sql += " FROM " + QuoteGraphqlObject(object->second) + " LIMIT " + std::to_string(limit);
 		bool deny_unauthenticated = false;
 		string policy_error;
-		source_sql =
-		    RewriteHandlerWithPolicies(db, source_sql, options.authenticated, deny_unauthenticated, policy_error);
+		source_sql = RewriteHandlerWithPolicies(db, source_sql, options.authenticated, deny_unauthenticated,
+		                                        policy_error, options.tenant_database);
 		if (deny_unauthenticated || !policy_error.empty()) {
 			return GraphqlError("access denied by table policy");
 		}
@@ -776,6 +780,7 @@ string GraphqlSchemaNote() {
 
 string BuildGraphqlSchema(DatabaseInstance &db, const GraphqlExecOptions &options) {
 	Connection con(db);
+	QuackapiEnterTenant(con, options.tenant_database);
 	auto &state = QuackapiState::Get(db);
 	const bool route_mode = options.allowed_tables != nullptr;
 	const bool legacy_open = !route_mode && GraphqlLegacyOpenEnabled(con);
@@ -822,7 +827,8 @@ string BuildGraphqlSchema(DatabaseInstance &db, const GraphqlExecOptions &option
 		// Schema discovery follows the same policy gate as execution. A public
 		// GraphQL endpoint must not reveal a protected table or view name.
 		if (!options.authenticated &&
-		    HandlerTouchesPoliciedTable(db, "SELECT * FROM " + QuoteGraphqlObject(catalog[table]))) {
+		    HandlerTouchesPoliciedTable(db, "SELECT * FROM " + QuoteGraphqlObject(catalog[table]),
+		                                options.tenant_database)) {
 			continue;
 		}
 		if (!first_table) {
