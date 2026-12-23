@@ -3818,6 +3818,26 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 	                                pending->span_id, pending->parent_span_id, pending->sampled, options));
 }
 
+//! Each try discards one dead connection, and a pool may hold as many as there are workers.
+static constexpr idx_t MAX_LOST_CONNECTION_RETRIES = 64;
+
+//! Whether a handler failed because a pooled Postgres connection had died before the handler used it, for example
+//! in a Postgres restart: the connection is gone, and nothing past opening the transaction was attempted on it.
+static bool LostIdlePostgresConnection(const string &error) {
+	if (!StringUtil::Contains(error, "Failed to execute query \"BEGIN TRANSACTION") &&
+	    !StringUtil::Contains(error, "Failed to prepare query \"")) {
+		return false;
+	}
+	for (auto &reason : {"server closed the connection", "terminating connection", "no connection to the server",
+	                     "could not receive data from server", "could not send data to server",
+	                     "SSL connection has been closed", "SSL SYSCALL error"}) {
+		if (StringUtil::Contains(error, reason)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
 	ScopedQuackapiRequest request_scope;
 	// Always attach CORS headers when configured (including error responses).
@@ -4966,6 +4986,12 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		unique_ptr<PreparedStatement> prepared;
 		if (!signature) {
 			prepared = con.Prepare(exec_route ? "SELECT $" + exec_param : handler_sql);
+			// Preparing runs nothing, so a pooled Postgres connection that died while idle only costs another try.
+			for (idx_t retry = 0; retry < MAX_LOST_CONNECTION_RETRIES && prepared->HasError() && !deadline.Expired() &&
+			                      LostIdlePostgresConnection(prepared->GetError());
+			     retry++) {
+				prepared = con.Prepare(handler_sql);
+			}
 		}
 		sql_prepare_ms =
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prepare_started).count();
@@ -5371,6 +5397,14 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				return;
 			}
 		} else if (signature) {
+			auto plan_and_run = [&]() {
+				auto execute = [&]() {
+					QueryParameters parameters;
+					parameters.statement_args = named_values;
+					return con.context->Query(signature->statement->Copy(), parameters);
+				};
+				result = QuackapiExecuteHandler(con, handler_sql, named_values, execute, stop_retrying);
+			};
 			if (signature->direct) {
 				bool applicable = true;
 				result = QuackapiDirectSelect::TryRun(con, *signature->statement, named_values, applicable);
@@ -5378,13 +5412,23 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 					signature->direct = false;
 				}
 			}
+			if (signature->postgres_call) {
+				result = signature->postgres_call->TryExecute(con, named_values);
+				if (!result && (deadline.Expired() || deadline.Disconnected())) {
+					result = make_uniq<QueryResult>(ErrorData(InterruptException()));
+				}
+			}
 			if (!result) {
-				auto execute = [&]() {
-					QueryParameters parameters;
-					parameters.statement_args = named_values;
-					return con.context->Query(signature->statement->Copy(), parameters);
-				};
-				result = QuackapiExecuteHandler(con, handler_sql, named_values, execute, stop_retrying);
+				plan_and_run();
+			}
+			// The error says Postgres never got past BEGIN. DuckDB may have run other parts of the handler by then,
+			// so only repeat one that has no other parts, or a method HTTP lets anyone repeat.
+			const bool repeatable = signature->postgres_call || req.method == "GET" || req.method == "HEAD";
+			for (idx_t retry = 0;
+			     retry < MAX_LOST_CONNECTION_RETRIES && repeatable && result->HasError() && !deadline.Expired() &&
+			     !deadline.Disconnected() && LostIdlePostgresConnection(result->GetError());
+			     retry++) {
+				plan_and_run();
 			}
 			sql_execute_ms =
 			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();

@@ -57,6 +57,65 @@ static bool RunSet(Connection &con, const string &sql, string &err_out) {
 	return true;
 }
 
+//! Fit the connection pools of attached Postgres databases to a server.
+static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts, vector<string> &applied) {
+	string err;
+	const auto workers =
+	    opts.worker_threads > 0 ? opts.worker_threads : static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
+
+	// WHY: the pool keeps 1.5 connections per core, sized for a few parallel scans. A server with more concurrent
+	// requests than that opens a new Postgres connection and logs in for most of them, because a connection
+	// returned to a full pool is closed. In the 'force' mode the number only says how many connections to keep,
+	// so raising it never opens one more. In the other modes it is a limit someone chose: leave it.
+	const string too_small =
+	    StringUtil::Format("acquire_mode = 'force' AND max_connections BETWEEN 1 AND %d", workers - 1);
+	// WHY: each request pinged Postgres with this query up to four times. A connection that died while idle shows
+	// at its first statement instead, where the request takes another connection.
+	const string pinged = "health_check_query = 'SELECT 1'";
+
+	// Databases attached after this inherit the settings.
+	auto settings = con.Query("SELECT current_setting('pg_pool_acquire_mode') AS acquire_mode, "
+	                          "current_setting('pg_pool_max_connections') AS max_connections, "
+	                          "current_setting('pg_pool_health_check_query') AS health_check_query");
+	if (settings->HasError() || settings->RowCount() != 1) {
+		return; // The postgres extension is not loaded.
+	}
+	auto current = settings->Fetch();
+	const auto max_connections = current->GetValue(1, 0).GetValue<int64_t>();
+	if (current->GetValue(0, 0).ToString() == "force" && max_connections >= 1 && max_connections < workers) {
+		RunSet(con, StringUtil::Format("SET GLOBAL pg_pool_max_connections = %d", workers), err);
+	}
+	if (current->GetValue(2, 0).ToString() == "SELECT 1") {
+		RunSet(con, "SET GLOBAL pg_pool_health_check_query = ''", err);
+	}
+
+	auto pools = con.Query("SELECT catalog_name, " + too_small + ", " + pinged + " FROM postgres_configure_pool()");
+	if (pools->HasError()) {
+		return;
+	}
+	auto rows = pools->Collection().GetRows();
+	for (idx_t row = 0; row < rows.size(); row++) {
+		auto name = rows.GetValue(0, row).ToString();
+		string changes;
+		if (rows.GetValue(1, row).GetValue<bool>()) {
+			changes += StringUtil::Format(", max_connections := %d", workers);
+		}
+		if (rows.GetValue(2, row).GetValue<bool>()) {
+			changes += ", health_check_query := ''";
+		}
+		if (changes.empty()) {
+			continue;
+		}
+		if (RunSet(con, "FROM postgres_configure_pool(catalog_name := " + Value(name).ToSQLString() + changes + ")",
+		           err)) {
+			applied.push_back("postgres pool " + name + changes +
+			                  " (WHY: keep a connection per worker, without a ping before and after every use)");
+		} else {
+			fprintf(stderr, "quackapi: could not configure the Postgres pool of %s: %s\n", name.c_str(), err.c_str());
+		}
+	}
+}
+
 string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions &opts) {
 	// Correct-by-default SETs/PRAGMAs for a long-lived HTTP server process.
 	// Each SET is documented (WHY) and overridable via serve() named params.
@@ -117,6 +176,8 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 		applied.push_back("pg_use_ctid_scan=false (WHY: ATTACH point lookups use PG index via "
 		                  "WHERE pushdown, not full ctid range scan)");
 	}
+
+	TunePostgresPools(con, opts, applied);
 
 	// --- enable_http_metadata_cache ---
 	// WHY: outbound HTTP (httpfs / curl_httpfs companions) reuses ETag /
