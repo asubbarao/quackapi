@@ -47,14 +47,30 @@ DuckDB 2.0.1 cannot do this alone. It accepts INSERT, UPDATE, DELETE and COPY in
 
 The file test used DuckDB's `glob`, because `hostfs` had no build for DuckDB 2.0.1 in either repository I tried.
 
-### Getting the order right
+### Running steps in order
 
-`array_agg(quackapi_selfdispatch(sql) ORDER BY step)` sorts the receipts, not the execution. The rows run in parallel. A five-step program of create, insert, alter, query and drop returned 200, 422, 422, 422, 200 on 4 threads, because the later steps started before the table existed. `unnest ... WITH ORDINALITY` had the same problem. Two forms were correct every time I ran them:
+Rows are dispatched in parallel by default, which is what makes fan-out fast. For steps that depend on each other, one setting makes them run one after another:
 
-- Join the steps into one dispatch: `quackapi_selfdispatch(string_agg(sql, '; ' ORDER BY step))`.
-- Chain CTEs so that each step needs the receipt before it, as above.
+```sql
+SET quackapi_selfdispatch_max_threads = 0;
 
-So the rule is simple: rows run in parallel, statements inside one dispatch run in order.
+WITH steps AS (
+  SELECT * FROM unnest([
+    'CREATE TABLE st(a INTEGER)',
+    'INSERT INTO st SELECT range FROM range(100000)',
+    'ALTER TABLE st ADD COLUMN b INTEGER DEFAULT 7',
+    'SELECT count(*) AS n, sum(b) AS total FROM st',
+    'DROP TABLE st'
+  ]) WITH ORDINALITY AS t(sql, step)
+), done AS MATERIALIZED (
+  SELECT array_agg(quackapi_selfdispatch(sql) ORDER BY step) AS receipts FROM steps
+)
+SELECT step, r.status, r.rows FROM done, unnest(receipts) WITH ORDINALITY AS u(r, step) ORDER BY step;
+```
+
+With the setting, this five-step program succeeded in 20 of 20 runs, and 20,000 dispatched inserts kept their order. With the default it failed in 20 of 20, because later steps started before the table existed. The rows run in the order they arrive, so sort them first if they come from a table: `FROM (FROM steps ORDER BY step)`. Unsorted rows failed even with `ORDER BY` inside `array_agg`.
+
+Two forms keep order at any setting: join the steps into one dispatch with `string_agg(sql, '; ' ORDER BY step)`, or chain CTEs as above.
 
 ## Can anything else do this?
 
@@ -193,7 +209,7 @@ One downside is smaller than it looks. The repository has a bridge that writes t
 3. Check every route again after a schema change, and refuse or report the ones that broke.
 4. Document POST bodies as bodies in OpenAPI.
 5. Give shell and other slow routes their own small limit, so they cannot use every thread.
-6. Document that rows dispatch in parallel, and add an ordered form so nobody has to discover it.
+6. Document `quackapi_selfdispatch_max_threads = 0` as the way to run dependent steps in order.
 7. Publish which DuckDB and extension versions were tested together, and test the next DuckDB release before it ships.
 
 Keep one benchmark in CI: small reads arriving on a fixed clock while scans run. Tests where each client waits for its answer hide the delays users feel. That test, the one-statement program and its Postgres and ClickHouse versions are in [bench/architecture](../../bench/architecture/README.md), with the raw results.

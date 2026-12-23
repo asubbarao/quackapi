@@ -41,3 +41,8 @@ plan AS (SELECT regexp_extract(file, '[^.]+$') AS kind, CASE
   ELSE 'SELECT size AS n FROM read_blob(' || q || ')' END AS sql FROM files),
 done AS MATERIALIZED (SELECT array_agg({kind: kind, r: quackapi_selfdispatch(sql)}) AS receipts FROM plan)
 SELECT d.kind, count(*) AS files, count(*) FILTER (d.r.status = 200) AS read_ok FROM done, unnest(receipts) AS t(d) GROUP BY ALL ORDER BY files DESC;
+-- the five steps again, with dispatch set to one row at a time
+SET GLOBAL quackapi_selfdispatch_max_threads = 0;
+WITH steps AS (SELECT * FROM unnest(['CREATE TABLE st(a INTEGER)', 'INSERT INTO st SELECT range FROM range(100000)', 'ALTER TABLE st ADD COLUMN b INTEGER DEFAULT 7', 'SELECT count(*) AS n, sum(b) AS total FROM st', 'DROP TABLE st']) WITH ORDINALITY AS t(sql, step)),
+done AS MATERIALIZED (SELECT array_agg(quackapi_selfdispatch(sql) ORDER BY step) AS receipts FROM steps)
+SELECT list(r.status ORDER BY step) AS statuses FROM done, unnest(receipts) WITH ORDINALITY AS u(r, step);
