@@ -9,14 +9,14 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 ### Added
 
 - [`CACHE`](docs/guide/cache.md) keeps a route's answer until its data changes, or for a time with `CACHE TTL '30s'`.
-  Answers have an `ETag`, and a client whose copy is current gets a 304.
-- [`PAGINATE BY id`](docs/guide/pagination.md) answers a list one page at a time, with a `Link` to the next.
+  Answers have an `ETag`, and a client whose copy is current gets a 304 ([#112]).
+- [`PAGINATE BY id`](docs/guide/pagination.md) answers a list one page at a time, with a `Link` to the next ([#112]).
 - [`CREATE STATIC`](docs/guide/static-files.md) serves a folder under any path, with sign-in, ranges, downloads and
-  single-page apps.
+  single-page apps ([#112]).
 - [`CREATE HOOK … ON START` and `ON STOP`](docs/guide/hooks.md) run SQL with the server, and `drain_timeout_sec` limits
-  how long a stop waits for requests.
-- `WITH (stream := true)` also sends JSON lists of any size, and streamed answers are compressed.
-- `error_format := 'problem'` answers errors as [RFC 9457 problem details](docs/guide/headers-cookies-redirects.md#errors-as-problemjson).
+  how long a stop waits for requests ([#112]).
+- `WITH (stream := true)` also sends JSON lists of any size, and streamed answers are compressed ([#112]).
+- `error_format := 'problem'` answers errors as [RFC 9457 problem details](docs/guide/headers-cookies-redirects.md#errors-as-problemjson) ([#112]).
 - [`CREATE API FOR TABLE … WRITABLE`](docs/guide/table-api.md) also makes create, replace, update and delete routes.
   Every list route made from a table filters by any column, sorts, and pages by key. The statement takes `REQUIRE`
   and `GROUP`, and `DROP API FOR TABLE` removes its routes ([#98]).
@@ -191,6 +191,7 @@ DuckDB 1.5.4.
 [#97]: https://github.com/asubbarao/quackapi/pull/97
 [#92]: https://github.com/asubbarao/quackapi/pull/92
 [#100]: https://github.com/asubbarao/quackapi/pull/100
+[#112]: https://github.com/asubbarao/quackapi/pull/112
 [#99]: https://github.com/asubbarao/quackapi/pull/99
 [#98]: https://github.com/asubbarao/quackapi/pull/98
 [#94]: https://github.com/asubbarao/quackapi/pull/94
