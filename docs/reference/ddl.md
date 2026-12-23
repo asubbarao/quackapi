@@ -11,7 +11,7 @@ Drop forms exist for each noun unless noted.
 ```sql
 CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
   [STATUS <n>]
-  [REQUIRE <auth>]
+  [REQUIRE <auth>] [SCOPE '<scope> …']
   [RATE LIMIT <n> PER <seconds> [BY ip|token|key]]
   [FORMAT json|ndjson|csv|parquet|arrow|binary]
   [ENVELOPE array|object]
@@ -36,6 +36,7 @@ DROP ROUTE <name>;
 | **pattern** | Quoted. Must start with `/` unless the route is in a GROUP (relative join allowed). Captures: `:id` or `{id}` → `$id`, and `{rest:path}` at the end for the rest of the path. The most specific pattern wins |
 | **STATUS** | Integer 100–599. Default 200 |
 | **REQUIRE** | Auth scheme name (checked at request time) |
+| **SCOPE** | What the key or token must be allowed to do, separated by spaces; it needs all of them, or the answer is 403. See [scopes](../guide/api-keys.md#scopes) |
 | **RATE LIMIT** | Fixed-window limit; `BY ip` is the default, and `BY token` / `BY key` use the authenticated subject or credential digest. Exceeding the limit returns `429` with `Retry-After`. |
 | **FORMAT** | Response body for row data: `json` (default, array of objects), `ndjson` (`application/x-ndjson`), `csv` (`text/csv`), `parquet` (`application/vnd.apache.parquet` file bytes, magic `PAR1`), `arrow` (Arrow IPC stream using the vendored nanoarrow encoder, `application/vnd.apache.arrow.stream`, magic `0xFFFFFFFF`). Explicit `ndjson`/`csv`/`parquet`/`arrow` win over `Accept`; default/`json` allows Accept negotiation (`application/x-ndjson`, `application/jsonl`, `text/csv`, `application/vnd.apache.parquet`, `application/parquet`, `application/vnd.apache.arrow.stream`, `application/vnd.apache.arrow.file`). `binary` sends one row’s `body` BLOB unchanged, with optional `content_type` (default `application/octet-stream`). It requires exactly one row and rejects invalid content types. Column modes `html`/`text` apply to other formats. |
 | **ENVELOPE** | JSON shape for `FORMAT json`: `array` (default, `[{…}]`) or `object` (exactly one row → `{…}`; 0 rows → `null` unless `EMPTY STATUS`; >1 rows → 500). Only valid with `FORMAT json`. OpenAPI advertises `type: object` when set. |
@@ -97,13 +98,14 @@ CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER '<header-name>' ) ];
 CREATE [OR REPLACE] AUTH <name> AS JWT (
   SECRET '<secret>' [, ALGORITHM HS256]
   [, ISSUER '<iss>'] [, AUDIENCE '<aud>'] [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>]
+  [, TENANT_CLAIM '<claim>']
 );
 
 -- tokens signed by an identity provider
 CREATE [OR REPLACE] AUTH <name> AS JWT (
   JWKS '<https address>', ALGORITHM RS256 | ES256, ISSUER '<iss>', AUDIENCE '<aud>'
   [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>] [, REFRESH <seconds>]
-  [, SCOPE '<scopes>']
+  [, SCOPE '<scopes>'] [, TENANT_CLAIM '<claim>']
 );
 
 DROP AUTH <name>;
@@ -111,7 +113,7 @@ DROP AUTH <name>;
 
 | Kind | Default header | Notes |
 |------|----------------|-------|
-| `API_KEY` | `X-API-Key` | Keys added via `quackapi_add_api_key` (SHA-256 stored) |
+| `API_KEY` | `X-API-Key` | Keys from `quackapi_create_api_key` (only the SHA-256 is stored). See [API keys](../guide/api-keys.md) |
 | `JWT` with `SECRET` | `Authorization` (Bearer) | HS256. `quackapi_sign_token` signs for it |
 | `JWT` with `JWKS` | `Authorization` (Bearer) | RS256 or ES256, one per scheme. Keys are fetched from the address and cached |
 
@@ -120,6 +122,7 @@ DROP AUTH <name>;
 | `ISSUER`, `AUDIENCE` | `iss` must equal the first, `aud` must be or contain the second. Required with `JWKS` |
 | `AUDIENCE_CLAIM` | Check this claim in place of `aud` (Cognito access tokens: `client_id`) |
 | `COOKIE` | Read the token from this cookie when there is no bearer token. Writes and WebSockets then need a known `Origin` |
+| `TENANT_CLAIM` | Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
 | `LEEWAY` | Clock difference allowed on `exp` and `nbf`, 0 to 300 seconds, default 0 |
 | `REFRESH` | Fetch the keys again after this many seconds, 1 to 86400, default 600 |
 | `SCOPE` | With `JWKS`: scopes that [AI assistants](../guide/mcp-tools.md#signing-in-with-oauth) ask the provider for. Not checked on tokens |
@@ -157,6 +160,7 @@ CREATE [OR REPLACE] [API] GROUP <name>
   WITH (
     prefix='/absolute/path'
     [, auth=<auth-name> | require=<auth-name>]
+    [, scope='<scope> …']
     [, tags='csv,tags']
   );
 
@@ -164,7 +168,7 @@ CREATE [OR REPLACE] [API] GROUP <name>
 CREATE [OR REPLACE] API GROUP <name>
   PREFIX '/p'
   [TAGS 't']
-  [REQUIRE <auth>];
+  [REQUIRE <auth>] [SCOPE '<scope> …'];
 
 DROP [API] GROUP <name>;
 ```
@@ -187,7 +191,7 @@ CREATE [OR REPLACE] API FOR TABLE <table>
   [AT '<base_path>']
   [KEY '<column>']
   [WRITABLE [(CREATE | REPLACE | UPDATE | DELETE [, ...])]]
-  [REQUIRE <auth>]
+  [REQUIRE <auth>] [SCOPE '<scope> …'] [READ SCOPE '<scope> …'] [WRITE SCOPE '<scope> …']
   [[IN] GROUP <group>];
 
 DROP API FOR TABLE <table>;
@@ -200,6 +204,7 @@ DROP API FOR TABLE <table>;
 | `KEY` | `'id'` | Bare identifier → path param |
 | `WRITABLE` | read-only | Needs a table, and a `KEY` that is the primary key or has its own unique index. Without a list, all four |
 | `REQUIRE` | the group's auth, or none | An existing `CREATE AUTH`; protects every generated route |
+| `SCOPE`, `READ SCOPE`, `WRITE SCOPE` | none | Scopes for every route, for the list and get routes, and for the routes that write |
 | `GROUP` | none | An existing `CREATE GROUP`; adds its prefix, auth and tags |
 
 The clauses after the table may come in any order.
@@ -269,7 +274,7 @@ Named path mounts independent of the built-in `/graphql` allowlist. See [graphql
 CREATE [OR REPLACE] GRAPHQL ROUTE <name>
   POST '<path>'
   FROM <table> [, <table> ...]
-  [REQUIRE <auth>]
+  [REQUIRE <auth>] [SCOPE '<scope> …']
   [LIMIT <n>];
 
 DROP GRAPHQL ROUTE <name>;
@@ -280,13 +285,14 @@ DROP GRAPHQL ROUTE <name>;
 | **path** | Absolute; not reserved (`/graphql`, `/graphql/schema`); unique among GraphQL routes |
 | **FROM** | Required; tables must exist in `main` |
 | **REQUIRE** | Optional; auth scheme must already exist |
+| **SCOPE** | Optional; [scopes](../guide/api-keys.md#scopes) that the key or token needs |
 | **LIMIT** | Optional 1..100000 (default 100) |
 
 Inspect:
 
 ```sql
 SELECT * FROM quackapi_graphql_routes();
--- name, method, path, tables, require_auth, limit
+-- name, method, path, tables, require_auth, limit, require_scope
 ```
 
 HTTP: `POST <path>` (query body) and `GET <path>/schema`.
@@ -322,7 +328,7 @@ CREATE QUEUE emails WITH (max_attempts=5, visibility_timeout='30s');
 
 ```sql
 CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
-  [REQUIRE <auth>] [GROUP <group> | IN GROUP <group>]
+  [REQUIRE <auth>] [SCOPE '<scope> …'] [GROUP <group> | IN GROUP <group>]
   [WITH (interval='1s'|2|'250ms')]
   AS <select>;
 
@@ -335,6 +341,7 @@ DROP STREAM <name>;
 | Path | Must start with `/` |
 | interval | Polling period for long-lived streams |
 | REQUIRE | Auth scheme checked before the stream opens; without it (or a group's) the stream is public |
+| SCOPE | [Scopes](../guide/api-keys.md#scopes) that the key or token needs |
 | GROUP | Join the group's prefix, auth and middleware |
 | `$message` (WS) | A WS SELECT that uses it runs once per client message; without it the rows are pushed |
 

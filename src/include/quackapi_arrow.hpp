@@ -99,6 +99,19 @@ struct QuackapiBodyState : public ClientContextState {
 
 //! Makes quackapi_body() work on this connection. No `body` stands for one without rows, to plan the handler with.
 void QuackapiSetRequestBody(Connection &connection, const QuackapiRoute &route, shared_ptr<QuackapiArrowBody> body);
+//! Lets a BODY ARROW handler be planned outside of a request while it is alive: quackapi_body() has the declared
+//! `columns` and no rows.
+class QuackapiPlannedBody {
+public:
+	QuackapiPlannedBody(ClientContext &context, const string &columns);
+	~QuackapiPlannedBody();
+	QuackapiPlannedBody(const QuackapiPlannedBody &) = delete;
+	QuackapiPlannedBody &operator=(const QuackapiPlannedBody &) = delete;
+
+private:
+	ClientContext &context;
+	shared_ptr<QuackapiBodyState> previous;
+};
 //! Makes quackapi_body() return the same on `to` as on `from`.
 void QuackapiCopyRequestBody(Connection &from, Connection &to);
 //! The columns quackapi_body() was declared with; empty without a declaration.

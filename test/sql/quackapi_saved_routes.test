@@ -38,11 +38,18 @@ statement ok
 CREATE ROUTE sizes POST '/sizes' BODY ARROW (id INTEGER, size size) AS SELECT * FROM quackapi_body();
 
 statement ok
+CREATE ROUTE any_rows POST '/any-rows' BODY ARROW AS SELECT * FROM quackapi_body();
+
+statement ok
 CREATE AUTH provider AS JWT (JWKS 'https://login.example/keys', ALGORITHM RS256, ISSUER 'https://login.example',
   AUDIENCE 'api', LEEWAY 5);
 
 statement ok
 CREATE AUTH session AS JWT (SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session');
+
+statement ok
+CREATE AUTH staff AS JWT (JWKS 'https://login.example/keys', ALGORITHM RS256, ISSUER 'https://login.example',
+  AUDIENCE 'api', TENANT_CLAIM 'org');
 
 statement ok
 CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CLIENT_SECRET 'client-secret-text',
@@ -70,10 +77,17 @@ CREATE TABLE before_restart AS SELECT position, kind, name, definition FROM _qua
 restart
 
 query II
-SELECT kind, name FROM quackapi_restore() WHERE problem LIKE '%secret is not saved%' ORDER BY ALL;
+SELECT kind, name FROM quackapi_restore()
+WHERE problem LIKE '%secret is not saved%' OR (problem IS NOT NULL AND name IN ('sizes', 'any_rows')) ORDER BY ALL;
 ----
 auth	session
 login	site
+
+# Without it, staff of one tenant would reach the shared tables.
+query I
+SELECT tenant_claim FROM quackapi_auths() WHERE name = 'staff';
+----
+org
 
 # Without its client secret the login would be a public client. It refuses instead, once the session can sign.
 statement ok

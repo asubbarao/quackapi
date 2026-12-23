@@ -12,12 +12,14 @@
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
 
+#include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
@@ -422,7 +424,8 @@ using GraphqlAction = GraphqlStatement::Action;
 
 string RouteDescription(const QuackapiGraphqlRoute &route) {
 	return route.method + " " + route.path + " FROM " + QuackapiJoinNames(route.tables) +
-	       (route.require_auth.empty() ? "" : " REQUIRE " + route.require_auth) + " LIMIT " +
+	       (route.require_auth.empty() ? "" : " REQUIRE " + route.require_auth) +
+	       (route.require_scope.empty() ? "" : " SCOPE " + QuackapiQuoteLiteral(route.require_scope)) + " LIMIT " +
 	       std::to_string(route.limit);
 }
 
@@ -460,7 +463,7 @@ string ParseTableList(string &rest, vector<string> &tables) {
 	return "trailing comma in table list";
 }
 
-//! <name> POST '<path>' FROM <tables> [REQUIRE <auth>] [LIMIT <n>]
+//! <name> POST '<path>' FROM <tables> [REQUIRE <auth>] [SCOPE '<scopes>'] [LIMIT <n>]
 string ParseGraphqlRoute(string &rest, QuackapiGraphqlRoute &route) {
 	route.name = QuackapiConsumeToken(rest);
 	if (rest.empty()) {
@@ -479,7 +482,8 @@ string ParseGraphqlRoute(string &rest, QuackapiGraphqlRoute &route) {
 	if (!QuackapiConsumeKeyword(rest, "FROM")) {
 		return "Expected FROM <table> [, …] after path";
 	}
-	if (rest.empty() || QuackapiStartsWithKeyword(rest, "REQUIRE") || QuackapiStartsWithKeyword(rest, "LIMIT")) {
+	if (rest.empty() || QuackapiStartsWithKeyword(rest, "REQUIRE") || QuackapiStartsWithKeyword(rest, "SCOPE") ||
+	    QuackapiStartsWithKeyword(rest, "LIMIT")) {
 		return "CREATE GRAPHQL ROUTE: expected at least one table name";
 	}
 	auto error = ParseTableList(rest, route.tables);
@@ -491,6 +495,11 @@ string ParseGraphqlRoute(string &rest, QuackapiGraphqlRoute &route) {
 			route.require_auth = QuackapiConsumeToken(rest);
 			if (route.require_auth.empty()) {
 				return "REQUIRE expects an auth name";
+			}
+		} else if (QuackapiConsumeKeyword(rest, "SCOPE")) {
+			error = QuackapiConsumeScopes(rest, route.require_scope);
+			if (!error.empty()) {
+				return error;
 			}
 		} else if (QuackapiConsumeKeyword(rest, "LIMIT")) {
 			auto token = QuackapiConsumeToken(rest);
@@ -599,6 +608,7 @@ string GraphqlStatement::DropTables(QuackapiState &state) const {
 }
 
 string GraphqlStatement::CreateRoute(QuackapiState &state, Connection &con) {
+	QuackapiEnterExampleTenant(con, route.require_auth);
 	for (auto &table : route.tables) {
 		if (!TableExists(con, table)) {
 			throw InvalidInputException("CREATE GRAPHQL ROUTE: table or view \"%s\" not found in schema main", table);
@@ -607,6 +617,9 @@ string GraphqlStatement::CreateRoute(QuackapiState &state, Connection &con) {
 	QuackapiAuth auth;
 	if (!route.require_auth.empty() && !state.GetAuth(route.require_auth, auth)) {
 		throw InvalidInputException("CREATE GRAPHQL ROUTE: auth scheme \"%s\" does not exist", route.require_auth);
+	}
+	if (route.require_auth.empty() && !route.require_scope.empty()) {
+		throw InvalidInputException("CREATE GRAPHQL ROUTE: SCOPE needs REQUIRE <auth>");
 	}
 	state.AddGraphqlRoute(route, or_replace);
 	return "GraphQL route " + route.name + ": " + RouteDescription(route);
@@ -701,6 +714,7 @@ string ExecuteGraphqlQuery(DatabaseInstance &db, const string &query, const Grap
 	const bool route_mode = options.allowed_tables != nullptr;
 	Connection con(db);
 	QuackapiSetNesting(con, options.nesting);
+	QuackapiEnterTenant(con, options.tenant_database);
 	const bool legacy_open = !route_mode && GraphqlLegacyOpenEnabled(con);
 	const auto global_tables = state.SnapshotGraphqlTables();
 	const bool global_allowlist = !route_mode && !legacy_open;
@@ -744,8 +758,8 @@ string ExecuteGraphqlQuery(DatabaseInstance &db, const string &query, const Grap
 		source_sql += " FROM " + QuoteGraphqlObject(object->second) + " LIMIT " + std::to_string(limit);
 		bool deny_unauthenticated = false;
 		string policy_error;
-		source_sql =
-		    RewriteHandlerWithPolicies(db, source_sql, options.authenticated, deny_unauthenticated, policy_error);
+		source_sql = RewriteHandlerWithPolicies(db, source_sql, options.authenticated, deny_unauthenticated,
+		                                        policy_error, options.tenant_database);
 		if (deny_unauthenticated || !policy_error.empty()) {
 			return GraphqlError("access denied by table policy");
 		}
@@ -776,6 +790,7 @@ string GraphqlSchemaNote() {
 
 string BuildGraphqlSchema(DatabaseInstance &db, const GraphqlExecOptions &options) {
 	Connection con(db);
+	QuackapiEnterTenant(con, options.tenant_database);
 	auto &state = QuackapiState::Get(db);
 	const bool route_mode = options.allowed_tables != nullptr;
 	const bool legacy_open = !route_mode && GraphqlLegacyOpenEnabled(con);
@@ -822,7 +837,8 @@ string BuildGraphqlSchema(DatabaseInstance &db, const GraphqlExecOptions &option
 		// Schema discovery follows the same policy gate as execution. A public
 		// GraphQL endpoint must not reveal a protected table or view name.
 		if (!options.authenticated &&
-		    HandlerTouchesPoliciedTable(db, "SELECT * FROM " + QuoteGraphqlObject(catalog[table]))) {
+		    HandlerTouchesPoliciedTable(db, "SELECT * FROM " + QuoteGraphqlObject(catalog[table]),
+		                                options.tenant_database)) {
 			continue;
 		}
 		if (!first_table) {
@@ -860,7 +876,8 @@ void RegisterQuackapiGraphqlFunctions(ExtensionLoader &loader) {
 	     {"path", LogicalType::VARCHAR},
 	     {"tables", LogicalType::LIST(LogicalType::VARCHAR)},
 	     {"require_auth", LogicalType::VARCHAR},
-	     {"limit", LogicalType::BIGINT}},
+	     {"limit", LogicalType::BIGINT},
+	     {"require_scope", LogicalType::VARCHAR}},
 	    [](ClientContext &context, const vector<Value> &) {
 		    return QuackapiState::Get(*context.db).SnapshotGraphqlRoutes();
 	    },
@@ -871,7 +888,8 @@ void RegisterQuackapiGraphqlFunctions(ExtensionLoader &loader) {
 		            Value(route.path),
 		            Value::LIST(LogicalType::VARCHAR, std::move(tables)),
 		            route.require_auth.empty() ? Value() : Value(route.require_auth),
-		            Value::BIGINT(NumericCast<int64_t>(route.limit))};
+		            Value::BIGINT(NumericCast<int64_t>(route.limit)),
+		            route.require_scope.empty() ? Value() : Value(route.require_scope)};
 	    }));
 }
 

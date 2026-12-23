@@ -61,11 +61,12 @@ public:
 
 	static QuackapiCatalogStamp Stamp(Connection &con);
 
-	//! What was last remembered under `key`. Use it only if its stamp equals the current one.
-	shared_ptr<const QuackapiHandlerSignature> Find(const string &key);
-	//! Remember `sql`, prepared after `stamp` was taken. Ignores a handler that is unsafe to describe once.
-	void Store(Connection &con, const string &key, const string &sql, const QuackapiCatalogStamp &stamp,
-	           const PreparedStatement &prepared);
+	//! What was last remembered under `key`: the handler's SQL, with whatever else its description depends on. Use it
+	//! only if its stamp equals the current one.
+	shared_ptr<const QuackapiHandlerSignature> Find(Connection &con, const string &key);
+	//! Remember `sql`, prepared after `stamp` was taken. Returns why not when it is unsafe to describe once, or null.
+	const char *Store(Connection &con, const string &key, const string &sql, const QuackapiCatalogStamp &stamp,
+	                  const PreparedStatement &prepared);
 
 	//! json_transform_strict bound to a BODY TYPE, with the request body as its one input column.
 	//! Binding parses every type name in the declaration with DuckDB's SQL parser, so it is done

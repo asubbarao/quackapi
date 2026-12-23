@@ -71,6 +71,14 @@ SELECT 1 AS n;
 
 ---
 
+## Scopes
+
+`scope='orders:read'` in `WITH`, or `SCOPE 'orders:read'`, asks every route of the group for a
+[scope](api-keys.md#scopes). `SCOPE` on a route adds to the group's. A route with another `REQUIRE` does not take the
+group's scopes.
+
+---
+
 ## Inspect
 
 ```sql
@@ -88,10 +96,10 @@ WHERE group_name = 'v1';
 
 ```sql
 CREATE [OR REPLACE] [API] GROUP <name>
-  WITH (prefix='/abs' [, auth=<name> | require=<name>] [, tags='a,b'] );
+  WITH (prefix='/abs' [, auth=<name> | require=<name>] [, tags='a,b'] [, scope='x y'] );
 
 -- alternate keyword style:
-CREATE API GROUP <name> PREFIX '/p' [TAGS 't'] [REQUIRE <auth>];
+CREATE API GROUP <name> PREFIX '/p' [TAGS 't'] [REQUIRE <auth>] [SCOPE '<scope> …'];
 
 DROP [API] GROUP <name>;
 ```

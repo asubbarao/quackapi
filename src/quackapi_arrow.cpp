@@ -531,6 +531,21 @@ void QuackapiSetRequestBody(Connection &connection, const QuackapiRoute &route, 
 	state->body = std::move(body);
 }
 
+QuackapiPlannedBody::QuackapiPlannedBody(ClientContext &context_p, const string &columns)
+    : context(context_p), previous(context.registered_state->Get<QuackapiBodyState>(QuackapiBodyState::KEY)) {
+	auto state = make_shared_ptr<QuackapiBodyState>();
+	state->columns = QuackapiParseBodyColumns(columns);
+	context.registered_state->Remove(QuackapiBodyState::KEY);
+	context.registered_state->Insert(QuackapiBodyState::KEY, std::move(state));
+}
+
+QuackapiPlannedBody::~QuackapiPlannedBody() {
+	context.registered_state->Remove(QuackapiBodyState::KEY);
+	if (previous) {
+		context.registered_state->Insert(QuackapiBodyState::KEY, std::move(previous));
+	}
+}
+
 void QuackapiCopyRequestBody(Connection &from, Connection &to) {
 	auto source = from.context->registered_state->Get<QuackapiBodyState>(QuackapiBodyState::KEY);
 	auto target = to.context->registered_state->GetOrCreate<QuackapiBodyState>(QuackapiBodyState::KEY);

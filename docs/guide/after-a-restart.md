@@ -22,7 +22,7 @@ FROM quackapi_serve(8000, restore := true);
 
 `restore := true` does nothing when the file has no saved definitions, so the same start command works the first time too.
 
-After a save or a restore, every `CREATE`, `CREATE OR REPLACE`, `DROP` and `quackapi_add_api_key` also updates the file. You do not have to save again.
+After a save or a restore, every `CREATE`, `CREATE OR REPLACE`, `DROP` and change to an API key also updates the file. You do not have to save again.
 
 ## The four functions
 
@@ -54,7 +54,7 @@ FROM quackapi_serve(8000);
 
 If only people you trust can read the file, `FROM quackapi_save(include_secrets := true)` stores secrets in it as plain text, and a restart needs no extra step. The file remembers this choice. `FROM quackapi_save(include_secrets := false)` takes them out again, but change the secret too: a copy can remain in unused parts of the file.
 
-**API keys are saved as SHA-256 hashes**, with their subject. A long random key cannot be found from its hash. A short or guessable one can, so use random keys.
+**API keys are saved as SHA-256 hashes**, with their settings and their [usage](api-keys.md#after-a-restart). A long random key cannot be found from its hash. A short or guessable one can, so use random keys.
 
 **SQL is saved as you wrote it.** If a route contains a password or a token as text, that text is in the file.
 
@@ -67,4 +67,4 @@ If only people you trust can read the file, `FROM quackapi_save(include_secrets 
 
 What is not saved: options of `quackapi_serve`, settings, and extensions you loaded. Put those in your start script. Queued jobs were always in the file.
 
-The definitions are in the table `_quackapi.definitions`. Its layout can change between versions, so read it through `quackapi_saved()`.
+The definitions are in the table `_quackapi.definitions`, and what API keys used is in `_quackapi.api_key_usage`. Their layout can change between versions, so read them through `quackapi_saved()` and `quackapi_api_key_usage()`.

@@ -15,8 +15,10 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 
+#include "quackapi_auth.hpp"
 #include "quackapi_row_writer.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
@@ -94,6 +96,10 @@ bool ListContains(const vector<string> &list, const string &name) {
 
 //! DuckDB LogicalType → OpenAPI 3.1 schema fragment (JSON object body).
 string DuckTypeToOas(const LogicalType &type) {
+	if (type.IsJSONType()) {
+		// A JSON column is embedded as it is, so it can be any JSON value.
+		return "{}";
+	}
 	switch (type.id()) {
 	case LogicalTypeId::BOOLEAN:
 		return "{\"type\":\"boolean\"}";
@@ -108,6 +114,9 @@ string DuckTypeToOas(const LogicalType &type) {
 	case LogicalTypeId::UBIGINT:
 	case LogicalTypeId::HUGEINT:
 		return "{\"type\":\"integer\",\"format\":\"int64\"}";
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::BIGNUM:
+		return "{\"type\":\"integer\"}";
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE:
 		return "{\"type\":\"number\",\"format\":\"double\"}";
@@ -116,6 +125,7 @@ string DuckTypeToOas(const LogicalType &type) {
 	case LogicalTypeId::DATE:
 		return "{\"type\":\"string\",\"format\":\"date\"}";
 	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
 	case LogicalTypeId::TIME_TZ:
 		return "{\"type\":\"string\",\"format\":\"time\"}";
 	case LogicalTypeId::TIMESTAMP:
@@ -123,6 +133,7 @@ string DuckTypeToOas(const LogicalType &type) {
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::TIMESTAMP_MS:
 	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
 		return "{\"type\":\"string\",\"format\":\"date-time\"}";
 	case LogicalTypeId::ENUM: {
 		string values;
@@ -133,6 +144,8 @@ string DuckTypeToOas(const LogicalType &type) {
 	}
 	case LogicalTypeId::LIST:
 		return "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ListType::GetChildType(type)) + "}";
+	case LogicalTypeId::ARRAY:
+		return "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ArrayType::GetChildType(type)) + "}";
 	case LogicalTypeId::STRUCT: {
 		auto &children = StructType::GetChildTypes(type);
 		string properties = "{";
@@ -145,10 +158,11 @@ string DuckTypeToOas(const LogicalType &type) {
 		return "{\"type\":\"object\",\"properties\":" + properties + "}}";
 	}
 	case LogicalTypeId::MAP:
-	case LogicalTypeId::UNION:
 		return "{\"type\":\"object\"}";
+	case LogicalTypeId::UNION:
 	case LogicalTypeId::VARIANT:
-		// VARIANT accepts any JSON value: object, array, scalar, or null.
+		// A UNION is sent as its current member's value. VARIANT accepts any JSON value: object, array, scalar, or
+		// null.
 		return "{}";
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:
@@ -300,9 +314,13 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 	};
 	vector<OpEntry> ops;
 
-	Connection con(db);
+	Connection shared_con(db);
+	// Routes whose tables are in each tenant's database are described from one of those.
+	Connection tenant_con(db);
+	QuackapiEnterTenant(tenant_con, QuackapiExampleTenantDatabase(db));
 
 	for (auto &route : routes) {
+		auto &con = QuackapiAuthHasTenants(db, route.require_auth) ? tenant_con : shared_con;
 		QuackapiTableDescription table;
 		if (route.table_api) {
 			try {
@@ -856,7 +874,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 
 		string security = "[]";
 		if (!route.require_auth.empty()) {
-			security = "[{" + JsonString(route.require_auth) + ":[]}]";
+			string scopes;
+			for (auto &scope : StringUtil::Split(route.require_scope, ' ')) {
+				scopes += (scopes.empty() ? "" : ",") + JsonString(scope);
+			}
+			security = "[{" + JsonString(route.require_auth) + ":[" + scopes + "]}]";
 		}
 
 		string method_lc = StringUtil::Lower(route.method);

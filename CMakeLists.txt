@@ -34,6 +34,8 @@ set(EXTENSION_SOURCES
     src/quackapi_extension.cpp
     src/quackapi_answer.cpp
     src/quackapi_registry.cpp
+    src/quackapi_admin.cpp
+    src/quackapi_admin_page.cpp
     src/quackapi_saved.cpp
     src/quackapi_server.cpp
     src/quackapi_connection_pool.cpp
@@ -43,28 +45,38 @@ set(EXTENSION_SOURCES
     src/quackapi_group.cpp
     src/quackapi_handler_cache.cpp
     src/quackapi_ddl.cpp
+    src/quackapi_api_keys.cpp
+    src/quackapi_dependencies.cpp
     src/quackapi_auth.cpp
     src/quackapi_jwt.cpp
     src/quackapi_login.cpp
+    src/quackapi_tenant.cpp
     src/quackapi_clause.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_limits.cpp
     src/quackapi_live.cpp
     src/quackapi_live_functions.cpp
+    src/quackapi_metrics.cpp
+    src/quackapi_telemetry_functions.cpp
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
     src/quackapi_table_routes.cpp
+    src/quackapi_telemetry.cpp
+    src/quackapi_trace.cpp
     src/quackapi_openapi.cpp
     src/quackapi_param.cpp
     src/quackapi_password.cpp
     src/quackapi_graphql.cpp
     src/quackapi_mcp.cpp
     src/quackapi_queue.cpp
+    src/quackapi_recording.cpp
+    src/quackapi_replay.cpp
     src/quackapi_policy.cpp
     src/quackapi_postgres_call.cpp
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp
+    src/quackapi_body_error.cpp
     src/quackapi_write_conflict.cpp
     src/quackapi_row_stream.cpp
     src/quackapi_row_writer.cpp

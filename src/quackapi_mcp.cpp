@@ -17,6 +17,7 @@
 #include "quackapi_auth.hpp"
 #include "quackapi_extension.hpp"
 #include "quackapi_openapi.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
 #include "httplib.hpp"
@@ -188,7 +189,7 @@ McpTool BuildTool(DatabaseInstance &db, const QuackapiRoute &route) {
 		                          body_field ? ArgumentPlace::BODY_FIELD : ArgumentPlace::QUERY,
 		                          !(spec && spec->has_default), WriteJson(body_field && in_body ? in_body : schema)});
 	}
-	if (!whole_body) {
+	if (!whole_body && body_properties) {
 		auto required = yyjson_obj_get(body_schema, "required");
 		yyjson_val *key, *schema;
 		yyjson_obj_foreach(body_properties, index, count, key, schema) {
@@ -239,11 +240,14 @@ string ToolJson(const McpTool &tool, bool read_only) {
 }
 
 string ToolsJson(DatabaseInstance &db) {
-	Connection con(db);
+	Connection shared_con(db);
+	Connection tenant_con(db);
+	QuackapiEnterTenant(tenant_con, QuackapiExampleTenantDatabase(db));
 	string tools;
 	const auto routes = QuackapiState::Get(db).LiveRoutes();
 	for (auto &route : *routes) {
 		if (!route.mcp_description.empty()) {
+			auto &con = QuackapiAuthHasTenants(db, route.require_auth) ? tenant_con : shared_con;
 			tools += (tools.empty() ? "" : ",") + ToolJson(BuildTool(db, route), IsReadOnly(con, route));
 		}
 	}
@@ -266,31 +270,33 @@ bool BuildToolRequest(const McpTool &tool, yyjson_val *arguments, quackapi_httpl
 	string body_fields;
 	size_t index, count;
 	yyjson_val *key, *value;
-	yyjson_obj_foreach(arguments, index, count, key, value) {
-		const auto name = StringOf(key);
-		auto argument = tool.Find(name);
-		if (!argument) {
-			error = "Unknown argument \"" + name + "\". This tool takes: " + tool.ArgumentNames();
-			return false;
-		}
-		switch (argument->place) {
-		case ArgumentPlace::PATH: {
-			const auto text = yyjson_is_ctn(value) || yyjson_is_null(value) ? string() : WireText(value);
-			path_values[argument->wire_name] = text;
-			break;
-		}
-		case ArgumentPlace::QUERY:
-			// A query string has no null; leaving the parameter out means the same.
-			if (!yyjson_is_null(value)) {
-				call.params.emplace(argument->wire_name, WireText(value));
+	if (arguments) {
+		yyjson_obj_foreach(arguments, index, count, key, value) {
+			const auto name = StringOf(key);
+			auto argument = tool.Find(name);
+			if (!argument) {
+				error = "Unknown argument \"" + name + "\". This tool takes: " + tool.ArgumentNames();
+				return false;
 			}
-			break;
-		case ArgumentPlace::BODY_FIELD:
-			body_fields += (body_fields.empty() ? "" : ",") + Quote(argument->wire_name) + ":" + WriteJson(value);
-			break;
-		case ArgumentPlace::WHOLE_BODY:
-			call.body = WriteJson(value);
-			break;
+			switch (argument->place) {
+			case ArgumentPlace::PATH: {
+				const auto text = yyjson_is_ctn(value) || yyjson_is_null(value) ? string() : WireText(value);
+				path_values[argument->wire_name] = text;
+				break;
+			}
+			case ArgumentPlace::QUERY:
+				// A query string has no null; leaving the parameter out means the same.
+				if (!yyjson_is_null(value)) {
+					call.params.emplace(argument->wire_name, WireText(value));
+				}
+				break;
+			case ArgumentPlace::BODY_FIELD:
+				body_fields += (body_fields.empty() ? "" : ",") + Quote(argument->wire_name) + ":" + WriteJson(value);
+				break;
+			case ArgumentPlace::WHOLE_BODY:
+				call.body = WriteJson(value);
+				break;
+			}
 		}
 	}
 	if (IsBodyMethod(tool.route.method)) {

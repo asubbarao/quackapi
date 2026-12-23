@@ -1,0 +1,76 @@
+# name: test/sql/quackapi_tenant_tools.test
+# description: quackapi_check, dependencies, replay and execution_path work on routes whose tables are in a tenant's database
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE AUTH staff AS JWT (SECRET 'a secret that is long enough for HS256', TENANT_CLAIM 'org');
+
+statement ok
+ATTACH ':memory:' AS tenant_acme;
+
+statement ok
+ATTACH ':memory:' AS tenant_beta;
+
+statement ok
+CREATE TABLE tenant_acme.main.notes (id INTEGER PRIMARY KEY, note VARCHAR);
+
+statement ok
+CREATE TABLE tenant_beta.main.notes (id INTEGER PRIMARY KEY, note VARCHAR);
+
+statement ok
+INSERT INTO tenant_acme.main.notes VALUES (1, 'from acme');
+
+statement ok
+INSERT INTO tenant_beta.main.notes VALUES (1, 'from beta');
+
+statement ok
+CREATE ROUTE notes GET '/notes' REQUIRE staff AS SELECT note FROM notes;
+
+query II
+SELECT status, detail FROM quackapi_check();
+----
+ok	NULL
+
+query III
+SELECT database_name, object_name, column_name FROM quackapi_route_dependencies();
+----
+tenant_acme	notes	note
+
+query I
+SELECT execution_path FROM quackapi_routes();
+----
+planned
+
+statement ok
+FROM quackapi_record();
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/notes', headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('staff', '{"org": "beta"}'::JSON, 60)});
+----
+[{"note":"from beta"}]
+
+query II
+SELECT outcome, detail FROM quackapi_replay();
+----
+same	NULL
+
+# The recorded caller's database is gone: another tenant's rows must not answer.
+statement ok
+DETACH tenant_beta;
+
+query I
+SELECT detail FROM quackapi_replay();
+----
+status is 403, was 200
+
+statement ok
+DETACH tenant_acme;
+
+query II
+SELECT status, detail FROM quackapi_check();
+----
+unknown	works in the database of a tenant, and none is attached
