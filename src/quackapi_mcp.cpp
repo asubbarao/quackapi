@@ -69,15 +69,6 @@ string StringOf(yyjson_val *value) {
 	return yyjson_is_str(value) ? string(yyjson_get_str(value), yyjson_get_len(value)) : string();
 }
 
-//! A JSON value as a path or query string carries it: strings bare, everything else as JSON text.
-string WireText(yyjson_val *value) {
-	return yyjson_is_str(value) ? StringOf(value) : WriteJson(value);
-}
-
-bool IsBodyMethod(const string &method) {
-	return method == "POST" || method == "PUT" || method == "PATCH";
-}
-
 bool IsLegacyVersion(const string &version) {
 	for (auto &legacy : MCP_LEGACY_VERSIONS) {
 		if (version == legacy) {
@@ -101,121 +92,6 @@ string SupportedVersionsJson(bool with_legacy) {
 // Tools
 //===--------------------------------------------------------------------===//
 
-enum class ArgumentPlace : uint8_t { PATH, QUERY, BODY_FIELD, WHOLE_BODY };
-
-struct McpArgument {
-	string name;      // what the model calls it: the handler's $name
-	string wire_name; // what the request calls it
-	ArgumentPlace place;
-	bool required;
-	string schema;
-};
-
-struct McpTool {
-	QuackapiRoute route;
-	vector<McpArgument> arguments;
-
-	string ArgumentNames() const {
-		vector<string> names;
-		for (auto &argument : arguments) {
-			names.push_back(argument.name);
-		}
-		return names.empty() ? "none" : StringUtil::Join(names, ", ");
-	}
-
-	const McpArgument *Find(const string &name) const {
-		for (auto &argument : arguments) {
-			if (StringUtil::CIEquals(argument.name, name)) {
-				return &argument;
-			}
-		}
-		return nullptr;
-	}
-};
-
-const QuackapiParamSpec *FindSpec(const QuackapiRoute &route, const string &wire_name) {
-	for (auto &spec : route.params) {
-		// Not compared with QUERY, which is a macro in the system's resolver headers.
-		if (spec.source != QuackapiParamSource::HEADER && spec.source != QuackapiParamSource::COOKIE &&
-		    StringUtil::CIEquals(spec.external_name.empty() ? spec.name : spec.external_name, wire_name)) {
-			return &spec;
-		}
-	}
-	return nullptr;
-}
-
-//! The arguments come from the route's own OpenAPI operation, so a tool never describes a route differently.
-//! Header and cookie parameters are left out: they are the client's to send, not the model's to choose.
-McpTool BuildTool(DatabaseInstance &db, const QuackapiRoute &route) {
-	McpTool tool;
-	tool.route = route;
-	auto document = ReadJson(BuildOpenApiDocument(db, vector<QuackapiRoute> {route}));
-	auto paths = yyjson_obj_get(yyjson_doc_get_root(document.get()), "paths");
-	auto path_item = yyjson_obj_iter_get_val(yyjson_obj_iter_with(paths).cur);
-	auto operation = yyjson_obj_get(path_item, StringUtil::Lower(route.method).c_str());
-	if (!operation) {
-		throw InvalidInputException("Route \"%s\" has no OpenAPI operation", route.name);
-	}
-	auto body_schema = yyjson_obj_get(
-	    yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(operation, "requestBody"), "content"), "application/json"),
-	    "schema");
-	auto body_properties = yyjson_obj_get(body_schema, "properties");
-	auto parameters = yyjson_obj_get(operation, "parameters");
-
-	size_t index, count;
-	yyjson_val *parameter;
-	const bool declared_body = !route.body_schema.empty() || !route.body_type.empty();
-	// A handler that reads $body has a body without described fields.
-	const bool whole_body = declared_body || (body_schema && !body_properties);
-	yyjson_arr_foreach(parameters, index, count, parameter) {
-		const auto in = StringOf(yyjson_obj_get(parameter, "in"));
-		const auto wire_name = StringOf(yyjson_obj_get(parameter, "name"));
-		auto schema = yyjson_obj_get(parameter, "schema");
-		if (in == "path") {
-			tool.arguments.push_back({wire_name, wire_name, ArgumentPlace::PATH, true, WriteJson(schema)});
-			continue;
-		}
-		if (in != "query") {
-			continue;
-		}
-		auto spec = FindSpec(route, wire_name);
-		auto in_body = yyjson_obj_getn(body_properties, wire_name.data(), wire_name.size());
-		if (declared_body && in_body) {
-			continue; // a member of the body argument
-		}
-		const bool renamed = spec && !spec->external_name.empty();
-		const bool body_field = IsBodyMethod(route.method) && !whole_body && !renamed;
-		tool.arguments.push_back({renamed ? spec->name : wire_name, wire_name,
-		                          body_field ? ArgumentPlace::BODY_FIELD : ArgumentPlace::QUERY,
-		                          !(spec && spec->has_default), WriteJson(body_field && in_body ? in_body : schema)});
-	}
-	if (!whole_body && body_properties) {
-		auto required = yyjson_obj_get(body_schema, "required");
-		yyjson_val *key, *schema;
-		yyjson_obj_foreach(body_properties, index, count, key, schema) {
-			const auto name = StringOf(key);
-			if (tool.Find(name)) {
-				continue; // also a parameter
-			}
-			bool is_required = false;
-			size_t required_index, required_count;
-			yyjson_val *required_name;
-			yyjson_arr_foreach(required, required_index, required_count, required_name) {
-				is_required = is_required || StringOf(required_name) == name;
-			}
-			tool.arguments.push_back({name, name, ArgumentPlace::BODY_FIELD, is_required, WriteJson(schema)});
-		}
-	}
-	if (whole_body) {
-		string schema = declared_body ? WriteJson(body_schema) : string("{\"description\":\"The JSON request body\"}");
-		// The body is one property of the tool's schema, so its local references start one level down.
-		schema = StringUtil::Replace(schema, "\"$ref\":\"#/", "\"$ref\":\"#/properties/body/");
-		schema = StringUtil::Replace(schema, "\"$ref\":\"#\"", "\"$ref\":\"#/properties/body\"");
-		tool.arguments.push_back({"body", "body", ArgumentPlace::WHOLE_BODY, true, std::move(schema)});
-	}
-	return tool;
-}
-
 bool IsReadOnly(Connection &con, const QuackapiRoute &route) {
 	if (route.method != "GET") {
 		return false;
@@ -224,7 +100,7 @@ bool IsReadOnly(Connection &con, const QuackapiRoute &route) {
 	return !prepared->HasError() && prepared->GetStatementProperties().IsReadOnly();
 }
 
-string ToolJson(const McpTool &tool, bool read_only) {
+string ToolJson(const QuackapiRouteCall &tool, bool read_only) {
 	string properties, required;
 	for (auto &argument : tool.arguments) {
 		properties += (properties.empty() ? "" : ",") + Quote(argument.name) + ":" + argument.schema;
@@ -248,7 +124,7 @@ string ToolsJson(DatabaseInstance &db) {
 	for (auto &route : *routes) {
 		if (!route.mcp_description.empty()) {
 			auto &con = QuackapiAuthHasTenants(db, route.require_auth) ? tenant_con : shared_con;
-			tools += (tools.empty() ? "" : ",") + ToolJson(BuildTool(db, route), IsReadOnly(con, route));
+			tools += (tools.empty() ? "" : ",") + ToolJson(QuackapiDescribeRoute(db, route), IsReadOnly(con, route));
 		}
 	}
 	return "\"tools\":[" + tools + "]";
@@ -264,121 +140,17 @@ string ToolResult(const string &text, bool is_error) {
 	       "}],\"isError\":" + (is_error ? "true" : "false");
 }
 
-//! Turn the arguments into the route's own request. Returns false with a message for the model.
-bool BuildToolRequest(const McpTool &tool, yyjson_val *arguments, quackapi_httplib::Request &call, string &error) {
-	case_insensitive_map_t<string> path_values;
-	string body_fields;
-	size_t index, count;
-	yyjson_val *key, *value;
-	if (arguments) {
-		yyjson_obj_foreach(arguments, index, count, key, value) {
-			const auto name = StringOf(key);
-			auto argument = tool.Find(name);
-			if (!argument) {
-				error = "Unknown argument \"" + name + "\". This tool takes: " + tool.ArgumentNames();
-				return false;
-			}
-			switch (argument->place) {
-			case ArgumentPlace::PATH: {
-				const auto text = yyjson_is_ctn(value) || yyjson_is_null(value) ? string() : WireText(value);
-				path_values[argument->wire_name] = text;
-				break;
-			}
-			case ArgumentPlace::QUERY:
-				// A query string has no null; leaving the parameter out means the same.
-				if (!yyjson_is_null(value)) {
-					call.params.emplace(argument->wire_name, WireText(value));
-				}
-				break;
-			case ArgumentPlace::BODY_FIELD:
-				body_fields += (body_fields.empty() ? "" : ",") + Quote(argument->wire_name) + ":" + WriteJson(value);
-				break;
-			case ArgumentPlace::WHOLE_BODY:
-				call.body = WriteJson(value);
-				break;
-			}
-		}
-	}
-	if (IsBodyMethod(tool.route.method)) {
-		if (call.body.empty()) {
-			call.body = "{" + body_fields + "}";
-		}
-		call.set_header("Content-Type", "application/json");
-		call.set_header("Content-Length", std::to_string(call.body.size()));
-	}
-	call.method = tool.route.method;
-	call.path.clear();
-	call.target.clear();
-	auto segments = StringUtil::Split(tool.route.pattern, '/');
-	for (auto &segment : segments) {
-		if (segment.empty()) {
-			continue;
-		}
-		string text = segment, name;
-		bool rest_of_path = false;
-		if (QuackapiPathCapture(segment, name, rest_of_path)) {
-			auto entry = path_values.find(name);
-			if (entry == path_values.end()) {
-				error = "Missing required argument \"" + name + "\"";
-				return false;
-			}
-			text = entry->second;
-			// One path segment: a slash would address some other route.
-			if (text.empty() || (!rest_of_path && text.find('/') != string::npos)) {
-				error = "Argument \"" + name + "\" must be a non-empty value" + (rest_of_path ? "" : " without \"/\"");
-				return false;
-			}
-		}
-		call.path += "/" + text;
-		call.target += "/" + StringUtil::Replace(quackapi_httplib::encode_uri_component(text), "%2F", "/");
-	}
-	if (call.path.empty() || (tool.route.pattern.size() > 1 && tool.route.pattern.back() == '/')) {
-		call.path += "/";
-		call.target += "/";
-	}
-	if (!call.params.empty()) {
-		call.target = quackapi_httplib::append_query_params(call.target, call.params);
-	}
-	return true;
-}
-
-//! Built-in paths are answered before any route is matched, so a captured value must not spell one.
-bool IsBuiltInPath(QuackapiState &state, const string &method, const string &path) {
-	for (auto &built_in : {"/health", "/healthz", "/openapi.json", "/docs", "/redoc", "/graphql", "/graphql/schema"}) {
-		if (path == built_in) {
-			return true;
-		}
-	}
-	QuackapiGraphqlRoute graphql;
-	return state.GetGraphqlRouteByPath(path, method, graphql) || state.GetGraphqlRouteBySchemaPath(path, graphql);
-}
-
-string CallTool(QuackapiMcpServer &server, const McpTool &tool, yyjson_val *arguments,
+string CallTool(QuackapiMcpServer &server, const QuackapiRouteCall &tool, yyjson_val *arguments,
                 const quackapi_httplib::Request &req, quackapi_httplib::Response &res, bool &ran_route,
                 int &route_status) {
-	// The caller's own request with a different address and body: credentials, client IP and the
-	// disconnect check carry over.
-	quackapi_httplib::Request call = req;
-	call.params.clear();
-	call.form = quackapi_httplib::MultipartFormData();
-	call.body.clear();
-	for (auto &name : {"Content-Type", "Content-Length", "Content-Encoding", "Transfer-Encoding", "Accept",
-	                   "Accept-Encoding", "Range", "If-None-Match", "If-Modified-Since", "Origin"}) {
-		call.headers.erase(name);
-	}
-	call.set_header("Accept", "application/json");
 	string error;
-	if (!BuildToolRequest(tool, arguments, call, error)) {
+	quackapi_httplib::Request caller = req;
+	caller.headers.erase("Origin"); // checked above against cors_origins
+	quackapi_httplib::Response answer;
+	if (!server.routes.Call(tool, arguments, caller, answer, error)) {
 		return ToolResult(error, true);
 	}
-	// Another route can match the same path (/orders/latest beside /orders/:id). It may not be a tool.
-	if (IsBuiltInPath(QuackapiState::Get(server.db), call.method, call.path) ||
-	    !server.reaches_route(call.method, call.path, tool.route.name)) {
-		return ToolResult("These arguments address a different route: " + call.method + " " + call.target, true);
-	}
-	quackapi_httplib::Response answer;
 	ran_route = true;
-	server.handle_request(call, answer);
 	route_status = answer.status;
 
 	for (auto &name : {"X-Request-ID", "Retry-After"}) {
@@ -564,22 +336,7 @@ string QuackapiMcpToolError(const QuackapiRoute &route) {
 			return "the route name is the tool name, which can only have letters, digits, _ and -";
 		}
 	}
-	if (route.method == "HEAD") {
-		return "a HEAD route has no answer to return";
-	}
-	if (route.body_blob) {
-		return "BODY BLOB takes raw bytes, and tool arguments are JSON";
-	}
-	if (route.body_arrow) {
-		return "BODY ARROW takes Arrow data, and tool arguments are JSON";
-	}
-	if (route.response_format == "parquet" || route.response_format == "arrow" || route.response_format == "binary") {
-		return "FORMAT " + route.response_format + " answers with bytes, and a tool result is text";
-	}
-	if (route.stream) {
-		return "WITH (stream := true) sends rows while the query runs, and a tool result comes all at once";
-	}
-	return string();
+	return QuackapiRouteCallError(route, "a tool result");
 }
 
 bool QuackapiMcpEnabled(QuackapiState &state) {
@@ -750,7 +507,7 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 				return false;
 			}
 			int route_status = 0;
-			members = CallTool(*this, BuildTool(db, *route), arguments, req, res, ran_route, route_status);
+			members = CallTool(*this, QuackapiDescribeRoute(db, *route), arguments, req, res, ran_route, route_status);
 			// A 401 can also be the handler's own; only a missing or refused token is worth a sign-in.
 			if (route_status == 401 && sign_in.Find(route->require_auth) &&
 			    CheckCredential(db, route->require_auth, req).status == 401) {

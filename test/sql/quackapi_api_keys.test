@@ -391,6 +391,27 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/shop', '{"query":"{ 
 ----
 200	{"data":{"customers":[{"n":0}]}}
 
+# The schema needs the scope too, in every form it has, and a refusal says nothing about the tables.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/shop/schema.graphql', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+403	{"detail":"Not enough permissions"}
+
+query I
+SELECT status FROM quackapi_request('GET', '/shop?query={__schema{types{name}}}', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+403
+
+query II
+SELECT name, require_scope FROM quackapi_graphql_routes();
+----
+shop	orders:read
+
+statement error
+CREATE GRAPHQL ROUTE open_shop POST '/open-shop' FROM customers SCOPE 'orders:read';
+----
+SCOPE needs REQUIRE
+
 # ---------------------------------------------------------------------------
 # Quotas: what is over is refused and does not count as used
 # ---------------------------------------------------------------------------
@@ -430,6 +451,40 @@ SELECT route, day = make_timestamp(epoch_us(now()))::DATE, requests, refused FRO
 ----
 me	true	2	1
 orders	true	0	1
+
+# A GraphQL request counts once, and so does each route it calls that asks for the key itself.
+statement ok
+CREATE GRAPHQL ROUTE counted POST '/counted' FROM customers, ROUTE me REQUIRE site;
+
+statement ok
+CREATE TABLE counted_key AS FROM quackapi_create_api_key('site', 'gina', quota := 3, quota_per := 'day');
+
+statement ok
+SET VARIABLE gina = (SELECT api_key FROM counted_key);
+
+query I
+SELECT status FROM quackapi_request('POST', '/counted', '{"query":"{ customers { n } again: customers { n } }"}', headers := MAP {'X-API-Key': getvariable('gina')});
+----
+200
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/counted', '{"query":"{ a: me { __typename } b: me { __typename } }"}', headers := MAP {'X-API-Key': getvariable('gina')});
+----
+200	{"errors":[{"message":"API key quota exceeded","locations":[{"line":1,"column":24}],"path":["b"],"extensions":{"code":"RATE_LIMITED"}}],"data":{"a":[{"__typename":"me_row"}],"b":null}}
+
+query III
+SELECT status, decode(body), headers['Retry-After']::INT > 0 FROM quackapi_request('POST', '/counted', '{"query":"{ customers { n } }"}', headers := MAP {'X-API-Key': getvariable('gina')});
+----
+429	{"detail":"API key quota exceeded"}	true
+
+query III
+SELECT route, requests, refused FROM quackapi_api_key_usage() JOIN counted_key USING (key_id) ORDER BY route;
+----
+counted	2	1
+me	1	1
+
+statement ok
+DROP GRAPHQL ROUTE counted;
 
 # Checking a key by hand is not usage.
 query I

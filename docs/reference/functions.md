@@ -812,8 +812,9 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 |----------|--------------------|
 | `quackapi_request` | `quackapi_request(method VARCHAR, path VARCHAR [, body VARCHAR], headers := MAP, access_log := ANY, log_level := VARCHAR, slow_request_ms := BIGINT, log_headers := VARCHAR, log_query := BOOLEAN, query_timeout_ms := BIGINT, max_response_bytes := BIGINT)` → `status INTEGER, body BLOB, content_type VARCHAR, headers MAP(VARCHAR, VARCHAR)`; no TCP listener is required. Access logging defaults to off; `true` enables stderr JSON and a table name selects a table sink. `log_level` inherits the session setting (default `info`); the default slow threshold is `1000` ms |
 | `quackapi_middlewares()` | → `name, phase, group_name, handler_sql, registration_order` |
-| `quackapi_graphql_tables()` | → `mode, table_name` |
-| `quackapi_graphql_routes()` | → `name, method, path, tables, require_auth, limit` |
+| `quackapi_graphql_tables()` | → `mode, table_name, writes, route_name` |
+| `quackapi_graphql_relations()` | → `name, table_name, columns, referenced_table, referenced_columns, inverse` |
+| `quackapi_graphql_routes()` | → `name, method, path, tables, require_auth, limit, writable_tables, max_depth, max_rows, introspection, routes, require_scope` |
 | `quack_from_routes(framework VARCHAR, path VARCHAR)` | → `method, path, handler_name, file, start_line, evidence` |
 | `quack_from_models(framework VARCHAR, path VARCHAR)` | → `model_name, field_name, field_type, is_required, is_optional, has_default, default_expr, file, field_line` |
 
@@ -843,7 +844,10 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `SET quackapi_error_format = 'detail' \| 'problem'` | The form of error answers; default `detail` |
 | `SET quackapi_selfdispatch_max_threads = N` | Process-wide self-dispatch task admission cap (no private worker threads); exhausted admission runs inline; default `256`, `0` always inline |
 | `SET quackapi_max_nesting_depth = N` | How many `quackapi_selfdispatch` and `quackapi_request` calls may nest inside one another; a deeper dispatch returns a 422 receipt, a deeper request a 508 response; default `32`, must be positive |
-| `SET quackapi_graphql_allow_all = true\|false` | Legacy global GraphQL open mode; default `false` |
+| `SET quackapi_graphql_allow_all = true\|false` | Put every table of the schema `main` at `/graphql`, for anyone to read; default `false` |
+| `SET GLOBAL quackapi_graphql_max_depth = N` | Levels of nested fields in one GraphQL query; default `10` |
+| `SET GLOBAL quackapi_graphql_max_rows = N` | Rows one GraphQL query may ask for, counting each list at its `limit`; default `100000` |
+| `SET GLOBAL quackapi_graphql_introspection = true\|false` | Whether clients can read the GraphQL schema; default `true` |
 
 ```sql
 SET quackapi_cors_origins = '*';

@@ -1,9 +1,8 @@
 -- GraphQL document → (table, columns[]) as ordinary SQL via sitting_duck.
 --
--- Thesis: parse is not a special C++ mystery. Tree-sitter AST is a table;
--- mapping fields to SELECT targets is a CTE. quackapi's hot path keeps a
--- zero-dep C++ thin parser for serve; this recipe proves the dual-surface
--- claim that "it resolves to a query" can start at the *parse* layer too.
+-- Tree-sitter's AST is a table, and mapping fields to SELECT targets is a CTE.
+-- Quackapi's GraphQL endpoints (docs/guide/graphql.md) use a parser of their own
+-- and validate against a schema; this recipe shows the idea in plain SQL.
 --
 -- // hatch: HTTP body is a string; read_ast wants a path. Write a .graphql
 -- // file (or use a path the client already has). Could be Duck temp when
@@ -14,7 +13,7 @@
 INSTALL sitting_duck FROM community;
 LOAD sitting_duck;
 
--- Sample document (same shape as GraphQL v0).
+-- Sample document: tables with columns, without relations or arguments.
 -- // hatch: string body → path; serve hot path uses C++ and never needs this.
 COPY (SELECT 'query { users { id name } posts { title } }')
 TO '/tmp/quackapi_gql_demo.graphql' (HEADER false, QUOTE '');
@@ -22,7 +21,7 @@ TO '/tmp/quackapi_gql_demo.graphql' (HEADER false, QUOTE '');
 COPY (SELECT '{ secrets { id } }')
 TO '/tmp/quackapi_gql_bare.graphql' (HEADER false, QUOTE '');
 
--- AST → root fields + leaf columns (v0: one level of selection under each root).
+-- AST → root fields + leaf columns (one level of selection under each root).
 WITH nodes AS (
 	SELECT node_id, parent_id, type, name
 	FROM read_ast('/tmp/quackapi_gql_demo.graphql')
@@ -50,7 +49,7 @@ field_map AS (
 SELECT
 	table_name,
 	columns,
-	-- Same SQL shape quackapi GraphQL v0 executes per root field:
+	-- One statement per root field:
 	format(
 		'SELECT {} FROM {} LIMIT 100',
 		list_aggregate(list_transform(columns, lambda c: '"' || c || '"'), 'string_agg', ', '),

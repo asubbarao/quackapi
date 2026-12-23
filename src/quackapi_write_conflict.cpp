@@ -232,16 +232,16 @@ bool QuackapiIsWriteConflict(const ErrorData &error_data) {
 	       StringUtil::Contains(error, "constraint violation");
 }
 
-unique_ptr<QueryResult> QuackapiExecuteHandler(Connection &con, const string &sql,
-                                               const identifier_map_t<BoundParameterData> &values,
-                                               const std::function<unique_ptr<QueryResult>()> &execute,
-                                               const std::function<bool()> &stop) {
+//! See QuackapiExecuteHandler. `can_run_again` is asked only after a conflict.
+static unique_ptr<QueryResult> ExecuteAgainOnConflict(const std::function<unique_ptr<QueryResult>()> &execute,
+                                                      const std::function<bool(bool &)> &can_run_again,
+                                                      const std::function<bool()> &stop) {
 	auto result = execute();
 	if (!QuackapiIsWriteConflict(result->GetErrorObject()) && !IsDuplicateKey(*result)) {
 		return result;
 	}
 	bool handles_duplicate_keys = false;
-	if (!HandlerCanRunAgain(con, sql, values, handles_duplicate_keys)) {
+	if (!can_run_again(handles_duplicate_keys)) {
 		return result;
 	}
 	// A key that is still a duplicate in later snapshots violates a constraint the upsert does not cover.
@@ -269,6 +269,32 @@ unique_ptr<QueryResult> QuackapiExecuteHandler(Connection &con, const string &sq
 		result = std::move(next);
 	}
 	return result;
+}
+
+unique_ptr<QueryResult> QuackapiExecuteHandler(Connection &con, const string &sql,
+                                               const identifier_map_t<BoundParameterData> &values,
+                                               const std::function<unique_ptr<QueryResult>()> &execute,
+                                               const std::function<bool()> &stop) {
+	return ExecuteAgainOnConflict(
+	    execute,
+	    [&](bool &handles_duplicate_keys) { return HandlerCanRunAgain(con, sql, values, handles_duplicate_keys); },
+	    stop);
+}
+
+unique_ptr<QueryResult> QuackapiExecuteTransaction(Connection &con, const vector<QuackapiRanStatement> &ran,
+                                                   const std::function<unique_ptr<QueryResult>()> &execute,
+                                                   const std::function<bool()> &stop) {
+	auto can_run_again = [&](bool &handles_duplicate_keys) {
+		for (auto &statement : ran) {
+			bool handles = false;
+			if (!HandlerCanRunAgain(con, statement.sql, statement.values, handles)) {
+				return false;
+			}
+			handles_duplicate_keys = handles_duplicate_keys || handles;
+		}
+		return true;
+	};
+	return ExecuteAgainOnConflict(execute, can_run_again, stop);
 }
 
 } // namespace duckdb

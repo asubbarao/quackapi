@@ -1,0 +1,7 @@
+POST /gql HTTP/1.1
+Host: x
+Content-Type: application/json
+Accept: application/graphql-response+json
+Content-Length: 287
+
+{"query": "mutation ($i: notes_update_input!) { a: update_notes(id: 1, input: $i) { body extra } b: update_notes(id: 2, input: {body: \"\"\"block \"text\" \"\"\"}) { id subject { id } } }", "variables": {"i": {"body": "\u00e9 \ud83e\udd86", "extra": {"a": [null, 1500.0]}, "day": null}}}

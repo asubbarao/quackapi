@@ -1,93 +1,96 @@
 #pragma once
 
 #include "duckdb/common/string.hpp"
-#include "duckdb/common/typedefs.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/vector.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parser_extension.hpp"
+
 #include "quackapi_limits.hpp"
+#include "quackapi_route_call.hpp"
+#include "quackapi_state.hpp"
 
 namespace duckdb {
 
+class ClientContext;
 class DatabaseInstance;
+class ExtensionLoader;
 
-//! Default row cap for thin GraphQL table selections (v0).
-static constexpr idx_t QUACKAPI_GRAPHQL_DEFAULT_LIMIT = 100;
-static constexpr idx_t QUACKAPI_GRAPHQL_MAX_ROOT_FIELDS = 16;
-static constexpr idx_t QUACKAPI_GRAPHQL_MAX_COLUMNS_PER_FIELD = 64;
-static constexpr idx_t QUACKAPI_GRAPHQL_MAX_TOTAL_FIELDS = 128;
-static constexpr idx_t QUACKAPI_GRAPHQL_MAX_TOTAL_ROWS = 10000;
-static constexpr idx_t QUACKAPI_GRAPHQL_MAX_DOCUMENT_BYTES = 64 * 1024;
+//! What a route said when a field of a query called it.
+struct GraphqlRouteAnswer {
+	//! Not empty when the arguments do not address the route. Nothing ran then.
+	string error;
+	int status = 0;
+	string body;
+};
+using GraphqlRouteRunner =
+    std::function<GraphqlRouteAnswer(const QuackapiRouteCall &route, duckdb_yyjson::yyjson_val *arguments)>;
 
-//! Options for ExecuteGraphqlQuery / BuildGraphqlSchema.
-//! When allowed_tables is null: built-in global allowlist rules. It is closed
-//! when no table is registered unless the explicit legacy setting is enabled.
-//! When non-null: only those tables (named CREATE GRAPHQL ROUTE mount).
-struct GraphqlExecOptions {
-	const vector<string> *allowed_tables = nullptr;
-	idx_t limit = QUACKAPI_GRAPHQL_DEFAULT_LIMIT;
-	//! Whether the caller completed a named-route authentication check.
+//! A GraphQL endpoint: a CREATE GRAPHQL ROUTE, or /graphql with the tables of CREATE GRAPHQL FOR TABLE. Which SQL runs
+//! is decided by quackapi_graphql_execute.hpp; this is the part that speaks HTTP.
+struct GraphqlHttpRequest {
+	string method;
+	string content_type;
+	string accept;
+	string body;
+	//! Of the URL: query, variables, operationName.
+	vector<std::pair<string, string>> parameters;
+	//! Whether credentials were checked and accepted, and the claims they carry.
 	bool authenticated = false;
-	//! Verified claim name -> string form, bound only to $claims_* policy params.
-	const unordered_map<string, string> *claims = nullptr;
-	//! Request-wide deadline and response cap propagated by the HTTP server.
+	unordered_map<string, string> claims;
 	int64_t query_timeout_ms = 30000;
 	idx_t max_response_bytes = 16 * 1024 * 1024;
+	//! Runs a route of the endpoint for whoever sent this request.
+	GraphqlRouteRunner call_route;
 	//! In-process calls enclosing this request.
 	QuackapiNesting nesting;
 	//! The caller's own database (QuackapiAuthResult::tenant_database).
 	string tenant_database;
-	//! Schema JSON "mode": "open" | "allowlist" | "route"
-	string mode;
-	//! Optional route name for schema note when mode is "route".
-	string route_name;
 };
 
-//! Thin GraphQL v0 — catalog-only table selection.
-//!
-//! Accepts a GraphQL document of the form:
-//!   query { tableName { col1 col2 } }
-//!   { tableName { col1 col2 } }
-//! Maps each root field to:
-//!   SELECT "col1", "col2" FROM "tableName" LIMIT N
-//! Response shape:
-//!   { "data": { "tableName": [ {…}, … ] } }
-//!   or { "errors": [ { "message": "…" } ] }
-//!
-//! No mutations, nested joins, fragments, arguments, aliases, or full grammar.
-//! Schema source is the DuckDB catalog only.
-//!
-//! Allowlist: CREATE GRAPHQL FOR TABLE … for built-in POST /graphql. An empty
-//! registration is closed by default. `SET GLOBAL quackapi_graphql_allow_all = true`
-//! explicitly restores legacy open-catalog behavior for migrations.
-//! Named mounts: CREATE GRAPHQL ROUTE … POST '/path' FROM …
-string ExecuteGraphqlQuery(DatabaseInstance &db, const string &query,
-                           const GraphqlExecOptions &options = GraphqlExecOptions {});
+struct GraphqlHttpResponse {
+	int status = 200;
+	string content_type = "application/json";
+	string body;
+};
 
-//! Convenience: global allowlist + default/optional limit (built-in /graphql).
-inline string ExecuteGraphqlQuery(DatabaseInstance &db, const string &query, idx_t limit) {
-	GraphqlExecOptions opts;
-	opts.limit = limit;
-	return ExecuteGraphqlQuery(db, query, opts);
-}
+enum class GraphqlResource : uint8_t {
+	//! The endpoint itself.
+	ENDPOINT,
+	//! <path>/schema: tables and columns as JSON.
+	SCHEMA_JSON,
+	//! <path>/schema.graphql: the schema definition language.
+	SCHEMA_SDL
+};
 
-//! Extract the "query" string from a GraphQL-over-HTTP JSON body.
-//! Returns false with a GraphQL-ish error JSON when body is unusable.
-bool GraphqlExtractQuery(DatabaseInstance &db, const string &raw_body, string &query_out, string &error_json);
+//! The endpoint `path` belongs to, if any. The built-in one has the name "graphql".
+bool GraphqlFindEndpoint(DatabaseInstance &db, const string &path, QuackapiGraphqlRoute &endpoint,
+                         GraphqlResource &resource);
 
-//! Catalog schema JSON. options.allowed_tables null → global open/allowlist;
-//! non-null → only those tables (mode should be "route").
-string BuildGraphqlSchema(DatabaseInstance &db, const GraphqlExecOptions &options = GraphqlExecOptions {});
+//! Answers a query, a mutation, or a request for the schema.
+GraphqlHttpResponse GraphqlServe(DatabaseInstance &db, const QuackapiGraphqlRoute &endpoint, GraphqlResource resource,
+                                 const GraphqlHttpRequest &request);
 
-//! `CREATE [OR REPLACE] GRAPHQL FOR TABLE <table> [, …]`
+//! GraphiQL, which talks to the path it is served from.
+string GraphqlPageHtml();
+
+//! Every table and view of the current database's main schema.
+vector<string> GraphqlAllTables(ClientContext &context);
+//! SET GLOBAL quackapi_graphql_allow_all
+bool GraphqlAllowsAll(ClientContext &context);
+
+//! `CREATE [OR REPLACE] GRAPHQL FOR TABLE <table> [WRITABLE [(CREATE, UPDATE, DELETE)]] [, …]`
 //! `DROP GRAPHQL FOR TABLE <table> [, …]`
+//! `CREATE [OR REPLACE] GRAPHQL FOR ROUTE <route> [, …]`, `DROP GRAPHQL FOR ROUTE <route> [, …]`
 //! `DROP GRAPHQL ALL`
-//! `CREATE [OR REPLACE] GRAPHQL ROUTE <name> POST '<path>' FROM … [REQUIRE …] [LIMIT n]`
+//! `CREATE [OR REPLACE] GRAPHQL ROUTE <name> POST '<path>' FROM <table> [WRITABLE …] | ROUTE <route> [, …] [REQUIRE
+//! <auth>] [SCOPE '<scopes>'] [LIMIT n]
+//!      [WITH (max_depth = n, max_rows = n, introspection = true|false)]`
 //! `DROP GRAPHQL ROUTE <name>`
+//! `CREATE [OR REPLACE] GRAPHQL RELATION <name> ON <table> (<columns>) REFERENCES <table> (<columns>) [INVERSE <name>]`
+//! `DROP GRAPHQL RELATION <name> ON <table>`
 ParserExtension GraphqlDdlParserExtension();
 
-//! Register quackapi_graphql_tables() + quackapi_graphql_routes() inspection TFs.
-void RegisterQuackapiGraphqlFunctions(ExtensionLoader &loader);
+//! quackapi_graphql_tables(), quackapi_graphql_relations() and quackapi_graphql_routes(), and the settings.
+void RegisterQuackapiGraphql(ExtensionLoader &loader);
 
 } // namespace duckdb

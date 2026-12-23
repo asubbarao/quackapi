@@ -19,6 +19,25 @@ enum class QuackapiRowFormat : uint8_t {
 
 struct QuackapiColumnWriter;
 
+//! How a value turns into JSON when its type alone does not say it. Without one, a STRUCT's own field names are used.
+struct QuackapiJsonShape {
+	enum class Kind : uint8_t {
+		//! By the value's type.
+		VALUE,
+		//! The value's text is JSON already.
+		RAW_JSON,
+		//! A STRUCT, or a LIST of them, written as an object with these names for its first fields.
+		OBJECT
+	};
+	Kind kind = Kind::VALUE;
+	vector<std::pair<string, QuackapiJsonShape>> fields;
+	//! Written for NULL.
+	string null_text = "null";
+};
+
+//! Append one value as JSON in the given shape.
+void QuackapiAppendJson(const Vector &input, idx_t count, idx_t row, const QuackapiJsonShape &shape, string &out);
+
 //! Appends result rows straight from DuckDB's column vectors to the response body, with no Value
 //! or string per cell. The text is the same as QuackapiValueToJson / Value::ToString produce.
 class QuackapiRowWriter {

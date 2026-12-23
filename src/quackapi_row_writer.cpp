@@ -304,10 +304,43 @@ struct QuackapiColumnWriter {
 		MAP,
 		STRUCT,
 		//! VARIANT and UNION: every row can have its own type, so go through Value
-		VALUE
+		VALUE,
+		RAW_JSON
 	};
 
+	explicit QuackapiColumnWriter(const LogicalType &type, const QuackapiJsonShape &shape) : kind(KindOf(type)) {
+		null_text = shape.null_text;
+		if (shape.kind == QuackapiJsonShape::Kind::RAW_JSON && kind != Kind::ALWAYS_NULL) {
+			kind = Kind::RAW_JSON;
+		} else if (shape.kind == QuackapiJsonShape::Kind::OBJECT && kind == Kind::LIST) {
+			auto item = shape;
+			item.null_text = "null";
+			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type), item));
+		} else if (shape.kind == QuackapiJsonShape::Kind::OBJECT && kind == Kind::STRUCT) {
+			auto &types = StructType::GetChildTypes(type);
+			for (idx_t i = 0; i < shape.fields.size(); i++) {
+				AddField(shape.fields[i].first,
+				         make_uniq<QuackapiColumnWriter>(types[i].second, shape.fields[i].second));
+			}
+		} else {
+			AddChildren(type);
+		}
+		needs_text = NeedsText(type);
+	}
+
 	explicit QuackapiColumnWriter(const LogicalType &type) : kind(KindOf(type)) {
+		AddChildren(type);
+		needs_text = NeedsText(type);
+	}
+
+	void AddField(const string &name, unique_ptr<QuackapiColumnWriter> writer) {
+		string prefix = children.empty() ? "{" : ",";
+		AppendJsonString(name.data(), name.size(), prefix);
+		child_prefixes.push_back(prefix + ":");
+		children.push_back(std::move(writer));
+	}
+
+	void AddChildren(const LogicalType &type) {
 		if (kind == Kind::LIST) {
 			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
 		} else if (kind == Kind::ARRAY) {
@@ -318,16 +351,14 @@ struct QuackapiColumnWriter {
 			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
 		} else if (kind == Kind::STRUCT) {
 			for (auto &child : StructType::GetChildTypes(type)) {
-				auto name = child.first.GetIdentifierName();
-				string prefix = children.empty() ? "{" : ",";
-				AppendJsonString(name.data(), name.size(), prefix);
-				child_prefixes.push_back(prefix + ":");
-				children.push_back(make_uniq<QuackapiColumnWriter>(child.second));
+				AddField(child.first.GetIdentifierName(), make_uniq<QuackapiColumnWriter>(child.second));
 			}
 		}
-		needs_text = kind == Kind::FLOAT || kind == Kind::DOUBLE || kind == Kind::NUMBER_TEXT ||
-		             kind == Kind::TIMESTAMP || kind == Kind::TIME ||
-		             (kind == Kind::STRING && type.id() != LogicalTypeId::VARCHAR);
+	}
+
+	bool NeedsText(const LogicalType &type) const {
+		return kind == Kind::FLOAT || kind == Kind::DOUBLE || kind == Kind::NUMBER_TEXT || kind == Kind::TIMESTAMP ||
+		       kind == Kind::TIME || (kind == Kind::STRING && type.id() != LogicalTypeId::VARCHAR);
 	}
 
 	//! Text() returns the value's own text, whatever its type.
@@ -481,11 +512,14 @@ struct QuackapiColumnWriter {
 			return;
 		}
 		if (IsNull(row)) {
-			out += "null";
+			out += null_text;
 			return;
 		}
 		auto index = format.sel->get_index(row);
 		switch (kind) {
+		case Kind::RAW_JSON:
+			out.append(Text(row).GetData(), Text(row).GetSize());
+			break;
 		case Kind::BOOLEAN:
 			out += UnifiedVectorFormat::GetData<bool>(format)[index] ? "true" : "false";
 			break;
@@ -609,6 +643,7 @@ struct QuackapiColumnWriter {
 	}
 
 	Kind kind;
+	string null_text = "null";
 	bool needs_text = false;
 	bool plain_text = false;
 	bool is_constant = false;
@@ -651,6 +686,12 @@ QuackapiRowWriter::QuackapiRowWriter(QuackapiRowFormat format_p, const vector<st
 			writers.back()->UsePlainText(types[column]);
 		}
 	}
+}
+
+void QuackapiAppendJson(const Vector &input, idx_t count, idx_t row, const QuackapiJsonShape &shape, string &out) {
+	QuackapiColumnWriter writer(input.GetType(), shape);
+	writer.SetVector(input, count);
+	writer.AppendJson(row, out);
 }
 
 QuackapiRowWriter::~QuackapiRowWriter() {

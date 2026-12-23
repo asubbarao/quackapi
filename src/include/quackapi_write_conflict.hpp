@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/common/identifier.hpp"
+#include "duckdb/common/vector.hpp"
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 
 #include <functional>
@@ -26,5 +27,17 @@ unique_ptr<QueryResult> QuackapiExecuteHandler(Connection &con, const string &sq
                                                const identifier_map_t<BoundParameterData> &values,
                                                const std::function<unique_ptr<QueryResult>()> &execute,
                                                const std::function<bool()> &stop);
+
+//! One statement of a transaction, with the values it ran with.
+struct QuackapiRanStatement {
+	string sql;
+	identifier_map_t<BoundParameterData> values;
+};
+
+//! The same for `execute` that runs a whole transaction. It clears `ran`, then adds every statement it runs, and all
+//! of them have to be safe to run again.
+unique_ptr<QueryResult> QuackapiExecuteTransaction(Connection &con, const vector<QuackapiRanStatement> &ran,
+                                                   const std::function<unique_ptr<QueryResult>()> &execute,
+                                                   const std::function<bool()> &stop);
 
 } // namespace duckdb

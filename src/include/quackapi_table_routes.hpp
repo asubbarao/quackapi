@@ -6,6 +6,8 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 
+#include "quackapi_validation.hpp"
+
 #include <functional>
 
 namespace duckdb {
@@ -22,6 +24,8 @@ enum class QuackapiTableOperation : uint8_t { LIST, GET, CREATE, REPLACE, UPDATE
 struct QuackapiTableApi {
 	string table;
 	string key;
+	//! The parameter that holds the key, when it is not the one in the path, which has the name of the column.
+	string key_parameter;
 	QuackapiTableOperation operation = QuackapiTableOperation::LIST;
 };
 
@@ -49,6 +53,8 @@ struct QuackapiTablePlan {
 	string read_back_sql;
 	int status = 0;
 	string error_body;
+	//! What `error_body` says when `status` is 422.
+	vector<QuackapiValidationIssue> issues;
 };
 
 //! Check a request against the table and write its SQL, with row access and masking policies applied.
@@ -63,6 +69,16 @@ unique_ptr<QueryResult> QuackapiRunTableUpdate(Connection &con, const string &sq
                                                const identifier_map_t<BoundParameterData> &values,
                                                const unordered_map<string, string> &claims,
                                                const std::function<bool()> &stop);
+
+//! The write and the read back alone, inside the transaction the caller began.
+unique_ptr<QueryResult> QuackapiRunTableWrite(Connection &con, const string &sql, const string &read_back_sql,
+                                              const identifier_map_t<BoundParameterData> &values,
+                                              const unordered_map<string, string> &claims);
+
+//! Run one statement. Its `$claims_*` parameters take the verified claims, and a claim nobody made is NULL.
+unique_ptr<QueryResult> QuackapiRunWithParameters(Connection &con, const string &sql,
+                                                  const identifier_map_t<BoundParameterData> &values,
+                                                  const unordered_map<string, string> &claims);
 
 //! Map a constraint or policy failure of a table route to the client's error. False when it is not one.
 bool QuackapiTableError(QueryResult &result, int &status, string &body);
