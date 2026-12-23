@@ -7,6 +7,7 @@
 // policies or validation is repeated here.
 //===--------------------------------------------------------------------===//
 #include "quackapi_mcp.hpp"
+#include "quackapi_edge.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
@@ -428,15 +429,6 @@ string DecodeMcpHeader(const string &value) {
 	}
 }
 
-bool OriginListed(const string &cors_origins, const string &origin) {
-	for (auto &entry : StringUtil::Split(cors_origins, ',')) {
-		if (QuackapiTrim(entry) == origin && origin != "*") {
-			return true;
-		}
-	}
-	return false;
-}
-
 //===--------------------------------------------------------------------===//
 // Sign-in: which identity provider an assistant sends its user to (MCP authorization, RFC 9728)
 //===--------------------------------------------------------------------===//
@@ -623,7 +615,7 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 	// A browser puts Origin on every cross-site POST, and on a DNS-rebinding one the Host header matches it, so
 	// only origins the operator listed by name pass. cors_origins := '*' lists none.
 	const auto origin = req.get_header_value("Origin");
-	if (req.has_header("Origin") && !OriginListed(cors_origins, origin)) {
+	if (req.has_header("Origin") && !QuackapiOriginListed(cors_origins, origin)) {
 		SetError(res, 403, "null", MCP_INVALID_REQUEST,
 		         "Origin not allowed: list it in cors_origins to call /mcp from a web page");
 		return false;

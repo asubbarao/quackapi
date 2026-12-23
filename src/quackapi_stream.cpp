@@ -9,6 +9,7 @@
 #include "duckdb/main/prepared_statement.hpp"
 
 #include "quackapi_clause.hpp"
+#include "quackapi_edge.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -52,9 +53,16 @@ string ParseStreamOptions(string &rest, QuackapiStream &stream) {
 	});
 }
 
-//! Reads REQUIRE <auth> and [IN] GROUP <group>, in any order. Returns an error, or "".
+//! Reads REQUIRE <auth>, CORS '<origins>' and [IN] GROUP <group>, in any order. Returns an error, or "".
 string ParseStreamAccess(string &rest, QuackapiStream &stream) {
 	while (true) {
+		if (QuackapiConsumeKeyword(rest, "CORS")) {
+			auto error = QuackapiParseCors(rest, stream.cors);
+			if (!error.empty()) {
+				return error;
+			}
+			continue;
+		}
 		const bool require = QuackapiConsumeKeyword(rest, "REQUIRE");
 		if (!require && !QuackapiConsumePrefix(rest, "IN GROUP") && !QuackapiConsumeKeyword(rest, "GROUP")) {
 			return "";
@@ -74,7 +82,7 @@ string ParseStreamAccess(string &rest, QuackapiStream &stream) {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
-//!     [WITH (interval='1s'|1000)] [REQUIRE <auth>] [GROUP <group> | IN GROUP <group>]
+//!     [WITH (interval='1s'|1000)] [REQUIRE <auth>] [GROUP <group> | IN GROUP <group>] [CORS '<origins>'|'none']
 //!     AS <select>
 //!   DROP STREAM <name>
 ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &query) {
@@ -164,6 +172,9 @@ string StreamStatement::Apply(ClientContext &context) {
 		if (stream.require_auth.empty()) {
 			stream.require_auth = group.require_auth;
 		}
+		if (stream.cors.empty()) {
+			stream.cors = group.cors;
+		}
 	} else if (stream.pattern[0] != '/') {
 		throw InvalidInputException("Stream path must start with '/'");
 	}
@@ -197,7 +208,8 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 	     {"interval_ms", LogicalType::BIGINT},
 	     {"handler", LogicalType::VARCHAR},
 	     {"require_auth", LogicalType::VARCHAR},
-	     {"group_name", LogicalType::VARCHAR}},
+	     {"group_name", LogicalType::VARCHAR},
+	     {"cors", LogicalType::VARCHAR}},
 	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotStreams(); },
 	    [](const QuackapiStream &stream) -> vector<Value> {
 		    return {Value(stream.name),
@@ -207,7 +219,8 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 		            Value::BIGINT(stream.interval_ms),
 		            Value(stream.handler_sql),
 		            Value(stream.require_auth),
-		            Value(stream.group_name)};
+		            Value(stream.group_name),
+		            Value(stream.cors)};
 	    }));
 }
 

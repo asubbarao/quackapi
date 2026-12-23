@@ -26,6 +26,9 @@ public:
 	const QuackapiControlColumns &Control() const {
 		return control;
 	}
+	const vector<string> &Names() const {
+		return names;
+	}
 	idx_t RowCount() const {
 		return row_count;
 	}

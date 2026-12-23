@@ -61,9 +61,10 @@ idx_t SkipSpaces(const string &text, idx_t pos) {
 } // namespace
 
 bool QuackapiIsParamKeyword(const string &word) {
-	static const case_insensitive_set_t KEYWORDS = {"HEADER", "COOKIE", "QUERY",      "DEFAULT",    "GE",      "GT",
-	                                                "LE",     "LT",     "MIN_LENGTH", "MAX_LENGTH", "PATTERN", "PARAM",
-	                                                "BODY",   "AS",     "WITH",       "TIMEOUT",    "SCHEDULE"};
+	static const case_insensitive_set_t KEYWORDS = {
+	    "HEADER",     "COOKIE",      "QUERY",     "DEFAULT",   "GE",          "GT",      "LE",         "LT",
+	    "MIN_LENGTH", "MAX_LENGTH",  "PATTERN",   "PARAM",     "BODY",        "AS",      "WITH",       "TIMEOUT",
+	    "SCHEDULE",   "MULTIPLE_OF", "MIN_ITEMS", "MAX_ITEMS", "DESCRIPTION", "EXAMPLE", "DEPRECATED", "HIDDEN"};
 	return KEYWORDS.find(word) != KEYWORDS.end();
 }
 

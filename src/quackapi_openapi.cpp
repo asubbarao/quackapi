@@ -16,6 +16,7 @@
 #include "quackapi_row_writer.hpp"
 #include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_returns.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
@@ -281,10 +282,36 @@ void AppendOasProperty(string &schema, const string &name, const string &json_va
 	schema += JsonString(name) + ":" + json_value;
 }
 
+//! DESCRIPTION, EXAMPLE and DEPRECATED of a PARAM, as members after another one.
+string ParamNotes(const QuackapiParamSpec *spec, string description) {
+	string notes;
+	if (spec && !spec->description.empty()) {
+		description = spec->description + (description.empty() ? "" : " " + description);
+	}
+	if (!description.empty()) {
+		notes += ",\"description\":" + JsonString(description);
+	}
+	if (spec && !spec->example.empty()) {
+		// A number, a boolean or an object when it reads as one, unless the parameter is text.
+		const bool text = spec->type.id() == LogicalTypeId::VARCHAR;
+		notes += ",\"example\":" + (!text && QuackapiIsJson(spec->example) ? spec->example : JsonString(spec->example));
+	}
+	if (spec && spec->deprecated) {
+		notes += ",\"deprecated\":true";
+	}
+	return notes;
+}
+
 } // namespace
 
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
-	return BuildOpenApiDocument(db, QuackapiState::Get(db).SnapshotRoutes(), info);
+	vector<QuackapiRoute> shown;
+	for (auto &route : QuackapiState::Get(db).SnapshotRoutes()) {
+		if (!route.docs.hidden) {
+			shown.push_back(route);
+		}
+	}
+	return BuildOpenApiDocument(db, shown, info);
 }
 
 string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes, const QuackapiApiInfo &info) {
@@ -338,8 +365,9 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		    script ? nullptr : con.Prepare(exec_route ? "SELECT $" + exec_param + "::VARCHAR" : route.handler_sql);
 		if (prepared && !prepared->HasError()) {
 			if (!exec_route) {
-				col_names = QuackapiNames(prepared->GetNames());
-				col_types = prepared->GetTypes();
+				auto columns = QuackapiDescribeAnswer(con, route, *prepared);
+				col_names = std::move(columns.names);
+				col_types = std::move(columns.types);
 			}
 			expected_types = prepared->GetExpectedParameterTypes();
 			for (auto &entry : prepared->GetNamedParameterMap()) {
@@ -363,28 +391,6 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		std::sort(named_params.begin(), named_params.end(),
 		          [&](const string &left, const string &right) { return position(left) < position(right); });
 
-		if (!exec_route && !script && col_names.size() == 1 && col_names[0] == "unknown") {
-			// DuckDB cannot type the columns while a parameter has no type, so give it a NULL of the type it will have.
-			auto typed = con.Prepare(QuackapiReplaceParameters(route.handler_sql, [&](const string &name) {
-				LogicalType type = LogicalType::VARCHAR;
-				auto expected = expected_types.find(name);
-				if (expected != expected_types.end() && expected->second.id() != LogicalTypeId::UNKNOWN &&
-				    expected->second.id() != LogicalTypeId::ANY) {
-					type = expected->second;
-				}
-				for (auto &param : route.params) {
-					if (StringUtil::CIEquals(param.name, name)) {
-						type = QuackapiParamType(&param, type);
-					}
-				}
-				return "CAST(NULL AS " + type.ToString() + ")";
-			}));
-			if (!typed->HasError()) {
-				col_names = QuackapiNames(typed->GetNames());
-				col_types = typed->GetTypes();
-			}
-		}
-
 		// DuckDB can defer binding a parameterized SELECT and report a placeholder
 		// column named "unknown". Recover explicit SELECT aliases from the AST.
 		if (!exec_route && !script && col_names.size() == 1 && col_names[0] == "unknown") {
@@ -402,6 +408,16 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 				}
 			} catch (...) {
 				// Leave the planner's metadata unchanged when the SQL is not a simple SELECT.
+			}
+		}
+
+		if (!route.returns.empty()) {
+			// What the author promised, also where the columns depend on the request.
+			col_names.clear();
+			col_types.clear();
+			for (auto &column : route.returns) {
+				col_names.push_back(column.name);
+				col_types.push_back(column.type);
 			}
 		}
 
@@ -456,6 +472,12 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 				if (spec->has_default && !spec->default_is_null && value) {
 					AppendOasProperty(schema, "default", QuackapiValueToJson(*value));
 				}
+				if (spec->has_min_items) {
+					AppendOasProperty(schema, "minItems", std::to_string(spec->min_items));
+				}
+				if (spec->has_max_items) {
+					AppendOasProperty(schema, "maxItems", std::to_string(spec->max_items));
+				}
 				return schema + "}";
 			}
 			const bool impossible_text_numeric_variant =
@@ -490,6 +512,8 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 					AppendOasProperty(schema, "minLength", std::to_string(spec->min_length));
 				if (spec->has_max_length)
 					AppendOasProperty(schema, "maxLength", std::to_string(spec->max_length));
+				if (spec->has_multiple_of)
+					AppendOasProperty(schema, "multipleOf", spec->multiple_of.ToString());
 				if (!spec->pattern.empty())
 					AppendOasProperty(schema, "pattern", JsonString(spec->pattern));
 			}
@@ -561,8 +585,8 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			if (tit != expected_types.end()) {
 				ptype = tit->second;
 			}
-			params_json += "{\"name\":" + JsonString(n) +
-			               ",\"in\":\"path\",\"required\":true,\"schema\":" + ParamSchema(ptype, FindSpec(n), true) +
+			params_json += "{\"name\":" + JsonString(n) + ",\"in\":\"path\",\"required\":true" +
+			               ParamNotes(FindSpec(n), string()) + ",\"schema\":" + ParamSchema(ptype, FindSpec(n), true) +
 			               "}";
 		}
 		for (auto &n : named_params) {
@@ -574,6 +598,10 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 				continue;
 			}
 			if (body_capable && StringUtil::CIEquals(n, "body")) {
+				continue;
+			}
+			auto shown = FindSpec(n);
+			if (shown && shown->hidden) {
 				continue;
 			}
 			if (IsBodyField(n)) {
@@ -624,11 +652,9 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 					                    "required, and the parameter takes precedence.";
 				}
 			}
-			params_json +=
-			    "{\"name\":" + JsonString(oas_name) + ",\"in\":" + JsonString(in_loc) +
-			    ",\"required\":" + (required ? "true" : "false") +
-			    (input_description.empty() ? string() : ",\"description\":" + JsonString(input_description)) +
-			    ",\"schema\":" + ParamSchema(ptype, spec, true) + "}";
+			params_json += "{\"name\":" + JsonString(oas_name) + ",\"in\":" + JsonString(in_loc) +
+			               ",\"required\":" + (required ? "true" : "false") + ParamNotes(spec, input_description) +
+			               ",\"schema\":" + ParamSchema(ptype, spec, true) + "}";
 		}
 		for (auto &field : table.query) {
 			params_json += string(first_param ? "" : ",") + "{\"name\":" + JsonString(field.name) +
@@ -736,9 +762,13 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			for (auto &field : body_fields) {
 				auto spec = FindSpec(field);
 				auto type = expected_types.find(field);
-				properties +=
-				    (properties.empty() ? "" : ",") + JsonString(field) + ":" +
+				auto field_schema =
 				    ParamSchema(type == expected_types.end() ? LogicalType::VARCHAR : type->second, spec, false);
+				auto notes = ParamNotes(spec, string());
+				if (!notes.empty() && field_schema.size() > 2) {
+					field_schema.insert(field_schema.size() - 1, notes);
+				}
+				properties += (properties.empty() ? "" : ",") + JsonString(field) + ":" + field_schema;
 				if (!spec || !spec->has_default) {
 					required += (required.empty() ? "" : ",") + JsonString(field);
 				}
@@ -811,11 +841,13 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 				props += JsonString(col_names[i]) + ":" + DuckTypeToOas(t);
 			}
 			props += "}";
-			if (object_envelope) {
-				response_schema = "{\"type\":\"object\",\"properties\":" + props + "}";
-			} else {
-				response_schema = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":" + props + "}}";
+			// Every row has every column; one without a value is null.
+			string required;
+			for (auto &name : data_col_names) {
+				required += (required.empty() ? "" : ",") + JsonString(name);
 			}
+			auto row_schema = "{\"type\":\"object\",\"properties\":" + props + ",\"required\":[" + required + "]}";
+			response_schema = object_envelope ? row_schema : "{\"type\":\"array\",\"items\":" + row_schema + "}";
 		}
 
 		string status_key = std::to_string(route.status);
@@ -916,7 +948,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		op += "\"security\":" + security;
 		op += "}";
 
-		ops.push_back({oas_path, method_lc, op});
+		ops.push_back({oas_path, method_lc, QuackapiMergeJson(op, route.docs.openapi)});
 	}
 
 	// Group into path items
@@ -983,18 +1015,45 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 	doc += "\"paths\":" + paths + ",";
 	doc += "\"components\":{\"securitySchemes\":" + schemes + "}";
 	doc += "}";
-	return doc;
+	return QuackapiMergeJson(doc, info.openapi);
 }
 
-string OpenApiDocsHtml() {
+//! Text for an HTML page.
+static string HtmlEscape(const string &text) {
+	auto result = StringUtil::Replace(text, "&", "&amp;");
+	result = StringUtil::Replace(result, "<", "&lt;");
+	result = StringUtil::Replace(result, ">", "&gt;");
+	return StringUtil::Replace(result, "\"", "&quot;");
+}
+
+//! JSON for a <script>: nothing in it can close the element.
+static string ScriptJson(const string &json) {
+	return StringUtil::Replace(json, "<", "\\u003c");
+}
+
+//! The page's own path, without its last part, plus the description's: right wherever a proxy has put the server.
+static string DescriptionUrlScript(const string &page_path, const QuackapiApiInfo &info) {
+	return "window.location.pathname.replace(/\\/$/, \"\").slice(0, -" + std::to_string(page_path.size()) + ") + " +
+	       ScriptJson(JsonString(info.openapi_url));
+}
+
+static string FillPage(string page, const string &page_path, const QuackapiApiInfo &info, const string &assets) {
+	auto parameters = info.swagger_ui_parameters.empty() ? string("{}") : info.swagger_ui_parameters;
+	page = StringUtil::Replace(page, "%TITLE%", HtmlEscape(info.title.empty() ? "quackapi" : info.title));
+	page = StringUtil::Replace(page, "%ASSETS%", HtmlEscape(assets));
+	page = StringUtil::Replace(page, "%OPENAPI%", DescriptionUrlScript(page_path, info));
+	return StringUtil::Replace(page, "%PARAMETERS%", ScriptJson(parameters));
+}
+
+string OpenApiDocsHtml(const QuackapiApiInfo &info) {
 	// Swagger UI 5.x from unpkg CDN, pointing at /openapi.json (same origin).
-	return R"HTML(<!DOCTYPE html>
+	return FillPage(R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>quackapi — interactive API docs</title>
-  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui.css" />
+  <title>%TITLE% — interactive API docs</title>
+  <link rel="stylesheet" href="%ASSETS%/swagger-ui.css" />
   <style>
     html { box-sizing: border-box; overflow-y: scroll; }
     *, *::before, *::after { box-sizing: inherit; }
@@ -1013,13 +1072,13 @@ string OpenApiDocsHtml() {
     (route registry + Prepare() types). Built-in; not listed in <code>quackapi_routes()</code>.
   </div>
   <div id="swagger-ui"></div>
-  <script src="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui-bundle.js" crossorigin></script>
-  <script src="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui-standalone-preset.js" crossorigin></script>
+  <script src="%ASSETS%/swagger-ui-bundle.js" crossorigin></script>
+  <script src="%ASSETS%/swagger-ui-standalone-preset.js" crossorigin></script>
   <script>
     window.onload = function () {
-      window.ui = SwaggerUIBundle({
+      window.ui = SwaggerUIBundle(Object.assign({
         // Next to this page, wherever a proxy has put it.
-        url: window.location.pathname.replace(/\/docs\/?$/, "/openapi.json"),
+        url: %OPENAPI%,
         dom_id: "#swagger-ui",
         deepLinking: true,
         presets: [SwaggerUIBundle.presets.apis, SwaggerUIStandalonePreset],
@@ -1027,29 +1086,34 @@ string OpenApiDocsHtml() {
         layout: "StandaloneLayout",
         tryItOutEnabled: true,
         supportedSubmitMethods: ["get", "post", "put", "delete", "patch", "head"]
-      });
+      }, %PARAMETERS%));
     };
   </script>
 </body>
 </html>
-)HTML";
+)HTML",
+	                info.docs_url, info,
+	                info.docs_assets.empty() ? "https://unpkg.com/swagger-ui-dist@5.17.14" : info.docs_assets);
 }
 
-string OpenApiRedocHtml() {
-	return R"HTML(<!DOCTYPE html>
+string OpenApiRedocHtml(const QuackapiApiInfo &info) {
+	return FillPage(R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>quackapi — ReDoc</title>
+  <title>%TITLE% — ReDoc</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <style>body { margin: 0; padding: 0; }</style>
 </head>
 <body>
-  <redoc spec-url="/openapi.json"></redoc>
-  <script src="https://cdn.redoc.ly/redoc/latest/bundles/redoc.standalone.js"></script>
+  <div id="redoc"></div>
+  <script src="%ASSETS%/redoc.standalone.js"></script>
+  <script>Redoc.init(%OPENAPI%, {}, document.getElementById("redoc"));</script>
 </body>
 </html>
-)HTML";
+)HTML",
+	                info.redoc_url, info,
+	                info.docs_assets.empty() ? "https://cdn.redoc.ly/redoc/latest/bundles" : info.docs_assets);
 }
 
 } // namespace duckdb

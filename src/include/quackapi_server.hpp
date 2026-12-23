@@ -16,6 +16,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
+#include "quackapi_edge.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_util.hpp"
@@ -84,6 +85,7 @@ struct QuackapiServeOptions {
 	//! Empty = CORS disabled. "*" = reflect any Origin (or * when no Origin).
 	//! Otherwise a comma-separated allow-list of origins.
 	string cors_origins;
+	QuackapiEdgeOptions edge;
 	//! Hard maximum request-body bytes accepted by this server. Defaults to 8 MiB.
 	int64_t max_request_bytes = static_cast<int64_t>(QUACKAPI_PAYLOAD_MAX_LENGTH);
 	//! Treat downstream socket EOF as cancellation (opt-in; half-close is otherwise legal).
@@ -380,16 +382,21 @@ private:
 	bool RejectWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	//! After the upgrade: run the stream's SELECT and send each row as a text frame.
 	void HandleWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::ws::WebSocket &ws);
-	bool OriginAllowed(const quackapi_httplib::Request &req) const;
-	bool OriginNamed(const quackapi_httplib::Request &req) const;
+	const string &Origins(const string &route_cors) const {
+		return route_cors.empty() ? cors_origins : route_cors;
+	}
+	bool OriginAllowed(const quackapi_httplib::Request &req, const string &route_cors) const;
+	bool OriginNamed(const quackapi_httplib::Request &req, const string &route_cors) const;
 	//! Every credential check of the server goes through here.
 	QuackapiAuthResult Authenticate(DatabaseInstance &db, const string &require_auth,
-	                                const quackapi_httplib::Request &req,
-	                                const case_insensitive_map_t<string> &headers) const;
+	                                const quackapi_httplib::Request &req, const case_insensitive_map_t<string> &headers,
+	                                const string &route_cors = string()) const;
 	bool OpenStream(DatabaseInstance &db, const QuackapiStream &stream, const quackapi_httplib::Request &req,
 	                const string &request_id, QuackapiStreamAccess &access, quackapi_httplib::Response &res) const;
 	void CloseStream(DatabaseInstance &db, QuackapiStreamAccess &access, int status) const;
-	void ApplyCorsHeaders(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! `route_cors` is what the route or stream says about CORS; empty leaves it to the server's cors_origins.
+	void ApplyCorsHeaders(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
+	                      const string &route_cors = string());
 	string NextRequestId(DatabaseInstance &db);
 	//! Hand one finished request to the log sinks and the request ring.
 	void EmitAccessLog(QuackapiRequestRecord entry);

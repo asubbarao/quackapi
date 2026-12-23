@@ -1759,6 +1759,8 @@ struct Request {
   size_t payload_max_length = CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
 
   std::string remote_addr;
+  // quackapi: the connection came from one of the trusted proxies.
+  bool from_trusted_proxy = false;
   int remote_port = -1;
   std::string local_addr;
   int local_port = -1;
@@ -13606,6 +13608,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   auto is_trusted_peer = std::any_of(
       trusted_proxies_.begin(), trusted_proxies_.end(),
       [&](const std::string &proxy) { return proxy == remote_addr; });
+
+  req.from_trusted_proxy = is_trusted_peer;
 
   if (is_trusted_peer && req.has_header("X-Forwarded-For")) {
     // quackapi: a proxy may add its own line after the client's instead of

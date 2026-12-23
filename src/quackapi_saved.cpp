@@ -27,6 +27,7 @@
 #include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
+#include "quackapi_returns.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
@@ -115,7 +116,8 @@ template <class V>
 void Fields(V &v, QuackapiParamSpec &param) {
 	auto &[name, type_name, source, external_name, has_default, default_is_null, default_raw, default_variant, has_ge,
 	       ge, has_gt, gt, has_le, le, has_lt, lt, has_min_length, min_length, has_max_length, max_length, pattern,
-	       type, regex] = param;
+	       has_multiple_of, multiple_of, has_min_items, min_items, has_max_items, max_items, description, example,
+	       deprecated, hidden, type, regex] = param;
 	v.Field("name", name);
 	v.Field("type_name", type_name);
 	v.Field("source", source);
@@ -137,6 +139,16 @@ void Fields(V &v, QuackapiParamSpec &param) {
 	v.Field("has_max_length", has_max_length);
 	v.Field("max_length", max_length);
 	v.Field("pattern", pattern);
+	v.Field("has_multiple_of", has_multiple_of);
+	v.Field("multiple_of", multiple_of);
+	v.Field("has_min_items", has_min_items);
+	v.Field("min_items", min_items);
+	v.Field("has_max_items", has_max_items);
+	v.Field("max_items", max_items);
+	v.Field("description", description);
+	v.Field("example", example);
+	v.Field("deprecated", deprecated);
+	v.Field("hidden", hidden);
 	// Register works these out again from type_name and pattern.
 	(void)type;
 	(void)regex;
@@ -153,12 +165,13 @@ void Fields(V &v, QuackapiQueue &queue) {
 
 template <class V>
 void Fields(V &v, QuackapiGroup &group) {
-	auto &[name, prefix, require_auth, tags, policy] = group;
+	auto &[name, prefix, require_auth, tags, policy, cors] = group;
 	v.Field("name", name);
 	v.Field("prefix", prefix);
 	v.Field("require_auth", require_auth);
 	v.Field("tags", tags);
 	v.Field("policy", policy);
+	v.Field("cors", cors);
 }
 
 template <class V>
@@ -187,12 +200,21 @@ void Fields(V &v, QuackapiTableApi &table_api) {
 }
 
 template <class V>
+void Fields(V &v, QuackapiReturnColumn &column) {
+	auto &[name, type_name, type] = column;
+	v.Field("name", name);
+	v.Field("type_name", type_name);
+	// Register works this out again from type_name.
+	(void)type;
+}
+
+template <class V>
 void Fields(V &v, QuackapiRoute &route) {
 	auto &[name, method, pattern, handler_sql, status, require_auth, params, body_schema, body_type, body_blob,
 	       group_name, docs, stream, max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by,
 	       response_format, response_envelope, empty_status, empty_body, timeout_sec, schedule, table_api,
-	       mcp_description] = route;
-	auto &[summary, description, tags, deprecated] = docs;
+	       mcp_description, returns, cors, forbid_extra] = route;
+	auto &[summary, description, tags, deprecated, hidden, openapi] = docs;
 	v.Field("name", name);
 	v.Field("method", method);
 	v.Field("pattern", pattern);
@@ -221,11 +243,16 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("schedule", schedule);
 	v.Field("table_api", table_api);
 	v.Field("mcp_description", mcp_description);
+	v.Field("returns", returns);
+	v.Field("cors", cors);
+	v.Field("forbid_extra", forbid_extra);
+	v.Field("hidden", hidden);
+	v.Field("openapi", openapi);
 }
 
 template <class V>
 void Fields(V &v, QuackapiStream &stream) {
-	auto &[name, method, pattern, handler_sql, interval_ms, transport, require_auth, group_name] = stream;
+	auto &[name, method, pattern, handler_sql, interval_ms, transport, require_auth, group_name, cors] = stream;
 	v.Field("name", name);
 	v.Field("method", method);
 	v.Field("pattern", pattern);
@@ -234,6 +261,7 @@ void Fields(V &v, QuackapiStream &stream) {
 	v.Field("transport", transport);
 	v.Field("require_auth", require_auth);
 	v.Field("group_name", group_name);
+	v.Field("cors", cors);
 }
 
 template <class V>
@@ -398,6 +426,9 @@ private:
 	string Json(const QuackapiParamSpec &param) {
 		return Write(param, mode);
 	}
+	string Json(const QuackapiReturnColumn &column) {
+		return Write(column, mode);
+	}
 	string Json(const shared_ptr<const QuackapiTableApi> &table_api) {
 		return table_api ? Write(*table_api, mode) : "null";
 	}
@@ -533,6 +564,10 @@ private:
 	}
 	static bool Parse(yyjson_val *json, QuackapiParamSpec &param) {
 		ReadObject(json, param);
+		return true;
+	}
+	static bool Parse(yyjson_val *json, QuackapiReturnColumn &column) {
+		ReadObject(json, column);
 		return true;
 	}
 	static bool Parse(yyjson_val *json, shared_ptr<const QuackapiTableApi> &value) {
@@ -697,7 +732,10 @@ void Register(DatabaseInstance &db, const QuackapiStream &stream) {
 }
 void Register(DatabaseInstance &db, QuackapiRoute route) {
 	Connection con(db);
-	con.context->RunFunctionInTransaction([&]() { QuackapiResolveParams(*con.context, route.params); });
+	con.context->RunFunctionInTransaction([&]() {
+		QuackapiResolveParams(*con.context, route.params);
+		QuackapiResolveReturns(*con.context, route.returns);
+	});
 	QuackapiState::Get(db).AddRoute(route, false);
 }
 

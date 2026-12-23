@@ -43,6 +43,8 @@ set(EXTENSION_SOURCES
     src/quackapi_group.cpp
     src/quackapi_handler_cache.cpp
     src/quackapi_ddl.cpp
+    src/quackapi_edge.cpp
+    src/quackapi_returns.cpp
     src/quackapi_auth.cpp
     src/quackapi_jwt.cpp
     src/quackapi_login.cpp

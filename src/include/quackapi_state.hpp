@@ -118,6 +118,18 @@ struct QuackapiParamSpec {
 	idx_t max_length = 0;
 	//! PATTERN: a regular expression the text must match somewhere, like Pydantic's.
 	string pattern;
+	bool has_multiple_of = false;
+	Value multiple_of;
+	//! MIN_ITEMS, MAX_ITEMS: how many values a list may have. The other limits hold for each value.
+	bool has_min_items = false;
+	idx_t min_items = 0;
+	bool has_max_items = false;
+	idx_t max_items = 0;
+	//! Only for the API docs.
+	string description;
+	string example;
+	bool deprecated = false;
+	bool hidden = false;
 	//! Set from type_name and pattern when the route is created.
 	LogicalType type;
 	shared_ptr<duckdb_re2::Regex> regex;
@@ -130,6 +142,18 @@ struct QuackapiRouteDocs {
 	//! Comma-separated.
 	string tags;
 	bool deprecated = false;
+	//! HIDDEN: the route works but is not in the API description.
+	bool hidden = false;
+	//! OPENAPI '<json>': merged into what the API description says about the route.
+	string openapi;
+};
+
+//! One column that RETURNS declares.
+struct QuackapiReturnColumn {
+	string name;
+	string type_name;
+	//! Set from type_name when the route is created.
+	LogicalType type;
 };
 
 //! One durable job queue registered via CREATE QUEUE.
@@ -158,6 +182,8 @@ struct QuackapiGroup {
 	string tags;
 	//! Seam for future shared policy / middleware name. Unused in v1 — do not depend.
 	string policy;
+	//! CORS list for the routes and streams that name none themselves. Empty = the server's.
+	string cors;
 };
 
 //! Named GraphQL-over-HTTP mount (CREATE GRAPHQL ROUTE). Independent of the
@@ -236,6 +262,12 @@ struct QuackapiRoute {
 	shared_ptr<const QuackapiTableApi> table_api;
 	//! MCP TOOL '<description>': offer this route to AI assistants at /mcp. Empty means it is not offered.
 	string mcp_description;
+	//! RETURNS (...): the columns of the answer, checked when the route is created and on every request.
+	vector<QuackapiReturnColumn> returns;
+	//! CORS '<origins>': who may call this route from a web page. Empty = the server's cors_origins, "none" = nobody.
+	string cors;
+	//! WITH (extra := 'forbid'): refuse query parameters and body fields that the handler does not read.
+	bool forbid_extra = false;
 };
 
 //! Row-access policy: predicate over table columns + $claims_* (JWT/auth claims).
@@ -295,6 +327,8 @@ struct QuackapiStream {
 	string require_auth;
 	//! Group whose prefix and auth this stream took; its middleware runs too.
 	string group_name;
+	//! As for a route.
+	string cors;
 };
 
 //! Per-database quackapi state: the route registry, auth registry, and running servers.

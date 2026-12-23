@@ -5,6 +5,7 @@
 
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
+#include "quackapi_edge.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -39,11 +40,15 @@ string ParseGroupOptions(string &rest, QuackapiGroup &group) {
 			group.require_auth = value;
 		} else if (key == "tags") {
 			group.tags = value;
+		} else if (key == "cors") {
+			group.cors = value;
+			auto error = StringUtil::CIEquals(value, "none") ? string() : QuackapiCheckOrigins(value);
+			return error.empty() ? error : "GROUP cors: " + error;
 		} else if (key == "policy") {
 			// Seam for future shared policy; stored, unused at request time in v1.
 			group.policy = value;
 		} else {
-			return "Unknown GROUP option \"" + key + "\" — expected prefix, auth, tags, policy";
+			return "Unknown GROUP option \"" + key + "\" — expected prefix, auth, tags, cors, policy";
 		}
 		return string();
 	});
@@ -74,8 +79,13 @@ string ParseGroupKeywords(string &rest, QuackapiGroup &group) {
 			if (group.require_auth.empty()) {
 				return "REQUIRE expects an auth name";
 			}
+		} else if (QuackapiConsumeKeyword(rest, "CORS")) {
+			auto error = QuackapiParseCors(rest, group.cors);
+			if (!error.empty()) {
+				return error;
+			}
 		} else {
-			return "Unexpected token in CREATE GROUP — expected TAGS or REQUIRE";
+			return "Unexpected token in CREATE GROUP — expected TAGS, REQUIRE or CORS";
 		}
 	}
 	return string();
@@ -83,12 +93,12 @@ string ParseGroupKeywords(string &rest, QuackapiGroup &group) {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] [API] GROUP <name> WITH (
-//!     prefix='/abs', [auth=<name>|require=<name>], [tags='csv'], [policy=<name>]
+//!     prefix='/abs', [auth=<name>|require=<name>], [tags='csv'], [cors='<origins>'], [policy=<name>]
 //!   )
 //!   DROP [API] GROUP <name>
 //!
 //! Also accepts positional-ish keywords without WITH for SPEC compatibility:
-//!   CREATE API GROUP <name> PREFIX '/p' [TAGS 't'] [REQUIRE <auth>]
+//!   CREATE API GROUP <name> PREFIX '/p' [TAGS 't'] [REQUIRE <auth>] [CORS '<origins>']
 ParserExtensionParseResult GroupDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
 	GroupStatement statement;
@@ -164,17 +174,18 @@ ParserExtension GroupDdlParserExtension() {
 }
 
 TableFunction GetQuackapiGroupsFunction() {
-	return QuackapiListing<GroupEntry>::Function("quackapi_groups", {},
-	                                             {{"name", LogicalType::VARCHAR},
-	                                              {"prefix", LogicalType::VARCHAR},
-	                                              {"require_auth", LogicalType::VARCHAR},
-	                                              {"tags", LogicalType::VARCHAR},
-	                                              {"members", LogicalType::VARCHAR}},
-	                                             SnapshotGroupEntries, [](const GroupEntry &entry) -> vector<Value> {
-		                                             return {Value(entry.group.name), Value(entry.group.prefix),
-		                                                     Value(entry.group.require_auth), Value(entry.group.tags),
-		                                                     Value(entry.members)};
-	                                             });
+	return QuackapiListing<GroupEntry>::Function(
+	    "quackapi_groups", {},
+	    {{"name", LogicalType::VARCHAR},
+	     {"prefix", LogicalType::VARCHAR},
+	     {"require_auth", LogicalType::VARCHAR},
+	     {"tags", LogicalType::VARCHAR},
+	     {"members", LogicalType::VARCHAR},
+	     {"cors", LogicalType::VARCHAR}},
+	    SnapshotGroupEntries, [](const GroupEntry &entry) -> vector<Value> {
+		    return {Value(entry.group.name), Value(entry.group.prefix), Value(entry.group.require_auth),
+		            Value(entry.group.tags), Value(entry.members),      Value(entry.group.cors)};
+	    });
 }
 
 } // namespace duckdb
