@@ -38,7 +38,7 @@ Sizes are estimates of one agent's time: S is under 2 hours, M is 2 to 6, L is m
 | 1 | Now | F1, F2, F3, F4, F5, F17 | Yes. None of them edits `HandleRequest`. F1, F2 and F4 add `CREATE` clauses in the files R0 rewrites, so whichever merges second resolves the conflict; they get easier after R0. |
 | 2 | When 87 and 92 are on main | R1 | No. It is the only change allowed in `src/quackapi_server.cpp` while it runs. |
 | 3 | When R1 is on main | F6, F7, F8, F9, F10, F11, F12, R2, R3, I4, I5 | Yes. After R1 each lands in its own stage. |
-| 4 | When their dependencies are on main | F13, F14, F15, F16 | Yes |
+| 4 | When their dependencies are on main | F13, F15, F16, F18 | Yes |
 | 5 | Last | T4, the final 100-repeat run on the final build, P1 release, P2 | In that order |
 
 If time runs short, cut from the bottom of wave 4 upward. Do not cut wave 5: a feature that is not in a release
@@ -96,7 +96,7 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
 | F13 | Browser login with an identity provider: OIDC code flow | F1 already gives cookie sessions and the `Origin` check; this adds the redirect, callback and token exchange. | M | F1 |
-| F14 | TLS in the server | uvicorn can serve HTTPS itself; quackapi needs a proxy. First find out whether the vendored httplib can use the bundled mbedtls. If it needs OpenSSL, move this to Not doing and document the proxy. | L, or S for the finding | none |
+| F18 | HTTPS through a proxy | `trusted_proxies` gives rate limits and logs the visitor's address, and `/openapi.json` uses a relative URL so `/docs` works over https. Replaces F14. In progress, PR 97, which makes small edits in `src/quackapi_server.cpp` on top of 87; R1 should expect them. | S | 87 |
 | F15 | Export traces as OpenTelemetry | Trace and span IDs are already recorded per request. | M | I1 |
 | F16 | Serve routes as MCP tools | The OpenAPI description already has what a tool needs. `duckdb_mcp` does not cover it: by its docs it runs a separate server with one shared token, so quackapi's auth and row policies never apply. In progress, PR 95. Left out there: OAuth login for hosted assistants, resources, prompts. | M | none |
 
@@ -172,6 +172,7 @@ Where FastAPI has no equivalent, record that as a row. Do not drop the test.
 | `pg_pool_enable_thread_local_cache`, `late_materialization_max_rows = 0` | Both measured slower. |
 | An official TechEmpower entry | The project has stopped taking them. We use its route shapes. |
 | The rig on macOS or Windows | It needs `perf`, `taskset` and core pinning. Numbers come from Linux; the extension itself is tested on all three in CI. |
+| F14: TLS in the server | DuckDB's bundled mbedtls is cryptography only, with no TLS code, so httplib cannot use it. A private copy adds 0.6 MB (mbedtls) or 5.1 MB (OpenSSL), and every security fix in it would need a quackapi release; mbedtls 3.6 support ends in March 2027. HTTPS comes from a proxy: `docs/guide/https.md` has tested Caddy and nginx configurations (F18). |
 | HTTP/2 | The vendored httplib server has none, and uvicorn has none either, so it is not a reason to pick FastAPI. A proxy gives it to both. |
 | Running Python validators from imported Pydantic models | It needs a Python runtime in the server. `quack_from_fastapi` reports them as unsupported; keep that boundary explicit. |
 | An Arrow Flight server | The available extensions are clients. Arrow IPC over HTTP is already served. |
