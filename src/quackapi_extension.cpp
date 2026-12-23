@@ -50,12 +50,15 @@ namespace duckdb {
 // Process-level stop request from SIGTERM (and SIGINT when we own the handler).
 // DuckDB CLI also sets ClientContext::interrupted on SIGINT — both are honored.
 static std::atomic<bool> quackapi_signal_stop {false};
+//! The last stop signal was SIGTERM: the whole process is asked to end, not one query.
+static std::atomic<bool> quackapi_signal_terminate {false};
 #ifndef _WIN32
 static std::atomic<bool> quackapi_signal_handlers_installed {false};
 static void (*quackapi_prev_sigint)(int) = SIG_DFL;
 static void (*quackapi_prev_sigterm)(int) = SIG_DFL;
 
 static void QuackapiSignalHandler(int sig) {
+	quackapi_signal_terminate.store(sig == SIGTERM);
 	quackapi_signal_stop.store(true);
 	if (sig == SIGINT && quackapi_prev_sigint && quackapi_prev_sigint != SIG_DFL && quackapi_prev_sigint != SIG_IGN) {
 		quackapi_prev_sigint(sig);
@@ -79,6 +82,14 @@ static bool QuackapiStopRequested(ClientContext &context) {
 	return context.IsInterrupted() || quackapi_signal_stop.load();
 }
 
+//! True while this query is part of an HTTP request or a self-dispatch, so waiting for every server could wait for
+//! itself.
+static bool InsideRequest(ClientContext &context) {
+	auto submission = context.registered_state->Get<QuackapiSqlSubmissionState>("quackapi.sql_submission");
+	return context.registered_state->Get<QuackapiHttpRequestState>("quackapi.http_request") || QuackapiInRequest() ||
+	       (submission && submission->id != DConstants::INVALID_INDEX);
+}
+
 //! Hold until the server on port is gone, or SIGINT/SIGTERM / query interrupt.
 //! On signal/interrupt, stop the port (or all servers) so listen threads exit.
 static void QuackapiBlockUntilStopped(ClientContext &context, int32_t port) {
@@ -86,18 +97,22 @@ static void QuackapiBlockUntilStopped(ClientContext &context, int32_t port) {
 	QuackapiEnsureSignalHandlers();
 #endif
 	auto &state = QuackapiState::Get(*context.db);
+	const bool inside_request = InsideRequest(context);
 	while (state.HasServerOnPort(port)) {
 		if (QuackapiStopRequested(context)) {
-			quackapi_signal_stop.store(false);
-			if (port > 0) {
-				state.StopServer(port);
-			} else {
+			const bool terminate = quackapi_signal_stop.exchange(false) && quackapi_signal_terminate.load();
+			if (port <= 0 || (terminate && !inside_request)) {
 				state.StopAllServers();
+			} else {
+				state.StopServer(port);
 			}
 			break;
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(50));
 	}
+	// The caller may end the process as soon as this query returns. A worker still inside a request would then run in a
+	// database and shell that are being torn down. A request that serves cannot wait for the server it is running on.
+	state.WaitForStoppedServers(inside_request ? port : 0);
 	if (context.IsInterrupted()) {
 		throw InterruptException();
 	}
@@ -486,9 +501,7 @@ static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	auto &state = QuackapiState::Get(*context.db);
 	string message;
 	if (bind_data.wait) {
-		auto submission = context.registered_state->Get<QuackapiSqlSubmissionState>("quackapi.sql_submission");
-		auto request = context.registered_state->Get<QuackapiHttpRequestState>("quackapi.http_request");
-		if (request || QuackapiInRequest() || (submission && submission->id != DConstants::INVALID_INDEX))
+		if (InsideRequest(context))
 			throw InvalidInputException("Blocking shutdown must run outside HTTP and self-dispatch");
 		state.Shutdown();
 		message = "Drained all quackapi servers and native SQL calls";

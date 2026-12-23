@@ -392,13 +392,13 @@ void QuackapiState::StartServer(DatabaseInstance &db, const string &host, int po
 void QuackapiState::RetireServer(unique_ptr<QuackapiHttpServer> server) {
 	// The registry lock keeps removal and completion publication atomic with Shutdown.
 	server_closers.erase(std::remove_if(server_closers.begin(), server_closers.end(),
-	                                    [](const std::shared_future<void> &closer) {
-		                                    return closer.wait_for(std::chrono::seconds(0)) ==
+	                                    [](const ServerCloser &closer) {
+		                                    return closer.done.wait_for(std::chrono::seconds(0)) ==
 		                                           std::future_status::ready;
 	                                    }),
 	                     server_closers.end());
 	auto completed = std::make_shared<std::promise<void>>();
-	server_closers.push_back(completed->get_future().share());
+	server_closers.push_back({server->Port(), completed->get_future().share()});
 	server->StopAccepting();
 	std::thread(
 	    [](unique_ptr<QuackapiHttpServer> srv, std::shared_ptr<std::promise<void>> completion) {
@@ -426,20 +426,26 @@ void QuackapiState::EndNativeSqlCall() {
 	native_sql_drained.notify_all();
 }
 
+void QuackapiState::WaitForStoppedServers(int port) {
+	vector<ServerCloser> closers;
+	{
+		std::lock_guard<std::mutex> lock(servers_mutex);
+		closers = server_closers;
+	}
+	for (auto &closer : closers) {
+		if (port == 0 || closer.port == port) {
+			closer.done.wait();
+		}
+	}
+}
+
 void QuackapiState::Shutdown() {
 	{
 		std::lock_guard<std::mutex> lock(servers_mutex);
 		draining = true;
 	}
 	StopAllServers();
-	vector<std::shared_future<void>> closers;
-	{
-		std::lock_guard<std::mutex> lock(servers_mutex);
-		closers = server_closers;
-	}
-	for (auto &closer : closers) {
-		closer.wait();
-	}
+	WaitForStoppedServers();
 	std::unique_lock<std::mutex> lock(servers_mutex);
 	native_sql_drained.wait(lock, [this] { return native_sql_calls == 0; });
 }
