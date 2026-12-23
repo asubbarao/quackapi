@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>{{ title }}</title>
+<style>
+  body { font: 13px system-ui, sans-serif; margin: 16px; color: #1c1c1c; background: #fff }
+  #graph { position: relative } #legend span { display: inline-block; margin: 0 12px 8px 0 } #legend i { display: inline-block; width: 11px; height: 11px; margin-right: 5px }
+  .box { position: absolute; height: 17px; box-sizing: border-box; border: 0 solid #fff; border-width: 0 1px 1px 0; padding: 0 3px; overflow: hidden; white-space: nowrap; font: 11px/16px ui-monospace, monospace; text-align: left; color: #111; cursor: pointer }
+  #read { min-height: 1.5em; font-family: ui-monospace, monospace; overflow-wrap: anywhere }
+</style>
+<h1 style="font-size: 17px">{{ title }}</h1>
+<p>Microseconds of CPU per request. Click a box to zoom in, click the bottom one to zoom out.</p>
+<div id="legend"></div><p id="read"></p><div id="graph"></div>
+<script id="boxes" type="application/json">{{ boxes }}</script>
+<script>
+const boxes = JSON.parse(document.getElementById('boxes').textContent), graph = document.getElementById('graph'), read = document.getElementById('read');
+const total = Math.max(...boxes.map(b => b.x + b.w)), deepest = Math.max(...boxes.map(b => b.d));
+const palette = ['#8ecae6', '#ffb703', '#90be6d', '#f4978e', '#cdb4db', '#c9a27e', '#a8dadc', '#e5989b', '#b5e48c', '#ffd6a5', '#bdb2ff', '#d4d4d4'];
+const layers = [...new Set(boxes.map(b => b.l))].sort(), colour = l => palette[layers.indexOf(l) % palette.length];
+for (const l of layers) { const s = document.createElement('span'), i = document.createElement('i'); i.style.background = colour(l); s.append(i, l); legend.append(s); }
+graph.style.height = (deepest + 1) * 17 + 'px';
+function draw(from, width) {
+  graph.replaceChildren(...boxes.filter(b => b.x < from + width - 0.01 && b.x + b.w > from + 0.01 && b.w / width > 0.0008).map(b => {
+    const e = document.createElement('div'), left = Math.max(b.x, from), right = Math.min(b.x + b.w, from + width);
+    e.className = 'box'; e.textContent = b.n.replace('duckdb::', ''); e.style.cssText = `left:${100 * (left - from) / width}%;width:${100 * (right - left) / width}%;bottom:${(b.d - 1) * 17}px;background:${colour(b.l)}`;
+    e.title = `${b.n}\n${b.w} µs, ${(100 * b.w / total).toFixed(1)}%, ${b.l}`;
+    e.onmouseenter = () => read.textContent = e.title.replaceAll('\n', '  ');
+    e.onclick = () => b.d === 1 ? draw(0, total) : draw(b.x, b.w);
+    return e;
+  }));
+}
+draw(0, total);
+</script>

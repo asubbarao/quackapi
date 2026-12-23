@@ -1,0 +1,71 @@
+{# The frame of every page the rig serves: look, header links and tooltips. Row: title, nav (links, HTML), body (HTML).
+   Quackapi is blue and FastAPI orange on every page; red with a word beside it always means an error. #}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }}</title>
+<meta name="claude:search" content="Benchmark dashboard comparing the Quackapi web server with FastAPI, route by route: which is faster, by how much, how certain that is, latency, errors, where the time goes, and change by build. Tap a test to open its details.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+:root { color-scheme: light dark;
+  --ground: light-dark(#ffffff, #14171c); --soft: light-dark(#f2f4f7, #1d2229); --rule: light-dark(#dde1e7, #313842);
+  --ink: light-dark(#14181f, #e9ecf0); --quiet: light-dark(#5a6472, #a0a9b5);
+  --quackapi: light-dark(#2a78d6, #3987e5); --candidate: light-dark(#00b894, #00a888); --fastapi: light-dark(#eb6834, #d95926); --other: light-dark(#8b95a3, #77818e);
+  --error: light-dark(#c62f30, #f07071); --band: light-dark(#0f3a73, #0c2c57); }
+:root[data-theme=light] { color-scheme: light }
+:root[data-theme=dark] { color-scheme: dark }
+* { box-sizing: border-box; min-width: 0 }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 16px/1.5 "IBM Plex Sans", system-ui, sans-serif; overflow-x: clip }
+a { color: inherit }
+h1, h2, h3, p { margin: 0 }
+h1 { font-size: clamp(1.9rem, 5.2vw, 3rem); line-height: 1.08; font-weight: 600; letter-spacing: -.02em; text-wrap: balance; max-width: 20em }
+h2 { font-size: 1.4rem; line-height: 1.2; font-weight: 600; letter-spacing: -.01em }
+h3 { font-size: 1rem; font-weight: 600 }
+.wide { max-width: 1040px; margin: 0 auto; padding: 0 16px }
+.quiet { color: var(--quiet) }
+.small { font-size: .875rem }
+.error { color: var(--error); font-weight: 500 }
+.number { font-variant-numeric: tabular-nums }
+.top { background: var(--band); color: #fff }
+.top nav { display: flex; gap: 20px; align-items: center; min-height: 52px; font-size: .9rem }
+.top nav b { font-weight: 600; margin-right: auto }
+.top nav a { text-decoration: none; opacity: .8; padding: 12px 0 }
+.top nav a[aria-current] { opacity: 1; box-shadow: inset 0 -2px #fff }
+section { padding: 40px 0 0 }
+section > p { max-width: 44em; margin: 6px 0 14px }
+.scroll { overflow-x: auto }
+table { border-collapse: collapse; width: 100%; font-size: .875rem }
+th { font-weight: 500; color: var(--quiet); text-align: right; vertical-align: bottom }
+td { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap }
+th, td { padding: 6px 0 6px 14px; border-bottom: 1px solid var(--rule) }
+th:first-child, td:first-child { text-align: left; padding-left: 0 }
+code { font: .8rem/1.5 "IBM Plex Mono", monospace; overflow-wrap: anywhere }
+footer { padding: 48px 0 64px }
+:focus-visible { outline: 2px solid var(--quackapi); outline-offset: 2px }
+#tip { position: fixed; z-index: 9; pointer-events: none; background: var(--ink); color: var(--ground); font-size: .8rem; line-height: 1.4; padding: 6px 10px; border-radius: 4px; max-width: 260px; white-space: pre-line }
+</style>
+</head>
+<body>
+<div class="top"><nav class="wide" aria-label="Pages"><b>Quackapi benchmark</b>{{ nav }}</nav></div>
+{{ body }}
+<div id="tip" role="status" hidden></div>
+<script>
+{
+  const tip = document.getElementById('tip')
+  const show = event => {
+    const mark = event.target.closest('[data-tip]')
+    tip.hidden = !mark
+    if (!mark) return
+    tip.textContent = mark.dataset.tip
+    tip.style.left = Math.max(8, Math.min(event.clientX + 12, innerWidth - tip.offsetWidth - 8)) + 'px'
+    tip.style.top = (event.clientY > tip.offsetHeight + 24 ? event.clientY - tip.offsetHeight - 14 : event.clientY + 18) + 'px'
+  }
+  addEventListener('pointermove', show)
+  addEventListener('pointerdown', show)
+  addEventListener('scroll', () => { tip.hidden = true }, { passive: true })
+}
+</script>
+</body>
+</html>
