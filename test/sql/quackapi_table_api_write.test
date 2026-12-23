@@ -729,3 +729,61 @@ query I
 SELECT status FROM quackapi_request('POST', '/loose', '{"id":1,"v":"x"}');
 ----
 201
+
+# A write is refused when it fires a trigger that reaches a table with a policy, and only then.
+
+statement ok
+CREATE TRIGGER loose_insert AFTER INSERT ON loose FOR EACH STATEMENT INSERT INTO papers VALUES (8, 'ann', 't', 's');
+
+statement ok
+CREATE TRIGGER loose_delete AFTER DELETE ON loose FOR EACH STATEMENT
+  INSERT INTO notes (id, body) SELECT 900 + id, secret FROM papers;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"id":2,"v":"x"}');
+----
+403	{"detail":"Policy denies unauthenticated access"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/loose/1', '{"v":"y"}');
+----
+200	{"id":1,"v":"y"}
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/loose/1');
+----
+403
+
+query II
+SELECT (SELECT count(*) FROM papers WHERE id = 8), (SELECT count(*) FROM notes WHERE id > 900);
+----
+0	0
+
+statement ok
+DROP TRIGGER loose_insert ON loose;
+
+query I
+SELECT status FROM quackapi_request('POST', '/loose', '{"id":2,"v":"x"}');
+----
+201
+
+# A policy bound under the table's full name holds on its generated routes.
+
+statement ok
+CREATE TABLE vault (id INTEGER PRIMARY KEY, owner VARCHAR);
+
+statement ok
+ALTER TABLE memory.main.vault ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+CREATE API FOR TABLE vault WRITABLE;
+
+query I
+SELECT status FROM quackapi_request('POST', '/vault', '{"id":1,"owner":"ann"}');
+----
+403
+
+query I
+SELECT status FROM quackapi_request('GET', '/vault');
+----
+403

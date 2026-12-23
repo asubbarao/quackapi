@@ -147,6 +147,10 @@ updates when only one side does.
 - The answer to a write is masked. A caller who sees a masked value cannot overwrite it, by `PATCH` or by a `PUT`
   that leaves it out.
 - A table with a policy answers 403 to requests without a login.
+- A write that fires a trigger which reads or writes a table with a policy answers 403, with or without a login.
+
+A trigger that is `FOR EACH ROW` does not work with `WRITABLE`: DuckDB cannot return the written row from such a
+table. `FOR EACH STATEMENT` triggers work.
 
 ## Rows that other tables refer to
 

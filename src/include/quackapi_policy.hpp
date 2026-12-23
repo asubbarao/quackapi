@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/common/enums/trigger_type.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 
@@ -45,10 +46,11 @@ struct QuackapiTablePolicy {
 	vector<std::pair<string, string>> masks;
 };
 
-//! Look up the policies that RewriteHandlerWithPolicies would apply to a read of `table_name`, a bare table name.
-//! False when the request has to be refused.
-bool QuackapiGetTablePolicy(DatabaseInstance &db, const string &table_name, bool authenticated,
-                            QuackapiTablePolicy &policy);
+//! Look up the policies on `table_name`, a bare table name, for a request that writes to it. The caller applies them.
+//! False when the request has to be refused, which is also so when a trigger that `event` fires reaches a protected
+//! table.
+bool QuackapiGetTableWritePolicy(DatabaseInstance &db, const string &table_name, TriggerEventType event,
+                                 bool authenticated, QuackapiTablePolicy &policy);
 
 //! True when parsed handler SQL references a policy-bound table or an indirect
 //! source that must be rejected while policies are active.

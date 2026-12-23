@@ -775,6 +775,17 @@ QuackapiParamSpec PagingParam(const char *name, const char *type, const char *de
 	return spec;
 }
 
+TriggerEventType WriteEvent(QuackapiTableOperation operation) {
+	switch (operation) {
+	case QuackapiTableOperation::CREATE:
+		return TriggerEventType::INSERT_EVENT;
+	case QuackapiTableOperation::REMOVE:
+		return TriggerEventType::DELETE_EVENT;
+	default:
+		return TriggerEventType::UPDATE_EVENT;
+	}
+}
+
 QuackapiTablePlan PolicyDenied() {
 	QuackapiTablePlan plan;
 	plan.status = 403;
@@ -890,7 +901,8 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 	QuackapiTablePlan plan;
 	const bool is_read = api.operation == QuackapiTableOperation::LIST || api.operation == QuackapiTableOperation::GET;
 	QuackapiTablePolicy policy;
-	if (!is_read && !QuackapiGetTablePolicy(db, api.table, request.authenticated, policy)) {
+	if (!is_read &&
+	    !QuackapiGetTableWritePolicy(db, api.table, WriteEvent(api.operation), request.authenticated, policy)) {
 		return PolicyDenied();
 	}
 	plan.sql = route.handler_sql;
