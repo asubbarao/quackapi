@@ -28,6 +28,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/value_operations/value_operations.hpp"
 #include "duckdb/common/types/uuid.hpp"
+#include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
