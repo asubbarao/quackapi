@@ -59,6 +59,7 @@
 #include "zstd.h"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
+#include "quackapi_write_conflict.hpp"
 
 #include "nanoarrow/nanoarrow.h"
 #include "nanoarrow/nanoarrow_ipc.h"
@@ -2181,6 +2182,10 @@ string QuackapiRewriteTypedBody(const string &sql, const string &sql_type) {
 	return RewriteTypedBodyParameter(sql, sql_type);
 }
 
+string QuackapiValueToJson(const Value &value) {
+	return ValueToJson(value);
+}
+
 static QuackapiExecResponse ExecJsonResponse(int status, string body) {
 	QuackapiExecResponse out;
 	out.status = status;
@@ -3096,6 +3101,30 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		throw IOException("quackapi: failed to instantiate HTTP server for %s:%d", host, port);
 	}
 	is_running.store(true);
+
+	// httplib sets SO_REUSEPORT by default. With it a second process binds the same port without an error, and the
+	// kernel then gives each connection to one of the two servers.
+	const bool reuse_port = options.reuse_port;
+#ifndef SO_REUSEPORT
+	if (reuse_port) {
+		throw InvalidInputException("quackapi_serve: reuse_port is not available on this platform");
+	}
+#endif
+	server->set_socket_options([reuse_port](socket_t sock) {
+#ifdef _WIN32
+		(void)reuse_port;
+		quackapi_httplib::set_socket_opt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+		// Bind again right after a stop, while old connections are still in TIME_WAIT. A listening socket still blocks
+		// it.
+		quackapi_httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+#ifdef SO_REUSEPORT
+		if (reuse_port) {
+			quackapi_httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEPORT, 1);
+		}
+#endif
+#endif
+	});
 
 	// Bind synchronously so EADDRINUSE etc. propagate to quackapi_serve()
 	if (!server->bind_to_port(host, port)) {
@@ -5466,7 +5495,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				return;
 			}
 		} else {
-			result = prepared->Execute(named_values);
+			result = QuackapiExecuteHandler(con, *prepared, handler_sql, named_values, [&]() {
+				return deadline.Expired() || deadline.Disconnected() || (server && !is_running.load());
+			});
 			sql_execute_ms =
 			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
 		}
@@ -5475,6 +5506,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			// - Conversion errors → 422 with recovered param name (not "_")
 			// - LIMIT/OFFSET negative → empty 200 [] (FastAPI unconstrained int)
 			// - Other binder/invalid-input from values → 422
+			// - Another transaction wrote the same rows first → 409
 			// - True handler bugs → 500 with DuckDB's diagnostic
 			auto err = result->GetError();
 			auto err_lower = StringUtil::Lower(err);
@@ -5484,7 +5516,10 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			                 StringUtil::Contains(err_lower, "limit cannot be negative") ||
 			                 StringUtil::Contains(err_lower, "offset cannot be negative");
 
-			if (limit_neg) {
+			if (QuackapiIsWriteConflict(*result)) {
+				fprintf(stderr, "quackapi: write conflict → 409: %s\n", err.c_str());
+				SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(err) + "\"}");
+			} else if (limit_neg) {
 				// FastAPI returns [] for limit=-1 without ge constraint; never 500.
 				fprintf(stderr, "quackapi: client limit/offset negative → []: %s\n", err.c_str());
 				SetJson(res, 200, "[]");

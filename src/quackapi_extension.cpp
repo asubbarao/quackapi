@@ -352,6 +352,13 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		}
 		bind_data->limits.cancel_on_disconnect = cancel_entry->second.GetValue<bool>();
 	}
+	auto reuse_port_entry = input.named_parameters.find("reuse_port");
+	if (reuse_port_entry != input.named_parameters.end()) {
+		if (reuse_port_entry->second.IsNull()) {
+			throw InvalidInputException("reuse_port must not be NULL");
+		}
+		bind_data->limits.reuse_port = reuse_port_entry->second.GetValue<bool>();
+	}
 	auto block_entry = input.named_parameters.find("block");
 	if (block_entry != input.named_parameters.end()) {
 		bind_data->block = block_entry->second.GetValue<bool>();
@@ -1253,6 +1260,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "http_client", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "pg_dsn", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "block", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "reuse_port", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "cancel_on_disconnect", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "query_timeout_ms", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_response_bytes", LogicalType::BIGINT);

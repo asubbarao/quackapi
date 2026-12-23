@@ -122,6 +122,8 @@ struct QuackapiServeOptions {
 	int64_t query_timeout_ms = 30000;
 	int64_t max_response_bytes = 16 * 1024 * 1024;
 	int32_t max_pending_requests = 256;
+	//! Let other processes serve the same port (SO_REUSEPORT). Default false: a taken port is an error.
+	bool reuse_port = false;
 
 	// --- Batteries: DuckDB SETs applied at serve (overridable) ---
 	//! Empty = leave DuckDB memory_limit alone. Else SET memory_limit to it.
@@ -391,6 +393,9 @@ QuackapiExecResponse QuackapiExecPolicyDeniedResponse();
 //! Serialize a completed native query handle without executing the SQL again.
 QuackapiExecResponse QuackapiExecResult(QueryResult &result, idx_t max_response_bytes, bool collect_typed_rows = false);
 QuackapiExecResponse QuackapiExecErrorResponse(const string &error);
+
+//! A DuckDB value as JSON, the way a response row renders it.
+string QuackapiValueToJson(const Value &value);
 
 //! Apply batteries-included DuckDB SETs / logging at quackapi_serve() time.
 //! Overridable via QuackapiServeOptions; never disables safety features.

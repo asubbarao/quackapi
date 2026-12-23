@@ -49,6 +49,7 @@ set(EXTENSION_SOURCES
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp
+    src/quackapi_write_conflict.cpp
     ${NANOARROW_SOURCES})
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
