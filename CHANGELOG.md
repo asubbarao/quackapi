@@ -14,7 +14,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   TypeScript code ([#64]).
 - Logging of the SQL that DuckDB runs, with times and errors, and `quackapi_stop(wait := true)` ([#62]). See
   [SQL execution logging](QUERY_LOGGING.md).
-- A [Docker image](docs/guide/docker.md) that you build yourself, and that runs one SQL file as a server ([#PR]).
+- A [Docker image](docs/guide/docker.md) that you build yourself, and that runs one SQL file as a server ([#93]).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
   process ([#76]).
 
@@ -97,3 +97,4 @@ DuckDB 1.5.4.
 [#77]: https://github.com/asubbarao/quackapi/pull/77
 [#78]: https://github.com/asubbarao/quackapi/pull/78
 [#81]: https://github.com/asubbarao/quackapi/pull/81
+[#93]: https://github.com/asubbarao/quackapi/pull/93
