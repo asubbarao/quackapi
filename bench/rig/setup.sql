@@ -36,7 +36,7 @@ SELECT *, concat(getenv('RIG_DIR'), '/', backend, '-', replace(replace(server, '
            CASE backend WHEN 'duckdb' THEN [concat('-cmd "ATTACH ''', getenv('BENCH_DB'), ''' AS bench (READ_ONLY)"')]
                 ELSE [concat('-cmd "LOAD ', getenv('LOAD_POSTGRES'), '"'), concat('-cmd "SET pg_pool_max_connections = ', threads, '"'),
                       '-cmd "SET pg_pool_health_check_query = ''''"', '-cmd "ATTACH ''$PG_DSN'' AS bench (TYPE postgres)"'] END,
-           list_transform(route_files, lambda f: concat('-f ', f)),
+           list_transform(list_concat(route_files, CASE getenv('LIVE') WHEN 'inside' THEN ['quackapi_live.sql'] ELSE [] END), lambda f: concat('-f ', f)),
            [concat('-c "FROM quackapi_serve(', port, ', worker_threads := ', threads, ', access_log := false, block := true)"')])
        ELSE ['env DUCKDB_THREADS=1', concat('BACKEND=', replace(replace(setup, 'fastapi ', ''), 'fastapi', 'duckdb')),
              concat('BENCH_DB=', getenv('BENCH_DB')), 'PG_DSN="$PG_DSN"', concat('THREADS=', threads), concat('POOL=', threads),

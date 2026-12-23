@@ -112,6 +112,52 @@ python3 "$HOME/quackapi/extension-ci-tools/scripts/append_extension_metadata.py"
   -n quack_flamegraph -p linux_amd64 -dv v1.2.0 -ev 0.1.0 --abi-type C_STRUCT -o quack_flamegraph.duckdb_extension
 ```
 
+## Watch a run live
+
+Add the results pages, the live page and `serve.sql` to the usual command, then open http://127.0.0.1:8200/live while it runs.
+The results are at `/` on the same server.
+
+```bash
+taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" \
+  -cmd "LOAD $LOAD_KUVA" -cmd "LOAD $LOAD_QUICKJS" -f runner.sql -f setup.sql -f log.sql -f profile_log.sql -f live_log.sql \
+  -f dashboard.sql -f live.sql -f serve.sql -f rig.sql
+```
+
+To open both pages after a run has ended, use the same command without `-f serve.sql -f rig.sql`, and end it with
+`-c "FROM quackapi_serve(8200, block := true)"`. `/live` then lists the last run's finished calls, and its charts are empty.
+
+Twice a second the runner adds a row per server to `live_samples`, and the page is drawn from that table once a second. Rows stay
+with the run, so any load can be looked at again later. `live_rates` turns the counters into rates.
+
+| On the page | Where it comes from |
+|---|---|
+| Requests per second | TCP segments received, counted by the kernel for each open connection. A request of these tests is one segment. Checked against `oha`: 38,666 and 37,789 per second |
+| Mean latency | Connections divided by requests per second, because every connection always has one request open. Wrong for the tests with a fixed rate |
+| Waiting | Connections with a request the server has not read yet |
+| CPU, memory, threads | `/proc`, for the server and all its processes |
+
+All of it is read from outside, the same way for FastAPI and quackapi. The rate is too low for tests that reconnect for every
+request, because closed connections take their counters with them. It needs `ss` (package `iproute2`).
+
+`LIVE=inside` also asks each quackapi under load about itself, into `live_inside`: requests in progress with their SQL and
+stage, busy workers, latency per route, and DuckDB's memory. It needs a quackapi with `quackapi_active_requests()`.
+FastAPI has no counterpart.
+
+What watching costs, on the `json` test with 32 connections, 8 pairs of 2-second loads with the page open and without, on 4 cores:
+
+| | Requests per second, watched / not watched | Use it for |
+|---|---|---|
+| Default | quackapi 1.04 ± 0.03, FastAPI 1.02 ± 0.03: nothing measurable | Any run |
+| `LIVE=inside` | quackapi 0.96 ± 0.02: about 4% slower | Finding causes, not for numbers you publish |
+
+The runner needs a core of its own (`RUNNER_CPUS`), or watching takes time from the servers or the load generator.
+
+The charts come from the community extension [`duckfn_kuva`](https://github.com/shijianjs/duckfn-kuva), one SQL function that
+turns a JSON description into an SVG. `INSTALL duckfn_kuva FROM community` works where it is published for your DuckDB;
+otherwise build it like `quack_flamegraph` above, with nothing to change in `Cargo.toml`.
+
+[EXTENSIONS.md](EXTENSIONS.md) lists the community extensions that were considered for the rig, and why each is in or out.
+
 ## The dashboard
 
 `dashboard.sql` adds a page that answers, for each run: is quackapi faster, on which tests, by how much, how sure is that, and
