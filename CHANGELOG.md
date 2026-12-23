@@ -28,11 +28,14 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
 - On Linux and macOS, an open connection that sends nothing no longer holds one of the `worker_threads`. A connection
   can now carry 10,000 requests before it is closed, up from 128 ([#87]).
+- 10,000 connections can be open at once instead of 256, as far as the process's open-file limit allows ([#104]). See
+  [limits](docs/RESOURCE_LIMITS.md).
 - `quackapi_serve` sizes the Postgres connection pool to the number of workers and turns off its health check, unless
   you changed those settings ([#87]). See [Postgres](docs/guide/postgres.md).
 
 ### Fixed
 
+- A request that waited for a free worker longer than `keep_alive_timeout_sec` was dropped without an answer ([#104]).
 - `/openapi.json` was invalid JSON when a parameter had certain defaults, such as a date ([#78]).
 - The process could crash on exit after an HTTPS call ([#66]).
 - Outbound calls handle relative redirects, 204 answers and the response size limit correctly ([#70]).
@@ -112,3 +115,4 @@ DuckDB 1.5.4.
 [#86]: https://github.com/asubbarao/quackapi/pull/86
 [#87]: https://github.com/asubbarao/quackapi/pull/87
 [#101]: https://github.com/asubbarao/quackapi/pull/101
+[#104]: https://github.com/asubbarao/quackapi/pull/104
