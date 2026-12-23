@@ -64,6 +64,8 @@ struct QuackapiAuth {
 	int64_t leeway_seconds = 0;
 	//! JWKS: how old fetched keys get before they are fetched again.
 	int64_t refresh_seconds = 600;
+	//! JWKS: scopes an AI assistant asks the provider for when it signs its user in. Not checked on tokens.
+	string scope;
 
 	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every token must be
 	//! refused: anyone can sign with an empty key.
@@ -232,6 +234,8 @@ struct QuackapiRoute {
 	//! Set for a route made by CREATE API FOR TABLE, whose SQL is written per request. `handler_sql` is then what it
 	//! runs for a plain request, and what quackapi_routes() shows.
 	shared_ptr<const QuackapiTableApi> table_api;
+	//! MCP TOOL '<description>': offer this route to AI assistants at /mcp. Empty means it is not offered.
+	string mcp_description;
 };
 
 //! Row-access policy: predicate over table columns + $claims_* (JWT/auth claims).

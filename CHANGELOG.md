@@ -11,6 +11,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - [`CREATE API FOR TABLE … WRITABLE`](docs/guide/table-api.md) also makes create, replace, update and delete routes.
   Every list route made from a table filters by any column, sorts, and pages by key. The statement takes `REQUIRE`
   and `GROUP`, and `DROP API FOR TABLE` removes its routes ([#98]).
+- `MCP TOOL '<description>'` on a route offers it to AI assistants at `POST /mcp`, behind the same sign-in, row policies
+  and checks as any other request ([#95]). See [routes as tools](docs/guide/mcp-tools.md).
+  When tools require an identity provider's token, assistants find the provider and sign their user in with OAuth.
 - `quackapi_get` calls another service with GET, with the same options and answer columns as `quackapi_post` ([#70]).
 - `BODY BLOB` gives a route the exact bytes of the request ([#60]).
 - [`quack_to_fastapi`](bridges/to_fastapi/README.md), SQL files that write a route out as FastAPI, Pydantic and
@@ -161,6 +164,7 @@ DuckDB 1.5.4.
 [#81]: https://github.com/asubbarao/quackapi/pull/81
 [#86]: https://github.com/asubbarao/quackapi/pull/86
 [#87]: https://github.com/asubbarao/quackapi/pull/87
+[#95]: https://github.com/asubbarao/quackapi/pull/95
 [#96]: https://github.com/asubbarao/quackapi/pull/96
 [#101]: https://github.com/asubbarao/quackapi/pull/101
 [#104]: https://github.com/asubbarao/quackapi/pull/104

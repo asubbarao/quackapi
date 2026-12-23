@@ -46,6 +46,9 @@ CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CL
   CALLBACK 'https://app.example/login/callback', SESSION session);
 
 statement ok
+CREATE ROUTE tool GET '/tool' REQUIRE provider MCP TOOL 'Says hello' AS SELECT 'hello' AS answer;
+
+statement ok
 CREATE STREAM feed GET '/feed' REQUIRE keys AS SELECT 1 AS n;
 
 query I
@@ -115,6 +118,13 @@ SELECT status FROM quackapi_request('POST', '/items', body := '{"id":2,"name":"i
   headers := MAP {'X-API-Key': 'saved-routes-key', 'Content-Type': 'application/json'});
 ----
 201
+
+# A tool still sends its caller to the same identity provider.
+query I
+SELECT decode(body)::JSON -> 'authorization_servers'
+FROM quackapi_request('GET', '/.well-known/oauth-protected-resource');
+----
+["https://login.example"]
 
 # Types and patterns are checked again.
 query I

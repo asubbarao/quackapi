@@ -68,7 +68,7 @@ void Fields(V &v, SavedFormat &format) {
 template <class V>
 void Fields(V &v, QuackapiAuth &auth) {
 	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, leeway_seconds,
-	       refresh_seconds] = auth;
+	       refresh_seconds, scope] = auth;
 	v.Field("name", name);
 	v.Field("kind", kind);
 	v.Field("header", header);
@@ -80,6 +80,7 @@ void Fields(V &v, QuackapiAuth &auth) {
 	v.Field("cookie", cookie);
 	v.Field("leeway_seconds", leeway_seconds);
 	v.Field("refresh_seconds", refresh_seconds);
+	v.Field("scope", scope);
 }
 
 template <class V>
@@ -189,7 +190,8 @@ template <class V>
 void Fields(V &v, QuackapiRoute &route) {
 	auto &[name, method, pattern, handler_sql, status, require_auth, params, body_schema, body_type, body_blob,
 	       group_name, docs, stream, max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by,
-	       response_format, response_envelope, empty_status, empty_body, timeout_sec, schedule, table_api] = route;
+	       response_format, response_envelope, empty_status, empty_body, timeout_sec, schedule, table_api,
+	       mcp_description] = route;
 	auto &[summary, description, tags, deprecated] = docs;
 	v.Field("name", name);
 	v.Field("method", method);
@@ -218,6 +220,7 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("timeout_sec", timeout_sec);
 	v.Field("schedule", schedule);
 	v.Field("table_api", table_api);
+	v.Field("mcp_description", mcp_description);
 }
 
 template <class V>

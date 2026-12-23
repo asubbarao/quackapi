@@ -28,9 +28,10 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 13. [Background jobs](guide/queue.md)
 14. [Routes that also run on a schedule](guide/scheduled-routes.md)
 15. [Endpoints that run the SQL they are sent](guide/sql-over-http.md)
-16. [Calling other services](curl_httpfs.md)
-17. [Data from Postgres](guide/postgres.md)
-18. [Recipes with other DuckDB extensions](guide/extension-composition.md)
+16. [Routes as tools for AI assistants (MCP)](guide/mcp-tools.md)
+17. [Calling other services](curl_httpfs.md)
+18. [Data from Postgres](guide/postgres.md)
+19. [Recipes with other DuckDB extensions](guide/extension-composition.md)
 
 **Run it**
 

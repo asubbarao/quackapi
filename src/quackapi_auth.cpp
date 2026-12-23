@@ -560,7 +560,7 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 	}
 	unordered_map<string, string> options;
 	auto parse_error =
-	    QuackapiParseOptions(rest, "JWT", {"SECRET", "JWKS", "ISSUER", "AUDIENCE", "AUDIENCE_CLAIM", "COOKIE"},
+	    QuackapiParseOptions(rest, "JWT", {"SECRET", "JWKS", "ISSUER", "AUDIENCE", "AUDIENCE_CLAIM", "COOKIE", "SCOPE"},
 	                         {"ALGORITHM", "LEEWAY", "REFRESH"}, options);
 	if (!parse_error.empty()) {
 		return parse_error;
@@ -613,6 +613,15 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 			return "COOKIE must be a valid cookie name";
 		}
 	}
+	if (has("SCOPE") && !has("JWKS")) {
+		return "SCOPE applies to JWKS only";
+	}
+	auth.scope = options["SCOPE"];
+	for (unsigned char c : auth.scope) {
+		if (c < ' ' || c >= 0x7f || c == '"' || c == '\\') {
+			return "SCOPE must be scope names separated by spaces";
+		}
+	}
 	if (!QuackapiReadSeconds(options, "LEEWAY", 0, 300, auth.leeway_seconds)) {
 		return "LEEWAY expects 0 to 300 seconds";
 	}
@@ -626,7 +635,8 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 //!   CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER '<hdr>' ) ];
 //!   CREATE [OR REPLACE] AUTH <name> AS JWT ( SECRET '<secret>' [, ALGORITHM HS256 ] [, <check> ...] );
 //!   CREATE [OR REPLACE] AUTH <name> AS JWT ( JWKS '<address>', ALGORITHM RS256 | ES256, ISSUER '<iss>',
-//!                                            AUDIENCE '<aud>' [, REFRESH <seconds> ] [, <check> ...] );
+//!                                            AUDIENCE '<aud>' [, REFRESH <seconds> ] [, SCOPE '<scopes>' ] [, <check>
+//!                                            ...] );
 //!     <check>: ISSUER '<iss>' | AUDIENCE '<aud>' | AUDIENCE_CLAIM '<claim>' | COOKIE '<name>' | LEEWAY <seconds>
 //!   DROP AUTH <name>;
 ParserExtensionParseResult AuthDdlParse(ParserExtensionInfo *, const string &query) {
