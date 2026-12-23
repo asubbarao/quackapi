@@ -21,7 +21,8 @@ FROM measured GROUP BY ALL;
 -- Each server beside FastAPI. The ratio, its 95% range and the verdict are `comparison`'s.
 CREATE OR REPLACE VIEW speeds_against_fastapi AS
 SELECT s.*, c.times_fastapi AS ratio, c.ratio_low, c.ratio_high, c.verdict, c.pairs_won, c.repeats AS repeats_done, c.failed_repeats, c.judged_on = 'p99 latency' AS fixed_rate
-FROM server_speeds s JOIN comparison c USING (run_id, backend, test, connections, server);
+FROM server_speeds s JOIN comparison c USING (run_id, backend, test, connections, server)
+WHERE NOT ends_with(server, ' threads');     -- a tuning run has no FastAPI beside each server
 
 -- One row per quackapi build and test: its newest valid result. `build` is the commit it was built from.
 CREATE OR REPLACE VIEW build_history AS
