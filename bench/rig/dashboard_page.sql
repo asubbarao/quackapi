@@ -2,7 +2,7 @@
 -- The links that need a server are left out.
 COPY (
     WITH picked AS (
-        SELECT run_id FROM runs SEMI JOIN server_speeds USING (run_id)
+        SELECT run_id FROM runs SEMI JOIN speeds_against_fastapi USING (run_id)
         WHERE run_id = coalesce(nullif(getenv('RUN_ID'), ''), run_id) QUALIFY row_number() OVER (ORDER BY started_at DESC) = 1
     )
     SELECT tera_render('page.tera', {title: 'Quackapi against FastAPI', nav: '', body: replace(body, '<div class="runs">', '<div class="runs" hidden>')}::JSON,
