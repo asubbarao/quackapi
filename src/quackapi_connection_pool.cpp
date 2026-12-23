@@ -8,6 +8,8 @@
 #include <cstring>
 #include <stdexcept>
 
+#include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -51,9 +53,23 @@ static int64_t Ticks(std::chrono::milliseconds duration) {
 	return std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration).count();
 }
 
+//! Open files left for the database, its temporary files and outbound connections.
+static constexpr size_t RESERVED_FILES = 64;
+
+//! `wanted`, or fewer when the process may not open that many files. Taking the last one would make
+//! queries fail, and the accept loop spin on the connection it cannot take.
+static size_t ConnectionLimit(size_t wanted) {
+	rlimit files {};
+	if (getrlimit(RLIMIT_NOFILE, &files) != 0 || files.rlim_cur == RLIM_INFINITY) {
+		return wanted;
+	}
+	const auto allowed = static_cast<size_t>(files.rlim_cur);
+	return std::min(wanted, allowed > 2 * RESERVED_FILES ? allowed - RESERVED_FILES : allowed / 2);
+}
+
 QuackapiConnectionPool::QuackapiConnectionPool(size_t workers, size_t max_pending, size_t max_requests,
                                                time_t idle_timeout_sec, ServeRequest serve_p)
-    : max_connections(max_pending == 0 ? 0 : workers + max_pending), max_requests(max_requests),
+    : max_connections(ConnectionLimit(workers + max_pending)), max_requests(max_requests),
       idle_timeout(Ticks(std::chrono::seconds(idle_timeout_sec))), serve(std::move(serve_p)) {
 	bool ready;
 #ifdef __linux__
@@ -97,7 +113,7 @@ bool QuackapiConnectionPool::Add(std::unique_ptr<QuackapiConnection> connection)
 	bool full;
 	{
 		std::lock_guard<std::mutex> guard(mutex);
-		full = max_connections > 0 && connections.size() >= max_connections;
+		full = connections.size() >= max_connections;
 		if (!full) {
 			connections.emplace(&ref, std::move(connection));
 		}
@@ -252,6 +268,14 @@ void QuackapiConnectionPool::Close(QuackapiConnection &connection) {
 	quackapi_httplib::detail::close_socket(owned->sock);
 }
 
+//! True when the poller has reported the connection, or is about to: its client is waiting for a
+//! busy worker and is not idle, however long that takes.
+static bool HasRequest(const QuackapiConnection &connection) {
+	int waiting = 0;
+	return ioctl(connection.sock, FIONREAD, &waiting) == 0 && waiting > 0 &&
+	       static_cast<size_t>(waiting) >= connection.low_water.load(std::memory_order_relaxed);
+}
+
 void QuackapiConnectionPool::ExpireIdle() {
 	const auto now = Now();
 	auto due = next_expiry.load(std::memory_order_relaxed);
@@ -265,7 +289,7 @@ void QuackapiConnectionPool::ExpireIdle() {
 		auto since = connection.idle_since.load(std::memory_order_acquire);
 		// Shutting the socket down makes it readable, so a worker claims it and closes it.
 		// Closing it here could free a connection another worker was just handed.
-		if (since >= 0 && now - since > idle_timeout &&
+		if (since >= 0 && now - since > idle_timeout && !HasRequest(connection) &&
 		    connection.idle_since.compare_exchange_strong(since, QuackapiConnection::EXPIRED,
 		                                                  std::memory_order_acq_rel)) {
 			quackapi_httplib::detail::shutdown_socket(connection.sock);

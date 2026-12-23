@@ -44,6 +44,7 @@ static constexpr int64_t QUACKAPI_MAX_PAYLOAD_MAX_LENGTH = 1024ll * 1024ll * 102
 
 //! Default HTTP worker thread-pool size (httplib TaskQueue).
 static constexpr size_t QUACKAPI_DEFAULT_WORKER_THREADS = 32;
+static constexpr int32_t QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS = 10000;
 //! Default keep-alive max requests per connection.
 static constexpr size_t QUACKAPI_DEFAULT_KEEP_ALIVE_MAX = 10000;
 //! Default keep-alive idle timeout (seconds).
@@ -126,7 +127,8 @@ struct QuackapiServeOptions {
 	//! Query deadline is distinct from socket I/O timeouts. Always finite.
 	int64_t query_timeout_ms = 30000;
 	int64_t max_response_bytes = 16 * 1024 * 1024;
-	int32_t max_pending_requests = 256;
+	//! Connections kept open beyond one per worker. An idle one costs a socket, not a thread.
+	int32_t max_pending_requests = QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS;
 	//! Let other processes serve the same port (SO_REUSEPORT). Default false: a taken port is an error.
 	bool reuse_port = false;
 

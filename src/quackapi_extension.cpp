@@ -206,7 +206,8 @@ static void BindResourceLimits(ClientContext &context, TableFunctionBindInput &i
 	opts.max_response_bytes = read("max_response_bytes", 16 * 1024 * 1024, 1024LL * 1024 * 1024);
 	opts.max_request_bytes =
 	    read("max_request_bytes", static_cast<int64_t>(QUACKAPI_PAYLOAD_MAX_LENGTH), QUACKAPI_MAX_PAYLOAD_MAX_LENGTH);
-	opts.max_pending_requests = static_cast<int32_t>(read("max_pending_requests", 256, 100000));
+	opts.max_pending_requests =
+	    static_cast<int32_t>(read("max_pending_requests", QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS, 100000));
 	opts.slow_request_ms = read("slow_request_ms", 1000, 86400000);
 }
 
@@ -1237,8 +1238,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          Value::BIGINT(16 * 1024 * 1024));
 	config.AddExtensionOption("quackapi_max_request_bytes", "Hard maximum HTTP request body bytes for quackapi_serve",
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_PAYLOAD_MAX_LENGTH));
-	config.AddExtensionOption("quackapi_max_pending_requests", "Maximum queued HTTP connections", LogicalType::BIGINT,
-	                          Value::BIGINT(256));
+	config.AddExtensionOption("quackapi_max_pending_requests", "Maximum open HTTP connections beyond one per worker",
+	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS));
 	config.AddExtensionOption(
 	    "quackapi_selfdispatch_max_threads",
 	    "quackapi_selfdispatch tasks admitted to DuckDB's native scheduler at once; past it, rows run "

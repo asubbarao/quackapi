@@ -378,7 +378,7 @@ the “PDF service” is a function call in the same address space — not an RP
 | Setting | `SET quackapi_query_timeout_ms = N` | default `30000` |
 | Setting | `SET quackapi_http_timeout_ms = N` | default `600000`; maximum outbound call duration absent a shorter outer deadline |
 | Setting | `SET quackapi_max_response_bytes = N` | default `16777216` uncompressed bytes |
-| Setting | `SET quackapi_max_pending_requests = N` | default `256` |
+| Setting | `SET quackapi_max_pending_requests = N` | default `10000` |
 | Setting | `SET quackapi_selfdispatch_max_threads = N` | default `256`; past it `quackapi_selfdispatch` rows run on the calling thread; `0` = always |
 | Setting | `SET quackapi_max_nesting_depth = N` | default `32`; how many `quackapi_selfdispatch` and `quackapi_request` calls may nest; a deeper dispatch returns a 422 receipt, a deeper request a 508 response |
 | Setting | `SET quackapi_graphql_allow_all = true\|false` | default `false`; legacy GraphQL open mode |
@@ -395,7 +395,8 @@ HTTP concurrency is server-wide: by default up to 32 requests are active at
 once (`worker_threads`). On Linux and macOS a worker is taken per request, so an
 open connection that is not sending anything costs no worker; on Windows each open
 connection holds one. Up to `worker_threads + max_pending_requests` connections
-(32 + 256) can be open. These are configurable server-wide limits,
+(32 + 10,000) can be open, or 64 fewer than the process may open files
+(`ulimit -n`) if that is lower. These are configurable server-wide limits,
 not per-route limits; all routes share the same pool. Connections past the limit
 are closed without a guaranteed HTTP error response. This is separate
 from DuckDB's `threads` setting, which controls query execution.
