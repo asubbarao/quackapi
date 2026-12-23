@@ -40,7 +40,8 @@ const pacedScale = scaleOf(rangesOf(tests.filter(t => t.fixed_rate)))
 const kindOf = verdict => ({ faster: 'faster', slower: 'slower', 'not valid': 'broken' })[verdict] ?? 'even'
 
 const ratioMark = (s, { place, grid }) => {
-  const tip = `${times(s.ratio)} FastAPI, ${s.verdict}\nWorst to best pair of repeats: ${times(s.low)} to ${times(s.high)}`
+  if (s.ratio == null) return `<span class="track">${grid}</span><span class="result"><em class="${kindOf(s.verdict)}">${escape(s.verdict)}</em></span>`
+  const tip = `${times(s.ratio)} FastAPI, ${s.verdict}\n95% range: ${times(s.low)} to ${times(s.high)}\nAhead of FastAPI in ${Math.round(100 * s.won)}% of ${plural(s.done, 'repeat')}`
   return `<span class="track ${kindOf(s.verdict)}" data-tip="${escape(tip)}">${grid}<i class="range" style="left:${place(s.low)}%;width:${place(s.high) - place(s.low)}%"></i><i class="dot" style="left:${place(s.ratio)}%"></i></span>` +
     `<span class="result"><b class="number">${times(s.ratio)}</b> <em class="${kindOf(s.verdict)}">${escape(s.verdict)}</em></span>`
 }
@@ -64,18 +65,20 @@ const plot = ({ title, about, labels, unit, log, lines }) => {
 // What opens under a test: every server's numbers, latency by percentile, every repeat, and where the time went.
 const details = t => {
   const rows = t.servers.map(s => `<tr><td><i class="key ${colour(s.server)}"></i>${escape(nameOf(s.server))}${isQuackapi(s.server) ? ` <code>${escape(versions[s.server])}</code>` : ''}</td>` +
-    [s.rps, s.p50, s.p99, s.max, s.cpu].map(v => `<td>${number(v)}</td>`).join('') + `<td>${number(s.memory)}${s.growth >= 1 ? ` (+${number(s.growth)})` : ''}</td>` + `<td>${s.failed > 0 ? `<span class="error">${number(s.failed)} failed</span>` : 'none'}</td></tr>`).join('')
+    [s.rps, s.p50, s.p99, s.max, s.cpu].map(v => `<td>${number(v)}</td>`).join('') + `<td>${number(s.memory)}${s.growth >= 1 ? ` (+${number(s.growth)})` : ''}</td>` + `<td>${s.failed > 0 ? `<span class="error">${number(s.failed)} failed</span>` : s.failed_repeats > 0 ? `<span class="error">${plural(s.failed_repeats, 'bad repeat')}</span>` : 'none'}</td></tr>`).join('')
   const table = `<div class="scroll"><table><thead><tr><th>Server</th><th>Requests per second</th><th>Median latency, ms</th><th>99th percentile latency, ms</th><th>Slowest, ms</th><th>CPU per request, µs</th><th>Memory, MB (growth)</th><th>Errors</th></tr></thead><tbody>${rows}</tbody></table></div>`
 
   const steps = [['p50', 'Median'], ['p90', '90%'], ['p99', '99%'], ['p999', '99.9%'], ['max', 'Slowest']].filter(([key]) => t.servers.every(s => s[key] > 0))
   const latency = steps.length < 2 ? '' : plot({ title: 'Latency, ms', about: testName(t), labels: steps.map(([, label]) => label), unit: 'ms', log: true,
     lines: t.servers.map(s => ({ server: s.server, values: steps.map(([key]) => s[key]) })) })
 
-  const highest = Math.max(...t.servers.flatMap(s => s.repeats))
+  const highest = Math.max(...t.servers.map(s => s.spread[4])), at = v => (100 * v / highest).toFixed(1)
   const unit = t.fixed_rate ? 'ms, 99th percentile latency' : 'requests per second'
-  const repeats = `<figure><h3>Every repeat, ${unit}</h3>${t.servers.map(s => `<div class="repeats"><span class="small">${escape(nameOf(s.server))}</span><span class="strip">` +
-    s.repeats.map((v, i) => `<i class="dot ${colour(s.server)}" style="left:${(100 * v / highest).toFixed(1)}%" data-tip="${escape(`${nameOf(s.server)}, repeat ${i + 1}\n${number(v)} ${unit}`)}"></i>`).join('') + '</span></div>').join('')}` +
-    `<div class="repeats small quiet number"><span></span><span class="ends"><span>0</span><span>${number(highest)}</span></span></div></figure>`
+  const each = s => s.repeats ? s.repeats.map((v, i) => `<i class="dot ${colour(s.server)}" style="left:${at(v)}%" data-tip="${escape(`${nameOf(s.server)}, repeat ${i + 1}\n${number(v)} ${unit}`)}"></i>`).join('')
+    : `<i class="reach ${colour(s.server)}" style="left:${at(s.spread[0])}%;width:${at(s.spread[4] - s.spread[0])}%"></i><i class="half ${colour(s.server)}" style="left:${at(s.spread[1])}%;width:${at(s.spread[3] - s.spread[1])}%"></i><i class="middle" style="left:${at(s.spread[2])}%"></i>`
+  const spreadTip = s => s.repeats ? '' : ` data-tip="${escape(`${nameOf(s.server)}, ${unit}\nMedian ${number(s.spread[2])}\nHalf of the repeats: ${number(s.spread[1])} to ${number(s.spread[3])}\nAll: ${number(s.spread[0])} to ${number(s.spread[4])}`)}"`
+  const repeats = `<figure><h3>${t.servers.every(s => s.repeats) ? 'Every repeat' : 'Spread over the repeats'}, ${unit}</h3>${t.servers.map(s => `<div class="repeats"><span class="small">${escape(nameOf(s.server))}</span><span class="strip"${spreadTip(s)}>${each(s)}</span></div>`).join('')}` +
+    `<div class="repeats small quiet number"><span></span><span class="ends"><span>0</span><span>${number(highest)}</span></span></div>${t.servers.every(s => s.repeats) ? '' : '<p class="small quiet">The thick part holds the middle half of the repeats, the mark is the median.</p>'}</figure>`
 
   const time = timeOf(t)
   const command = t.servers.find(s => s.command)?.command
@@ -122,11 +125,13 @@ const answer = build => {
 const buildButtons = builds.length < 2 ? '' : `<div class="builds" role="group" aria-label="Quackapi build">${builds.map((b, i) =>
   `<button type="button" data-pick="${escape(b)}" aria-pressed="${i === 0}">${escape(nameOf(b).replace(/^Quackapi, new build/, 'New build').replace(/^Quackapi/, 'Current build'))}${labels[b] ? `: ${escape(labels[b])}` : ''} <code>${escape(versions[b])}</code></button>`).join('')}</div>`
 const doubts = data.doubts ?? []
-const status = doubts.length ? `<p class="status"><b>Preliminary.</b> ${escape(capital(doubts.join('; ')))}.</p>` : ''
+const partial = data.done < data.planned
+const status = (partial ? `<p class="status"><b>Partial.</b> ${data.done} of ${data.planned} repeats are in. The numbers and verdicts can still change.</p>` : '') +
+  (doubts.length ? `<p class="status"><b>Preliminary.</b> ${escape(capital(doubts.join('; ')))}.</p>` : '')
 const header = `<header class="answer"><div class="wide"><p class="small run">Run ${escape(data.run)}, ${escape(data.started)}</p>${buildButtons}${builds.map(b => forBuild(b, answer(b))).join('')}${status}</div></header>`
 
 const chart = list => main.head + list.map(t => testRow(t)).join('')
-const speed = [...new Set(tests.map(t => t.backend))].map(b => `<section><h2>Requests per second, ${database(b)} data</h2><p class="quiet">The dot is the median. The line runs from the worst to the best pair of repeats: if it does not touch 1×, the result is certain for this run. Open a test for latency, errors and every repeat.</p>${chart(tests.filter(t => t.backend === b && !t.fixed_rate))}</section>`).join('')
+const speed = [...new Set(tests.map(t => t.backend))].map(b => `<section><h2>Requests per second, ${database(b)} data</h2><p class="quiet">The dot is the median over the repeats and the line is its 95% range. If the line does not reach 1×, the difference is unlikely to be noise. Open a test for latency, errors and spread.</p>${chart(tests.filter(t => t.backend === b && !t.fixed_rate))}</section>`).join('')
 const paced = tests.filter(t => t.fixed_rate)
 const steady = paced.length ? `<section><h2>Latency at a fixed request rate</h2><p class="quiet">Both servers get the same number of requests per second, so this compares 99th percentile latency. 2× means half of FastAPI’s.</p>${pacedScale.head + paced.map(t => testRow({ ...t, label: `${testName(t)}, ${database(t.backend)}` }, pacedScale)).join('')}</section>` : ''
 
@@ -170,8 +175,8 @@ const checks = `<section><h2>Errors and checks</h2><p>${wrong.length ? `<span cl
     `<li><span class="error">Problem:</span> ${escape([p.step, p.server, p.test].filter(Boolean).join(', '))}: ${escape(p.problem)}</li>`).join('')}</ul>` : '') + '</section>'
 
 const settings = data.settings ?? {}
-const method = `<footer class="small quiet"><h2>How this was measured</h2><p>Each server answers the same requests from the same load generator, on the same CPU cores (${escape(settings.server_cpus)}), one server at a time. Each test ran ${plural(settings.repeats, 'time')} per server, ${settings.seconds} seconds each. ` +
-  `A test is “not valid” if any request fails or the answer differs from FastAPI’s.</p>` + (data.machine ? `<p><code>${escape(data.machine).replace(/\n/g, ', ')}</code></p>` : '') + (data.versions ? `<p><code>${escape(data.versions).replace(/\n/g, ', ')}</code></p>` : '') +
+const method = `<footer class="small quiet"><h2>How this was measured</h2><p>Each server answers the same requests from the same load generator, on the same CPU cores (${escape(settings.server_cpus)}), one server at a time. Each test runs ${plural(data.planned, 'time')} per server${partial ? `, ${data.done} so far` : ''}, ${plural(settings.seconds, 'second')} each. ` +
+  `A test is “not valid” if the answer differs from FastAPI’s, or if requests failed in more than 1 in 20 repeats.</p>` + (data.machine ? `<p><code>${escape(data.machine).replace(/\n/g, ', ')}</code></p>` : '') + (data.versions ? `<p><code>${escape(data.versions).replace(/\n/g, ', ')}</code></p>` : '') +
   `<p>${data.servers.map(s => s.version).filter((v, i, all) => v && all.indexOf(v) === i).map(v => `<code>${escape(v)}</code>`).join('<br>')}</p>` +
   (data.runs.length > 1 ? `<div class="runs"><h3>All runs</h3><ul>${data.runs.map(r => `<li><a href="/?run=${encodeURIComponent(r.run)}">${escape(r.run)}</a>, ${escape(r.started)}</li>`).join('')}</ul></div>` : '') + '</footer>'
 
@@ -202,7 +207,7 @@ svg { width: 100%; height: auto; max-width: 480px; display: block } svg text { f
 polyline.quackapi { stroke: var(--quackapi) } polyline.candidate { stroke: var(--candidate) } polyline.fastapi { stroke: var(--fastapi) } polyline.other { stroke: var(--other) }
 circle.quackapi { fill: var(--quackapi) } circle.candidate { fill: var(--candidate) } circle.fastapi { fill: var(--fastapi) } circle.other { fill: var(--other) }
 i.key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 7px } i.quackapi { background: var(--quackapi) } i.candidate { background: var(--candidate) } i.fastapi { background: var(--fastapi) } i.other { background: var(--other) }
-.repeats { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 12px; align-items: center; min-height: 32px } .strip { position: relative; height: 24px; margin-right: 8px; background: linear-gradient(var(--rule), var(--rule)) 0 12px / 100% 1px no-repeat } .strip i { position: absolute } .ends { display: flex; justify-content: space-between }
+.repeats { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 12px; align-items: center; min-height: 32px } .strip { position: relative; height: 24px; margin-right: 8px; background: linear-gradient(var(--rule), var(--rule)) 0 12px / 100% 1px no-repeat } .strip i { position: absolute } .reach { top: 11px; height: 2px } .half { top: 5px; height: 14px; border-radius: 2px } .middle { top: 2px; height: 20px; width: 2px; margin-left: -1px; background: var(--ink) } .ends { display: flex; justify-content: space-between }
 .time { display: flex; gap: 2px } .time i { flex-basis: 0; font: 500 .8125rem/26px "IBM Plex Sans", sans-serif; padding-left: 6px; overflow: hidden; color: #14181f } .time i:not(:first-child) { min-width: 2px } .time i:empty { padding: 0 }
 i.plan { background: #f2a600 } i.run { background: #00b894 } .postgres { background: #ee7fac } .session { background: #9887ef } .web { background: #6fc276 } .rest { background: #aab3bf }
 .keys { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 0 8px }

@@ -23,23 +23,39 @@ WITH picked_tests AS (
 )
 ```
 
-- Tests of kind `speed` run under load. Tests of kind `answer` only compare one answer, such as a rejected body.
+| Kind of test | What it is |
+|---|---|
+| `speed` | A load test. `area` says what it covers: small answers, data, request bodies and uploads, large answers (compressed lists, a static file, an event stream), errors, and awkward clients |
+| `stress` | A load test that can leave a server stuck for a while. Run it apart from the others; it repeats at most 10 times |
+| `long` | One load of two minutes that watches memory (`memory_growth_mb` in `measurements`) |
+| `answer` | No load. It only compares one answer, such as a rejected body |
+
 - Servers of kind `tune` are the same servers with 2 to 32 request handlers. Use them to pick the best setting for
-  each side, then put it in `setup.sql`.
-- To measure a change to quackapi, build it, set `CANDIDATE_BIN`, and add `'quackapi candidate'` to the servers.
-- `REPEATS` (default 5), `SECONDS` per measurement (default 5) and `RUN_ID` come from the environment.
+  each side, then put it in `setup.sql`. Servers of kind `allocator` use another memory allocator.
+- To measure a change to quackapi, build it, set `CANDIDATE_BIN` and `CANDIDATE_LABEL`, and add `'quackapi candidate'`
+  to the servers.
+- `REPEATS`, `SECONDS` per measurement, `WARMUP` and `RUN_ID` come from the environment.
+
+Every call is saved as it finishes. Start again with the same `RUN_ID` and the run makes only the calls that are
+missing. `BATCH=5` stops after the next 5 repeats, so a long run can be done in parts, each with freshly started servers.
 
 ## Read the answer
 
-`comparison` puts each server beside FastAPI. Its `verdict` is:
+Every repeat measures the servers one right after the other, in a shuffled order, so noise on the machine hits both. That
+gives one ratio per repeat (`pairs`), above 1 when quackapi did better. `comparison` reports the median ratio
+(`times_fastapi`) and its 95% range (`ratio_low` to `ratio_high`). The range comes from a sign test on the sorted ratios,
+so it does not assume a bell curve. Tests with a fixed request rate are judged on 99th percentile latency, the rest on
+requests per second (`judged_on`).
 
 | Verdict | Meaning |
 |---|---|
-| `faster`, `slower` | Even the closest repeats of the two servers do not overlap |
-| `too close to call` | They overlap |
-| `too few repeats` | Fewer than 3 repeats |
-| `not valid` | A request got the wrong status or failed, the sample answer differs from FastAPI's, or two calls overlapped |
+| `faster`, `slower` | The whole 95% range is above 1, or below 1 |
+| `too close to call` | The range includes 1 |
+| `too few repeats` | Fewer than 6 pairs |
+| `not valid` | More than 1 in 20 repeats had a wrong status or a failed request, or the sample answer differs from FastAPI's |
 | `same answer` | An `answer` test that matches |
+
+The range covers noise on this machine during this run. It says nothing about other hardware.
 
 Two columns say how far to trust a number. `load_generator_busy` near 1 means the load generator was the limit, not
 the server. `stolen_cpu_s` is CPU time the host took away during the measurement.
@@ -52,16 +68,17 @@ Everything is a table or view in `$RIG_DIR/rig.duckdb`. There is no other log to
 |---|---|
 | `runs` | Run: settings, machine, rig commit, versions of every tool |
 | `server_log` | Server and run: exact start command, build, checksum of the binary, start-up time, first output |
+| `call_starts` | Call, written before it starts: a row with no match in `calls` is running or was cut off |
 | `calls` | Call: exact command, everything `oha` reported, CPU counters before and after, the sample answer, the server's last output |
 | `dispatches` | Statement the runner sent: its text, status and error |
 | `measurements` (view) | Call, as numbers: rate, latency percentiles, CPU per request, memory, statuses, errors |
-| `comparison` (view) | Test, connections and server: medians, spread and verdict |
+| `pairs` (view) | Repeat: a server, the one beside it, and their ratio |
+| `comparison` (view) | Test, connections and server: median ratio, 95% range, spread and verdict |
 | `problems` (view) | Anything that went wrong |
 
-`runs`, `server_log`, `calls` and `measurements` are also saved as Parquet in `$RIG_DIR/<table>/run_id=<RUN_ID>/`.
+`runs`, `server_log`, `calls`, `measurements` and `comparison` are also saved as Parquet in `$RIG_DIR/<table>/run_id=<RUN_ID>/`.
 
-It is safe to run again. Servers restart, and a call with the same `RUN_ID`, test, connections, server and repeat
-replaces its own row. Without a `RUN_ID`, each run gets its own. The servers stay up afterwards so you can try them.
+Without a `RUN_ID`, each run gets its own. The servers stay up afterwards so you can try them.
 Each run empties the Postgres table `writes`, which only the insert test uses.
 
 ## See where the time goes
@@ -176,9 +193,24 @@ Only one process can open `rig.duckdb`. To serve the page without the runner, re
 
 With `-f dashboard_page.sql` in place of the last part, it saves the page as `$RIG_DIR/dashboard.html`, one file that opens anywhere.
 
-A run is marked preliminary, with the reasons, if it has fewer than 5 repeats, ran on 4 cores or fewer, lost CPU time to the
-host, or was limited by the load generator. Tests with a fixed request rate compare 99th percentile latency.
+The ratio, its 95% range and the verdict are those of `comparison`. A run that is still going is marked partial. A run is marked
+preliminary, with the reasons, if it has fewer than 6 repeats, ran on 4 cores or fewer, or if in more than 5% of its measurements
+the host took CPU time away or the load generator was the limit. Tests with a fixed request rate compare 99th percentile latency.
 The newest tuning run shows on every page, as speed and latency by number of request handlers.
+
+## Where quackapi's routes come from
+
+`generate.sql` writes them from the FastAPI app, into `generated_duckdb.sql` and `generated_postgres.sql`. quackapi's
+`quack_from_routes` and `quack_from_models` read the routes and Pydantic models, and the community extension
+`sitting_duck` reads the function signatures. Methods, paths, parameters, limits, defaults, status codes and the 404 answer
+all come from the Python file. A function body cannot be turned into SQL, so the SQL of each route is a row in
+`quackapi_handlers.sql`. After changing either file, run:
+
+```bash
+"$RUNNER_BIN" -unsigned -cmd "LOAD sitting_duck" -cmd "LOAD $LOAD_TERA" -cmd "LOAD quackapi" -f quackapi_handlers.sql -f generate.sql
+```
+
+It also lists any FastAPI route that has no SQL yet.
 
 ## What is the same on both sides
 
@@ -187,15 +219,18 @@ The newest tuning run shows on every page, as speed and latency by number of req
 | Load | The same `oha` command: same URLs, bodies, connections, duration and warmup |
 | CPU | Pinned to the same two cores. The load generator and the runner have a core each; Postgres shares the runner's, which only waits during a measurement |
 | Data | `duckdb`: the same DuckDB file, read by DuckDB 2.0.0. `postgres`: the same SQL text to the same Postgres |
-| Concurrency | 32 request handlers, and up to 32 Postgres connections, in total |
+| Concurrency | The best total for each side in a tuning run from 2 to 32 handlers: 8 for quackapi and 16 for FastAPI on DuckDB, 32 for both on Postgres |
 | DuckDB engine threads | 1 per process |
-| Extras | No access log, no compression, no TLS, HTTP/1.1 keep-alive |
+| Extras | No access log, no compression except in the gzip test, no TLS, HTTP/1.1 keep-alive |
 
 ## What cannot be the same
 
 - **Processes.** FastAPI runs two worker processes, one per core, because one Python process cannot use two cores.
   quackapi runs one process with threads.
 - **Connections.** quackapi closes a connection after 128 requests by default; uvicorn does not.
+- **Compression.** Both use gzip on the same list. FastAPI's level is set to 6; quackapi's cannot be chosen. The answers
+  are the same size to within 1%.
+- **Streams.** quackapi gives at most half of its handlers to event streams, so that test uses 2 connections.
 - **Error bodies.** A rejected request lists the same fields on both sides, but the wording differs. For malformed
   JSON, quackapi reports `["body"]` and FastAPI `["body", 1]`, so that one test is always `not valid`.
 - **Postgres client.** quackapi goes through DuckDB's `postgres` extension; FastAPI uses psycopg or asyncpg.
