@@ -835,8 +835,8 @@ C++17 by the repository CMake configuration.
   so, put `CREATE AUTH` (API key or JWT) plus `CREATE GROUP` / row policies in
   front of every route, or terminate at a reverse proxy that handles TLS and
   auth.
-- **No TLS termination in-process** — use a reverse proxy (nginx/caddy) for
-  HTTPS.
+- **No TLS termination in-process** — use a reverse proxy. [HTTPS](docs/guide/https.md)
+  has tested Caddy and nginx configurations and the `trusted_proxies` option.
 - Treat the extension as **experimental**: don't point it at production data
   on an exposed interface.
 

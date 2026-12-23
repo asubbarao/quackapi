@@ -7,7 +7,8 @@
 // at the first of a host's addresses whose port is in use, closing the
 // connection after an unparsable request or a "Connection: close" response,
 // keep-alive after a handler's 4xx/5xx, sending before polling for writability,
-// matching ".*" without a regex, and reading every X-Forwarded-For line.
+// matching ".*" without a regex, memchr/memcpy in the multipart parser, and
+// reading every X-Forwarded-For line.
 
 //
 //  httplib.h
@@ -9146,12 +9147,11 @@ private:
 
     size_t off = buf_spos_;
     while (off < buf_epos_) {
-      auto pos = off;
-      while (true) {
-        if (pos == buf_epos_) { return buf_size(); }
-        if (buf_[pos] == c) { break; }
-        pos++;
-      }
+      // quackapi: memchr, where a loop cost a third of a 1 MB upload's time.
+      auto found = static_cast<const char *>(
+          memchr(buf_.data() + off, c, buf_epos_ - off));
+      if (!found) { return buf_size(); }
+      auto pos = static_cast<size_t>(found - buf_.data());
 
       auto remaining_size = buf_epos_ - pos;
       if (s.size() > remaining_size) { return buf_size(); }
@@ -9166,19 +9166,16 @@ private:
 
   void buf_append(const char *data, size_t n) {
     auto remaining_size = buf_size();
+    // quackapi: memmove and memcpy in place of byte loops.
     if (remaining_size > 0 && buf_spos_ > 0) {
-      for (size_t i = 0; i < remaining_size; i++) {
-        buf_[i] = buf_[buf_spos_ + i];
-      }
+      memmove(&buf_[0], &buf_[buf_spos_], remaining_size);
     }
     buf_spos_ = 0;
     buf_epos_ = remaining_size;
 
     if (remaining_size + n > buf_.size()) { buf_.resize(remaining_size + n); }
 
-    for (size_t i = 0; i < n; i++) {
-      buf_[buf_epos_ + i] = data[i];
-    }
+    if (n > 0) { memcpy(&buf_[buf_epos_], data, n); }
     buf_epos_ += n;
   }
 
