@@ -1175,6 +1175,8 @@ struct ExecCall {
 	//! A served request's budgets, passed on so nested calls apply them too (0: none).
 	int64_t serving_timeout_ms = 0;
 	int64_t serving_max_response_bytes = 0;
+	//! The caller's nesting; rows run one level deeper.
+	QuackapiNesting nesting;
 	std::mutex mutex;
 	std::condition_variable finished;
 	unordered_set<Connection *> running;
@@ -1206,7 +1208,13 @@ std::shared_ptr<ExecCall> NewExecCall(ClientContext &context, idx_t count) {
 	call->max_response_bytes = NumericCast<idx_t>(max_response_bytes);
 	call->deadline = std::min(QuackapiContextDeadline(context),
 	                          std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
+	call->nesting = QuackapiGetNesting(context);
 	return call;
+}
+
+QuackapiExecResponse ExecTooDeepResponse(const ExecCall &call) {
+	return QuackapiExecErrorResponse(StringUtil::Format(
+	    "quackapi_selfdispatch nested past quackapi_max_nesting_depth (%lld)", call.nesting.max_depth));
 }
 
 //! Keep interrupted operations alive until DuckDB's executor has retired their
@@ -1261,6 +1269,7 @@ void RunExecRow(ExecCall &call, idx_t i, ClientContext *parent) {
 			}
 		}
 		Connection con(*call.db);
+		QuackapiSetNesting(con, call.nesting.Inner());
 		if (call.serving_timeout_ms > 0) {
 			QuackapiSetServingBudget(con, call.serving_timeout_ms, call.serving_max_response_bytes);
 		}
@@ -1327,8 +1336,15 @@ public:
 	}
 	~ExecOperation() {
 		if (connection) {
-			std::lock_guard<std::mutex> guard(call.mutex);
-			call.running.erase(connection.get());
+			{
+				std::lock_guard<std::mutex> guard(call.mutex);
+				call.running.erase(connection.get());
+			}
+			if (!finished) {
+				// Closing the result waits for its tasks on other threads. The call's own
+				// interrupt may have landed before the statement started, which clears it.
+				connection->Interrupt();
+			}
 		}
 	}
 	bool Step() {
@@ -1347,6 +1363,7 @@ public:
 			}
 			if (!connection) {
 				connection = make_uniq<Connection>(*call.db);
+				QuackapiSetNesting(*connection, call.nesting.Inner());
 				QuackapiBeginSqlSubmission(*connection, "selfdispatch", call.parent_query_id,
 				                           call.parent_connection_id);
 				if (call.serving_timeout_ms > 0) {
@@ -1358,6 +1375,9 @@ public:
 				{
 					std::lock_guard<std::mutex> guard(call.mutex);
 					call.running.insert(connection.get());
+				}
+				if (call.cancelled) {
+					return Finish(QuackapiExecTimeoutResponse());
 				}
 				if (call.sqls[row].find('\0') != string::npos) {
 					return Finish(QuackapiExecErrorResponse("SQL text must not contain null bytes"));
@@ -1441,25 +1461,43 @@ public:
 	    : BaseExecutorTask(executor), native_ownership(std::move(ownership)), call(std::move(call)) {
 	}
 	~ExecExecutorTask() override {
-		Settle();
+		Release();
 	}
 	TaskExecutionResult ExecuteTaskStep() override {
+		try {
+			if (RunStep()) {
+				return TaskExecutionResult::TASK_NOT_FINISHED;
+			}
+		} catch (...) {
+			Release();
+			throw;
+		}
+		Release();
+		return TaskExecutionResult::TASK_FINISHED;
+	}
+	void Cancel() override {
+		Release();
+	}
+	string TaskType() const override {
+		return "QuackapiExec";
+	}
+
+private:
+	//! False once no row is left for this task.
+	bool RunStep() {
 		if (!began) {
 			began = true;
 			call->tasks_started++;
 		}
 		if (call->cancelled) {
-			operation.reset();
-			Settle();
-			return TaskExecutionResult::TASK_FINISHED;
+			return false;
 		}
 		if (!operation) {
 			idx_t i;
 			do {
 				i = call->cursor.fetch_add(1);
 				if (i >= call->sqls.size()) {
-					Settle();
-					return TaskExecutionResult::TASK_FINISHED;
+					return false;
 				}
 			} while (call->skip[i]);
 			operation = make_uniq<ExecOperation>(*call, i);
@@ -1467,30 +1505,29 @@ public:
 		if (operation->Step()) {
 			operation.reset();
 		}
-		return TaskExecutionResult::TASK_NOT_FINISHED;
+		return true;
 	}
-	void Cancel() override {
-		Settle();
-	}
-	string TaskType() const override {
-		return "QuackapiExec";
-	}
-
-private:
-	void Settle() {
-		if (settled) {
+	//! Drop every reference to the call and its database before the executor counts this
+	//! task as finished. From then on a drain may return and the database close, while a
+	//! scheduler thread still holds the task: the last reference dropped there would destroy
+	//! the database from one of its own threads, which cannot join itself.
+	void Release() {
+		if (!call) {
 			return;
 		}
-		settled = true;
+		operation.reset();
+		native_ownership.reset();
 		exec_tasks_running--;
-		std::lock_guard<std::mutex> guard(call->mutex);
-		call->tasks_done++;
-		call->finished.notify_one();
+		{
+			std::lock_guard<std::mutex> guard(call->mutex);
+			call->tasks_done++;
+			call->finished.notify_one();
+		}
+		call.reset();
 	}
 	std::shared_ptr<NativeSqlCallLease> native_ownership;
 	std::shared_ptr<ExecCall> call;
 	unique_ptr<ExecOperation> operation;
-	bool settled = false;
 	bool began = false;
 };
 
@@ -1526,6 +1563,14 @@ void ExecScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 		for (idx_t i = 0; i < count; i++) {
 			result.SetValue(i, call->skip[i] ? Value(FetchResultType())
 			                                 : ToValue(ExecReceipt(QuackapiExecPolicyDeniedResponse())));
+		}
+		return;
+	}
+
+	if (call->nesting.AtLimit()) {
+		for (idx_t i = 0; i < count; i++) {
+			result.SetValue(i, call->skip[i] ? Value(FetchResultType())
+			                                 : ToValue(ExecReceipt(ExecTooDeepResponse(*call))));
 		}
 		return;
 	}
@@ -1577,6 +1622,8 @@ void ExecScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 			throw InterruptException();
 		}
 	} else {
+		// This thread cannot watch for an interrupt while it participates below.
+		QuackapiCancellationGuard interrupted(context, abandon);
 		std::unique_lock<std::mutex> guard(call->mutex);
 		while (call->tasks_done < started) {
 			if (context.IsInterrupted()) {
@@ -1916,6 +1963,10 @@ void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 		    state->step = [call, operation, denied](QuackapiHttpFetchResult &receipt) {
 			    if (denied) {
 				    receipt = ExecReceipt(QuackapiExecPolicyDeniedResponse());
+				    return true;
+			    }
+			    if (call->nesting.AtLimit()) {
+				    receipt = ExecReceipt(ExecTooDeepResponse(*call));
 				    return true;
 			    }
 			    if (!operation->Step()) {

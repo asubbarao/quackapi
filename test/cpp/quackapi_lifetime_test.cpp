@@ -11,6 +11,8 @@ int main() {
 		weak_database = database.instance;
 		duckdb::Connection connection(database);
 		for (const auto &sql : {"LOAD quackapi", "CREATE ROUTE lifetime GET '/lifetime' AS SELECT 42 AS answer",
+		                        "SELECT * FROM quackapi_request('GET', '/lifetime')",
+		                        // The second request binds against the remembered handler signature.
 		                        "SELECT * FROM quackapi_request('GET', '/lifetime')"}) {
 			auto result = connection.Query(sql);
 			if (result->HasError()) {

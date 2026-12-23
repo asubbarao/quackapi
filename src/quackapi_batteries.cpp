@@ -13,6 +13,11 @@
 #include "quackapi_state.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace duckdb {
 
@@ -71,6 +76,88 @@ bool ApplyQuackapiServeThreads(ClientContext &context, const string &threads) {
 	}
 	fprintf(stderr, "quackapi: could not SET threads: %s\n", err.c_str());
 	return false;
+}
+
+//! Fit the connection pools of attached Postgres databases to a server.
+//! Stops glibc from handing request-sized memory back to the kernel after every request.
+static void KeepFreedMemory(vector<string> &applied) {
+#ifdef __GLIBC__
+	// WHY: a request body, its copies and the response are each one allocation. Above 128 KB glibc maps
+	// fresh pages for every one and unmaps them on free, and it shrinks the heap whenever 128 KB at its top
+	// is free, so a server pays page faults on every large request for memory it had a moment ago. With the
+	// limits raised, a 1 MB JSON body went from 269 to 492 requests a second and a 1 MB upload from 195 to 419.
+	// The cost is that up to 128 MB of freed memory stays with the process. Process-wide, like the allocator.
+	auto tunables = std::getenv("GLIBC_TUNABLES");
+	if (tunables && (strstr(tunables, "mmap_threshold") || strstr(tunables, "trim_threshold"))) {
+		applied.push_back("malloc thresholds=<GLIBC_TUNABLES> (WHY: set by the operator)");
+		return;
+	}
+	if (mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024) == 1 && mallopt(M_TRIM_THRESHOLD, 128 * 1024 * 1024) == 1 &&
+	    mallopt(M_TOP_PAD, 16 * 1024 * 1024) == 1) {
+		applied.push_back("malloc mmap_threshold=32MB trim_threshold=128MB top_pad=16MB (WHY: large requests "
+		                  "reuse memory without page faults; GLIBC_TUNABLES overrides)");
+	}
+#else
+	(void)applied;
+#endif
+}
+
+static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts, vector<string> &applied) {
+	string err;
+	const auto workers =
+	    opts.worker_threads > 0 ? opts.worker_threads : static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
+
+	// WHY: the pool keeps 1.5 connections per core, sized for a few parallel scans. A server with more concurrent
+	// requests than that opens a new Postgres connection and logs in for most of them, because a connection
+	// returned to a full pool is closed. In the 'force' mode the number only says how many connections to keep,
+	// so raising it never opens one more. In the other modes it is a limit someone chose: leave it.
+	const string too_small =
+	    StringUtil::Format("acquire_mode = 'force' AND max_connections BETWEEN 1 AND %d", workers - 1);
+	// WHY: each request pinged Postgres with this query up to four times. A connection that died while idle shows
+	// at its first statement instead, where the request takes another connection.
+	const string pinged = "health_check_query = 'SELECT 1'";
+
+	// Databases attached after this inherit the settings.
+	auto settings = con.Query("SELECT current_setting('pg_pool_acquire_mode') AS acquire_mode, "
+	                          "current_setting('pg_pool_max_connections') AS max_connections, "
+	                          "current_setting('pg_pool_health_check_query') AS health_check_query");
+	if (settings->HasError() || settings->RowCount() != 1) {
+		return; // The postgres extension is not loaded.
+	}
+	auto current = settings->Fetch();
+	const auto max_connections = current->GetValue(1, 0).GetValue<int64_t>();
+	if (current->GetValue(0, 0).ToString() == "force" && max_connections >= 1 && max_connections < workers) {
+		RunSet(con, StringUtil::Format("SET GLOBAL pg_pool_max_connections = %d", workers), err);
+	}
+	if (current->GetValue(2, 0).ToString() == "SELECT 1") {
+		RunSet(con, "SET GLOBAL pg_pool_health_check_query = ''", err);
+	}
+
+	auto pools = con.Query("SELECT catalog_name, " + too_small + ", " + pinged + " FROM postgres_configure_pool()");
+	if (pools->HasError()) {
+		return;
+	}
+	auto rows = pools->Collection().GetRows();
+	for (idx_t row = 0; row < rows.size(); row++) {
+		auto name = rows.GetValue(0, row).ToString();
+		string changes;
+		if (rows.GetValue(1, row).GetValue<bool>()) {
+			changes += StringUtil::Format(", max_connections := %d", workers);
+		}
+		if (rows.GetValue(2, row).GetValue<bool>()) {
+			changes += ", health_check_query := ''";
+		}
+		if (changes.empty()) {
+			continue;
+		}
+		if (RunSet(con, "FROM postgres_configure_pool(catalog_name := " + Value(name).ToSQLString() + changes + ")",
+		           err)) {
+			applied.push_back("postgres pool " + name + changes +
+			                  " (WHY: keep a connection per worker, without a ping before and after every use)");
+		} else {
+			fprintf(stderr, "quackapi: could not configure the Postgres pool of %s: %s\n", name.c_str(), err.c_str());
+		}
+	}
 }
 
 string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions &opts) {
@@ -133,6 +220,9 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 		applied.push_back("pg_use_ctid_scan=false (WHY: ATTACH point lookups use PG index via "
 		                  "WHERE pushdown, not full ctid range scan)");
 	}
+
+	TunePostgresPools(con, opts, applied);
+	KeepFreedMemory(applied);
 
 	// --- enable_http_metadata_cache ---
 	// WHY: outbound HTTP (httpfs / curl_httpfs companions) reuses ETag /

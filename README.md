@@ -363,7 +363,7 @@ the “PDF service” is a function call in the same address space — not an RP
 
 | Surface | Signature / form | Returns |
 |---------|------------------|---------|
-| `quackapi_serve` | `([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …)` | `listen_url` |
+| `quackapi_serve` | `([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, reuse_port := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, handler_cache := …)` | `listen_url` |
 | `quackapi_wait` | `(port [, timeout_ms], host := …)` — TCP readiness | `ready`, `listen_url` |
 | `quackapi_stop` | `([port])` — omit port to stop all | `status` |
 | `quackapi_telemetry_flush` | `([port])` — drain pending sink rows without stopping | `status` |
@@ -380,6 +380,7 @@ the “PDF service” is a function call in the same address space — not an RP
 | Setting | `SET quackapi_max_response_bytes = N` | default `16777216` uncompressed bytes |
 | Setting | `SET quackapi_max_pending_requests = N` | default `256` |
 | Setting | `SET quackapi_selfdispatch_max_threads = N` | default `256`; past it `quackapi_selfdispatch` rows run on the calling thread; `0` = always |
+| Setting | `SET quackapi_max_nesting_depth = N` | default `32`; how many `quackapi_selfdispatch` and `quackapi_request` calls may nest; a deeper dispatch returns a 422 receipt, a deeper request a 508 response |
 | Setting | `SET quackapi_graphql_allow_all = true\|false` | default `false`; legacy GraphQL open mode |
 
 `access_log` defaults to structured stderr JSON; `false` disables it and a table
@@ -391,11 +392,12 @@ negotiates client q-values with zstd winning ties, skips bodies below 1024 bytes
 and adds `Vary: Accept-Encoding` to responses eligible for compression.
 
 HTTP concurrency is server-wide: by default up to 32 requests are active at
-once (`worker_threads`), and up to 256 accepted connections can wait for a
-worker (`max_pending_requests`). These are configurable server-wide limits,
-not per-route limits; all routes share the same pool. Requests
-that arrive after the pending queue fills are closed at the connection
-admission layer, without a guaranteed HTTP error response. This is separate
+once (`worker_threads`). On Linux and macOS a worker is taken per request, so an
+open connection that is not sending anything costs no worker; on Windows each open
+connection holds one. Up to `worker_threads + max_pending_requests` connections
+(32 + 256) can be open. These are configurable server-wide limits,
+not per-route limits; all routes share the same pool. Connections past the limit
+are closed without a guaranteed HTTP error response. This is separate
 from DuckDB's `threads` setting, which controls query execution.
 
 Access-log headers are opt-in through the `log_headers` allowlist (empty by
@@ -489,6 +491,28 @@ The former quackapi `pg_dsn` option and `quackapi_pg_dsn` setting are retired:
 nonempty values now fail explicitly. Attach the database with the PostgreSQL
 extension and use the attached catalog in route SQL. PostgreSQL-specific SQL can
 also use the extension's `postgres_query` and `postgres_execute` functions.
+
+The fastest Postgres route is a single `postgres_query` call. DuckDB has nothing
+to plan in it, so a repeat request goes straight to Postgres, which also does the
+filtering, ordering and limiting:
+
+```sql
+CREATE ROUTE order_fast GET '/orders-fast/:id' AS
+  SELECT * FROM postgres_query('pg', 'SELECT * FROM orders WHERE id = $1',
+                               params := row($id::BIGINT));
+```
+
+It runs inside `BEGIN … COMMIT` like any other handler. Add
+`use_transaction := false` to let the one statement be its own transaction, which
+saves two round trips. Each request still starts with a clean Postgres session.
+
+`quackapi_serve` keeps one Postgres connection per HTTP worker and turns off the
+pool's `SELECT 1` health check, unless the pool's settings were changed. After
+Postgres drops idle connections, a request takes a new one. The exception is a
+`POST`, `PUT`, `PATCH` or `DELETE` whose SQL uses attached tables: it can fail
+once, because DuckDB may already have run another part of it. Set
+`pg_pool_health_check_query` to any other query, such as `SELECT 2`, to keep the
+check.
 
 ### Table API (read-only scaffold)
 

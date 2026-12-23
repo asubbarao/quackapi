@@ -1,0 +1,446 @@
+#include "quackapi_direct_select.hpp"
+
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/common/identifier.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/execution/execution_context.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/table/table_scan.hpp"
+#include "duckdb/logging/log_type.hpp"
+#include "duckdb/logging/logger.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/query_profiler.hpp"
+#include "duckdb/parallel/thread_context.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/bound_parameter_map.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/planner_extension.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/data_table_info.hpp"
+
+namespace duckdb {
+
+bool QuackapiDirectSelect::IsCandidate(const SQLStatement &statement) {
+	if (statement.type != StatementType::SELECT_STATEMENT) {
+		return false;
+	}
+	auto &query = *statement.Cast<SelectStatement>().node;
+	if (query.type != QueryNodeType::SELECT_NODE || !query.cte_map.map.empty()) {
+		return false;
+	}
+	auto &select = query.Cast<SelectNode>();
+	if (!select.from_table || !select.groups.group_expressions.empty() || !select.groups.grouping_sets.empty() ||
+	    select.having || select.qualify || select.sample) {
+		return false;
+	}
+	if (select.from_table->type == TableReferenceType::EMPTY_FROM) {
+		return !select.where_clause && query.modifiers.empty();
+	}
+	if (select.from_table->type != TableReferenceType::BASE_TABLE || !select.where_clause) {
+		return false;
+	}
+	return query.modifiers.empty() ||
+	       (query.modifiers.size() == 1 && query.modifiers[0]->type == ResultModifierType::LIMIT_MODIFIER);
+}
+
+//! Built-in functions that only turn their arguments into a value, plus the clock and random ones.
+//! Everything else runs through DuckDB: a function may write, call out, or look up the running query,
+//! and its declared stability does not say so. Missing from this list means slower, never wrong.
+static bool IsPureFunction(const BoundScalarFunction &function) {
+	static const identifier_set_t PURE = {
+	    // operators
+	    "+", "-", "*", "/", "//", "%", "||", "~~", "!~~", "~~*", "!~~*",
+	    // text
+	    "concat", "concat_ws", "upper", "lower", "ucase", "lcase", "length", "len", "strlen", "trim", "ltrim", "rtrim",
+	    "replace", "substring", "substr", "left", "right", "reverse", "contains", "starts_with", "prefix", "suffix",
+	    "ends_with", "split_part", "string_split", "str_split", "regexp_matches", "regexp_replace", "regexp_extract",
+	    "md5", "sha256", "format", "printf",
+	    // numbers
+	    "add", "subtract", "multiply", "divide", "mod", "abs", "round", "floor", "ceil", "ceiling", "sqrt", "pow",
+	    "power", "greatest", "least", "random",
+	    // nested values
+	    "struct_pack", "row", "struct_extract", "struct_extract_at", "list_value", "list_pack", "list_extract",
+	    "list_element", "array_extract", "map",
+	    // JSON
+	    "json_object", "json_array", "to_json", "json_quote", "json_extract", "json_extract_string",
+	    // time and identifiers
+	    "now", "current_timestamp", "get_current_timestamp", "transaction_timestamp", "current_date", "today",
+	    "strftime", "date_trunc", "date_part", "epoch", "epoch_ms", "uuid", "gen_random_uuid", "uuidv4", "uuidv7",
+	    "version"};
+	return function.GetCatalogName() == Identifier::SystemCatalog() && PURE.find(function.GetName()) != PURE.end();
+}
+
+static bool IsPureExpression(const Expression &expression) {
+	switch (expression.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF:
+		// Deeper references belong to a query around this one.
+		return expression.Cast<BoundColumnRefExpression>().Depth() == 0;
+	case ExpressionClass::BOUND_CONSTANT:
+	case ExpressionClass::BOUND_PARAMETER:
+	case ExpressionClass::BOUND_CASE:
+	case ExpressionClass::BOUND_CONJUNCTION:
+	case ExpressionClass::BOUND_OPERATOR:
+		break;
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &function = expression.Cast<BoundFunctionExpression>();
+		// Casts and comparisons are bound as functions that no catalog lists.
+		if (!BoundCastExpression::IsCast(expression) && !BoundComparisonExpression::IsComparison(expression) &&
+		    !IsPureFunction(function.Function())) {
+			return false;
+		}
+		break;
+	}
+	default:
+		return false;
+	}
+	bool pure = true;
+	ExpressionIterator::EnumerateChildren(expression,
+	                                      [&](const Expression &child) { pure = pure && IsPureExpression(child); });
+	return pure;
+}
+
+//! Logs and profiles record queries, so a query must exist when any is active. Optimizer extensions
+//! are not asked: they may only change how a plan runs, not what it returns, and what runs here is
+//! constants or one DuckDB index scan. Attaching a Postgres database registers one, to push work into scans. Planner
+//! extensions do run, in TryRun.
+static bool IsObserved(ClientContext &context) {
+	auto &logger = context.GetLogger();
+	return QueryProfiler::Get(context).IsEnabled() || logger.ShouldLog(QueryLogType::NAME, QueryLogType::LEVEL) ||
+	       logger.ShouldLog(MetricsLogType::NAME, MetricsLogType::LEVEL) ||
+	       logger.ShouldLog(PhysicalOperatorLogType::NAME, PhysicalOperatorLogType::LEVEL) ||
+	       logger.ShouldLog(TransactionLogType::NAME, TransactionLogType::LEVEL);
+}
+
+static bool ArePure(const vector<unique_ptr<Expression>> &expressions) {
+	for (auto &expression : expressions) {
+		if (!IsPureExpression(*expression)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+namespace {
+
+//! `SELECT <expressions> FROM <table> WHERE <predicates> [LIMIT <constant>]`, as the binder plans it.
+struct TableLookup {
+	optional_ptr<LogicalProjection> projection;
+	optional_ptr<LogicalFilter> filter;
+	optional_ptr<LogicalGet> get;
+	idx_t limit = NumericLimits<idx_t>::Maximum();
+};
+
+//! An indexed column and the value it has to equal.
+struct IndexedValue {
+	ProjectionIndex column;
+	Value value;
+	bool unique;
+};
+
+} // namespace
+
+//! Matches a plan that reads one ordinary DuckDB table and calls nothing but pure functions.
+static bool MatchLookup(LogicalOperator &plan, TableLookup &lookup) {
+	reference<LogicalOperator> node(plan);
+	if (node.get().type == LogicalOperatorType::LOGICAL_LIMIT) {
+		auto &limit = node.get().Cast<LogicalLimit>();
+		if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
+		    limit.offset_val.Type() != LimitNodeType::UNSET) {
+			return false;
+		}
+		lookup.limit = limit.limit_val.GetConstantValue();
+		node = *node.get().children[0];
+	}
+	if (node.get().type != LogicalOperatorType::LOGICAL_PROJECTION || !ArePure(node.get().expressions)) {
+		return false;
+	}
+	lookup.projection = node.get().Cast<LogicalProjection>();
+	node = *node.get().children[0];
+	if (node.get().type != LogicalOperatorType::LOGICAL_FILTER || node.get().HasProjectionMap() ||
+	    !ArePure(node.get().expressions)) {
+		return false;
+	}
+	lookup.filter = node.get().Cast<LogicalFilter>();
+	node = *node.get().children[0];
+	if (node.get().type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	auto &get = node.get().Cast<LogicalGet>();
+	lookup.get = get;
+	auto table = get.GetTable();
+	if (!table || !table->IsDuckTable() || get.function.GetName() != "seq_scan" || !get.function.init_global ||
+	    !get.function.init_local || !get.function.function || get.table_filters.HasFilters() || get.dynamic_filters ||
+	    get.at_clause || get.extra_info.sample_options || get.ordinality_idx.IsValid() || !get.projection_ids.empty()) {
+		return false;
+	}
+	for (auto &column : get.GetColumnIds()) {
+		if (column.IsVirtualColumn() || column.HasChildren()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! The table column that `expression` is, bare or inside the cast the binder adds to compare it.
+static optional_ptr<const BoundColumnRefExpression> ComparedColumn(const Expression &expression) {
+	reference<const Expression> column(expression);
+	if (BoundCastExpression::IsCast(expression)) {
+		auto &cast = expression.Cast<BoundFunctionExpression>();
+		if (!BoundCastExpression::SourceType(cast).IsIntegral() ||
+		    !BoundCastExpression::TargetType(cast).IsIntegral()) {
+			return nullptr;
+		}
+		column = BoundCastExpression::Child(cast);
+	}
+	if (column.get().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return nullptr;
+	}
+	return column.get().Cast<BoundColumnRefExpression>();
+}
+
+//! The indexed columns that a predicate sets equal to a value, unique ones first. `possible` is cleared
+//! when no predicate compares an indexed column, whatever the values are.
+static vector<IndexedValue> FindIndexedValues(ClientContext &context, const TableLookup &lookup, bool &possible) {
+	vector<IndexedValue> result;
+	possible = false;
+	auto &table = lookup.get->GetTable()->Cast<DuckTableEntry>();
+	auto indexes = table.GetStorage().GetDataTableInfo()->GetIndexes().GetStorageInfo();
+	if (indexes.empty()) {
+		return result;
+	}
+	for (auto &predicate : lookup.filter->expressions) {
+		if (predicate->GetExpressionType() != ExpressionType::COMPARE_EQUAL ||
+		    !BoundComparisonExpression::IsComparison(*predicate)) {
+			continue;
+		}
+		auto &comparison = predicate->Cast<BoundFunctionExpression>();
+		reference<const Expression> other(BoundComparisonExpression::Right(comparison));
+		auto column = ComparedColumn(BoundComparisonExpression::Left(comparison));
+		if (!column) {
+			other = BoundComparisonExpression::Left(comparison);
+			column = ComparedColumn(BoundComparisonExpression::Right(comparison));
+		}
+		if (!column || !other.get().IsFoldable()) {
+			continue;
+		}
+		auto position = column->Binding().column_index;
+		auto physical = table.GetColumn(lookup.get->GetColumnIndex(position).ToLogical()).Physical().index;
+		bool indexed = false;
+		bool unique = false;
+		for (auto &index : indexes) {
+			if (index.column_set.size() == 1 && index.column_set.count(physical)) {
+				indexed = true;
+				unique = unique || index.is_unique || index.is_primary;
+			}
+		}
+		if (!indexed) {
+			continue;
+		}
+		possible = true;
+		auto value = ExpressionExecutor::EvaluateScalar(context, other.get());
+		if (value.IsNull()) {
+			continue;
+		}
+		if (value.type() != column->GetReturnType()) {
+			// The column was widened to compare it. Narrow the value instead, if it survives that.
+			auto narrow = value.DefaultTryCastAs(column->GetReturnType());
+			if (!narrow || narrow->IsNull() || narrow->DefaultCastAs(value.type()) != value) {
+				continue;
+			}
+			value = *narrow;
+		}
+		IndexedValue found {position, std::move(value), unique};
+		result.insert(unique ? result.begin() : result.end(), std::move(found));
+	}
+	return result;
+}
+
+//! Points column references at the scanned chunk, as DuckDB's ColumnBindingResolver does.
+static void ResolveColumns(unique_ptr<Expression> &expression) {
+	ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+	    expression, [](BoundColumnRefExpression &column, unique_ptr<Expression> &target) {
+		    target = make_uniq<BoundReferenceExpression>(column.GetAlias(), column.GetReturnType(),
+		                                                 column.Binding().column_index.GetIndex());
+	    });
+}
+
+//! Runs a lookup through DuckDB's own index scan, or returns null when no index narrows it down enough.
+//! DuckDB then runs the query, with parallel scans and every optimizer rule.
+static unique_ptr<ColumnDataCollection> RunLookup(ClientContext &context, TableLookup &lookup,
+                                                  const vector<LogicalType> &types, bool &applicable) {
+	// More rows than this gain from DuckDB's threads what they lose to its planner.
+	static constexpr idx_t MAX_SCANNED_ROWS = 4 * STANDARD_VECTOR_SIZE;
+
+	auto &get = *lookup.get;
+	auto &predicates = lookup.filter->expressions;
+	LogicalFilter::SplitPredicates(predicates);
+	auto values = FindIndexedValues(context, lookup, applicable);
+	if (values.empty()) {
+		return nullptr;
+	}
+
+	auto &columns = get.GetColumnIds();
+	const vector<idx_t> all_columns;
+	auto &bind_data = get.bind_data->Cast<TableScanBindData>();
+	TableFilterSet filters;
+	unique_ptr<GlobalTableFunctionState> global_state;
+	for (auto &candidate : values) {
+		// DuckDB probes an index only when the scan has a single filter. The others are applied below.
+		filters.ClearFilters();
+		filters.PushFilter(candidate.column,
+		                   ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, candidate.value));
+		TableFunctionInitInput input(&bind_data, columns, all_columns, &filters);
+		global_state = get.function.init_global(context, input);
+		if (bind_data.is_index_scan) {
+			break;
+		}
+		global_state.reset();
+	}
+	if (!global_state) {
+		return nullptr;
+	}
+	ThreadContext thread(context);
+	ExecutionContext execution(context, thread, nullptr);
+	TableFunctionInitInput input(&bind_data, columns, all_columns, &filters);
+	auto local_state = get.function.init_local(execution, input, global_state.get());
+
+	auto &projections = lookup.projection->expressions;
+	for (auto &projection : projections) {
+		ResolveColumns(projection);
+	}
+	auto predicate = std::move(predicates[0]);
+	for (idx_t i = 1; i < predicates.size(); i++) {
+		predicate = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(predicate),
+		                                                  std::move(predicates[i]));
+	}
+	ResolveColumns(predicate);
+
+	vector<LogicalType> scan_types;
+	for (auto &column : columns) {
+		scan_types.push_back(get.GetColumnType(column));
+	}
+	DataChunk scanned;
+	scanned.Initialize(context, scan_types);
+	DataChunk projected;
+	projected.Initialize(context, types);
+	ExpressionExecutor filter(context, *predicate);
+	ExpressionExecutor project(context, projections);
+	SelectionVector selected(STANDARD_VECTOR_SIZE);
+	auto rows = make_uniq<ColumnDataCollection>(context, types);
+	idx_t scanned_rows = 0;
+	while (rows->Count() < lookup.limit) {
+		context.InterruptCheck();
+		scanned.Reset();
+		TableFunctionInput scan(&bind_data, local_state.get(), global_state.get());
+		get.function.function(context, scan, scanned);
+		if (scanned.size() == 0) {
+			break;
+		}
+		scanned_rows += scanned.size();
+		if (scanned_rows > MAX_SCANNED_ROWS) {
+			return nullptr;
+		}
+		auto count = filter.SelectExpression(scanned, selected);
+		count = MinValue<idx_t>(count, lookup.limit - rows->Count());
+		if (count == 0) {
+			continue;
+		}
+		scanned.Slice(selected, count);
+		projected.Reset();
+		project.Execute(scanned, projected);
+		rows->Append(projected);
+	}
+	return rows;
+}
+
+unique_ptr<QueryResult> QuackapiDirectSelect::TryRun(Connection &con, const SQLStatement &statement,
+                                                     const identifier_map_t<BoundParameterData> &parameters,
+                                                     bool &applicable) {
+	for (auto &parameter : statement.named_param_map) {
+		if (parameters.find(parameter.first) == parameters.end()) {
+			return nullptr;
+		}
+	}
+	auto &context = *con.context;
+	unique_ptr<QueryResult> result;
+	try {
+		context.RunFunctionInTransaction([&]() {
+			if (IsObserved(context)) {
+				return;
+			}
+			// Planner::CreatePlan would build a whole Optimizer to bind one statement.
+			identifier_map_t<BoundParameterData> values;
+			for (auto &parameter : parameters) {
+				values.emplace(parameter.first, BoundParameterData(parameter.second));
+			}
+			BoundParameterMap bound_parameters(values);
+			auto binder = Binder::CreateBinder(context);
+			binder->SetParameters(bound_parameters);
+			auto copy = statement.Copy();
+			auto bound = binder->Bind(*copy);
+			if (bound_parameters.rebind) {
+				return;
+			}
+			for (auto &extension : PlannerExtension::Iterate(context)) {
+				if (extension.post_bind_function) {
+					PlannerExtensionInput input {context, *binder, extension.planner_info.get()};
+					extension.post_bind_function(input, bound);
+				}
+			}
+			auto &properties = binder->GetStatementProperties();
+			auto &plan = *bound.plan;
+			if (!properties.modified_databases.empty()) {
+				applicable = false;
+				return;
+			}
+			unique_ptr<ColumnDataCollection> rows;
+			TableLookup lookup;
+			if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION && plan.children.size() == 1 &&
+			    plan.children[0]->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN && ArePure(plan.expressions)) {
+				DataChunk row;
+				row.Initialize(context, bound.types, 1);
+				ExpressionExecutor executor(context, plan.expressions);
+				executor.Execute(row);
+				rows = make_uniq<ColumnDataCollection>(context, bound.types);
+				rows->Append(row);
+			} else if (MatchLookup(plan, lookup)) {
+				rows = RunLookup(context, lookup, bound.types, applicable);
+			} else {
+				applicable = false;
+			}
+			if (!rows) {
+				return;
+			}
+			context.InterruptCheck();
+			result = make_uniq<QueryResult>(StatementType::SELECT_STATEMENT, properties, std::move(bound.names),
+			                                std::move(rows), context.GetClientProperties());
+		});
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERRUPT) {
+			return make_uniq<QueryResult>(std::move(error));
+		}
+		// DuckDB reports every other failure itself, so its messages and error types stay the same.
+		return nullptr;
+	}
+	return result;
+}
+
+} // namespace duckdb
