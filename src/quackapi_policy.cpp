@@ -3,6 +3,10 @@
 #include <algorithm>
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/common/exception.hpp"
@@ -16,10 +20,22 @@
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
+#include "duckdb/parser/parsed_data/copy_info.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/merge_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/statement/copy_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/merge_into_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/list.hpp"
+#include "duckdb/planner/binder.hpp"
 
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
@@ -617,6 +633,35 @@ unique_ptr<FunctionData> ApplyPolicyBind(ClientContext &, TableFunctionBindInput
 	return std::move(bind_data);
 }
 
+//! The catalog entry a name refers to, found the way DuckDB's binder finds it. "a.b" can be database.table or
+//! schema.table, so splitting the name here instead would miss one of them. Null when nothing has that name.
+optional_ptr<CatalogEntry> LookupAsBinder(ClientContext &context, CatalogType type, const QualifiedName &name) {
+	CatalogEntryRetriever retriever(context);
+	return retriever.GetEntry(EntryLookupInfo(type, Binder::BindTableName(retriever, name)),
+	                          OnEntryNotFound::RETURN_NULL);
+}
+
+//! One spelling per table for a policy binding, so that two names for a table cannot carry two policies and a name
+//! that depends on USE keeps meaning the same table. Handlers run on fresh connections, so a table those find by its
+//! bare name keeps the bare name. A table that does not exist keeps the name as written.
+string PolicyTableName(ClientContext &context, const string &table_name) {
+	QualifiedName name;
+	string error;
+	if (!QualifiedName::TryParse(table_name, name, error)) {
+		return table_name;
+	}
+	auto entry = LookupAsBinder(context, CatalogType::TABLE_ENTRY, name);
+	if (!entry) {
+		return table_name;
+	}
+	auto &schema = entry->ParentSchema();
+	auto full_name = schema.GetQualifiedName(entry->name);
+	Connection fresh(*context.db);
+	const bool in_default = full_name.Path().size() == 3 && schema.name == "main" &&
+	                        full_name.Catalog() == DatabaseManager::GetDefaultDatabase(*fresh.context);
+	return in_default ? QualifiedName(entry->name).ToString() : full_name.ToString();
+}
+
 void ApplyPolicyExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &bind_data = data_p.bind_data->CastNoConst<ApplyPolicyBindData>();
 	if (bind_data.finished) {
@@ -626,6 +671,9 @@ void ApplyPolicyExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	string message;
 	const auto &cols = bind_data.arg_columns;
 	const auto &types = bind_data.arg_types;
+	if (!bind_data.table_name.empty()) {
+		bind_data.table_name = PolicyTableName(context, bind_data.table_name);
+	}
 
 	if (bind_data.action == "CREATE_ROW") {
 		QuackapiRowAccessPolicy p;
@@ -854,14 +902,9 @@ void PoliciesExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output
 // Enforcement rewrite
 //===--------------------------------------------------------------------===//
 
-//! Parsed identity of a catalog relation. Policy DDL historically stores a
-//! string name, so turn that name into the same AST representation used for a
-//! route before comparing it to a route reference.
-struct PolicyTableIdentity {
-	string catalog;
-	string schema;
-	string table;
-};
+//! Full name of a catalog relation: database, schema path, name. It comes from the catalog entry, never from how a
+//! handler or a policy spelled the name.
+using PolicyTableIdentity = QualifiedName;
 
 string QuoteCatalogIdentifier(const string &ident) {
 	string out = "\"";
@@ -879,32 +922,12 @@ bool SameCatalogIdentifier(const string &left, const string &right) {
 	return StringUtil::Lower(left) == StringUtil::Lower(right);
 }
 
-PolicyTableIdentity IdentityFromName(const QualifiedName &name, const string &default_catalog) {
-	PolicyTableIdentity identity;
-	identity.catalog = name.Catalog().empty() ? default_catalog : name.Catalog().GetIdentifierName();
-	identity.schema = name.Schema().empty() ? "main" : name.Schema().GetIdentifierName();
-	identity.table = name.Name().GetIdentifierName();
-	return identity;
-}
-
-bool ParsePolicyTableIdentity(const string &table_name, const string &default_catalog, PolicyTableIdentity &identity) {
-	QualifiedName name;
-	string error;
-	if (!QualifiedName::TryParse(table_name, name, error)) {
-		return false;
-	}
-	identity = IdentityFromName(name, default_catalog);
-	return !identity.table.empty();
-}
-
-bool SamePolicyTableIdentity(const PolicyTableIdentity &left, const PolicyTableIdentity &right) {
-	return SameCatalogIdentifier(left.catalog, right.catalog) && SameCatalogIdentifier(left.schema, right.schema) &&
-	       SameCatalogIdentifier(left.table, right.table);
-}
-
 string QuotePolicyTableIdentity(const PolicyTableIdentity &identity) {
-	return QuoteCatalogIdentifier(identity.catalog) + "." + QuoteCatalogIdentifier(identity.schema) + "." +
-	       QuoteCatalogIdentifier(identity.table);
+	string result;
+	for (auto &part : identity.Path()) {
+		result += (result.empty() ? "" : ".") + QuoteCatalogIdentifier(part.GetIdentifierName());
+	}
+	return result;
 }
 
 //! Replace a policy signature argument without touching SQL string literals.
@@ -989,12 +1012,14 @@ struct PolicyRewriteContext {
 	const vector<QuackapiRowAccessBinding> &rap_bindings;
 	const vector<QuackapiMaskingBinding> &mask_bindings;
 	bool authenticated;
-	string default_catalog;
 	bool deny_unauthenticated = false;
+	//! A protected table was replaced, so the handler's own text must not run
+	bool rewritten = false;
 	string error;
-	unordered_map<string, bool> view_cache;
 	unordered_map<string, bool> macro_cache;
 	vector<string> cte_names;
+	//! Tables whose triggers are being inspected
+	vector<PolicyTableIdentity> trigger_tables;
 	unordered_map<string, PolicyTableIdentity> binding_identities;
 
 	const PolicyTableIdentity *BindingIdentity(const string &table_name) {
@@ -1002,19 +1027,26 @@ struct PolicyRewriteContext {
 		if (found != binding_identities.end()) {
 			return &found->second;
 		}
-		PolicyTableIdentity identity;
-		if (!ParsePolicyTableIdentity(table_name, default_catalog, identity)) {
+		QualifiedName name;
+		string parse_error;
+		if (!QualifiedName::TryParse(table_name, name, parse_error)) {
 			Reject("policy binding has an invalid catalog identity");
 			return nullptr;
 		}
-		return &binding_identities.emplace(table_name, std::move(identity)).first->second;
+		auto entry = LookupAsBinder(*con.context, CatalogType::TABLE_ENTRY, name);
+		// A binding whose table is gone matches nothing.
+		return &binding_identities.emplace(table_name, entry ? IdentityOf(*entry) : PolicyTableIdentity())
+		            .first->second;
+	}
+
+	static PolicyTableIdentity IdentityOf(CatalogEntry &entry) {
+		return entry.ParentSchema().GetQualifiedName(entry.name);
 	}
 
 	PolicyRewriteContext(DatabaseInstance &db_p, const vector<QuackapiRowAccessBinding> &rap_bindings_p,
 	                     const vector<QuackapiMaskingBinding> &mask_bindings_p, bool authenticated_p)
 	    : db(db_p), con(db_p), rap_bindings(rap_bindings_p), mask_bindings(mask_bindings_p),
-	      authenticated(authenticated_p),
-	      default_catalog(DatabaseManager::GetDefaultDatabase(*con.context).GetIdentifierName()) {
+	      authenticated(authenticated_p) {
 	}
 
 	void Reject(const string &reason) {
@@ -1026,29 +1058,6 @@ struct PolicyRewriteContext {
 		}
 	}
 };
-
-bool IsCatalogView(PolicyRewriteContext &ctx, const PolicyTableIdentity &identity, bool &is_view) {
-	auto key = StringUtil::Lower(identity.catalog) + "\x1f" + StringUtil::Lower(identity.schema) + "\x1f" +
-	           StringUtil::Lower(identity.table);
-	auto cached = ctx.view_cache.find(key);
-	if (cached != ctx.view_cache.end()) {
-		is_view = cached->second;
-		return true;
-	}
-	try {
-		auto entry =
-		    Catalog::GetEntry(*ctx.con.context,
-		                      EntryLookupInfo(CatalogType::TABLE_ENTRY,
-		                                      QualifiedName(Identifier(identity.catalog), Identifier(identity.schema),
-		                                                    Identifier(identity.table))),
-		                      OnEntryNotFound::RETURN_NULL);
-		is_view = entry && entry->type == CatalogType::VIEW_ENTRY;
-	} catch (...) {
-		return false;
-	}
-	ctx.view_cache.emplace(std::move(key), is_view);
-	return true;
-}
 
 bool ParseSecureSubquery(const string &sql, unique_ptr<SelectStatement> &out) {
 	try {
@@ -1067,6 +1076,23 @@ bool ParseSecureSubquery(const string &sql, unique_ptr<SelectStatement> &out) {
 bool RewritePolicyQueryNode(QueryNode &node, PolicyRewriteContext &ctx);
 bool RewritePolicySelect(SelectStatement &statement, PolicyRewriteContext &ctx);
 
+//! True when calling `name` runs a macro, whose body is not inspected. DuckDB looks a name like "x.f" up as written
+//! first and then reads x.f() as f(x), so the bare name counts too.
+bool CallsMacro(const QualifiedName &name, PolicyRewriteContext &ctx) {
+	auto key = name.ToString();
+	auto cached = ctx.macro_cache.find(key);
+	if (cached != ctx.macro_cache.end()) {
+		return cached->second;
+	}
+	auto is_macro = [&](const QualifiedName &candidate) {
+		auto entry = LookupAsBinder(*ctx.con.context, CatalogType::SCALAR_FUNCTION_ENTRY, candidate);
+		return entry && entry->type == CatalogType::MACRO_ENTRY;
+	};
+	const bool result = is_macro(name) || (name.Path().size() > 1 && is_macro(QualifiedName(name.Name())));
+	ctx.macro_cache.emplace(std::move(key), result);
+	return result;
+}
+
 //! Policy-bearing relations can occur in scalar/EXISTS/IN subqueries inside a
 //! SELECT list, predicate, join condition, or modifier — not only in FROM.
 //! Walk parsed expressions recursively so those reads receive the same AST
@@ -1076,29 +1102,18 @@ bool RewritePolicyExpression(ParsedExpression &expression, PolicyRewriteContext 
 		return false;
 	}
 	try {
-		if (expression.GetExpressionClass() == ExpressionClass::FUNCTION) {
-			auto &function = expression.Cast<FunctionExpression>();
-			auto name = function.GetQualifiedName().ToString();
-			auto cached = ctx.macro_cache.find(name);
-			bool is_macro;
-			if (cached == ctx.macro_cache.end()) {
-				auto entry = Catalog::GetEntry(
-				    *ctx.con.context, EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, function.GetQualifiedName()),
-				    OnEntryNotFound::RETURN_NULL);
-				is_macro = entry && entry->type == CatalogType::MACRO_ENTRY;
-				ctx.macro_cache.emplace(name, is_macro);
-			} else {
-				is_macro = cached->second;
-			}
-			if (is_macro) {
-				ctx.Reject("policy enforcement rejects scalar macro dependencies");
-				return false;
-			}
+		const auto expression_class = expression.GetExpressionClass();
+		if ((expression_class == ExpressionClass::FUNCTION &&
+		     CallsMacro(expression.Cast<FunctionExpression>().GetQualifiedName(), ctx)) ||
+		    (expression_class == ExpressionClass::WINDOW &&
+		     CallsMacro(expression.Cast<WindowExpression>().GetQualifiedName(), ctx))) {
+			ctx.Reject("policy enforcement rejects scalar macro dependencies");
+			return false;
 		}
 		if (expression.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			auto &subquery = expression.Cast<SubqueryExpression>();
 			if (!subquery.Subquery() || !RewritePolicySelect(*subquery.SubqueryMutable(), ctx)) {
-				if (ctx.error.empty()) {
+				if (ctx.error.empty() && !ctx.deny_unauthenticated) {
 					ctx.Reject("policy enforcement could not inspect a nested subquery");
 				}
 				return false;
@@ -1140,6 +1155,16 @@ bool RewritePolicySelect(SelectStatement &statement, PolicyRewriteContext &ctx) 
 	return RewritePolicyQueryNode(*statement.node, ctx);
 }
 
+//! Built-in table functions that turn their arguments into rows and read nothing else. Any other table function may
+//! run SQL or read a table by name.
+bool ReadsOnlyItsArguments(const QualifiedName &name, PolicyRewriteContext &ctx) {
+	static const vector<string> functions = {"unnest", "range", "generate_series", "json_each", "json_tree"};
+	auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_FUNCTION_ENTRY, name);
+	return entry && entry->type == CatalogType::TABLE_FUNCTION_ENTRY && entry->ParentCatalog().IsSystemCatalog() &&
+	       std::any_of(functions.begin(), functions.end(),
+	                   [&](const string &function) { return entry->name == function; });
+}
+
 bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx) {
 	if (!ref || !ctx.error.empty()) {
 		return false;
@@ -1155,18 +1180,18 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 				}
 			}
 		}
-		auto identity = IdentityFromName(base.GetQualifiedName(), ctx.default_catalog);
-		bool is_view = false;
-		if (!IsCatalogView(ctx, identity, is_view)) {
-			ctx.Reject("policy enforcement could not resolve catalog object identity");
-			return false;
+		auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_ENTRY, name);
+		if (!entry) {
+			// No table or view: a file scan, or an error when the handler is planned.
+			return true;
 		}
-		if (is_view) {
+		if (entry->type != CatalogType::TABLE_ENTRY) {
 			// A view can hide a protected relation. Do not infer dependencies from
 			// view SQL text: reject the indirect source until it has a bound rewrite.
 			ctx.Reject("policy enforcement rejects indirect view reads");
 			return false;
 		}
+		const auto identity = PolicyRewriteContext::IdentityOf(*entry);
 
 		const QuackapiRowAccessBinding *rap_binding = nullptr;
 		const QuackapiMaskingBinding *first_mask = nullptr;
@@ -1175,7 +1200,7 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 			if (!bound) {
 				return false;
 			}
-			if (SamePolicyTableIdentity(identity, *bound)) {
+			if (identity == *bound) {
 				rap_binding = &binding;
 				break;
 			}
@@ -1185,7 +1210,7 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 			if (!bound) {
 				return false;
 			}
-			if (SamePolicyTableIdentity(identity, *bound)) {
+			if (identity == *bound) {
 				first_mask = &binding;
 				break;
 			}
@@ -1218,7 +1243,7 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 			if (!bound) {
 				return false;
 			}
-			if (!SamePolicyTableIdentity(identity, *bound)) {
+			if (identity != *bound) {
 				continue;
 			}
 			QuackapiMaskingPolicy mask;
@@ -1241,6 +1266,7 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 		ref->CopyProperties(*replacement);
 		replacement->alias = alias;
 		ref = std::move(replacement);
+		ctx.rewritten = true;
 		return true;
 	}
 	case TableReferenceType::SUBQUERY:
@@ -1262,11 +1288,34 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 				return false;
 			}
 		}
+		for (auto &column : pivot.pivots) {
+			if (column.subquery) {
+				ctx.Reject("policy enforcement rejects a PIVOT over the values of a subquery");
+				return false;
+			}
+			for (auto &expression : column.pivot_expressions) {
+				if (expression && !RewritePolicyExpression(*expression, ctx)) {
+					return false;
+				}
+			}
+			for (auto &value : column.entries) {
+				if (value.expr && !RewritePolicyExpression(*value.expr, ctx)) {
+					return false;
+				}
+			}
+		}
 		return true;
 	}
-	case TableReferenceType::TABLE_FUNCTION:
-		ctx.Reject("policy enforcement rejects table functions and table macros");
-		return false;
+	case TableReferenceType::TABLE_FUNCTION: {
+		auto &table_function = ref->Cast<TableFunctionRef>();
+		if (table_function.subquery || !table_function.function ||
+		    table_function.function->GetExpressionClass() != ExpressionClass::FUNCTION ||
+		    !ReadsOnlyItsArguments(table_function.function->Cast<FunctionExpression>().GetQualifiedName(), ctx)) {
+			ctx.Reject("policy enforcement rejects table functions and table macros");
+			return false;
+		}
+		return RewritePolicyExpression(*table_function.function, ctx);
+	}
 	case TableReferenceType::CTE:
 	case TableReferenceType::EMPTY_FROM:
 		return true;
@@ -1287,6 +1336,200 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 	}
 }
 
+bool IsProtected(const PolicyTableIdentity &identity, PolicyRewriteContext &ctx) {
+	auto is_bound = [&](const string &table_name) {
+		auto bound = ctx.BindingIdentity(table_name);
+		return bound && identity == *bound;
+	};
+	return std::any_of(ctx.rap_bindings.begin(), ctx.rap_bindings.end(),
+	                   [&](const QuackapiRowAccessBinding &binding) { return is_bound(binding.table_name); }) ||
+	       std::any_of(ctx.mask_bindings.begin(), ctx.mask_bindings.end(),
+	                   [&](const QuackapiMaskingBinding &binding) { return is_bound(binding.table_name); });
+}
+
+//! A trigger runs with the write that fires it, and its body cannot be rewritten from here, so a body that reaches a
+//! protected table refuses the write.
+bool CheckTriggers(TableCatalogEntry &table, const vector<TriggerEventType> &events, PolicyRewriteContext &ctx) {
+	const auto identity = PolicyRewriteContext::IdentityOf(table);
+	if (std::find(ctx.trigger_tables.begin(), ctx.trigger_tables.end(), identity) != ctx.trigger_tables.end()) {
+		return true;
+	}
+	vector<reference<const TriggerCatalogEntry>> triggers;
+	table.ScanTriggers(table.ParentCatalog().GetCatalogTransaction(*ctx.con.context), [&](CatalogEntry &entry) {
+		auto &trigger = entry.Cast<TriggerCatalogEntry>();
+		if (std::find(events.begin(), events.end(), trigger.event_type) != events.end()) {
+			triggers.push_back(trigger);
+		}
+	});
+	ctx.trigger_tables.push_back(identity);
+	// The common table expressions of the write are not in scope in the body.
+	auto outer_ctes = std::move(ctx.cte_names);
+	const bool outer_rewritten = ctx.rewritten;
+	for (auto &entry : triggers) {
+		auto &trigger = entry.get();
+		ctx.cte_names.clear();
+		for (auto &transition : {trigger.referencing_new_table, trigger.referencing_old_table}) {
+			if (!transition.empty()) {
+				ctx.cte_names.push_back(transition.GetIdentifierName());
+			}
+		}
+		ctx.rewritten = false;
+		auto action = trigger.trigger_action->Copy();
+		if (!RewritePolicyQueryNode(*action, ctx) || ctx.rewritten) {
+			ctx.Reject("policy enforcement rejects a write that fires a trigger on a protected table");
+			break;
+		}
+	}
+	ctx.cte_names = std::move(outer_ctes);
+	ctx.rewritten = outer_rewritten;
+	ctx.trigger_tables.pop_back();
+	return ctx.error.empty() && !ctx.deny_unauthenticated;
+}
+
+//! A write goes through only when its target is a table without a policy.
+bool CheckWriteTarget(const QualifiedName &name, const vector<TriggerEventType> &events, PolicyRewriteContext &ctx) {
+	auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_ENTRY, name);
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+		ctx.Reject("policy enforcement could not resolve the table a statement writes to");
+		return false;
+	}
+	if (IsProtected(PolicyRewriteContext::IdentityOf(*entry), ctx)) {
+		ctx.Reject("policy enforcement rejects a write to a protected table");
+		return false;
+	}
+	return ctx.error.empty() && CheckTriggers(entry->Cast<TableCatalogEntry>(), events, ctx);
+}
+
+bool CheckWriteTarget(const unique_ptr<TableRef> &target, const vector<TriggerEventType> &events,
+                      PolicyRewriteContext &ctx) {
+	if (!target || target->type != TableReferenceType::BASE_TABLE) {
+		ctx.Reject("policy enforcement could not resolve the table a statement writes to");
+		return false;
+	}
+	return CheckWriteTarget(target->Cast<BaseTableRef>().GetQualifiedName(), events, ctx);
+}
+
+bool RewritePolicyExpressions(vector<unique_ptr<ParsedExpression>> &expressions, PolicyRewriteContext &ctx) {
+	return std::all_of(expressions.begin(), expressions.end(), [&](unique_ptr<ParsedExpression> &expression) {
+		return !expression || RewritePolicyExpression(*expression, ctx);
+	});
+}
+
+bool RewritePolicySet(const unique_ptr<UpdateSetInfo> &set_info, PolicyRewriteContext &ctx) {
+	return !set_info || (RewritePolicyExpressions(set_info->expressions, ctx) &&
+	                     (!set_info->condition || RewritePolicyExpression(*set_info->condition, ctx)));
+}
+
+bool RewritePolicyInsert(InsertQueryNode &insert, PolicyRewriteContext &ctx) {
+	vector<TriggerEventType> events = {TriggerEventType::INSERT_EVENT};
+	if (insert.on_conflict_info) {
+		events.push_back(TriggerEventType::UPDATE_EVENT);
+	}
+	if (!CheckWriteTarget(insert.qualified_name, events, ctx) ||
+	    (insert.select_statement && !RewritePolicySelect(*insert.select_statement, ctx))) {
+		return false;
+	}
+	if (insert.on_conflict_info) {
+		auto &conflict = *insert.on_conflict_info;
+		if (!RewritePolicySet(conflict.set_info, ctx) ||
+		    (conflict.condition && !RewritePolicyExpression(*conflict.condition, ctx))) {
+			return false;
+		}
+	}
+	return RewritePolicyExpressions(insert.returning_list, ctx);
+}
+
+bool RewritePolicyUpdate(UpdateQueryNode &update, PolicyRewriteContext &ctx) {
+	return CheckWriteTarget(update.table, {TriggerEventType::UPDATE_EVENT}, ctx) &&
+	       (!update.from_table || RewritePolicyTableRef(update.from_table, ctx)) &&
+	       RewritePolicySet(update.set_info, ctx) && RewritePolicyExpressions(update.returning_list, ctx);
+}
+
+bool RewritePolicyDelete(DeleteQueryNode &del, PolicyRewriteContext &ctx) {
+	if (!CheckWriteTarget(del.table, {TriggerEventType::DELETE_EVENT}, ctx)) {
+		return false;
+	}
+	for (auto &source : del.using_clauses) {
+		if (!RewritePolicyTableRef(source, ctx)) {
+			return false;
+		}
+	}
+	return (!del.condition || RewritePolicyExpression(*del.condition, ctx)) &&
+	       RewritePolicyExpressions(del.returning_list, ctx);
+}
+
+bool RewritePolicyMerge(MergeQueryNode &merge, PolicyRewriteContext &ctx) {
+	if (!CheckWriteTarget(
+	        merge.target,
+	        {TriggerEventType::INSERT_EVENT, TriggerEventType::UPDATE_EVENT, TriggerEventType::DELETE_EVENT}, ctx) ||
+	    !RewritePolicyTableRef(merge.source, ctx) ||
+	    (merge.join_condition && !RewritePolicyExpression(*merge.join_condition, ctx))) {
+		return false;
+	}
+	for (auto &entry : merge.actions) {
+		for (auto &action : entry.second) {
+			if ((action->condition && !RewritePolicyExpression(*action->condition, ctx)) ||
+			    !RewritePolicySet(action->update_info, ctx) || !RewritePolicyExpressions(action->expressions, ctx)) {
+				return false;
+			}
+		}
+	}
+	return RewritePolicyExpressions(merge.returning_list, ctx);
+}
+
+bool RewritePolicyCopy(CopyInfo &copy, PolicyRewriteContext &ctx) {
+	if (copy.select_statement) {
+		if (!RewritePolicyQueryNode(*copy.select_statement, ctx)) {
+			return false;
+		}
+	} else {
+		// COPY names its table outside any query, in both directions, so there is no place to put a row filter.
+		const auto events =
+		    copy.is_from ? vector<TriggerEventType> {TriggerEventType::INSERT_EVENT} : vector<TriggerEventType>();
+		if (!CheckWriteTarget(copy.GetQualifiedName(), events, ctx)) {
+			return false;
+		}
+	}
+	for (auto &option : copy.parsed_options) {
+		if (option.second && !RewritePolicyExpression(*option.second, ctx)) {
+			return false;
+		}
+	}
+	return !copy.file_path_expression || RewritePolicyExpression(*copy.file_path_expression, ctx);
+}
+
+bool RewritePolicyStatement(SQLStatement &statement, PolicyRewriteContext &ctx) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+		return RewritePolicySelect(statement.Cast<SelectStatement>(), ctx);
+	case StatementType::INSERT_STATEMENT:
+		return RewritePolicyQueryNode(*statement.Cast<InsertStatement>().node, ctx);
+	case StatementType::UPDATE_STATEMENT:
+		return RewritePolicyQueryNode(*statement.Cast<UpdateStatement>().node, ctx);
+	case StatementType::DELETE_STATEMENT:
+		return RewritePolicyQueryNode(*statement.Cast<DeleteStatement>().node, ctx);
+	case StatementType::MERGE_INTO_STATEMENT:
+		return RewritePolicyQueryNode(*statement.Cast<MergeIntoStatement>().node, ctx);
+	case StatementType::COPY_STATEMENT:
+		return RewritePolicyCopy(*statement.Cast<CopyStatement>().info, ctx);
+	default:
+		ctx.Reject("policy enforcement cannot inspect this kind of statement");
+		return false;
+	}
+}
+
+//! A rewritten write runs from its printed text, so that text has to mean what was inspected.
+bool PrintsFaithfully(const SQLStatement &statement, const string &sql) {
+	try {
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery(sql);
+		return parser.statements.size() == 1 && parser.statements[0]->type == statement.type &&
+		       parser.statements[0]->ToString() == sql;
+	} catch (...) {
+		return false;
+	}
+}
+
 bool RewritePolicyQueryNode(QueryNode &node, PolicyRewriteContext &ctx) {
 	struct CteScope {
 		vector<string> &names;
@@ -1297,7 +1540,13 @@ bool RewritePolicyQueryNode(QueryNode &node, PolicyRewriteContext &ctx) {
 	} scope {ctx.cte_names, ctx.cte_names.size()};
 	for (auto &entry : node.cte_map.map) {
 		if (!entry.second || !entry.second->query_node || !RewritePolicyQueryNode(*entry.second->query_node, ctx)) {
-			ctx.Reject("policy enforcement could not inspect a common table expression");
+			if (!ctx.deny_unauthenticated) {
+				ctx.Reject("policy enforcement could not inspect a common table expression");
+			}
+			return false;
+		}
+		if (!RewritePolicyExpressions(entry.second->key_targets, ctx) ||
+		    !RewritePolicyExpressions(entry.second->payload_aggregates, ctx)) {
 			return false;
 		}
 		// DuckDB binds a non-recursive definition with only preceding CTEs
@@ -1336,14 +1585,22 @@ bool RewritePolicyQueryNode(QueryNode &node, PolicyRewriteContext &ctx) {
 		}
 		return RewritePolicyModifiers(node, ctx);
 	}
+	case QueryNodeType::INSERT_QUERY_NODE:
+		return RewritePolicyInsert(node.Cast<InsertQueryNode>(), ctx) && RewritePolicyModifiers(node, ctx);
+	case QueryNodeType::UPDATE_QUERY_NODE:
+		return RewritePolicyUpdate(node.Cast<UpdateQueryNode>(), ctx) && RewritePolicyModifiers(node, ctx);
+	case QueryNodeType::DELETE_QUERY_NODE:
+		return RewritePolicyDelete(node.Cast<DeleteQueryNode>(), ctx) && RewritePolicyModifiers(node, ctx);
+	case QueryNodeType::MERGE_QUERY_NODE:
+		return RewritePolicyMerge(node.Cast<MergeQueryNode>(), ctx) && RewritePolicyModifiers(node, ctx);
 	default:
 		ctx.Reject("policy enforcement rejects an unsupported query form");
 		return false;
 	}
 }
 
-//! Parse and rewrite every supported SELECT shape. Callers receive an explicit
-//! error when a protected relation cannot be inspected safely.
+//! Parse a handler and put policies into every protected table it reads. A handler that touches none keeps its own
+//! text. Callers receive an explicit error when a statement cannot be inspected or writes to a protected table.
 bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_sql, bool authenticated,
                                    bool &deny_unauthenticated, string &policy_error, string &rewritten_sql) {
 	deny_unauthenticated = false;
@@ -1359,13 +1616,19 @@ bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_s
 	try {
 		auto parser = Parser::GetBuiltinParser();
 		parser.ParseQuery(handler_sql);
-		if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
-			ctx.Reject("policy enforcement supports one SELECT statement per handler");
+		if (parser.statements.size() != 1) {
+			ctx.Reject("policy enforcement supports one statement per handler");
 		} else {
-			auto &select = parser.statements[0]->Cast<SelectStatement>();
-			ctx.con.context->RunFunctionInTransaction([&]() { RewritePolicySelect(select, ctx); });
-			if (ctx.error.empty() && !ctx.deny_unauthenticated) {
-				rewritten_sql = select.ToString();
+			auto &statement = *parser.statements[0];
+			ctx.con.context->RunFunctionInTransaction([&]() {
+				if (!RewritePolicyStatement(statement, ctx) && ctx.error.empty() && !ctx.deny_unauthenticated) {
+					ctx.Reject("policy enforcement could not inspect the statement");
+				}
+			});
+			rewritten_sql = ctx.rewritten ? statement.ToString() : handler_sql;
+			if (ctx.rewritten && statement.type != StatementType::SELECT_STATEMENT &&
+			    !PrintsFaithfully(statement, rewritten_sql)) {
+				ctx.Reject("policy enforcement could not print the rewritten statement");
 			}
 		}
 	} catch (...) {
@@ -1379,6 +1642,9 @@ bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_s
 	if (policy_error.empty() && !deny_unauthenticated) {
 		return true;
 	}
+	// The client only learns that a policy refused the request; the reason is for whoever wrote the handler.
+	fprintf(stderr, "quackapi: policy refused a handler: %s: %s\n",
+	        policy_error.empty() ? "a protected table needs a login" : policy_error.c_str(), handler_sql.c_str());
 	rewritten_sql = handler_sql;
 	return true;
 }
