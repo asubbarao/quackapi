@@ -118,7 +118,7 @@ has an owner and is being built on the combined branch that follows PR 101; add 
 | N8 | Admin page. In progress. | A built-in page, behind auth, with routes, requests running now, rates and errors per route, the log, and queue depth. It reads the same table functions anyone can query. FastAPI has none. | M | 92 |
 | N9 | Per-route CORS, trusted hosts and security headers. In progress. | CORS is one setting for the whole server. Add it per route and group, a `Host` allowlist, and a preset for HSTS, `nosniff` and frame headers. FastAPI ships these as middleware. | S | 97 |
 | N10 | One database per tenant. In progress. | Each request already has its own connection. Pick the attached database from a JWT claim, so tenants are separate files. | M | F1 |
-| T6 | SQLite and MySQL tracks in the rig. In progress. | Both servers read the same SQLite file, quackapi through DuckDB's `sqlite` extension and FastAPI through `sqlite3`. Then the same for MySQL. With a guide page for each, like the Postgres one. | S to M each | 82 |
+| T6 | SQLite, MySQL and Parquet files in the rig | In PR 106: the same routes and data behind both servers, answers checked, with a guide page. quackapi against FastAPI, 6 short repeats: a one-row lookup is 1.24 times as fast on Parquet, 0.25 on SQLite and 0.14 on MySQL; a list of 1,000 rows is 2.05, 2.23 and 0.57. Small SQLite and MySQL pages lose because DuckDB plans every request again and its extensions reopen the SQLite file, or send MySQL seven statements for one. | S to M each | 82 |
 
 ## Refactor, release and upstream
 
@@ -156,8 +156,10 @@ Adding one is a table, a route on both servers and a row in `data_tests`.
 | T1l | Lists of 384 numbers | in PR 82 | Half of the time goes on writing the numbers |
 | T1m | A lookup while a heavy report runs | in PR 82 | Whether one slow route holds up the others |
 | T1n | The best handler count for the `duckdb writable` and `duckdb big` servers | next | All use 32 now. The tuning run covers only the read-only servers |
-| T1o | Count what was written: rows in the table against answers of 201, also after `kill -9` | next | Checked by hand once: 4,138 inserts confirmed, 4,139 in the file. The rig should check it on every run, for both sides |
+| T1o | Count what was written: rows in the table against answers of 201, also after `kill -9` | partly in PR 106 | The rig now reads back an insert and a delete on DuckDB and SQLite. Left: comparing row counts after a load, and `kill -9`. Checked by hand once: 4,138 inserts confirmed, 4,139 in the file |
 | T1p | Lookups in the big table while a report reads all of it | after T1n | The report pushes the lookups' pages out of memory. T1m fits in memory and cannot show this |
+| T1q | Writes on MySQL | after T1n | PR 106 covers only reads there |
+| T1r | The best handler count for the SQLite, MySQL and Parquet servers | with T1n | 8, 32 and 8 now, none of them measured |
 
 ## HTTP coverage
 
@@ -201,6 +203,7 @@ Where FastAPI has no equivalent, record that as a row. Do not drop the test.
 | Server-side HTML templates in quackapi itself | The `tera` extension does it, and a route returns HTML from a column named `html`. |
 | WebAssembly, Windows arm64 | No server sockets on wasm; no CI builder for the other. |
 | Speed tests on shared CI runners | Timing there is noise. Only answer tests go in CI (T3). |
+| Parquet files over S3 or HTTP in the rig | On one machine there is no real network delay, and that delay is most of the cost. |
 | TPC-H, taxi trips or another public data set | They measure DuckDB, not the server in front of it, and need a download. The rig's own tables already cover joins, skew and size. |
 | 100 million rows or more | 10 million already reach the disk. More rows would measure the disk. |
 | Lookups after a long run of updates | Tried by hand: after 30,000 and 62,000 updates without a restart, lookups ran at 3,397 and 2,354 requests/s, against 2,085 and 2,790 before. That is noise, not a trend. |
