@@ -1,0 +1,34 @@
+# Runs the self-dispatch, shellfs and hostfs measurements from docs/research/systems-skeptic against
+# published extension builds, which the review's own test environment could not download.
+name: Research skeptic
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'docs/research/systems-skeptic/selfdispatch_ci.sql'
+      - 'docs/research/systems-skeptic/shell_routes.sh'
+      - '.github/workflows/research-skeptic.yml'
+permissions:
+  contents: read
+jobs:
+  selfdispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: docs/research/systems-skeptic
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: docs/research/systems-skeptic
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install duckdb-cli==2.0.1
+      - name: Self-dispatch, files, shell
+        run: |
+          mkdir -p work && nproc
+          (sleep 120 | WORK=$PWD/work duckdb < selfdispatch_ci.sql > sd.log 2>&1 &)
+          bash shell_routes.sh
+          echo ---- statement output; cat sd.log
+          ls -l work/report.csv
