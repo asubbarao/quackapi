@@ -1198,6 +1198,9 @@ SELECT count(*) FROM secret_rows
 ----
 2
 
+statement ok
+DROP MIDDLEWARE pw_log;
+
 # A masking policy set under one name covers the table under every other name.
 statement ok
 CREATE TABLE other.other_masked (id INTEGER, email VARCHAR);
@@ -1220,9 +1223,9 @@ statement ok
 USE memory;
 
 statement ok
-CREATE ROUTE pw_115 GET '/pw_115' REQUIRE policy_key AS SELECT email FROM other.main.other_masked;
+CREATE ROUTE pw_116 GET '/pw_116' REQUIRE policy_key AS SELECT email FROM other.main.other_masked;
 
 query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/pw_115', headers := MAP {'X-API-Key': 'alice-key'});
+SELECT status, decode(body) FROM quackapi_request('GET', '/pw_116', headers := MAP {'X-API-Key': 'alice-key'});
 ----
 200	[{"email":"***"}]

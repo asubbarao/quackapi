@@ -536,12 +536,12 @@ struct KeyOptions {
 };
 
 struct KeyFunctionInfo : public TableFunctionInfo {
-	KeyFunctionInfo(vector<string> arguments_p, vector<string> options_p, vector<QuackapiColumn> columns_p,
+	KeyFunctionInfo(vector<string> arguments_p, vector<QuackapiColumn> options_p, vector<QuackapiColumn> columns_p,
 	                vector<Value> (*run_p)(ClientContext &, const vector<string> &, const KeyOptions &))
 	    : arguments(std::move(arguments_p)), options(std::move(options_p)), columns(std::move(columns_p)), run(run_p) {
 	}
 	vector<string> arguments;
-	vector<string> options;
+	vector<QuackapiColumn> options;
 	vector<QuackapiColumn> columns;
 	vector<Value> (*run)(ClientContext &context, const vector<string> &arguments, const KeyOptions &options);
 };
@@ -549,23 +549,42 @@ struct KeyFunctionInfo : public TableFunctionInfo {
 struct KeyFunctionBindData : public TableFunctionData {
 	string function;
 	shared_ptr<KeyFunctionInfo> info;
-	//! Name of each input column after the positional arguments.
+	//! Names of the options that the call gives.
 	vector<string> options;
+	//! Their values when every argument is a constant. Otherwise they are the input columns after the positional ones.
+	vector<Value> constants;
 };
 
-//! The arguments arrive as columns, named arguments as columns with that name. So a call can take them from another
-//! table or from a request, and a plan that is used twice makes two keys.
+//! Arguments can come from another table. Then they all arrive as columns, a named argument as a column with that name.
 unique_ptr<FunctionData> KeyFunctionBind(ClientContext &, TableFunctionBindInput &input,
                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<KeyFunctionBindData>();
 	result->function = input.table_function.GetName().GetIdentifierName();
 	result->info = shared_ptr_cast<TableFunctionInfo, KeyFunctionInfo>(input.table_function.function_info);
 	auto &info = *result->info;
-	for (idx_t i = info.arguments.size(); i < input.input_table_names.size(); i++) {
+	auto unnamed = [&]() {
+		vector<string> options;
+		for (auto &option : info.options) {
+			options.push_back(option.name);
+		}
+		return BinderException("%s: after %s come only named arguments: %s", result->function,
+		                       StringUtil::Join(info.arguments, ", "), StringUtil::Join(options, ", "));
+	};
+	const bool constant = !input.inputs.empty();
+	if (constant) {
+		if (input.inputs.size() > info.arguments.size()) {
+			throw unnamed();
+		}
+		for (auto &option : input.named_parameters) {
+			result->options.push_back(option.first.GetIdentifierName());
+			result->constants.push_back(option.second);
+		}
+	}
+	for (idx_t i = info.arguments.size(); !constant && i < input.input_table_names.size(); i++) {
 		auto name = StringUtil::Lower(input.input_table_names[i].GetIdentifierName());
-		if (std::find(info.options.begin(), info.options.end(), name) == info.options.end()) {
-			throw BinderException("%s: after %s come only named arguments: %s", result->function,
-			                      StringUtil::Join(info.arguments, ", "), StringUtil::Join(info.options, ", "));
+		if (std::none_of(info.options.begin(), info.options.end(),
+		                 [&](const QuackapiColumn &option) { return option.name == name; })) {
+			throw unnamed();
 		}
 		if (std::find(result->options.begin(), result->options.end(), name) != result->options.end()) {
 			throw BinderException("%s: %s is given twice", result->function, name);
@@ -673,9 +692,9 @@ OperatorResultType KeyFunctionExec(ExecutionContext &context, TableFunctionInput
 			}
 			positional.push_back(value.ToString());
 		}
-		vector<Value> values;
-		for (idx_t i = 0; i < bind_data.options.size(); i++) {
-			values.push_back(arguments.GetValue(info.arguments.size() + i, row));
+		auto values = bind_data.constants;
+		for (idx_t i = info.arguments.size(); i < arguments.ColumnCount(); i++) {
+			values.push_back(arguments.GetValue(i, row));
 		}
 		auto options = ReadOptions(bind_data.function, bind_data.options, values, NowMicros());
 		auto columns = info.run(context.client, positional, options);
@@ -694,6 +713,10 @@ TableFunction KeyFunction(const char *name, shared_ptr<KeyFunctionInfo> info) {
 		signature.AddParameter(Identifier(argument), LogicalType(LogicalType::VARCHAR));
 	}
 	signature.AddParameter("options", LogicalType(LogicalType::ANY), {}, FunctionParameterKind::VAR_POSITIONAL);
+	for (auto &option : info->options) {
+		signature.AddParameter(Identifier(option.name), option.type, Value(option.type),
+		                       FunctionParameterKind::KEYWORD_ONLY);
+	}
 	TableFunction function(name, std::move(signature), nullptr, KeyFunctionBind, nullptr, KeyFunctionInitLocal);
 	function.in_out_function = KeyFunctionExec;
 	function.function_info = std::move(info);
@@ -815,14 +838,20 @@ vector<Value> UsageRow(const QuackapiApiKeyUsage &row) {
 } // namespace
 
 void RegisterQuackapiApiKeyFunctions(ExtensionLoader &loader) {
-	const vector<string> settings {"name", "scopes", "expires_in", "expires_at", "quota", "quota_per"};
+	const vector<QuackapiColumn> settings {
+	    {"name", LogicalType::VARCHAR},        {"scopes", LogicalType::LIST(LogicalType::VARCHAR)},
+	    {"expires_in", LogicalType::INTERVAL}, {"expires_at", LogicalType::TIMESTAMP_TZ},
+	    {"quota", LogicalType::BIGINT},        {"quota_per", LogicalType::VARCHAR}};
 	loader.RegisterFunction(
 	    KeyFunction("quackapi_create_api_key", make_shared_ptr<KeyFunctionInfo>(vector<string> {"auth_name", "subject"},
 	                                                                            settings, NewKeyColumns(), CreateKey)));
-	loader.RegisterFunction(KeyFunction(
-	    "quackapi_rotate_api_key", make_shared_ptr<KeyFunctionInfo>(
-	                                   vector<string> {"key_id"}, vector<string> {"grace", "expires_in", "expires_at"},
-	                                   NewKeyColumns(), RotateKey)));
+	loader.RegisterFunction(
+	    KeyFunction("quackapi_rotate_api_key",
+	                make_shared_ptr<KeyFunctionInfo>(vector<string> {"key_id"},
+	                                                 vector<QuackapiColumn> {{"grace", LogicalType::INTERVAL},
+	                                                                         {"expires_in", LogicalType::INTERVAL},
+	                                                                         {"expires_at", LogicalType::TIMESTAMP_TZ}},
+	                                                 NewKeyColumns(), RotateKey)));
 	loader.RegisterFunction(KeyFunction(
 	    "quackapi_add_api_key",
 	    make_shared_ptr<KeyFunctionInfo>(vector<string> {"auth_name", "raw_key", "subject"}, settings,

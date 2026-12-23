@@ -283,7 +283,10 @@ void AppendOasProperty(string &schema, const string &name, const string &json_va
 } // namespace
 
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
-	auto routes = QuackapiState::Get(db).SnapshotRoutes();
+	return BuildOpenApiDocument(db, QuackapiState::Get(db).SnapshotRoutes(), info);
+}
+
+string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes, const QuackapiApiInfo &info) {
 	auto auths = QuackapiState::Get(db).SnapshotAuths();
 
 	// path → method_lc → operation JSON object
@@ -507,9 +510,12 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 			       spec->external_name.empty() && ListContains(named_params, spec->name);
 		};
 
-		// A field of the body rather than a query parameter: an undeclared name on a method with a body, unless a
-		// declared body leaves it out.
-		const bool declared_body = !route.body_schema.empty() || !route.body_type.empty();
+		// A field of the body rather than a query parameter: an undeclared name on a method with a body, unless the
+		// body is described by something that leaves it out: a declaration, or the VARIANT parameters.
+		const bool described_body =
+		    !route.body_schema.empty() || !route.body_type.empty() ||
+		    std::any_of(route.params.begin(), route.params.end(),
+		                [&](const QuackapiParamSpec &spec) { return HasVariantBodyAlternative(&spec); });
 		auto IsBodyField = [&](const string &n) {
 			if (!body_capable || route.body_blob || StringUtil::CIEquals(n, "body") || ListContains(path_params, n)) {
 				return false;
@@ -520,7 +526,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 				return false;
 			}
 			auto key = JsonString(n);
-			return !declared_body || StringUtil::Contains(route.body_schema, key) ||
+			return !described_body || StringUtil::Contains(route.body_schema, key) ||
 			       StringUtil::Contains(route.body_type, key);
 		};
 		vector<string> body_fields;

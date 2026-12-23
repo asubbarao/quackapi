@@ -244,7 +244,7 @@ addresses and SQL, and can stop their requests: put `REQUIRE <scheme>` on any ro
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes`, `require_scope` |
+| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes`, `mcp_tool`, `require_scope` |
 
 ```sql
 SELECT name, method, pattern FROM quackapi_routes();

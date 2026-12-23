@@ -11,6 +11,7 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
 #include "quackapi_api_keys.hpp"
+#include "quackapi_mcp.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -213,6 +214,7 @@ private:
 	string Description();
 	string Tags();
 	string Deprecated();
+	string McpTool();
 	string Body();
 	string Param();
 	void ParamSource(QuackapiParamSpec &spec);
@@ -471,6 +473,20 @@ string RouteClauses::Deprecated() {
 	return string();
 }
 
+//! MCP TOOL '<description>'
+string RouteClauses::McpTool() {
+	if (!QuackapiConsumeKeyword(rest, "TOOL")) {
+		return "Expected MCP TOOL '<description>'";
+	}
+	if (!route.mcp_description.empty()) {
+		return "MCP TOOL specified more than once";
+	}
+	if (!QuackapiConsumeQuoted(rest, route.mcp_description) || QuackapiTrim(route.mcp_description).empty()) {
+		return "MCP TOOL expects a quoted description: it is how an assistant decides when to call the route";
+	}
+	return string();
+}
+
 //! BODY BLOB | BODY SCHEMA '<json-schema>' | BODY TYPE '<duckdb-json-structure>'. BODY TYPE is DuckDB's
 //! json_transform structure syntax, not a second application-model language.
 string RouteClauses::Body() {
@@ -699,7 +715,7 @@ string RouteClauses::Parse() {
 	        Consume("GROUP", &RouteClauses::Group, error) || Consume("IN GROUP", &RouteClauses::Group, error) ||
 	        Consume("SCHEDULE", &RouteClauses::Schedule, error) || Consume("SUMMARY", &RouteClauses::Summary, error) ||
 	        Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
-	        Consume("DEPRECATED", &RouteClauses::Deprecated, error))) {
+	        Consume("DEPRECATED", &RouteClauses::Deprecated, error) || Consume("MCP", &RouteClauses::McpTool, error))) {
 	}
 	if (!error.empty()) {
 		return error;
@@ -738,6 +754,12 @@ string RouteClauses::Parse() {
 		return "Expected AS <select> in CREATE ROUTE";
 	}
 	route.handler_sql = rest;
+	if (!route.mcp_description.empty()) {
+		auto tool_error = QuackapiMcpToolError(route);
+		if (!tool_error.empty()) {
+			return "Route \"" + route.name + "\" cannot be an MCP TOOL: " + tool_error;
+		}
+	}
 	return string();
 }
 
@@ -747,7 +769,7 @@ string RouteClauses::Parse() {
 //!     [ENVELOPE array|object] [EMPTY STATUS <n> [BODY '<json>']]
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
 //!     [GROUP <name> | IN GROUP <name>]
-//!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED]
+//!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED] [MCP TOOL '<description>']
 //!     [BODY SCHEMA '<json-schema>'] [BODY TYPE '<duckdb-json-structure>']
 //!     [PARAM <name> [<type>] [HEADER|COOKIE [wire-name]]
 //!              [DEFAULT <lit>] [GE/GT/LE/LT/MIN_LENGTH/MAX_LENGTH <n>] [PATTERN '<regex>'] ... ]

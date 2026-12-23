@@ -44,6 +44,8 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Many open streams and slow queries without holding up other requests | [Running a server](guide/running-a-server.md) | `test/python/test_many_connections.py` |
 | Running requests, cancelling one, counts per route | [Functions](reference/functions.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
 | The same app in FastAPI and here, asked the same questions | [FastAPI](fastapi-parity.md) | `test/side_by_side/compare.py` |
+| Routes as tools for AI assistants (MCP) | [Routes as tools](guide/mcp-tools.md) | `quackapi_mcp.test`, `test/python/test_mcp_tools.py` |
+| OAuth sign-in for AI assistants | [Routes as tools](guide/mcp-tools.md#signing-in-with-oauth) | `test/python/test_mcp_sign_in.py` |
 | Static files, CORS | [Static files](guide/static-files.md) | `quackapi_static_precedence.test`, `test/ultra/` |
 | gzip and zstd | [Compression](guide/compression.md) | `quackapi_compression.test` |
 | Request log, recent requests, request ids | [Running a server](guide/running-a-server.md) | `quackapi_access_log.test`, `quackapi_requests_ring.test` |
@@ -57,6 +59,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 
 | Missing | What to do today |
 |---|---|
+| Issuing OAuth tokens to AI assistants without an identity provider | Use a provider, or an API key |
 | Sign-in with SAML, or OAuth2 without OpenID Connect (GitHub) | Sign in at a proxy or another service that issues JWTs |
 | HTTPS | Put nginx, Caddy or similar in front |
 | `ETag` and cached answers | Cache at a proxy |
@@ -68,5 +71,5 @@ Each row names the test that proves it. Test names without a folder are in `test
 | RFC 9457 "problem details" errors | Errors use FastAPI's shape |
 | Sending a large JSON list, Parquet or Arrow answer piece by piece | Use CSV or NDJSON [`WITH (stream := true)`](guide/response-formats.md) |
 
-What is planned next, and what was considered and turned down, is decided in the project's roadmap. Older design
+What is planned next, and what was considered and turned down, is decided in the [roadmap](ROADMAP.md). Older design
 notes for some of these are in the [archive](archive/README.md).

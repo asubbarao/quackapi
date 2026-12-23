@@ -16,7 +16,7 @@ FROM quackapi_create_api_key('site', 'alice', scopes := ['orders:read'], expires
 
 | key_id | api_key | subject | scopes | expires_at |
 |---|---|---|---|---|
-| `qk_3fTz…` | `qk_3fTz…_8Kd…` | alice | [orders:read] | 2027-03-23 … |
+| `qk_3fTz…` | `qk_3fTz…_8Kd…` | alice | ['orders:read'] | 2027-03-23 … |
 
 **`api_key` is shown this once.** quackapi keeps only its SHA-256 hash, so nobody can look the key up later, and a
 copy of the database does not contain it. The client sends it as `X-API-Key: qk_…` or `Authorization: Bearer qk_…`.
@@ -109,7 +109,7 @@ copy finished days to a table of your own:
 
 ```sql
 INSERT INTO usage_history
-FROM quackapi_api_key_usage() WHERE day = current_date - 1;
+FROM quackapi_api_key_usage() WHERE day = (now() AT TIME ZONE 'UTC')::DATE - 1;
 ```
 
 ## Let clients manage their own keys

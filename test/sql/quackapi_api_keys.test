@@ -125,6 +125,11 @@ subject must not be empty
 statement error
 FROM quackapi_create_api_key('site', 'x', scope := ['a']);
 ----
+Invalid named parameter "scope"
+
+statement error
+FROM quackapi_create_api_key('site', 'x', 'laptop');
+----
 come only named arguments
 
 statement error
@@ -166,7 +171,7 @@ A scope can hold
 # Expiry
 # ---------------------------------------------------------------------------
 query II
-SELECT expires_at BETWEEN now() + INTERVAL '29 days' AND now() + INTERVAL '31 days', name FROM (SELECT expires_at, 'month' AS name FROM quackapi_create_api_key('site', 'bob', expires_in := INTERVAL 30 DAY));
+SELECT round((epoch_us(expires_at) - epoch_us(now())) / 86400e6) = 30, name FROM (SELECT expires_at, 'month' AS name FROM quackapi_create_api_key('site', 'bob', expires_in := INTERVAL 30 DAY));
 ----
 true	month
 
@@ -294,16 +299,16 @@ SELECT claims, (SELECT status FROM quackapi_request('GET', '/token/orders')) FRO
 foreach claims {'sub':'u','scope':'items:read_orders:read'} {'sub':'u','scp':['orders:read']} {'sub':'u','permissions':['a','orders:read']}
 
 query I
-SELECT status FROM quackapi_request('GET', '/token/orders', headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('tokens', replace(${claims}::JSON::VARCHAR, '_', ' ')::JSON, 60)});
+SELECT status FROM quackapi_request('GET', '/token/orders', headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('tokens', replace({claims}::JSON::VARCHAR, '_', ' ')::JSON, 60)});
 ----
 200
 
 endloop
 
-foreach claims {'sub':'u'} {'sub':'orders:read'} {'sub':'u','scope':'orders'} {'sub':'u','scp':[1,{'x':'orders:read'}]} {'sub':'u','scope':{'orders:read':true}}
+foreach claims {'sub':'u'} {'sub':'orders:read'} {'sub':'u','scope':'orders'} {'sub':'u','scp':[{'x':'orders:read'}]} {'sub':'u','scope':{'orders:read':true}}
 
 query I
-SELECT status FROM quackapi_request('GET', '/token/orders', headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('tokens', ${claims}::JSON, 60)});
+SELECT status FROM quackapi_request('GET', '/token/orders', headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('tokens', {claims}::JSON, 60)});
 ----
 403
 
@@ -416,12 +421,12 @@ SELECT status, decode(body), headers['Retry-After']::INT BETWEEN 1 AND 31 * 8640
 429	{"detail":"API key quota exceeded"}	true
 
 query IIIII
-SELECT quota, quota_per, quota_used, quota_resets_at = date_trunc('month', now()) + INTERVAL 1 MONTH, requests FROM quackapi_api_keys() WHERE subject = 'dave';
+SELECT quota, quota_per, quota_used, epoch_us(quota_resets_at) = epoch_us(date_trunc('month', make_timestamp(epoch_us(now()))) + INTERVAL 1 MONTH), requests FROM quackapi_api_keys() WHERE subject = 'dave';
 ----
 2	month	2	true	2
 
 query IIII
-SELECT route, day = today(), requests, refused FROM quackapi_api_key_usage() JOIN limited USING (key_id) ORDER BY route;
+SELECT route, day = make_timestamp(epoch_us(now()))::DATE, requests, refused FROM quackapi_api_key_usage() JOIN limited USING (key_id) ORDER BY route;
 ----
 me	true	2	1
 orders	true	0	1
@@ -475,10 +480,10 @@ SELECT (SELECT status FROM quackapi_request('GET', '/orders', headers := MAP {'X
 200	200
 
 query IIII
-SELECT name, scopes, k.status, date_diff('hour', now(), expires_at) // 24 FROM quackapi_api_keys() k WHERE subject = 'erin' ORDER BY expires_at;
+SELECT name, scopes, k.status, (epoch_us(expires_at) - epoch_us(now())) // 86400000000 FROM quackapi_api_keys() k WHERE subject = 'erin' ORDER BY expires_at;
 ----
-ci	[orders:read]	active	0
-ci	[orders:read]	active	89
+ci	['orders:read']	active	0
+ci	['orders:read']	active	89
 
 statement error
 FROM quackapi_rotate_api_key((SELECT key_id FROM first_key));
@@ -561,6 +566,9 @@ SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': g
 401
 
 # A table's API takes one scope for reading and one for writing.
+statement ok
+CREATE UNIQUE INDEX customers_n ON customers(n);
+
 statement ok
 CREATE API FOR TABLE customers AT '/customers' KEY 'n' WRITABLE REQUIRE other READ SCOPE 'customers:read' WRITE SCOPE 'customers:write';
 

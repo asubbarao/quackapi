@@ -65,6 +65,8 @@ SELECT nextval('order_ids')::INTEGER AS id, $region AS region, $customer AS cust
 RETURNING *;
 ```
 
+The [Docker image](docs/guide/docker.md) runs a file like this too.
+
 ## What it can do
 
 | You want | You write | Guide |
