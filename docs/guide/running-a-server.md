@@ -16,6 +16,7 @@ usable. It listens on `127.0.0.1` only. Routes you create, replace or drop take 
 | To stop one of them | `SELECT quackapi_cancel_request('its request_id');` |
 | To see speed and errors per route, last minute | `FROM quackapi_route_stats();` |
 | To see recent requests | `FROM quackapi_requests();` |
+| All of that in a browser | [the admin page](admin-page.md) |
 | To stop it | `FROM quackapi_stop(8000);` |
 | HTTPS | [a proxy in front](https.md) |
 | Other machines to reach it | `host := '0.0.0.0'`, after reading [Security](../../README.md#security) |

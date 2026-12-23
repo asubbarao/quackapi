@@ -17,6 +17,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `quackapi_active_requests()` lists the requests a server is working on and `quackapi_cancel_request` stops one.
   `quackapi_route_stats()` has speed and errors per route for the last minute, and `quackapi_servers()` now says how
   busy each server is ([#92]). See [the reference](docs/reference/functions.md#quackapi_active_requests).
+- [An admin page](docs/guide/admin-page.md) at `/quackapi/admin` shows the same in a browser, with a button to cancel a
+  request. It exists only with `admin_auth := 'a sign-in scheme'` on `quackapi_serve` ([#92]).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
   process ([#76]).
 - `trusted_proxies := '127.0.0.1'` on `quackapi_serve` gives rate limits and logs each visitor's address when a proxy is

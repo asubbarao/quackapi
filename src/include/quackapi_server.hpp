@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "quackapi_admin.hpp"
 #include "quackapi_live.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/shared_ptr.hpp"
@@ -134,6 +135,8 @@ struct QuackapiServeOptions {
 	bool reuse_port = false;
 	//! Addresses whose X-Forwarded-For header names the client (trusted_proxies). Empty: believe no one.
 	std::vector<std::string> trusted_proxies;
+	//! Who the admin page lets in (admin_auth, admin_claim). Without admin_auth there is no page.
+	QuackapiAdminOptions admin;
 
 	// --- Batteries: DuckDB SETs applied at serve (overridable) ---
 	//! Empty = leave DuckDB memory_limit alone. Else SET memory_limit to it.
