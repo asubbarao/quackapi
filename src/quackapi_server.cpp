@@ -54,6 +54,7 @@
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
+#include "quackapi_connection_pool.hpp"
 #include "httplib.hpp"
 #include "miniz_wrapper.hpp"
 #include "zstd.h"
@@ -71,6 +72,8 @@ namespace {
 //! matched CREATE ROUTE … TIMEOUT can extend SocketStream + SO_*TIMEO deadlines.
 thread_local socket_t quackapi_tls_sock = INVALID_SOCKET;
 thread_local quackapi_httplib::Stream *quackapi_tls_stream = nullptr;
+//! Set when the current request changed those deadlines, so they get restored.
+thread_local bool quackapi_tls_io_timeout_changed = false;
 thread_local idx_t quackapi_request_depth = 0;
 struct ScopedQuackapiRequest {
 	ScopedQuackapiRequest() {
@@ -110,10 +113,71 @@ struct QuackapiPendingWebSocket {
 };
 thread_local unique_ptr<QuackapiPendingWebSocket> quackapi_pending_ws;
 
+//! Read/write deadlines of one connection: the stream's poll timeouts and SO_*TIMEO.
+void SetIoTimeouts(quackapi_httplib::Stream &strm, socket_t sock, time_t read_sec, time_t read_usec, time_t write_sec,
+                   time_t write_usec) {
+	auto *stream = dynamic_cast<quackapi_httplib::detail::SocketStream *>(&strm);
+	if (stream) {
+		stream->set_read_timeout(read_sec, read_usec);
+		stream->set_write_timeout(write_sec, write_usec);
+	}
+	quackapi_httplib::detail::set_socket_opt_time(sock, SOL_SOCKET, SO_RCVTIMEO, read_sec, read_usec);
+	quackapi_httplib::detail::set_socket_opt_time(sock, SOL_SOCKET, SO_SNDTIMEO, write_sec, write_usec);
+}
+
 //! httplib Server subclass: stash the live Stream/socket for per-route IO timeouts.
 struct QuackapiHttplibServer : quackapi_httplib::Server {
 	std::function<void(quackapi_httplib::Request &)> request_setup;
 
+	//! Answers one request on an open connection. False closes the connection.
+	bool ServeRequest(socket_t sock, quackapi_httplib::Stream &strm, const std::string &remote_addr, int remote_port,
+	                  const std::string &local_addr, int local_port, bool close_connection, bool &connection_closed) {
+		quackapi_tls_sock = sock;
+		quackapi_tls_stream = &strm;
+		auto ok = process_request(strm, remote_addr, remote_port, local_addr, local_port, close_connection,
+		                          connection_closed, [this](quackapi_httplib::Request &req) {
+			                          if (request_setup) {
+				                          request_setup(req);
+			                          }
+		                          });
+		// Restore the serve defaults after handler+write when a per-route TIMEOUT
+		// raised them, so the next keep-alive request starts from the defaults.
+		if (quackapi_tls_io_timeout_changed) {
+			quackapi_tls_io_timeout_changed = false;
+			SetIoTimeouts(strm, sock, read_timeout_sec_, read_timeout_usec_, write_timeout_sec_, write_timeout_usec_);
+		}
+		quackapi_tls_stream = nullptr;
+		quackapi_tls_sock = INVALID_SOCKET;
+		// A handshake that failed after preparation leaves its connection here.
+		quackapi_pending_ws.reset();
+		return ok;
+	}
+
+#ifdef QUACKAPI_EVENT_CONNECTIONS
+	//! Owned by httplib's accept loop, which outlives every call below.
+	QuackapiConnectionPool *connection_pool = nullptr;
+
+	quackapi_httplib::TaskQueue *CreateConnectionPool(size_t workers, size_t max_pending) {
+		connection_pool = new QuackapiConnectionPool(
+		    workers, max_pending, keep_alive_max_count_, keep_alive_timeout_sec_,
+		    [this](QuackapiConnection &connection, bool last) {
+			    bool closed = false;
+			    return ServeRequest(connection.sock, connection.stream, connection.remote_addr, connection.remote_port,
+			                        connection.local_addr, connection.local_port, last, closed) &&
+			           !closed;
+		    });
+		return connection_pool;
+	}
+
+	//! Runs on the accept thread: hands the socket to the pool and returns.
+	bool process_and_close_socket(socket_t sock) override {
+		auto connection = make_uniq<QuackapiConnection>(sock, read_timeout_sec_, read_timeout_usec_,
+		                                                write_timeout_sec_, write_timeout_usec_);
+		quackapi_httplib::detail::get_remote_ip_and_port(sock, connection->remote_addr, connection->remote_port);
+		quackapi_httplib::detail::get_local_ip_and_port(sock, connection->local_addr, connection->local_port);
+		return connection_pool->Add(std::move(connection));
+	}
+#else
 	bool process_and_close_socket(socket_t sock) override {
 		std::string remote_addr;
 		int remote_port = 0;
@@ -127,31 +191,15 @@ struct QuackapiHttplibServer : quackapi_httplib::Server {
 		    svr_sock_, sock, keep_alive_max_count_, keep_alive_timeout_sec_, read_timeout_sec_, read_timeout_usec_,
 		    write_timeout_sec_, write_timeout_usec_,
 		    [&](quackapi_httplib::Stream &strm, bool close_connection, bool &connection_closed) {
-			    quackapi_tls_sock = sock;
-			    quackapi_tls_stream = &strm;
-			    auto ok = process_request(strm, remote_addr, remote_port, local_addr, local_port, close_connection,
-			                              connection_closed, [this](quackapi_httplib::Request &req) {
-				                              if (request_setup) {
-					                              request_setup(req);
-				                              }
-			                              });
-			    // Restore accept-time SO_* after handler+write (per-route TIMEOUT may
-			    // have raised them). Next keep-alive SocketStream still uses serve defaults.
-			    quackapi_httplib::detail::set_socket_opt_time(sock, SOL_SOCKET, SO_RCVTIMEO, read_timeout_sec_,
-			                                                  read_timeout_usec_);
-			    quackapi_httplib::detail::set_socket_opt_time(sock, SOL_SOCKET, SO_SNDTIMEO, write_timeout_sec_,
-			                                                  write_timeout_usec_);
-			    quackapi_tls_stream = nullptr;
-			    quackapi_tls_sock = INVALID_SOCKET;
-			    // A handshake that failed after preparation leaves its connection here.
-			    quackapi_pending_ws.reset();
-			    return ok;
+			    return ServeRequest(sock, strm, remote_addr, remote_port, local_addr, local_port, close_connection,
+			                        connection_closed);
 		    });
 
 		quackapi_httplib::detail::shutdown_socket(sock);
 		quackapi_httplib::detail::close_socket(sock);
 		return ret;
 	}
+#endif
 };
 
 //! Extend httplib read/write deadlines for the current request.
@@ -164,14 +212,9 @@ void ApplyRouteIoTimeout(time_t timeout_sec) {
 	if (timeout_sec <= 0) {
 		return;
 	}
-	auto *stream = dynamic_cast<quackapi_httplib::detail::SocketStream *>(quackapi_tls_stream);
-	if (stream) {
-		stream->set_read_timeout(timeout_sec, 0);
-		stream->set_write_timeout(timeout_sec, 0);
-	}
-	if (quackapi_tls_sock != INVALID_SOCKET) {
-		quackapi_httplib::detail::set_socket_opt_time(quackapi_tls_sock, SOL_SOCKET, SO_RCVTIMEO, timeout_sec, 0);
-		quackapi_httplib::detail::set_socket_opt_time(quackapi_tls_sock, SOL_SOCKET, SO_SNDTIMEO, timeout_sec, 0);
+	if (quackapi_tls_stream && quackapi_tls_sock != INVALID_SOCKET) {
+		quackapi_tls_io_timeout_changed = true;
+		SetIoTimeouts(*quackapi_tls_stream, quackapi_tls_sock, timeout_sec, 0, timeout_sec, 0);
 	}
 }
 
@@ -3014,10 +3057,17 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	    opts.worker_threads > 0 ? opts.worker_threads : static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
 	const auto max_pending = opts.max_pending_requests;
 	// A fixed pool: httplib would otherwise grow past worker_threads under load.
+#ifdef QUACKAPI_EVENT_CONNECTIONS
+	auto &http_server = static_cast<QuackapiHttplibServer &>(*server);
+	server->new_task_queue = [&http_server, workers, max_pending] {
+		return http_server.CreateConnectionPool(static_cast<size_t>(workers), static_cast<size_t>(max_pending));
+	};
+#else
 	server->new_task_queue = [workers, max_pending] {
 		return new quackapi_httplib::ThreadPool(static_cast<size_t>(workers), static_cast<size_t>(workers),
 		                                        static_cast<size_t>(max_pending));
 	};
+#endif
 	server->set_keep_alive_max_count(opts.keep_alive_max_count > 0 ? static_cast<size_t>(opts.keep_alive_max_count)
 	                                                               : QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	server->set_keep_alive_timeout(opts.keep_alive_timeout_sec > 0 ? static_cast<time_t>(opts.keep_alive_timeout_sec)

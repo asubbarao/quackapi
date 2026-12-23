@@ -3,7 +3,8 @@
 // marked "quackapi" below: its own namespace, request-scoped payload limits,
 // SocketStream::set_write_timeout
 // for per-route IO deadlines, the file request handler running for HEAD and
-// 304s, and 0.56's server WebSocket read timeout (ws::Timeout).
+// 304s, 0.56's server WebSocket read timeout (ws::Timeout), and closing the
+// connection after an unparsable request or a "Connection: close" response.
 
 //
 //  httplib.h
@@ -13508,6 +13509,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
 
   // Request line and headers
   if (!parse_request_line(line_reader.ptr(), req)) {
+    // quackapi: what follows an unparsable request must not be read as a new one.
+    connection_closed = true;
     res.status = StatusCode::BadRequest_400;
     output_error_log(Error::InvalidRequestLine, &req);
     return write_response(strm, close_connection, req, res);
@@ -13515,6 +13518,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
 
   // Request headers
   if (!detail::read_headers(strm, req.headers)) {
+    connection_closed = true; // quackapi: see above
     res.status = StatusCode::BadRequest_400;
     output_error_log(Error::InvalidHeaders, &req);
     return write_response(strm, close_connection, req, res);
@@ -13773,6 +13777,11 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   } else {
     if (res.status == -1) { res.status = StatusCode::NotFound_404; }
     ret = write_response(strm, close_connection, req, res);
+  }
+
+  // quackapi: a response that announced the close is the last one.
+  if (res.get_header_value("Connection") == "close") {
+    connection_closed = true;
   }
 
   // Drain any unconsumed framed body to prevent request smuggling on

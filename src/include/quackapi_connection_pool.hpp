@@ -1,0 +1,90 @@
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "httplib.hpp"
+
+//! Readiness-driven workers need epoll or kqueue. Other platforms (Windows) keep
+//! httplib's thread pool, where each open connection holds a worker.
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+#define QUACKAPI_EVENT_CONNECTIONS 1
+#endif
+
+#ifdef QUACKAPI_EVENT_CONNECTIONS
+namespace duckdb {
+
+//! One accepted keep-alive connection. Its stream outlives a single request, so bytes
+//! of a pipelined request that arrived with the previous one are not lost.
+struct QuackapiConnection {
+	QuackapiConnection(socket_t sock, time_t read_sec, time_t read_usec, time_t write_sec, time_t write_usec)
+	    : sock(sock), stream(sock, read_sec, read_usec, write_sec, write_usec) {
+	}
+
+	const socket_t sock;
+	quackapi_httplib::detail::SocketStream stream;
+	std::string remote_addr, local_addr;
+	int remote_port = 0, local_port = 0;
+	size_t requests_served = 0;
+	//! steady_clock ticks since the connection went idle, or one of the states below.
+	std::atomic<int64_t> idle_since {ACTIVE};
+
+	static constexpr int64_t ACTIVE = -1;
+	static constexpr int64_t EXPIRED = -2;
+};
+
+//! Fixed worker threads that wait for *requests*, not for connections. An idle
+//! keep-alive connection sits in epoll/kqueue and costs no thread; when bytes arrive,
+//! exactly one worker takes the connection, answers, and hands it back.
+//!
+//! Installed as httplib's TaskQueue only for its lifecycle: httplib's accept loop
+//! calls enqueue() with a task that registers the socket here, which never blocks.
+class QuackapiConnectionPool final : public quackapi_httplib::TaskQueue {
+public:
+	//! Serves one request; false closes the connection. `last` asks for Connection: close.
+	using ServeRequest = std::function<bool(QuackapiConnection &connection, bool last)>;
+
+	//! At most `workers + max_pending` connections stay open (0 = no limit).
+	QuackapiConnectionPool(size_t workers, size_t max_pending, size_t max_requests, time_t idle_timeout_sec,
+	                       ServeRequest serve);
+	~QuackapiConnectionPool() override;
+
+	//! Takes ownership of the socket. False when the pool is full; the socket is closed.
+	bool Add(std::unique_ptr<QuackapiConnection> connection);
+
+	bool enqueue(std::function<void()> fn) override;
+	//! Answers the requests that already arrived, then joins the workers and closes the rest.
+	void shutdown() override;
+
+private:
+	void Work();
+	//! Collects up to `capacity` (at most 2) readable connections; 0 on timeout, wake-up or error.
+	int Wait(QuackapiConnection **ready, int capacity, int timeout_ms);
+	void Serve(QuackapiConnection &connection);
+	//! Watch for the next request. After this returns another worker may own the connection.
+	bool Arm(QuackapiConnection &connection, bool first);
+	void Close(QuackapiConnection &connection);
+	void ExpireIdle();
+
+	const size_t max_connections;
+	const size_t max_requests;
+	const int64_t idle_timeout;
+	const ServeRequest serve;
+
+	int poller = -1;
+	int wake_fd = -1;
+	std::atomic<bool> stopping {false};
+	std::atomic<int64_t> next_expiry {0};
+	std::mutex mutex;
+	std::unordered_map<QuackapiConnection *, std::unique_ptr<QuackapiConnection>> connections;
+	std::vector<std::thread> threads;
+};
+
+} // namespace duckdb
+#endif
