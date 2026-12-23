@@ -14,7 +14,10 @@ enum class QuackapiRowFormat : uint8_t {
 	//! 1,x, without the line break; nested values are JSON text
 	CSV,
 	//! The raw text of every selected column; NULL adds nothing
-	TEXT
+	TEXT,
+	//! A server-sent event without the empty line that ends it: the columns sse_event, sse_id (or id), sse_retry and
+	//! sse_comment fill the fields of those names, and `data` is a JSON object of the others, or the text of sse_data
+	EVENT
 };
 
 struct QuackapiColumnWriter;
@@ -40,6 +43,18 @@ private:
 	string csv_header;
 	vector<unique_ptr<QuackapiColumnWriter>> writers;
 	string scratch;
+
+	struct EventField {
+		idx_t column;
+		unique_ptr<QuackapiColumnWriter> writer;
+		bool json;
+	};
+	void AddEventField(const string &name, idx_t column, const LogicalType &type);
+	//! The text of one field of this row's event, NULL when it has none.
+	optional_ptr<const string> EventText(const char *name, idx_t row);
+	void AppendEvent(idx_t row, string &out);
+	//! By lower-case column name.
+	unordered_map<string, EventField> event_fields;
 };
 
 } // namespace duckdb

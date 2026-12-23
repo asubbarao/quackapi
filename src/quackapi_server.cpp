@@ -1602,7 +1602,7 @@ struct StreamMatch {
 	vector<std::pair<string, string>> path_params;
 };
 
-//! One result row as a JSON object: an SSE event's data, or one WebSocket frame.
+//! One result row as a JSON object: one WebSocket frame.
 string RowJsonObject(const vector<string> &names, const vector<Value> &cols) {
 	string json = "{";
 	bool first = true;
@@ -1615,26 +1615,6 @@ string RowJsonObject(const vector<string> &names, const vector<Value> &cols) {
 	}
 	json += "}";
 	return json;
-}
-
-//! Format one SSE event from a result row. Includes `id:` when a column named
-//! `id` (case-insensitive) is present and non-null.
-string FormatSseEvent(const vector<string> &names, const vector<Value> &cols) {
-	string event;
-	idx_t id_col = names.size();
-	for (idx_t c = 0; c < names.size(); c++) {
-		if (StringUtil::Lower(names[c]) == "id") {
-			id_col = c;
-			break;
-		}
-	}
-	if (id_col < cols.size() && !cols[id_col].IsNull()) {
-		event += "id: ";
-		event += cols[id_col].ToString();
-		event += "\n";
-	}
-	event += "data: " + RowJsonObject(names, cols) + "\n\n";
-	return event;
 }
 
 vector<string> SplitPath(const string &path) {
@@ -1901,12 +1881,15 @@ ResponseMode ResponseModeFor(const vector<string> &names) {
 }
 
 //! Wire format for multi-row data responses (not html/text column modes).
-enum class BodyFormat { JSON, NDJSON, CSV, PARQUET, ARROW, BINARY };
+enum class BodyFormat { JSON, NDJSON, CSV, PARQUET, ARROW, BINARY, SSE };
 
 BodyFormat ParseBodyFormatToken(const string &token) {
 	auto t = StringUtil::Lower(token);
 	if (t == "binary") {
 		return BodyFormat::BINARY;
+	}
+	if (t == "sse") {
+		return BodyFormat::SSE;
 	}
 	if (t == "ndjson") {
 		return BodyFormat::NDJSON;
@@ -1974,7 +1957,7 @@ double ParseAcceptQ(const string &token) {
 BodyFormat ResolveBodyFormat(const QuackapiRoute &route, const quackapi_httplib::Request &req) {
 	auto route_fmt = StringUtil::Lower(route.response_format.empty() ? "json" : route.response_format);
 	if (route_fmt == "ndjson" || route_fmt == "csv" || route_fmt == "parquet" || route_fmt == "arrow" ||
-	    route_fmt == "arrows" || route_fmt == "binary") {
+	    route_fmt == "arrows" || route_fmt == "binary" || route_fmt == "sse") {
 		return ParseBodyFormatToken(route_fmt);
 	}
 	// Default / explicit json: negotiate Accept when present.
@@ -5418,19 +5401,19 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 						    return true;
 					    }
 
-					    auto names = QuackapiNames(state->result->GetNames());
+					    vector<idx_t> columns(chunk->ColumnCount());
+					    std::iota(columns.begin(), columns.end(), idx_t(0));
+					    QuackapiRowWriter writer(QuackapiRowFormat::EVENT, QuackapiNames(state->result->GetNames()),
+					                             state->result->GetTypes(), columns);
+					    writer.SetChunk(*chunk);
 					    string buf;
 					    for (idx_t row = 0; row < chunk->size(); row++) {
-						    vector<Value> cols(chunk->ColumnCount());
-						    for (idx_t col = 0; col < chunk->ColumnCount(); col++) {
-							    cols[col] = chunk->GetValue(col, row);
-						    }
-						    auto event = FormatSseEvent(names, cols);
-						    if (state->sent_bytes + buf.size() + event.size() > state->max_bytes) {
+						    writer.AppendRow(row, buf);
+						    buf += '\n';
+						    if (state->sent_bytes + buf.size() > state->max_bytes) {
 							    state->closed = true;
 							    return false;
 						    }
-						    buf += event;
 					    }
 					    state->sent_bytes += buf.size();
 					    state->rows_sent += static_cast<int64_t>(chunk->size());
@@ -6895,6 +6878,7 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	QuackapiSetServingBudget(*stream_con, options.query_timeout_ms, options.max_response_bytes);
 	QuackapiSetNesting(*stream_con, options.nesting);
 	const bool csv = *route.body_format == BodyFormat::CSV;
+	const bool events = *route.body_format == BodyFormat::SSE;
 	string text;
 	shared_ptr<QuackapiRowStream> rows;
 	bool more;
@@ -6902,7 +6886,9 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 		QuackapiQueryDeadline first_rows(*stream_con, options.query_timeout_ms);
 		run.live_request.Querying(first_rows);
 		rows = make_shared_ptr<QuackapiRowStream>(stream_con, *route.handler_sql, *route.named_values,
-		                                          csv ? QuackapiRowFormat::CSV : QuackapiRowFormat::JSON_OBJECT);
+		                                          csv      ? QuackapiRowFormat::CSV
+		                                          : events ? QuackapiRowFormat::EVENT
+		                                                   : QuackapiRowFormat::JSON_OBJECT);
 		if (!match.route.returns.empty() && !QuackapiAnswersReturns(match.route.returns, rows->Names())) {
 			throw InvalidInputException("Route %s no longer answers the columns its RETURNS declares",
 			                            match.route.name);
@@ -6915,6 +6901,11 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 		return;
 	}
 	res.status = rows->Control().Status(match.route.status);
+	if (events) {
+		res.set_header("Cache-Control", "no-cache");
+		// Tells nginx to pass each event on at once.
+		res.set_header("X-Accel-Buffering", "no");
+	}
 	for (auto &header : rows->Control().Headers()) {
 		res.set_header(header.first, header.second);
 	}
@@ -6934,7 +6925,9 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	auto sent_bytes = make_shared_ptr<idx_t>(0);
 	const auto status = res.status;
 	res.set_chunked_content_provider(
-	    csv ? "text/csv; charset=utf-8" : "application/x-ndjson",
+	    csv      ? "text/csv; charset=utf-8"
+	    : events ? "text/event-stream"
+	             : "application/x-ndjson",
 	    [this, rows, sent_bytes, place, text, more](size_t, quackapi_httplib::DataSink &sink) mutable -> bool {
 		    // Returning false drops the connection without the closing chunk, so that a client can tell a
 		    // failed answer from a complete one.
@@ -7014,7 +7007,8 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		for (auto c : data_cols) {
 			data_names.push_back(names[c]);
 		}
-		auto mode = match.route.table_api ? ResponseMode::JSON : ResponseModeFor(data_names);
+		auto mode =
+		    match.route.table_api || body_format == BodyFormat::SSE ? ResponseMode::JSON : ResponseModeFor(data_names);
 		const bool object_envelope =
 		    StringUtil::Lower(match.route.response_envelope.empty() ? "array" : match.route.response_envelope) ==
 		    "object";
@@ -7091,9 +7085,12 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 			row_format = QuackapiRowFormat::TEXT;
 		} else if (body_format == BodyFormat::CSV) {
 			row_format = QuackapiRowFormat::CSV;
+		} else if (body_format == BodyFormat::SSE) {
+			row_format = QuackapiRowFormat::EVENT;
 		}
 		const bool line_per_row =
-		    mode == ResponseMode::JSON && (body_format == BodyFormat::CSV || body_format == BodyFormat::NDJSON);
+		    mode == ResponseMode::JSON &&
+		    (body_format == BodyFormat::CSV || body_format == BodyFormat::NDJSON || body_format == BodyFormat::SSE);
 		QuackapiRowWriter writer(row_format, names, types, data_cols);
 		vector<vector<Value>> rows;
 		string body;
@@ -7236,6 +7233,9 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 			content_type = "application/x-ndjson";
 		} else if (body_format == BodyFormat::CSV) {
 			content_type = "text/csv; charset=utf-8";
+		} else if (body_format == BodyFormat::SSE) {
+			content_type = "text/event-stream";
+			res.set_header("Cache-Control", "no-cache");
 		} else if (body_format == BodyFormat::PARQUET) {
 			body.clear(); // Non-empty Parquet results are handled from native chunks above.
 			content_type = "application/vnd.apache.parquet";

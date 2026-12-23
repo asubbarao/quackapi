@@ -1,0 +1,55 @@
+# name: test/sql/quackapi_events.test
+# description: FORMAT sse and the sse_ columns
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE ROUTE count POST '/count' FORMAT sse AS SELECT i AS id, 'n' || i AS text FROM range($n::INTEGER) t(i);
+
+query III
+SELECT status, headers['Content-Type'], replace(decode(body), chr(10), '|')
+FROM quackapi_request('POST', '/count', '{"n": 2}');
+----
+200	text/event-stream	id: 0|data: {"id":0,"text":"n0"}||id: 1|data: {"id":1,"text":"n1"}||
+
+statement ok
+CREATE ROUTE every_field GET '/fields' FORMAT sse AS SELECT * FROM (VALUES
+  ('start', 'a' || chr(10) || 'b', 5000, 'hello', 'one' || chr(13) || chr(10) || 'two' || chr(10)),
+  (NULL, NULL, NULL, 'only a comment', NULL),
+  (NULL, NULL, NULL, NULL, '')) t(sse_event, sse_id, sse_retry, sse_comment, sse_data);
+
+query I
+SELECT replace(decode(body), chr(10), '|') FROM quackapi_request('GET', '/fields');
+----
+: hello|event: start|id: a b|retry: 5000|data: one|data: two|data: ||: only a comment||data: ||
+
+# The other columns stay JSON; response_status and response_headers still shape the answer.
+statement ok
+CREATE ROUTE mixed GET '/mixed' FORMAT sse AS
+  SELECT 'add' AS sse_event, {'a': 1} AS item, 202 AS response_status, {'X-Kind': 'live'} AS response_headers;
+
+query III
+SELECT status, headers['X-Kind'], replace(decode(body), chr(10), '|') FROM quackapi_request('GET', '/mixed');
+----
+202	live	event: add|data: {"item":{"a":1}}||
+
+statement ok
+CREATE ROUTE nested GET '/nested' FORMAT sse AS SELECT [1, 2] AS sse_data;
+
+query I
+SELECT replace(decode(body), chr(10), '|') FROM quackapi_request('GET', '/nested');
+----
+data: [1,2]||
+
+query I
+SELECT decode(body)->'$.paths./mixed.get.responses.200.content' FROM quackapi_request('GET', '/openapi.json');
+----
+{"text/event-stream":{"schema":{"type":"string"}}}
+
+statement error
+CREATE ROUTE tool GET '/tool' FORMAT sse MCP TOOL 'Counts' AS SELECT 1 AS n;
+----
+FORMAT sse sends rows while the query runs

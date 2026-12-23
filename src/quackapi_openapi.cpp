@@ -818,6 +818,10 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			if (!object_envelope) {
 				response_schema = "{\"type\":\"array\",\"items\":" + response_schema + "}";
 			}
+		} else if (response_format == "sse") {
+			content_type = "text/event-stream";
+			response_desc = "Server-sent events, one for each row";
+			response_schema = "{\"type\":\"string\"}";
 		} else if (response_format == "binary") {
 			content_type = "application/octet-stream";
 			response_desc = "Raw binary body; the handler may provide a different content_type";

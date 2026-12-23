@@ -574,7 +574,8 @@ string QuackapiMcpToolError(const QuackapiRoute &route) {
 		return "FORMAT " + route.response_format + " answers with bytes, and a tool result is text";
 	}
 	if (route.stream) {
-		return "WITH (stream := true) sends rows while the query runs, and a tool result comes all at once";
+		return string(route.response_format == "sse" ? "FORMAT sse" : "WITH (stream := true)") +
+		       " sends rows while the query runs, and a tool result comes all at once";
 	}
 	return string();
 }

@@ -322,21 +322,23 @@ string RouteClauses::Require() {
 	return route.require_auth.empty() ? "Expected AS <select> after REQUIRE <auth>" : string();
 }
 
-//! FORMAT json|ndjson|csv|parquet|arrow|binary
+//! FORMAT json|ndjson|csv|parquet|arrow|binary|sse
 string RouteClauses::Format() {
 	auto format = StringUtil::Lower(QuackapiConsumeToken(rest));
 	if (format.empty()) {
-		return "FORMAT expects json, ndjson, csv, parquet, arrow, or binary";
+		return "FORMAT expects json, ndjson, csv, sse, parquet, arrow, or binary";
 	}
 	// "arrows" is a friendly alias of the nanoarrow COPY format name.
 	if (format == "arrows") {
 		format = "arrow";
 	}
 	if (format != "json" && format != "ndjson" && format != "csv" && format != "parquet" && format != "arrow" &&
-	    format != "binary") {
-		return "FORMAT must be json, ndjson, csv, parquet, arrow, or binary";
+	    format != "binary" && format != "sse") {
+		return "FORMAT must be json, ndjson, csv, sse, parquet, arrow, or binary";
 	}
 	route.response_format = format;
+	// An event is worth sending when it happens.
+	route.stream = route.stream || format == "sse";
 	return string();
 }
 
@@ -712,8 +714,9 @@ string RouteClauses::With() {
 				return "stream must be true or false";
 			}
 			route.stream = flag == "true";
-			if (route.stream && route.response_format != "csv" && route.response_format != "ndjson") {
-				return "stream := true needs FORMAT csv or FORMAT ndjson";
+			if (route.stream && route.response_format != "csv" && route.response_format != "ndjson" &&
+			    route.response_format != "sse") {
+				return "stream := true needs FORMAT csv, FORMAT ndjson or FORMAT sse";
 			}
 		} else if (key == "extra") {
 			auto extra = StringUtil::Lower(value);
@@ -836,7 +839,7 @@ string RouteClauses::Parse() {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
-//!     [STATUS <n>] [REQUIRE <auth> [OPTIONAL]] [FORMAT json|ndjson|csv|parquet|arrow|binary]
+//!     [STATUS <n>] [REQUIRE <auth> [OPTIONAL]] [FORMAT json|ndjson|csv|sse|parquet|arrow|binary]
 //!     [ENVELOPE array|object] [EMPTY STATUS <n> [BODY '<json>']]
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
 //!     [GROUP <name> | IN GROUP <name>]
