@@ -81,6 +81,7 @@ outside port with `-p`.
 ## What is in the image
 
 - DuckDB 2.0 with quackapi built in, on a base with no shell or package manager. It runs as user 65532, not root.
+- The [memory allocator setting](performance.md) that makes every route faster is on.
 - The JSON, Parquet and time zone extensions. DuckDB downloads others when they are first used, which needs internet
   access. Install one while building your own image to avoid that:
 

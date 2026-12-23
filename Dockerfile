@@ -41,6 +41,8 @@ COPY --from=build --chown=65532:65532 /out/ /
 COPY docker/ /usr/share/quackapi/
 # examples/orders/app.sql reads this. Loopback inside a container cannot be reached from outside it.
 ENV QUACKAPI_HOST=0.0.0.0
+# Makes every route faster: docs/guide/performance.md
+ENV GLIBC_TUNABLES=glibc.malloc.tcache_count=65535
 WORKDIR /app
 VOLUME /data
 EXPOSE 8000
