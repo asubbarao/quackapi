@@ -1,6 +1,6 @@
 # Function reference — every `quackapi_*`
 
-Authoritative list from [FEATURE_STATUS §1.4](../FEATURE_STATUS.md) (live registry). Signatures from `src/` and versioned tests. One-line examples were run against `build/release/duckdb -unsigned`.
+Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ---
 
@@ -34,7 +34,7 @@ SELECT * FROM quackapi_serve(
 );
 
 -- Supervised process (launchd / KeepAlive): hold until quackapi_stop or SIGINT/SIGTERM.
--- listen_url is still emitted first; the query stays open afterward.
+-- The shell prints listen_url only when the server stops, so print the address yourself if people need it.
 SELECT * FROM quackapi_serve(8000, block := true);
 ```
 
@@ -488,7 +488,7 @@ back. Policy-bound databases fail closed with 403. Caller deadlines and response
 budgets propagate into nested execution; NULL scalar input produces NULL.
 
 This runs with the SQL caller's privileges and does not apply route auth,
-middleware, rate limits, or access logging. See the [README](../../README.md#quackapi_selfdispatchsql-the-exec-route-without-http)
+middleware, rate limits, or access logging. See the [guide](../guide/sql-over-http.md)
 for execution scheduling, visibility and error details.
 
 ---
