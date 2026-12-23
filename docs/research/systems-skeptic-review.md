@@ -1,96 +1,131 @@
 # Quack API: a systems skeptic's review
 
-Written 2026-12-22 against commit `7281e02` (DuckDB 2.0.1, linux_amd64). The brief was to be blunt:
-test the claims, measure against a FastAPI + DuckDB equivalent, and say what breaks. Everything
-marked **measured** was run on a 4 vCPU / 15 GB Xeon VM, load generator (`oha`) on the same box, so
-read ratios, not absolute numbers. Scripts and raw results are in [`systems-skeptic/`](systems-skeptic/).
-Anything I could not run is marked **not run**.
+Revised 2026-12-23, against commit `7281e02` (DuckDB 2.0.1, linux_amd64). The brief was to be blunt:
+test the claims, measure against a FastAPI + DuckDB equivalent, and say what breaks. **Measured**
+means run on a 4 vCPU VM with the load generator on the same box, so read ratios, not absolute
+numbers. **CI** means run on a GitHub Actions runner with the published `quackapi` and `shellfs`
+builds (workflow "Research skeptic"). Scripts and raw results are in [`systems-skeptic/`](systems-skeptic/).
+
+## What the first version got wrong
+
+1. **It never tested self-dispatch**, which is the part that has no equal. It is now the first section.
+2. **It called idle keep-alive connections a defect.** It is a default. `worker_threads`,
+   `keep_alive_timeout_sec`, `keep_alive_max_count` and `read_timeout_sec` exist on `quackapi_serve`,
+   and with them set the problem is gone (table below).
+3. **It dismissed the novelty by listing ClickHouse, SQL Server 2005 and Omnigres.** Those systems
+   declare HTTP routes in SQL. None of them does what a Quack API route can do inside one statement.
+   The comparison is redone capability by capability.
 
 ## Verdict
 
-Quack API is a good idea executed further than I expected, and it is being sold with the wrong
-headline. "The HTTP server and the database are the same process for the first time" is not true and
-not the point. What is true: for endpoints that are a query, it deletes the layer that does nothing
-but copy rows into Python objects and back out as JSON, and that layer is where FastAPI spends its
-time. Under concurrency it is 2 to 3.5 times faster with a quarter of the code, and its default
-overload behaviour is better than FastAPI's.
+The claim that holds, stated precisely: **Quack API is the only shipped system I could find where an
+embedded database is the HTTP server and a route is one declarative statement that can write and run
+further statements per row (queries, DDL, file reads and writes, outbound HTTP, shell and Python), in
+parallel across DuckDB's threads, with every result and every error returned to that same statement
+as typed rows.** Pieces of that exist elsewhere. The combination does not.
 
-It also has one hole that would take it down in front of real browsers today (idle keep-alive
-connections eat the worker pool), routes that vanish on restart, and a same-process design where one
-bad extension kills the API, the scheduler, the queue and the only writer to the data at once. None
-of that is fatal. All of it has to be said out loud.
+On top of that, for plain query-shaped endpoints it is 2 to 3.5 times faster than FastAPI + DuckDB
+under concurrency in a quarter of the code, and it sheds overload where FastAPI freezes.
 
-## The problems HTTP servers actually have, and what this does about them
+What still has to be said out loud: routes are lost on restart, a schema change breaks a route only
+at request time, shell routes are injectable unless the author quotes, and one process means one
+fate. Those are in the limits section with evidence.
 
-Ranked roughly by how often they cost teams time and money.
+## Self-dispatch: what one statement can do
+
+`quackapi_selfdispatch(sql)` runs SQL text on the same database from inside a query and returns a
+receipt (`status`, typed `rows`, `columns`, `error`). Because the text is built from rows, a CTE can
+generate a different statement per row and the next CTE can read what came back.
+
+| Pattern | Result | Where |
+|---|---|---|
+| Ordered steps in one statement: `CREATE TABLE`, `ALTER`, `INSERT`, `CREATE TABLE AS`, `DROP`, `SELECT` | Works. Steps aggregated with `string_agg(sql, '; ' ORDER BY idx)` into one dispatch ran in order and returned the last result | Measured |
+| Dependent stages: stage 2's SQL is built from stage 1's receipt, stage 3 drops the table | Works, 18 ms for three stages | Measured |
+| Write a file, `chmod` it, run Python on it, read Python's answer back as rows | Works in one statement: mode came back `640`, Python's sum `400`, 29 ms | CI |
+| 10 outbound API calls of 100 ms each from one statement | 108 ms (serial: 1,000 ms) | Measured |
+| 100 such calls | 616 ms (serial: 10,000 ms), 16x | Measured |
+| 32 shell commands that each take 0.5 s (real shellfs) | 8.1 s at `threads = 4`, **1.02 s at `threads = 32`** (serial: 16 s), 16x | CI |
+| Write 400 files of five formats, one dispatch per file | 400 of 400 ok in 106 ms (CI), 212 ms (local) | Both |
+| Walk 400 files, pick the reader with `CASE` on the extension (`read_csv`, `read_csv` with tab, `read_json`, `read_text`, `read_blob`), dispatch one read per path | 400 of 400 ok in 124 ms (CI), 287 ms local. The same reads as a Python loop: 453 ms | Both |
+| 16 CPU-heavy aggregations dispatched together | 1.29 s against 2.80 s one after another | Measured |
+| A failing step in the middle of a batch | Receipt is 422 and names the statement (`Statement 2 of 3 failed: ...`). It is data, not an exception, so the outer query continues | Measured |
+
+Three things to know, all measured:
+
+- **Order comes from how you build the program, not from the aggregate.** `ORDER BY` and
+  `WITH ORDINALITY` give ordered execution when they order the steps *into one dispatch* (as
+  duckstack's `/async` route does), or when each CTE reads the previous receipt. One dispatch per row
+  is parallel: with 200 logging steps, `array_agg(selfdispatch(s) ORDER BY idx)` ran 16 out of order
+  and `unnest ... WITH ORDINALITY` ran 50 out of order. That is the feature, not a bug, but it means
+  dependent steps must not be separate rows.
+- **Parallelism is DuckDB's `threads`.** I/O-bound dispatch scales with it directly (4 threads: 2x,
+  32 threads: 16x on the same 4-core runner). For shell and HTTP fan-out, raise `threads` above the
+  core count.
+- **A batch is not a transaction** unless it opens one. After a failed step the earlier steps stay.
+
+hostfs has no published linux_amd64 build for DuckDB 2.0.1 (404 from the community repository), so
+the walk used `glob()`. The per-file `CASE` reader is the same either way.
+
+### As a route
+
+One route that calls 10 APIs concurrently, writes the answers to a JSON file, reads the file back
+and returns a summary: 15 lines of SQL, 29 lines of async FastAPI with httpx. **Measured**: both
+answer in 114 ms p50 with one client. At 8 clients on 4 threads FastAPI's event loop is ahead
+(33 against 26 requests a second), because dispatch concurrency is bounded by `threads`.
+
+Shell routes with real shellfs, **CI**, per request including the curl client: plain SQL route
+3 to 4 ms, `echo` through shellfs 6 to 8 ms, `python3 -c` through shellfs 24 to 29 ms. So a shell
+route costs about 3 ms and a Python route about 20 to 25 ms. That is fine for most internal services
+and wrong for a hot path.
+
+## Who else can do this
+
+Checked against the capability list, not against "serves HTTP".
+
+| Capability | Quack API | ClickHouse | SQL Server 2005 | Omnigres / Postgres |
+|---|---|---|---|---|
+| HTTP routes declared in SQL | Yes | Yes, [`CREATE HANDLER`](https://clickhouse.com/docs/reference/statements/create/handler) | Yes, [`CREATE ENDPOINT`](https://technet.microsoft.com/en-us/library/cc280436.aspx), SOAP only, since removed | Yes, [router table and SQL functions](https://docs.omnigres.org/omni_httpd/intro) |
+| Embedded: one process started from a file, no server install | Yes | No | No | No |
+| A query generates statements per row and runs them, results back as typed rows | Yes | No | No. Dynamic SQL is procedural T-SQL, not usable inside a `SELECT` | Partly: [`dblink`](https://www.postgresql.org/docs/14/contrib-dblink-exec.html) or a custom PL function, and the caller must declare the result columns |
+| Those statements run in parallel | Yes, follows `threads` | No | No | No, serial |
+| DDL steps in sequence from one statement | Yes | No | No (a batch, not a statement) | Through `dblink_exec`, one connection each |
+| Several outbound HTTP calls from one query | Yes, 10 in 108 ms | Reads only, through table functions | Not built in | Yes, [`omni_httpc.http_execute`](https://docs.omnigres.org/omni_httpc/reference) takes several requests |
+| Run a shell or Python command given as text in the query | Yes, shellfs | No. [`executable()`](https://clickhouse.com/docs/reference/functions/table-functions/executable) runs a named script from the server's `user_scripts` folder | [`xp_cmdshell`](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/xp-cmdshell-transact-sql), off by default, a procedure, so not inside a query | `COPY FROM PROGRAM` as superuser, a statement and not an expression; or plpython |
+| Errors come back as rows | Yes, receipts | No | No | No |
+
+The ClickHouse, Omnigres and SQL Server cells on routes, `executable()`, `omni_httpc` and
+`xp_cmdshell` are from the linked documentation. The cells on dynamic SQL, `COPY FROM PROGRAM` and
+ClickHouse's outbound reads are from my own knowledge of those products and were not re-run. A
+separate test in this project (quackapi PR 73) ran the same composed program on Postgres 16 and
+ClickHouse: Postgres matched only with three custom plpython3u functions and ran serially;
+ClickHouse refused arbitrary commands and DDL inside a `SELECT`.
+
+So the accurate statement is not "first database to serve HTTP". It is the claim in the verdict.
+The closest relative is Postgres with dblink and PL/Python, which needs procedural code, a declared
+result shape and a server, and is serial.
+
+## The problems HTTP servers actually have
 
 | # | Problem | Quack API | Evidence |
 |---|---------|-----------|----------|
-| 1 | The same shape declared four times (table, ORM model, DTO, OpenAPI) and drifting | **Addresses**, with a catch | One definition; OpenAPI is derived from the prepared statement. Catch: drift moves to runtime (see limit 4) |
-| 2 | ORM and serialization overhead, N+1 queries | **Addresses** | No ORM, one statement per route. Measured 2 to 3.5x throughput at 32+ clients |
-| 3 | App-to-DB connection pools: exhaustion, sizing, leaks | **Addresses**, then reinvents | No pool to an embedded DB. But the fixed 32-thread HTTP pool is the new pool, and it starves (limit 1) |
-| 4 | Broken authorization (OWASP API #1, #3, #5) | **Could** | Row and masking policies keyed on verified JWT claims live where the data lives, which is the right place. Today: HS256 only, no auth on WebSocket streams |
-| 5 | Unbounded resource use, missing timeouts, overload collapse (OWASP API #4) | **Mostly addresses** | Deadline, response cap and bounded queue are on by default. Measured: FastAPI collapsed where Quack API shed load. Two holes (limits 1 and 6) |
-| 6 | SQL injection | **Addresses** for SQL routes, **reopens** for shell and exec routes | Params are bound. `name=ann' OR '1'='1` returned `[]`. Shell routes: limit 5 |
-| 7 | Background jobs, cron, queues needing Redis and a worker fleet | **Addresses** at small scale | Queue is a table, cron is an extension, async is a route (duckstack `/async`) |
-| 8 | Deploys, rollbacks, config drift | **Half** | `CREATE OR REPLACE ROUTE` is a hot reload with no restart. But routes are not in the catalog and not transactional (limit 2) |
-| 9 | Observability | **Partly** | JSON access log, request id, W3C `traceparent`, access log into a table you can query. No metrics endpoint or OTLP export found in `src/` |
-| 10 | Dependency sprawl and patching | **Trades** | No Python tree. Instead: community extensions fetched at runtime, a vendored httplib, builds pinned to one DuckDB version, one maintainer |
-| 11 | Horizontal scale and high availability | **Does not** | One writer per file. A restart is downtime |
-| 12 | TLS | **Does not** | Needs a reverse proxy, by design |
-| 13 | Error bodies leaking internals | **Worse** | A broken route answers 500 with the binder error and the SQL text |
+| 1 | The same shape declared four times (table, ORM model, DTO, OpenAPI) and drifting | **Addresses**, with a catch | One definition; OpenAPI comes from the prepared statement. The drift moves to runtime (limit 2) |
+| 2 | ORM and serialization overhead, N+1 queries | **Addresses** | No ORM, one statement per route. 2 to 3.5x at 32+ clients |
+| 3 | Glue services: a route that calls three APIs, touches a file and runs a script | **Addresses** | Self-dispatch section. One statement, parallel, errors as rows |
+| 4 | App-to-DB connection pools | **Addresses** | No pool to an embedded DB. The HTTP worker pool has sane settings but small defaults |
+| 5 | Broken authorization (OWASP API #1, #3, #5) | **Could** | Row and masking policies on verified JWT claims sit where the data is. Today HS256 only, no auth on WebSocket streams |
+| 6 | Unbounded resource use, overload collapse (OWASP API #4) | **Mostly addresses** | Deadline, response cap and bounded queue on by default. FastAPI froze where Quack API shed load |
+| 7 | SQL injection | **Addresses** for SQL routes | Params are bound: `name=ann' OR '1'='1` returned `[]`. Shell routes need quoting (limit 3) |
+| 8 | Background jobs, cron, queues needing Redis and workers | **Addresses** at small scale | Queue is a table, cron is an extension, async is a route |
+| 9 | Deploys and rollbacks | **Half** | `CREATE OR REPLACE ROUTE` is a hot reload. Routes are not in the catalog (limit 1) |
+| 10 | Observability | **Partly** | JSON access log, request id, W3C traceparent, access log into a table. No metrics endpoint or OTLP export found in `src/` |
+| 11 | Dependency sprawl | **Trades** | No Python tree. Instead: extensions fetched at runtime, builds pinned to one DuckDB version, one maintainer |
+| 12 | Horizontal scale, high availability | **Does not**, alone | One writer per file. The two-process layout (Quack API front, compute behind on the Quack protocol) is the answer and was not benchmarked here |
+| 13 | TLS | **Does not** | Reverse proxy, by design |
 
-## The five claims
+## Plain routes against FastAPI + DuckDB
 
-**1. "First time the HTTP server and the database are the same process." False.**
-ClickHouse has `CREATE HANDLER name URL '/users/(?P<id>\d+)' AS SELECT ... {id:UInt64}`, which is
-route DDL with typed parameters in an OLAP database. SQL Server 2005 had `CREATE ENDPOINT ... FOR SOAP`
-(deprecated in 2008). Oracle has served HTTP from inside the database since the embedded PL/SQL
-gateway. Omnigres `omni_httpd` runs the HTTP server in Postgres workers with handlers in SQL. kdb+,
-CouchDB and ArangoDB Foxx all answer HTTP from the database process. And FastAPI + DuckDB is
-*already* one process, because DuckDB is a library. What Quack API removes is not a process
-boundary. It removes the interpreter between the socket and the query.
-
-What is actually new: an **embedded** analytical engine, so the whole backend is one file you can
-start in a test, plus framework-level features the others lack in one place (422 bodies shaped like
-FastAPI's, OpenAPI, auth, groups, queue, streams, policies as DDL). That is a real combination.
-Say that instead.
-
-**2. "Types and validation come from the database, so no Pydantic." Mostly true for requests, not for responses.**
-Measured: bad path int, out-of-range, missing field, wrong body type, malformed JSON and overflowing
-BIGINT all return 422 with the same `loc`/`type` structure Pydantic gives. Wrong method gives 405.
-What you do not get:
-- **A response contract.** A `SELECT *` route started returning a new `ssn` column the moment the
-  table gained one. Pydantic's `response_model` would have dropped it.
-- **Safe numbers.** BIGINT, HUGEINT and DECIMAL go out as bare JSON numbers. `JSON.parse` turned
-  `9223372036854775807` into `9223372036854776000` and a DECIMAL(38,10) into a float. FastAPI sends
-  Decimal as a string. For money or 64-bit ids this silently corrupts data in every JavaScript client.
-- **Nested bodies without a second extension.** `BODY SCHEMA` needs `json_schema` from a different
-  repository (**not run**: that host is blocked here).
-
-**3. "Routes are defined once, in SQL." True, and they are forgotten on restart.**
-Measured: create a route, close the database, reopen: zero routes, table still there.
-`BEGIN; CREATE ROUTE; ROLLBACK` leaves the route in place. So "defined once" means "re-run your
-setup file on every boot", and a route cannot be deployed atomically with the schema change it needs.
-
-**4. "A route can be shellfs, so you have all of computing." True, and it costs what a fork costs.**
-**Not run** with shellfs itself (extension host blocked), so this is from the code and from
-measuring the unavoidable part: spawning `python3 -c 'print(1)'` costs 14 ms here, and 61 ms once it
-imports `json` and `urllib`. An in-process route costs 0.6 ms. A Python shell route therefore tops
-out around 70 requests a second per core, and each one holds one of 32 workers while it runs. That
-is CGI. Fine for a deploy hook, wrong for a hot path. The isolation is the upside: a crashing child
-cannot take the server with it.
-
-**5. "About 30% less code." Understated for query-shaped endpoints, and the code did not disappear.**
-Five matched routes with validation: 16 lines of SQL against 62 non-blank lines of idiomatic FastAPI
-with response models (916 against 2,106 characters). That is 74% fewer lines. The honest accounting
-adds the 24,500 lines of C++ in this extension that you now depend on instead of FastAPI, Starlette
-and Pydantic, which have thousands of production users finding their bugs.
-
-## Measurements
-
-Same DuckDB file (1M-row `items`), same five routes, one process each. FastAPI uses sync handlers,
-a cursor per request, Pydantic response models, uvicorn with uvloop. Six seconds per cell.
+Same DuckDB file (1M-row `items`), same five routes, one process each. FastAPI: sync handlers, a
+cursor per request, Pydantic response models, uvicorn with uvloop. **Measured**, six seconds a cell.
 
 | Route | Clients | Quack API req/s | FastAPI req/s | Ratio | Quack API p50 / p99 ms | FastAPI p50 / p99 ms |
 |---|---:|---:|---:|---:|---|---|
@@ -104,111 +139,83 @@ a cursor per request, Pydantic response models, uvicorn with uvloop. Six seconds
 | insert | 32 | 1,215 | 714 | 1.7x | 26 / 77 | 44 / 66 |
 | insert | 128 | 1,255 | 625 | 2.0x | 26 / 82 | 207 / 504 |
 
-Reading it:
-- **Single client, it is no faster, and on a trivial route it is slower.** Every route pays for a
-  fresh connection and a prepare, about 0.6 ms. FastAPI answers a constant in 0.23 ms.
-- **The win is concurrency**, because there is no GIL between the socket and the engine. FastAPI's
-  p50 at 128 clients is 8 to 17 times worse.
-- **When the query dominates, the framework does not matter.** The aggregate is a tie.
-- Memory is a wash: 115 MB idle each, Quack API 180 MB against FastAPI 240 MB under load (the
-  Quack API number includes a Python host process I used to load the extension).
-- A 1.9 ms primary-key lookup is slow for either stack. This engine is not built for point reads.
+- With one client it is no faster, and a trivial route is slower: about 0.6 ms for a fresh
+  connection and a prepare.
+- The win is concurrency. There is no GIL between the socket and the engine.
+- When the query dominates (the aggregate) it is a tie.
+- Code: 16 lines of SQL against 62 non-blank lines of FastAPI with response models.
+- Validation: bad path int, out of range, missing field, wrong type, malformed JSON and BIGINT
+  overflow all returned 422 with the same `loc`/`type` shape Pydantic gives.
+- Overload, 400 simultaneous 2-second queries with a 3 s budget: Quack API answered 288 with 504,
+  dropped 112 connections and was healthy in 27 s. FastAPI timed out 270 clients at 120 s and could
+  not answer `/hello` for a minute.
 
-Overload, **measured** with 400 simultaneous 2-second queries and a 3 s budget: Quack API answered
-288 with 504, dropped 112 connections, and was healthy again in 27 s. FastAPI queued everything,
-timed out 270 clients at 120 s and could not answer `/hello` for a minute. Quack API's defaults are
-the better ones.
+## Keep-alive and idle connections
+
+Each connection holds a worker thread while it is open, so the limit on open connections is
+`worker_threads`. The defaults are 32 workers, a 10 s keep-alive and a 30 s read timeout. **Measured**,
+time for a new client to get `/hello` answered:
+
+| `quackapi_serve` settings | 32 idle keep-alive clients | 1,000 idle keep-alive | 300 silent sockets | 300 half-sent requests | hello req/s at 32 clients |
+|---|---|---|---|---|---|
+| defaults | 9,965 ms | 1.4 ms | connection dropped | connection dropped | 6,984 |
+| `worker_threads := 256` | 1.5 ms | 1.6 ms | 9,699 ms | 39,707 ms | 7,854 |
+| `keep_alive_timeout_sec := 1` | 963 ms | 3.1 ms | connection dropped | connection dropped | 6,538 |
+| `keep_alive_max_count := 1` (no keep-alive) | 2.2 ms | 1.7 ms | connection dropped | connection dropped | 5,581 |
+| `worker_threads := 1024, keep_alive_timeout_sec := 2, read_timeout_sec := 5` | **1.9 ms** | **1.5 ms** | **2.3 ms** | **2.2 ms** | 6,410 |
+
+With the last row everything answers in about 2 ms, memory is 99 MB against 89 MB, and throughput
+is unchanged. So this is not a defect. Two things remain worth doing in the project: ship larger
+defaults (32 workers is small for anything a browser talks to), and say in the README that open
+connections are bounded by `worker_threads`.
 
 ## Real limits, worst first
 
-1. **Idle connections starve the server. Measured.** 32 clients that made one request and then sat
-   idle on keep-alive (what browsers do) made the next client wait 9.97 s. 32 sockets that connect
-   and send nothing: 9.5 s. 40 half-sent requests: 39.5 s. uvicorn answered in 1 to 3 ms in every
-   case. A worker thread is parked on each connection. Thirty-two open tabs, or one `for` loop of
-   `nc`, is a full outage including `/health`. Put a proxy in front or fix the model; today this is
-   the thing that would page you.
-2. **Routes are process state. Measured.** Not in the catalog, not transactional, gone on restart.
-3. **Same process, same fate.** Not a benchmark, just the design: a segfault in any loaded
-   extension, or the kernel OOM killer, takes the API, cron, the queue workers and the only writer
-   together. DuckDB's own out-of-memory is contained (measured: error returned, server alive), but
-   resident memory was 2.2 GB under a 2 GB limit after the queries had ended.
-4. **Schema drift fails at request time. Measured.** Rename a column and the route answers 500 with
-   `Binder Error ... LINE 1: SELECT id, name FROM people` in the body. Nothing re-checks routes
-   when the schema changes.
-5. **Shell routes throw away the injection safety.** duckstack's `/ci/wait` renders `$repo` and
-   `$run` into a shell command with `autoescape := false`. Read, **not run**: a `repo` containing
-   `; rm -rf ~ #` is a command. That server is loopback-only, which is the only reason it is fine.
-   The same applies to exec routes (`AS $sql`): measured, it read `/etc/passwd` when asked.
+1. **Routes are process state. Measured.** Create a route, close the database, reopen: zero routes,
+   table still there. `BEGIN; CREATE ROUTE; ROLLBACK` leaves the route. Every boot re-runs the setup
+   file, and a route cannot ship atomically with the schema change it needs.
+2. **Schema drift fails at request time. Measured.** Rename a column and the route answers 500 with
+   the binder error and its SQL in the body. A `SELECT *` route started returning a new `ssn` column
+   the moment the table gained one. Nothing re-checks routes when the schema changes.
+3. **A shell route is as injectable as its author makes it. CI.** A route built as
+   `'echo hello ' || $name || ' |'` called with `name=x; id` ran `id` and returned the runner's uid.
+   SQL parameters are bound, shell text is not. duckstack's `/ci/wait` has the same shape and is safe
+   only because it listens on loopback. A shell-quoting function in the extension would close this.
+4. **Same process, same fate.** A segfault in any loaded extension, or the kernel OOM killer, takes
+   the API, cron, the queue and the only writer together. DuckDB's own out-of-memory is contained
+   (measured: error returned, server alive). Shell routes are isolated, which is a real advantage of
+   doing risky work through shellfs.
+5. **Numbers lose precision in JavaScript. Measured.** BIGINT, HUGEINT and DECIMAL go out as bare
+   JSON numbers. `JSON.parse` turned `9223372036854775807` into `9223372036854776000`.
 6. **The query deadline has a hole. Measured.** `SELECT len(range(100000000))` ran 15 s under a 3 s
-   budget, because the work happens during planning. That server also took over 10 s to start, which I
-   put down to the same folding at `CREATE ROUTE` time.
-7. **Concurrent updates to one row fail. Measured.** 32 clients incrementing one counter: 81% got
-   500 `Conflict on tuple deletion`. FastAPI + DuckDB fails the same way, so this is the engine, but
-   it means no hot rows, and the status should be 409 with a retry, not 500.
-8. **Overload is a closed socket, not a 503. Measured.** 112 clients saw a reset with no response.
-9. **Startup reaches for the network.** `quackapi_serve` took 6 to 8 s to return here while trying
-   to fetch `curl_httpfs`, even with `http_client := 'httplib'`. Partly this sandbox, but a server
-   that downloads code at start is a supply-chain and air-gap problem regardless.
-10. **Exec batches are not atomic. Measured.** Statement 3 failed, statements 1 and 2 stayed.
-11. Already admitted in the README and still true: no TLS, HS256 only, one writer, responses
-    buffered whole in memory (16 MiB cap), no auth on WebSocket streams.
+   budget, because the work happens during planning.
+7. **Concurrent updates to one row fail with 500. Measured.** 32 clients incrementing one counter:
+   81% got `Conflict on tuple deletion`. FastAPI + DuckDB fails the same way, so it is the engine.
+   The status should be 409.
+8. **Overload is a closed socket, not a 503. Measured.**
+9. **Startup reaches for the network.** `quackapi_serve` took 6 to 8 s offline while trying to fetch
+   `curl_httpfs`, even with `http_client := 'httplib'`. On CI, with the network, it took 1 s.
+10. Already in the README: no TLS, HS256 only, one writer, responses buffered whole (16 MiB cap).
 
-## Where it is honestly better
+## What to build next
 
-- Concurrent read APIs over data that is already in DuckDB or reachable from it. 2 to 3.5x, measured.
-- Defaults under overload. Deadlines and bounded queues exist before you ask for them.
-- One artifact. A backend is a `.sql` file and a binary. `quackapi_request` runs a route with no
-  socket, so route tests are plain SQL.
-- Hot reload. `CREATE OR REPLACE ROUTE` on a live server. Broken SQL is rejected at create (measured).
-- Formats for free. Per the README the same route answers JSON, CSV, NDJSON or Arrow by `Accept`
-  header (**not run**). Doing that in FastAPI is real work.
-- The access log can be a table. Your API's traffic is queryable by the API.
-
-## Prior art, and how this differs
-
-| System | Same idea | Difference |
-|---|---|---|
-| ClickHouse `CREATE HANDLER` | Route DDL, typed params, OLAP | A server, not embedded. No FastAPI-shaped validation errors, OpenAPI or queue |
-| Omnigres `omni_httpd` | HTTP server inside Postgres, handlers in SQL | Closest in spirit. OLTP engine, handlers are functions, routing is a table |
-| PostgREST, Hasura | API derived from schema | Separate process. You get the API the schema implies, not routes you write |
-| Datasette | SQL to JSON and HTML over an embedded DB | Python process around SQLite, read-mostly |
-| SQL Server native XML web services | `CREATE ENDPOINT` DDL in 2005 | Deprecated in 2008 and later removed. My reading of why: security surface, and ops teams refusing to expose the database |
-| Oracle embedded PL/SQL gateway, APEX | HTTP into stored procedures | Heavy, proprietary, stateful sessions |
-| Query.Farm `httpserver` (DuckDB) | HTTP listener in DuckDB | One SQL endpoint. No routes, params or validation |
-
-The SQL Server history is the warning: the idea was shipped by Microsoft and withdrawn, not because
-it was slow but, as I read it, because people would not put the database on the network. Quack API's answer has to
-be the two-process layout alok already uses: a thin Quack API front that owns HTTP, and the data
-process behind it on the Quack protocol.
-
-## What routes make possible that is worth building
-
-1. **Schema-change guard.** A function that re-prepares every route and fails CI. Fixes limit 4 and
-   turns "types from the database" into a contract.
-2. **Routes in the catalog.** Persist and make them transactional so a migration and its route ship
-   or roll back together. Nobody else in the prior art has that.
-3. **Response contracts.** `RETURNS (id BIGINT, name VARCHAR)` on a route, checked at create.
-   BIGINT and DECIMAL as strings by default.
-4. **Read replicas by route.** `GROUP ... ON replica` fanning reads to read-only processes on the
-   same file via `SO_REUSEPORT`. The bench notes already show eight processes on one port.
-5. **Time-travel and cached routes.** `CACHE 60s` materialized by the engine; `AS OF` a snapshot.
-6. **Policy-first multi-tenancy.** Row policies on JWT claims are the feature that answers OWASP's
-   number one API risk at the layer that cannot be bypassed. Add RS256 and it is a selling point.
-7. **Sandboxed shell routes.** A `COMMAND` route type that takes an argv list, never a string, with
-   a concurrency cap of its own. Keeps "all of computing" and removes limit 5.
-8. **Traffic as data.** Access log table plus the routes table gives per-route latency, error
-   budgets and unused-route detection as SQL views shipped with the extension.
-
-## Fix order
-
-Idle-connection starvation first (it is an outage). Then persistent routes, the schema-change
-guard, numbers as strings, 409 on conflicts, 503 on overload, and scrubbed 500 bodies. After that
-the headline can be "a typed API in sixteen lines that outruns FastAPI under load", and it will
-survive someone like me checking.
+1. **Schema-change guard.** Re-prepare every route and fail CI. Fixes limit 2.
+2. **Routes in the catalog**, persisted and transactional. Nothing in the prior art has that.
+3. **`shell_quote()` and an argv form for shellfs routes.** Keeps all of computing, removes limit 3.
+4. **Dispatch concurrency of its own.** Today I/O fan-out is tied to `threads`, so raising it for
+   shell and HTTP work also changes CPU query parallelism. A separate cap would give the 16x by default.
+5. **Response contracts.** `RETURNS (...)` on a route, BIGINT and DECIMAL as strings by default.
+6. **Larger connection defaults**, 409 on conflicts, 503 on overload, scrubbed 500 bodies.
+7. **Policy-first multi-tenancy.** Row policies on JWT claims answer OWASP's first API risk at the
+   layer that cannot be bypassed. Add RS256.
+8. **Traffic as data.** Access log table joined to `quackapi_routes()` as shipped views.
 
 ## Sources
 
 - [ClickHouse CREATE HANDLER](https://clickhouse.com/docs/reference/statements/create/handler)
-- [Omnigres omni_httpd](https://docs.omnigres.org/omni_httpd/intro)
-- [Native XML Web Services: deprecated in SQL Server 2008](https://technet.microsoft.com/en-us/library/cc280436.aspx)
+- [ClickHouse executable table function](https://clickhouse.com/docs/reference/functions/table-functions/executable)
+- [Omnigres omni_httpd](https://docs.omnigres.org/omni_httpd/intro) and [omni_httpc](https://docs.omnigres.org/omni_httpc/reference)
+- [SQL Server Native XML Web Services, deprecated in 2008](https://technet.microsoft.com/en-us/library/cc280436.aspx)
+- [SQL Server xp_cmdshell](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/xp-cmdshell-transact-sql)
+- [PostgreSQL dblink_exec](https://www.postgresql.org/docs/14/contrib-dblink-exec.html)
 - [OWASP API Security Project](https://owasp.org/projects/api-security-project)
