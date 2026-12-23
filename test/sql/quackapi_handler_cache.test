@@ -1,0 +1,193 @@
+# name: test/sql/quackapi_handler_cache.test
+# description: A repeat request plans its handler once, and never against a stale description
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE TABLE items AS SELECT i AS id, 'item ' || i AS name FROM range(3) t(i);
+
+statement ok
+CREATE ROUTE hc_item GET '/hc/item/:id' AS SELECT name FROM items WHERE id = $id;
+
+# ---------------------------------------------------------------------------
+# The first request describes the handler and runs it. The second only runs it.
+# ---------------------------------------------------------------------------
+statement ok
+CALL enable_logging(['Metrics'], storage := 'memory', storage_buffer_size := 0);
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/hc/item/1');
+----
+[{"name":"item 1"}]
+
+query I
+SELECT count(*) FROM duckdb_logs
+WHERE type = 'Metrics'
+  AND parse_duckdb_log_message('Metrics', message).metric = 'statement.sql'
+  AND parse_duckdb_log_message('Metrics', message).value = 'SELECT name FROM items WHERE id = $id';
+----
+2
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/hc/item/2');
+----
+[{"name":"item 2"}]
+
+query I
+SELECT count(*) FROM duckdb_logs
+WHERE type = 'Metrics'
+  AND parse_duckdb_log_message('Metrics', message).metric = 'statement.sql'
+  AND parse_duckdb_log_message('Metrics', message).value = 'SELECT name FROM items WHERE id = $id';
+----
+3
+
+statement ok
+CALL disable_logging();
+
+# Values are still validated against the described types.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/hc/item/1.5');
+----
+422	{"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+# ---------------------------------------------------------------------------
+# New rows, including outside the range the table statistics covered before.
+# ---------------------------------------------------------------------------
+statement ok
+INSERT INTO items VALUES (1000, 'late');
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/hc/item/1000');
+----
+[{"name":"late"}]
+
+# ---------------------------------------------------------------------------
+# A changed column type changes what the parameter accepts.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE OR REPLACE TABLE items AS SELECT 'abc' AS id, 'text key' AS name;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/hc/item/abc');
+----
+200	[{"name":"text key"}]
+
+# ---------------------------------------------------------------------------
+# A handler that stops working reports the server's fault, then recovers.
+# ---------------------------------------------------------------------------
+statement ok
+DROP TABLE items;
+
+query II
+SELECT status, contains(decode(body), 'items does not exist') FROM quackapi_request('GET', '/hc/item/abc');
+----
+500	true
+
+statement ok
+CREATE TABLE items AS SELECT 7 AS id, 'back' AS name;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/hc/item/7');
+----
+[{"name":"back"}]
+
+# ---------------------------------------------------------------------------
+# A handler that reads a file fails the same way when the file goes away.
+# ---------------------------------------------------------------------------
+statement ok
+COPY (SELECT 1 AS x) TO '{TEST_DIR}/hc_a.csv' (HEADER);
+
+statement ok
+CREATE ROUTE hc_file GET '/hc/file' AS SELECT x FROM read_csv(['{TEST_DIR}/hc_a.csv']);
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/hc/file');
+----
+[{"x":1}]
+
+statement ok
+COPY (SELECT 'two' AS y, 'three' AS x) TO '{TEST_DIR}/hc_a.csv' (HEADER);
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/hc/file');
+----
+[{"x":"three"}]
+
+# ---------------------------------------------------------------------------
+# Session state stays inside one request: a seed set by one is not seen by the next.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE hc_seed GET '/hc/seed' AS SELECT setseed(0.42) AS seeded;
+
+statement ok
+CREATE ROUTE hc_random GET '/hc/random' AS SELECT random() AS r;
+
+statement ok
+CREATE TABLE hc_draws(body VARCHAR);
+
+loop i 0 4
+
+statement ok
+SELECT status FROM quackapi_request('GET', '/hc/seed');
+
+statement ok
+INSERT INTO hc_draws SELECT decode(body) FROM quackapi_request('GET', '/hc/random');
+
+endloop
+
+query I
+SELECT count(DISTINCT body) FROM hc_draws;
+----
+4
+
+# ---------------------------------------------------------------------------
+# Writes run once per request, and an attached database is told apart from its replacement.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE hc_writes(id INTEGER);
+
+statement ok
+CREATE ROUTE hc_write POST '/hc/write' AS INSERT INTO hc_writes VALUES ($id::INTEGER) RETURNING id;
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) = '[{"id":{i}}]' FROM quackapi_request('POST', '/hc/write', '{"id": {i}}');
+----
+200	true
+
+endloop
+
+query I
+SELECT count(*) FROM hc_writes;
+----
+3
+
+statement ok
+ATTACH ':memory:' AS other;
+
+statement ok
+CREATE TABLE other.t AS SELECT 1 AS v;
+
+statement ok
+CREATE ROUTE hc_attached GET '/hc/attached' AS SELECT v FROM other.t WHERE v = $v;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/hc/attached?v=1');
+----
+[{"v":1}]
+
+statement ok
+DETACH other;
+
+statement ok
+ATTACH ':memory:' AS other;
+
+statement ok
+CREATE TABLE other.t AS SELECT 'one' AS v;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/hc/attached?v=one');
+----
+[{"v":"one"}]

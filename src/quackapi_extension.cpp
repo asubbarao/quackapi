@@ -352,6 +352,13 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		}
 		bind_data->limits.cancel_on_disconnect = cancel_entry->second.GetValue<bool>();
 	}
+	auto cache_entry = input.named_parameters.find("handler_cache");
+	if (cache_entry != input.named_parameters.end()) {
+		if (cache_entry->second.IsNull()) {
+			throw InvalidInputException("handler_cache must not be NULL");
+		}
+		bind_data->limits.handler_cache = cache_entry->second.GetValue<bool>();
+	}
 	auto block_entry = input.named_parameters.find("block");
 	if (block_entry != input.named_parameters.end()) {
 		bind_data->block = block_entry->second.GetValue<bool>();
@@ -1254,6 +1261,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "pg_dsn", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "block", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "cancel_on_disconnect", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "handler_cache", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "query_timeout_ms", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_response_bytes", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_request_bytes", LogicalType::BIGINT);
