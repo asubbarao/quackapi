@@ -1,0 +1,12 @@
+{# Saves one run's results page as $RIG_DIR/dashboard.html, a file that opens anywhere. The links that need a server are left out.
+   Row: rig_dir and wanted_run. An empty wanted_run means the newest run that compares with FastAPI. No such run is an error,
+   and the page that is there stays. #}
+COPY (
+    WITH wanted_runs AS (
+        SELECT run_id FROM runs SEMI JOIN speeds_against_fastapi USING (run_id)
+        WHERE run_id = coalesce(nullif('{{ wanted_run }}', ''), run_id) QUALIFY row_number() OVER (ORDER BY started_at DESC) = 1
+    )
+    SELECT coalesce(max(tera_render('page.tera', {title: 'Quackapi against FastAPI', nav: '', body: replace(body, '<div class="runs">', '<div class="runs" hidden>')}::JSON,
+                                    autoescape := false, template_path := 'templates/*.tera')), error('No run to draw: none compares with FastAPI, or none has that name')) AS html
+    FROM dashboard_pages SEMI JOIN wanted_runs USING (run_id)
+) TO '{{ rig_dir }}/dashboard.html' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\0', ESCAPE '')

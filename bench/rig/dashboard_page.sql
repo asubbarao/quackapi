@@ -1,11 +1,9 @@
--- Saves the newest run's page, or the one named by RUN_ID, as one file that opens anywhere: $RIG_DIR/dashboard.html. Load after dashboard.sql.
--- The links that need a server are left out.
-COPY (
-    WITH picked AS (
-        SELECT run_id FROM runs SEMI JOIN speeds_against_fastapi USING (run_id)
-        WHERE run_id = coalesce(nullif(getenv('RUN_ID'), ''), run_id) QUALIFY row_number() OVER (ORDER BY started_at DESC) = 1
-    )
-    SELECT tera_render('page.tera', {title: 'Quackapi against FastAPI', nav: '', body: replace(body, '<div class="runs">', '<div class="runs" hidden>')}::JSON,
-                       autoescape := false, template_path := 'templates/*.tera') AS html
-    FROM dashboard_pages SEMI JOIN picked USING (run_id)
-) TO (concat(getenv('RIG_DIR'), '/dashboard.html')) (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\0', ESCAPE '');
+-- Saves the page that rig.sql saves at the end of every run, for the newest run or the one named by RUN_ID: $RIG_DIR/dashboard.html.
+-- Load after dashboard.sql.
+WITH page_to_save AS (
+    SELECT tera_render('save_page.tera', {wanted_run: coalesce(getenv('RUN_ID'), ''), rig_dir: getenv('RIG_DIR')}::JSON,
+                       autoescape := false, template_path := 'templates/*.tera') AS executable_sql
+), saved AS MATERIALIZED (
+    SELECT array_agg(quackapi_selfdispatch(executable_sql)) AS receipts FROM page_to_save
+)
+SELECT receipt.status, coalesce(receipt.error, CASE WHEN receipt.status <> 200 THEN receipt.body END) AS error FROM saved CROSS JOIN UNNEST(receipts) AS u(receipt);

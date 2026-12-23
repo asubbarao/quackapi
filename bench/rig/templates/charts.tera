@@ -6,7 +6,7 @@ const number = (value, digits = 3) => value == null ? '–' : value >= 100 ? Mat
 const times = ratio => ratio == null ? '–' : (ratio >= 10 ? ratio.toFixed(0) : ratio.toFixed(2)) + '×'
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`
 const capital = text => text[0].toUpperCase() + text.slice(1)
-const databases = { duckdb: 'DuckDB', postgres: 'Postgres' }
+const databases = { duckdb: 'DuckDB', postgres: 'Postgres', mysql: 'MySQL', sqlite: 'SQLite', parquet: 'Parquet', 'duckdb writable': 'Writable DuckDB', 'sqlite writable': 'Writable SQLite', 'duckdb big': 'Larger-than-memory DuckDB' }
 const database = name => databases[name] ?? capital(name)
 const buildOf = version => (version ?? '').split(', ')[0].split(' ')[1] ?? ''
 const isQuackapi = server => server.startsWith('quackapi')
