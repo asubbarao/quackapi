@@ -23,24 +23,28 @@ static constexpr const char *ADMIN_DATA = "/quackapi/admin/data";
 static constexpr const char *ADMIN_CANCEL = "/quackapi/admin/cancel";
 
 //! Everything the page shows, as one JSON object. The page's own requests are left out, so that watching a quiet
-//! server shows a quiet server. {requests} is one SELECT per running server.
+//! server shows a quiet server. {requests} is one SELECT per running server, of the requests the page has not seen;
+//! `seq` is the last of them all, for the page to continue from.
 static constexpr const char *SNAPSHOT_SQL = R"SQL(
 WITH requests AS ({requests}),
 seen AS (
 	FROM requests
-	SELECT *, row_number() OVER (ORDER BY received_at DESC) AS age_rank,
-	       row_number() OVER (PARTITION BY status >= 400 ORDER BY received_at DESC) AS kind_rank,
+	SELECT *, row_number() OVER (ORDER BY seq DESC) AS age_rank,
+	       row_number() OVER (PARTITION BY status >= 400 ORDER BY seq DESC) AS kind_rank,
 	       row_number() OVER (ORDER BY duration_ms DESC) AS slow_rank
 	WHERE NOT starts_with(path, '/quackapi/admin')
 ),
 recent AS (
 	FROM seen
 	SELECT list({port: port, request_id: request_id, received_at: epoch_ms(received_at), method: method, path: path,
-	             route_name: route_name, status: status, duration_ms: duration_ms, sql_ms: sql_execute_ms,
-	             rows_out: rows_out, bytes_out: bytes_out, client_ip: client_ip, error: error_message}
-	            ORDER BY received_at DESC, request_id) AS items
+	             route_name: route_name, status: status, duration_ms: duration_ms, rows_out: rows_out,
+	             bytes_out: bytes_out, client_ip: client_ip, error: error_message, seq: seq,
+	             stages: [route_ms, auth_ms, setup_ms, params_ms, sql_prepare_ms, bind_ms, sql_execute_ms, encode_ms,
+	                      finish_ms]}
+	            ORDER BY seq DESC) AS items
 	WHERE age_rank <= 100 OR slow_rank <= 100 OR (status >= 400 AND kind_rank <= 100)
 ),
+newest AS (FROM requests SELECT max(seq) AS seq),
 servers AS (
 	FROM quackapi_servers()
 	SELECT list({url: listen_url, port: port, workers: worker_threads, busy: busy_workers,
@@ -77,13 +81,14 @@ queues AS (
 	SELECT list({name: name, depth: depth, in_flight: in_flight, dead: dead} ORDER BY name) AS items
 )
 SELECT to_json({now: epoch_ms(now()), servers: servers.items, running: running.items, routes: routes.items,
-                requests: recent.items, queues: queues.items})::VARCHAR AS snapshot
-FROM servers, running, routes, recent, queues
+                requests: recent.items, seq: newest.seq, queues: queues.items})::VARCHAR AS snapshot
+FROM servers, running, routes, recent, newest, queues
 )SQL";
 
 static constexpr const char *REQUESTS_SQL =
-    "SELECT %d AS port, request_id, received_at, method, path, route_name, status, duration_ms, sql_execute_ms, "
-    "rows_out, bytes_out, client_ip, error_message FROM quackapi_requests(%d)";
+    "SELECT %d AS port, request_id, received_at, method, path, route_name, status, duration_ms, rows_out, bytes_out, "
+    "client_ip, error_message, seq, route_ms, auth_ms, setup_ms, params_ms, sql_prepare_ms, bind_ms, sql_execute_ms, "
+    "encode_ms, finish_ms FROM quackapi_requests(%d, after := %d)";
 
 static void Answer(quackapi_httplib::Response &res, int status, const string &body) {
 	res.status = status;
@@ -243,11 +248,11 @@ static const string &AdminPolicy() {
 	return policy;
 }
 
-static string Snapshot(DatabaseInstance &db) {
+static string Snapshot(DatabaseInstance &db, int64_t after) {
 	string requests;
 	for (const auto &server : QuackapiState::Get(db).ListServers()) {
 		requests +=
-		    (requests.empty() ? "" : " UNION ALL ") + StringUtil::Format(REQUESTS_SQL, server.port, server.port);
+		    (requests.empty() ? "" : " UNION ALL ") + StringUtil::Format(REQUESTS_SQL, server.port, server.port, after);
 	}
 	if (requests.empty()) {
 		throw InvalidInputException("No server is running");
@@ -285,7 +290,9 @@ void AnswerQuackapiAdmin(DatabaseInstance &db, const QuackapiAdminOptions &optio
 			return;
 		}
 		if (!cancel) {
-			return Answer(res, 200, Snapshot(db));
+			// The last request the page has seen; anything that is not a number starts from the oldest.
+			const auto after = Value(req.get_param_value("after")).DefaultTryCastAs(LogicalType::BIGINT);
+			return Answer(res, 200, Snapshot(db, after ? after->GetValue<int64_t>() : 0));
 		}
 		if (!StringUtil::StartsWith(req.get_header_value("Content-Type"), "application/json")) {
 			return AnswerDetail(res, 415, "Send application/json");

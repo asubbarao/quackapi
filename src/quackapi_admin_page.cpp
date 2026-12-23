@@ -88,6 +88,9 @@ td.more dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 16p
 td.more dt { color: var(--quiet) }
 td.more dd { overflow-wrap: anywhere }
 pre { margin: 0; font: .8rem/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere }
+.stages { display: grid; grid-template-columns: max-content minmax(16px, 240px) max-content; gap: 0 8px; align-items: center }
+.stages i { display: block; height: 8px; min-width: 1px; border-radius: 0 4px 4px 0; background: var(--busy) }
+.spent { text-align: right; font-variant-numeric: tabular-nums }
 .empty { padding: 10px 0; border-top: 1px solid var(--rule); font-size: .875rem; color: var(--quiet) }
 main { padding-bottom: 64px }
 @media (max-width: 720px) {
@@ -163,6 +166,8 @@ const base = location.pathname.replace(/\/+$/, '')
 // The credential stays in this variable: a reload asks again, and no other page of this address can read it.
 let credential = '', data = null, paused = false, timer = 0, lastAnswer = 0
 let order = 'busy', filter = 'all', length = 20
+// Finished requests the page keeps, and the number of the last one it has seen.
+let finished = [], seen = 0
 const history = [], cancels = new Map()
 
 const make = (tag, props, ...children) => {
@@ -227,7 +232,7 @@ const table = (box, columns, empty) => {
         if (row.text === text) return
         row.text = text
         row.more.firstChild.replaceChildren(make('dl', null, ...parts.flatMap(([name, value]) => [
-          make('dt', null, name), make('dd', null, name === 'SQL' ? make('pre', null, value) : String(value))])))
+          make('dt', null, name), make('dd', null, name === 'SQL' ? make('pre', null, value) : name === 'Time' ? timeline(value) : String(value))])))
       }
       columns.forEach((column, i) => column.draw(row.cells[i], item, row))
       row.show()
@@ -236,6 +241,29 @@ const table = (box, columns, empty) => {
     }
     for (const [key, row] of rows) if (!seen.has(key)) { row.body.remove(); rows.delete(key); open.delete(key) }
   }
+}
+// The stages of a request in the order they ran, each as long as its share of the whole.
+const STAGES = ['Finding the route', 'Sign-in and limits', 'Connection, middleware', 'Reading values', 'Preparing the SQL',
+  'Checking values', 'Running the SQL', 'Writing the answer', 'Finishing']
+const timeline = stages => {
+  const longest = Math.max(...stages, 0.001)
+  return make('div', { class: 'stages' }, ...stages.flatMap((ms, i) => {
+    if (ms === null) return []
+    const bar = make('i')
+    bar.style.width = ms / longest * 100 + '%'
+    return [make('span', null, STAGES[i]), make('span', null, bar), make('span', { class: 'spent' }, time(ms))]
+  }))
+}
+// Keeps the 100 latest, 100 latest errors and 100 slowest requests.
+const collect = () => {
+  // This page's own last request is always newer than what it has seen, so nothing at all means a new process.
+  if (seen && data.seq === null) { seen = 0; finished = []; return }
+  const all = [...new Map([...finished, ...list(data.requests)].map(item => [item.seq, item])).values()]
+    .sort((a, b) => b.seq - a.seq)
+  const keep = new Set([...all.slice(0, 100), ...all.filter(item => item.status >= 400).slice(0, 100),
+    ...[...all].sort((a, b) => b.duration_ms - a.duration_ms).slice(0, 100)])
+  finished = all.filter(item => keep.has(item))
+  seen = data.seq || 0
 }
 const cell = (title, value, kind) => ({ title, class: kind, draw: (node, item) => put(node, value(item)) })
 const pathCell = (title, value) => ({ title, class: 'text path', draw: (node, item, row) => {
@@ -409,12 +437,11 @@ const draw = () => {
     ['Bad requests (4xx)', number(item.client_errors)], ['Server errors (5xx)', number(item.server_errors)],
     ['Since the start', number(item.requests_total) + ' requests, ' + number(item.errors_total) + ' errors'],
     ['Port', several() ? item.port : null]])
-  const finished = list(data.requests)
   const shown = filter === 'errors' ? finished.filter(item => item.status >= 400)
     : filter === 'slow' ? [...finished].sort((a, b) => b.duration_ms - a.duration_ms) : finished
   at('longer').hidden = shown.length <= length
-  drawRequests(shown.slice(0, length), item => item.port + ' ' + item.received_at + ' ' + item.request_id, item => [
-    ['Error', item.error], ['Route', item.route_name], ['Running SQL', time(item.sql_ms)], ['Rows', item.rows_out],
+  drawRequests(shown.slice(0, length), item => String(item.seq), item => [
+    ['Error', item.error], ['Time', item.stages], ['Route', item.route_name], ['Rows', item.rows_out],
     ['Client', item.client_ip], ['Request ID', item.request_id], ['Port', several() ? item.port : null]],
     filter === 'errors' ? 'No recent request failed.' : '')
   at('queues-section').hidden = !list(data.queues).length
@@ -426,12 +453,12 @@ const notice = text => { at('notice').hidden = !text; put(at('notice').firstElem
 const show = signedIn => {
   at('signin').hidden = signedIn
   for (const id of ['page', 'updated', 'pause', 'leave']) at(id).hidden = !signedIn
-  if (!signedIn) { data = null; previous = null; history.length = 0; notice(''); at('credential').focus() }
+  if (!signedIn) { data = null; previous = null; history.length = 0; finished = []; seen = 0; notice(''); at('credential').focus() }
 }
 const refresh = async asked => {
   clearTimeout(timer)
   try {
-    const answer = await call('/data')
+    const answer = await call('/data?after=' + seen)
     if (answer.status === 401 || answer.status === 403) {
       const body = await answer.json()
       const refusal = asked ? answer.status === 401 ? 'That key or token was not accepted.' : body.detail
@@ -445,6 +472,7 @@ const refresh = async asked => {
     lastAnswer = Date.now()
     if (at('page').hidden) { show(true); at('credential').value = ''; put(at('refused'), '') }
     for (const id of cancels.keys()) if (!list(data.running).some(item => item.request_id === id)) cancels.delete(id)
+    collect()
     remember()
     notice('')
     draw()

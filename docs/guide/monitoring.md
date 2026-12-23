@@ -29,6 +29,8 @@ request never reached is NULL.
 | `encode_ms` | Writing the rows as JSON or another format |
 | `finish_ms` | Middleware that runs after the handler, response headers and compression |
 
+[The admin page](admin-page.md) draws them for each request.
+
 ```sql
 -- The slowest requests of the last ones, and what they spent their time on
 SELECT path, status, duration_ms, sql_execute_ms, encode_ms, execution_path

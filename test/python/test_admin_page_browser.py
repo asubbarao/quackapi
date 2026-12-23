@@ -43,6 +43,7 @@ def use_page(page, slow):
         expect(page.locator(box)).to_contain_text(MARKUP)
     page.locator("#requests").get_by_role("button", name=MARKUP).first.click()
     expect(page.locator("#requests")).to_contain_text("<b>id</b>")
+    expect(page.locator("#requests .stages")).to_contain_text("Finding the route")
     check(page.locator("#page img, #page b").count() == 0, "Text became markup")
 
     running = page.locator("#running tbody", has_text="GET /slow")
