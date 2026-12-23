@@ -51,6 +51,7 @@ set(EXTENSION_SOURCES
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp
+    src/quackapi_row_writer.cpp
     ${NANOARROW_SOURCES})
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
@@ -129,6 +130,7 @@ target_link_libraries(${EXTENSION_NAME} duckdb_mbedtls)
 target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_mbedtls)
 
 # Response compression: DuckDB-bundled zstd + miniz (gzip). NO new dependencies.
+# Request bodies are read with the bundled yyjson, like DuckDB's json extension.
 # Citations (verified in this tree / upstream):
 # duckdb/third_party/zstd/CMakeLists.txt → add_library(duckdb_zstd STATIC …)
 # duckdb/third_party/miniz/CMakeLists.txt → add_library(duckdb_miniz STATIC …)
@@ -139,13 +141,16 @@ target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_mbedtls)
 target_include_directories(
   ${EXTENSION_NAME}
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/zstd/include
-          ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/miniz)
+          ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/miniz
+          ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/yyjson/include)
 target_include_directories(
   ${LOADABLE_EXTENSION_NAME}
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/zstd/include
-          ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/miniz)
-target_link_libraries(${EXTENSION_NAME} duckdb_zstd duckdb_miniz)
-target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_zstd duckdb_miniz)
+          ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/miniz
+          ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/yyjson/include)
+target_link_libraries(${EXTENSION_NAME} duckdb_zstd duckdb_miniz duckdb_yyjson)
+target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_zstd duckdb_miniz
+                      duckdb_yyjson)
 
 install(
   TARGETS ${EXTENSION_NAME}
