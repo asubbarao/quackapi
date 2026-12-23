@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <list>
 #include <memory>
@@ -107,6 +108,8 @@ private:
 		//! steady_clock ticks since it took its request. 0 = waiting for one.
 		std::atomic<int64_t> busy_since {0};
 		std::atomic<bool> streaming {false};
+		//! Set when a resting worker is put back to work. Guarded by staff_mutex.
+		bool recalled = false;
 	};
 
 	void Work(Worker &self);
@@ -114,6 +117,9 @@ private:
 	void Staff();
 	//! True when there are more threads than needed and this one is to end.
 	bool Leave(Worker &self);
+	//! Waits a moment after leaving, away from the requests. True when it was put back to work, false when
+	//! the thread is to end. Short streams that follow one another would otherwise start a thread each.
+	bool Rest(Worker &self);
 	//! Threads to have now. The caller holds staff_mutex.
 	size_t Wanted() const;
 	//! Collects up to `capacity` (at most 2) readable connections; 0 on timeout, wake-up or error.
@@ -140,7 +146,12 @@ private:
 	const std::shared_ptr<QuackapiConnectionTable> table;
 
 	std::mutex staff_mutex;
-	std::list<Worker> staff, left;
+	//! Working, ended and to be joined, and resting after leaving.
+	std::list<Worker> staff, left, resting;
+	std::condition_variable recall;
+	//! Workers in `staff`, and how many of them are on a request. A stream reads both to see whether a
+	//! worker is free without taking staff_mutex.
+	std::atomic<size_t> staffed {0}, busy {0};
 	std::atomic<size_t> streams {0};
 	//! More threads than `limits.workers` are running, so workers check whether to leave.
 	std::atomic<bool> extra {false};
