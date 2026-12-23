@@ -23,15 +23,10 @@ TableFunction GetQuackapiPoliciesFunction();
 //! safely rewritten (for example views and table macros) fail closed. For an
 //! unauthenticated access `deny_unauthenticated` is set; otherwise
 //! `policy_error` describes the rejected source for server-side logging only.
+//! `tenant_database` is the caller's own database (QuackapiAuthResult::tenant_database), where unqualified names
+//! resolve; empty without tenants. A policy on one tenant's table holds for every tenant's table of that name.
 string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &handler_sql, bool authenticated,
-                                  bool &deny_unauthenticated, string &policy_error);
-
-//! Compatibility wrapper for callers that only need the unauthenticated result.
-inline string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &handler_sql, bool authenticated,
-                                         bool &deny_unauthenticated) {
-	string policy_error;
-	return RewriteHandlerWithPolicies(db, handler_sql, authenticated, deny_unauthenticated, policy_error);
-}
+                                  bool &deny_unauthenticated, string &policy_error, const string &tenant_database);
 
 //! The policies on one table, as SQL over its columns. $claims_* stay parameters for the claims binder.
 struct QuackapiTablePolicy {
@@ -45,16 +40,16 @@ struct QuackapiTablePolicy {
 //! Look up the policies on `table_name`, a bare table or view name, for a request that reads it. False when a handler
 //! that reads it would be refused.
 bool QuackapiGetTableReadPolicy(DatabaseInstance &db, const string &table_name, bool authenticated,
-                                QuackapiTablePolicy &policy);
+                                const string &tenant_database, QuackapiTablePolicy &policy);
 
 //! Look up the policies on `table_name`, a bare table name, for a request that writes to it. The caller applies them.
 //! False when the request has to be refused, which is also so when a trigger that `event` fires reaches a protected
 //! table.
 bool QuackapiGetTableWritePolicy(DatabaseInstance &db, const string &table_name, TriggerEventType event,
-                                 bool authenticated, QuackapiTablePolicy &policy);
+                                 bool authenticated, const string &tenant_database, QuackapiTablePolicy &policy);
 
 //! True when parsed handler SQL references a policy-bound table or an indirect
 //! source that must be rejected while policies are active.
-bool HandlerTouchesPoliciedTable(DatabaseInstance &db, const string &handler_sql);
+bool HandlerTouchesPoliciedTable(DatabaseInstance &db, const string &handler_sql, const string &tenant_database);
 
 } // namespace duckdb

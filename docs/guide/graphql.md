@@ -176,7 +176,10 @@ CREATE GRAPHQL ROUTE internal POST '/internal/graphql'
   WITH (max_depth = 6, max_rows = 20000, introspection = false);
 ```
 
-`REQUIRE` takes any [auth scheme](auth.md). `LIMIT` is how many rows a list has when the query gives no `limit`.
+`REQUIRE` takes any [auth scheme](auth.md), and `SCOPE 'graph:read'` after it asks for
+[scopes](api-keys.md#scopes). A request counts once towards an API key's quota, plus once for each route field that has a
+`REQUIRE` of its own. With [one database per tenant](auth.md#one-database-per-tenant) each caller gets the schema and rows
+of their own tenant. `LIMIT` is how many rows a list has when the query gives no `limit`.
 
 [Row access and masking policies](policies.md) apply to each table wherever a query reaches it: as a list, through a
 relation, in a filter, in an order or in a total. A caller cannot learn about hidden rows by counting or filtering, and

@@ -8,6 +8,7 @@
 #include "duckdb/main/connection.hpp"
 
 #include "quackapi_policy.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "yyjson.hpp"
 
@@ -237,7 +238,8 @@ private:
 				continue;
 			}
 			QuackapiTablePolicy policy;
-			if (!QuackapiGetTableReadPolicy(*context.db, table.shape.name, endpoint.authenticated, policy)) {
+			if (!QuackapiGetTableReadPolicy(*context.db, table.shape.name, endpoint.authenticated,
+			                                QuackapiGetTenant(context), policy)) {
 				continue;
 			}
 			for (auto &mask : policy.masks) {

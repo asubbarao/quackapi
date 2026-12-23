@@ -14,6 +14,7 @@
 #include "quackapi_policy.hpp"
 #include "quackapi_row_writer.hpp"
 #include "quackapi_table_routes.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_write_conflict.hpp"
 #include "yyjson.hpp"
@@ -1079,15 +1080,17 @@ private:
 			throw GraphqlException(
 			    {{message, GraphqlLocation(), path, status == 409 ? GRAPHQL_CONFLICT : GRAPHQL_BAD_USER_INPUT}});
 		}
-		throw GraphqlException({{result.GetError(), GraphqlLocation(), path,
-		                         QuackapiIsWriteConflict(result) ? GRAPHQL_CONFLICT : GRAPHQL_EXECUTION_FAILED}});
+		throw GraphqlException(
+		    {{result.GetError(), GraphqlLocation(), path,
+		      QuackapiIsWriteConflict(result.GetErrorObject()) ? GRAPHQL_CONFLICT : GRAPHQL_EXECUTION_FAILED}});
 	}
 
 	//! Run a read, with the policies of every table in it applied.
 	unique_ptr<QueryResult> Run(const string &sql, const QuackapiTableParameters &parameters) {
 		bool deny = false;
 		string policy_error;
-		auto secured = RewriteHandlerWithPolicies(*con.context->db, sql, execution.authenticated, deny, policy_error);
+		auto secured = RewriteHandlerWithPolicies(*con.context->db, sql, execution.authenticated, deny, policy_error,
+		                                          QuackapiGetTenant(*con.context));
 		if (deny || !policy_error.empty()) {
 			Forbidden(string());
 		}

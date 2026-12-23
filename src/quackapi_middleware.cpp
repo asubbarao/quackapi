@@ -291,7 +291,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 			bool deny_unauthenticated = false;
 			string policy_error;
 			auto handler_sql = RewriteHandlerWithPolicies(db, definition.handler_sql, authenticated,
-			                                              deny_unauthenticated, policy_error);
+			                                              deny_unauthenticated, policy_error, string());
 			if (deny_unauthenticated) {
 				context.status = 401;
 				context.response_body = "{\"detail\":\"Not authenticated\"}";

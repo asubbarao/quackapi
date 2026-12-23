@@ -9,10 +9,12 @@
 namespace duckdb {
 
 class Connection;
+class ErrorData;
 class QueryResult;
 
-//! True when DuckDB rolled the statement back because another transaction changed the same data first.
-bool QuackapiIsWriteConflict(QueryResult &result);
+//! True when DuckDB rolled the statement back because another transaction changed the same data first, or
+//! because another transaction held an attached SQLite file.
+bool QuackapiIsWriteConflict(const ErrorData &error_data);
 
 //! Execute a route handler through `execute`, which runs `sql` once with `values`. DuckDB does not wait for a row
 //! another transaction is writing: it fails the later statement and rolls it back. Such a handler is run again, after a

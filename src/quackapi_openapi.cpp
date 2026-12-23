@@ -3,6 +3,8 @@
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
 
+#include "quackapi_arrow.hpp"
+
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/variant.hpp"
@@ -13,8 +15,10 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 
+#include "quackapi_auth.hpp"
 #include "quackapi_row_writer.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
@@ -92,6 +96,10 @@ bool ListContains(const vector<string> &list, const string &name) {
 
 //! DuckDB LogicalType → OpenAPI 3.1 schema fragment (JSON object body).
 string DuckTypeToOas(const LogicalType &type) {
+	if (type.IsJSONType()) {
+		// A JSON column is embedded as it is, so it can be any JSON value.
+		return "{}";
+	}
 	switch (type.id()) {
 	case LogicalTypeId::BOOLEAN:
 		return "{\"type\":\"boolean\"}";
@@ -106,6 +114,9 @@ string DuckTypeToOas(const LogicalType &type) {
 	case LogicalTypeId::UBIGINT:
 	case LogicalTypeId::HUGEINT:
 		return "{\"type\":\"integer\",\"format\":\"int64\"}";
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::BIGNUM:
+		return "{\"type\":\"integer\"}";
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE:
 		return "{\"type\":\"number\",\"format\":\"double\"}";
@@ -114,6 +125,7 @@ string DuckTypeToOas(const LogicalType &type) {
 	case LogicalTypeId::DATE:
 		return "{\"type\":\"string\",\"format\":\"date\"}";
 	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
 	case LogicalTypeId::TIME_TZ:
 		return "{\"type\":\"string\",\"format\":\"time\"}";
 	case LogicalTypeId::TIMESTAMP:
@@ -121,6 +133,7 @@ string DuckTypeToOas(const LogicalType &type) {
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::TIMESTAMP_MS:
 	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
 		return "{\"type\":\"string\",\"format\":\"date-time\"}";
 	case LogicalTypeId::ENUM: {
 		string values;
@@ -131,6 +144,8 @@ string DuckTypeToOas(const LogicalType &type) {
 	}
 	case LogicalTypeId::LIST:
 		return "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ListType::GetChildType(type)) + "}";
+	case LogicalTypeId::ARRAY:
+		return "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ArrayType::GetChildType(type)) + "}";
 	case LogicalTypeId::STRUCT: {
 		auto &children = StructType::GetChildTypes(type);
 		string properties = "{";
@@ -143,10 +158,11 @@ string DuckTypeToOas(const LogicalType &type) {
 		return "{\"type\":\"object\",\"properties\":" + properties + "}}";
 	}
 	case LogicalTypeId::MAP:
-	case LogicalTypeId::UNION:
 		return "{\"type\":\"object\"}";
+	case LogicalTypeId::UNION:
 	case LogicalTypeId::VARIANT:
-		// VARIANT accepts any JSON value: object, array, scalar, or null.
+		// A UNION is sent as its current member's value. VARIANT accepts any JSON value: object, array, scalar, or
+		// null.
 		return "{}";
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:
@@ -211,22 +227,6 @@ string ErrorResponseOas(const char *status, const char *description) {
 	       "\"string\"}}}}}}";
 }
 
-enum class ResponseMode { JSON, HTML, TEXT };
-
-ResponseMode ModeFor(const vector<string> &names) {
-	if (names.size() != 1) {
-		return ResponseMode::JSON;
-	}
-	auto lower = StringUtil::Lower(names[0]);
-	if (lower == "html") {
-		return ResponseMode::HTML;
-	}
-	if (lower == "text") {
-		return ResponseMode::TEXT;
-	}
-	return ResponseMode::JSON;
-}
-
 bool IsVariantParam(const QuackapiParamSpec &spec) {
 	return StringUtil::CIEquals(spec.type_name, "VARIANT");
 }
@@ -282,6 +282,22 @@ void AppendOasProperty(string &schema, const string &name, const string &json_va
 
 } // namespace
 
+static constexpr const char *VALIDATION_RESPONSE =
+    "\"422\":{\"description\":\"Validation error (FastAPI-shaped "
+    "detail)\",\"content\":{\"application/json\":{\"schema\":"
+    "{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}}}}";
+static constexpr const char *PROBLEM_RESPONSES =
+    "\"422\":{\"description\":\"Validation error\",\"content\":{\"application/problem+json\":{\"schema\":"
+    "{\"$ref\":\"#/components/schemas/Problem\"}}}},"
+    "\"default\":{\"description\":\"Any other error\",\"content\":{\"application/problem+json\":{\"schema\":"
+    "{\"$ref\":\"#/components/schemas/Problem\"}}}}";
+static constexpr const char *PROBLEM_SCHEMA =
+    "{\"type\":\"object\",\"description\":\"Problem details (RFC 9457)\",\"required\":[\"type\",\"title\",\"status\"],"
+    "\"properties\":{\"type\":{\"type\":\"string\",\"format\":\"uri-reference\"},\"title\":{\"type\":\"string\"},"
+    "\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},"
+    "\"instance\":{\"type\":\"string\",\"format\":\"uri-reference\"},"
+    "\"errors\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}";
+
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 	return BuildOpenApiDocument(db, QuackapiState::Get(db).SnapshotRoutes(), info);
 }
@@ -298,9 +314,13 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 	};
 	vector<OpEntry> ops;
 
-	Connection con(db);
+	Connection shared_con(db);
+	// Routes whose tables are in each tenant's database are described from one of those.
+	Connection tenant_con(db);
+	QuackapiEnterTenant(tenant_con, QuackapiExampleTenantDatabase(db));
 
 	for (auto &route : routes) {
+		auto &con = QuackapiAuthHasTenants(db, route.require_auth) ? tenant_con : shared_con;
 		QuackapiTableDescription table;
 		if (route.table_api) {
 			try {
@@ -318,6 +338,9 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		// columns depend on the request, so it advertises none.
 		string exec_param;
 		const bool exec_route = QuackapiExecRouteParam(route.handler_sql, exec_param);
+		if (route.body_arrow) {
+			QuackapiSetRequestBody(con, route, nullptr);
+		}
 		auto prepared = con.Prepare(exec_route ? "SELECT $" + exec_param + "::VARCHAR" : route.handler_sql);
 		if (!prepared->HasError()) {
 			if (!exec_route) {
@@ -398,7 +421,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			}
 			data_col_names.push_back(n);
 		}
-		auto mode = ModeFor(data_col_names);
+		auto mode = ResponseModeFor(data_col_names);
 
 		// Build param-spec lookup for header/cookie sources.
 		auto FindSpec = [&](const string &n) -> const QuackapiParamSpec * {
@@ -553,7 +576,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 				continue;
 			}
 			if (IsClaimsParamName(n) || ListContains(path_params, n) || n == "request_id" || n == "trace_id" ||
-			    n == "span_id") {
+			    n == "span_id" || (!route.page_keys.empty() && QuackapiIsPageKeyParameter(n))) {
 				continue;
 			}
 			if (body_capable && StringUtil::CIEquals(n, "body")) {
@@ -595,6 +618,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 				required = false;
 			}
 			string input_description;
+			if (!route.page_keys.empty() && n == "limit") {
+				input_description = "Rows per page";
+			} else if (!route.page_keys.empty() && n == "after") {
+				input_description = "Where the page starts: the value in the Link header of the page before it";
+			}
 			if (variant_body_alternative) {
 				if (HasNumericParamBounds(*spec)) {
 					input_description =
@@ -630,10 +658,17 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			    "\"requestBody\":{\"required\":true,\"content\":{\"application/octet-stream\":{\"schema\":"
 			    "{\"type\":\"string\",\"format\":\"binary\"}}}},";
 		}
+		if (route.body_arrow) {
+			auto description = "The rows as an Arrow IPC stream or file" +
+			                   (route.body_columns.empty() ? string() : ", with the columns " + route.body_columns);
+			request_body_json = "\"requestBody\":{\"required\":true,\"description\":" + JsonString(description) +
+			                    ",\"content\":{" + JsonString(QUACKAPI_ARROW_STREAM_TYPE) +
+			                    ":{\"schema\":{\"type\":\"string\",\"format\":\"binary\"}}}},";
+		}
 		string variant_body_overlay;
 		vector<string> variant_body_required_props;
 		bool has_required_variant_input = false;
-		if (body_capable && !route.body_blob) {
+		if (body_capable && !route.body_blob && !route.body_arrow) {
 			string properties = "{";
 			bool first_property = true;
 			for (const auto &spec : route.params) {
@@ -811,23 +846,22 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		                   JsonString(content_type) + ":{\"schema\":" + response_schema +
 		                   "}}"
 		                   "}," +
-		                   "\"422\":{"
-		                   "\"description\":\"Validation error (FastAPI-shaped detail)\","
-		                   "\"content\":{\"application/json\":{\"schema\":{"
-		                   "\"type\":\"object\","
-		                   "\"properties\":{\"detail\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}"
-		                   "}}}}";
+		                   (info.problem_errors ? PROBLEM_RESPONSES : VALIDATION_RESPONSE);
 		if (route.empty_status != 0) {
 			string empty_key = std::to_string(route.empty_status);
 			string empty_desc = "Empty result set (EMPTY STATUS)";
-			string empty_schema = "{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":\"string\"}}}";
+			// A BODY of its own may have any shape.
+			const bool problem = info.problem_errors && route.empty_status >= 400 && route.empty_body.empty();
+			string empty_schema = problem ? "{\"$ref\":\"#/components/schemas/Problem\"}"
+			                              : "{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":\"string\"}}}";
 			responses += "," + JsonString(empty_key) +
 			             ":{"
 			             "\"description\":" +
 			             JsonString(empty_desc) +
 			             ","
-			             "\"content\":{\"application/json\":{\"schema\":" +
-			             empty_schema + "}}}";
+			             "\"content\":{" +
+			             JsonString(problem ? "application/problem+json" : "application/json") +
+			             ":{\"schema\":" + empty_schema + "}}}";
 		}
 		if (route.table_api && route.status == 204) {
 			// No body, and nothing to validate but the path.
@@ -844,7 +878,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 
 		string security = "[]";
 		if (!route.require_auth.empty()) {
-			security = "[{" + JsonString(route.require_auth) + ":[]}]";
+			string scopes;
+			for (auto &scope : StringUtil::Split(route.require_scope, ' ')) {
+				scopes += (scopes.empty() ? "" : ",") + JsonString(scope);
+			}
+			security = "[{" + JsonString(route.require_auth) + ":[" + scopes + "]}]";
 		}
 
 		string method_lc = StringUtil::Lower(route.method);
@@ -964,7 +1002,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 	// The host the document came from, so that "Try it out" also works behind a proxy or a public name.
 	doc += "\"servers\":[{\"url\":\"/\"}],";
 	doc += "\"paths\":" + paths + ",";
-	doc += "\"components\":{\"securitySchemes\":" + schemes + "}";
+	doc += "\"components\":{\"securitySchemes\":" + schemes;
+	if (info.problem_errors) {
+		doc += string(",\"schemas\":{\"Problem\":") + PROBLEM_SCHEMA + "}";
+	}
+	doc += "}";
 	doc += "}";
 	return doc;
 }

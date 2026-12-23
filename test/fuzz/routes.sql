@@ -65,6 +65,9 @@ CREATE ROUTE out_large GET '/out/large' AS SELECT repeat('x', 4096) AS payload;
 CREATE ROUTE out_csv GET '/out/csv' FORMAT csv AS SELECT id, name, $q::VARCHAR AS q FROM items;
 CREATE ROUTE out_ndjson GET '/out/ndjson' FORMAT ndjson AS SELECT id, $q::VARCHAR AS q FROM items;
 CREATE ROUTE out_arrow GET '/out/arrow' FORMAT arrow AS SELECT id, name FROM items;
+CREATE ROUTE out_arrow_stream GET '/out/arrow-stream' FORMAT arrow WITH (stream := true) AS SELECT id, name FROM items;
+CREATE ROUTE body_arrow POST '/body/arrow' BODY ARROW AS SELECT * FROM quackapi_body();
+CREATE ROUTE body_arrow_typed POST '/body/arrow-typed' BODY ARROW (id INTEGER, name VARCHAR) AS SELECT * FROM quackapi_body();
 CREATE ROUTE out_binary GET '/out/binary' FORMAT binary AS SELECT 'abc'::BLOB AS body, 'image/png' AS content_type;
 CREATE ROUTE out_html GET '/out/html' AS SELECT '<p>hi</p>' AS html;
 

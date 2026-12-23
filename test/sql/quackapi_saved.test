@@ -116,7 +116,7 @@ FROM _quackapi.definitions;
 0	1
 
 query III
-SELECT * FROM quackapi_saved() WHERE kind IN ('auth', 'api key', 'group', 'stream') ORDER BY kind, name;
+SELECT kind, name, regexp_replace(definition, ',"(id|created_at|quota_group)":("qk_[A-Za-z0-9]+"|[0-9]+)', '', 'g') FROM quackapi_saved() WHERE kind IN ('auth', 'api key', 'group', 'stream') ORDER BY kind, name;
 ----
 api key	svc	{"auth_name":"keys","subject":"svc"}
 auth	keys	{"name":"keys","header":"X-Site-Key"}

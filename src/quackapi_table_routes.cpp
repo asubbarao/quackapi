@@ -22,6 +22,7 @@
 #include "quackapi_policy.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_table_shape.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 #include "quackapi_write_conflict.hpp"
@@ -593,8 +594,8 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 	QuackapiTablePlan plan;
 	const bool is_read = api.operation == QuackapiTableOperation::LIST || api.operation == QuackapiTableOperation::GET;
 	QuackapiTablePolicy policy;
-	if (!is_read &&
-	    !QuackapiGetTableWritePolicy(db, api.table, WriteEvent(api.operation), request.authenticated, policy)) {
+	if (!is_read && !QuackapiGetTableWritePolicy(db, api.table, WriteEvent(api.operation), request.authenticated,
+	                                             QuackapiGetTenant(*con.context), policy)) {
 		return PolicyDenied();
 	}
 	plan.sql = route.handler_sql;
@@ -648,7 +649,8 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 		bool deny = false;
 		string policy_error;
 		auto &read_sql = rewrite ? plan.sql : plan.read_back_sql;
-		read_sql = RewriteHandlerWithPolicies(db, read_sql, request.authenticated, deny, policy_error);
+		read_sql = RewriteHandlerWithPolicies(db, read_sql, request.authenticated, deny, policy_error,
+		                                      QuackapiGetTenant(*con.context));
 		if (deny || !policy_error.empty()) {
 			return PolicyDenied();
 		}

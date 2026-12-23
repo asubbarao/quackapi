@@ -130,6 +130,8 @@ Every 403 from a policy writes the reason and the SQL to the server's error outp
 
 A policy belongs to the table under every name it has: `orders`, `main.orders` and `mydb.orders` are the same table. Renaming a table does not move its policy, so bind it again after a rename.
 
+With [one database per tenant](auth.md#one-database-per-tenant), a policy on one tenant's table protects the table of that name in every tenant's database.
+
 ---
 
 ## Inspect

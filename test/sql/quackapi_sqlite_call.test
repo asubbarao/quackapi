@@ -1,0 +1,170 @@
+# name: test/sql/quackapi_sqlite_call.test
+# description: A handler that is one sqlite_query call behaves the same when it skips DuckDB's planner
+# group: [sql]
+
+require quackapi
+
+# Installing the SQLite extension needs the network.
+require-env QUACKAPI_NETWORK_TESTS
+
+statement ok
+INSTALL sqlite;
+
+statement ok
+LOAD sqlite;
+
+statement ok
+ATTACH '{TEST_DIR}/quackapi_sqlite_call.sqlite' AS qc_lite (TYPE sqlite);
+
+statement ok
+DROP TABLE IF EXISTS qc_lite.items;
+
+statement ok
+CREATE TABLE qc_lite.items AS SELECT * FROM (VALUES (1, 'one', 1.5), (2, NULL, NULL), (3, '42', 2.25)) t(id, name, price);
+
+# The first request to a handler plans it. Later ones call sqlite_query directly. The WHERE keeps each second route planned.
+# sqlite_query returns every column as text, so a route casts the numbers.
+statement ok
+CREATE ROUTE qc_item GET '/qc/item/:id' AS SELECT id::BIGINT AS id, name, price::DOUBLE AS cost FROM sqlite_query('qc_lite', 'SELECT id, name, price FROM items WHERE id = ?1', params := row($id::BIGINT));
+
+statement ok
+CREATE ROUTE qc_item_planned GET '/qc/item-planned/:id' AS SELECT id::BIGINT AS id, name, price::DOUBLE AS cost FROM sqlite_query('qc_lite', 'SELECT id, name, price FROM items WHERE id = ?1', params := row($id::BIGINT)) WHERE true;
+
+statement ok
+CREATE ROUTE qc_star GET '/qc/star/:id' AS SELECT * FROM sqlite_query('qc_lite', 'SELECT id, name, price FROM items WHERE id = ?1', params := row($id::BIGINT));
+
+statement ok
+CREATE ROUTE qc_star_planned GET '/qc/star-planned/:id' AS SELECT * FROM sqlite_query('qc_lite', 'SELECT id, name, price FROM items WHERE id = ?1', params := row($id::BIGINT)) WHERE true;
+
+# The columns in another order, one of them twice, and a cast that fails for row 1.
+statement ok
+CREATE ROUTE qc_order GET '/qc/order/:id' AS SELECT name::BIGINT AS number, id, id::INTEGER AS again FROM sqlite_query('qc_lite', 'SELECT id, name FROM items WHERE id = ?1', params := row($id::BIGINT));
+
+statement ok
+CREATE ROUTE qc_order_planned GET '/qc/order-planned/:id' AS SELECT name::BIGINT AS number, id, id::INTEGER AS again FROM sqlite_query('qc_lite', 'SELECT id, name FROM items WHERE id = ?1', params := row($id::BIGINT)) WHERE true;
+
+loop i 0 3
+
+foreach id 1 2 3 4 one
+
+query I
+SELECT count(DISTINCT (status, body, headers['Content-Type'])) FROM (
+  SELECT * FROM quackapi_request('GET', '/qc/item/{id}') UNION ALL SELECT * FROM quackapi_request('GET', '/qc/item-planned/{id}'));
+----
+1
+
+query I
+SELECT count(DISTINCT (status, body, headers['Content-Type'])) FROM (
+  SELECT * FROM quackapi_request('GET', '/qc/star/{id}') UNION ALL SELECT * FROM quackapi_request('GET', '/qc/star-planned/{id}'));
+----
+1
+
+endloop
+
+foreach id 2 3 4
+
+query I
+SELECT count(DISTINCT (status, body, headers['Content-Type'])) FROM (
+  SELECT * FROM quackapi_request('GET', '/qc/order/{id}') UNION ALL SELECT * FROM quackapi_request('GET', '/qc/order-planned/{id}'));
+----
+1
+
+endloop
+
+# A value that does not fit its cast is the same error; only the planner's message also quotes the handler.
+query I
+SELECT count(DISTINCT status) FROM (
+  SELECT * FROM quackapi_request('GET', '/qc/order/1') UNION ALL SELECT * FROM quackapi_request('GET', '/qc/order-planned/1'));
+----
+1
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/item/1');
+----
+200	[{"id":1,"name":"one","cost":1.5}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/item/2');
+----
+200	[{"id":2,"name":null,"cost":null}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/star/1');
+----
+200	[{"id":"1","name":"one","price":"1.50"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/order/3');
+----
+200	[{"number":42,"id":"3","again":3}]
+
+query II
+SELECT status, decode(body) LIKE '%Could not convert string ''one'' to INT64%' FROM quackapi_request('GET', '/qc/order/1');
+----
+422	true
+
+endloop
+
+# ---------------------------------------------------------------------------
+# A write is in the file before the response, and runs once.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE qc_write POST '/qc/write' AS SELECT id::BIGINT AS id FROM sqlite_query('qc_lite', 'INSERT INTO items (id, name) VALUES (?1, ?2) RETURNING id', params := row($id::BIGINT, $name::VARCHAR));
+
+loop i 100 104
+
+query II
+SELECT status, decode(body) = '[{"id":' || {i} || '}]' FROM quackapi_request('POST', '/qc/write', '{"id": {i}, "name": "n"}', headers := MAP {'Content-Type': 'application/json'});
+----
+200	true
+
+query I
+SELECT count(*) FROM sqlite_query('qc_lite', 'SELECT 1 FROM items WHERE id = {i}');
+----
+1
+
+endloop
+
+# ---------------------------------------------------------------------------
+# A table that changes between requests: the next request reads it as it is.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE qc_lite.changing AS SELECT 1 AS id, 'first' AS name;
+
+statement ok
+CREATE ROUTE qc_changing GET '/qc/changing' AS SELECT id::BIGINT AS id, name FROM sqlite_query('qc_lite', 'SELECT * FROM changing');
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/changing');
+----
+200	[{"id":1,"name":"first"}]
+
+endloop
+
+statement ok
+DROP TABLE qc_lite.changing;
+
+statement ok
+CREATE TABLE qc_lite.changing AS SELECT 'second' AS name, 'extra' AS more, 2 AS id;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/changing');
+----
+200	[{"id":2,"name":"second"}]
+
+statement ok
+DROP TABLE qc_lite.changing;
+
+statement ok
+CREATE TABLE qc_lite.changing AS SELECT 3 AS id;
+
+# The column is gone: an error, as from a planned handler, and not a crash or stale rows.
+query I
+SELECT status >= 400 FROM quackapi_request('GET', '/qc/changing');
+----
+true
+
+statement ok
+DETACH qc_lite;

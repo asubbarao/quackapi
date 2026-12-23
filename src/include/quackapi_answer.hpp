@@ -11,6 +11,14 @@ class DataChunk;
 class ErrorData;
 class ExtensionLoader;
 
+//! Response mode inferred from the single output column's name — the database
+//! names the payload. `html` -> text/html, `text` -> text/plain; anything else
+//! serializes as row data (json / ndjson / csv / parquet / arrow via FORMAT + Accept).
+enum class ResponseMode { JSON, HTML, TEXT };
+
+ResponseMode ResponseModeFor(const vector<string> &names);
+const char *ResponseModeContentType(ResponseMode mode);
+
 //! The answer a failed handler asked for, or that its failure stands for.
 struct QuackapiErrorAnswer {
 	int status = 0;

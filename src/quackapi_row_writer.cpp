@@ -1,11 +1,13 @@
 #include "quackapi_row_writer.hpp"
 
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/common/vector/array_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 
 #include "quackapi_util.hpp"
+#include "yyjson.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -90,6 +92,89 @@ void AppendJsonNumberText(const char *data, idx_t size, string &out) {
 	out.append(data, size);
 }
 
+//! Embeds a JSON value. DuckDB keeps the text it was given, which may be spread over lines or use what its parser
+//! accepts and JSON doesn't (NaN, trailing commas), so parse it and write it compactly.
+void AppendEmbeddedJson(const char *data, idx_t size, string &out) {
+	using namespace duckdb_yyjson; // NOLINT
+	// Raw numbers keep every digit. That would also keep NaN raw, so what isn't strict JSON is read again without it.
+	auto doc = yyjson_read(data, size, YYJSON_READ_NUMBER_AS_RAW);
+	if (!doc) {
+		doc = yyjson_read(data, size, YYJSON_READ_ALLOW_INF_AND_NAN | YYJSON_READ_ALLOW_TRAILING_COMMAS);
+	}
+	size_t written = 0;
+	auto text = doc ? yyjson_write(doc, YYJSON_WRITE_INF_AND_NAN_AS_NULL, &written) : nullptr;
+	yyjson_doc_free(doc);
+	if (!text) {
+		AppendJsonString(data, size, out);
+		return;
+	}
+	out.append(text, written);
+	free(text);
+}
+
+//! Writes "HH:MM:SS[.fraction][+HH[:MM[:SS]]]" as FastAPI does: a fraction has six digits, UTC is "Z", and any other
+//! offset has minutes. Nanosecond types that need more than six digits get nine.
+void AppendIsoTime(const char *data, idx_t size, string &out) {
+	constexpr idx_t SECONDS_END = 8;
+	idx_t pos = MinValue<idx_t>(size, SECONDS_END);
+	out.append(data, pos);
+	if (pos < size && data[pos] == '.') {
+		const idx_t start = pos++;
+		while (pos < size && data[pos] >= '0' && data[pos] <= '9') {
+			pos++;
+		}
+		const idx_t digits = pos - start - 1;
+		out.append(data + start, pos - start);
+		out.append((digits <= 6 ? 6 : 9) - MinValue<idx_t>(digits, 9), '0');
+	}
+	if (pos == size) {
+		return;
+	}
+	const string offset(data + pos, size - pos);
+	if (offset == "+00") {
+		out += 'Z';
+		return;
+	}
+	out += offset;
+	if (offset.size() == 3) {
+		out += ":00";
+	}
+}
+
+//! Writes DuckDB's "YYYY-MM-DD HH:MM:SS..." as RFC 3339. That format has no infinity, BC or five-digit years, so those
+//! keep DuckDB's text.
+void AppendIsoTimestamp(const char *data, idx_t size, string &out) {
+	constexpr idx_t DATE_SIZE = 10;
+	if (size <= DATE_SIZE || data[DATE_SIZE] != ' ' || memchr(data, '(', size)) {
+		out.append(data, size);
+		return;
+	}
+	out.append(data, DATE_SIZE);
+	out += 'T';
+	AppendIsoTime(data + DATE_SIZE + 1, size - DATE_SIZE - 1, out);
+}
+
+//! Object keys are strings: a string's own JSON, or any other value's JSON (or text, for one JSON can't write) quoted.
+void AppendJsonKey(const string &json, const Value &key, string &out) {
+	if (json[0] == '"') {
+		out += json;
+		return;
+	}
+	const string text = json == "null" ? key.ToString() : json;
+	AppendJsonString(text.data(), text.size(), out);
+}
+
+string JsonArray(const vector<Value> &values) {
+	string result = "[";
+	for (idx_t i = 0; i < values.size(); i++) {
+		if (i > 0) {
+			result += ",";
+		}
+		result += QuackapiValueToJson(values[i]);
+	}
+	return result + "]";
+}
+
 } // namespace
 
 string QuackapiValueToJson(const Value &value) {
@@ -97,11 +182,19 @@ string QuackapiValueToJson(const Value &value) {
 		return "null";
 	}
 	auto &type = value.type();
+	if (type.IsJSONType()) {
+		auto &text = StringValue::Get(value);
+		string result;
+		AppendEmbeddedJson(text.data(), text.size(), result);
+		return result;
+	}
 	switch (type.id()) {
 	case LogicalTypeId::VARIANT:
 		// DuckDB owns the VARIANT representation. Unwrap it to native Values so
 		// nested objects, lists, scalars and variant null retain their JSON types.
 		return QuackapiValueToJson(VariantValue::GetValue(value));
+	case LogicalTypeId::UNION:
+		return QuackapiValueToJson(UnionValue::GetValue(value));
 	case LogicalTypeId::BOOLEAN:
 		return value.GetValue<bool>() ? "true" : "false";
 	case LogicalTypeId::TINYINT:
@@ -113,6 +206,8 @@ string QuackapiValueToJson(const Value &value) {
 	case LogicalTypeId::USMALLINT:
 	case LogicalTypeId::UINTEGER:
 	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::BIGNUM:
 		return value.ToString();
 	case LogicalTypeId::DECIMAL: {
 		string result;
@@ -129,17 +224,40 @@ string QuackapiValueToJson(const Value &value) {
 		}
 		return value.ToString();
 	}
-	case LogicalTypeId::LIST: {
-		auto &children = ListValue::GetChildren(value);
-		string result = "[";
-		for (idx_t i = 0; i < children.size(); i++) {
-			if (i > 0) {
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS: {
+		auto text = value.ToString();
+		string result = "\"";
+		AppendIsoTimestamp(text.data(), text.size(), result);
+		return result + "\"";
+	}
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIME_TZ: {
+		auto text = value.ToString();
+		string result = "\"";
+		AppendIsoTime(text.data(), text.size(), result);
+		return result + "\"";
+	}
+	case LogicalTypeId::LIST:
+		return JsonArray(ListValue::GetChildren(value));
+	case LogicalTypeId::ARRAY:
+		return JsonArray(ArrayValue::GetChildren(value));
+	case LogicalTypeId::MAP: {
+		string result = "{";
+		for (auto &entry : MapValue::GetChildren(value)) {
+			auto &key_value = StructValue::GetChildren(entry);
+			if (result.size() > 1) {
 				result += ",";
 			}
-			result += QuackapiValueToJson(children[i]);
+			AppendJsonKey(QuackapiValueToJson(key_value[0]), key_value[0], result);
+			result += ":" + QuackapiValueToJson(key_value[1]);
 		}
-		result += "]";
-		return result;
+		return result + "}";
 	}
 	case LogicalTypeId::STRUCT: {
 		auto &children = StructValue::GetChildren(value);
@@ -178,9 +296,15 @@ struct QuackapiColumnWriter {
 		//! A number DuckDB formats: its text, unquoted
 		NUMBER_TEXT,
 		STRING,
+		JSON,
+		TIMESTAMP,
+		TIME,
 		LIST,
+		ARRAY,
+		MAP,
 		STRUCT,
-		VARIANT,
+		//! VARIANT and UNION: every row can have its own type, so go through Value
+		VALUE,
 		RAW_JSON
 	};
 
@@ -219,6 +343,12 @@ struct QuackapiColumnWriter {
 	void AddChildren(const LogicalType &type) {
 		if (kind == Kind::LIST) {
 			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
+		} else if (kind == Kind::ARRAY) {
+			array_size = ArrayType::GetSize(type);
+			children.push_back(make_uniq<QuackapiColumnWriter>(ArrayType::GetChildType(type)));
+		} else if (kind == Kind::MAP) {
+			// A map is a list of {key, value} structs.
+			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
 		} else if (kind == Kind::STRUCT) {
 			for (auto &child : StructType::GetChildTypes(type)) {
 				AddField(child.first.GetIdentifierName(), make_uniq<QuackapiColumnWriter>(child.second));
@@ -227,8 +357,8 @@ struct QuackapiColumnWriter {
 	}
 
 	bool NeedsText(const LogicalType &type) const {
-		return kind == Kind::FLOAT || kind == Kind::DOUBLE || kind == Kind::NUMBER_TEXT ||
-		       (kind == Kind::STRING && type.id() != LogicalTypeId::VARCHAR);
+		return kind == Kind::FLOAT || kind == Kind::DOUBLE || kind == Kind::NUMBER_TEXT || kind == Kind::TIMESTAMP ||
+		       kind == Kind::TIME || (kind == Kind::STRING && type.id() != LogicalTypeId::VARCHAR);
 	}
 
 	//! Text() returns the value's own text, whatever its type.
@@ -241,6 +371,9 @@ struct QuackapiColumnWriter {
 	}
 
 	static Kind KindOf(const LogicalType &type) {
+		if (type.IsJSONType()) {
+			return Kind::JSON;
+		}
 		switch (type.id()) {
 		case LogicalTypeId::SQLNULL:
 			return Kind::ALWAYS_NULL;
@@ -267,14 +400,32 @@ struct QuackapiColumnWriter {
 		case LogicalTypeId::DOUBLE:
 			return Kind::DOUBLE;
 		case LogicalTypeId::HUGEINT:
+		case LogicalTypeId::UHUGEINT:
+		case LogicalTypeId::BIGNUM:
 		case LogicalTypeId::DECIMAL:
 			return Kind::NUMBER_TEXT;
+		case LogicalTypeId::TIMESTAMP_SEC:
+		case LogicalTypeId::TIMESTAMP_MS:
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_NS:
+		case LogicalTypeId::TIMESTAMP_TZ:
+		case LogicalTypeId::TIMESTAMP_TZ_NS:
+			return Kind::TIMESTAMP;
+		case LogicalTypeId::TIME:
+		case LogicalTypeId::TIME_NS:
+		case LogicalTypeId::TIME_TZ:
+			return Kind::TIME;
 		case LogicalTypeId::LIST:
 			return Kind::LIST;
+		case LogicalTypeId::ARRAY:
+			return Kind::ARRAY;
+		case LogicalTypeId::MAP:
+			return Kind::MAP;
 		case LogicalTypeId::STRUCT:
 			return Kind::STRUCT;
 		case LogicalTypeId::VARIANT:
-			return Kind::VARIANT;
+		case LogicalTypeId::UNION:
+			return Kind::VALUE;
 		default:
 			return Kind::STRING;
 		}
@@ -282,7 +433,7 @@ struct QuackapiColumnWriter {
 
 	void SetVector(const Vector &input, idx_t count) {
 		source = &input;
-		if (count == 0 || kind == Kind::ALWAYS_NULL || kind == Kind::VARIANT) {
+		if (count == 0 || kind == Kind::ALWAYS_NULL || kind == Kind::VALUE) {
 			return;
 		}
 		input.ToUnifiedFormat(format);
@@ -292,7 +443,7 @@ struct QuackapiColumnWriter {
 			text = make_uniq<Vector>(LogicalType::VARCHAR, count);
 			VectorOperations::DefaultCast(castable, *text, count);
 			text->ToUnifiedFormat(text_format);
-		} else if (kind == Kind::LIST) {
+		} else if (kind == Kind::LIST || kind == Kind::MAP || kind == Kind::ARRAY) {
 			SetListChild(input, count);
 		} else if (kind == Kind::STRUCT) {
 			is_constant = input.GetVectorType() == VectorType::CONSTANT_VECTOR;
@@ -304,16 +455,17 @@ struct QuackapiColumnWriter {
 	}
 
 	void SetListChild(const Vector &input, idx_t count) {
-		auto &child = ListVector::GetChild(input);
-		auto child_count = ListVector::GetListSize(input);
-		list_entries = UnifiedVectorFormat::GetData<list_entry_t>(format);
+		const bool is_array = kind == Kind::ARRAY;
+		auto &child = is_array ? ArrayVector::GetChild(input) : ListVector::GetChild(input);
+		auto child_count = is_array ? ArrayVector::GetTotalSize(input) : ListVector::GetListSize(input);
+		list_entries = is_array ? nullptr : UnifiedVectorFormat::GetData<list_entry_t>(format);
 		// A filtered result can point at a few lists inside a large child vector.
 		// Preparing all of that child for a handful of rows would be wasted work.
 		idx_t used = 0;
 		for (idx_t i = 0; i < count; i++) {
 			auto index = format.sel->get_index(i);
 			if (format.validity.RowIsValid(index)) {
-				used += list_entries[index].length;
+				used += EntryAt(index).length;
 			}
 		}
 		if (used >= child_count / 2) {
@@ -329,7 +481,7 @@ struct QuackapiColumnWriter {
 			if (!format.validity.RowIsValid(index)) {
 				continue;
 			}
-			auto entry = list_entries[index];
+			auto entry = EntryAt(index);
 			compact_entries[i] = list_entry_t(next, entry.length);
 			for (idx_t j = 0; j < entry.length; j++) {
 				used_rows.set_index(next++, entry.offset + j);
@@ -338,6 +490,11 @@ struct QuackapiColumnWriter {
 		compact_child = make_uniq<Vector>(Vector::Ref(child));
 		compact_child->Slice(used_rows, used);
 		children[0]->SetVector(*compact_child, used);
+	}
+
+	//! The child rows of the list, map or array stored at `index`
+	list_entry_t EntryAt(idx_t index) const {
+		return list_entries ? list_entries[index] : list_entry_t(index * array_size, array_size);
 	}
 
 	bool IsNull(idx_t row) const {
@@ -350,7 +507,7 @@ struct QuackapiColumnWriter {
 	}
 
 	void AppendJson(idx_t row, string &out) {
-		if (kind == Kind::VARIANT) {
+		if (kind == Kind::VALUE) {
 			out += QuackapiValueToJson(source->GetValue(row));
 			return;
 		}
@@ -399,8 +556,9 @@ struct QuackapiColumnWriter {
 		case Kind::NUMBER_TEXT:
 			AppendFinite(true, row, out);
 			break;
-		case Kind::LIST: {
-			auto entry = compact_entries.empty() ? list_entries[index] : compact_entries[row];
+		case Kind::LIST:
+		case Kind::ARRAY: {
+			auto entry = compact_entries.empty() ? EntryAt(index) : compact_entries[row];
 			out += '[';
 			for (idx_t i = 0; i < entry.length; i++) {
 				if (i > 0) {
@@ -409,6 +567,37 @@ struct QuackapiColumnWriter {
 				children[0]->AppendJson(entry.offset + i, out);
 			}
 			out += ']';
+			break;
+		}
+		case Kind::MAP: {
+			auto entry = compact_entries.empty() ? EntryAt(index) : compact_entries[row];
+			out += '{';
+			for (idx_t i = 0; i < entry.length; i++) {
+				if (i > 0) {
+					out += ',';
+				}
+				children[0]->AppendMapEntry(entry.offset + i, out);
+			}
+			out += '}';
+			break;
+		}
+		case Kind::JSON: {
+			auto &value = Text(row);
+			AppendEmbeddedJson(value.GetData(), value.GetSize(), out);
+			break;
+		}
+		case Kind::TIMESTAMP: {
+			auto &value = Text(row);
+			out += '"';
+			AppendIsoTimestamp(value.GetData(), value.GetSize(), out);
+			out += '"';
+			break;
+		}
+		case Kind::TIME: {
+			auto &value = Text(row);
+			out += '"';
+			AppendIsoTime(value.GetData(), value.GetSize(), out);
+			out += '"';
 			break;
 		}
 		case Kind::STRUCT:
@@ -426,6 +615,21 @@ struct QuackapiColumnWriter {
 			AppendJsonString(value.GetData(), value.GetSize(), out);
 		}
 		}
+	}
+
+	//! Writes one {key, value} struct of a map as a member of the map's object.
+	void AppendMapEntry(idx_t row, string &out) {
+		const idx_t child_row = is_constant ? 0 : row;
+		auto &key = *children[0];
+		if (key.kind == Kind::STRING) {
+			key.AppendJson(child_row, out);
+		} else {
+			key_json.clear();
+			key.AppendJson(child_row, key_json);
+			AppendJsonKey(key_json, key_json == "null" ? key.source->GetValue(child_row) : Value(), out);
+		}
+		out += ':';
+		children[1]->AppendJson(child_row, out);
 	}
 
 	//! JSON has no NaN/Infinity; like FastAPI, write null.
@@ -447,7 +651,10 @@ struct QuackapiColumnWriter {
 	UnifiedVectorFormat format;
 	unique_ptr<Vector> text;
 	UnifiedVectorFormat text_format;
+	//! Null for an ARRAY, whose entries all have array_size children
 	const list_entry_t *list_entries = nullptr;
+	idx_t array_size = 0;
+	string key_json;
 	vector<list_entry_t> compact_entries;
 	unique_ptr<Vector> compact_child;
 	vector<unique_ptr<QuackapiColumnWriter>> children;

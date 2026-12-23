@@ -29,10 +29,11 @@ expires. Middleware and GraphQL inherit the request budget; outbound HTTP
 workers inherit the current deadline. An expired ordinary request returns 504.
 An oversized ordinary response returns 507. JSON rows are encoded once while
 fetching DuckDB result chunks, with the exact JSON byte count checked before
-each row is appended. Arrow responses project the native chunk vectors into
-DuckDB's Arrow converter and check the encoded size after each record batch.
-Both formats retain the completed HTTP body in memory; Arrow IPC stream format
-does not imply progressive network delivery. The completed uncompressed body is
+each row is appended. Arrow responses collect the rows into record batches of
+about 1 MiB and check the encoded size after each. Both formats retain the
+completed HTTP body in memory unless the route has `WITH (stream := true)`. An
+[Arrow request body](guide/request-bodies.md#arrow-many-rows-at-once) may take no
+more than `max_request_bytes` before and after decompression. The completed uncompressed body is
 checked before compression. The response cap does not replace DuckDB's
 `memory_limit`: query operators and materialized results can allocate memory
 before serialization.
@@ -74,6 +75,12 @@ runs once and answers 409 at once: one that calls `quackapi_post`,
 `quackapi_selfdispatch`, another volatile function, or a table function other
 than `range`. SQL sent to an exec route or to `quackapi_selfdispatch` is never
 run again.
+
+An attached SQLite file has one writer at a time, and its `database is locked`
+error is handled the same way. Put a file that requests write to in WAL mode
+(`PRAGMA journal_mode = WAL`, once, with any SQLite client). In SQLite's default
+mode readers and the writer block each other, so concurrent writes are slow and
+some still answer 409.
 
 PostgreSQL access uses DuckDB's `postgres` extension and its connection and
 query controls. The former quackapi-specific `pg_dsn` execution path is removed.

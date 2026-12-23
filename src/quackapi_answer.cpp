@@ -151,6 +151,31 @@ bool QuackapiControlColumns::IsControl(const string &name) {
 	       lower == "response_headers";
 }
 
+ResponseMode ResponseModeFor(const vector<string> &names) {
+	if (names.size() != 1) {
+		return ResponseMode::JSON;
+	}
+	auto lower = StringUtil::Lower(names[0]);
+	if (lower == "html") {
+		return ResponseMode::HTML;
+	}
+	if (lower == "text") {
+		return ResponseMode::TEXT;
+	}
+	return ResponseMode::JSON;
+}
+
+const char *ResponseModeContentType(ResponseMode mode) {
+	switch (mode) {
+	case ResponseMode::HTML:
+		return "text/html; charset=utf-8";
+	case ResponseMode::TEXT:
+		return "text/plain; charset=utf-8";
+	default:
+		return "application/json";
+	}
+}
+
 QuackapiControlColumns::QuackapiControlColumns(const vector<string> &names)
     : location_col(names.size()), set_cookie_col(names.size()), status_col(names.size()), headers_col(names.size()) {
 	for (idx_t col = 0; col < names.size(); col++) {

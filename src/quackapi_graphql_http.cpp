@@ -12,6 +12,7 @@
 
 #include "quackapi_graphql_execute.hpp"
 #include "quackapi_handler_cache.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
@@ -194,7 +195,8 @@ shared_ptr<const GraphqlSchema> SchemaOf(Connection &con, const QuackapiGraphqlR
 			parts.tables.push_back({name, {}, false});
 		}
 	}
-	vector<string> key {std::to_string(parts.page_size), authenticated ? "1" : "0"};
+	// Tenants have tables of the same names, and each its own.
+	vector<string> key {QuackapiGetTenant(*con.context), std::to_string(parts.page_size), authenticated ? "1" : "0"};
 	bool has_routes = false;
 	for (auto &table : parts.tables) {
 		key.push_back(table.is_route ? "c" : "t");
@@ -344,6 +346,7 @@ GraphqlHttpResponse GraphqlServe(DatabaseInstance &db, const QuackapiGraphqlRout
                                  const GraphqlHttpRequest &request) {
 	Connection con(db);
 	QuackapiSetNesting(con, request.nesting);
+	QuackapiEnterTenant(con, request.tenant_database);
 	QuackapiQueryDeadline deadline(con, request.query_timeout_ms);
 	if (resource != GraphqlResource::ENDPOINT) {
 		return ServeSchema(con, endpoint, resource, request);

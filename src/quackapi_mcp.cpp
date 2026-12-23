@@ -17,6 +17,7 @@
 #include "quackapi_auth.hpp"
 #include "quackapi_extension.hpp"
 #include "quackapi_openapi.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
 #include "httplib.hpp"
@@ -115,11 +116,14 @@ string ToolJson(const QuackapiRouteCall &tool, bool read_only) {
 }
 
 string ToolsJson(DatabaseInstance &db) {
-	Connection con(db);
+	Connection shared_con(db);
+	Connection tenant_con(db);
+	QuackapiEnterTenant(tenant_con, QuackapiExampleTenantDatabase(db));
 	string tools;
 	const auto routes = QuackapiState::Get(db).LiveRoutes();
 	for (auto &route : *routes) {
 		if (!route.mcp_description.empty()) {
+			auto &con = QuackapiAuthHasTenants(db, route.require_auth) ? tenant_con : shared_con;
 			tools += (tools.empty() ? "" : ",") + ToolJson(QuackapiDescribeRoute(db, route), IsReadOnly(con, route));
 		}
 	}

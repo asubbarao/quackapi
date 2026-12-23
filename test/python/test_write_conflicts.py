@@ -151,10 +151,14 @@ def check_graphql(shell, pool, port, table):
     assert shell.run(f"SELECT count(*) FROM {table} WHERE id >= 99;") == ["2"]
 
 
-def check(binary, extension, handler_cache):
+def free_port():
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
+        return reservation.getsockname()[1]
+
+
+def check(binary, extension, handler_cache):
+    port = free_port()
     shell = Shell(
         binary,
         f"LOAD '{extension}';{ROUTES}"

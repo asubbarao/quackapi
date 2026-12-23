@@ -13,6 +13,8 @@ struct QuackapiApiInfo {
 	string title;
 	string version;
 	string description;
+	//! Describe errors as problem details, as error_format := 'problem' sends them.
+	bool problem_errors = false;
 };
 
 //! Build an OpenAPI 3.1 document from the live route + auth registries.

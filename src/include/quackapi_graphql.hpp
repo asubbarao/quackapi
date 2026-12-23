@@ -43,6 +43,8 @@ struct GraphqlHttpRequest {
 	GraphqlRouteRunner call_route;
 	//! In-process calls enclosing this request.
 	QuackapiNesting nesting;
+	//! The caller's own database (QuackapiAuthResult::tenant_database).
+	string tenant_database;
 };
 
 struct GraphqlHttpResponse {
@@ -81,7 +83,7 @@ bool GraphqlAllowsAll(ClientContext &context);
 //! `CREATE [OR REPLACE] GRAPHQL FOR ROUTE <route> [, …]`, `DROP GRAPHQL FOR ROUTE <route> [, …]`
 //! `DROP GRAPHQL ALL`
 //! `CREATE [OR REPLACE] GRAPHQL ROUTE <name> POST '<path>' FROM <table> [WRITABLE …] | ROUTE <route> [, …] [REQUIRE
-//! <auth>] [LIMIT n]
+//! <auth>] [SCOPE '<scopes>'] [LIMIT n]
 //!      [WITH (max_depth = n, max_rows = n, introspection = true|false)]`
 //! `DROP GRAPHQL ROUTE <name>`
 //! `CREATE [OR REPLACE] GRAPHQL RELATION <name> ON <table> (<columns>) REFERENCES <table> (<columns>) [INVERSE <name>]`
