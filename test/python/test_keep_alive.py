@@ -231,7 +231,7 @@ def test_admission_limit():
 
 def test_stop_answers_running_requests(process):
     client = Client()
-    client.send("/slow")
+    client.send("/sleep")
     time.sleep(0.3)
     idle = Client()
     answers = []
@@ -273,7 +273,6 @@ def main():
         f"""LOAD '{extension}';
 CREATE ROUTE hello GET '/hello' AS SELECT 'world' AS msg;
 CREATE ROUTE item GET '/item/:id' AS SELECT $id::INTEGER AS id;
-CREATE ROUTE slow GET '/slow' AS SELECT count(*) AS n FROM range(1000000000) t(i) WHERE i % 7 = 3;
 CREATE ROUTE sleep GET '/sleep' AS SELECT sleep_ms(1000) AS slept;
 SELECT * FROM quackapi_serve({PORT}, host := '127.0.0.1', access_log := false, worker_threads := 2,
 	max_pending_requests := 20, keep_alive_max_count := 50, keep_alive_timeout_sec := 2);
