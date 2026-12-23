@@ -133,7 +133,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - Stopping a `quackapi_serve(…, block := true)` process while requests ran could crash it. It now answers them first,
   so stopping can take as long as the slowest one ([#88]).
 - Hostile requests found by a fuzzer: deeply nested JSON could end the process, `GET //host/path/` could redirect to
-  another site, and JSON that is not UTF-8 was a 500. It is now a 422, and bodies nest at most 256 levels ([#90]).
+  another site, and JSON, or a value for an event stream or WebSocket, that is not UTF-8 was a 500. It is now a 422, and bodies nest at most 256 levels ([#90]).
 - A request that waited for a free worker longer than `keep_alive_timeout_sec` was dropped without an answer ([#104]).
 - "Try it out" in `/docs` did not work on a page loaded over HTTPS or from another machine: `/openapi.json` named the
   server's own address ([#97]).
