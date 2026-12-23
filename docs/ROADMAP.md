@@ -54,7 +54,7 @@ Judge the result against the "done when" column; do not start a second copy.
 | S2 | Testing rig, wider HTTP coverage, 100 paired repeats | 82 (85 merged into it) | The rig is on main, covers [HTTP coverage](#http-coverage), and one full run is saved as Parquet with median, spread and a 95% range per test |
 | S4 | Open bugs | 78 (merged), 86 | Every fix has a test that failed before it |
 | S5 | Benchmark dashboard | in 82 | It reads the rig's Parquet and nothing else, and marks partial runs as partial |
-| T1 | A richer data set | stacks on 82 | See [The data set](#the-data-set) |
+| T1 | A richer data set | in PR 82; T1n to T1p are left | See [The data set](#the-data-set) |
 | T5 | Sanitizer builds and an HTTP fuzzer | 90 | A nightly job runs the tests under ASan and TSan, and fuzz targets cover the JSON body, route matching and query string parsers |
 | I1 to I3 | Requests running now, cancel by ID, rolling numbers per route, saturation | 92 | `quackapi_active_requests()`, per-route rate, errors, p50 and p99 kept as counters, and busy workers, waiting and rejected requests in `quackapi_servers()` |
 | D1 to D3, E1, P1 | README rewrite, old claims and stale docs removed, example app, changelog | 91 | Install, two routes and `curl` come first; each fact has one home; the example is the application the rig measures |
@@ -116,24 +116,28 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 
 ## The data set
 
-`bench/rig/seed.sql` builds `world` (10,000 rows, 2 integer columns) and `orders` (100,000 rows, 6 columns,
-evenly distributed, no NULLs). Both fit in cache and neither stresses the response writer.
+The data and its tests are in `bench/rig/`: `seed_rich.sql`, `seed_big.sql` and `seed_writable.sql` build it, `setup_data.sql`
+declares the tests, and the README says what each table is for. Every test compares quackapi's answer with FastAPI's.
+Adding one is a table, a route on both servers and a row in `data_tests`.
 
-Each addition is one unit of work: a table in `seed.sql`, a route on both servers, a row in `tests`, and an
-`answer` test proving the two servers return the same bytes. Add them one at a time, in this order.
-
-| ID | Addition | What it tests |
-|----|----------|---------------|
-| T1a | NULLs in every column type | The commonest way two JSON encoders differ |
-| T1b | Timestamps with time zone, dates, DECIMAL, UUID, HUGEINT, BLOB | Each has more than one valid JSON form; the two sides must agree |
-| T1c | Nested values: STRUCT, LIST, MAP, JSON | quackapi's claim that the query types the response |
-| T1d | A wide table, 50 columns | Cost per column, not per row |
-| T1e | Text: long strings, escapes, emoji, right-to-left, control characters | JSON escaping, and bytes against characters in lengths |
-| T1f | Skewed keys (Zipf), so a few rows get most lookups | Uniform keys flatter every cache |
-| T1g | A table larger than memory, 10 million rows or more | Lookups that reach the disk |
-| T1h | A second table and a join route (`orders` to `customers`) | The case for running the API in the database |
-| T1i | Response sizes from 100 bytes to 10 MB on one route | Where each server's response writer stops scaling |
-| T1j | Writes to DuckDB: insert, update, delete, mixed with reads | Today inserts run on Postgres only. FastAPI needs one process for this; say so in the result. |
+| ID | Addition | Status | What it tests, and what it found |
+|----|----------|--------|----------------------------------|
+| T1a | NULLs in every column type | in PR 82 | The two sides agree |
+| T1b | Dates, times with and without zone, DECIMAL, UUID, HUGEINT, BLOB, extreme values | in PR 82 | Found timestamps that were not RFC 3339; the fix goes in after PR 88. Money is sent as text and bytes as base64, by both sides |
+| T1c | Nested values: STRUCT, LIST, MAP, JSON, ENUM | in PR 82 | Found MAP and JSON columns sent as strings; same fix as T1b |
+| T1d | 50 columns | in PR 82 | Cost per column, not per row. On DuckDB, one of the routes where quackapi is level with FastAPI and not ahead |
+| T1e | Text: long strings, escapes, emoji, right-to-left, control characters | in PR 82 | The two sides agree, also on counting an emoji as one character in a length limit |
+| T1f | Skewed keys (Zipf) | in PR 82 | Uniform keys flatter no one here: skew helps both sides |
+| T1g | 10 million rows, 800 MB, for a server with 512 MB of memory | in PR 82 | Lookups that reach the disk |
+| T1h | A join, as a page of 20 rows and as a total over 100,000 | in PR 82 | The case for running the API in the database |
+| T1i | Answers from 120 bytes to 12 MB on one route | in PR 82 | The larger the answer, the larger quackapi's lead. On Postgres, PR 87 moves the point where quackapi gets ahead from about 100 KB down to about 12 KB |
+| T1j | Insert, update, delete, 1,000 rows in one request, hot rows, and lookups while others write | in PR 82 | FastAPI has one process here. Found that a bad row in a batch was not named; same fix as T1b. The tables are put back before each repeat, or the faster server would run out of rows to delete |
+| T1k | A search page with optional filters | in PR 82 | One SQL statement has to serve every combination of filters |
+| T1l | Lists of 384 numbers | in PR 82 | Half of the time goes on writing the numbers |
+| T1m | A lookup while a heavy report runs | in PR 82 | Whether one slow route holds up the others |
+| T1n | The best handler count for the `duckdb writable` and `duckdb big` servers | next | All use 32 now. The tuning run covers only the read-only servers |
+| T1o | Count what was written: rows in the table against answers of 201, also after `kill -9` | next | Checked by hand once: 4,138 inserts confirmed, 4,139 in the file. The rig should check it on every run, for both sides |
+| T1p | Lookups in the big table while a report reads all of it | after T1n | The report pushes the lookups' pages out of memory. T1m fits in memory and cannot show this |
 
 ## HTTP coverage
 
@@ -174,6 +178,9 @@ Where FastAPI has no equivalent, record that as a row. Do not drop the test.
 | Many concurrent writers to one DuckDB file | DuckDB has one writer per file. Say so plainly in the docs and measure write routes against Postgres. |
 | WebAssembly, Windows arm64 | No server sockets on wasm; no CI builder for the other. |
 | Speed tests on shared CI runners | Timing there is noise. Only answer tests go in CI (T3). |
+| TPC-H, taxi trips or another public data set | They measure DuckDB, not the server in front of it, and need a download. The rig's own tables already cover joins, skew and size. |
+| 100 million rows or more | 10 million already reach the disk. More rows would measure the disk. |
+| Lookups after a long run of updates | Tried by hand: after 30,000 and 62,000 updates without a restart, lookups ran at 3,397 and 2,354 requests/s, against 2,085 and 2,790 before. That is noise, not a trend. |
 
 ## Done
 
