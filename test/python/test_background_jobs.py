@@ -53,7 +53,7 @@ class App:
         self.sql(".mode json")
         self.sql(f"LOAD '{extension}';")
         self.sql(setup)
-        self.sql(f"FROM quackapi_serve({self.port}, access_log := false, http_client := 'httplib' {options});")
+        self.serve(self.port, options)
         problems = self.stderr()
         assert "Error" not in problems, problems
 
@@ -61,8 +61,12 @@ class App:
         self.errors.seek(0)
         return self.errors.read()
 
-    def sql(self, text):
-        """The rows of the last statement that returned any."""
+    def serve(self, port, options=""):
+        # Not through sql(): httpfs, where it can be loaded, warns about httplib in the middle of the rows.
+        self.run(f"FROM quackapi_serve({port}, access_log := false, http_client := 'httplib' {options});")
+
+    def run(self, text):
+        """What the statements print."""
         self.process.stdin.write(f"{text}\n.print '{MARK}'\n")
         self.process.stdin.flush()
         lines = []
@@ -73,7 +77,11 @@ class App:
                 # After a failed statement, the opening bracket of its rows comes first.
                 break
             lines.append(line)
-        answer = "".join(lines).strip()
+        return "".join(lines)
+
+    def sql(self, text):
+        """The rows of the last statement that returned any."""
+        answer = self.run(text).strip()
         rows = []
         while answer:
             rows, end = json.JSONDecoder().raw_decode(answer)
@@ -427,7 +435,7 @@ def test_two_servers(start, directory):
     setup = CRASH.replace("SLOW", "1").replace("'2s'", "'60s'")
     app = start(Path(directory) / "two.db", setup, ", job_workers := 8")
     second = free_port()
-    app.sql(f"FROM quackapi_serve({second}, access_log := false, http_client := 'httplib', job_workers := 8);")
+    app.serve(second, ", job_workers := 8")
     with ThreadPoolExecutor(8) as pool:
         paths = list(pool.map(lambda n: app.request("POST", "/quick", {"n": n}, ANN).headers["Location"], range(200)))
         jobs = list(pool.map(lambda path: app.job(path, ANN, seconds=60), paths))
