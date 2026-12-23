@@ -10,13 +10,19 @@
 //    DuckDB clears an interrupt as each statement starts.
 // 4. Closing the database while an abandoned row is still blocked waits for that
 //    row: when the close returns, the database is gone.
+// 7. Closing the database right after an interrupt, on a busy machine, never leaves a
+//    scheduler thread holding the last reference to it: the database would then be
+//    destroyed from its own thread, which cannot join itself, and the process aborts.
 #include "duckdb.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 using clock_type = std::chrono::steady_clock;
@@ -41,11 +47,25 @@ std::string Scalar(duckdb::Connection &connection, const std::string &sql) {
 	return result->Fetch()->GetValue(0, 0).ToString();
 }
 
-//! Runs `sql` on `connection`, interrupts it after 300 ms, and returns how long the caller then took.
-long long InterruptAfter300Ms(duckdb::Connection &connection, const std::string &sql) {
+//! Runs `sql` on `connection`, interrupts it once `started_sql` counts a row, and returns how long the
+//! caller then took. A fixed wait instead could interrupt before the query began, which clears it.
+long long InterruptOnceStarted(duckdb::Connection &connection, const std::string &sql, const std::string &started_sql) {
+	duckdb::Connection observer(*connection.context->db);
 	duckdb::unique_ptr<duckdb::QueryResult> result;
-	std::thread caller([&]() { result = connection.Query(sql); });
-	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	std::atomic<bool> returned {false};
+	std::thread caller([&]() {
+		result = connection.Query(sql);
+		returned = true;
+	});
+	while (!returned) {
+		auto started = observer.Query(started_sql);
+		if (!started->HasError() && started->Fetch()->GetValue(0, 0).ToString() != "0") {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	// Let the row move on to the statement under test.
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
 	const auto interrupted_at = clock_type::now();
 	connection.Interrupt();
 	caller.join();
@@ -55,6 +75,14 @@ long long InterruptAfter300Ms(duckdb::Connection &connection, const std::string 
 		                         (result->HasError() ? result->GetError() : std::string("a result")));
 	}
 	return caller_ms;
+}
+
+//! Dispatches `row_sql` through `prefix`, and interrupts the caller once the row is running.
+long long InterruptRunningRow(duckdb::Connection &connection, const std::string &prefix, const std::string &row_sql) {
+	Run(connection, "CREATE TABLE row_started (i INTEGER)");
+	return InterruptOnceStarted(
+	    connection, prefix + " quackapi_selfdispatch('INSERT INTO row_started VALUES (1); " + row_sql + "')",
+	    "SELECT count(*) FROM row_started");
 }
 
 //! Waits until every connection to the database is gone; returns how long that took.
@@ -80,8 +108,7 @@ int main() {
 			duckdb::Connection connection(database);
 			Run(connection, "LOAD quackapi");
 			Run(connection, "SET quackapi_query_timeout_ms = 20000");
-			caller_ms = InterruptAfter300Ms(
-			    connection, "SELECT quackapi_selfdispatch('SELECT sum(range) FROM range(100000000000)')");
+			caller_ms = InterruptRunningRow(connection, "SELECT", "SELECT sum(range) FROM range(100000000000)");
 		}
 		printf("1. caller returned %lld ms after the interrupt\n", caller_ms);
 		if (caller_ms > 2000) {
@@ -108,9 +135,8 @@ int main() {
 			Run(connection, "SET quackapi_query_timeout_ms = 20000");
 			Run(connection, "CREATE ROUTE slow POST '/slow' AS SELECT sleep_ms(3000) AS slept");
 			Run(connection, "SELECT * FROM quackapi_serve(29340, host := '127.0.0.1', access_log := false)");
-			caller_ms = InterruptAfter300Ms(
-			    connection,
-			    "SELECT quackapi_selfdispatch('SELECT quackapi_post(''http://127.0.0.1:29340/slow'', '''') AS f')");
+			caller_ms = InterruptRunningRow(connection, "SELECT",
+			                                "SELECT quackapi_post(''http://127.0.0.1:29340/slow'', '''') AS f");
 			Run(connection, "SELECT * FROM quackapi_stop(29340)");
 		}
 		printf("2. caller returned %lld ms after the interrupt\n", caller_ms);
@@ -135,8 +161,7 @@ int main() {
 			Run(connection, "SET threads = 1");
 			Run(connection, "SET async_threads = 2");
 			Run(connection, "SET quackapi_query_timeout_ms = 20000");
-			caller_ms = InterruptAfter300Ms(
-			    connection, "SELECT * FROM quackapi_selfdispatch('SELECT sum(range) FROM range(100000000000)')");
+			caller_ms = InterruptRunningRow(connection, "SELECT * FROM", "SELECT sum(range) FROM range(100000000000)");
 		}
 		printf("5. native table caller returned %lld ms after the interrupt\n", caller_ms);
 		if (caller_ms > 2000 || WaitForRelease(weak_database, 5000) < 0) {
@@ -177,22 +202,24 @@ int main() {
 		Run(connection, "LOAD quackapi");
 		Run(connection, "SET quackapi_query_timeout_ms = 20000");
 		Run(connection, "CREATE TABLE ticks (r INTEGER, started TIMESTAMPTZ)");
-		duckdb::unique_ptr<duckdb::QueryResult> result;
-		std::thread caller([&]() {
-			result = connection.Query("SELECT quackapi_selfdispatch(repeat('INSERT INTO ticks VALUES (' || range || ', "
-			                          "get_current_timestamp());', 20000)) FROM range(32)");
-		});
-		std::this_thread::sleep_for(std::chrono::milliseconds(300));
-		const auto interrupted_us =
+		const auto caller_ms =
+		    InterruptOnceStarted(connection,
+		                         "SELECT quackapi_selfdispatch(repeat('INSERT INTO ticks VALUES (' || range || ', "
+		                         "get_current_timestamp());', 20000)) FROM range(32)",
+		                         "SELECT count(*) FROM ticks");
+		const auto returned_us =
 		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
 		        .count();
-		connection.Interrupt();
-		caller.join();
+		// The caller itself may be running rows when the interrupt lands.
+		if (caller_ms > 2000) {
+			fprintf(stderr, "3. FAILED: the interrupted caller took %lld ms to return\n", caller_ms);
+			failures++;
+		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-		// Allow 100 ms for a statement already under way when the interrupt landed.
-		const auto late = Scalar(connection, "SELECT coalesce(list(DISTINCT r ORDER BY r)::VARCHAR, 'none') FROM ticks "
-		                                     "WHERE epoch_us(started) > " +
-		                                         std::to_string(interrupted_us + 100000));
+		// Once the caller has returned, a row may start only a statement it was already about to.
+		const auto late = Scalar(connection, "SELECT coalesce(list(r ORDER BY r)::VARCHAR, 'none') FROM (SELECT r FROM "
+		                                     "ticks WHERE epoch_us(started) > " +
+		                                         std::to_string(returned_us) + " GROUP BY r HAVING count(*) > 1)");
 		if (late != "none") {
 			fprintf(stderr, "3. FAILED: rows %s went on starting statements after the interrupt\n", late.c_str());
 			failures++;
@@ -219,7 +246,7 @@ int main() {
 			duckdb::Connection connection(database);
 			Run(connection, "LOAD quackapi");
 			Run(connection, "SET quackapi_query_timeout_ms = 20000");
-			InterruptAfter300Ms(connection, "SELECT quackapi_selfdispatch('" + blocked_row + "')");
+			InterruptRunningRow(connection, "SELECT", blocked_row);
 		}
 		const auto closed_ms = MillisSince(opened_at);
 		if (!weak_database.expired()) {
@@ -237,5 +264,50 @@ int main() {
 		std::remove((path + ".wal").c_str());
 	}
 	Run(peer, "SELECT * FROM quackapi_stop(29341)");
+	{
+		// Busy threads preempt a scheduler thread between finishing a task and dropping it.
+		std::atomic<bool> stop {false};
+		std::vector<std::thread> busy;
+		for (unsigned i = 0; i < 2 * std::max(2U, std::thread::hardware_concurrency()); i++) {
+			busy.emplace_back([&stop]() {
+				while (!stop) {
+				}
+			});
+		}
+		int still_open = 0;
+		for (int i = 0; i < 200; i++) {
+			duckdb::weak_ptr<duckdb::DatabaseInstance> weak_database;
+			{
+				duckdb::DuckDB database(nullptr);
+				weak_database = database.instance;
+				duckdb::Connection connection(database);
+				Run(connection, "LOAD quackapi");
+				Run(connection, "SET threads = 4");
+				std::atomic<bool> returned {false};
+				std::thread caller([&]() {
+					connection.Query("SELECT quackapi_selfdispatch('SELECT sum(range) FROM range(100000000000)') "
+					                 "FROM range(8)");
+					returned = true;
+				});
+				// Repeated, so an interrupt lands at every stage of starting the rows.
+				while (!returned) {
+					connection.Interrupt();
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				caller.join();
+			}
+			still_open += weak_database.expired() ? 0 : 1;
+		}
+		stop = true;
+		for (auto &thread : busy) {
+			thread.join();
+		}
+		if (still_open) {
+			fprintf(stderr, "7. FAILED: %d of 200 databases were still open when their close returned\n", still_open);
+			failures++;
+		} else {
+			printf("7. every database closed cleanly right after an interrupt\n");
+		}
+	}
 	return failures == 0 ? 0 : 1;
 }

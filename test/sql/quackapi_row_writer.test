@@ -54,6 +54,32 @@ FROM quackapi_request('GET', '/nested');
 ----
 200	true
 
+# DuckDB prints DECIMAL(2,2) as ".50", which is not a JSON number.
+statement ok
+CREATE ROUTE decimals GET '/decimals' AS
+SELECT 0.5::DECIMAL(2, 2) AS a, (-0.05)::DECIMAL(2, 2) AS b, (-0.25)::DECIMAL(38, 38) AS c, [0.5::DECIMAL(9, 9)] AS d,
+       (-99999999999999.9999)::DECIMAL(18, 4) AS e, 7::DECIMAL(5, 0) AS f, 0.5::DECIMAL(2, 2)::VARIANT AS g;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/decimals');
+----
+200	[{"a":0.50,"b":-0.05,"c":-0.25000000000000000000000000000000000000,"d":[0.500000000],"e":-99999999999999.9999,"f":7,"g":0.50}]
+
+statement ok
+CREATE TABLE stamps AS SELECT unnest([
+    TIMESTAMP '2026-01-02 03:04:05', TIMESTAMP '2026-12-31 23:59:59.120', TIMESTAMP '1969-12-31 23:59:59.000001',
+    TIMESTAMP '0044-03-15 01:00:00', TIMESTAMP '0044-03-15 (BC) 01:00:00', TIMESTAMP '12026-01-01',
+    'infinity'::TIMESTAMP, '-infinity'::TIMESTAMP, NULL]) AS ts;
+
+statement ok
+CREATE ROUTE stamps GET '/stamps' AS SELECT ts FROM stamps;
+
+query II
+SELECT status, decode(body) = (SELECT '[' || string_agg('{"ts":' || coalesce('"' || ts::VARCHAR || '"', 'null') || '}', ',') || ']' FROM stamps)
+FROM quackapi_request('GET', '/stamps');
+----
+200	true
+
 # A filter that keeps few rows of a chunk leaves most list children unused.
 statement ok
 CREATE TABLE lists AS

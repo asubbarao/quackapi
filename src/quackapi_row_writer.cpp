@@ -77,6 +77,19 @@ void AppendInteger(const UnifiedVectorFormat &format, idx_t index, string &out) 
 	out.append(buffer, end - buffer);
 }
 
+//! DuckDB writes a DECIMAL whose digits are all fractional as ".50"; JSON needs "0.50".
+void AppendJsonNumberText(const char *data, idx_t size, string &out) {
+	if (size > 0 && data[0] == '-') {
+		out += '-';
+		data++;
+		size--;
+	}
+	if (size > 0 && data[0] == '.') {
+		out += '0';
+	}
+	out.append(data, size);
+}
+
 } // namespace
 
 string QuackapiValueToJson(const Value &value) {
@@ -100,8 +113,13 @@ string QuackapiValueToJson(const Value &value) {
 	case LogicalTypeId::USMALLINT:
 	case LogicalTypeId::UINTEGER:
 	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::DECIMAL:
 		return value.ToString();
+	case LogicalTypeId::DECIMAL: {
+		string result;
+		auto text = value.ToString();
+		AppendJsonNumberText(text.data(), text.size(), result);
+		return result;
+	}
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE: {
 		auto d = value.GetValue<double>();
@@ -382,7 +400,7 @@ struct QuackapiColumnWriter {
 			return;
 		}
 		auto &value = Text(row);
-		out.append(value.GetData(), value.GetSize());
+		AppendJsonNumberText(value.GetData(), value.GetSize(), out);
 	}
 
 	Kind kind;

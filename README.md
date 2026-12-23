@@ -50,8 +50,6 @@ one command:
 duckdb orders.duckdb -f examples/orders/app.sql
 ```
 
-The [Docker image](docs/guide/docker.md) runs a file like this too.
-
 This is its endpoint for adding an order:
 
 ```sql
@@ -66,6 +64,8 @@ SELECT nextval('order_ids')::INTEGER AS id, $region AS region, $customer AS cust
        $amount AS amount, $quantity AS quantity
 RETURNING *;
 ```
+
+The [Docker image](docs/guide/docker.md) runs a file like this too.
 
 ## What it can do
 
@@ -89,8 +89,9 @@ tables, or call functions from [other extensions](docs/guide/extension-compositi
 
 <!-- Speed results go here: one table, copied from a saved run of the benchmark, naming the run and the machine. -->
 
-There are no published speed results yet. A comparison with FastAPI, with the same endpoints and the same data on
-both sides, is in progress. [`bench/`](bench/README.md) says what may be published here and when.
+There is no published comparison yet. One with FastAPI, with the same endpoints and the same data on both sides, is
+in progress. [`bench/`](bench/README.md) says what may be published here and when. To get the most out of a server,
+see [running the server fast](docs/guide/performance.md).
 
 ## When not to use it
 
