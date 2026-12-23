@@ -1,4 +1,6 @@
 #include "quackapi_handler_cache.hpp"
+
+#include "quackapi_script.hpp"
 #include "quackapi_direct_select.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -115,7 +117,22 @@ void QuackapiHandlerCache::Store(Connection &con, const string &sql, const Quack
 	}
 	signature->postgres_call = QuackapiPostgresCall::TryCreate(con, *signature->statement);
 	signature->direct = QuackapiDirectSelect::IsCandidate(*signature->statement);
+	Insert(sql, std::move(signature));
+}
 
+void QuackapiHandlerCache::Store(const string &sql, const QuackapiCatalogStamp &stamp,
+                                 const QuackapiScriptDescription &description) {
+	if (!stamp.valid || !description.versioned) {
+		return;
+	}
+	auto signature = make_shared_ptr<QuackapiHandlerSignature>();
+	signature->named_parameters = description.named_parameters;
+	signature->expected_types = description.expected_types;
+	signature->stamp = stamp;
+	Insert(sql, std::move(signature));
+}
+
+void QuackapiHandlerCache::Insert(const string &sql, shared_ptr<const QuackapiHandlerSignature> signature) {
 	std::lock_guard<std::mutex> guard(mutex);
 	if (entries.size() >= MAX_ENTRIES && entries.find(sql) == entries.end()) {
 		entries.clear();

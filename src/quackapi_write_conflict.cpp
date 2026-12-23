@@ -1,5 +1,8 @@
 #include "quackapi_write_conflict.hpp"
 
+#include "quackapi_script.hpp"
+#include "quackapi_state.hpp"
+
 #include <chrono>
 #include <random>
 #include <thread>
@@ -181,19 +184,34 @@ bool IsDuplicateKey(QueryResult &result) {
 //! Planning expands views and macros, so a call hidden in one is seen.
 bool HandlerCanRunAgain(Connection &con, const string &sql, const identifier_map_t<BoundParameterData> &values,
                         bool &handles_duplicate_keys) {
-	try {
-		auto statements = con.ExtractStatements(sql);
+	auto can_run_again = [&](const string &statement_sql) {
+		auto statements = con.ExtractStatements(statement_sql);
 		if (statements.size() != 1) {
 			return false;
 		}
 		bool result = false;
 		con.context->RunFunctionInTransaction([&]() {
 			Planner planner(*con.context);
-			planner.parameter_data = values;
+			for (auto &entry : statements[0]->named_param_map) {
+				auto value = values.find(entry.first);
+				if (value != values.end()) {
+					planner.parameter_data[entry.first] = value->second;
+				}
+			}
 			planner.CreatePlan(std::move(statements[0]));
 			result = planner.plan && PlanCanRunAgain(*planner.plan);
-			handles_duplicate_keys = planner.plan && HandlesDuplicateKeys(*planner.plan);
+			handles_duplicate_keys = handles_duplicate_keys || (planner.plan && HandlesDuplicateKeys(*planner.plan));
 		});
+		return result;
+	};
+	try {
+		if (!QuackapiScript::Is(sql)) {
+			return can_run_again(sql);
+		}
+		bool result = true;
+		QuackapiVisitScript(
+		    con, QuackapiScript::Parse(sql), {},
+		    [&](const QuackapiScript::Step &, const string &step_sql) { result = result && can_run_again(step_sql); });
 		return result;
 	} catch (std::exception &) {
 		return false;

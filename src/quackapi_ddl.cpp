@@ -11,6 +11,7 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
 #include "quackapi_param.hpp"
+#include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
@@ -747,7 +748,7 @@ string RouteClauses::Parse() {
 //!     [PARAM <name> [<type>] [HEADER|COOKIE [wire-name]]
 //!              [DEFAULT <lit>] [GE/GT/LE/LT/MIN_LENGTH/MAX_LENGTH <n>] [PATTERN '<regex>'] ... ]
 //!     [WITH (timeout_sec [=|:=] <n>|'30s', max_request_bytes [=|:=] <bytes>, stream [=|:=] true)]
-//!     AS <select>
+//!     AS <select> | AS $$ [LET <name> AS] <statement>; ...; <statement> $$
 //!   DROP ROUTE <name>
 //!
 //! HEADER binds from a request header (FastAPI Header). Default wire name is
@@ -859,6 +860,18 @@ void ValidateHandler(Connection &con, const QuackapiRoute &route) {
 				    "Invalid handler SQL for route \"%s\": $claims_* is server-bound, never request SQL", route.name);
 			}
 		}
+	}
+	if (QuackapiScript::Is(route.handler_sql)) {
+		if (route.stream) {
+			throw InvalidInputException("A streamed answer needs a handler of one statement");
+		}
+		try {
+			QuackapiDescribeScript(con, QuackapiScript::Parse(route.handler_sql), QuackapiDeclaredParams(con, route));
+		} catch (std::exception &ex) {
+			throw InvalidInputException("Invalid handler SQL for route \"%s\": %s", route.name,
+			                            ErrorData(ex).RawMessage());
+		}
+		return;
 	}
 	string exec_param;
 	if (route.body_blob && QuackapiExecRouteParam(route.handler_sql, exec_param)) {

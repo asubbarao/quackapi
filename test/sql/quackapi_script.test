@@ -1,0 +1,195 @@
+# name: test/sql/quackapi_script.test
+# description: Handlers of several statements in one transaction, AS $$ ... $$
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE stock (item VARCHAR PRIMARY KEY, left_over INTEGER CHECK (left_over >= 0));
+
+statement ok
+CREATE SEQUENCE order_ids START 100;
+
+statement ok
+CREATE TABLE orders (id INTEGER PRIMARY KEY DEFAULT nextval('order_ids'), customer VARCHAR NOT NULL);
+
+statement ok
+CREATE TABLE order_lines (order_id INTEGER, item VARCHAR, qty INTEGER);
+
+statement ok
+INSERT INTO stock VALUES ('pen', 5), ('ink', 1);
+
+# An order and its lines, as in an ORM: insert the parent, use its key, answer with both.
+statement ok
+CREATE ROUTE place_order POST '/orders' STATUS 201 ENVELOPE object
+  PARAM customer VARCHAR MIN_LENGTH 1
+  PARAM lines STRUCT(item VARCHAR, qty INTEGER)[]
+AS $$
+  -- the parent first; a semicolon in a comment or a string ends nothing: ;
+  LET new_order AS INSERT INTO orders (customer) VALUES ($customer) RETURNING id, customer;
+  LET wanted AS SELECT unnest($lines, recursive := true);
+  INSERT INTO order_lines SELECT new_order.id, item, qty FROM new_order, wanted;
+  UPDATE stock SET left_over = left_over - qty FROM wanted WHERE stock.item = wanted.item;
+  SELECT id, customer, (SELECT count(*) FROM order_lines WHERE order_id = id) AS lines, ';' AS mark FROM new_order;
+$$;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/orders', '{"customer":"ada","lines":[{"item":"pen","qty":2},{"item":"ink","qty":1}]}');
+----
+201	{"id":100,"customer":"ada","lines":2,"mark":";"}
+
+query II
+SELECT item, left_over FROM stock ORDER BY item;
+----
+ink	0
+pen	3
+
+# The third statement breaks a CHECK: nothing of the request stays.
+query I
+SELECT status FROM quackapi_request('POST', '/orders', '{"customer":"bob","lines":[{"item":"pen","qty":1},{"item":"ink","qty":1}]}');
+----
+422
+
+query III
+SELECT (SELECT count(*) FROM orders), (SELECT count(*) FROM order_lines), (SELECT left_over FROM stock WHERE item = 'pen');
+----
+1	2	3
+
+# Values are checked before any statement runs.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/orders', '{"customer":"","lines":[{"item":"pen","qty":"x"}]}');
+----
+422	{"detail":[{"loc":["body","customer"],"msg":"String should have at least 1 character","type":"string_too_short"},{"loc":["body","lines",0,"qty"],"msg":"Input should be a valid INTEGER","type":"type_error"}]}
+
+# A handler can stop halfway with its own error.
+statement ok
+CREATE ROUTE cancel DELETE '/orders/:id' STATUS 204
+AS $$
+  DELETE FROM order_lines WHERE order_id = $id::INTEGER;
+  LET gone AS DELETE FROM orders WHERE id = $id::INTEGER RETURNING id;
+  SELECT quackapi_error(404, 'No such order') WHERE NOT EXISTS (FROM gone);
+$$;
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/orders/7');
+----
+404
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/orders/100');
+----
+204
+
+query II
+SELECT (SELECT count(*) FROM orders), (SELECT count(*) FROM order_lines);
+----
+0	0
+
+# The tables of one request are gone in the next, also when the catalog changed in between.
+statement ok
+ALTER TABLE orders ADD COLUMN note VARCHAR DEFAULT 'none';
+
+loop i 0 3
+
+query I
+SELECT status FROM quackapi_request('POST', '/orders', '{"customer":"cy","lines":[]}');
+----
+201
+
+endloop
+
+query I
+SELECT count(*) FROM orders WHERE customer = 'cy';
+----
+3
+
+# The API description knows the body and the columns of the answer.
+query II
+SELECT json_extract_string(doc, '$.paths."/orders".post.requestBody.content."application/json".schema.properties.customer.type'),
+       json_extract_string(doc, '$.paths."/orders".post.responses."201".content."application/json".schema.properties.lines.type')
+FROM (SELECT decode(body)::JSON AS doc FROM quackapi_request('GET', '/openapi.json'));
+----
+string	integer
+
+# BODY TYPE and a value used in several statements.
+statement ok
+CREATE ROUTE typed POST '/typed' BODY TYPE '{"n":"INTEGER"}'
+AS $$
+  LET doubled AS SELECT $body.n * 2 AS n;
+  SELECT n, $body.n AS was FROM doubled;
+$$;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/typed', '{"n":21}');
+----
+[{"n":42,"was":21}]
+
+# Everything wrong with a script is found when the route is created.
+statement error
+CREATE ROUTE bad POST '/bad' AS $$ INSERT INTO orders (customer) VALUES ('x'); SELECT * FROM nowhere $$;
+----
+nowhere
+
+statement error
+CREATE ROUTE bad POST '/bad' AS $$ BEGIN; SELECT 1 $$;
+----
+A handler of several statements takes
+
+statement error
+CREATE ROUTE bad POST '/bad' AS $$ LET a AS SELECT 1 AS x $$;
+----
+cannot be a LET
+
+statement error
+CREATE ROUTE bad POST '/bad' AS $$ LET orders AS SELECT 1 AS x; SELECT * FROM orders $$;
+----
+there is a table with that name already
+
+statement error
+CREATE ROUTE bad POST '/bad' AS $$ $$;
+----
+no statement
+
+statement error
+CREATE ROUTE bad GET '/bad' FORMAT csv WITH (stream := true) AS $$ SELECT 1; SELECT 2 $$;
+----
+one statement
+
+# Policies apply to every statement.
+statement ok
+CREATE TABLE notes (owner VARCHAR, note VARCHAR);
+
+statement ok
+INSERT INTO notes VALUES ('ada', 'a'), ('bob', 'b');
+
+statement ok
+CREATE AUTH login AS JWT (SECRET 'script-secret');
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE notes ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+CREATE ROUTE my_notes GET '/notes' REQUIRE login AS $$
+  LET mine AS SELECT note FROM notes;
+  SELECT (SELECT count(*) FROM notes) AS n, note FROM mine;
+$$;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/notes', headers := MAP {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGEifQ.uBhh26nHV_qjYCRWF2Nm42AbDCyRaIMRNL9ClD9c538'});
+----
+[{"n":1,"note":"a"}]
+
+query I
+SELECT status FROM quackapi_request('GET', '/notes');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('POST', '/orders', '{"customer":"dee","lines":[]}');
+----
+201

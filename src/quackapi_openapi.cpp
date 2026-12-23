@@ -14,6 +14,7 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 
 #include "quackapi_row_writer.hpp"
+#include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
@@ -279,8 +280,24 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 		// columns depend on the request, so it advertises none.
 		string exec_param;
 		const bool exec_route = QuackapiExecRouteParam(route.handler_sql, exec_param);
-		auto prepared = con.Prepare(exec_route ? "SELECT $" + exec_param + "::VARCHAR" : route.handler_sql);
-		if (!prepared->HasError()) {
+		const bool script = QuackapiScript::Is(route.handler_sql);
+		if (script) {
+			try {
+				auto description = QuackapiDescribeScript(con, QuackapiScript::Parse(route.handler_sql),
+				                                          QuackapiDeclaredParams(con, route));
+				col_names = std::move(description.names);
+				col_types = std::move(description.types);
+				expected_types = std::move(description.expected_types);
+				for (auto &entry : description.named_parameters) {
+					named_params.push_back(entry.first.GetIdentifierName());
+				}
+			} catch (std::exception &) {
+				// Like a statement that no longer plans: the route stays in the document without its columns.
+			}
+		}
+		auto prepared =
+		    script ? nullptr : con.Prepare(exec_route ? "SELECT $" + exec_param + "::VARCHAR" : route.handler_sql);
+		if (prepared && !prepared->HasError()) {
 			if (!exec_route) {
 				col_names = QuackapiNames(prepared->GetNames());
 				col_types = prepared->GetTypes();
@@ -303,7 +320,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 		std::sort(named_params.begin(), named_params.end(),
 		          [&](const string &left, const string &right) { return position(left) < position(right); });
 
-		if (!exec_route && col_names.size() == 1 && col_names[0] == "unknown") {
+		if (!exec_route && !script && col_names.size() == 1 && col_names[0] == "unknown") {
 			// DuckDB cannot type the columns while a parameter has no type, so give it a NULL of the type it will have.
 			auto typed = con.Prepare(QuackapiReplaceParameters(route.handler_sql, [&](const string &name) {
 				LogicalType type = LogicalType::VARCHAR;
@@ -327,7 +344,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 
 		// DuckDB can defer binding a parameterized SELECT and report a placeholder
 		// column named "unknown". Recover explicit SELECT aliases from the AST.
-		if (!exec_route && col_names.size() == 1 && col_names[0] == "unknown") {
+		if (!exec_route && !script && col_names.size() == 1 && col_names[0] == "unknown") {
 			try {
 				auto parser = Parser::GetBuiltinParser();
 				parser.ParseQuery(route.handler_sql);

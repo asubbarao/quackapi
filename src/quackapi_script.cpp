@@ -1,0 +1,293 @@
+#include "quackapi_script.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/appender.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/sql_statement.hpp"
+
+#include "quackapi_clause.hpp"
+#include "quackapi_middleware.hpp"
+#include "quackapi_param.hpp"
+#include "quackapi_state.hpp"
+#include "quackapi_util.hpp"
+
+namespace duckdb {
+
+namespace {
+
+//! Length of the opening `$$` or `$tag$`, or 0.
+idx_t DollarQuote(const string &text) {
+	if (text.empty() || text[0] != '$') {
+		return 0;
+	}
+	idx_t end = 1;
+	while (end < text.size() && (StringUtil::CharacterIsAlphaNumeric(text[end]) || text[end] == '_')) {
+		end++;
+	}
+	return end < text.size() && text[end] == '$' ? end + 1 : 0;
+}
+
+bool CanBeStep(StatementType type) {
+	return type == StatementType::SELECT_STATEMENT || type == StatementType::INSERT_STATEMENT ||
+	       type == StatementType::UPDATE_STATEMENT || type == StatementType::DELETE_STATEMENT ||
+	       type == StatementType::MERGE_INTO_STATEMENT;
+}
+
+//! Statements split at the semicolons outside quotes and comments. The comments are dropped.
+vector<string> SplitStatements(const string &text) {
+	vector<string> result;
+	string current;
+	auto tokens = Parser::Tokenize(text);
+	for (idx_t i = 0; i < tokens.size(); i++) {
+		if (tokens[i].type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT) {
+			current += " ";
+			continue;
+		}
+		const idx_t end = i + 1 < tokens.size() ? idx_t(tokens[i + 1].start) : text.size();
+		auto token = text.substr(tokens[i].start, end - tokens[i].start);
+		if (token[0] == ';') {
+			result.push_back(QuackapiTrim(current));
+			current.clear();
+			token = token.substr(1);
+		}
+		current += token;
+	}
+	result.push_back(QuackapiTrim(current));
+	return result;
+}
+
+void Check(QueryResult &result) {
+	if (result.HasError()) {
+		result.ThrowError();
+	}
+}
+
+void CreateLetTable(Connection &con, const string &name, const vector<string> &names,
+                    const vector<LogicalType> &types) {
+	string columns;
+	for (idx_t i = 0; i < names.size(); i++) {
+		// A bare parameter has no type while planning; as in every other place, it is then text.
+		auto &type = types[i].id() == LogicalTypeId::UNKNOWN ? LogicalType::VARCHAR : types[i];
+		columns += (i == 0 ? "" : ", ") + QuackapiQuoteIdentifier(names[i]) + " " + type.ToString();
+	}
+	Check(*con.Query("CREATE TEMP TABLE " + QuackapiQuoteIdentifier(name) + " (" + columns + ")"));
+}
+
+unique_ptr<PreparedStatement> PrepareStep(Connection &con, const string &sql) {
+	auto prepared = con.Prepare(sql);
+	if (prepared->HasError()) {
+		prepared->GetErrorObject().Throw();
+	}
+	return prepared;
+}
+
+//! The statement for asking which columns it returns: DuckDB does not say while a parameter has no value. One of no
+//! declared type arrives as text.
+unique_ptr<PreparedStatement> PrepareForColumns(Connection &con, const string &sql) {
+	return PrepareStep(con,
+	                   QuackapiReplaceParameters(sql, [](const string &) { return string("CAST(NULL AS VARCHAR)"); }));
+}
+
+//! Rolls back unless Commit() was reached.
+struct ScriptTransaction {
+	explicit ScriptTransaction(Connection &con_p) : con(con_p) {
+		con.BeginTransaction();
+	}
+	~ScriptTransaction() {
+		if (!done) {
+			try {
+				con.Rollback();
+			} catch (...) { // NOLINT: a failed statement may already have ended it
+			}
+		}
+	}
+	void Commit() {
+		done = true;
+		con.Commit();
+	}
+	Connection &con;
+	bool done = false;
+};
+
+} // namespace
+
+bool QuackapiScript::Is(const string &handler_sql) {
+	return DollarQuote(QuackapiTrim(handler_sql)) > 0;
+}
+
+QuackapiScript QuackapiScript::Parse(const string &handler_sql) {
+	auto text = QuackapiTrim(handler_sql);
+	const auto quote = DollarQuote(text);
+	if (quote == 0 || text.size() < 2 * quote || text.compare(text.size() - quote, quote, text.substr(0, quote)) != 0 ||
+	    text.find(text.substr(0, quote), quote) != text.size() - quote) {
+		throw InvalidInputException("Expected nothing after the closing $$ of the handler");
+	}
+	QuackapiScript script;
+	for (auto &statement : SplitStatements(text.substr(quote, text.size() - 2 * quote))) {
+		if (statement.empty()) {
+			continue;
+		}
+		Step step;
+		step.sql = statement;
+		if (QuackapiConsumeKeyword(step.sql, "LET")) {
+			if (!QuackapiConsumeIdentifier(step.sql, step.name) || !QuackapiConsumeKeyword(step.sql, "AS")) {
+				throw InvalidInputException("Expected LET <name> AS <statement>");
+			}
+		}
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery(step.sql);
+		if (parser.statements.size() != 1 || !CanBeStep(parser.statements[0]->type)) {
+			throw InvalidInputException(
+			    "A handler of several statements takes SELECT, INSERT, UPDATE, DELETE and MERGE "
+			    "INTO. For a table that lasts as long as the request, use LET <name> AS "
+			    "<statement>. Not possible here: %s",
+			    step.sql);
+		}
+		script.steps.push_back(std::move(step));
+	}
+	if (script.steps.empty()) {
+		throw InvalidInputException("There is no statement between the dollar quotes");
+	}
+	if (!script.steps.back().name.empty()) {
+		throw InvalidInputException("The last statement is the answer, so it cannot be a LET");
+	}
+	return script;
+}
+
+vector<QuackapiParamSpec> QuackapiDeclaredParams(Connection &con, const QuackapiRoute &route) {
+	auto params = route.params;
+	if (route.body_blob || !route.body_type.empty()) {
+		QuackapiParamSpec body;
+		body.name = "body";
+		body.type_name = route.body_blob ? "BLOB" : QuackapiBodySqlType(con, route.body_type);
+		params.push_back(std::move(body));
+		con.context->RunFunctionInTransaction([&]() { QuackapiResolveParams(*con.context, params); });
+	}
+	return params;
+}
+
+string QuackapiScript::Body(const string &handler_sql) {
+	auto text = QuackapiTrim(handler_sql);
+	const auto quote = DollarQuote(text);
+	return text.substr(quote, text.size() - 2 * quote);
+}
+
+string QuackapiScript::ToString() const {
+	string body;
+	for (auto &step : steps) {
+		body += (step.name.empty() ? "" : "LET " + QuackapiQuoteIdentifier(step.name) + " AS ") + step.sql + ";\n";
+	}
+	// The statements may hold dollar quotes of their own.
+	string quote = "$$";
+	for (idx_t i = 0; body.find(quote) != string::npos; i++) {
+		quote = "$q" + std::to_string(i) + "$";
+	}
+	return quote + body + quote;
+}
+
+void QuackapiVisitScript(Connection &con, const QuackapiScript &script, const vector<QuackapiParamSpec> &params,
+                         const std::function<void(const QuackapiScript::Step &, const string &)> &visit) {
+	ScriptTransaction transaction(con);
+	for (auto &step : script.steps) {
+		// A declared type is known here only from the declaration.
+		auto typed = QuackapiReplaceParameters(step.sql, [&](const string &name) {
+			for (auto &param : params) {
+				if (StringUtil::CIEquals(param.name, name)) {
+					auto type = QuackapiParamType(&param, LogicalType::UNKNOWN);
+					if (type.id() != LogicalTypeId::UNKNOWN) {
+						return "(CAST($" + name + " AS " + type.ToString() + "))";
+					}
+				}
+			}
+			return "$" + name;
+		});
+		visit(step, typed);
+		if (step.name.empty()) {
+			continue;
+		}
+		if (con.TableInfo(Identifier(step.name))) {
+			throw InvalidInputException("LET %s: there is a table with that name already", step.name);
+		}
+		auto prepared = PrepareForColumns(con, typed);
+		CreateLetTable(con, step.name, QuackapiNames(prepared->GetNames()), prepared->GetTypes());
+	}
+}
+
+QuackapiScriptDescription QuackapiDescribeScript(Connection &con, const QuackapiScript &script,
+                                                 const vector<QuackapiParamSpec> &params) {
+	QuackapiScriptDescription result;
+	QuackapiVisitScript(con, script, params, [&](const QuackapiScript::Step &step, const string &sql) {
+		auto prepared = PrepareStep(con, sql);
+		if (&step == &script.steps.back()) {
+			auto columns = prepared->GetNamedParameterMap().empty() ? nullptr : PrepareForColumns(con, sql);
+			auto &answer = columns ? *columns : *prepared;
+			result.names = QuackapiNames(answer.GetNames());
+			result.types = answer.GetTypes();
+		}
+		for (auto &entry : prepared->GetNamedParameterMap()) {
+			result.named_parameters.emplace(entry.first, result.named_parameters.size() + 1);
+		}
+		for (auto &entry : prepared->GetExpectedParameterTypes()) {
+			auto &known = result.expected_types.emplace(entry.first, entry.second).first->second;
+			if (known.id() == LogicalTypeId::UNKNOWN) {
+				known = entry.second;
+			}
+		}
+		auto &properties = prepared->GetStatementProperties();
+		for (auto &entry : properties.read_databases) {
+			result.versioned = result.versioned && entry.second.catalog_version.IsValid();
+		}
+		for (auto &entry : properties.modified_databases) {
+			result.versioned = result.versioned && entry.second.identity.catalog_version.IsValid();
+		}
+	});
+	return result;
+}
+
+unique_ptr<QueryResult> QuackapiRunScript(Connection &con, const QuackapiScript &script,
+                                          const identifier_map_t<BoundParameterData> &values) {
+	try {
+		ScriptTransaction transaction(con);
+		unique_ptr<QueryResult> result;
+		for (auto &step : script.steps) {
+			auto statements = con.ExtractStatements(step.sql);
+			if (statements.size() != 1) {
+				throw InternalException("a step of a handler is one statement");
+			}
+			identifier_map_t<BoundParameterData> used;
+			for (auto &entry : statements[0]->named_param_map) {
+				auto value = values.find(entry.first);
+				if (value != values.end()) {
+					used[entry.first] = value->second;
+				}
+			}
+			QueryParameters parameters;
+			parameters.statement_args = used;
+			result = con.context->Query(std::move(statements[0]), parameters);
+			if (result->HasError()) {
+				return result;
+			}
+			if (step.name.empty()) {
+				continue;
+			}
+			CreateLetTable(con, step.name, QuackapiNames(result->GetNames()), result->GetTypes());
+			Appender appender(con, Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(step.name));
+			while (auto chunk = result->Fetch()) {
+				if (chunk->size() == 0) {
+					break;
+				}
+				appender.AppendDataChunk(*chunk);
+			}
+			appender.Close();
+		}
+		transaction.Commit();
+		return result;
+	} catch (std::exception &ex) {
+		return make_uniq<QueryResult>(ErrorData(ex));
+	}
+}
+
+} // namespace duckdb

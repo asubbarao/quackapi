@@ -60,6 +60,7 @@
 #include "quackapi_row_writer.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
@@ -1093,12 +1094,14 @@ bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, con
 		return false;
 	}
 	if (spec.has_min_length && character_count < spec.min_length) {
-		msg = StringUtil::Format("String should have at least %llu characters", (unsigned long long)spec.min_length);
+		msg = StringUtil::Format("String should have at least %llu character%s", (unsigned long long)spec.min_length,
+		                         spec.min_length == 1 ? "" : "s");
 		err_type = "string_too_short";
 		return false;
 	}
 	if (spec.has_max_length && character_count > spec.max_length) {
-		msg = StringUtil::Format("String should have at most %llu characters", (unsigned long long)spec.max_length);
+		msg = StringUtil::Format("String should have at most %llu character%s", (unsigned long long)spec.max_length,
+		                         spec.max_length == 1 ? "" : "s");
 		err_type = "string_too_long";
 		return false;
 	}
@@ -1448,6 +1451,13 @@ bool IsBodyParameterAt(const string &sql, const vector<bool> &protected_text, id
 }
 
 string RewriteTypedBodyParameter(const string &sql, const string &sql_type) {
+	if (QuackapiScript::Is(sql)) {
+		auto script = QuackapiScript::Parse(sql);
+		for (auto &step : script.steps) {
+			step.sql = RewriteTypedBodyParameter(step.sql, sql_type);
+		}
+		return script.ToString();
+	}
 	auto protected_text = ProtectedSqlText(sql);
 	string rewritten;
 	rewritten.reserve(sql.size() + sql_type.size());
@@ -2315,6 +2325,14 @@ bool MethodListContains(const vector<string> &list, const string &method) {
 }
 
 } // namespace
+
+string QuackapiBodySqlType(Connection &con, const string &body_type) {
+	string sql_type, error;
+	if (!ResolveTypedBodySqlType(con, body_type, sql_type, error)) {
+		throw InvalidInputException("Invalid BODY TYPE declaration: %s", error);
+	}
+	return sql_type;
+}
 
 string QuackapiRewriteTypedBody(const string &sql, const string &sql_type) {
 	return RewriteTypedBodyParameter(sql, sql_type);
@@ -5309,6 +5327,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 	auto &handler_sql = *route.handler_sql;
 	auto &exec_route = *route.exec_route;
 	auto &con = *route.con;
+	const bool script = QuackapiScript::Is(handler_sql);
 	{
 		// Request params: path captures shadow query params of the same name.
 		// Body fields (JSON / form / multipart) fill remaining names with loc=body.
@@ -5389,24 +5408,25 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 		{
 			// Use DuckDB's lexer so quoted literals/comments cannot create phantom
 			// $body/$field request parameters.
-			auto protected_text = ProtectedSqlText(handler_sql);
-			for (idx_t i = 0; i < handler_sql.size(); i++) {
-				if (protected_text[i] || handler_sql[i] != '$') {
+			const auto scanned_sql = script ? QuackapiScript::Body(handler_sql) : handler_sql;
+			auto protected_text = ProtectedSqlText(scanned_sql);
+			for (idx_t i = 0; i < scanned_sql.size(); i++) {
+				if (protected_text[i] || scanned_sql[i] != '$') {
 					continue;
 				}
-				if (i + 1 >= handler_sql.size() ||
-				    !((handler_sql[i + 1] >= 'A' && handler_sql[i + 1] <= 'Z') ||
-				      (handler_sql[i + 1] >= 'a' && handler_sql[i + 1] <= 'z') || handler_sql[i + 1] == '_')) {
+				if (i + 1 >= scanned_sql.size() ||
+				    !((scanned_sql[i + 1] >= 'A' && scanned_sql[i + 1] <= 'Z') ||
+				      (scanned_sql[i + 1] >= 'a' && scanned_sql[i + 1] <= 'z') || scanned_sql[i + 1] == '_')) {
 					continue;
 				}
 				idx_t j = i + 1;
-				while (j < handler_sql.size() &&
-				       ((handler_sql[j] >= 'A' && handler_sql[j] <= 'Z') ||
-				        (handler_sql[j] >= 'a' && handler_sql[j] <= 'z') ||
-				        (handler_sql[j] >= '0' && handler_sql[j] <= '9') || handler_sql[j] == '_')) {
+				while (j < scanned_sql.size() &&
+				       ((scanned_sql[j] >= 'A' && scanned_sql[j] <= 'Z') ||
+				        (scanned_sql[j] >= 'a' && scanned_sql[j] <= 'z') ||
+				        (scanned_sql[j] >= '0' && scanned_sql[j] <= '9') || scanned_sql[j] == '_')) {
 					j++;
 				}
-				string pname = handler_sql.substr(i + 1, j - (i + 1));
+				string pname = scanned_sql.substr(i + 1, j - (i + 1));
 				i = j - 1;
 				if (StringUtil::Lower(pname) == "body") {
 					has_body_named = true;
@@ -5634,6 +5654,16 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			transaction.Rollback();
 		}
 		unique_ptr<PreparedStatement> prepared;
+		if (!signature && QuackapiScript::Is(handler_sql)) {
+			auto described = make_shared_ptr<QuackapiHandlerSignature>();
+			auto description = QuackapiDescribeScript(con, QuackapiScript::Parse(handler_sql), match.route.params);
+			described->named_parameters = description.named_parameters;
+			described->expected_types = description.expected_types;
+			signature = std::move(described);
+			if (options.handler_cache) {
+				qa_state.HandlerCache().Store(handler_sql, catalog_stamp, description);
+			}
+		}
 		if (!signature) {
 			prepared = con.Prepare(exec_route ? "SELECT $" + exec_param : handler_sql);
 			// Preparing runs nothing, so a pooled Postgres connection that died while idle only costs another try.
@@ -6148,6 +6178,14 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				finish();
 				return true;
 			}
+		} else if (QuackapiScript::Is(handler_sql)) {
+			transaction.Rollback();
+			auto script = QuackapiScript::Parse(handler_sql);
+			result = QuackapiExecuteHandler(
+			    con, handler_sql, named_values, [&]() { return QuackapiRunScript(con, script, named_values); },
+			    stop_retrying);
+			sql_execute_ms =
+			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
 		} else if (signature) {
 			auto execute = [&]() {
 				QueryParameters parameters;
