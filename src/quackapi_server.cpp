@@ -53,6 +53,8 @@
 #include "quackapi_auth.hpp"
 #include "quackapi_direct_select.hpp"
 #include "quackapi_graphql.hpp"
+#include "quackapi_idempotency.hpp"
+#include "quackapi_jobs.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_policy.hpp"
@@ -3241,6 +3243,12 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 			return Response::Handled;
 		}
 		auto &state = QuackapiState::Get(*db);
+		string job_id;
+		bool job_result_only;
+		if (QuackapiParseJobPath(req.path, job_id, job_result_only)) {
+			HandleRequest(req, res);
+			return Response::Handled;
+		}
 		vector<std::pair<string, string>> captures;
 		// Held in a local: a range-for over a dereferenced temporary frees the snapshot before the first iteration.
 		const auto live_routes = state.LiveRoutes();
@@ -3301,6 +3309,12 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		                  host, port);
 	}
 	listen_threads.emplace_back(ListenThread, this);
+	if (options.job_workers > 0) {
+		job_runner = make_uniq<QuackapiJobRunner>(
+		    db, static_cast<idx_t>(options.job_workers),
+		    [this](const shared_ptr<DatabaseInstance> &job_db, const QuackapiRoute &route, const QuackapiAsyncJob &job,
+		           QuackapiJobLease &lease) { return RunAsyncJob(job_db, route, job, lease); });
+	}
 }
 
 void QuackapiHttpServer::Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
@@ -3950,7 +3964,8 @@ bool QuackapiHttpServer::OriginNamed(const quackapi_httplib::Request &req) const
 QuackapiAuthResult QuackapiHttpServer::Authenticate(DatabaseInstance &db, const string &require_auth,
                                                     const quackapi_httplib::Request &req,
                                                     const case_insensitive_map_t<string> &headers) const {
-	auto result = CheckAuth(db, require_auth, headers);
+	// A multipart body has been taken apart, so its signature can no longer be checked.
+	auto result = CheckAuth(db, require_auth, headers, req.is_multipart_form_data() ? nullptr : &req.body);
 	const bool reads_only = (req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS") &&
 	                        !quackapi_httplib::detail::is_websocket_upgrade(req);
 	if (result.ok && result.from_cookie && !reads_only && !OriginNamed(req)) {
@@ -4339,6 +4354,13 @@ struct QuackapiRequestRun {
 	StreamMatch stream_match;
 	shared_ptr<const vector<QuackapiRoute>> routes;
 	shared_ptr<const vector<QuackapiStream>> streams;
+	//! Set for GET /jobs/<id>, which goes through the stages of a route for its authorization and middleware.
+	unique_ptr<QuackapiAsyncJobStatus> job;
+	bool job_result_only = false;
+	//! The handler runs in a transaction that its caller opened and ends, so nothing on the way may open or end one.
+	bool in_transaction = false;
+	//! The handler ran to its end, and the response holds its answer rather than an error.
+	bool handler_answered = false;
 };
 
 //! The values the stages of a route request hand on, each owned by the stage that declares it.
@@ -4478,10 +4500,47 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	                        &finish,
 	                        db};
 	// Each stage answers the request and returns true, or leaves it to the next one.
-	if (ServeBuiltInRoute(run) || MatchRoute(run) || ServeStream(run)) {
+	if (ServeBuiltInRoute(run) || (!MatchJob(run) && (MatchRoute(run) || ServeStream(run)))) {
 		return;
 	}
 	ServeRoute(run);
+}
+
+//! True when the request asks for the job of an ASYNC route, which then goes through ServeRoute.
+bool QuackapiHttpServer::MatchJob(QuackapiRequestRun &run) {
+	string id;
+	if ((run.req.method != "GET" && run.req.method != "HEAD") ||
+	    !QuackapiParseJobPath(run.req.path, id, run.job_result_only)) {
+		return false;
+	}
+	auto job = make_uniq<QuackapiAsyncJobStatus>();
+	try {
+		Connection con(*run.db);
+		if (!QuackapiFindAsyncJob(con, id, *job)) {
+			return false;
+		}
+	} catch (std::exception &) {
+		// No ASYNC route was ever created here.
+		return false;
+	}
+	run.state = &QuackapiState::Get(*run.db);
+	run.routes = run.state->LiveRoutes();
+	run.streams = run.state->LiveStreams();
+	run.match.matched = true;
+	auto &route = run.match.route;
+	route.name = job->route;
+	route.method = "GET";
+	route.pattern = run.job_result_only ? "/jobs/:id/result" : "/jobs/:id";
+	route.handler_sql = "SELECT 1";
+	route.require_auth = job->auth_scheme;
+	for (auto &live_route : *run.routes) {
+		if (live_route.name == job->route) {
+			// For the group's middleware.
+			route.group_name = live_route.group_name;
+		}
+	}
+	run.job = std::move(job);
+	return true;
 }
 
 //! Health, GraphQL and documentation routes, which need no registered route. True when it answered.
@@ -5455,6 +5514,9 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 			};
 		}
 
+		if (run.job) {
+			return ServeJob(run, route);
+		}
 		string table_read_back;
 		route.table_read_back = &table_read_back;
 		if (match.route.table_api) {
@@ -5476,8 +5538,344 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 
 		route.con = &con;
 		route.deadline = &deadline;
+		if (!match.route.idempotency_header.empty()) {
+			return ServeIdempotentRoute(run, route);
+		}
 		return CollectRouteParameters(run, route);
 	}
+}
+
+static QuackapiKeptAnswer KeepAnswer(const quackapi_httplib::Response &res) {
+	QuackapiKeptAnswer answer;
+	answer.status = res.status;
+	for (auto &header : res.headers) {
+		answer.headers.emplace_back(header.first, header.second);
+	}
+	answer.body = res.body;
+	return answer;
+}
+
+static void GiveKeptAnswer(quackapi_httplib::Response &res, QuackapiKeptAnswer answer) {
+	res.status = answer.status;
+	for (auto &header : answer.headers) {
+		res.headers.emplace(header.first, header.second);
+	}
+	res.body = std::move(answer.body);
+}
+
+//! GET /jobs/<id> tells how the job is doing, GET /jobs/<id>/result gives the handler's own answer.
+bool QuackapiHttpServer::ServeJob(QuackapiRequestRun &run, QuackapiRouteRun &route) {
+	auto &res = run.res;
+	auto &job = *run.job;
+	if (QuackapiCallerId(*run.db, job.auth_scheme, *route.auth_result, *route.headers) != job.caller) {
+		// The same answer as for a job that does not exist.
+		SetJson(res, 404, "{\"detail\":\"Not Found\"}");
+	} else {
+		const bool pending = job.state == "queued" || job.state == "running";
+		res.set_header("Cache-Control", "no-store");
+		if (pending) {
+			res.set_header("Retry-After", "1");
+		}
+		if (!run.job_result_only || pending) {
+			SetJson(res, run.job_result_only ? 202 : 200,
+			        QuackapiAsyncJobJson(job, NumericCast<idx_t>(options.max_response_bytes) / 2));
+		} else if (job.answer.status != 0) {
+			GiveKeptAnswer(res, std::move(job.answer));
+		} else {
+			SetInternalError(res, job.last_error);
+		}
+	}
+	run.finish_step(run.finish_argument);
+	return true;
+}
+
+//! What makes two requests the same request, apart from their headers.
+static string RequestFingerprint(const quackapi_httplib::Request &req, const string &media) {
+	vector<string> parts {req.method, req.target, media, req.body};
+	for (auto &field : req.form.fields) {
+		parts.insert(parts.end(), {"field", field.first, field.second.content});
+	}
+	for (auto &file : req.form.files) {
+		parts.insert(parts.end(),
+		             {"file", file.first, file.second.filename, file.second.content_type, file.second.content});
+	}
+	return QuackapiHashParts(parts);
+}
+
+//! Runs the handler of a route with IDEMPOTENT once per key. The handler's writes and its answer commit together.
+bool QuackapiHttpServer::ServeIdempotentRoute(QuackapiRequestRun &run, QuackapiRouteRun &route) {
+	auto &req = run.req;
+	auto &res = run.res;
+	auto &definition = run.match.route;
+	auto &con = *route.con;
+	auto answer_with = [&](int status, const string &detail) {
+		SetJson(res, status, "{\"detail\":\"" + QuackapiJsonEscape(detail) + "\"}");
+		run.finish_step(run.finish_argument);
+		return true;
+	};
+	const auto &header = definition.idempotency_header;
+	const auto count = req.get_header_value_count(header);
+	if (count == 0 && !definition.idempotency_required) {
+		return CollectRouteParameters(run, route);
+	}
+	const auto client_key = QuackapiTrim(req.get_header_value(header));
+	if (count != 1 || client_key.empty() || client_key.size() > 255) {
+		return answer_with(400, "This request needs one " + header + " header of 1 to 255 characters");
+	}
+	const auto caller = QuackapiCallerId(*run.db, definition.require_auth, *route.auth_result, *route.headers);
+	QuackapiIdempotentRequest keyed(*run.state,
+	                                QuackapiHashParts({definition.name, definition.method, caller, client_key}),
+	                                RequestFingerprint(req, ContentTypeMedia(*route.headers)));
+	QuackapiKeptAnswer kept;
+	switch (keyed.Begin(con, kept)) {
+	case QuackapiKeyStatus::NEW:
+		break;
+	case QuackapiKeyStatus::ANSWERED:
+		GiveKeptAnswer(res, std::move(kept));
+		res.set_header("Idempotent-Replayed", "true");
+		run.finish_step(run.finish_argument);
+		return true;
+	case QuackapiKeyStatus::OTHER_REQUEST:
+		return answer_with(422, "This " + header + " was used for a different request");
+	case QuackapiKeyStatus::RUNNING:
+		res.set_header("Retry-After", "1");
+		return answer_with(409, "The first request with this " + header + " is still running");
+	case QuackapiKeyStatus::UNKNOWN_OUTCOME:
+		return answer_with(409, "The server stopped while it finished the first request with this " + header +
+		                            ". Check whether the change was made before using a new key");
+	}
+
+	struct OwnTransaction {
+		OwnTransaction(QuackapiRequestRun &run, Connection &con) : run(run), con(con), finish_step(run.finish_step) {
+			con.BeginTransaction();
+			run.in_transaction = true;
+			// The response is finished after the transaction has ended.
+			run.finish_step = [](void *) {
+			};
+		}
+		~OwnTransaction() {
+			run.finish_step = finish_step;
+			run.in_transaction = false;
+			if (con.HasActiveTransaction()) {
+				con.Query("ROLLBACK");
+			}
+		}
+		QuackapiRequestRun &run;
+		Connection &con;
+		void (*const finish_step)(void *);
+	};
+	{
+		OwnTransaction transaction(run, con);
+		CollectRouteParameters(run, route);
+		if (run.handler_answered && res.body.size() <= static_cast<size_t>(options.max_response_bytes)) {
+			try {
+				keyed.Commit(con, *run.db, KeepAnswer(res), definition.idempotency_keep_sec);
+				run.state->JobSignal()->Notify();
+			} catch (std::exception &ex) {
+				QueryResult failed {ErrorData(ex)};
+				res.headers.clear();
+				if (QuackapiIsWriteConflict(failed)) {
+					SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(failed.GetError()) + "\"}");
+				} else {
+					SetInternalError(res, failed.GetError());
+				}
+			}
+		}
+	}
+	run.finish_step(run.finish_argument);
+	return true;
+}
+
+//! Stores the request of an ASYNC route as a job and answers 202.
+bool QuackapiHttpServer::SubmitJob(QuackapiRequestRun &run, QuackapiRouteRun &route) {
+	auto &res = run.res;
+	auto &definition = run.match.route;
+	auto &con = *route.con;
+	route.transaction->Rollback();
+	QuackapiQueue queue;
+	if (!run.state->GetQueue(definition.async_queue, queue)) {
+		throw InvalidInputException("Queue \"%s\" of route \"%s\" does not exist", definition.async_queue,
+		                            definition.name);
+	}
+	QuackapiAsyncJob job;
+	job.route = definition.name;
+	job.auth_scheme = definition.require_auth;
+	job.caller = QuackapiCallerId(*run.db, definition.require_auth, *route.auth_result, *route.headers);
+	job.authenticated = *route.authenticated;
+	job.claims = route.auth_result->claims;
+	for (auto &argument : *route.named_values) {
+		string claim;
+		if (!IsClaimsParam(argument.first.GetIdentifierName(), claim)) {
+			job.arguments.emplace_back(argument.first.GetIdentifierName(), argument.second.GetValue());
+		}
+	}
+	job.accept = QuackapiValidUtf8(run.req.get_header_value("Accept"));
+	job.keep_sec = definition.async_keep_sec;
+	if (run.in_transaction) {
+		QuackapiSubmitAsyncJob(con, queue, job);
+	} else {
+		con.BeginTransaction();
+		QuackapiSubmitAsyncJob(con, queue, job);
+		con.Commit();
+		run.state->JobSignal()->Notify();
+	}
+	const auto address = "/jobs/" + job.id;
+	res.set_header("Location", address);
+	SetJson(res, 202, "{\"job_id\":\"" + job.id + "\",\"status\":\"queued\",\"status_url\":\"" + address + "\"}");
+	run.handler_answered = true;
+	run.finish_step(run.finish_argument);
+	return true;
+}
+
+QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseInstance> &db,
+                                                     const QuackapiRoute &definition, const QuackapiAsyncJob &job,
+                                                     QuackapiJobLease &lease) {
+	ScopedQuackapiRequest request_scope;
+	QuackapiHandlingScope live_request(live);
+	quackapi_httplib::Request req;
+	req.method = definition.method;
+	req.path = "/jobs/" + job.id;
+	if (!job.accept.empty()) {
+		req.set_header("Accept", job.accept);
+	}
+	quackapi_httplib::Response res;
+	string request_id = job.id;
+	string route_name = definition.name;
+	string route_path = definition.pattern;
+	string trace_id, span_id, parent_span_id;
+	bool sampled = false;
+	double sql_prepare_ms = -1;
+	double sql_execute_ms = -1;
+	int64_t rows_out = -1;
+	std::function<void()> after_middleware;
+	QuackapiRequestRun run {req,
+	                        res,
+	                        live_request,
+	                        std::chrono::steady_clock::now(),
+	                        Timestamp::GetCurrentTimestamp().value,
+	                        request_id,
+	                        route_name,
+	                        route_path,
+	                        trace_id,
+	                        span_id,
+	                        parent_span_id,
+	                        sampled,
+	                        sql_prepare_ms,
+	                        sql_execute_ms,
+	                        rows_out,
+	                        after_middleware,
+	                        [](void *) {},
+	                        nullptr,
+	                        db};
+	run.state = &QuackapiState::Get(*db);
+	run.match.matched = true;
+	run.match.route = definition;
+	// quackapi_cancel_request() takes the job's id.
+	live_request.Identify(job.id, definition.method, req.path, string());
+	live_request.Matched(route_name, route_path);
+
+	Connection con(*db);
+	con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
+	const auto timeout_ms = definition.async_timeout_sec * 1000;
+	QuackapiQueryDeadline deadline(con, timeout_ms);
+	live_request.Querying(deadline);
+	deadline.WatchDisconnect([&lease]() { return lease.Stopped(); });
+	QuackapiSetServingBudget(con, timeout_ms, options.max_response_bytes);
+	QuackapiSetNesting(con, options.nesting);
+	try {
+		// Policies are applied now, so a change to one holds for jobs already queued.
+		bool deny_unauthenticated = false;
+		string policy_error;
+		auto handler_sql = RewriteHandlerWithPolicies(*db, definition.handler_sql, job.authenticated,
+		                                              deny_unauthenticated, policy_error);
+		if (deny_unauthenticated || !policy_error.empty()) {
+			SetJson(res, 403, "{\"detail\":\"Policy denies unauthenticated access\"}");
+		} else {
+			if (definition.body_blob || !definition.body_type.empty()) {
+				for (auto &argument : job.arguments) {
+					if (StringUtil::CIEquals(argument.first, "body")) {
+						handler_sql = RewriteTypedBodyParameter(handler_sql, argument.second.type().ToString());
+					}
+				}
+			}
+			auto prepared = con.Prepare(handler_sql);
+			if (prepared->HasError()) {
+				throw InvalidInputException("%s", prepared->GetError());
+			}
+			identifier_map_t<BoundParameterData> named_values;
+			for (auto &entry : prepared->GetNamedParameterMap()) {
+				const auto &name = entry.first.GetIdentifierName();
+				Value value;
+				string claim_key;
+				if (IsClaimsParam(name, claim_key)) {
+					auto claim = job.claims.find(claim_key);
+					value = claim == job.claims.end() ? Value() : Value(claim->second);
+				} else {
+					auto argument = std::find_if(
+					    job.arguments.begin(), job.arguments.end(),
+					    [&](const std::pair<string, Value> &entry) { return StringUtil::CIEquals(entry.first, name); });
+					if (argument == job.arguments.end()) {
+						throw InvalidInputException("the route now needs $%s, which this job was not given", name);
+					}
+					value = argument->second;
+				}
+				named_values[entry.first] = BoundParameterData(std::move(value));
+			}
+			QuackapiAuthResult auth_result;
+			auth_result.ok = true;
+			auth_result.claims = job.claims;
+			bool authenticated = job.authenticated;
+			const bool exec_route = false;
+			string exec_param, table_read_back;
+			case_insensitive_map_t<string> cookies;
+			case_insensitive_map_t<std::pair<string, string>> bound_raw;
+			QuackapiRequestTransaction transaction;
+			shared_ptr<const QuackapiHandlerSignature> signature;
+			const auto body_format = ResolveBodyFormat(definition, req);
+			QuackapiRouteRun route;
+			route.auth_result = &auth_result;
+			route.authenticated = &authenticated;
+			route.handler_sql = &handler_sql;
+			route.exec_param = &exec_param;
+			route.exec_route = &exec_route;
+			route.table_read_back = &table_read_back;
+			route.con = &con;
+			route.deadline = &deadline;
+			route.cookies = &cookies;
+			route.transaction = &transaction;
+			route.signature = &signature;
+			route.prepared = &prepared;
+			route.body_format = &body_format;
+			route.named_values = &named_values;
+			route.bound_raw = &bound_raw;
+			ExecuteRouteHandler(run, route);
+		}
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		run.handler_answered = false;
+		if (!SetHandlerError(res, error)) {
+			SetInternalError(res, error.Message());
+		}
+	}
+
+	QuackapiAsyncOutcome outcome;
+	outcome.failed = !run.handler_answered && res.status >= 400;
+	if (outcome.failed) {
+		// The answer of a failed attempt has nothing of the handler's own.
+		if (live_request.Cancelled()) {
+			SetJson(res, 503, "{\"detail\":\"Job cancelled\"}");
+		} else if (deadline.Expired()) {
+			SetJson(res, 504,
+			        "{\"detail\":\"Job exceeded its time limit of " + std::to_string(definition.async_timeout_sec) +
+			            " seconds\"}");
+		} else {
+			// A server error or a write conflict may pass. A bad request, or an answer over the limit, will not.
+			outcome.retry = (res.status >= 500 && res.status != 501 && res.status != 507) || res.status == 409;
+		}
+		outcome.error = res.body;
+	}
+	outcome.answer = KeepAnswer(res);
+	return outcome;
 }
 
 //! Gathers what the request provides: path, query, header, cookie and body values, by name.
@@ -5567,7 +5965,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 		QuackapiCatalogStamp catalog_stamp;
 		// Shared by the stamp, the body and a handler that runs directly. Any other handler gets its own.
 		QuackapiRequestTransaction transaction;
-		if (options.handler_cache && !match.route.body_type.empty()) {
+		if (options.handler_cache && !run.in_transaction && !match.route.body_type.empty()) {
 			transaction.Begin(con);
 			catalog_stamp = QuackapiHandlerCache::Stamp(con);
 		}
@@ -5805,7 +6203,8 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		// A handler already described under this catalog skips Prepare; its one plan
 		// is made at execute, with the request's values.
 		shared_ptr<const QuackapiHandlerSignature> signature;
-		if (options.handler_cache && !exec_route) {
+		const bool use_cache = options.handler_cache && !exec_route && !run.in_transaction;
+		if (use_cache) {
 			signature = qa_state.HandlerCache().Find(handler_sql);
 			if (!catalog_stamp.valid) {
 				if (signature && signature->direct) {
@@ -5839,7 +6238,7 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				finish();
 				return true;
 			}
-			if (options.handler_cache && !exec_route) {
+			if (use_cache) {
 				qa_state.HandlerCache().Store(con, handler_sql, catalog_stamp, *prepared);
 			}
 		}
@@ -6256,6 +6655,9 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 
 		route.named_values = &named_values;
 		route.bound_raw = &bound_raw;
+		if (!match.route.async_queue.empty()) {
+			return SubmitJob(run, route);
+		}
 		return ExecuteRouteHandler(run, route);
 	}
 }
@@ -6397,6 +6799,11 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 					return true;
 				}
 			}
+		} else if (run.in_transaction) {
+			// A conflict has already spoiled the transaction, so a second run in it would only fail again.
+			result = prepared->Execute(named_values);
+			sql_execute_ms =
+			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
 		} else {
 			result = QuackapiExecuteHandler(
 			    con, handler_sql, named_values, [&]() { return prepared->Execute(named_values); }, stop_retrying);
@@ -6625,6 +7032,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		auto &data_cols = control.DataColumns();
 		// Last step of every answer below: the status and headers the rows asked for.
 		auto apply_control = [&]() {
+			run.handler_answered = true;
 			for (auto &header : control.Headers()) {
 				if (StringUtil::CIEquals(header.first, "content-type")) {
 					res.headers.erase("Content-Type");
@@ -6913,6 +7321,9 @@ void QuackapiHttpServer::StopAccepting() {
 
 void QuackapiHttpServer::Close() {
 	StopAccepting();
+	if (job_runner) {
+		job_runner->Stop();
+	}
 	for (auto &thread : listen_threads) {
 		if (thread.joinable()) {
 			thread.join();

@@ -411,6 +411,26 @@ vector<QuackapiQueue> QuackapiState::SnapshotQueues() {
 	return queues;
 }
 
+void QuackapiState::AddWebhook(const QuackapiWebhook &webhook, bool or_replace) {
+	std::lock_guard<std::mutex> lock(webhooks_mutex);
+	PutNamed(webhooks, webhook, or_replace, "Webhook", "WEBHOOK");
+}
+
+bool QuackapiState::DropWebhook(const string &name) {
+	std::lock_guard<std::mutex> lock(webhooks_mutex);
+	return DropNamed(webhooks, name);
+}
+
+bool QuackapiState::GetWebhook(const string &name, QuackapiWebhook &out) {
+	std::lock_guard<std::mutex> lock(webhooks_mutex);
+	return GetNamed(webhooks, name, out);
+}
+
+vector<QuackapiWebhook> QuackapiState::SnapshotWebhooks() {
+	std::lock_guard<std::mutex> lock(webhooks_mutex);
+	return webhooks;
+}
+
 void QuackapiState::StartServer(DatabaseInstance &db, const string &host, int port, const QuackapiServeOptions &opts) {
 	auto key = host + ":" + std::to_string(port);
 	std::lock_guard<std::mutex> lock(servers_mutex);

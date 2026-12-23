@@ -23,6 +23,7 @@
 #include "quackapi_listing.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_webhook.hpp"
 
 namespace duckdb {
 
@@ -233,6 +234,8 @@ const char *QuackapiAuthKindName(QuackapiAuthKind kind) {
 		return "JWT_RS256";
 	case QuackapiAuthKind::JWT_ES256:
 		return "JWT_ES256";
+	case QuackapiAuthKind::HMAC:
+		return "HMAC";
 	}
 	return "UNKNOWN";
 }
@@ -315,6 +318,11 @@ QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_n
 	if (auth.NeedsSecret()) {
 		return FailClosedUnconfiguredScheme();
 	}
+	if (auth.kind == QuackapiAuthKind::HMAC) {
+		auto refused = Fail401("Not authenticated");
+		refused.reason = "an HMAC scheme checks the signature of a request body, not a credential";
+		return refused;
+	}
 	if (auth_string.empty()) {
 		return Fail401("Not authenticated", "Bearer");
 	}
@@ -342,7 +350,7 @@ QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_n
 //===--------------------------------------------------------------------===//
 
 QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
-                             const case_insensitive_map_t<string> &headers) {
+                             const case_insensitive_map_t<string> &headers, const string *body) {
 	if (require_auth.empty()) {
 		QuackapiAuthResult ok;
 		ok.ok = true;
@@ -352,6 +360,10 @@ QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
 	QuackapiAuth auth;
 	if (!QuackapiState::Get(db).GetAuth(require_auth, auth)) {
 		return FailClosedUnconfiguredScheme();
+	}
+
+	if (auth.kind == QuackapiAuthKind::HMAC && body) {
+		return QuackapiVerifySignature(auth, headers, *body);
 	}
 
 	bool from_cookie = false;
@@ -628,6 +640,9 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 //!   CREATE [OR REPLACE] AUTH <name> AS JWT ( JWKS '<address>', ALGORITHM RS256 | ES256, ISSUER '<iss>',
 //!                                            AUDIENCE '<aud>' [, REFRESH <seconds> ] [, <check> ...] );
 //!     <check>: ISSUER '<iss>' | AUDIENCE '<aud>' | AUDIENCE_CLAIM '<claim>' | COOKIE '<name>' | LEEWAY <seconds>
+//!   CREATE [OR REPLACE] AUTH <name> AS HMAC ( STYLE standard | stripe | github | slack, SECRET '<secret>'
+//!                                            [, PREVIOUS_SECRET '<secret>' ] [, HEADER '<hdr>' ]
+//!                                            [, TOLERANCE '5m' ] );
 //!   DROP AUTH <name>;
 ParserExtensionParseResult AuthDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -647,18 +662,20 @@ ParserExtensionParseResult AuthDdlParse(ParserExtensionInfo *, const string &que
 
 	auth.name = QuackapiConsumeToken(rest);
 	if (rest.empty()) {
-		return ParserExtensionParseResult("CREATE AUTH <name> AS API_KEY | JWT (...)");
+		return ParserExtensionParseResult("CREATE AUTH <name> AS API_KEY | JWT (...) | HMAC (...)");
 	}
 	if (!QuackapiConsumeKeyword(rest, "AS")) {
-		return ParserExtensionParseResult("Expected AS API_KEY | JWT after auth name");
+		return ParserExtensionParseResult("Expected AS API_KEY | JWT | HMAC after auth name");
 	}
 	string error;
 	if (QuackapiConsumeKeyword(rest, "API_KEY")) {
 		error = ParseApiKey(rest, auth);
 	} else if (QuackapiConsumeKeyword(rest, "JWT")) {
 		error = ParseJwt(rest, auth);
+	} else if (QuackapiConsumeKeyword(rest, "HMAC")) {
+		error = QuackapiParseHmacAuth(rest, auth);
 	} else {
-		error = "Unknown AUTH kind — expected API_KEY or JWT";
+		error = "Unknown AUTH kind — expected API_KEY, JWT or HMAC";
 	}
 	if (!error.empty()) {
 		return ParserExtensionParseResult(error);

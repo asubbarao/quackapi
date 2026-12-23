@@ -35,13 +35,18 @@ enum class QuackapiAuthKind : uint8_t {
 	//! Signed by an identity provider; verified with the public keys at a JWKS address.
 	JWT_RS256 = 2,
 	JWT_ES256 = 3,
+	//! The sender signs the request body with a shared secret, as webhooks do.
+	HMAC = 4,
 };
 
 inline bool QuackapiAuthIsJwt(QuackapiAuthKind kind) {
-	return kind != QuackapiAuthKind::API_KEY;
+	return kind != QuackapiAuthKind::API_KEY && kind != QuackapiAuthKind::HMAC;
 }
-//! "API_KEY", "JWT_HS256", "JWT_RS256" or "JWT_ES256".
+//! "API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256" or "HMAC".
 const char *QuackapiAuthKindName(QuackapiAuthKind kind);
+
+//! What an HMAC scheme signs, and where the signature is.
+enum class QuackapiSignatureStyle : uint8_t { STANDARD = 0, STRIPE = 1, GITHUB = 2, SLACK = 3 };
 
 //! One registered auth scheme. Secret is never exposed via table functions.
 struct QuackapiAuth {
@@ -50,7 +55,7 @@ struct QuackapiAuth {
 	//! For API_KEY: header to read (default "X-API-Key"). Authorization: Bearer
 	//! is always accepted as a fallback for API_KEY.
 	string header = "X-API-Key";
-	//! For JWT_HS256: HMAC secret. Empty for the other kinds.
+	//! For JWT_HS256 and HMAC: the shared secret. Empty for the other kinds.
 	string secret;
 	//! For JWT_RS256 / JWT_ES256: address of the provider's JSON Web Key Set.
 	string jwks_url;
@@ -64,11 +69,16 @@ struct QuackapiAuth {
 	int64_t leeway_seconds = 0;
 	//! JWKS: how old fetched keys get before they are fetched again.
 	int64_t refresh_seconds = 600;
+	//! HMAC: also accepted, while a sender changes to a new secret.
+	string previous_secret;
+	QuackapiSignatureStyle signature_style = QuackapiSignatureStyle::STANDARD;
+	//! HMAC: how far the signed time may be from now, in either direction.
+	int64_t tolerance_sec = 300;
 
-	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every token must be
+	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every request must be
 	//! refused: anyone can sign with an empty key.
 	bool NeedsSecret() const {
-		return kind == QuackapiAuthKind::JWT_HS256 && secret.empty();
+		return (kind == QuackapiAuthKind::JWT_HS256 || kind == QuackapiAuthKind::HMAC) && secret.empty();
 	}
 };
 
@@ -232,6 +242,53 @@ struct QuackapiRoute {
 	//! Set for a route made by CREATE API FOR TABLE, whose SQL is written per request. `handler_sql` is then what it
 	//! runs for a plain request, and what quackapi_routes() shows.
 	shared_ptr<const QuackapiTableApi> table_api;
+	//! ASYNC: answer 202 and run the handler as a job of this queue. Empty = the client waits for the answer.
+	string async_queue;
+	//! How long the job may run, and how long it and its answer are kept once it has ended.
+	int64_t async_timeout_sec = 3600;
+	int64_t async_keep_sec = 86400;
+	//! IDEMPOTENT: the request header with the key. Empty = the route runs every request.
+	string idempotency_header;
+	//! A request without a key gets 400 instead of running unprotected.
+	bool idempotency_required = false;
+	//! Allows a public route, where all clients share one set of keys.
+	bool idempotency_shared = false;
+	int64_t idempotency_keep_sec = 86400;
+};
+
+//! CREATE WEBHOOK: where messages go and how they are signed. The secret is never shown.
+struct QuackapiWebhook {
+	string name;
+	//! Empty = every message names its own address, and each address has its own secret derived from `secret`.
+	string url;
+	//! "whsec_" and the key in base64, as Standard Webhooks writes it.
+	string secret;
+	string queue = "webhooks";
+	//! For one attempt, from connecting to the end of the answer.
+	int64_t timeout_sec = 10;
+	bool allow_http = false;
+	bool allow_private = false;
+};
+
+//! Wakes the background workers when there may be a job. Shared, so a worker can wait without holding the database.
+struct QuackapiJobSignal {
+	std::mutex mutex;
+	std::condition_variable changed;
+	uint64_t count = 0;
+
+	void Notify() {
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			count++;
+		}
+		changed.notify_all();
+	}
+};
+
+//! The idempotency keys whose request is running now, each with the fingerprint of that request.
+struct QuackapiRunningKeys {
+	std::mutex mutex;
+	unordered_map<string, string> fingerprints;
 };
 
 //! Row-access policy: predicate over table columns + $claims_* (JWT/auth claims).
@@ -374,6 +431,20 @@ public:
 	//! Lookup by name. Returns false if not registered.
 	bool GetQueue(const string &name, QuackapiQueue &out);
 	vector<QuackapiQueue> SnapshotQueues();
+
+	//! CREATE [OR REPLACE] WEBHOOK. Throws on duplicate name unless or_replace.
+	void AddWebhook(const QuackapiWebhook &webhook, bool or_replace);
+	bool DropWebhook(const string &name);
+	bool GetWebhook(const string &name, QuackapiWebhook &out);
+	vector<QuackapiWebhook> SnapshotWebhooks();
+
+	const std::shared_ptr<QuackapiJobSignal> &JobSignal() const {
+		return job_signal;
+	}
+	QuackapiRunningKeys &RunningKeys() {
+		return running_keys;
+	}
+
 	//! Shared queue delivery fence for this database. It serializes dequeue,
 	//! expiry recovery, acknowledgement, retry, and lease renewal across static
 	//! and loadable copies of the extension.
@@ -489,6 +560,11 @@ private:
 	//! statics are unsafe: static+loadable extension copies would each get an
 	//! independent mutex, allowing concurrent HTTP workers to bypass the fence.
 	std::mutex dequeue_claim_mutex;
+
+	std::mutex webhooks_mutex;
+	vector<QuackapiWebhook> webhooks;
+	const std::shared_ptr<QuackapiJobSignal> job_signal = std::make_shared<QuackapiJobSignal>();
+	QuackapiRunningKeys running_keys;
 
 	std::mutex policies_mutex;
 	vector<QuackapiRowAccessPolicy> row_access_policies;

@@ -70,8 +70,9 @@ string ExtractAuthString(const QuackapiAuth &auth, const case_insensitive_map_t<
 //! Public routes (empty require_auth) return ok=true with empty claims.
 //! Unknown auth name fails closed (ok=false).
 //! Never puts secrets or key hashes into body/claims.
+//! `body` is the request body as it arrived, which an HMAC scheme checks. Without it, such a scheme refuses.
 QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
-                             const case_insensitive_map_t<string> &headers);
+                             const case_insensitive_map_t<string> &headers, const string *body = nullptr);
 
 //===--------------------------------------------------------------------===//
 // CREATE AUTH / DROP AUTH parser extension (mirrors CREATE ROUTE pattern)
