@@ -118,6 +118,8 @@ struct QuackapiGroup {
 	string prefix;
 	//! Default auth scheme name. Empty = public. Inherited when route omits REQUIRE.
 	string require_auth;
+	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
+	string require_scope;
 	//! OpenAPI tags CSV (e.g. "items,v1"). Inherited by routes that join the group.
 	string tags;
 	//! Seam for future shared policy / middleware name. Unused in v1 — do not depend.
@@ -136,6 +138,8 @@ struct QuackapiGraphqlRoute {
 	vector<string> tables;
 	//! Empty = public. Non-empty = CREATE AUTH scheme name.
 	string require_auth;
+	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
+	string require_scope;
 	//! Row cap for each root field SELECT; 0 means default at execute time.
 	idx_t limit = 100;
 };
@@ -150,6 +154,8 @@ struct QuackapiRoute {
 	int status = 200;   // success status code
 	//! Empty = public. Non-empty = name of a CREATE AUTH scheme required to call.
 	string require_auth;
+	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
+	string require_scope;
 	//! PARAM specs: optional defaults + FastAPI-style numeric/string constraints.
 	vector<QuackapiParamSpec> params;
 	//! Optional JSON Schema (draft) for the request body. Empty = no schema check.

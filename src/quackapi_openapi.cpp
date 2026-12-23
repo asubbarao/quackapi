@@ -769,7 +769,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 
 		string security = "[]";
 		if (!route.require_auth.empty()) {
-			security = "[{" + JsonString(route.require_auth) + ":[]}]";
+			string scopes;
+			for (auto &scope : StringUtil::Split(route.require_scope, ' ')) {
+				scopes += (scopes.empty() ? "" : ",") + JsonString(scope);
+			}
+			security = "[{" + JsonString(route.require_auth) + ":[" + scopes + "]}]";
 		}
 
 		string method_lc = StringUtil::Lower(route.method);

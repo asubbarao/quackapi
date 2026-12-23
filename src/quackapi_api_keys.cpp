@@ -13,6 +13,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include "quackapi_auth.hpp"
+#include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
@@ -138,6 +139,23 @@ bool QuackapiScopesInclude(const string &granted, const string &required) {
 		required_pos += required_size;
 	}
 	return true;
+}
+
+string QuackapiConsumeScopes(string &rest, string &scopes) {
+	string text;
+	if (!QuackapiConsumeQuoted(rest, text)) {
+		return "SCOPE expects a quoted string, for example SCOPE 'orders:read'";
+	}
+	try {
+		text = QuackapiNormalizeScopes(text);
+		if (text.empty()) {
+			return "SCOPE must not be empty";
+		}
+		scopes = QuackapiNormalizeScopes(scopes + " " + text);
+	} catch (std::exception &ex) {
+		return ErrorData(ex).RawMessage();
+	}
+	return string();
 }
 
 //===--------------------------------------------------------------------===//

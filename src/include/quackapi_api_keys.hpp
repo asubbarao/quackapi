@@ -171,6 +171,8 @@ private:
 string QuackapiNormalizeScopes(const string &scopes);
 //! `granted` and `required` are separated by spaces. True when every required scope is granted.
 bool QuackapiScopesInclude(const string &granted, const string &required);
+//! The quoted text after SCOPE in a statement, added to `scopes`. Returns an error message, or an empty string.
+string QuackapiConsumeScopes(string &rest, string &scopes);
 
 //! quackapi_create_api_key, quackapi_rotate_api_key, quackapi_add_api_key, quackapi_revoke_api_key,
 //! quackapi_api_keys, quackapi_api_key_usage.

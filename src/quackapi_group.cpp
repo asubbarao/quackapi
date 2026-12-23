@@ -3,6 +3,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 
+#include "quackapi_api_keys.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
 #include "quackapi_listing.hpp"
@@ -37,13 +38,16 @@ string ParseGroupOptions(string &rest, QuackapiGroup &group) {
 		}
 		if (key == "auth" || key == "require" || key == "require_auth") {
 			group.require_auth = value;
+		} else if (key == "scope") {
+			auto literal = QuackapiQuoteLiteral(value);
+			return QuackapiConsumeScopes(literal, group.require_scope);
 		} else if (key == "tags") {
 			group.tags = value;
 		} else if (key == "policy") {
 			// Seam for future shared policy; stored, unused at request time in v1.
 			group.policy = value;
 		} else {
-			return "Unknown GROUP option \"" + key + "\" — expected prefix, auth, tags, policy";
+			return "Unknown GROUP option \"" + key + "\" — expected prefix, auth, scope, tags, policy";
 		}
 		return string();
 	});
@@ -56,7 +60,7 @@ string ParseGroupOptions(string &rest, QuackapiGroup &group) {
 	return group.prefix.empty() ? "CREATE GROUP requires prefix='/...'" : string();
 }
 
-//! PREFIX '/p' [TAGS 't'] [REQUIRE auth]
+//! PREFIX '/p' [TAGS 't'] [REQUIRE auth] [SCOPE '<scopes>']
 string ParseGroupKeywords(string &rest, QuackapiGroup &group) {
 	if (!QuackapiConsumeQuoted(rest, group.prefix)) {
 		return "PREFIX expects a quoted path";
@@ -74,8 +78,13 @@ string ParseGroupKeywords(string &rest, QuackapiGroup &group) {
 			if (group.require_auth.empty()) {
 				return "REQUIRE expects an auth name";
 			}
+		} else if (QuackapiConsumeKeyword(rest, "SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, group.require_scope);
+			if (!error.empty()) {
+				return error;
+			}
 		} else {
-			return "Unexpected token in CREATE GROUP — expected TAGS or REQUIRE";
+			return "Unexpected token in CREATE GROUP — expected TAGS, REQUIRE or SCOPE";
 		}
 	}
 	return string();
@@ -83,12 +92,12 @@ string ParseGroupKeywords(string &rest, QuackapiGroup &group) {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] [API] GROUP <name> WITH (
-//!     prefix='/abs', [auth=<name>|require=<name>], [tags='csv'], [policy=<name>]
+//!     prefix='/abs', [auth=<name>|require=<name>], [scope='<scopes>'], [tags='csv'], [policy=<name>]
 //!   )
 //!   DROP [API] GROUP <name>
 //!
 //! Also accepts positional-ish keywords without WITH for SPEC compatibility:
-//!   CREATE API GROUP <name> PREFIX '/p' [TAGS 't'] [REQUIRE <auth>]
+//!   CREATE API GROUP <name> PREFIX '/p' [TAGS 't'] [REQUIRE <auth>] [SCOPE '<scopes>']
 ParserExtensionParseResult GroupDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
 	GroupStatement statement;
@@ -128,6 +137,9 @@ string GroupStatement::Apply(ClientContext &context) {
 			throw InvalidInputException("Group \"%s\" does not exist", group.name);
 		}
 		return StringUtil::Format("Dropped group %s", group.name);
+	}
+	if (group.require_auth.empty() && !group.require_scope.empty()) {
+		throw InvalidInputException("Group \"%s\": a scope needs an auth scheme too", group.name);
 	}
 	state.AddGroup(group, or_replace);
 	return StringUtil::Format("Group %s: %s", group.name, group.prefix);
@@ -169,11 +181,12 @@ TableFunction GetQuackapiGroupsFunction() {
 	                                              {"prefix", LogicalType::VARCHAR},
 	                                              {"require_auth", LogicalType::VARCHAR},
 	                                              {"tags", LogicalType::VARCHAR},
-	                                              {"members", LogicalType::VARCHAR}},
+	                                              {"members", LogicalType::VARCHAR},
+	                                              {"require_scope", LogicalType::VARCHAR}},
 	                                             SnapshotGroupEntries, [](const GroupEntry &entry) -> vector<Value> {
 		                                             return {Value(entry.group.name), Value(entry.group.prefix),
 		                                                     Value(entry.group.require_auth), Value(entry.group.tags),
-		                                                     Value(entry.members)};
+		                                                     Value(entry.members), Value(entry.group.require_scope)};
 	                                             });
 }
 
