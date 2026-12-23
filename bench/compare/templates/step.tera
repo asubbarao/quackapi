@@ -1,0 +1,3 @@
+{# One shell pipeline, written as words, stamped with the time it started. The stamp proves that no two steps overlapped.
+   Row: reader (read_json | read_text), words (list), options (text, may be empty). #}
+SELECT get_current_timestamp() AS started_at, * FROM {{ reader }}($src${{ words | join(sep=" ") }} |$src${{ options }})
