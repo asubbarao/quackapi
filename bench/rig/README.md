@@ -236,7 +236,7 @@ It also lists any FastAPI route that has no SQL yet.
 
 - **Processes.** FastAPI runs two worker processes, one per core, because one Python process cannot use two cores.
   quackapi runs one process with threads.
-- **Connections.** quackapi closes a connection after 128 requests by default; uvicorn does not.
+- **Connections.** quackapi closes a connection after 10,000 requests by default; uvicorn does not.
 - **Compression.** Both use gzip on the same list. FastAPI's level is set to 6; quackapi's cannot be chosen. The answers
   are the same size to within 1%.
 - **Streams.** quackapi gives at most half of its handlers to event streams, so that test uses 2 connections.
