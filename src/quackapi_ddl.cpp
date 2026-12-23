@@ -11,6 +11,7 @@
 #include "duckdb/parser/parser_extension.hpp"
 
 #include "quackapi_ddl.hpp"
+#include "quackapi_mcp.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
@@ -35,6 +36,8 @@ struct RouteDdlParseData : public ParserExtensionParseData {
 		return action + " ROUTE " + route.name;
 	}
 };
+
+bool ParseQuotedString(const string &s, idx_t start, string &out, idx_t &end);
 
 //! `upper` begins with the keyword `word`, followed by whitespace or the end of input.
 bool QuackapiStartsWithKeyword(const string &upper, const string &word) {
@@ -313,7 +316,7 @@ bool ParseRouteRequestBytes(const string &raw, int64_t &out_bytes, string &err) 
 //!     [STATUS <n>] [REQUIRE <auth>] [FORMAT json|ndjson|csv|parquet|arrow|binary]
 //!     [ENVELOPE array|object] [EMPTY STATUS <n> [BODY '<json>']]
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
-//!     [GROUP <name> | IN GROUP <name>]
+//!     [GROUP <name> | IN GROUP <name>] [MCP TOOL '<description>']
 //!     [BODY SCHEMA '<json-schema>'] [BODY TYPE '<duckdb-json-structure>']
 //!     [PARAM <name> [<type>] [HEADER|COOKIE [wire-name]]
 //!              [DEFAULT <lit>] [GE/GT/LE/LT/MIN_LENGTH/MAX_LENGTH <n>] ... ]
@@ -409,6 +412,7 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 	string empty_body;
 	int32_t timeout_sec = 0;
 	int64_t max_request_bytes = 0;
+	string mcp_description;
 	string schedule;
 	bool schedule_seen = false;
 	string schedule_error;
@@ -453,7 +457,7 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 		rest_upper = StringUtil::Upper(rest);
 		return true;
 	};
-	for (int clause_round = 0; clause_round < 18; clause_round++) {
+	for (int clause_round = 0; clause_round < 19; clause_round++) {
 		rest_upper = StringUtil::Upper(rest);
 		if (TryConsumeSchedule()) {
 			if (!schedule_error.empty()) {
@@ -704,6 +708,25 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 			}
 			group_name = rest.substr(0, token_end);
 			rest = QuackapiTrim(rest.substr(token_end));
+			continue;
+		}
+		// [MCP TOOL '<description>']
+		if (QuackapiStartsWithKeyword(rest_upper, "MCP")) {
+			rest = QuackapiTrim(rest.substr(3));
+			idx_t description_end = 0;
+			if (!QuackapiStartsWithKeyword(StringUtil::Upper(rest), "TOOL")) {
+				return ParserExtensionParseResult("Expected MCP TOOL '<description>'");
+			}
+			rest = QuackapiTrim(rest.substr(4));
+			if (!mcp_description.empty()) {
+				return ParserExtensionParseResult("MCP TOOL specified more than once");
+			}
+			if (!ParseQuotedString(rest, 0, mcp_description, description_end) ||
+			    QuackapiTrim(mcp_description).empty()) {
+				return ParserExtensionParseResult(
+				    "MCP TOOL expects a quoted description: it is how an assistant decides when to call the route");
+			}
+			rest = QuackapiTrim(rest.substr(description_end));
 			continue;
 		}
 		break;
@@ -1170,6 +1193,13 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 	data->route.timeout_sec = timeout_sec;
 	data->route.max_request_bytes = max_request_bytes;
 	data->route.schedule = schedule;
+	data->route.mcp_description = mcp_description;
+	if (!mcp_description.empty()) {
+		auto tool_error = QuackapiMcpToolError(data->route);
+		if (!tool_error.empty()) {
+			return ParserExtensionParseResult("Route \"" + name + "\" cannot be an MCP TOOL: " + tool_error);
+		}
+	}
 	return ParserExtensionParseResult(std::move(data));
 }
 
@@ -1246,6 +1276,9 @@ unique_ptr<FunctionData> ApplyRouteBind(ClientContext &, TableFunctionBindInput 
 	}
 	if (input.inputs.size() > 22 && !input.inputs[22].IsNull()) {
 		bind_data->route.body_blob = input.inputs[22].GetValue<bool>();
+	}
+	if (input.inputs.size() > 23 && !input.inputs[23].IsNull()) {
+		bind_data->route.mcp_description = input.inputs[23].GetValue<string>();
 	}
 	BindStatusColumn(return_types, names);
 	return std::move(bind_data);
@@ -1373,7 +1406,8 @@ void ApplyRouteExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 TableFunction MakeApplyRouteFunction() {
 	// action, or_replace, name, method, pattern, handler, status, require_auth,
 	// params (LIST<STRUCT>), body_schema, group_name, rate_n, rate_per, rate_by, format,
-	// envelope, empty_status, empty_body, timeout_sec, body_type, schedule, max_request_bytes, body_blob
+	// envelope, empty_status, empty_body, timeout_sec, body_type, schedule, max_request_bytes, body_blob,
+	// mcp_description
 	return MakeApplyDdlFunction("quackapi_apply_route",
 	                            {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR,
 	                             LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
@@ -1382,7 +1416,7 @@ TableFunction MakeApplyRouteFunction() {
 	                             LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR,
 	                             LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::VARCHAR,
 	                             LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	                             LogicalType::BIGINT,  LogicalType::BOOLEAN},
+	                             LogicalType::BIGINT,  LogicalType::BOOLEAN, LogicalType::VARCHAR},
 	                            ApplyRouteExec, ApplyRouteBind);
 }
 
@@ -1414,6 +1448,7 @@ ParserExtensionPlanResult RouteDdlPlan(ParserExtensionInfo *, ClientContext &,
 	result.parameters.push_back(Value(data.route.schedule));
 	result.parameters.push_back(Value::BIGINT(data.route.max_request_bytes));
 	result.parameters.push_back(Value::BOOLEAN(data.route.body_blob));
+	result.parameters.push_back(Value(data.route.mcp_description));
 	FinishDdlPlan(result);
 	return result;
 }

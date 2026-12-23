@@ -170,7 +170,7 @@ SELECT * FROM quackapi_servers();
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes` |
+| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes`, `mcp_tool` |
 
 ```sql
 SELECT name, method, pattern FROM quackapi_routes();

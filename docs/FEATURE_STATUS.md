@@ -78,6 +78,7 @@ DROP forms exist for ROUTE, AUTH, GROUP/API GROUP, QUEUE, STREAM, ROW ACCESS POL
 | **Response compression** | `compression := 'auto'\|'gzip'\|'zstd'\|'off'`, `compression_min_bytes` | `quackapi_compression.test`, `test/ultra/test_compression.sh` | gzip/zstd middleware |
 | **Access log** | stderr JSON or `access_log := '<table>'` with async batching and `/healthz` overflow count | `quackapi_access_log.test` | structured access logging |
 | **OpenAPI 3.1** | built-in `GET /openapi.json` (`quackapi_openapi.cpp`) | `test/sql/quackapi_openapi.test`, case `openapi_json` | auto OpenAPI |
+| **MCP tools** | `CREATE ROUTE … MCP TOOL '<description>'`, served at `POST /mcp` ([guide](guide/mcp-tools.md)) | `test/sql/quackapi_mcp.test`, `test/python/test_mcp_tools.py` | none built in |
 | **Swagger UI** | `GET /docs` | same + case `docs_get` | `/docs` |
 | **ReDoc** | `GET /redoc` | `test/http/redoc.test.sh`, case `redoc_get` | `/redoc` |
 | **Queue** enqueue/dequeue/ack/nack | `quackapi_enqueue` / `_dequeue` / `_ack` / `_nack`, `quackapi_jobs` | queue SQL + HTTP tests | BackgroundTasks + broker |

@@ -179,9 +179,10 @@ Handler SQL is validated at `CREATE` time. Broken SQL fails at create — not on
 10. [Row access & masking policies](guide/policies.md)  
 11. [Static files (`static_dir`)](guide/static-files.md)  
 12. [OpenAPI, Swagger UI, ReDoc](guide/openapi.md)  
-13. [Thin GraphQL v0 (catalog tables)](guide/graphql-v0.md)
-14. [Response compression](guide/compression.md)
-15. [SQL middleware](MIDDLEWARE.md)
+13. [Thin GraphQL v0 (catalog tables)](guide/graphql-v0.md)  
+14. [Routes as tools for AI assistants (MCP)](guide/mcp-tools.md)  
+15. [Response compression](guide/compression.md)
+16. [SQL middleware](MIDDLEWARE.md)
 
 ### Reference
 

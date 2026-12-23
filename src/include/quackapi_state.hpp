@@ -180,6 +180,8 @@ struct QuackapiRoute {
 	//! Optional six-field cron expression (seconds first), owned by cronjob.
 	//! Empty means this route is not scheduled.
 	string schedule;
+	//! MCP TOOL '<description>': offer this route to AI assistants at /mcp. Empty means it is not offered.
+	string mcp_description;
 };
 
 //! Row-access policy: predicate over table columns + $claims_* (JWT/auth claims).

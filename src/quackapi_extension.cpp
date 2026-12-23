@@ -753,6 +753,8 @@ static unique_ptr<FunctionData> RoutesBind(ClientContext &, TableFunctionBindInp
 	names.emplace_back("schedule");
 	return_types.emplace_back(LogicalType::BIGINT);
 	names.emplace_back("max_request_bytes");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("mcp_tool");
 	return make_uniq<RoutesBindData>();
 }
 
@@ -781,6 +783,7 @@ static void RoutesExec(ClientContext &, TableFunctionInput &data_p, DataChunk &o
 		output.SetValue(11, row, Value::INTEGER(route.timeout_sec));
 		output.SetValue(12, row, route.schedule.empty() ? Value() : Value(route.schedule));
 		output.SetValue(13, row, route.max_request_bytes > 0 ? Value::BIGINT(route.max_request_bytes) : Value());
+		output.SetValue(14, row, route.mcp_description.empty() ? Value() : Value(route.mcp_description));
 		row++;
 		state.offset++;
 	}

@@ -56,6 +56,7 @@
 #include "quackapi_policy.hpp"
 #include "quackapi_row_writer.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_mcp.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
@@ -2891,7 +2892,7 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	server->set_payload_max_length(static_cast<size_t>(options.max_request_bytes));
 
 	auto handler = [this](const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
-		HandleRequest(req, res);
+		Dispatch(req, res);
 	};
 	// Route matching happens against the live registry per request, so routes
 	// created after quackapi_serve() are served immediately.
@@ -2989,7 +2990,56 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 }
 
 void QuackapiHttpServer::Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
-	HandleRequest(req, res);
+	if (req.path != QUACKAPI_MCP_PATH || !HandleMcp(req, res)) {
+		HandleRequest(req, res);
+	}
+}
+
+bool QuackapiHttpServer::HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+	auto db = db_ptr.lock();
+	if (!db || !QuackapiMcpEnabled(QuackapiState::Get(*db))) {
+		return false;
+	}
+	const auto started = std::chrono::steady_clock::now();
+	const auto received_at = Timestamp::GetCurrentTimestamp().value;
+	// The last matching route wins, as in HandleRequest.
+	auto reaches_route = [&](const string &method, const string &path, const string &route_name) {
+		string winner;
+		const auto routes = QuackapiState::Get(*db).LiveRoutes();
+		for (auto &route : *routes) {
+			vector<std::pair<string, string>> captures;
+			if (route.method == method && MatchPattern(route.pattern, path, captures)) {
+				winner = route.name;
+			}
+		}
+		return winner == route_name;
+	};
+	QuackapiMcpServer mcp {*db, cors_origins, options.max_request_bytes, reaches_route,
+	                       [this](const quackapi_httplib::Request &call, quackapi_httplib::Response &answer) {
+		                       HandleRequest(call, answer);
+	                       }};
+	const bool ran_route = mcp.Handle(req, res);
+	auto request_id = res.get_header_value("X-Request-ID");
+	if (request_id.empty()) {
+		request_id = SanitizeClientRequestId(req.get_header_value("X-Request-ID"));
+		if (request_id.empty()) {
+			request_id = NextRequestId(*db);
+		}
+		res.set_header("X-Request-ID", request_id);
+	}
+	ApplyCorsHeaders(req, res);
+	MaybeCompressResponse(req, res);
+	// A tool call is already logged as a request to its route.
+	if (!ran_route) {
+		string trace_id, span_id, parent_span_id;
+		bool sampled = true;
+		MakeTraceContext(req.get_header_value("traceparent"), trace_id, span_id, parent_span_id, sampled);
+		const double latency_ms =
+		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+		EmitAccessLog(MakeRequestRecord(req, res, request_id, "mcp", QUACKAPI_MCP_PATH, latency_ms, received_at, -1, -1,
+		                                -1, trace_id, span_id, parent_span_id, sampled, options));
+	}
+	return true;
 }
 
 //! Parse application/x-www-form-urlencoded query into httplib Params.

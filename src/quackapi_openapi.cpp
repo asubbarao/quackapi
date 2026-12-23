@@ -249,7 +249,10 @@ string AuthKindString(QuackapiAuthKind kind) {
 } // namespace
 
 string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
-	auto routes = QuackapiState::Get(db).SnapshotRoutes();
+	return BuildOpenApiDocument(db, QuackapiState::Get(db).SnapshotRoutes(), server_url);
+}
+
+string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes, const string &server_url) {
 	auto auths = QuackapiState::Get(db).SnapshotAuths();
 
 	// path → method_lc → operation JSON object

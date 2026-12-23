@@ -46,6 +46,7 @@ set(EXTENSION_SOURCES
     src/quackapi_table_api.cpp
     src/quackapi_openapi.cpp
     src/quackapi_graphql.cpp
+    src/quackapi_mcp.cpp
     src/quackapi_queue.cpp
     src/quackapi_policy.cpp
     src/quackapi_stream.cpp
