@@ -850,6 +850,7 @@ bash test/conformance/run.sh       # real-HTTP contract suite (needs release bui
 | Doc | Content |
 |-----|---------|
 | [`docs/index.md`](docs/index.md) | Guided tour (start here) |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | What is planned, in what order, what was rejected and why, and what is done |
 | [`docs/guide/extension-composition.md`](docs/guide/extension-composition.md) | Compose companions: gateway, SSE, `quack_from_x`, mesh, PDF |
 | [`docs/community-page.md`](docs/community-page.md) | Community-extensions page copy |
 | [`packaging/description.yml`](packaging/description.yml) / [`description.yml`](description.yml) | Community submission manifest |
