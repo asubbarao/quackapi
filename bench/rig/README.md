@@ -176,8 +176,9 @@ Only one process can open `rig.duckdb`. To serve the page without the runner, re
 
 With `-f dashboard_page.sql` in place of the last part, it saves the page as `$RIG_DIR/dashboard.html`, one file that opens anywhere.
 
-A run is marked preliminary, with the reasons, if it has fewer than 5 repeats, ran on 4 cores or fewer, lost CPU time to the
-host, or was limited by the load generator. Tests with a fixed request rate compare 99th percentile latency.
+The ratio, its 95% range and the verdict are those of `comparison`. A run that is still going is marked partial. A run is marked
+preliminary, with the reasons, if it has fewer than 6 repeats, ran on 4 cores or fewer, or if in more than 5% of its measurements
+the host took CPU time away or the load generator was the limit. Tests with a fixed request rate compare 99th percentile latency.
 The newest tuning run shows on every page, as speed and latency by number of request handlers.
 
 ## What is the same on both sides
