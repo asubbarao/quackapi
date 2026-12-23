@@ -1,38 +1,45 @@
--- What the rig can run, as rows. Load this once into the runner's database, then run rig.sql as often as you like.
+-- What the rig can run, as rows. Load this into the runner's database, then run rig.sql as often as you like.
 -- Machine paths come from the environment (env.example).
 
 CREATE OR REPLACE VIEW settings AS
 SELECT coalesce(nullif(getenv('RUN_ID'), ''), strftime(get_current_timestamp(), '%Y%m%d-%H%M%S')) AS run_id,
-       getenv('RIG_DIR') AS rig_dir,                                   -- pid files, logs, and the Parquet results
+       getenv('RIG_DIR') AS rig_dir,                                   -- pid files, server logs, and the Parquet copies
        getenv('SERVER_CPUS') AS server_cpus, getenv('LOAD_CPUS') AS load_cpus,
-       coalesce(nullif(getenv('REPEATS'), ''), '3')::INTEGER AS repeats,
+       coalesce(nullif(getenv('REPEATS'), ''), '5')::INTEGER AS repeats,
        coalesce(nullif(getenv('SECONDS'), ''), '5')::INTEGER AS seconds,
-       getenv('OHA_BIN') AS oha_bin;
+       getenv('OHA_BIN') AS oha_bin, getenv('PYTHON_BIN') AS python_bin;              -- PG_DSN stays in the environment, so no password is logged
 
 -- One row per server. Every server has its own port, so any set of them can be compared.
--- `against` is the server that a row is compared with. `threads` x `processes` is 32 request handlers on every row.
+-- `against` is the server that a row is compared with. `threads` is request handlers per process.
+-- kind 'compare' is the comparison. kind 'tune' is the same servers with other handler counts, to pick the best for each side.
 CREATE OR REPLACE VIEW servers AS
-WITH declared AS (
+WITH compared AS (
     SELECT UNNEST([
         {server: 'quackapi', backend: 'duckdb', port: 8100, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_tables.sql']},
         {server: 'quackapi candidate', backend: 'duckdb', port: 8101, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_tables.sql']},
         {server: 'fastapi', backend: 'duckdb', port: 8102, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, route_files: []},
-        {server: 'quackapi', backend: 'postgres', port: 8200, against: 'fastapi async', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_pushdown.sql', 'quackapi_writes.sql']},
-        {server: 'quackapi candidate', backend: 'postgres', port: 8201, against: 'fastapi async', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_pushdown.sql', 'quackapi_writes.sql']},
-        {server: 'fastapi async', backend: 'postgres', port: 8202, against: 'fastapi async', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, route_files: []},
-        {server: 'fastapi sync', backend: 'postgres', port: 8203, against: 'fastapi async', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, route_files: []}
+        {server: 'quackapi', backend: 'postgres', port: 8300, against: 'fastapi async', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_pushdown.sql', 'quackapi_writes.sql']},
+        {server: 'quackapi candidate', backend: 'postgres', port: 8301, against: 'fastapi async', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_pushdown.sql', 'quackapi_writes.sql']},
+        {server: 'fastapi async', backend: 'postgres', port: 8302, against: 'fastapi async', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, route_files: []},
+        {server: 'fastapi sync', backend: 'postgres', port: 8303, against: 'fastapi async', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, route_files: []}
     ], recursive := true)
+), declared AS (
+    SELECT *, server AS setup, 'compare' AS kind FROM compared
+    UNION ALL BY NAME
+    SELECT * REPLACE (concat(server, ', ', handlers // processes, ' threads') AS server, handlers // processes AS threads, port + 10 * position AS port),
+           server AS setup, 'tune' AS kind
+    FROM compared CROSS JOIN UNNEST([2, 4, 8, 16, 32]) WITH ORDINALITY AS h(handlers, position)
 )
-SELECT *, concat(getenv('RIG_DIR'), '/', backend, '-', replace(server, ' ', '-')) AS state_path,
+SELECT *, concat(getenv('RIG_DIR'), '/', backend, '-', replace(replace(server, ',', ''), ' ', '-')) AS state_path,
        CASE WHEN starts_with(server, 'quackapi') THEN list_concat(
            [bin, '-unsigned -batch -no-agent -init /dev/null :memory:', '-cmd "LOAD quackapi" -cmd "SET threads = 1"'],
            CASE backend WHEN 'duckdb' THEN [concat('-cmd "ATTACH ''', getenv('BENCH_DB'), ''' AS bench (READ_ONLY)"')]
                 ELSE [concat('-cmd "LOAD ', getenv('LOAD_POSTGRES'), '"'), concat('-cmd "SET pg_pool_max_connections = ', threads, '"'),
-                      '-cmd "SET pg_pool_health_check_query = ''''"', concat('-cmd "ATTACH ''', getenv('PG_DSN'), ''' AS bench (TYPE postgres)"')] END,
+                      '-cmd "SET pg_pool_health_check_query = ''''"', '-cmd "ATTACH ''$PG_DSN'' AS bench (TYPE postgres)"'] END,
            list_transform(route_files, lambda f: concat('-f ', f)),
            [concat('-c "FROM quackapi_serve(', port, ', worker_threads := ', threads, ', access_log := false, block := true)"')])
-       ELSE ['env DUCKDB_THREADS=1', concat('BACKEND=', replace(replace(server, 'fastapi ', ''), 'fastapi', 'duckdb')),
-             concat('BENCH_DB=', getenv('BENCH_DB')), concat('PG_DSN=', getenv('PG_DSN')), concat('THREADS=', threads), concat('POOL=', threads),
+       ELSE ['env DUCKDB_THREADS=1', concat('BACKEND=', replace(replace(setup, 'fastapi ', ''), 'fastapi', 'duckdb')),
+             concat('BENCH_DB=', getenv('BENCH_DB')), 'PG_DSN="$PG_DSN"', concat('THREADS=', threads), concat('POOL=', threads),
              bin, '-m uvicorn fastapi_app:app --host 127.0.0.1 --no-access-log --log-level warning', concat('--port ', port), concat('--workers ', processes)]
        END AS start_words,
        CASE WHEN starts_with(server, 'quackapi')
@@ -56,6 +63,8 @@ WITH declared AS (
         {test: 'list 20', target: '/orders\?after=[1-8][0-9]{4}&n=20', sample: '/orders?after=5', body: NULL, key: NULL, expected: '200', rate: NULL, connections: [32]},
         {test: 'list 1000', target: '/orders\?after=[1-8][0-9]{4}&n=1000', sample: '/orders?after=50000&n=1000', body: NULL, key: NULL, expected: '200', rate: NULL, connections: [32]},
         {test: 'aggregate 100k', target: '/stats\?min_quantity=[0-9]', sample: '/stats?min_quantity=3', body: NULL, key: NULL, expected: '200', rate: NULL, connections: [32]},
+        {test: 'mixed reads', target: '/(json|world/[1-9][0-9]{0,3}|orders\?after=[1-8][0-9]{4}&n=20)', sample: '/orders?after=7&n=20', body: NULL, key: NULL, expected: '200', rate: NULL, connections: [32]},
+        {test: 'new connections 1000/s', target: '/json', sample: '/json', body: NULL, key: NULL, expected: '200', rate: 1000, connections: [32]},
         {test: 'insert', target: '/writes', sample: '/writes', body: '{"id":1,"note":"bench"}', key: NULL, expected: '201', rate: NULL, connections: [32]},
         {test: 'no key', target: NULL, sample: '/secure', body: NULL, key: NULL, expected: '401', rate: NULL, connections: [1]},
         {test: 'wrong key', target: NULL, sample: '/secure', body: NULL, key: 'wrong', expected: '401', rate: NULL, connections: [1]},
@@ -70,5 +79,32 @@ WITH declared AS (
     ], recursive := true)
 )
 SELECT declared.* EXCLUDE (connections), c.connections, CASE WHEN target IS NULL THEN 'answer' ELSE 'speed' END AS kind,
+       starts_with(test, 'new connections') AS reconnect,
        CASE test WHEN 'insert' THEN ['postgres'] ELSE ['duckdb', 'postgres'] END AS backends   -- FastAPI's processes cannot share a DuckDB file they write
 FROM declared CROSS JOIN UNNEST(connections) AS c(connections);
+
+-- The statement that starts each server from scratch, on the server cores, and logs what was started.
+CREATE OR REPLACE VIEW server_starts AS
+WITH commands AS (
+    SELECT v.* EXCLUDE (route_files), s.*, concat('http://127.0.0.1:', port) AS url, concat('taskset -c ', server_cpus, ' ', array_to_string(start_words, ' ')) AS start_command
+    FROM servers v CROSS JOIN settings s
+)
+SELECT *, tera_render('start.tera', c::JSON, autoescape := false, template_path := 'templates/*.tera') AS executable_sql
+FROM commands c;
+
+-- Every call the rig can make: tests x servers x repeats, each with its load command and its one sample request.
+CREATE OR REPLACE VIEW planned_calls AS
+WITH requests AS (
+    SELECT s.*, v.server, v.backend, v.state_path, v.against, v.port, t.* EXCLUDE (backends), repeat_no,
+           concat('http://127.0.0.1:', port) AS url,
+           concat_ws(' ', '-H ''Content-Type: application/json'' -d ''' || body || '''', '-H ''X-API-Key: ' || key || '''') AS headers
+    FROM servers v CROSS JOIN settings s
+    JOIN tests t ON list_contains(t.backends, v.backend)
+    CROSS JOIN UNNEST(range(1, CASE t.kind WHEN 'speed' THEN repeats ELSE 1 END + 1)) AS r(repeat_no)
+)
+SELECT *, CASE kind WHEN 'answer' THEN 'true' ELSE concat_ws(' ', 'taskset -c', load_cpus, oha_bin,
+              '--no-tui --output-format json --disable-compression -w -t 60s --worker-threads', len(string_split(load_cpus, ',')), '-c', connections,
+              CASE WHEN body IS NULL THEN '-m GET' ELSE '-m POST' END, '--latency-correction -q ' || rate, CASE WHEN reconnect THEN '--disable-keepalive' END) END AS load,
+       concat_ws(' ', headers, concat('--rand-regex-url ''', url, target, '''')) AS request,
+       concat_ws(' ', 'curl -sS -w ''\n%{http_code}''', headers, concat('''', url, sample, '''')) AS sample_command
+FROM requests;

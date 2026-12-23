@@ -1,0 +1,11 @@
+{# Logs the run itself: settings, machine and tool versions, and empties the table that inserts go to. Row: a row of settings. #}
+INSERT OR REPLACE INTO runs BY NAME
+SELECT '{{ run_id }}' AS run_id, current_timestamp AS started_at,
+       {server_cpus: '{{ server_cpus }}', load_cpus: '{{ load_cpus }}', repeats: {{ repeats }}, seconds: {{ seconds }}} AS settings, version() AS runner, *
+FROM read_json($src$
+    mkdir -p {{ rig_dir }}/calls; psql "$PG_DSN" -qc 'TRUNCATE writes'
+    jq -nc --arg rig_commit "$(git describe --always --dirty --abbrev=10)" \
+        --arg machine "$(lscpu | grep -E '^(Model name|CPU\(s\)|Hypervisor)'; uname -r; grep MemTotal /proc/meminfo)" \
+        --arg versions "$({{ oha_bin }} --version; psql "$PG_DSN" -Atc 'SELECT version()'; {{ python_bin }} -c 'import sys, importlib.metadata as m; print("python", sys.version.split()[0]); [print(p, m.version(p)) for p in ("fastapi", "uvicorn", "uvloop", "httptools", "pydantic", "asyncpg", "psycopg", "duckdb")]')" \
+        '$ARGS.named'
+|$src$, hive_partitioning := false, columns := {rig_commit: 'VARCHAR', machine: 'VARCHAR', versions: 'VARCHAR'})

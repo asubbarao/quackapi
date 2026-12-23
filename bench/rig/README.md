@@ -1,12 +1,12 @@
 # Testing rig: quackapi against FastAPI
 
 One quackapi is the runner. It self-dispatches the same calls to every server being tested, a quackapi and a
-FastAPI app with the same routes, and saves every call as Parquet. `rig.sql` is the whole run in one query.
+FastAPI app with the same routes, and logs every call in DuckDB tables. `rig.sql` does the whole run in one query.
 
 ```bash
 set -a; . ./env; set +a
 taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" \
-  -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" -f runner.sql -f setup.sql -f rig.sql
+  -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" -f runner.sql -f setup.sql -f log.sql -f rig.sql
 ```
 
 ## Pick what runs
@@ -19,34 +19,50 @@ WITH picked_tests AS (
     WHERE test = 'json' AND connections = 32
 ), picked_servers AS (
     SELECT * FROM servers
-    WHERE backend = 'duckdb' AND server IN ('quackapi', 'fastapi')
+    WHERE kind = 'compare' AND backend = 'duckdb' AND server IN ('quackapi', 'fastapi')
 )
 ```
 
-- `kind = 'speed'` tests run under load. `kind = 'answer'` tests only compare one answer, such as a rejected body.
+- Tests of kind `speed` run under load. Tests of kind `answer` only compare one answer, such as a rejected body.
+- Servers of kind `tune` are the same servers with 2 to 32 request handlers. Use them to pick the best setting for
+  each side, then put it in `setup.sql`.
 - To measure a change to quackapi, build it, set `CANDIDATE_BIN`, and add `'quackapi candidate'` to the servers.
-- `REPEATS` (default 3), `SECONDS` per measurement (default 5) and `RUN_ID` come from the environment.
+- `REPEATS` (default 5), `SECONDS` per measurement (default 5) and `RUN_ID` come from the environment.
 
-## How it works
+## Read the answer
 
-1. `started` starts each picked server from scratch on the same cores.
-2. `calls` joins tests to servers. `templates/call.tera` turns each row into one statement, the same text for every
-   port, and `quackapi_selfdispatch` runs them one at a time. The order of servers changes on every repeat.
-3. `read_back` reads the saved rows, and the last SELECT puts each server beside FastAPI.
+`comparison` puts each server beside FastAPI. Its `verdict` is:
+
+| Verdict | Meaning |
+|---|---|
+| `faster`, `slower` | Even the closest repeats of the two servers do not overlap |
+| `too close to call` | They overlap |
+| `too few repeats` | Fewer than 3 repeats |
+| `not valid` | A request got the wrong status or failed, the sample answer differs from FastAPI's, or two calls overlapped |
+| `same answer` | An `answer` test that matches |
+
+Two columns say how far to trust a number. `load_generator_busy` near 1 means the load generator was the limit, not
+the server. `stolen_cpu_s` is CPU time the host took away during the measurement.
+
+## The log
+
+Everything is a table or view in `$RIG_DIR/rig.duckdb`. There is no other log to keep in step with it.
+
+| | One row per |
+|---|---|
+| `runs` | Run: settings, machine, rig commit, versions of every tool |
+| `server_log` | Server and run: exact start command, build, checksum of the binary, start-up time, first output |
+| `calls` | Call: exact command, everything `oha` reported, CPU counters before and after, the sample answer, the server's last output |
+| `dispatches` | Statement the runner sent: its text, status and error |
+| `measurements` (view) | Call, as numbers: rate, latency percentiles, CPU per request, memory, statuses, errors |
+| `comparison` (view) | Test, connections and server: medians, spread and verdict |
+| `problems` (view) | Anything that went wrong |
+
+`runs`, `server_log`, `calls` and `measurements` are also saved as Parquet in `$RIG_DIR/<table>/run_id=<RUN_ID>/`.
 
 It is safe to run again. Servers restart, and a call with the same `RUN_ID`, test, connections, server and repeat
 replaces its own row. Without a `RUN_ID`, each run gets its own. The servers stay up afterwards so you can try them.
-
-A result counts only if `all_correct` (every request got the expected status and none failed), `same_answer` (the
-server's sample answer equals FastAPI's) and `ran_alone` (no two calls overlapped) are true.
-
-## Results as data
-
-```sql
-SELECT run_id, version, test, connections, median(rps) AS rps, median(p99_ms) AS p99_ms
-FROM read_parquet('/tmp/quackapi-rig/calls/**/*.parquet', hive_partitioning := true)
-GROUP BY ALL ORDER BY test, connections, run_id;
-```
+Each run empties the Postgres table `writes`, which only the insert test uses.
 
 ## What is the same on both sides
 
@@ -65,7 +81,7 @@ GROUP BY ALL ORDER BY test, connections, run_id;
   quackapi runs one process with threads.
 - **Connections.** quackapi closes a connection after 128 requests by default; uvicorn does not.
 - **Error bodies.** A rejected request lists the same fields on both sides, but the wording differs. For malformed
-  JSON, quackapi reports `["body"]` and FastAPI `["body", 1]`, so `same_answer` is false for that one test.
+  JSON, quackapi reports `["body"]` and FastAPI `["body", 1]`, so that one test is always `not valid`.
 - **Postgres client.** quackapi goes through DuckDB's `postgres` extension; FastAPI uses psycopg or asyncpg.
 - **Inserts** run on Postgres only: several FastAPI processes cannot write one DuckDB file.
 
@@ -74,6 +90,7 @@ Everything runs on one machine over loopback. Treat results from a four-core mac
 ## Set up
 
 Linux, DuckDB 2.0 with quackapi, tera, shellfs and postgres, [`oha`](https://github.com/hatoo/oha), `curl`, `jq`,
+`psql`,
 `taskset`, `setsid`, `pgrep`, a Postgres you can write to, and a Python environment. Copy `env.example` to `env` and edit it.
 
 ```bash
