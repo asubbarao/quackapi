@@ -2,7 +2,7 @@
    A server counts as ready only if nothing else held the port and its own process is the one still running. #}
 INSERT OR REPLACE INTO server_log BY NAME
 SELECT '{{ run_id }}' AS run_id, '{{ backend }}' AS backend, '{{ server }}' AS server, * REPLACE (output[-2000:] AS output),
-       {{ processes }} AS processes, {{ threads }} AS threads, {{ port }} AS port, $cmd${{ start_command }}$cmd$ AS start_command
+       {{ processes }} AS processes, {{ threads }} AS threads, {{ port }} AS port, '{{ label }}' AS label, $cmd${{ start_command }}$cmd$ AS start_command
 FROM read_json($src$
     if [ -s {{ state_path }}.pid ]; then
         pkill -TERM -s "$(cat {{ state_path }}.pid)" -f {{ port }}
@@ -12,10 +12,16 @@ FROM read_json($src$
     curl -s --max-time 2 {{ url }}/json > /dev/null && taken=yes
     started=$(date -u +%FT%T.%3NZ)
     setsid --fork sh -c 'echo $$ > {{ state_path }}.pid; exec "$@"' sh {{ start_command }} > {{ state_path }}.log 2>&1 < /dev/null
-    curl -s --max-time 60 --retry 20 --retry-delay 1 --retry-all-errors {{ url }}/json > /dev/null && ready=true || ready=false
+    ready=false
+    for i in $(seq 1500); do
+        curl -s --max-time 5 {{ url }}/json > /dev/null && ready=true && break
+        [ $i -gt 100 ] && ! pgrep -s "$(cat {{ state_path }}.pid)" > /dev/null && break
+        sleep 0.02
+    done
+    ready_at=$(date -u +%FT%T.%3NZ)
     pgrep -s "$(cat {{ state_path }}.pid)" > /dev/null || ready=false
     if [ -n "$taken" ]; then ready=false; echo "port {{ port }} was already in use" >> {{ state_path }}.log; fi
-    tail -c 2000 {{ state_path }}.log | jq -Rsc --arg started_at "$started" --arg ready_at "$(date -u +%FT%T.%3NZ)" --argjson ready "$ready" \
+    tail -c 2000 {{ state_path }}.log | jq -Rsc --arg started_at "$started" --arg ready_at "$ready_at" --argjson ready "$ready" \
         --arg version "$({{ version_command }} 2>&1)" --arg binary_sha256 "$(sha256sum {{ bin }} | cut -d' ' -f1)" '$ARGS.named + {output: .}'
 |$src$, hive_partitioning := false, columns := {started_at: 'TIMESTAMPTZ', ready_at: 'TIMESTAMPTZ', ready: 'BOOLEAN', version: 'VARCHAR', binary_sha256: 'VARCHAR', output: 'VARCHAR'})
 RETURNING ready

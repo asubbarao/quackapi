@@ -4,7 +4,7 @@
 INSERT INTO dispatches BY NAME
 WITH picked_tests AS (
     SELECT * FROM tests
-    WHERE kind = 'speed'                        -- one test on every server: WHERE test = 'json' AND connections = 32
+    WHERE kind = 'speed'                        -- kinds: speed, long, answer; one test on every server: WHERE test = 'json' AND connections = 32
 ), picked_servers AS (
     SELECT * FROM servers
     WHERE kind = 'compare' AND server IN ('quackapi', 'fastapi', 'fastapi async')
@@ -17,15 +17,17 @@ WITH picked_tests AS (
     CROSS JOIN server_starts s SEMI JOIN picked_servers USING (backend, server)
     WHERE receipt.status = 200 GROUP BY ALL
 ), calls_in_order AS (                          -- third step: every picked test on every port; the order changes per repeat
-    SELECT p.run_id, backend, server, test, connections, repeat_no, row_number() OVER (ORDER BY repeat_no, hash(test, connections, backend), hash(server, repeat_no)) AS step_no,
-           tera_render('call.tera', p::JSON, autoescape := false, template_path := 'templates/*.tera') AS executable_sql
+    SELECT p.run_id, backend, server, test, connections, repeat_no, p, row_number() OVER (ORDER BY repeat_no, hash(test, connections, backend), hash(server, repeat_no)) AS step_no
     FROM (SELECT backend, server FROM started CROSS JOIN UNNEST(receipts) AS u(receipt) WHERE receipt.rows[1].ready::BOOLEAN) ready_servers
     JOIN planned_calls p USING (backend, server) SEMI JOIN picked_tests USING (test, connections)
-    ORDER BY step_no
+), statements AS (                              -- two statements per call: say that it starts, then make it
+    SELECT c.* EXCLUDE (p), s.step, tera_render(s.template, p::JSON, autoescape := false, template_path := 'templates/*.tera') AS executable_sql
+    FROM calls_in_order c CROSS JOIN UNNEST([{step: 'call start', template: 'call_start.tera'}, {step: 'call', template: 'call.tera'}]) WITH ORDINALITY AS u(s, place)
+    ORDER BY step_no, place
 ), called AS MATERIALIZED (
-    SELECT array_agg({call: c, receipt: quackapi_selfdispatch(executable_sql)}) AS receipts FROM calls_in_order c
+    SELECT array_agg({call: c, receipt: quackapi_selfdispatch(executable_sql)}) AS receipts FROM statements c
 ), copies AS (                                  -- fourth step: the rows of this run as Parquet
-    SELECT run_id, unnest(['runs', 'server_log', 'measurements', 'calls']) AS step_table, len(called.receipts) AS calls_made,
+    SELECT run_id, unnest(['runs', 'server_log', 'measurements', 'calls', 'comparison']) AS step_table, len(called.receipts) AS calls_made,
            concat('COPY (FROM ', step_table, ' WHERE run_id = ''', run_id, ''') TO ''', rig_dir, '/', step_table,
                   ''' (FORMAT parquet, PARTITION_BY (run_id), OVERWRITE_OR_IGNORE)') AS executable_sql
     FROM run_logged CROSS JOIN called
@@ -36,7 +38,7 @@ SELECT run_id, 'run' AS step, receipt.status, coalesce(receipt.error, CASE WHEN 
 UNION ALL BY NAME
 SELECT run_id, 'start' AS step, backend, server, receipt.status, coalesce(receipt.error, CASE WHEN receipt.status <> 200 THEN receipt.body END) AS error, executable_sql FROM started CROSS JOIN UNNEST(receipts) AS u(receipt)
 UNION ALL BY NAME
-SELECT 'call' AS step, UNNEST(r.call), r.receipt.status, coalesce(r.receipt.error, CASE WHEN r.receipt.status <> 200 THEN r.receipt.body END) AS error FROM called CROSS JOIN UNNEST(receipts) AS u(r)
+SELECT UNNEST(r.call), r.receipt.status, coalesce(r.receipt.error, CASE WHEN r.receipt.status <> 200 THEN r.receipt.body END) AS error FROM called CROSS JOIN UNNEST(receipts) AS u(r)
 UNION ALL BY NAME
 SELECT run_id, 'copy' AS step, receipt.status, coalesce(receipt.error, CASE WHEN receipt.status <> 200 THEN receipt.body END) AS error, executable_sql FROM copied CROSS JOIN UNNEST(receipts) AS u(receipt);
 

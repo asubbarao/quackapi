@@ -1,4 +1,4 @@
--- The rig's log: four tables in the runner's database. Every row names its run, so any number can be traced to what made it.
+-- The rig's log: five tables in the runner's database. Every row names its run, so any number can be traced to what made it.
 CREATE TABLE IF NOT EXISTS runs (           -- one row per run: settings, machine, tool versions
     run_id VARCHAR PRIMARY KEY, started_at TIMESTAMPTZ, settings STRUCT(server_cpus VARCHAR, load_cpus VARCHAR, repeats INTEGER, seconds INTEGER),
     rig_commit VARCHAR, runner VARCHAR, machine VARCHAR, versions VARCHAR);
@@ -6,6 +6,10 @@ CREATE TABLE IF NOT EXISTS server_log (     -- one row per server and run: the e
     run_id VARCHAR, backend VARCHAR, server VARCHAR, started_at TIMESTAMPTZ, ready_at TIMESTAMPTZ, ready BOOLEAN,
     version VARCHAR, binary_sha256 VARCHAR, processes INTEGER, threads INTEGER, port INTEGER, start_command VARCHAR, output VARCHAR,
     PRIMARY KEY (run_id, backend, server));
+ALTER TABLE server_log ADD COLUMN IF NOT EXISTS label VARCHAR;      -- which build this is, in words
+CREATE TABLE IF NOT EXISTS call_starts (    -- one row per call, written before it starts; without a row in `calls` it is running or was cut off
+    run_id VARCHAR, backend VARCHAR, test VARCHAR, connections INTEGER, server VARCHAR, repeat_no INTEGER, started_at TIMESTAMPTZ, port INTEGER, seconds INTEGER,
+    PRIMARY KEY (run_id, backend, test, connections, server, repeat_no));
 CREATE TABLE IF NOT EXISTS calls (          -- one row per call: the exact command, what the load generator said, and the CPU counters around it
     run_id VARCHAR, backend VARCHAR, test VARCHAR, connections INTEGER, server VARCHAR, repeat_no INTEGER, against VARCHAR,
     started_at TIMESTAMPTZ, load_started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ, expected VARCHAR, load_command VARCHAR,
@@ -39,7 +43,7 @@ SELECT run_id, backend, test, connections, server, repeat_no, against, started_a
        report.latencyPercentiles['p50'] * 1000 AS p50_ms, report.latencyPercentiles['p90'] * 1000 AS p90_ms, report.latencyPercentiles['p99'] * 1000 AS p99_ms,
        report.latencyPercentiles['p99.9'] * 1000 AS p999_ms, report.summary.slowest * 1000 AS max_ms, report.summary.sizePerRequest AS bytes_per_request,
        (server_cpu_s[2] - server_cpu_s[1]) * 1e6 / requests AS cpu_us_per_request, (server_cpu_s[2] - server_cpu_s[1]) / load_s AS server_cores_used,
-       list_sum(list_transform(processes[2], lambda f: f[22]::BIGINT)) * 4096 / 1e6 AS memory_mb,
+       list_sum(list_transform(processes[2], lambda f: f[22]::BIGINT)) * 4096 / 1e6 AS memory_mb, memory_mb - list_sum(list_transform(processes[1], lambda f: f[22]::BIGINT)) * 4096 / 1e6 AS memory_growth_mb,
        1 - (load_idle_ticks[2] - load_idle_ticks[1]) / nullif(load_ticks[2] - load_ticks[1], 0) AS load_generator_busy,
        (steal_ticks[2] - steal_ticks[1]) / 100 AS stolen_cpu_s,       -- CPU time the host took away from this machine
        statuses, errors, sample_status,

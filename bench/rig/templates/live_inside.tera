@@ -1,0 +1,4 @@
+{# Asks one Quackapi under load what it is doing. Row: run_id, backend, server, port. #}
+INSERT INTO live_inside BY NAME
+SELECT '{{ run_id }}' AS run_id, '{{ backend }}' AS backend, '{{ server }}' AS server, current_timestamp AS sampled_at, r.status, r.error, r.body AS answer
+FROM (SELECT quackapi_get('http://127.0.0.1:{{ port }}/_rig/live', timeout_ms := 400) AS r)

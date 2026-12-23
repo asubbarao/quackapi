@@ -45,7 +45,7 @@ new run passes the correctness gates.
 | write | 1 | **0.36 ms** | 0.61 ms | **1.7×** | |
 | write | 32 | **0.74 ms** | 2.68 ms | **3.7×** | |
 
-Workers bind the **same port** via kernel `SO_REUSEPORT` (httplib default). The old Python RR proxy was doubling hello latency — deleted.
+Workers bind the **same port** via kernel `SO_REUSEPORT` (`reuse_port := true`). The old Python RR proxy was doubling hello latency — deleted.
 
 | Stack | Process | Port | Data path |
 |-------|---------|------|-----------|

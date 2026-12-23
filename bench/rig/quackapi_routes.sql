@@ -18,3 +18,13 @@ CREATE ROUTE create_item POST '/items' STATUS 201 ENVELOPE object
   PARAM price DOUBLE GE 0 LE 10000
   PARAM quantity INTEGER GE 1 LE 1000
   AS SELECT $name AS name, $price AS price, $quantity AS quantity;
+
+CREATE ROUTE create_note POST '/notes' STATUS 201 ENVELOPE object
+  PARAM note VARCHAR
+  AS SELECT length($note) AS characters;
+
+CREATE ROUTE upload POST '/upload' STATUS 201 ENVELOPE object AS
+  SELECT $file_filename::VARCHAR AS filename, strlen($file::VARCHAR) AS bytes;
+
+CREATE STREAM events GET '/events' AS
+  SELECT i AS id, 'tick' AS message FROM range(100) AS r(i);
