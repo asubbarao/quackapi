@@ -8,7 +8,6 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/query_profiler.hpp"
-#include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -89,20 +88,15 @@ static bool IsPureExpression(const Expression &expression) {
 	return pure;
 }
 
-//! Logs, profiles and optimizer extensions see queries, so a query must exist when any is active.
+//! Logs and profiles record queries, so a query must exist when any is active. Optimizer extensions
+//! are not asked: they may only change how a plan runs, and here there is no plan to run. Attaching a
+//! Postgres database registers one, to push work into scans. Planner extensions do run, in TryRun.
 static bool IsObserved(ClientContext &context) {
 	auto &logger = context.GetLogger();
-	if (QueryProfiler::Get(context).IsEnabled() || logger.ShouldLog(QueryLogType::NAME, QueryLogType::LEVEL) ||
-	    logger.ShouldLog(MetricsLogType::NAME, MetricsLogType::LEVEL) ||
-	    logger.ShouldLog(PhysicalOperatorLogType::NAME, PhysicalOperatorLogType::LEVEL) ||
-	    logger.ShouldLog(TransactionLogType::NAME, TransactionLogType::LEVEL)) {
-		return true;
-	}
-	for (auto &extension : OptimizerExtension::Iterate(context)) {
-		(void)extension;
-		return true;
-	}
-	return false;
+	return QueryProfiler::Get(context).IsEnabled() || logger.ShouldLog(QueryLogType::NAME, QueryLogType::LEVEL) ||
+	       logger.ShouldLog(MetricsLogType::NAME, MetricsLogType::LEVEL) ||
+	       logger.ShouldLog(PhysicalOperatorLogType::NAME, PhysicalOperatorLogType::LEVEL) ||
+	       logger.ShouldLog(TransactionLogType::NAME, TransactionLogType::LEVEL);
 }
 
 unique_ptr<QueryResult> QuackapiDirectSelect::TryRun(Connection &con, const SQLStatement &statement,
