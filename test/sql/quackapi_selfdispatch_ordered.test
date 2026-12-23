@@ -1,0 +1,97 @@
+# name: test/sql/quackapi_selfdispatch_ordered.test
+# description: quackapi_selfdispatch(list of statements) runs the list in order at default settings; rows of the scalar form stay unordered
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE TABLE run_log (step INTEGER, ran BIGINT);
+
+statement ok
+CREATE SEQUENCE run_seq;
+
+# ---------------------------------------------------------------------------
+# array_agg the statements ORDER BY step, dispatch the array, UNNEST WITH ORDINALITY.
+# The source rows are shuffled; no setting is changed. Repeated to catch a race.
+# ---------------------------------------------------------------------------
+loop i 0 20
+
+statement ok
+DELETE FROM run_log;
+
+query II
+WITH steps(step, executable_sql) AS (VALUES
+    (4, 'INSERT INTO run_log VALUES (4, nextval(''run_seq''))'),
+    (2, 'INSERT INTO run_log VALUES (2, nextval(''run_seq''))'),
+    (5, 'INSERT INTO run_log VALUES (5, nextval(''run_seq''))'),
+    (1, 'INSERT INTO run_log VALUES (1, nextval(''run_seq''))'),
+    (3, 'INSERT INTO run_log VALUES (3, nextval(''run_seq''))'),
+    (6, 'INSERT INTO run_log VALUES (6, nextval(''run_seq''))')
+), dispatched AS (
+    SELECT quackapi_selfdispatch(array_agg(executable_sql ORDER BY step)) AS receipts FROM steps
+)
+SELECT idx, receipt.status FROM dispatched CROSS JOIN UNNEST(receipts) WITH ORDINALITY AS t(receipt, idx) ORDER BY idx;
+----
+1	200
+2	200
+3	200
+4	200
+5	200
+6	200
+
+query I
+SELECT list(step ORDER BY ran) FROM run_log;
+----
+[1, 2, 3, 4, 5, 6]
+
+endloop
+
+# ---------------------------------------------------------------------------
+# Dependent DDL and DML: each step sees what the one before committed.
+# ---------------------------------------------------------------------------
+query III
+WITH dispatched AS (
+    SELECT quackapi_selfdispatch([
+        'CREATE TABLE ordered_scratch (id INTEGER)',
+        'ALTER TABLE ordered_scratch ADD COLUMN amount DOUBLE',
+        'INSERT INTO ordered_scratch SELECT i, i * 1.5 FROM range(3) r(i)',
+        'SELECT count(*) AS n, sum(amount) AS total FROM ordered_scratch',
+        'DROP TABLE ordered_scratch'
+    ]) AS receipts
+)
+SELECT idx, receipt.status, receipt.rows::VARCHAR FROM dispatched CROSS JOIN UNNEST(receipts) WITH ORDINALITY AS t(receipt, idx) ORDER BY idx;
+----
+1	200	[]
+2	200	[]
+3	200	[{'Count': 3}]
+4	200	[{'n': 3, 'total': 4.5}]
+5	200	[]
+
+# ---------------------------------------------------------------------------
+# A failed step is a receipt, not an error, and later steps still run. NULLs stay NULL.
+# ---------------------------------------------------------------------------
+query I
+SELECT list_transform(quackapi_selfdispatch(['SELECT 1', 'SELECT nope FROM nowhere', NULL, 'SELECT 2']), lambda r: r.status);
+----
+[200, 422, NULL, 200]
+
+query I
+SELECT quackapi_selfdispatch(NULL::VARCHAR[]) IS NULL;
+----
+true
+
+query I
+SELECT len(quackapi_selfdispatch([]::VARCHAR[]));
+----
+0
+
+# The scalar form is unchanged.
+query I
+SELECT quackapi_selfdispatch('SELECT 42 AS answer').status;
+----
+200
+
+query I
+SELECT quackapi_selfdispatch(NULL) IS NULL;
+----
+true

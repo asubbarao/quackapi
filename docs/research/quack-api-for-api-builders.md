@@ -42,17 +42,17 @@ What this replaces in an ordinary stack:
 
 Three things to know before building on it.
 
-**Dispatch is parallel by default, and one setting makes it procedural.** My first test of ordered steps was wrong: I ran the dispatches at the default setting, where up to 256 rows are dispatched at once, and blamed the pattern. Run again with every step a self-dispatch and a sequence recording the real order:
+**Rows are parallel, and an ordered array is a procedure.** My first test of ordered steps was wrong, and then my second answer (change a setting) was the wrong fix. The scalar form starts a batch of rows in parallel (`ExecScalar`, `src/quackapi_http_fetch.cpp`), so it never sees an order: at default settings, array_agg with ORDER BY, `UNNEST … WITH ORDINALITY`, an outer ORDER BY, LATERAL and `list_transform` all ran six dependent steps out of order, 10 runs each. This pull request fixes that in the extension. `quackapi_selfdispatch` now also takes an array of statements and runs it in array order, with no setting:
 
-| Shape (six dependent steps, 8 to 10 runs each) | Default (parallel) | `SET quackapi_selfdispatch_max_threads = 0` |
-|---|---|---|
-| `UNNEST([...]) WITH ORDINALITY`, then `array_agg(selfdispatch(sql) ORDER BY idx)`, then `CROSS JOIN UNNEST` | Steps race | Ran 1, 2, 3, 4, 5, 6 every time, all 200 |
-| Sorted subquery, then `array_agg(selfdispatch(sql))` | Steps race | In order every time |
-| `string_agg(sql, ';' ORDER BY idx)` into one dispatch (duckstack's `async.sql`) | In order every time | In order every time |
-| Recursive CTE, one step per iteration | In order every time | In order every time |
-| Shuffled rows with only `array_agg(... ORDER BY step)` | Steps race | Ran in the rows' own order, not sorted |
+```sql
+WITH dispatched AS (
+    SELECT quackapi_selfdispatch(array_agg(executable_sql ORDER BY step)) AS receipts FROM steps
+)
+SELECT idx, receipt.status, receipt.rows
+FROM dispatched CROSS JOIN UNNEST(receipts) WITH ORDINALITY AS t(receipt, idx);
+```
 
-So the ordinality pattern does run statements procedurally. The order comes from the rows as they arrive, which is what `WITH ORDINALITY` over an array fixes. `ORDER BY` inside `array_agg` alone sorts the receipts and not the execution. One oddity to look at: a list built with `list(sql ORDER BY step)` in one CTE and unnested with ordinality in the next ran 6, 5, 4, 3, 2, 1 every time.
+Six shuffled steps ran 1, 2, 3, 4, 5, 6 on 20 of 20 runs, and CREATE, ALTER, INSERT, SELECT, DROP returned `{'n': 3, 'total': 4.5}` in the fourth receipt (`test/sql/quackapi_selfdispatch_ordered.test`). Separate rows stay parallel, so fan-out is unchanged. On builds without the change, the ordered forms are one program built with `string_agg(sql, ';' ORDER BY step)`, a recursive CTE, or `SET quackapi_selfdispatch_max_threads = 0`.
 
 **The receipt is the error handling.** A dispatched program that fails does not fail the outer query. It returns a receipt with status 422. A route that forgets to check it answers 200 with the failure inside.
 

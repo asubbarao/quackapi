@@ -1625,6 +1625,55 @@ void ExecScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 	}
 }
 
+//! Ordered form: one LIST of statements is one procedure. Its statements run one after another in list
+//! order, each on a fresh connection, and the receipts come back in the same order. The scalar form
+//! above fans a batch of rows out to native tasks and so gives no order between rows; a caller whose
+//! steps depend on each other passes them as one ordered list instead.
+void ExecOrderedScalar(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	const auto count = args.size();
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+
+	auto native_ownership = std::make_shared<NativeSqlCallLease>();
+	native_ownership->Acquire(context.db);
+
+	auto &quackapi_state = QuackapiState::Get(*context.db);
+	const bool denied =
+	    !quackapi_state.SnapshotRowAccessBindings().empty() || !quackapi_state.SnapshotMaskingBindings().empty();
+
+	for (idx_t row = 0; row < count; row++) {
+		auto list = args.data[0].GetValue(row);
+		if (list.IsNull()) {
+			result.SetValue(row, Value(LogicalType::LIST(FetchResultType())));
+			continue;
+		}
+		auto &statements = ListValue::GetChildren(list);
+		auto call = NewExecCall(context, statements.size());
+		vector<Value> receipts;
+		receipts.reserve(statements.size());
+		for (idx_t i = 0; i < statements.size(); i++) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			if (statements[i].IsNull()) {
+				receipts.push_back(Value(FetchResultType()));
+				continue;
+			}
+			if (denied) {
+				receipts.push_back(ToValue(ExecReceipt(QuackapiExecPolicyDeniedResponse())));
+				continue;
+			}
+			call->sqls[i] = statements[i].GetValue<string>();
+			RunExecRow(*call, i, &context);
+			std::lock_guard<std::mutex> guard(call->mutex);
+			receipts.push_back(call->done[i] ? ToValue(call->out[i])
+			                                 : ToValue(ExecReceipt(QuackapiExecTimeoutResponse())));
+		}
+		result.SetValue(row, Value::LIST(FetchResultType(), std::move(receipts)));
+	}
+	context.BlockingInterruptCheck();
+}
+
 struct PoolGlobalState : public GlobalTableFunctionState {
 	vector<QuackapiHttpPoolStats> rows;
 	idx_t offset = 0;
@@ -1891,6 +1940,12 @@ void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 	ScalarFunction exec("quackapi_selfdispatch", {LogicalType::VARCHAR}, result_type, ExecScalar);
 	exec.SetVolatile();
 	RegisterFallible(loader, exec);
+
+	// An ordered list of statements runs in list order; separate rows of the scalar form stay parallel.
+	ScalarFunction exec_ordered("quackapi_selfdispatch", {LogicalType::LIST(LogicalType::VARCHAR)},
+	                            LogicalType::LIST(result_type), ExecOrderedScalar);
+	exec_ordered.SetVolatile();
+	RegisterFallible(loader, exec_ordered);
 
 	TableFunction exec_tf(
 	    "quackapi_selfdispatch", {LogicalType::VARCHAR}, AsyncReceiptExec,
