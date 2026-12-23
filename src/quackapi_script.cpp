@@ -14,6 +14,8 @@
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 
 namespace {

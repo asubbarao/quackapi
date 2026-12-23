@@ -24,6 +24,8 @@
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 
 namespace {

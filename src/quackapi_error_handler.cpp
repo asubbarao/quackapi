@@ -16,6 +16,8 @@
 #include "quackapi_util.hpp"
 #include "yyjson.hpp"
 
+#include <cstdio>
+
 namespace duckdb {
 
 namespace {

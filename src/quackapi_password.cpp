@@ -1,6 +1,7 @@
 #include "quackapi_password.hpp"
 #include "quackapi_auth.hpp"
 
+#include <algorithm>
 #include <array>
 #include <random>
 

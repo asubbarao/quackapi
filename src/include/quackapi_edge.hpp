@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "duckdb/common/string.hpp"
 
 namespace quackapi_httplib {

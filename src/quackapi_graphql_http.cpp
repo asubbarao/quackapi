@@ -1,6 +1,7 @@
 #include "quackapi_graphql.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
