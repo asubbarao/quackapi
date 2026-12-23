@@ -787,57 +787,8 @@ static void RoutesExec(ClientContext &, TableFunctionInput &data_p, DataChunk &o
 	output.SetChildCardinality(row);
 }
 
-//===--------------------------------------------------------------------===//
-// quackapi_servers() — list running servers
-//===--------------------------------------------------------------------===//
-
-struct ServersBindData : public TableFunctionData {};
-
-struct ServersGlobalState : public GlobalTableFunctionState {
-	vector<std::tuple<string, int, string, string>> servers;
-	idx_t offset = 0;
-};
-
-static unique_ptr<FunctionData> ServersBind(ClientContext &, TableFunctionBindInput &,
-                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("host");
-	return_types.emplace_back(LogicalType::INTEGER);
-	names.emplace_back("port");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("listen_url");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("http_client");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("http_client_reason");
-	return make_uniq<ServersBindData>();
-}
-
-static unique_ptr<GlobalTableFunctionState> ServersInit(ClientContext &context, TableFunctionInitInput &) {
-	auto state = make_uniq<ServersGlobalState>();
-	state->servers = QuackapiState::Get(*context.db).ListServers();
-	return std::move(state);
-}
-
-static void ServersExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<ServersGlobalState>();
-	idx_t row = 0;
-	while (state.offset < state.servers.size() && row < STANDARD_VECTOR_SIZE) {
-		auto &server = state.servers[state.offset];
-		const auto &host = std::get<0>(server);
-		const auto port = std::get<1>(server);
-		const auto &http_client = std::get<2>(server);
-		const auto &http_client_reason = std::get<3>(server);
-		output.SetValue(0, row, Value(host));
-		output.SetValue(1, row, Value::INTEGER(port));
-		output.SetValue(2, row, Value(StringUtil::Format("http://%s:%d", host, port)));
-		output.SetValue(3, row, Value(http_client));
-		output.SetValue(4, row, Value(http_client_reason));
-		row++;
-		state.offset++;
-	}
-	output.SetChildCardinality(row);
-}
+//! Defined in quackapi_live_functions.cpp: servers, active requests, route stats, cancel.
+void RegisterQuackapiLiveFunctions(ExtensionLoader &loader);
 
 //===--------------------------------------------------------------------===//
 // quackapi_requests([port]) — recent TCP requests from the in-memory ring
@@ -1329,7 +1280,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(request_set);
 
 	loader.RegisterFunction(TableFunction("quackapi_routes", {}, RoutesExec, RoutesBind, RoutesInit));
-	loader.RegisterFunction(TableFunction("quackapi_servers", {}, ServersExec, ServersBind, ServersInit));
+	RegisterQuackapiLiveFunctions(loader);
 	TableFunctionSet requests_set("quackapi_requests");
 	TableFunction requests1("quackapi_requests", {LogicalType::INTEGER}, RequestsExec, RequestsBind, RequestsInit);
 	requests_set.AddFunction(requests1);

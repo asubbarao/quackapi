@@ -144,11 +144,16 @@ void SetIoTimeouts(quackapi_httplib::Stream &strm, socket_t sock, time_t read_se
 
 //! httplib Server subclass: stash the live Stream/socket for per-route IO timeouts.
 struct QuackapiHttplibServer : quackapi_httplib::Server {
+	explicit QuackapiHttplibServer(QuackapiLive &live) : live(live) {
+	}
+
+	QuackapiLive &live;
 	std::function<void(quackapi_httplib::Request &)> request_setup;
 
 	//! Answers one request on an open connection. False closes the connection.
 	bool ServeRequest(socket_t sock, quackapi_httplib::Stream &strm, const std::string &remote_addr, int remote_port,
 	                  const std::string &local_addr, int local_port, bool close_connection, bool &connection_closed) {
+		QuackapiServingScope serving(live);
 		quackapi_tls_sock = sock;
 		quackapi_tls_stream = &strm;
 		auto ok = process_request(strm, remote_addr, remote_port, local_addr, local_port, close_connection,
@@ -173,6 +178,7 @@ struct QuackapiHttplibServer : quackapi_httplib::Server {
 #ifdef QUACKAPI_EVENT_CONNECTIONS
 	//! Owned by httplib's accept loop, which outlives every call below.
 	QuackapiConnectionPool *connection_pool = nullptr;
+	const std::shared_ptr<QuackapiConnectionTable> connection_table = std::make_shared<QuackapiConnectionTable>();
 
 	quackapi_httplib::TaskQueue *CreateConnectionPool(size_t workers, size_t max_pending) {
 		connection_pool = new QuackapiConnectionPool(
@@ -182,7 +188,8 @@ struct QuackapiHttplibServer : quackapi_httplib::Server {
 			    return ServeRequest(connection.sock, connection.stream, connection.remote_addr, connection.remote_port,
 			                        connection.local_addr, connection.local_port, last, closed) &&
 			           !closed;
-		    });
+		    },
+		    connection_table);
 		return connection_pool;
 	}
 
@@ -2893,7 +2900,7 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		return;
 	}
 
-	server = make_uniq<QuackapiHttplibServer>();
+	server = make_uniq<QuackapiHttplibServer>(live);
 	static_cast<QuackapiHttplibServer &>(*server).request_setup = [this](quackapi_httplib::Request &req) {
 		SetRequestPayloadLimit(req);
 	};
@@ -3410,7 +3417,32 @@ static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &
 	return entry;
 }
 
+QuackapiServerLoad QuackapiHttpServer::Load() {
+	QuackapiServerLoad load;
+	load.host = host;
+	load.port = port;
+	load.http_client = options.http_client_active.empty() ? string("httplib") : options.http_client_active;
+	load.http_client_reason = options.http_client_reason;
+	load.workers =
+	    options.worker_threads > 0 ? options.worker_threads : NumericCast<int64_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
+	for (auto &request : live.ActiveRequests()) {
+		load.busy_workers += request.on_worker;
+	}
+	load.streaming_sessions = NumericCast<int64_t>(websocket_sessions.load());
+#ifdef QUACKAPI_EVENT_CONNECTIONS
+	if (server) {
+		auto &table = *static_cast<QuackapiHttplibServer &>(*server).connection_table;
+		load.waiting_requests = NumericCast<int64_t>(table.CountWaiting());
+		std::lock_guard<std::mutex> guard(table.mutex);
+		load.open_connections = NumericCast<int64_t>(table.connections.size());
+		load.rejected_connections = NumericCast<int64_t>(table.rejected);
+	}
+#endif
+	return load;
+}
+
 void QuackapiHttpServer::EmitAccessLog(QuackapiRequestRecord entry) {
+	live.CountRequest(entry.route_name, entry.route_path, entry.status, entry.duration_ms);
 	ExportAccessLog(entry);
 	if (request_ring) {
 		request_ring->Push(entry);
@@ -3804,6 +3836,13 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 		return;
 	}
 	ws.set_read_timeout(0, 100000);
+	QuackapiHandlingScope live_request(live);
+	live_request.Identify(pending->request_id, "WS", req.path, req.remote_addr);
+	live_request.Matched(pending->stream.name, pending->stream.pattern);
+	live_request.Streaming();
+	auto serving = [&]() {
+		return is_running.load() && !live_request.Cancelled();
+	};
 	// httplib waits 300 s for the rest of a started frame; a client stalled mid-frame
 	// gets the serve read timeout instead, as an HTTP request would.
 	if (quackapi_tls_stream) {
@@ -3873,12 +3912,12 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 	try {
 		string message;
 		if (pending->takes_message) {
-			while (is_running.load()) {
+			while (serving()) {
 				auto read = ws.read(message);
 				if (read == qws::Fail) {
 					break;
 				}
-				if (read == qws::Timeout || !is_running.load() || !bind_message(message)) {
+				if (read == qws::Timeout || !serving() || !bind_message(message)) {
 					continue;
 				}
 				if (!send_rows()) {
@@ -3888,13 +3927,13 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 		} else if (send_rows()) {
 			// Messages a push client sends are read and dropped; Fail means it left.
 			bool client_open = true;
-			while (client_open && pending->stream.interval_ms > 0 && is_running.load()) {
+			while (client_open && pending->stream.interval_ms > 0 && serving()) {
 				auto next_run =
 				    std::chrono::steady_clock::now() + std::chrono::milliseconds(pending->stream.interval_ms);
-				while (client_open && is_running.load() && std::chrono::steady_clock::now() < next_run) {
+				while (client_open && serving() && std::chrono::steady_clock::now() < next_run) {
 					client_open = ws.read(message) != qws::Fail;
 				}
-				client_open = client_open && is_running.load() && send_rows();
+				client_open = client_open && serving() && send_rows();
 			}
 		}
 	} catch (std::exception &ex) {
@@ -3939,6 +3978,7 @@ static bool LostIdlePostgresConnection(const string &error) {
 
 void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
 	ScopedQuackapiRequest request_scope;
+	QuackapiHandlingScope live_request(live);
 	// Always attach CORS headers when configured (including error responses).
 	// Stamp X-Request-ID + emit structured access log on every exit path.
 	// Applied once at the end via a small RAII-ish pattern: call ApplyCors on
@@ -3964,6 +4004,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			auto run_after = std::move(after_middleware);
 			after_middleware = nullptr;
 			run_after();
+		}
+		if (live_request.Cancelled() && (res.status < 200 || res.status >= 400)) {
+			SetJson(res, 503, "{\"detail\":\"Request cancelled\"}");
 		}
 		if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() >=
 		    options.query_timeout_ms) {
@@ -4011,6 +4054,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			request_id = NextRequestId(*db);
 		}
 	}
+	live_request.Identify(request_id, req.method, req.path, req.remote_addr);
 
 	// Built-in health routes (also registered in quackapi_routes() for listing).
 	// Liveness: process accepting HTTP. Readiness: DB handle + version + uptime.
@@ -4478,6 +4522,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	if (!match.matched && stream_match.matched) {
 		route_name = stream_match.stream.name;
 		route_path = stream_match.stream.pattern;
+		live_request.Matched(route_name, route_path);
 		try {
 			bool policy_denied = false;
 			string stream_policy_error;
@@ -4504,6 +4549,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			auto con = make_shared_ptr<Connection>(*db);
 			con->context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
 			QuackapiQueryDeadline initial_deadline(*con, options.query_timeout_ms);
+			live_request.Querying(initial_deadline);
 			QuackapiSetServingBudget(*con, options.query_timeout_ms, options.max_response_bytes);
 			QuackapiSetNesting(*con, options.nesting);
 			auto prepared = con->Prepare(stream_sql);
@@ -4586,10 +4632,11 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			ApplyCorsHeaders(req, res);
 
 			res.set_header("X-Request-ID", request_id);
+			live_request.Streaming();
 			res.set_chunked_content_provider(
 			    "text/event-stream",
 			    [this, state](size_t /*offset*/, quackapi_httplib::DataSink &sink) -> bool {
-				    if (state->closed || (server && !is_running.load())) {
+				    if (state->closed || (server && !is_running.load()) || QuackapiServingScope::Cancelled()) {
 					    sink.done();
 					    return true;
 				    }
@@ -4621,6 +4668,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 							    auto step = remaining > 100 ? 100 : remaining;
 							    std::this_thread::sleep_for(std::chrono::milliseconds(step));
 							    remaining -= step;
+							    if (QuackapiServingScope::Cancelled()) {
+								    return true; // the next call ends the stream
+							    }
 							    if ((server && !is_running.load()) || !sink.is_writable()) {
 								    state->closed = true;
 								    return false;
@@ -4704,6 +4754,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	// ---- AUTH ENFORCEMENT (before prepare/execute) ----
 	route_name = match.route.name;
 	route_path = match.route.pattern;
+	live_request.Matched(route_name, route_path);
 	// Public routes (require_auth empty) pass through unchanged.
 	// REST auth uses quackapi_verify_auth; core Quack RPC keeps its own hooks.
 	auto headers = CollectHeaders(req);
@@ -4758,6 +4809,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		const auto elapsed_ms =
 		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
 		QuackapiQueryDeadline deadline(con, std::max<int64_t>(1, options.query_timeout_ms - elapsed_ms));
+		live_request.Querying(deadline);
 		// Synthetic quackapi_request calls have no socket; httplib's default
 		// callback reports closed. The real socket remains owned by httplib until
 		// this handler returns, and guard teardown synchronizes with the watchdog.

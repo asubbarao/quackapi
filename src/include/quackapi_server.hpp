@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "quackapi_live.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
@@ -264,6 +265,21 @@ private:
 	size_t count = 0;
 };
 
+//! How loaded one server is, as quackapi_servers() lists it. -1 where the platform's pool cannot tell.
+struct QuackapiServerLoad {
+	string host;
+	int port = 0;
+	string http_client;
+	string http_client_reason;
+	int64_t workers = 0;
+	int64_t busy_workers = 0;
+	int64_t open_connections = -1;
+	int64_t waiting_requests = -1;
+	int64_t rejected_connections = -1;
+	//! Open SSE streams and WebSocket sessions, each of which holds a worker.
+	int64_t streaming_sessions = 0;
+};
+
 //! Parse log_level named param / setting. Accepts silent|error|warn|info|debug
 //! (case-insensitive). Unknown → INFO.
 QuackapiLogLevel ParseQuackapiLogLevel(const string &raw);
@@ -314,6 +330,11 @@ public:
 	}
 	//! Copy the retained records oldest-first while holding only the ring lock.
 	std::vector<QuackapiRequestRecord> SnapshotRequests() const;
+	//! Requests in progress and per-route counters.
+	QuackapiLive &Live() {
+		return live;
+	}
+	QuackapiServerLoad Load();
 	//! Keep per-sink counters queryable without exposing sink ownership to the registry.
 	std::vector<QuackapiTelemetryStatus> SnapshotTelemetryStatus() const;
 	//! Flush queued telemetry without stopping the server.
@@ -361,6 +382,7 @@ private:
 	std::atomic<idx_t> websocket_sessions {0};
 	idx_t websocket_session_limit = 1;
 	unique_ptr<QuackapiRequestRing> request_ring;
+	QuackapiLive live;
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;
 };
 

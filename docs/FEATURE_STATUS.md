@@ -72,6 +72,7 @@ DROP forms exist for ROUTE, AUTH, GROUP/API GROUP, QUEUE, STREAM, ROW ACCESS POL
 | Feature | DDL / function | Versioned test | FastAPI equivalent |
 |---------|----------------|----------------|--------------------|
 | Serve / stop / inspect | `quackapi_serve` with lifecycle, health, access-log, compression, transport, client, upload, cancellation, and resource-limit options; `quackapi_wait`, `quackapi_stop`, `quackapi_servers` | `quackapi_serve_block.test`, resource-limit and HTTP tests | `uvicorn` / `app` process |
+| **Live view** | `quackapi_active_requests`, `quackapi_cancel_request`, `quackapi_route_stats`, load columns of `quackapi_servers` | `quackapi_live.test`, `test/python/test_live_requests.py` | — |
 | **CORS** | `cors_origins` arg / `SET quackapi_cors_origins` | `test/sql/quackapi_cors.test`, `test/http/cors.test.sh` | `CORSMiddleware` |
 | **static_dir** unrouted GETs | `quackapi_serve(…, static_dir := …)` | description.yml / README | `StaticFiles` (mount; prefix sugar still SPEC) |
 | **Health routes** | built-in `/health` and `/healthz` when `health_routes := true` | health and HTTP tests | liveness/readiness probes |
@@ -90,11 +91,11 @@ DROP forms exist for ROUTE, AUTH, GROUP/API GROUP, QUEUE, STREAM, ROW ACCESS POL
 ### 1.4 Registered SQL functions (live `duckdb_functions()`)
 
 ```
-quackapi_ack, quackapi_add_api_key, quackapi_auths, quackapi_dequeue, quackapi_enqueue, quackapi_selfdispatch, quackapi_graphql_routes,
+quackapi_ack, quackapi_active_requests, quackapi_add_api_key, quackapi_auths, quackapi_cancel_request, quackapi_dequeue, quackapi_enqueue, quackapi_selfdispatch, quackapi_graphql_routes,
 quackapi_graphql_tables, quackapi_groups, quackapi_http_pool,
 quackapi_middlewares, quackapi_nack, quackapi_policies,
 quackapi_post, quackapi_queues, quackapi_renew, quackapi_request,
-quackapi_routes, quackapi_serve, quackapi_servers, quackapi_stop, quackapi_streams,
+quackapi_route_stats, quackapi_routes, quackapi_serve, quackapi_servers, quackapi_stop, quackapi_streams,
 quackapi_verify_auth, quackapi_wait, quackapi_requests,
 quackapi_telemetry_status, quackapi_telemetry_flush,
 quack_from_routes, quack_from_models

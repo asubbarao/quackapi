@@ -252,7 +252,7 @@ related modules). Auto-detection on the community site will list overloads after
 | `quackapi_wait(port [, timeout_ms], host := …)` | table | TCP readiness probe → `ready`, `listen_url` |
 | `quackapi_stop([port])` | table | Stop one or all servers |
 | `quackapi_routes()` | table | Registry: name, method, pattern, status, handler, require_auth, group_name, tags, format, envelope, empty_status, timeout_sec, schedule, max_request_bytes |
-| `quackapi_servers()` | table | host, port, listen_url, http_client, http_client_reason |
+| `quackapi_servers()` | table | host, port, listen_url, http client, and the load now: busy workers, waiting requests, rejected connections |
 | `quackapi_requests([port])` | table | Bounded recent request ring |
 | `quackapi_telemetry_status([port])` / `quackapi_telemetry_flush([port])` | table | Inspect sinks / synchronously drain pending telemetry |
 | `quackapi_cors_origins` | setting | CORS allow-list (`*` or CSV); empty = off |

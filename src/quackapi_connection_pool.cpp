@@ -6,6 +6,7 @@
 #include <chrono>
 #include <stdexcept>
 
+#include <sys/ioctl.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/epoll.h>
@@ -27,10 +28,26 @@ static int64_t Ticks(std::chrono::milliseconds duration) {
 	return std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration).count();
 }
 
+size_t QuackapiConnectionTable::CountWaiting() {
+	std::lock_guard<std::mutex> guard(mutex);
+	size_t waiting = 0;
+	for (auto &entry : connections) {
+		// Idle for the pool, but with bytes in the socket. A socket in this table is still open.
+		int available = 0;
+		if (entry.second->idle_since.load(std::memory_order_acquire) >= 0 &&
+		    ioctl(entry.second->sock, FIONREAD, &available) == 0 && available > 0) {
+			waiting++;
+		}
+	}
+	return waiting;
+}
+
 QuackapiConnectionPool::QuackapiConnectionPool(size_t workers, size_t max_pending, size_t max_requests,
-                                               time_t idle_timeout_sec, ServeRequest serve_p)
+                                               time_t idle_timeout_sec, ServeRequest serve_p,
+                                               std::shared_ptr<QuackapiConnectionTable> table_p)
     : max_connections(max_pending == 0 ? 0 : workers + max_pending), max_requests(max_requests),
-      idle_timeout(Ticks(std::chrono::seconds(idle_timeout_sec))), serve(std::move(serve_p)) {
+      idle_timeout(Ticks(std::chrono::seconds(idle_timeout_sec))), serve(std::move(serve_p)),
+      table(std::move(table_p)) {
 	bool ready;
 #ifdef __linux__
 	poller = epoll_create1(EPOLL_CLOEXEC);
@@ -72,10 +89,12 @@ bool QuackapiConnectionPool::Add(std::unique_ptr<QuackapiConnection> connection)
 	auto &ref = *connection;
 	bool full;
 	{
-		std::lock_guard<std::mutex> guard(mutex);
-		full = max_connections > 0 && connections.size() >= max_connections;
-		if (!full) {
-			connections.emplace(&ref, std::move(connection));
+		std::lock_guard<std::mutex> guard(table->mutex);
+		full = max_connections > 0 && table->connections.size() >= max_connections;
+		if (full) {
+			table->rejected++;
+		} else {
+			table->connections.emplace(&ref, std::move(connection));
 		}
 	}
 	if (full) {
@@ -182,10 +201,10 @@ void QuackapiConnectionPool::Serve(QuackapiConnection &connection) {
 void QuackapiConnectionPool::Close(QuackapiConnection &connection) {
 	std::unique_ptr<QuackapiConnection> owned;
 	{
-		std::lock_guard<std::mutex> guard(mutex);
-		auto entry = connections.find(&connection);
+		std::lock_guard<std::mutex> guard(table->mutex);
+		auto entry = table->connections.find(&connection);
 		owned = std::move(entry->second);
-		connections.erase(entry);
+		table->connections.erase(entry);
 	}
 	quackapi_httplib::detail::shutdown_socket(owned->sock);
 	quackapi_httplib::detail::close_socket(owned->sock);
@@ -198,8 +217,8 @@ void QuackapiConnectionPool::ExpireIdle() {
 	                     due, now + Ticks(std::chrono::milliseconds(EXPIRY_INTERVAL_MS)), std::memory_order_relaxed)) {
 		return;
 	}
-	std::lock_guard<std::mutex> guard(mutex);
-	for (auto &entry : connections) {
+	std::lock_guard<std::mutex> guard(table->mutex);
+	for (auto &entry : table->connections) {
 		auto &connection = *entry.second;
 		auto since = connection.idle_since.load(std::memory_order_acquire);
 		// Shutting the socket down makes it readable, so a worker claims it and closes it.
@@ -232,8 +251,8 @@ void QuackapiConnectionPool::shutdown() {
 		thread.join();
 	}
 	threads.clear();
-	while (!connections.empty()) {
-		Close(*connections.begin()->first);
+	while (!table->connections.empty()) {
+		Close(*table->connections.begin()->first);
 	}
 	for (auto fd : {&wake_fd, &poller}) {
 		if (*fd >= 0) {

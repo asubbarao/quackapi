@@ -9,6 +9,7 @@
 #include <thread>
 #include <tuple>
 
+#include <functional>
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -335,7 +336,9 @@ public:
 	//! Host for the server on port, if any. Returns false if none.
 	bool GetServerHost(int port, string &host_out);
 	//! (host, port, http_client_active, http_client_reason) for each running server.
-	vector<std::tuple<string, int, string, string>> ListServers();
+	vector<QuackapiServerLoad> ListServers();
+	//! Runs `callback` on every running server while none can stop.
+	void ForEachServer(const std::function<void(QuackapiHttpServer &)> &callback);
 	//! Snapshot one server's request ring; port 0 means the only running server.
 	//! A port is required when more than one server is running.
 	vector<QuackapiRequestRecord> SnapshotRequests(int port = 0);

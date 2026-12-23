@@ -156,11 +156,77 @@ SELECT * FROM quackapi_stop();
 | | |
 |--|--|
 | **Kind** | Table function |
-| **Returns** | `host`, `port`, `listen_url`, `http_client` (`curl` or `httplib`), `http_client_reason` |
+| **Returns** | `host`, `port`, `listen_url`, `http_client` (`curl` or `httplib`), `http_client_reason`, `worker_threads`, `busy_workers`, `open_connections`, `waiting_requests`, `rejected_connections`, `streaming_sessions` |
+
+One row per server, with its load at this moment:
+
+| Column | Meaning |
+|--|--|
+| `busy_workers` | Workers serving a request now, of `worker_threads`. An open SSE stream or WebSocket holds one |
+| `waiting_requests` | Connections with a request that no worker has started reading. Above 0 for long means that the server needs more workers or faster handlers |
+| `open_connections` | Connections open now, idle ones included |
+| `rejected_connections` | Connections closed since the server started because `worker_threads + max_pending_requests` were open |
+| `streaming_sessions` | SSE streams and WebSockets open now |
+
+`open_connections`, `waiting_requests` and `rejected_connections` are NULL on Windows, where a connection holds its worker.
 
 ```sql
-SELECT * FROM quackapi_servers();
+SELECT port, busy_workers, worker_threads, waiting_requests FROM quackapi_servers();
 ```
+
+---
+
+### `quackapi_active_requests()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `port`, `request_id`, `method`, `path`, `route_name`, `route_path`, `client_ip`, `stage`, `age_ms`, `stage_ms`, `sql`, `cancelled` |
+
+One row per request that a server is working on now. `stage` is `reading` (the request is arriving), `handling`
+(routing, authentication and checks), `query` (the handler's SQL), `writing` (the answer is leaving) or `streaming` (an
+SSE stream or WebSocket). `age_ms` counts from the start of the request and `stage_ms` from the start of its stage. `sql`
+is the handler as `quackapi_routes()` shows it, without parameter values, and `path` has no query string.
+
+```sql
+FROM quackapi_active_requests() WHERE age_ms > 1000 ORDER BY age_ms DESC;
+```
+
+### `quackapi_cancel_request(request_id)`
+
+| | |
+|--|--|
+| **Kind** | Scalar function |
+| **Returns** | `BOOLEAN`: `true` if a request with this ID was running its query or streaming, `false` if not |
+
+Interrupts the request's SQL. The client gets `503 {"detail":"Request cancelled"}`; a stream or WebSocket ends
+once the query it is running, if any, has finished. A request
+that sent its own `X-Request-ID` keeps it, so two requests can share an ID, and both are cancelled.
+
+```sql
+SELECT quackapi_cancel_request(request_id) FROM quackapi_active_requests() WHERE route_name = 'report' AND age_ms > 10000;
+```
+
+### `quackapi_route_stats()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `port`, `route_name`, `route_path`, `window_sec`, `requests`, `requests_per_sec`, `client_errors`, `server_errors`, `error_rate`, `p50_ms`, `p90_ms`, `p99_ms`, `max_ms`, `requests_total`, `client_errors_total`, `server_errors_total` |
+
+One row per route that has been called since its server started; requests that matched no route have a NULL name. The
+`_total` columns count from the start, the others cover the last minute (`window_sec` is at most 65, and shorter just after
+the start). `client_errors` are 4xx and `server_errors` 5xx; `error_rate` is the share of 5xx. Percentiles are within about
+5%, and NULL for a route without a request in the window. They are counters, so a busy server cannot push requests out of
+them as it does with `quackapi_requests()`, and they do not depend on the access log.
+
+```sql
+FROM quackapi_route_stats() ORDER BY p99_ms DESC;
+```
+
+**Asking a full server.** These functions run in the server's own process. When every worker is busy, a route that calls
+them has to wait too, but SQL in the shell that started the server answers at once. They show other clients' paths, IP
+addresses and SQL, and can stop their requests: put `REQUIRE <scheme>` on any route that calls them.
 
 ---
 

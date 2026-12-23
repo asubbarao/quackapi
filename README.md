@@ -368,7 +368,7 @@ the “PDF service” is a function call in the same address space — not an RP
 | `quackapi_stop` | `([port])` — omit port to stop all | `status` |
 | `quackapi_telemetry_flush` | `([port])` — drain pending sink rows without stopping | `status` |
 | `quackapi_routes` | `()` | `name, method, pattern, status, handler, require_auth, group_name, tags, format, envelope, empty_status, timeout_sec, schedule, max_request_bytes` |
-| `quackapi_servers` | `()` | `host, port, listen_url, http_client, http_client_reason` |
+| `quackapi_servers` | `()` | `host, port, listen_url, http_client, http_client_reason, worker_threads, busy_workers, open_connections, waiting_requests, rejected_connections, streaming_sessions` |
 | Setting | `SET quackapi_cors_origins = '*' \| 'https://a,https://b'` | empty = CORS off |
 | Setting | `SET quackapi_memory_limit = '4GB' \| '512MB' \| …` | empty = leave DuckDB `memory_limit` alone |
 | Setting | `SET quackapi_log_level = 'silent' \| 'error' \| 'warn' \| 'info' \| 'debug'` | default `info` |

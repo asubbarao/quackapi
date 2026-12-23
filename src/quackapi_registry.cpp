@@ -481,17 +481,20 @@ bool QuackapiState::GetServerHost(int port, string &host_out) {
 	return false;
 }
 
-vector<std::tuple<string, int, string, string>> QuackapiState::ListServers() {
+vector<QuackapiServerLoad> QuackapiState::ListServers() {
 	std::lock_guard<std::mutex> lock(servers_mutex);
-	vector<std::tuple<string, int, string, string>> result;
-	result.reserve(servers.size());
+	vector<QuackapiServerLoad> result;
 	for (auto &kv : servers) {
-		const auto &opts = kv.second->Options();
-		string client = opts.http_client_active.empty() ? string("httplib") : opts.http_client_active;
-		string reason = opts.http_client_reason;
-		result.emplace_back(kv.second->Host(), kv.second->Port(), std::move(client), std::move(reason));
+		result.push_back(kv.second->Load());
 	}
 	return result;
+}
+
+void QuackapiState::ForEachServer(const std::function<void(QuackapiHttpServer &)> &callback) {
+	std::lock_guard<std::mutex> lock(servers_mutex);
+	for (auto &kv : servers) {
+		callback(*kv.second);
+	}
 }
 
 vector<QuackapiRequestRecord> QuackapiState::SnapshotRequests(int port) {

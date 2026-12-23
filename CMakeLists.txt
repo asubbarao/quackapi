@@ -43,6 +43,8 @@ set(EXTENSION_SOURCES
     src/quackapi_auth.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_limits.cpp
+    src/quackapi_live.cpp
+    src/quackapi_live_functions.cpp
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
     src/quackapi_openapi.cpp

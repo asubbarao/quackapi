@@ -135,6 +135,9 @@ jobs:
       - name: Run keep-alive connection regression
         run: python3 test/python/test_keep_alive.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify running requests, cancellation and server load
+        run: python3 test/python/test_live_requests.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify a port in use is reported
         run: python3 test/python/test_port_in_use.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
