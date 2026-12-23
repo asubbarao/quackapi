@@ -88,9 +88,16 @@ CREATE ROUTE chrome_exhaust POST '/chrome/exhaust'
 ```sql
 CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER '<header-name>' ) ];
 
+-- tokens signed with a shared secret
 CREATE [OR REPLACE] AUTH <name> AS JWT (
-  SECRET '<secret>'
-  [, ALGORITHM HS256]
+  SECRET '<secret>' [, ALGORITHM HS256]
+  [, ISSUER '<iss>'] [, AUDIENCE '<aud>'] [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>]
+);
+
+-- tokens signed by an identity provider
+CREATE [OR REPLACE] AUTH <name> AS JWT (
+  JWKS '<https address>', ALGORITHM RS256 | ES256, ISSUER '<iss>', AUDIENCE '<aud>'
+  [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>] [, REFRESH <seconds>]
 );
 
 DROP AUTH <name>;
@@ -99,7 +106,18 @@ DROP AUTH <name>;
 | Kind | Default header | Notes |
 |------|----------------|-------|
 | `API_KEY` | `X-API-Key` | Keys added via `quackapi_add_api_key` (SHA-256 stored) |
-| `JWT` | `Authorization` (Bearer) | **HS256 only** |
+| `JWT` with `SECRET` | `Authorization` (Bearer) | HS256. `quackapi_sign_token` signs for it |
+| `JWT` with `JWKS` | `Authorization` (Bearer) | RS256 or ES256, one per scheme. Keys are fetched from the address and cached |
+
+| JWT option | Meaning |
+|---|---|
+| `ISSUER`, `AUDIENCE` | `iss` must equal the first, `aud` must be or contain the second. Required with `JWKS` |
+| `AUDIENCE_CLAIM` | Check this claim in place of `aud` (Cognito access tokens: `client_id`) |
+| `COOKIE` | Read the token from this cookie when there is no bearer token. Writes and WebSockets then need a known `Origin` |
+| `LEEWAY` | Clock difference allowed on `exp` and `nbf`, 0 to 300 seconds, default 0 |
+| `REFRESH` | Fetch the keys again after this many seconds, 1 to 86400, default 600 |
+
+See the [auth guide](../guide/auth.md).
 
 **Example:**
 
@@ -267,6 +285,7 @@ CREATE QUEUE emails WITH (max_attempts=5, visibility_timeout='30s');
 
 ```sql
 CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
+  [REQUIRE <auth>] [GROUP <group> | IN GROUP <group>]
   [WITH (interval='1s'|2|'250ms')]
   AS <select>;
 
@@ -278,6 +297,8 @@ DROP STREAM <name>;
 | Method | **GET** (Server-Sent Events) or **WS** (WebSocket; `WEBSOCKET` is an alias). `WSS` is rejected: TLS is the client's scheme, not a different stream |
 | Path | Must start with `/` |
 | interval | Polling period for long-lived streams |
+| REQUIRE | Auth scheme checked before the stream opens; without it (or a group's) the stream is public |
+| GROUP | Join the group's prefix, auth and middleware |
 | `$message` (WS) | A WS SELECT that uses it runs once per client message; without it the rows are pushed |
 
 **Example:**
@@ -356,7 +377,7 @@ DROP MIDDLEWARE <name>;
 ```
 
 `BEFORE` runs after route matching and authentication and before an ordinary
-route handler. `AFTER` runs after the handler. Middleware returns an `allow`
+route handler or a stream. `AFTER` runs after the handler, or when the stream ends. Middleware returns an `allow`
 boolean plus optional `status`, `body`, `header_name`, and `header_value`
 control columns. See [SQL middleware](../MIDDLEWARE.md) for limits and the
 execution paths that are intentionally separate.

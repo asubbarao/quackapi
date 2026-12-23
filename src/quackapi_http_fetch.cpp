@@ -711,6 +711,65 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Get(DatabaseInstance &db, const strin
 	});
 }
 
+QuackapiHttpFetchResult QuackapiHttpFetch::GetTrusted(DatabaseInstance &db, const string &url, int64_t timeout_ms,
+                                                      idx_t max_bytes) {
+	QuackapiHttpFetchResult out;
+	string fetch_url;
+	if (!NormalizeFetchURL(url, "quackapi", fetch_url, out.request_error)) {
+		return out;
+	}
+	if (!IsSupportedScheme(fetch_url)) {
+		out.request_error = "the address must use http:// or https://";
+		return out;
+	}
+	const char *too_large = "the response is too large";
+	if (IsPlainHTTP(fetch_url)) {
+		string origin, path, body;
+		SplitURL(fetch_url, origin, path);
+		auto client = DialPlain(origin);
+		client->set_follow_location(false);
+		client->set_keep_alive(false);
+		client->set_max_timeout(static_cast<time_t>(timeout_ms));
+		client->set_connection_timeout(static_cast<time_t>(timeout_ms / 1000), (timeout_ms % 1000) * 1000);
+		auto response = client->Get(path, [&](const char *data, size_t size) {
+			body.append(data, size);
+			return body.size() <= max_bytes;
+		});
+		if (body.size() > max_bytes) {
+			out.request_error = too_large;
+			return out;
+		}
+		out = FromHttplibResult(response);
+		out.body = std::move(body);
+		return out;
+	}
+
+	auto &http_util = HTTPUtil::Get(db);
+	if (http_util.GetName() == "Built-In") {
+		out.request_error = "https needs an HTTP client with TLS: LOAD httpfs or curl_httpfs";
+		return out;
+	}
+	auto params = http_util.InitializeParameters(db, fetch_url);
+	params->timeout = timeout_ms / 1000;
+	params->timeout_usec = (timeout_ms % 1000) * 1000;
+	params->retries = 0;
+	params->keep_alive = false;
+	params->follow_location = false;
+	// httpfs checks certificates only when asked to; never inherit that setting here.
+	params->override_verify_ssl = true;
+	params->verify_ssl = true;
+	HTTPHeaders headers(db);
+	GetRequestInfo request(fetch_url, headers, *params, nullptr, nullptr);
+	request.try_request = true;
+	unique_ptr<HTTPClient> client;
+	out = FromResponse(http_util.Request(request, client));
+	if (out.body.size() > max_bytes) {
+		out.body.clear();
+		out.request_error = too_large;
+	}
+	return out;
+}
+
 vector<QuackapiHttpPoolStats> QuackapiHttpFetch::PoolStats() {
 	vector<QuackapiHttpPoolStats> out;
 	auto &pool = ConnectionPool::Get();

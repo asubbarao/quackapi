@@ -65,12 +65,6 @@ SELECT $claims_sub AS sub, $claims_role AS role;
 Clients send `Authorization: Bearer <token>`. Verified claims bind as `$claims_*`
 (missing claim → SQL `NULL`).
 
-**Why not community `crypto`?** That extension is hash/HMAC *primitives*
-(`crypto_hash`, `crypto_hmac`) — not a JWT implementation. quackapi needs
-compact-token parse, `alg` allowlist (reject `none` / non-HS256), `exp`/`nbf`,
-and a claims map for `$claims_*`. Verify uses DuckDB-bundled **mbedtls** (same
-as httpfs/parquet) so `INSTALL quackapi` does not require `INSTALL crypto`.
-
 ```sh
 # Missing / bad token → 401
 curl http://127.0.0.1:8000/jwt
@@ -96,7 +90,96 @@ sig = b64url(hmac.new(secret, f"{header}.{payload}".encode(), hashlib.sha256).di
 print(f"{header}.{payload}.{sig}")
 ```
 
-Only **`ALGORITHM HS256`** is supported. RS256 / OIDC discovery are not built yet.
+Use a random secret of at least 32 bytes: anyone who guesses it can sign tokens. To sign tokens in SQL instead,
+see [Your own sessions](#your-own-sessions).
+
+`ISSUER '<iss>'` and `AUDIENCE '<aud>'` are optional here. When given, a token must carry them.
+
+---
+
+## Tokens from an identity provider
+
+Auth0, Okta, Google, Amazon Cognito and others sign tokens with a private key and publish the public one at a JWKS
+address. Name that address and quackapi fetches the keys and checks each token itself:
+
+```sql
+CREATE AUTH login AS JWT (
+  JWKS 'https://your-tenant.auth0.com/.well-known/jwks.json',
+  ALGORITHM RS256,
+  ISSUER 'https://your-tenant.auth0.com/',
+  AUDIENCE 'https://orders.example'
+);
+
+CREATE ROUTE me GET '/me' REQUIRE login AS SELECT $claims_sub AS user;
+```
+
+| Provider | `ISSUER` | `JWKS` | `AUDIENCE` |
+|---|---|---|---|
+| Auth0 | `https://<tenant>.auth0.com/` (with the final slash) | `https://<tenant>.auth0.com/.well-known/jwks.json` | your API's identifier |
+| Okta | `https://<org>.okta.com/oauth2/default` | `<issuer>/v1/keys` | the authorization server's audience |
+| Google ID tokens | `https://accounts.google.com` | `https://www.googleapis.com/oauth2/v3/certs` | your client ID |
+| Amazon Cognito | `https://cognito-idp.<region>.amazonaws.com/<pool>` | `<issuer>/.well-known/jwks.json` | your app client ID; access tokens also need `AUDIENCE_CLAIM 'client_id'` |
+
+For any other provider, `<issuer>/.well-known/openid-configuration` lists the exact `issuer` and `jwks_uri`.
+
+What is checked, all of it on every request except the signature of a token already seen:
+
+- The signature, with the key the token names (`kid`), and only with the scheme's `ALGORITHM`: `RS256` or `ES256`.
+  A token cannot choose its algorithm, and keys or key addresses inside a token are ignored.
+- `iss` equals `ISSUER`, and `aud` is or contains `AUDIENCE`. Both are required, because a provider's keys also sign
+  tokens for other applications.
+- `exp` is present and in the future, and `nbf` has passed. `LEEWAY <seconds>` (0 to 300, default 0) allows for clocks
+  that differ.
+
+How keys are fetched:
+
+- Only from the address in `CREATE AUTH`, which must be `https://` (`http://` works for localhost, for tests). The
+  certificate is always checked, whatever httpfs is set to, and redirects are not followed.
+- `https://` needs an HTTP client with TLS. `quackapi_serve` loads `curl_httpfs` when it can; otherwise `LOAD httpfs`.
+- On the first token, then every `REFRESH <seconds>` (default 600). A token with an unknown `kid` causes one extra
+  fetch, at most every 10 seconds, so a new key works at once and made-up ones cannot flood the provider.
+- If the address stops answering, fetched keys stay in use for six refresh periods. After that, or when no key was
+  ever fetched, every request gets **503** until it answers again. Nobody is let in unchecked.
+
+A refused client sees only `Invalid authentication credentials`. To see why, ask from SQL:
+
+```sql
+SELECT (quackapi_verify_auth('login', '<token>')).reason;
+-- the audience (aud) does not include https://orders.example
+
+SELECT name, keys_loaded, keys_error FROM quackapi_auths();
+```
+
+---
+
+## Your own sessions
+
+`quackapi_sign_token(scheme, claims, expires_in_seconds)` signs a token with a scheme's secret, so a login route
+never has to spell the secret out. With `COOKIE '<name>'` the scheme also reads its token from a cookie, which is how
+a browser signs in to pages, [event streams and WebSockets](stream.md): those cannot send an `Authorization` header.
+
+This route takes a token from the identity provider above and starts a one-hour session:
+
+```sql
+CREATE AUTH session AS JWT ( SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session' );
+
+CREATE ROUTE sign_in POST '/session' REQUIRE login AS
+SELECT true AS ok,
+       '__Host-session=' || quackapi_sign_token('session', {'sub': $claims_sub}::JSON, 3600)
+       || '; Path=/; Secure; HttpOnly; SameSite=Lax' AS set_cookie;
+
+CREATE ROUTE my_orders GET '/orders' REQUIRE session AS
+SELECT $claims_sub AS user;
+```
+
+- `claims` is a JSON object. The function adds `iat` and `exp`, and the scheme's `ISSUER` and `AUDIENCE`.
+- A signed token cannot be taken back before it expires, so keep the time short.
+- A bearer token in the request wins over the cookie, and a wrong one is not rescued by it.
+- Browsers send cookies with requests that other sites' pages make. So with a cookie, every method except GET, HEAD
+  and OPTIONS, and every WebSocket, also needs an `Origin` header that is this server or is listed by name in
+  `cors_origins` (`*` does not count). Otherwise the answer is **403**. Do not change data in a GET route.
+- Behind a proxy, pass the original `Host` on, or list the public address in `cors_origins`.
+- Anyone who can run SQL in this database can sign tokens. Do not offer a route that runs a client's SQL next to it.
 
 ---
 
@@ -157,6 +240,7 @@ SELECT * FROM quackapi_add_api_key('site', 'raw-key', 'alice');
 SELECT (quackapi_verify_auth('site', 'k-secret')).ok;      -- true
 SELECT (quackapi_verify_auth('site', 'k-secret')).status;  -- 200
 SELECT (quackapi_verify_auth('site', 'wrong')).ok;         -- false
+SELECT (quackapi_verify_auth('jwt_auth', 'x')).reason;     -- the token is not header.payload.signature
 ```
 
 ---

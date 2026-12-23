@@ -262,7 +262,7 @@ related modules). Auto-detection on the community site will list overloads after
 
 | Name | Kind | Purpose |
 |------|------|---------|
-| `CREATE` / `DROP AUTH` | DDL | API_KEY or JWT HS256 schemes |
+| `CREATE` / `DROP AUTH` | DDL | API_KEY, or JWT with a secret (HS256) or a provider's keys (RS256, ES256) |
 | `quackapi_add_api_key(auth, key, subject)` | table | Store SHA-256 hash of key |
 | `quackapi_auths()` | table | name, kind, header (no secrets) |
 | `quackapi_verify_auth(scheme, auth_string)` | scalar | Policy engine probe |
@@ -363,9 +363,9 @@ result alone does not update the hosted package.
 4. **Body size** — 8 MiB default. Server `max_request_bytes` is the hard ceiling
    (maximum 1 GiB); route `WITH (max_request_bytes = …)` opts into a larger upload
    within it. Raising only the server ceiling leaves routes at 8 MiB.
-5. **JWT** — HS256 only.
+5. **JWT** — checks tokens; the browser redirect to a provider's login page is not built in.
 6. **Table API** — read-only GET scaffold.
-7. **WebSockets are streams only** (`CREATE STREAM … WS`), without `REQUIRE` auth or middleware.
+7. **WebSockets are streams only** (`CREATE STREAM … WS`). `REQUIRE`, `GROUP` and middleware work on them.
 8. **Cancellation** — `cancel_on_disconnect := true` interrupts route SQL and
    blocked plain-HTTP POSTs. HTTPS abort support is backend-limited. Upstream
    jobs need their own cancellation APIs; POST does not relay token streams.

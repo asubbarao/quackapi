@@ -455,7 +455,8 @@ limit semantics.
 
 ```sql
 CREATE [OR REPLACE] AUTH <name> AS API_KEY [( HEADER 'X-Custom-Key' )];
-CREATE [OR REPLACE] AUTH <name> AS JWT ( SECRET '…' [, ALGORITHM HS256] );
+CREATE [OR REPLACE] AUTH <name> AS JWT ( SECRET '…' [, COOKIE 'session'] );
+CREATE [OR REPLACE] AUTH <name> AS JWT ( JWKS 'https://…', ALGORITHM RS256, ISSUER '…', AUDIENCE '…' );
 DROP AUTH <name>;
 
 SELECT * FROM quackapi_add_api_key('site', 'raw-key', 'alice');  -- stores SHA-256 only
@@ -852,9 +853,11 @@ C++17 by the repository CMake configuration.
   the database keeps DuckDB's default (80% of RAM) unless you pass
   `memory_limit := '…'`, `SET quackapi_memory_limit`, or `SET memory_limit`.
 - **WebSockets are streams, not routes:** `CREATE STREAM … WS` pushes rows or
-  answers each client message; there is no `REQUIRE` auth or middleware on them yet.
+  answers each client message. `REQUIRE`, `GROUP` and middleware work on them as on routes.
 - **`CREATE API FOR TABLE`** scaffolds **GET list + GET by key** only.
-- **JWT:** HS256 only (`ALGORITHM HS256`); no RS256 / OIDC discovery yet.
+- **JWT:** HS256 with a shared secret, or RS256 / ES256 with an identity provider's
+  keys (Auth0, Okta, Google, Cognito). The browser redirect to the provider's login
+  page is yours to build; see [docs/guide/auth.md](docs/guide/auth.md).
 - **Not a general multi-tenant SaaS framework:** policies are claims-keyed
   helpers, not a full RBAC product.
 

@@ -29,7 +29,7 @@
 | # | CREATE noun | Implementation | Inspect / apply | Versioned tests | FastAPI equivalent |
 |---|-------------|----------------|-----------------|-----------------|--------------------|
 | 1 | **`CREATE [OR REPLACE] ROUTE`** | `src/quackapi_ddl.cpp` | `quackapi_routes()` | `test/sql/quackapi_routes.test`, `test/http/{routing,validation,body,body_schema,form,multipart,headers,cookies,redirect,trailing_slash}.test.sh` | `@app.get/post/…`, path/query/header/cookie/body params, status codes |
-| 2 | **`CREATE [OR REPLACE] AUTH`** | `src/quackapi_auth.cpp` | `quackapi_auths()`, `quackapi_add_api_key()`, `quackapi_verify_auth()` | `test/sql/quackapi_auth.test`, `test/http/auth.test.sh` | `APIKeyHeader` / `HTTPBearer` + `Depends` |
+| 2 | **`CREATE [OR REPLACE] AUTH`** | `src/quackapi_auth.cpp` | `quackapi_auths()`, `quackapi_add_api_key()`, `quackapi_verify_auth()`, `quackapi_sign_token()` | `test/sql/quackapi_auth.test`, `test/sql/quackapi_jwt_provider.test`, `test/python/test_identity_provider.py`, `test/http/auth.test.sh` | `APIKeyHeader` / `HTTPBearer` + `Depends` |
 | 3 | **`CREATE [OR REPLACE] [API] GROUP`** | `src/quackapi_ddl.cpp` | `quackapi_groups()` | `test/sql/quackapi_group.test`, `test/http/group.test.sh` | `APIRouter(prefix=…, tags=…, dependencies=…)` |
 | 4 | **`CREATE [OR REPLACE] API FOR TABLE`** | `src/quackapi_table_api.cpp` | expands to routes → `quackapi_routes()` | `test/sql/quackapi_table_api.test` | FastAPI + SQLAlchemy list/get scaffold |
 | 5 | **`CREATE [OR REPLACE] QUEUE`** | `src/quackapi_queue.cpp` | `quackapi_queues()`, `quackapi_enqueue/dequeue/ack/nack`, table `quackapi_jobs` | `test/sql/quackapi_queue.test`, `test/http/queue.test.sh` | BackgroundTasks / Celery-shaped durable jobs (DB-native) |
@@ -179,7 +179,7 @@ These are **not** counted against the 100% harness score; they are product/roadm
 
 | Gap | Notes | Cite |
 |-----|-------|------|
-| **OIDC / OAuth2 SSO** browser code flow | JWT/API_KEY only; compose `quack_oauth` / `jwt` for resource-server patterns | `/tmp/quackapi_spec_oidc/SPEC.md` |
+| **OIDC / OAuth2 SSO** browser code flow | Tokens from a provider are checked (RS256 / ES256 with JWKS, `test/python/test_identity_provider.py`); the redirect to its login page is not built | `/tmp/quackapi_spec_oidc/SPEC.md` |
 | **Signed cookie sessions + CSRF** | not built | `/tmp/quackapi_spec_sessions/SPEC.md` |
 | **Middleware BEFORE/AFTER SQL** | **shipped** — `CREATE MIDDLEWARE` around ordinary routes and `quackapi_request` | `docs/MIDDLEWARE.md`, middleware tests |
 | **Response gzip/zstd** | **shipped** — Accept-Encoding negotiate; `compression` serve knobs | `quackapi_server.cpp` MaybeCompress |

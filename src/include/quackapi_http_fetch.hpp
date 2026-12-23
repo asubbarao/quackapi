@@ -71,6 +71,11 @@ struct QuackapiHttpFetch {
 	static QuackapiHttpFetchResult Get(DatabaseInstance &db, const string &url,
 	                                   const unordered_map<string, string> &extra_headers = {});
 
+	//! GET an address whose answer decides who gets in: the certificate is always checked, redirects are not
+	//! followed, and the whole call and the body have a limit. Uses no pooled connection.
+	static QuackapiHttpFetchResult GetTrusted(DatabaseInstance &db, const string &url, int64_t timeout_ms,
+	                                          idx_t max_bytes);
+
 	//! Per-host pool counters, for tests and quackapi_http_pool().
 	static vector<QuackapiHttpPoolStats> PoolStats();
 	//! Drop every idle connection (test isolation; not needed in production).

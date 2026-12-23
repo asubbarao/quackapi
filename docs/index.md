@@ -82,7 +82,7 @@ That is the whole product idea:
 | HTTP methods | `GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `HEAD` | 405 + `Allow`, auto-HEAD for GET |
 | Path / query params | `$name::TYPE` or `PARAM name TYPE …` | 422 validation |
 | JSON / form / multipart bodies | same `$name` namespace | body binder |
-| Auth | `CREATE AUTH` + `REQUIRE` | API key + JWT HS256 |
+| Auth | `CREATE AUTH` + `REQUIRE` | API key; JWT HS256, or RS256 / ES256 from an identity provider |
 | Instant list/get CRUD | `CREATE API FOR TABLE` | expands to two GET routes |
 | Versioned prefix + shared auth | `CREATE GROUP` | APIRouter-style |
 | Background jobs | `CREATE QUEUE` + enqueue/dequeue/ack | durable `quackapi_jobs` table |
@@ -231,7 +231,7 @@ amd64. wasm, Windows MinGW/rtools, and Windows arm64 are excluded.
 ## Honest limits (so you plan correctly)
 
 - **Single-writer DuckDB** — fine for many concurrent readers and light writes; not a pooled OLTP app tier.
-- **JWT** — HS256 only today (no RS256 / OIDC browser flow yet).
+- **JWT** — checks tokens (HS256, RS256, ES256); it does not run the browser redirect to a provider's login page.
 - **`CREATE API FOR TABLE`** — read routes only (list + get by key).
 - **WebSocket** — a stream, not a route: [`CREATE STREAM … WS`](guide/stream.md#websocket).
 - **Response gzip / zstd** — [compression guide](guide/compression.md).
