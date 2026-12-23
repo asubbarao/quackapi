@@ -21,6 +21,8 @@ Each row names the test that proves it. Test names without a folder are in `test
 | CSV and NDJSON of any size, sent while the query runs | [Response formats](guide/response-formats.md) | `test/python/test_stream_rows.py` |
 | Password hashing | [Auth](guide/auth.md#passwords) | `quackapi_passwords.test` |
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
+| API keys that expire, with scopes, quotas and usage; rotating and revoking them | [API keys](guide/api-keys.md) | `quackapi_api_keys.test`, `test/python/test_api_keys.py` |
+| Scopes for keys and tokens on routes, groups, streams, GraphQL and table APIs | [API keys](guide/api-keys.md#scopes) | `quackapi_api_keys.test` |
 | Tokens from Auth0, Okta, Google, Cognito and similar (RS256, ES256), with issuer and audience checks | [Auth](guide/auth.md#tokens-from-an-identity-provider) | `test/python/test_identity_provider.py`, `quackapi_jwt_provider.test` |
 | Browser sign-in through those providers (OpenID Connect) | [Auth](guide/auth.md#signing-in-from-a-browser) | `test/python/test_browser_login.py`, `quackapi_login.test` |
 | Browser sessions in a cookie, with an `Origin` check on writes | [Auth](guide/auth.md#your-own-sessions) | `test/python/test_identity_provider.py` |

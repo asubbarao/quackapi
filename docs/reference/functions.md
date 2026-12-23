@@ -244,7 +244,7 @@ addresses and SQL, and can stop their requests: put `REQUIRE <scheme>` on any ro
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes` |
+| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes`, `require_scope` |
 
 ```sql
 SELECT name, method, pattern FROM quackapi_routes();
@@ -271,7 +271,7 @@ SELECT name, kind, header FROM quackapi_auths();
 
 | | |
 |--|--|
-| **Returns** | `name`, `prefix`, `require_auth`, `tags`, `members` |
+| **Returns** | `name`, `prefix`, `require_auth`, `tags`, `members`, `require_scope` |
 
 ```sql
 SELECT name, prefix, members FROM quackapi_groups();
@@ -295,7 +295,7 @@ SELECT name, depth, in_flight, dead FROM quackapi_queues();
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `transport`, `interval_ms`, `handler`, `require_auth`, `group_name` |
+| **Returns** | `name`, `method`, `pattern`, `transport`, `interval_ms`, `handler`, `require_auth`, `group_name`, `require_scope` |
 
 ```sql
 SELECT name, pattern, transport, interval_ms FROM quackapi_streams();
@@ -327,7 +327,7 @@ Guide: [Keep your API after a restart](../guide/after-a-restart.md).
 | **Args** | `include_secrets BOOLEAN` (default: the file's earlier choice, else `false`) also writes JWT secrets, as plain text; `replace BOOLEAN` (default `false`) overwrites saved definitions that this session has not restored |
 | **Returns** | `status VARCHAR` |
 
-Writes every definition to the database file. Later `CREATE`, `DROP` and `quackapi_add_api_key` calls update it.
+Writes every definition to the database file. Later `CREATE`, `DROP` and changes to API keys update it.
 
 ### `quackapi_restore()`
 
@@ -360,21 +360,72 @@ Removes the saved definitions from the file. Those in use stay until the databas
 
 ## Auth helpers
 
-### `quackapi_add_api_key(auth_name, raw_key, subject)`
+### `quackapi_create_api_key(auth_name, subject, …)`
 
 | | |
 |--|--|
 | **Kind** | Table function |
-| **Args** | three `VARCHAR` |
-| **Returns** | `subject VARCHAR` |
-| **Side effect** | Stores **SHA-256** of `raw_key` under the API_KEY scheme |
+| **Args** | two `VARCHAR`, then by name: `name VARCHAR`, `scopes VARCHAR[]`, `expires_in INTERVAL` or `expires_at TIMESTAMPTZ`, `quota BIGINT` with `quota_per VARCHAR` (`'day'` or `'month'`, UTC) |
+| **Returns** | `key_id`, `api_key` (shown only now), `subject`, `scopes`, `expires_at` |
+| **Side effect** | Stores the **SHA-256** of the new key under the API_KEY scheme |
 
 ```sql
-SELECT * FROM quackapi_add_api_key('site', 'k-secret', 'alice');
+SELECT api_key FROM quackapi_create_api_key('site', 'alice', scopes := ['orders:read'], expires_in := INTERVAL 90 DAY);
+```
+
+Arguments can be columns of another table or request parameters. See [API keys](../guide/api-keys.md).
+
+### `quackapi_rotate_api_key(key_id, …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | `VARCHAR`, then by name: `grace INTERVAL` (how long the old key keeps working; default none), `expires_in` or `expires_at` for the new key |
+| **Returns** | as `quackapi_create_api_key`, for the new key |
+
+The new key has the old one's subject, scopes, quota and lifetime. Errors if the key is unknown, no longer works, or
+was already rotated.
+
+### `quackapi_revoke_api_key(key_id)`
+
+| | |
+|--|--|
+| **Kind** | Scalar → `BOOLEAN` |
+| **Returns** | `true`; `false` if there is no such key or it was revoked before |
+
+The key stops at once and cannot be added again. Streams that it opened are closed.
+
+### `quackapi_add_api_key(auth_name, raw_key, subject, …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | three `VARCHAR`, then the same named arguments as `quackapi_create_api_key` |
+| **Returns** | `subject VARCHAR` |
+| **Side effect** | Stores the **SHA-256** of `raw_key`. A key that exists gets these settings |
+
+```sql
+FROM quackapi_add_api_key('site', 'a-long-random-key', 'alice');
 -- alice
 ```
 
-Errors if scheme missing or not `API_KEY`.
+For keys that clients already have. Errors if the scheme is missing or not `API_KEY`, or the key was revoked.
+
+### `quackapi_api_keys()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `key_id`, `auth_name`, `subject`, `name`, `scopes`, `status` (`active`, `expired` or `revoked`), `created_at`, `expires_at`, `revoked_at`, `rotated_from`, `quota`, `quota_per`, `quota_used`, `quota_resets_at`, `requests`, `last_used_at`. Never the key or its hash |
+
+### `quackapi_api_key_usage()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `key_id`, `route`, `day` (UTC), `requests`, `refused` (missing scope or quota used up), `last_used_at` |
+
+One row per key, route and day, for 92 days.
 
 ---
 

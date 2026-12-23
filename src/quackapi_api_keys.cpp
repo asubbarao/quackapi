@@ -642,10 +642,27 @@ KeyOptions ReadOptions(const string &function, const vector<string> &names, cons
 	return result;
 }
 
+struct KeyFunctionLocalState : public LocalTableFunctionState {
+	bool answered = false;
+};
+
+unique_ptr<LocalTableFunctionState> KeyFunctionInitLocal(ExecutionContext &, TableFunctionInitInput &,
+                                                         GlobalTableFunctionState *) {
+	return make_uniq<KeyFunctionLocalState>();
+}
+
+//! Called with the same arguments until it returns no rows: with constant arguments DuckDB looks at nothing else.
 OperatorResultType KeyFunctionExec(ExecutionContext &context, TableFunctionInput &input, DataChunk &arguments,
                                    DataChunk &output) {
 	auto &bind_data = input.bind_data->Cast<KeyFunctionBindData>();
 	auto &info = *bind_data.info;
+	auto &local = input.local_state->Cast<KeyFunctionLocalState>();
+	if (local.answered) {
+		local.answered = false;
+		output.SetChildCardinality(0);
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
+	local.answered = true;
 	const auto count = arguments.size();
 	for (idx_t row = 0; row < count; row++) {
 		vector<string> positional;
@@ -668,7 +685,7 @@ OperatorResultType KeyFunctionExec(ExecutionContext &context, TableFunctionInput
 	}
 	output.SetChildCardinality(count);
 	QuackapiKeepSaved(context.client);
-	return OperatorResultType::NEED_MORE_INPUT;
+	return OperatorResultType::HAVE_MORE_OUTPUT;
 }
 
 TableFunction KeyFunction(const char *name, shared_ptr<KeyFunctionInfo> info) {
@@ -677,7 +694,7 @@ TableFunction KeyFunction(const char *name, shared_ptr<KeyFunctionInfo> info) {
 		signature.AddParameter(Identifier(argument), LogicalType(LogicalType::VARCHAR));
 	}
 	signature.AddParameter("options", LogicalType(LogicalType::ANY), {}, FunctionParameterKind::VAR_POSITIONAL);
-	TableFunction function(name, std::move(signature), nullptr, KeyFunctionBind);
+	TableFunction function(name, std::move(signature), nullptr, KeyFunctionBind, nullptr, KeyFunctionInitLocal);
 	function.in_out_function = KeyFunctionExec;
 	function.function_info = std::move(info);
 	return function;

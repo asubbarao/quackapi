@@ -6,11 +6,6 @@ require quackapi
 
 require json
 
-require icu
-
-statement ok
-SET timezone = 'UTC';
-
 statement ok
 CREATE AUTH site AS API_KEY;
 
@@ -577,3 +572,26 @@ GET	customers:read
 PATCH	customers:write
 POST	customers:write
 PUT	customers:write
+
+# ---------------------------------------------------------------------------
+# Streams take scopes too, and a group's
+# ---------------------------------------------------------------------------
+statement ok
+CREATE GROUP live WITH (prefix='/live', auth=site, scope='live:read');
+
+statement ok
+CREATE STREAM ticks GET '/ticks' GROUP live SCOPE 'ticks:read' AS SELECT 1 AS n;
+
+statement ok
+CREATE STREAM others GET '/others' GROUP live REQUIRE other AS SELECT 1 AS n;
+
+query II
+SELECT name, require_scope FROM quackapi_streams() ORDER BY name;
+----
+others	(empty)
+ticks	live:read ticks:read
+
+statement error
+CREATE STREAM open GET '/open-ticks' SCOPE 'ticks:read' AS SELECT 1 AS n;
+----
+SCOPE needs REQUIRE

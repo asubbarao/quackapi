@@ -3,7 +3,7 @@
 Protect a route with three steps:
 
 1. **`CREATE AUTH`** — register a scheme  
-2. **Issue credentials** — API keys via `quackapi_add_api_key`, or mint a JWT with your secret  
+2. **Issue credentials** — [API keys](api-keys.md) via `quackapi_create_api_key`, or mint a JWT with your secret  
 3. **`REQUIRE <scheme>`** on the route (or inherit from a [GROUP](groups.md))
 
 All examples run against `build/release/duckdb -unsigned` with `LOAD quackapi;`.
@@ -18,6 +18,7 @@ CREATE AUTH site AS API_KEY;
 
 SELECT * FROM quackapi_add_api_key('site', 'k-secret', 'alice');
 -- stores SHA-256 of the key only; returns subject 'alice'
+-- 'k-secret' is for trying it out. For a real client: FROM quackapi_create_api_key('site', 'alice');
 
 CREATE ROUTE secure GET '/secure' REQUIRE site AS
 SELECT true AS ok, 'alice' AS sub;
@@ -36,6 +37,8 @@ curl http://127.0.0.1:8000/secure
 curl http://127.0.0.1:8000/secure -H 'X-API-Key: wrong'
 # HTTP 401
 ```
+
+[API keys](api-keys.md) has the rest: keys that expire, scopes, quotas, rotating, revoking, and usage per key.
 
 ### Custom header name
 
@@ -302,7 +305,7 @@ DROP AUTH site;
 ```
 
 ```sql
-SELECT * FROM quackapi_add_api_key('site', 'raw-key', 'alice');
+FROM quackapi_create_api_key('site', 'alice');
 -- error if scheme missing or not API_KEY
 ```
 
@@ -321,5 +324,6 @@ SELECT (quackapi_verify_auth('jwt_auth', 'x')).reason;     -- the token is not h
 
 ## Next
 
+- [API keys](api-keys.md) — scopes, expiry, quotas, rotating and revoking  
 - [CREATE GROUP](groups.md) — shared auth on a prefix  
 - [Policies](policies.md) — claims-keyed row filters and masks

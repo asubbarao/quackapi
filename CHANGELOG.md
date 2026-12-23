@@ -43,6 +43,11 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `quackapi_save()` keeps routes, auth schemes, groups, streams and the rest in the database file, and
   `quackapi_serve(8000, restore := true)` brings them back ([#94]). JWT secrets are left out unless you ask for them.
   See [Keep your API after a restart](docs/guide/after-a-restart.md).
+- API keys that quackapi makes, limits and counts: `quackapi_create_api_key`, `quackapi_rotate_api_key` and
+  `quackapi_revoke_api_key`, with expiry, scopes, and quotas per day or month. `quackapi_api_keys()` and
+  `quackapi_api_key_usage()` list the keys and what they use ([#PRNUM]). See [API keys](docs/guide/api-keys.md).
+- `SCOPE 'orders:read'` after `REQUIRE`, on routes, groups, streams, GraphQL mounts and table APIs, for API keys and for
+  tokens from an identity provider ([#PRNUM]).
 
 ### Changed
 
@@ -62,6 +67,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   run several processes on one port, pass `reuse_port := true` to each ([#78]).
 - **Writes that collide on one row are tried again** when that is safe, and answer 409 when it is not. They used to
   answer 500 ([#78]).
+- Checking an API key takes the same time with one key as with ten thousand. It used to copy every key ([#PRNUM]).
 - Less work per request: handlers are planned once instead of twice, handlers that read no table skip planning, and
   rows and JSON bodies are converted without extra queries ([#74], [#77], [#81]). Lookups by an indexed column and
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
@@ -170,4 +176,5 @@ DuckDB 1.5.4.
 [#100]: https://github.com/asubbarao/quackapi/pull/100
 [#99]: https://github.com/asubbarao/quackapi/pull/99
 [#98]: https://github.com/asubbarao/quackapi/pull/98
+[#PRNUM]: https://github.com/asubbarao/quackapi/pull/PRNUM
 [#94]: https://github.com/asubbarao/quackapi/pull/94
