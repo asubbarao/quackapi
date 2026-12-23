@@ -1379,7 +1379,7 @@ bool CheckItemCount(const QuackapiParamSpec &spec, idx_t count, string &msg, str
 //! Bind a raw string (or default) into a BoundParameterData, applying strict
 //! integer rules. On failure sets 422 body pieces via out params.
 bool BindParamValue(const string &raw, const LogicalType &expected, const string &loc_kind, const string &param_name,
-                    BoundParameterData &out, string &err_json) {
+                    BoundParameterData &out, string &err_json, bool known_valid_text = false) {
 	// Strict integers: reject non-digit forms before DuckDB TryCast rounds them.
 	if (IsIntegralType(expected)) {
 		if (!IsStrictIntegerString(raw, !IsUnsignedIntegralType(expected))) {
@@ -1387,7 +1387,7 @@ bool BindParamValue(const string &raw, const LogicalType &expected, const string
 			return false;
 		}
 	}
-	if (!QuackapiIsValidUtf8(raw)) {
+	if (!known_valid_text && !QuackapiIsValidUtf8(raw)) {
 		err_json = ValidationErrorJson(loc_kind, param_name, "Input should be valid UTF-8 text", "type_error");
 		return false;
 	}
@@ -4225,6 +4225,7 @@ struct QuackapiRouteRun {
 	Connection *con = nullptr;
 	QuackapiQueryDeadline *deadline = nullptr;
 	case_insensitive_map_t<std::pair<string, string>> *provided = nullptr;
+	case_insensitive_map_t<const string *> *uploaded = nullptr;
 	case_insensitive_map_t<bool> *explicit_json_nulls = nullptr;
 	case_insensitive_map_t<string> *json_body_values = nullptr;
 	bool *json_variant_extension_loaded = nullptr;
@@ -6105,6 +6106,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 		// Request params: path captures shadow query params of the same name.
 		// Body fields (JSON / form / multipart) fill remaining names with loc=body.
 		case_insensitive_map_t<std::pair<string, string>> provided; // name -> (loc, raw)
+		case_insensitive_map_t<const string *> uploaded;            // file field -> its bytes, in place of raw
 		case_insensitive_map_t<bool> explicit_json_nulls;           // body field -> true; missing is absent
 		case_insensitive_map_t<string> json_body_values;            // exact JSON tokens for VARIANT binding
 		bool json_variant_extension_loaded = false;
@@ -6360,10 +6362,17 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 					}
 					for (auto &kv : req.form.files) {
 						if (provided.find(kv.first) == provided.end()) {
-							provided[kv.first] = {"body", kv.second.content};
+							if (StringUtil::CIEquals(kv.first, "sql")) {
+								provided[kv.first] = {"body", kv.second.content};
+							} else {
+								// A file can be large, so its bytes stay in the request and are read from there.
+								provided[kv.first] = {"body", string()};
+								uploaded[kv.first] = &kv.second.content;
+							}
 						}
 						string fname_key = kv.first + "_filename";
 						provided[fname_key] = {"body", kv.second.filename};
+						uploaded.erase(fname_key);
 						if (provided.find("filename") == provided.end()) {
 							provided["filename"] = {"body", kv.second.filename};
 						}
@@ -6413,6 +6422,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 			handler_sql = RewriteTypedBodyParameter(handler_sql, body_sql_type);
 		}
 		route.provided = &provided;
+		route.uploaded = &uploaded;
 		route.explicit_json_nulls = &explicit_json_nulls;
 		route.json_body_values = &json_body_values;
 		route.json_variant_extension_loaded = &json_variant_extension_loaded;
@@ -6580,6 +6590,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 	auto &exec_route = *route.exec_route;
 	auto &con = *route.con;
 	auto &provided = *route.provided;
+	auto &uploaded = *route.uploaded;
 	auto &explicit_json_nulls = *route.explicit_json_nulls;
 	auto &json_body_values = *route.json_body_values;
 	auto &json_variant_extension_loaded = *route.json_variant_extension_loaded;
@@ -6729,7 +6740,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					    BoundParameterData(expected.id() == LogicalTypeId::UNKNOWN ? Value() : Value(expected));
 					continue;
 				}
-				raw_source = &it->second.second;
+				auto file = uploaded.find(it->first);
+				raw_source = file == uploaded.end() ? &it->second.second : file->second;
 			}
 			const string &raw = *raw_source;
 
@@ -6940,7 +6952,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				bound = BoundParameterData(from_json);
 			} else if (has_native_variant) {
 				bound = BoundParameterData(native_variant);
-			} else if (!BindParamValue(raw, expected, loc_kind, param_name, bound, err_json)) {
+			} else if (!BindParamValue(raw, expected, loc_kind, param_name, bound, err_json, true)) {
 				auto loc = ValidationLocJson(loc_kind, param_name);
 				vector<QuackapiValidationIssue> nested;
 				if (expected.IsNested() && loc_kind == "body") {

@@ -38,11 +38,23 @@ def multipart(content, filename, note):
     )
 
 
-def upload(port, body, chunked=False, piece=65536):
+def files(*parts):
+    """A multipart body of files only: (field name, file name, content) for each."""
+    body = b""
+    for name, filename, content in parts:
+        body += (
+            f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        body += content + b"\r\n"
+    return body + f"--{BOUNDARY}--\r\n".encode()
+
+
+def upload(port, body, chunked=False, piece=65536, path="/upload"):
     with socket.create_connection(("127.0.0.1", port), timeout=15) as client:
         client.settimeout(30)
         headers = [
-            "POST /upload HTTP/1.1",
+            f"POST {path} HTTP/1.1",
             "Host: localhost",
             f"Content-Type: multipart/form-data; boundary={BOUNDARY}",
             "Connection: close",
@@ -74,6 +86,9 @@ LOAD '{extension}';
 CREATE ROUTE upload POST '/upload' STATUS 201 ENVELOPE object AS
 SELECT $file_filename::VARCHAR AS filename, strlen($file::VARCHAR) AS bytes, md5($file::VARCHAR) AS digest,
        $note::VARCHAR AS note;
+CREATE ROUTE bytes POST '/bytes' AS SELECT octet_length($file::BLOB) AS bytes, md5($file::BLOB) AS digest;
+CREATE ROUTE named_sql POST '/named-sql' AS SELECT $sql::VARCHAR AS sql, $sql_filename::VARCHAR AS name;
+CREATE ROUTE pair POST '/pair' AS SELECT $x::VARCHAR AS x, $x_filename::VARCHAR AS x_filename;
 SELECT * FROM quackapi_serve({port}, host := '127.0.0.1', access_log := false, block := true);
 """
     with subprocess.Popen(
@@ -101,6 +116,29 @@ SELECT * FROM quackapi_serve({port}, host := '127.0.0.1', access_log := false, b
                             "digest": hashlib.md5(content).hexdigest(),
                             "note": "beside the file",
                         }, (filename, chunked, piece, answer)
+            # The file's bytes are read where they arrived, so check each way a field can be named or typed.
+            big = b"row of the big file\n" * 50000
+            not_text = b"\xff\xfe" + big
+            cases = [
+                ("/bytes", files(("file", "raw.bin", not_text)), 200,
+                 [{"bytes": len(not_text), "digest": hashlib.md5(not_text).hexdigest()}]),
+                ("/named-sql", files(("sql", "query.txt", b"SELECT 1")), 200, [{"sql": "SELECT 1", "name": "query.txt"}]),
+                # A file's name wins over another file whose field is called <field>_filename, in either order.
+                ("/pair", files(("x", "first.txt", b"one"), ("x_filename", "second.txt", b"two")), 200,
+                 [{"x": "one", "x_filename": "first.txt"}]),
+                ("/pair", files(("x_filename", "second.txt", b"two"), ("x", "first.txt", b"one")), 200,
+                 [{"x": "one", "x_filename": "first.txt"}]),
+                ("/pair", files(("x", "first.txt", big)), 200, [{"x": big.decode(), "x_filename": "first.txt"}]),
+            ]  # fmt: skip
+            for path, body, expected_code, expected in cases:
+                code, payload = upload(port, body, path=path)
+                assert code == expected_code, (path, code, payload[:200])
+                assert json.loads(payload) == expected, (path, payload[:200])
+            code, payload = upload(port, multipart(not_text, "raw.bin", "beside the file"))
+            assert code == 422 and json.loads(payload)["detail"][0]["msg"] == "Input should be valid UTF-8 text", (
+                code,
+                payload[:200],
+            )
             print("Uploads: files up to 1 MB arrive whole, by length and chunked, in large and small pieces")
         finally:
             server.terminate()
