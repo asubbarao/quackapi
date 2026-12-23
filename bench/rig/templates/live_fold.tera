@@ -1,0 +1,23 @@
+{# Turns the raw readings into rows of live_samples: one per server and reading. A reading that is folded twice changes nothing. Row: a row of settings. #}
+INSERT OR IGNORE INTO live_samples BY NAME
+WITH lines AS MATERIALIZED (
+    SELECT reading, unnest(string_split(content, chr(10))) AS line FROM live_raw
+), clock AS (
+    SELECT reading, to_timestamp(line::DOUBLE) AS sampled_at FROM lines WHERE regexp_full_match(line, '\d+\.\d+')
+), watched AS (                                 -- a pid file holds the session of its server's processes
+    SELECT reading, sampled_at, l.run_id, l.backend, l.server, l.port, s.session
+    FROM (SELECT reading, regexp_extract(line, '^{{ rig_dir }}/(.*)\.pid:(\d+)$', ['name', 'session']) AS s FROM lines) JOIN clock USING (reading)
+    ASOF JOIN runs r ON sampled_at >= r.started_at
+    JOIN server_log l ON l.run_id = r.run_id AND s.name = replace(replace(concat(l.backend, '-', l.server), ',', ''), ' ', '-')      -- state_path in setup.sql
+), processes AS (
+    SELECT reading, f[4] AS session, sum(f[12]::BIGINT + f[13]::BIGINT) AS cpu_ticks, sum(f[22]::BIGINT) * 4096 AS memory_bytes, sum(f[18]::INTEGER) AS threads
+    FROM (SELECT reading, string_split(regexp_extract(line, '^.*\) (.*)$', 1), ' ') AS f FROM lines WHERE regexp_matches(line, '^\d+ \(')) WHERE len(f) > 22 GROUP BY ALL
+), ports AS (
+    SELECT reading, s.port::INTEGER AS port, count(line) AS connections, count(line) FILTER (s.unread <> '0') AS waiting,
+           sum(nullif(regexp_extract(line, ' data_segs_in:(\d+)', 1), '')::BIGINT) AS segments_in,
+           sum(nullif(regexp_extract(line, ' bytes_sent:(\d+)', 1), '')::BIGINT) AS bytes_out
+    FROM (SELECT reading, line, regexp_extract(line, '^(\d+) +\d+ +\S+:(\d+) ', ['unread', 'port']) AS s FROM lines) WHERE s.port <> '' GROUP BY ALL
+)
+SELECT run_id, backend, server, sampled_at, coalesce(connections, 0) AS connections, coalesce(waiting, 0) AS waiting, coalesce(segments_in, 0) AS segments_in,
+       coalesce(bytes_out, 0) AS bytes_out, cpu_ticks, memory_bytes, threads
+FROM watched JOIN processes USING (reading, session) LEFT JOIN ports USING (reading, port)

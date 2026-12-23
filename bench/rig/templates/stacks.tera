@@ -1,0 +1,6 @@
+{# Adds the stacks of one profiled load to its row of `profiles`, read by the quack_flamegraph extension.
+   Row: the row that rendered profile.tera. #}
+UPDATE profiles SET stacks = coalesce(folded.stacks, error('perf recorded nothing: check PERF_BIN and its permissions'))
+FROM (SELECT list({frames: frames, samples: samples}) AS stacks FROM read_folded('{{ call_path }}.folded')) folded
+WHERE run_id = '{{ run_id }}' AND backend = '{{ backend }}' AND test = '{{ test }}' AND connections = {{ connections }}
+  AND server = '{{ server }}' AND repeat_no = {{ repeat_no }}
