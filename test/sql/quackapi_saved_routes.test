@@ -1,0 +1,169 @@
+# name: test/sql/quackapi_saved_routes.test
+# description: Table APIs, checked parameters and route descriptions after quackapi_restore
+# group: [sql]
+
+require quackapi
+
+require json
+
+load {TEST_DIR}/quackapi_saved_routes.db
+
+statement ok
+CREATE TYPE size AS ENUM ('small', 'large');
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+INSERT INTO items VALUES (1, 'pen');
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('keys', 'saved-routes-key', 'svc');
+
+statement ok
+CREATE API FOR TABLE items WRITABLE REQUIRE keys;
+
+statement ok
+CREATE ROUTE checked GET '/checked' SUMMARY 'Sizes' DESCRIPTION 'By code' TAGS 'a,b' DEPRECATED
+  PARAM code VARCHAR PATTERN '^[a-z]+$' PARAM size size
+  AS SELECT $code AS code, $size::VARCHAR AS size;
+
+statement ok
+CREATE ROUTE rows GET '/rows' FORMAT csv WITH (stream := true) AS SELECT 1 AS n;
+
+statement ok
+CREATE AUTH provider AS JWT (JWKS 'https://login.example/keys', ALGORITHM RS256, ISSUER 'https://login.example',
+  AUDIENCE 'api', LEEWAY 5);
+
+statement ok
+CREATE AUTH session AS JWT (SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session');
+
+statement ok
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CLIENT_SECRET 'client-secret-text',
+  CALLBACK 'https://app.example/login/callback', SESSION session);
+
+statement ok
+CREATE ROUTE tool GET '/tool' REQUIRE provider MCP TOOL 'Says hello' AS SELECT 'hello' AS answer;
+
+statement ok
+CREATE STREAM feed GET '/feed' REQUIRE keys AS SELECT 1 AS n;
+
+query I
+SELECT split_part(quackapi_save, '. ', 3) FROM (SELECT status AS quackapi_save FROM quackapi_save());
+----
+Not saved: the secret of session, site
+
+query I
+SELECT count(*) FROM _quackapi.definitions WHERE contains(definition, 'client-secret-text');
+----
+0
+
+statement ok
+CREATE TABLE before_restart AS SELECT position, kind, name, definition FROM _quackapi.definitions;
+
+restart
+
+query II
+SELECT kind, name FROM quackapi_restore() WHERE problem LIKE '%secret is not saved%' ORDER BY ALL;
+----
+auth	session
+login	site
+
+# Without its client secret the login would be a public client. It refuses instead, once the session can sign.
+statement ok
+CREATE OR REPLACE AUTH session AS JWT (SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session');
+
+query I
+SELECT status FROM quackapi_request('GET', '/login');
+----
+503
+
+query I
+SELECT last_error FROM quackapi_logins();
+----
+the client secret was not saved with the login; set it again with CREATE OR REPLACE LOGIN
+
+# Every definition came back exactly as it was saved.
+statement ok
+FROM quackapi_forget();
+
+statement ok
+FROM quackapi_save();
+
+query I
+SELECT count(*) FROM (
+  (SELECT position, kind, name, definition FROM _quackapi.definitions EXCEPT ALL FROM before_restart)
+  UNION ALL
+  (FROM before_restart EXCEPT ALL SELECT position, kind, name, definition FROM _quackapi.definitions));
+----
+0
+
+# The table API still asks for a key, and still writes.
+query I
+SELECT status FROM quackapi_request('GET', '/items');
+----
+401
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/items?name=pen',
+  headers := MAP {'X-API-Key': 'saved-routes-key'});
+----
+200	[{"id":1,"name":"pen"}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/items', body := '{"id":2,"name":"ink"}',
+  headers := MAP {'X-API-Key': 'saved-routes-key', 'Content-Type': 'application/json'});
+----
+201
+
+# A tool still sends its caller to the same identity provider.
+query I
+SELECT decode(body)::JSON -> 'authorization_servers'
+FROM quackapi_request('GET', '/.well-known/oauth-protected-resource');
+----
+["https://login.example"]
+
+# Types and patterns are checked again.
+query I
+SELECT status FROM quackapi_request('GET', '/checked?code=abc&size=small');
+----
+200
+
+query I
+SELECT status FROM quackapi_request('GET', '/checked?code=123&size=small');
+----
+422
+
+query I
+SELECT status FROM quackapi_request('GET', '/checked?code=abc&size=huge');
+----
+422
+
+statement ok
+DROP API FOR TABLE items;
+
+query I
+SELECT count(*) FROM quackapi_saved() WHERE contains(definition, 'table_api');
+----
+0
+
+query I
+SELECT count(*) FROM quackapi_saved() WHERE kind = 'login' AND contains(definition, '"secret_missing":true');
+----
+1
+
+query I
+SELECT count(*) FROM quackapi_saved() WHERE kind = 'stream' AND contains(definition, '"require_auth":"keys"');
+----
+1
+
+statement ok
+DROP LOGIN site;
+
+query I
+SELECT count(*) FROM quackapi_saved() WHERE kind = 'login' OR name LIKE 'site%';
+----
+0

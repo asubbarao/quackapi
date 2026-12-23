@@ -37,7 +37,7 @@ FROM quackapi_requests() ORDER BY duration_ms DESC LIMIT 10;
 
 The clock starts when a worker takes the request and stops when the answer is ready to send. Waiting for a free worker
 comes before that: `waiting_requests` in `quackapi_servers()` shows it. For an answer that is sent while its query runs,
-the time until the last row is `sql_execute_ms`.
+the time until the last row is `sql_execute_ms`. Event streams and WebSockets have no stage times.
 
 An access-log table can have any of these columns; those it has are filled in.
 
@@ -84,8 +84,8 @@ curl -N http://127.0.0.1:8000/admin/requests
 ```
 
 It starts with the requests still in memory (the last 10,000, or `request_ring`) and then follows. Add a `WHERE` to see
-only errors or one route. A stream over other people's requests should not be public: create it only on a server that
-strangers cannot reach.
+only errors or one route. A stream over other people's requests should not be public: add `REQUIRE <scheme>`
+([sign-in](auth.md)).
 
 ## Prometheus
 

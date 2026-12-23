@@ -1,0 +1,70 @@
+# Keep your API after a restart
+
+Routes, auth schemes, groups, streams and everything else you create with quackapi live in memory. Save them once and they are kept in your database file, next to your tables.
+
+```sql
+-- duckdb app.db
+LOAD quackapi;
+
+CREATE TABLE items AS SELECT 1 AS id, 'duck' AS name;
+CREATE ROUTE items GET '/items' AS SELECT * FROM items;
+
+FROM quackapi_save();
+-- Saved 1 definition in app. Later CREATE and DROP statements update them
+```
+
+After a restart, one line serves the same API:
+
+```sql
+LOAD quackapi;
+FROM quackapi_serve(8000, restore := true);
+```
+
+`restore := true` does nothing when the file has no saved definitions, so the same start command works the first time too.
+
+After a save or a restore, every `CREATE`, `CREATE OR REPLACE`, `DROP` and `quackapi_add_api_key` also updates the file. You do not have to save again.
+
+## The four functions
+
+| Call | What it does |
+|------|--------------|
+| `FROM quackapi_save()` | Writes all current definitions to the file, and keeps them up to date from then on |
+| `FROM quackapi_restore()` | Brings the saved definitions back without starting a server. Lists each one, with a `problem` when something stops it from working |
+| `FROM quackapi_saved()` | Lists what is in the file. Nothing is registered and none of its SQL runs |
+| `FROM quackapi_forget()` | Removes the saved definitions from the file |
+
+Restore first, then create. `quackapi_restore()` refuses to mix the saved definitions with ones that this session already made, and `quackapi_save()` refuses to overwrite saved definitions that you have not restored. `quackapi_save(replace := true)` overwrites them on purpose.
+
+## Files from someone else
+
+Saved definitions are SQL that runs when a request arrives. That is why `LOAD quackapi` never restores them, and why `quackapi_serve(8000)` without `restore := true` serves only what this session created. It prints a line when the file has saved definitions that are not in use.
+
+Before you restore a file that you did not make, read it with `FROM quackapi_saved()`.
+
+## Secrets
+
+**JWT secrets are not saved.** A database file gets copied and shared, and the secret would let anyone who has it sign in as any user. After a restore the scheme exists and refuses every token until you set the secret again:
+
+```sql
+LOAD quackapi;
+FROM quackapi_restore();
+CREATE OR REPLACE AUTH site AS JWT (SECRET 'your-secret');
+FROM quackapi_serve(8000);
+```
+
+If only people you trust can read the file, `FROM quackapi_save(include_secrets := true)` stores secrets in it as plain text, and a restart needs no extra step. The file remembers this choice. `FROM quackapi_save(include_secrets := false)` takes them out again, but change the secret too: a copy can remain in unused parts of the file.
+
+**API keys are saved as SHA-256 hashes**, with their subject. A long random key cannot be found from its hash. A short or guessable one can, so use random keys.
+
+**SQL is saved as you wrote it.** If a route contains a password or a token as text, that text is in the file.
+
+## When something is missing
+
+- **A table or a view is gone.** The route comes back and its requests fail with the error, until the table exists again. `quackapi_restore()` names the route and the problem, and `quackapi_serve` prints it.
+- **The database is read-only.** Restoring works. Later changes stay in memory.
+- **The database is in memory.** There is no file, so `quackapi_save()` is an error. This includes a session that starts without a file and attaches one: open the file directly, as in `duckdb app.db`.
+- **The file was saved by a newer quackapi.** If it uses something that this version does not know, nothing is restored and the error says what. A route could otherwise come back without its protection. Files from older versions restore normally.
+
+What is not saved: options of `quackapi_serve`, settings, and extensions you loaded. Put those in your start script. Queued jobs were always in the file.
+
+The definitions are in the table `_quackapi.definitions`. Its layout can change between versions, so read it through `quackapi_saved()`.

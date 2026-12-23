@@ -1,10 +1,12 @@
 #pragma once
 
 #include "duckdb/common/string.hpp"
+#include "duckdb/common/vector.hpp"
 
 namespace duckdb {
 
 class DatabaseInstance;
+struct QuackapiRoute;
 
 //! What quackapi_serve(api_title := ...) and its relatives put at the top of the docs. Empty = the default.
 struct QuackapiApiInfo {
@@ -19,6 +21,9 @@ struct QuackapiApiInfo {
 //! require_auth → security; CREATE AUTH kinds → components.securitySchemes.
 //! Built-in — not registered in quackapi_routes().
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info = {});
+//! The same document for the given routes only.
+string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes,
+                            const QuackapiApiInfo &info = {});
 
 //! Swagger UI HTML shell that loads /openapi.json (CDN assets).
 string OpenApiDocsHtml();

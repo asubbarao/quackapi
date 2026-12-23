@@ -1,0 +1,1311 @@
+#include "quackapi_saved.hpp"
+
+#include <cstdio>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <type_traits>
+
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/helper.hpp"
+#include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/storage/object_cache.hpp"
+#include "yyjson.hpp"
+
+#include "quackapi_login.hpp"
+#include "quackapi_middleware.hpp"
+#include "quackapi_param.hpp"
+#include "quackapi_state.hpp"
+#include "quackapi_util.hpp"
+
+namespace duckdb {
+
+using namespace duckdb_yyjson; // NOLINT
+
+namespace {
+
+//! Raised only when an older quackapi would misread the rows. A new field needs no new version: an
+//! older quackapi refuses a field that it does not know, and a missing field has its default.
+constexpr int32_t SAVED_FORMAT_VERSION = 1;
+constexpr const char *SAVED_SCHEMA = "_quackapi";
+constexpr const char *SAVED_TABLE = "definitions";
+
+//===--------------------------------------------------------------------===//
+// The fields of each definition
+//
+// One list per struct serves writing and reading. `auto &[...]` stops compiling when a field is added
+// to the struct, because a field that is not saved can open a route after a restart.
+//===--------------------------------------------------------------------===//
+
+//! The first row of the table.
+struct SavedFormat {
+	int32_t version = 0;
+	bool include_secrets = false;
+	//! What the database was called. It is named after its file, so a renamed file has another name.
+	string database;
+};
+
+template <class V>
+void Fields(V &v, SavedFormat &format) {
+	auto &[version, include_secrets, database] = format;
+	v.Field("version", version);
+	v.Field("include_secrets", include_secrets);
+	v.Field("database", database);
+}
+
+template <class V>
+void Fields(V &v, QuackapiAuth &auth) {
+	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, leeway_seconds,
+	       refresh_seconds, scope] = auth;
+	v.Field("name", name);
+	v.Field("kind", kind);
+	v.Field("header", header);
+	v.Secret("secret", secret);
+	v.Field("jwks_url", jwks_url);
+	v.Field("issuer", issuer);
+	v.Field("audience", audience);
+	v.Field("audience_claim", audience_claim);
+	v.Field("cookie", cookie);
+	v.Field("leeway_seconds", leeway_seconds);
+	v.Field("refresh_seconds", refresh_seconds);
+	v.Field("scope", scope);
+}
+
+template <class V>
+void Fields(V &v, QuackapiLoginOptions &login) {
+	auto &[name, path, issuer, client_id, client_secret, secret_missing, callback, callback_path, session, scope,
+	       claims, return_to, algorithm, expires_seconds] = login;
+	v.Field("name", name);
+	v.Field("path", path);
+	v.Field("issuer", issuer);
+	v.Field("client_id", client_id);
+	v.Secret("client_secret", client_secret);
+	v.Field("secret_missing", secret_missing);
+	v.Field("callback", callback);
+	v.Field("callback_path", callback_path);
+	v.Field("session", session);
+	v.Field("scope", scope);
+	v.Field("claims", claims);
+	v.Field("return_to", return_to);
+	v.Field("algorithm", algorithm);
+	v.Field("expires_seconds", expires_seconds);
+}
+
+template <class V>
+void Fields(V &v, QuackapiApiKeyEntry &key) {
+	auto &[auth_name, key_hash, subject] = key;
+	v.Field("auth_name", auth_name);
+	v.Hash("key_sha256", key_hash);
+	v.Field("subject", subject);
+}
+
+template <class V>
+void Fields(V &v, QuackapiParamSpec &param) {
+	auto &[name, type_name, source, external_name, has_default, default_is_null, default_raw, default_variant, has_ge,
+	       ge, has_gt, gt, has_le, le, has_lt, lt, has_min_length, min_length, has_max_length, max_length, pattern,
+	       type, regex] = param;
+	v.Field("name", name);
+	v.Field("type_name", type_name);
+	v.Field("source", source);
+	v.Field("external_name", external_name);
+	v.Field("has_default", has_default);
+	v.Field("default_is_null", default_is_null);
+	v.Field("default_raw", default_raw);
+	v.Field("default_variant", default_variant);
+	v.Field("has_ge", has_ge);
+	v.Field("ge", ge);
+	v.Field("has_gt", has_gt);
+	v.Field("gt", gt);
+	v.Field("has_le", has_le);
+	v.Field("le", le);
+	v.Field("has_lt", has_lt);
+	v.Field("lt", lt);
+	v.Field("has_min_length", has_min_length);
+	v.Field("min_length", min_length);
+	v.Field("has_max_length", has_max_length);
+	v.Field("max_length", max_length);
+	v.Field("pattern", pattern);
+	// Register works these out again from type_name and pattern.
+	(void)type;
+	(void)regex;
+}
+
+template <class V>
+void Fields(V &v, QuackapiQueue &queue) {
+	auto &[name, max_attempts, visibility_timeout_sec, backoff_base_sec] = queue;
+	v.Field("name", name);
+	v.Field("max_attempts", max_attempts);
+	v.Field("visibility_timeout_sec", visibility_timeout_sec);
+	v.Field("backoff_base_sec", backoff_base_sec);
+}
+
+template <class V>
+void Fields(V &v, QuackapiGroup &group) {
+	auto &[name, prefix, require_auth, tags, policy] = group;
+	v.Field("name", name);
+	v.Field("prefix", prefix);
+	v.Field("require_auth", require_auth);
+	v.Field("tags", tags);
+	v.Field("policy", policy);
+}
+
+template <class V>
+void Fields(V &v, QuackapiGraphqlRoute &route) {
+	auto &[name, method, path, tables, require_auth, limit] = route;
+	v.Field("name", name);
+	v.Field("method", method);
+	v.Field("path", path);
+	v.Field("tables", tables);
+	v.Field("require_auth", require_auth);
+	v.Field("limit", limit);
+}
+
+//! A table on the allowlist of the built-in POST /graphql.
+template <class V>
+void Fields(V &v, string &graphql_table) {
+	v.Field("name", graphql_table);
+}
+
+template <class V>
+void Fields(V &v, QuackapiTableApi &table_api) {
+	auto &[table, key, operation] = table_api;
+	v.Field("table", table);
+	v.Field("key", key);
+	v.Field("operation", operation);
+}
+
+template <class V>
+void Fields(V &v, QuackapiRoute &route) {
+	auto &[name, method, pattern, handler_sql, status, require_auth, params, body_schema, body_type, body_blob,
+	       group_name, docs, stream, max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by,
+	       response_format, response_envelope, empty_status, empty_body, timeout_sec, schedule, table_api,
+	       mcp_description] = route;
+	auto &[summary, description, tags, deprecated] = docs;
+	v.Field("name", name);
+	v.Field("method", method);
+	v.Field("pattern", pattern);
+	v.Field("handler_sql", handler_sql);
+	v.Field("status", status);
+	v.Field("require_auth", require_auth);
+	v.Field("params", params);
+	v.Field("body_schema", body_schema);
+	v.Field("body_type", body_type);
+	v.Field("body_blob", body_blob);
+	v.Field("group_name", group_name);
+	v.Field("summary", summary);
+	v.Field("description", description);
+	v.Field("tags", tags);
+	v.Field("deprecated", deprecated);
+	v.Field("stream", stream);
+	v.Field("max_request_bytes", max_request_bytes);
+	v.Field("rate_limit_n", rate_limit_n);
+	v.Field("rate_limit_per_sec", rate_limit_per_sec);
+	v.Field("rate_limit_by", rate_limit_by);
+	v.Field("response_format", response_format);
+	v.Field("response_envelope", response_envelope);
+	v.Field("empty_status", empty_status);
+	v.Field("empty_body", empty_body);
+	v.Field("timeout_sec", timeout_sec);
+	v.Field("schedule", schedule);
+	v.Field("table_api", table_api);
+	v.Field("mcp_description", mcp_description);
+}
+
+template <class V>
+void Fields(V &v, QuackapiStream &stream) {
+	auto &[name, method, pattern, handler_sql, interval_ms, transport, require_auth, group_name] = stream;
+	v.Field("name", name);
+	v.Field("method", method);
+	v.Field("pattern", pattern);
+	v.Field("handler_sql", handler_sql);
+	v.Field("interval_ms", interval_ms);
+	v.Field("transport", transport);
+	v.Field("require_auth", require_auth);
+	v.Field("group_name", group_name);
+}
+
+template <class V>
+void Fields(V &v, QuackapiMiddleware &middleware) {
+	auto &[name, phase, group_name, handler_sql, registration_order] = middleware;
+	v.Field("name", name);
+	v.Field("phase", phase);
+	v.Field("group_name", group_name);
+	v.Field("handler_sql", handler_sql);
+	// Restoring in saved order numbers the definitions again.
+	(void)registration_order;
+}
+
+template <class V>
+void Fields(V &v, QuackapiRowAccessPolicy &policy) {
+	auto &[name, arg_columns, arg_types, expression] = policy;
+	v.Field("name", name);
+	v.Field("arg_columns", arg_columns);
+	v.Field("arg_types", arg_types);
+	v.Field("expression", expression);
+}
+
+template <class V>
+void Fields(V &v, QuackapiMaskingPolicy &policy) {
+	auto &[name, value_type, expression] = policy;
+	v.Field("name", name);
+	v.Field("value_type", value_type);
+	v.Field("expression", expression);
+}
+
+template <class V>
+void Fields(V &v, QuackapiRowAccessBinding &binding) {
+	auto &[table_name, policy_name, columns] = binding;
+	v.Field("table_name", table_name);
+	v.Field("policy_name", policy_name);
+	v.Field("columns", columns);
+}
+
+template <class V>
+void Fields(V &v, QuackapiMaskingBinding &binding) {
+	auto &[table_name, column_name, policy_name] = binding;
+	v.Field("table_name", table_name);
+	v.Field("column_name", column_name);
+	v.Field("policy_name", policy_name);
+}
+
+//! What quackapi_saved() and quackapi_restore() call a definition.
+template <class T>
+const string &DisplayName(const T &definition) {
+	return definition.name;
+}
+const string &DisplayName(const string &graphql_table) {
+	return graphql_table;
+}
+const string &DisplayName(const QuackapiApiKeyEntry &key) {
+	return key.subject;
+}
+const string &DisplayName(const QuackapiRowAccessBinding &binding) {
+	return binding.table_name;
+}
+string DisplayName(const QuackapiMaskingBinding &binding) {
+	return binding.table_name + "." + binding.column_name;
+}
+
+//! Saved names of each enum's values, in value order.
+const vector<string> &EnumNames(QuackapiAuthKind) {
+	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256"};
+	return names;
+}
+const vector<string> &EnumNames(QuackapiParamSource) {
+	static const vector<string> names {"QUERY", "HEADER", "COOKIE"};
+	return names;
+}
+const vector<string> &EnumNames(QuackapiTableOperation) {
+	static const vector<string> names {"LIST", "GET", "CREATE", "REPLACE", "UPDATE", "REMOVE"};
+	return names;
+}
+const vector<string> &EnumNames(QuackapiStreamTransport) {
+	static const vector<string> names {"SSE", "WS"};
+	return names;
+}
+const vector<string> &EnumNames(QuackapiMiddlewarePhase) {
+	static const vector<string> names {"BEFORE", "AFTER"};
+	return names;
+}
+
+//===--------------------------------------------------------------------===//
+// Definition -> JSON object, leaving out fields that have their default
+//===--------------------------------------------------------------------===//
+
+enum class SecretMode : uint8_t {
+	//! JWT secrets in plain text.
+	INCLUDE,
+	//! No JWT secrets.
+	LEAVE_OUT,
+	//! For people to read: no JWT secrets and no key hashes.
+	LISTING,
+};
+
+class DefinitionWriter {
+public:
+	explicit DefinitionWriter(SecretMode mode) : mode(mode) {
+	}
+
+	template <class T>
+	static string Write(T definition, SecretMode mode) {
+		DefinitionWriter defaults(mode);
+		T default_definition = T();
+		Fields(defaults, default_definition);
+		DefinitionWriter writer(mode);
+		Fields(writer, definition);
+		string result = "{";
+		for (idx_t i = 0; i < writer.fields.size(); i++) {
+			if (writer.fields[i].second == defaults.fields[i].second) {
+				continue;
+			}
+			result += result.size() == 1 ? "" : ",";
+			result += "\"" + writer.fields[i].first + "\":" + writer.fields[i].second;
+		}
+		return result + "}";
+	}
+
+	template <class T>
+	void Field(const char *name, T &value) {
+		fields.emplace_back(name, Json(value));
+	}
+	void Secret(const char *name, string &value) {
+		fields.emplace_back(name, mode == SecretMode::INCLUDE ? Json(value) : Json(string()));
+	}
+	void Hash(const char *name, string &raw) {
+		fields.emplace_back(name, mode == SecretMode::LISTING ? Json(string()) : Json(StringUtil::Lower(Hex(raw))));
+	}
+
+private:
+	static string Hex(const string &raw) {
+		static const char *digits = "0123456789ABCDEF";
+		string result;
+		for (unsigned char c : raw) {
+			result += digits[c >> 4];
+			result += digits[c & 15];
+		}
+		return result;
+	}
+	static string Json(const string &value) {
+		return "\"" + QuackapiJsonEscape(value) + "\"";
+	}
+	static string Json(const Value &value) {
+		if (value.IsNull()) {
+			return "null";
+		}
+		return "{\"type\":" + Json(value.type().ToString()) + ",\"text\":" + Json(value.ToString()) + "}";
+	}
+	template <class T>
+	string Json(const vector<T> &values) {
+		string result = "[";
+		for (auto &value : values) {
+			result += result.size() == 1 ? "" : ",";
+			result += Json(value);
+		}
+		return result + "]";
+	}
+	string Json(const QuackapiParamSpec &param) {
+		return Write(param, mode);
+	}
+	string Json(const shared_ptr<const QuackapiTableApi> &table_api) {
+		return table_api ? Write(*table_api, mode) : "null";
+	}
+	template <class T, typename std::enable_if<std::is_arithmetic<T>::value, int>::type = 0>
+	static string Json(T value) {
+		if constexpr (std::is_same<T, bool>::value) {
+			return value ? "true" : "false";
+		} else {
+			return std::to_string(value);
+		}
+	}
+	template <class T, typename std::enable_if<std::is_enum<T>::value, int>::type = 0>
+	static string Json(T value) {
+		return Json(EnumNames(value)[static_cast<idx_t>(value)]);
+	}
+
+	SecretMode mode;
+	vector<std::pair<string, string>> fields;
+};
+
+//===--------------------------------------------------------------------===//
+// JSON object -> definition. Anything unknown is an error, never ignored.
+//===--------------------------------------------------------------------===//
+
+class DefinitionReader {
+public:
+	template <class T>
+	static T Read(const string &json) {
+		std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> document(yyjson_read(json.data(), json.size(), 0),
+		                                                                 yyjson_doc_free);
+		T definition = T();
+		ReadObject(document ? yyjson_doc_get_root(document.get()) : nullptr, definition);
+		return definition;
+	}
+
+	template <class T>
+	void Field(const char *name, T &value) {
+		known.insert(name);
+		auto member = yyjson_obj_get(object, name);
+		if (member && !Parse(member, value)) {
+			throw InvalidInputException("the value of \"%s\" is not one that this version of quackapi knows", name);
+		}
+	}
+	void Secret(const char *name, string &value) {
+		Field(name, value);
+	}
+	void Hash(const char *name, string &raw) {
+		string hex;
+		Field(name, hex);
+		if (hex.size() != 64) {
+			throw InvalidInputException("\"%s\" is not a SHA-256 hash", name);
+		}
+		raw.clear();
+		for (idx_t i = 0; i < hex.size(); i += 2) {
+			raw += static_cast<char>(HexDigit(hex[i]) * 16 + HexDigit(hex[i + 1]));
+		}
+	}
+
+private:
+	explicit DefinitionReader(yyjson_val *object) : object(object) {
+	}
+
+	template <class T>
+	static void ReadObject(yyjson_val *object, T &definition) {
+		if (!yyjson_is_obj(object)) {
+			throw InvalidInputException("it is not a JSON object");
+		}
+		DefinitionReader reader(object);
+		Fields(reader, definition);
+		size_t index, count;
+		yyjson_val *key, *member;
+		yyjson_obj_foreach(object, index, count, key, member) {
+			string name(yyjson_get_str(key), yyjson_get_len(key));
+			if (reader.known.find(name) == reader.known.end()) {
+				throw InvalidInputException("this version of quackapi does not know \"%s\"", name);
+			}
+		}
+	}
+	static int HexDigit(char c) {
+		if (c >= '0' && c <= '9') {
+			return c - '0';
+		}
+		if (c >= 'a' && c <= 'f') {
+			return c - 'a' + 10;
+		}
+		throw InvalidInputException("a hash has a character that is not hexadecimal");
+	}
+	static bool Parse(yyjson_val *json, string &value) {
+		if (!yyjson_is_str(json)) {
+			return false;
+		}
+		value = string(yyjson_get_str(json), yyjson_get_len(json));
+		return true;
+	}
+	static bool Parse(yyjson_val *json, bool &value) {
+		value = yyjson_get_bool(json);
+		return yyjson_is_bool(json);
+	}
+	static bool Parse(yyjson_val *json, uint64_t &value) {
+		value = yyjson_get_uint(json);
+		return yyjson_is_uint(json);
+	}
+	static bool Parse(yyjson_val *json, int64_t &value) {
+		value = yyjson_get_sint(json);
+		return yyjson_is_sint(json) || (yyjson_is_uint(json) && value >= 0);
+	}
+	static bool Parse(yyjson_val *json, int32_t &value) {
+		int64_t wide;
+		if (!Parse(json, wide) || wide < std::numeric_limits<int32_t>::min() ||
+		    wide > std::numeric_limits<int32_t>::max()) {
+			return false;
+		}
+		value = static_cast<int32_t>(wide);
+		return true;
+	}
+	//! The type of a literal in a route definition.
+	static LogicalType ParseType(const string &type) {
+		int width, scale;
+		if (sscanf(type.c_str(), "DECIMAL(%d,%d)", &width, &scale) == 2 && width >= 1 && width <= 38 && scale >= 0 &&
+		    scale <= width) {
+			return LogicalType::DECIMAL(static_cast<uint8_t>(width), static_cast<uint8_t>(scale));
+		}
+		return DBConfig::ParseLogicalType(type);
+	}
+	static bool Parse(yyjson_val *json, Value &value) {
+		string type, text;
+		auto type_json = yyjson_obj_get(json, "type");
+		auto text_json = yyjson_obj_get(json, "text");
+		if (!type_json || !text_json || !Parse(type_json, type) || !Parse(text_json, text)) {
+			return false;
+		}
+		return QuackapiTryCast(Value(text), ParseType(type), value);
+	}
+	static bool Parse(yyjson_val *json, QuackapiParamSpec &param) {
+		ReadObject(json, param);
+		return true;
+	}
+	static bool Parse(yyjson_val *json, shared_ptr<const QuackapiTableApi> &value) {
+		QuackapiTableApi table_api;
+		ReadObject(json, table_api);
+		value = make_shared_ptr<const QuackapiTableApi>(std::move(table_api));
+		return true;
+	}
+	template <class T>
+	static bool Parse(yyjson_val *json, vector<T> &values) {
+		if (!yyjson_is_arr(json)) {
+			return false;
+		}
+		values.clear();
+		size_t index, count;
+		yyjson_val *element;
+		yyjson_arr_foreach(json, index, count, element) {
+			T value = T();
+			if (!Parse(element, value)) {
+				return false;
+			}
+			values.push_back(std::move(value));
+		}
+		return true;
+	}
+	template <class T, typename std::enable_if<std::is_enum<T>::value, int>::type = 0>
+	static bool Parse(yyjson_val *json, T &value) {
+		string name;
+		if (!Parse(json, name)) {
+			return false;
+		}
+		auto &names = EnumNames(value);
+		for (idx_t i = 0; i < names.size(); i++) {
+			if (names[i] == name) {
+				value = static_cast<T>(i);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	yyjson_val *object;
+	unordered_set<string> known;
+};
+
+//===--------------------------------------------------------------------===//
+// All definitions of one database
+//===--------------------------------------------------------------------===//
+
+struct Definitions {
+	vector<QuackapiAuth> auths;
+	vector<QuackapiApiKeyEntry> api_keys;
+	vector<QuackapiRowAccessPolicy> row_access_policies;
+	vector<QuackapiRowAccessBinding> row_access_bindings;
+	vector<QuackapiMaskingPolicy> masking_policies;
+	vector<QuackapiMaskingBinding> masking_bindings;
+	vector<QuackapiMiddleware> middlewares;
+	vector<QuackapiGroup> groups;
+	vector<QuackapiQueue> queues;
+	vector<string> graphql_tables;
+	vector<QuackapiGraphqlRoute> graphql_routes;
+	vector<QuackapiLoginOptions> logins;
+	vector<QuackapiStream> streams;
+	vector<QuackapiRoute> routes;
+};
+
+//! Calls f(kind, list) for each list. Restoring follows this order: what protects a route is
+//! registered before the route is.
+template <class F>
+void ForEachKind(Definitions &definitions, F f) {
+	auto &[auths, api_keys, row_access_policies, row_access_bindings, masking_policies, masking_bindings, middlewares,
+	       groups, queues, graphql_tables, graphql_routes, logins, streams, routes] = definitions;
+	f("auth", auths);
+	f("api key", api_keys);
+	f("row access policy", row_access_policies);
+	f("row access binding", row_access_bindings);
+	f("masking policy", masking_policies);
+	f("masking binding", masking_bindings);
+	f("middleware", middlewares);
+	f("group", groups);
+	f("queue", queues);
+	f("graphql table", graphql_tables);
+	f("graphql route", graphql_routes);
+	f("login", logins);
+	f("stream", streams);
+	f("route", routes);
+}
+
+idx_t CountDefinitions(Definitions &definitions) {
+	idx_t count = 0;
+	ForEachKind(definitions, [&](const char *, auto &list) { count += list.size(); });
+	return count;
+}
+
+Definitions SnapshotDefinitions(DatabaseInstance &db) {
+	auto &state = QuackapiState::Get(db);
+	Definitions result;
+	result.auths = state.SnapshotAuths();
+	for (auto &auth : result.auths) {
+		for (auto &key : state.SnapshotApiKeys(auth.name)) {
+			result.api_keys.push_back(key);
+		}
+	}
+	result.row_access_policies = state.SnapshotRowAccessPolicies();
+	result.row_access_bindings = state.SnapshotRowAccessBindings();
+	result.masking_policies = state.SnapshotMaskingPolicies();
+	result.masking_bindings = state.SnapshotMaskingBindings();
+	result.middlewares = QuackapiMiddlewareRegistry::Get(db).SnapshotAll();
+	result.groups = state.SnapshotGroups();
+	result.queues = state.SnapshotQueues();
+	result.graphql_tables = state.SnapshotGraphqlTables();
+	result.graphql_routes = state.SnapshotGraphqlRoutes();
+	result.logins = QuackapiSnapshotLogins(db);
+	result.streams = state.SnapshotStreams();
+	for (auto &route : state.SnapshotRoutes()) {
+		// quackapi_serve registers /health and /healthz itself.
+		if (!StringUtil::StartsWith(route.name, "__quackapi_")) {
+			result.routes.push_back(route);
+		}
+	}
+	return result;
+}
+
+void Register(DatabaseInstance &db, const QuackapiAuth &auth) {
+	QuackapiState::Get(db).AddAuth(auth, false);
+}
+void Register(DatabaseInstance &db, const QuackapiApiKeyEntry &key) {
+	QuackapiState::Get(db).AddApiKeyEntry(key);
+}
+void Register(DatabaseInstance &db, const QuackapiRowAccessPolicy &policy) {
+	QuackapiState::Get(db).AddRowAccessPolicy(policy, false);
+}
+void Register(DatabaseInstance &db, const QuackapiRowAccessBinding &binding) {
+	QuackapiState::Get(db).BindRowAccessPolicy(binding, false);
+}
+void Register(DatabaseInstance &db, const QuackapiMaskingPolicy &policy) {
+	QuackapiState::Get(db).AddMaskingPolicy(policy, false);
+}
+void Register(DatabaseInstance &db, const QuackapiMaskingBinding &binding) {
+	QuackapiState::Get(db).BindMaskingPolicy(binding, false);
+}
+void Register(DatabaseInstance &db, const QuackapiMiddleware &middleware) {
+	QuackapiMiddlewareRegistry::Get(db).Add(middleware, false);
+}
+void Register(DatabaseInstance &db, const QuackapiGroup &group) {
+	QuackapiState::Get(db).AddGroup(group, false);
+}
+void Register(DatabaseInstance &db, const QuackapiQueue &queue) {
+	QuackapiState::Get(db).AddQueue(queue, false);
+}
+void Register(DatabaseInstance &db, const string &graphql_table) {
+	QuackapiState::Get(db).AddGraphqlTable(graphql_table, false);
+}
+void Register(DatabaseInstance &db, const QuackapiGraphqlRoute &route) {
+	QuackapiState::Get(db).AddGraphqlRoute(route, false);
+}
+void Register(DatabaseInstance &db, const QuackapiLoginOptions &login) {
+	QuackapiRestoreLogin(db, login);
+}
+void Register(DatabaseInstance &db, const QuackapiStream &stream) {
+	QuackapiState::Get(db).AddStream(stream, false);
+}
+void Register(DatabaseInstance &db, QuackapiRoute route) {
+	Connection con(db);
+	con.context->RunFunctionInTransaction([&]() { QuackapiResolveParams(*con.context, route.params); });
+	QuackapiState::Get(db).AddRoute(route, false);
+}
+
+//! A policy names a table outside the main schema in full. Follow the database to its new name, or the policy would
+//! protect nothing.
+void FollowRename(string &table_name, const string &old_database, const string &new_database) {
+	QualifiedName name;
+	string error;
+	if (!old_database.empty() && QualifiedName::TryParse(table_name, name, error) && name.Path().size() > 2 &&
+	    name.Catalog() == Identifier(old_database)) {
+		table_name = name.WithCatalog(Identifier(new_database)).ToString();
+	}
+}
+
+//! Undo a restore that failed part way. The registries were empty before it.
+void Unregister(DatabaseInstance &db) {
+	auto &state = QuackapiState::Get(db);
+	auto registered = SnapshotDefinitions(db);
+	for (auto &route : registered.routes) {
+		state.DropRoute(route.name);
+	}
+	for (auto &stream : registered.streams) {
+		state.DropStream(stream.name);
+	}
+	for (auto &login : registered.logins) {
+		QuackapiForgetLogin(db, login.name);
+	}
+	for (auto &route : registered.graphql_routes) {
+		state.DropGraphqlRoute(route.name);
+	}
+	state.ClearGraphqlTables();
+	for (auto &queue : registered.queues) {
+		state.DropQueue(queue.name);
+	}
+	for (auto &group : registered.groups) {
+		state.DropGroup(group.name);
+	}
+	for (auto &middleware : registered.middlewares) {
+		QuackapiMiddlewareRegistry::Get(db).Drop(middleware.name);
+	}
+	// Dropping a policy or a scheme drops its bindings or its keys.
+	for (auto &policy : registered.masking_policies) {
+		state.DropMaskingPolicy(policy.name);
+	}
+	for (auto &policy : registered.row_access_policies) {
+		state.DropRowAccessPolicy(policy.name);
+	}
+	for (auto &auth : registered.auths) {
+		state.DropAuth(auth.name);
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// The table in the database file
+//===--------------------------------------------------------------------===//
+
+struct SavedRow {
+	string kind;
+	string name;
+	string definition;
+
+	bool operator==(const SavedRow &other) const {
+		return kind == other.kind && name == other.name && definition == other.definition;
+	}
+};
+
+constexpr const char *FORMAT_KIND = "format";
+
+vector<SavedRow> EncodeRows(Definitions &definitions, bool include_secrets, const string &database) {
+	SavedFormat format;
+	format.version = SAVED_FORMAT_VERSION;
+	format.include_secrets = include_secrets;
+	format.database = database;
+	auto mode = include_secrets ? SecretMode::INCLUDE : SecretMode::LEAVE_OUT;
+	for (auto &login : definitions.logins) {
+		login.secret_missing = login.secret_missing || (!include_secrets && !login.client_secret.empty());
+	}
+	vector<SavedRow> rows;
+	rows.push_back({FORMAT_KIND, "", DefinitionWriter::Write(format, mode)});
+	ForEachKind(definitions, [&](const char *kind, auto &list) {
+		for (auto &definition : list) {
+			rows.push_back({kind, DisplayName(definition), DefinitionWriter::Write(definition, mode)});
+		}
+	});
+	return rows;
+}
+
+SavedFormat DecodeFormat(const vector<SavedRow> &rows) {
+	if (rows.empty() || rows[0].kind != FORMAT_KIND) {
+		throw InvalidInputException("The saved quackapi definitions do not start with their format version");
+	}
+	SavedFormat format;
+	try {
+		format = DefinitionReader::Read<SavedFormat>(rows[0].definition);
+	} catch (std::exception &ex) {
+		throw InvalidInputException("Cannot read the format of the saved quackapi definitions: %s",
+		                            ErrorData(ex).RawMessage());
+	}
+	if (format.version > SAVED_FORMAT_VERSION) {
+		throw InvalidInputException("The definitions in this file were saved by a newer quackapi (format %d, this one "
+		                            "reads up to %d). Update quackapi to restore them",
+		                            format.version, SAVED_FORMAT_VERSION);
+	}
+	return format;
+}
+
+void DecodeRow(const SavedRow &row, Definitions &definitions) {
+	bool found = false;
+	try {
+		ForEachKind(definitions, [&](const char *kind, auto &list) {
+			if (row.kind == kind) {
+				using T = typename std::remove_reference<decltype(list)>::type::value_type;
+				list.push_back(DefinitionReader::Read<T>(row.definition));
+				found = true;
+			}
+		});
+	} catch (std::exception &ex) {
+		throw InvalidInputException("Cannot read the saved %s \"%s\": %s", row.kind, row.name,
+		                            ErrorData(ex).RawMessage());
+	}
+	if (!found) {
+		throw InvalidInputException("Cannot read the saved %s \"%s\": this version of quackapi does not know that kind",
+		                            row.kind, row.name);
+	}
+}
+
+//! Access to _quackapi.definitions in the database that route handlers run in.
+class SavedTable {
+public:
+	explicit SavedTable(DatabaseInstance &db) : con(db) {
+		auto &manager = DatabaseManager::Get(db);
+		auto name = manager.GetDefaultDatabase();
+		auto attached = manager.GetDatabase(name);
+		if (!attached) {
+			throw InvalidInputException("quackapi: this session has no default database");
+		}
+		database = name.GetIdentifierName();
+		read_only = attached->IsReadOnly();
+		in_memory = attached->GetCatalog().InMemory();
+		schema_sql = Quote(database) + "." + Quote(SAVED_SCHEMA);
+		table_sql = schema_sql + "." + Quote(SAVED_TABLE);
+	}
+
+	bool Exists() {
+		// system.main: a macro in the file cannot stand in for the catalog function. Views are not listed.
+		auto result = Run("SELECT count(*) FROM system.main.duckdb_tables() "
+		                  "WHERE database_name = $1 AND schema_name = $2 AND table_name = $3",
+		                  Value(database), Value(SAVED_SCHEMA), Value(SAVED_TABLE));
+		return result->Fetch()->GetValue(0, 0).GetValue<int64_t>() > 0;
+	}
+
+	//! Rows in saved order, the format row first. Empty when nothing was saved.
+	vector<SavedRow> Read() {
+		vector<SavedRow> rows;
+		if (!Exists()) {
+			return rows;
+		}
+		auto result = Run("SELECT kind, name, definition FROM " + table_sql + " ORDER BY position");
+		while (auto chunk = result->Fetch()) {
+			if (chunk->size() == 0) {
+				break;
+			}
+			for (idx_t i = 0; i < chunk->size(); i++) {
+				rows.push_back({chunk->GetValue(0, i).ToString(), chunk->GetValue(1, i).ToString(),
+				                chunk->GetValue(2, i).ToString()});
+			}
+		}
+		return rows;
+	}
+
+	//! Make the table hold exactly these rows, writing only the positions that differ.
+	void Write(const vector<SavedRow> &rows) {
+		RequireWritable("save");
+		Run("BEGIN TRANSACTION");
+		try {
+			Run("CREATE SCHEMA IF NOT EXISTS " + schema_sql);
+			Run("CREATE TABLE IF NOT EXISTS " + table_sql +
+			    " (position BIGINT NOT NULL, kind VARCHAR NOT NULL, name VARCHAR NOT NULL, "
+			    "definition VARCHAR NOT NULL)");
+			auto old_rows = Read();
+			for (idx_t i = 0; i < MaxValue(old_rows.size(), rows.size()); i++) {
+				if (i < old_rows.size() && i < rows.size() && old_rows[i] == rows[i]) {
+					continue;
+				}
+				auto position = Value::BIGINT(NumericCast<int64_t>(i));
+				if (i < old_rows.size()) {
+					Run("DELETE FROM " + table_sql + " WHERE position = $1", position);
+				}
+				if (i < rows.size()) {
+					Run("INSERT INTO " + table_sql + " VALUES ($1, $2, $3, $4)", position, Value(rows[i].kind),
+					    Value(rows[i].name), Value(rows[i].definition));
+				}
+			}
+			Run("COMMIT");
+		} catch (...) {
+			con.Query("ROLLBACK");
+			throw;
+		}
+	}
+
+	bool Drop() {
+		RequireWritable("forget");
+		if (!Exists()) {
+			return false;
+		}
+		Run("DROP TABLE " + table_sql);
+		// Fails when the schema holds something else, which then stays.
+		con.Query("DROP SCHEMA " + schema_sql);
+		return true;
+	}
+
+	bool ReadOnly() const {
+		return read_only;
+	}
+	const string &Database() const {
+		return database;
+	}
+	Connection &GetConnection() {
+		return con;
+	}
+
+private:
+	static string Quote(const string &identifier) {
+		return "\"" + StringUtil::Replace(identifier, "\"", "\"\"") + "\"";
+	}
+	void RequireWritable(const char *action) {
+		if (in_memory) {
+			throw InvalidInputException("quackapi_%s: \"%s\" is an in-memory database, so it has no file to keep "
+			                            "definitions in. Open a database file, for example: duckdb app.db",
+			                            action, database);
+		}
+		if (read_only) {
+			throw InvalidInputException("quackapi_%s: \"%s\" is open read-only", action, database);
+		}
+	}
+	template <class... ARGS>
+	unique_ptr<QueryResult> Run(const string &sql, ARGS... args) {
+		unique_ptr<QueryResult> result = con.Query(sql, args...);
+		if (result->HasError()) {
+			result->ThrowError();
+		}
+		return result;
+	}
+
+	Connection con;
+	string database;
+	string schema_sql;
+	string table_sql;
+	bool read_only;
+	bool in_memory;
+};
+
+//! Whether this session's definitions and the file's are the same set.
+class SavedState : public ObjectCacheEntry {
+public:
+	static constexpr const char *CACHE_KEY = "quackapi_saved_state";
+
+	static string ObjectType() {
+		return "quackapi_saved_state";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx();
+	}
+	static SavedState &Get(DatabaseInstance &db) {
+		auto state = db.GetObjectCache().GetOrCreate<SavedState>(CACHE_KEY);
+		if (!state) {
+			throw InternalException("quackapi: failed to create the saved-definitions state");
+		}
+		return *state;
+	}
+
+	//! Held while the table is read or written, so that the last writer has seen every change.
+	std::mutex mutex;
+	//! This session saved or restored the definitions.
+	bool in_use = false;
+	bool read_only = false;
+	bool include_secrets = false;
+};
+
+//===--------------------------------------------------------------------===//
+// What stops a restored definition from working
+//===--------------------------------------------------------------------===//
+
+string AuthProblem(DatabaseInstance &db, const string &scheme) {
+	QuackapiAuth auth;
+	if (scheme.empty() || QuackapiState::Get(db).GetAuth(scheme, auth)) {
+		return string();
+	}
+	return "auth scheme \"" + scheme + "\" does not exist, so every request is refused";
+}
+
+string HandlerProblem(Connection &con, const string &sql) {
+	string exec_param;
+	if (QuackapiExecRouteParam(sql, exec_param)) {
+		return string();
+	}
+	auto prepared = con.Prepare(sql);
+	return prepared->HasError() ? prepared->GetError() : string();
+}
+
+string TableProblem(Connection &con, const string &table_name) {
+	auto prepared = con.Prepare("SELECT 1 FROM " + table_name);
+	return prepared->HasError() ? "its table cannot be found: " + prepared->GetError() : string();
+}
+
+template <class T>
+string Problem(DatabaseInstance &, Connection &, const T &) {
+	return string();
+}
+string Problem(DatabaseInstance &, Connection &, const QuackapiAuth &auth) {
+	if (!auth.NeedsSecret()) {
+		return string();
+	}
+	return "its secret is not saved, so every token is refused until CREATE OR REPLACE AUTH sets it again";
+}
+string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route) {
+	auto problem = AuthProblem(db, route.require_auth);
+	if (problem.empty() && !route.body_schema.empty()) {
+		auto load = con.Query("LOAD json_schema");
+		problem = load->HasError() ? "BODY SCHEMA needs the json_schema extension: " + load->GetError() : string();
+	}
+	return problem.empty() ? HandlerProblem(con, route.handler_sql) : problem;
+}
+string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &login) {
+	if (!login.secret_missing) {
+		return string();
+	}
+	return "its client secret is not saved, so every sign-in is refused until CREATE OR REPLACE LOGIN sets it again";
+}
+string Problem(DatabaseInstance &db, Connection &con, const QuackapiStream &stream) {
+	auto problem = AuthProblem(db, stream.require_auth);
+	return problem.empty() ? HandlerProblem(con, stream.handler_sql) : problem;
+}
+string Problem(DatabaseInstance &, Connection &con, const QuackapiMiddleware &middleware) {
+	return HandlerProblem(con, middleware.handler_sql);
+}
+string Problem(DatabaseInstance &, Connection &con, const QuackapiRowAccessBinding &binding) {
+	return TableProblem(con, binding.table_name);
+}
+string Problem(DatabaseInstance &, Connection &con, const QuackapiMaskingBinding &binding) {
+	return TableProblem(con, binding.table_name);
+}
+string Problem(DatabaseInstance &db, Connection &, const QuackapiGraphqlRoute &route) {
+	return AuthProblem(db, route.require_auth);
+}
+
+vector<QuackapiRestoredDefinition> DescribeDefinitions(DatabaseInstance &db, Connection &con,
+                                                       Definitions &definitions) {
+	vector<QuackapiRestoredDefinition> result;
+	ForEachKind(definitions, [&](const char *kind, auto &list) {
+		for (auto &definition : list) {
+			result.push_back({kind, DisplayName(definition), Problem(db, con, definition)});
+		}
+	});
+	return result;
+}
+
+//===--------------------------------------------------------------------===//
+// Table functions
+//===--------------------------------------------------------------------===//
+
+struct SaveBindData : public TableFunctionData {
+	bool include_secrets_given = false;
+	bool include_secrets = false;
+	bool replace = false;
+};
+
+struct RowsState : public GlobalTableFunctionState {
+	bool initialized = false;
+	vector<vector<Value>> rows;
+	idx_t offset = 0;
+};
+
+unique_ptr<GlobalTableFunctionState> RowsInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<RowsState>();
+}
+
+//! Runs FILL on the first call (never while binding or explaining) and emits the rows it returns.
+template <vector<vector<Value>> (*FILL)(ClientContext &, const FunctionData &)>
+void RowsExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &state = data_p.global_state->Cast<RowsState>();
+	if (!state.initialized) {
+		state.rows = FILL(context, *data_p.bind_data);
+		state.initialized = true;
+	}
+	idx_t count = 0;
+	for (; state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE; state.offset++, count++) {
+		auto &row = state.rows[state.offset];
+		for (idx_t col = 0; col < row.size(); col++) {
+			output.SetValue(col, count, row[col]);
+		}
+	}
+	output.SetChildCardinality(count);
+}
+
+void VarcharColumns(vector<LogicalType> &return_types, vector<Identifier> &names, const vector<string> &columns) {
+	for (auto &column : columns) {
+		return_types.emplace_back(LogicalType::VARCHAR);
+		names.emplace_back(column);
+	}
+}
+
+unique_ptr<FunctionData> SaveBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                                  vector<Identifier> &names) {
+	auto bind_data = make_uniq<SaveBindData>();
+	auto read = [&](const char *name, bool &value) {
+		auto entry = input.named_parameters.find(Identifier(name));
+		if (entry == input.named_parameters.end()) {
+			return false;
+		}
+		if (entry->second.IsNull()) {
+			throw InvalidInputException("quackapi_save: %s must be true or false", name);
+		}
+		value = entry->second.GetValue<bool>();
+		return true;
+	};
+	bind_data->include_secrets_given = read("include_secrets", bind_data->include_secrets);
+	read("replace", bind_data->replace);
+	VarcharColumns(return_types, names, {"status"});
+	return std::move(bind_data);
+}
+
+vector<vector<Value>> Save(ClientContext &context, const FunctionData &data) {
+	auto &options = data.Cast<SaveBindData>();
+	auto &db = *context.db;
+	auto &state = SavedState::Get(db);
+	std::lock_guard<std::mutex> lock(state.mutex);
+	SavedTable table(db);
+	if (!state.in_use && !options.replace && table.Read().size() > 1) {
+		throw InvalidInputException("quackapi_save: this file already has saved definitions that this session has not "
+		                            "restored. Run quackapi_restore() before creating anything, or replace them with "
+		                            "quackapi_save(replace := true)");
+	}
+	// Without the option, a file keeps the choice that was made for it in this session or restored with it.
+	auto include_secrets = options.include_secrets_given ? options.include_secrets : state.include_secrets;
+	auto definitions = SnapshotDefinitions(db);
+	table.Write(EncodeRows(definitions, include_secrets, table.Database()));
+	state.in_use = true;
+	state.read_only = false;
+	state.include_secrets = include_secrets;
+
+	auto count = CountDefinitions(definitions);
+	auto status = StringUtil::Format("Saved %llu definition%s in %s. Later CREATE and DROP statements update them",
+	                                 (unsigned long long)count, count == 1 ? "" : "s", table.Database());
+	string left_out;
+	for (auto &auth : definitions.auths) {
+		if (!include_secrets && !auth.secret.empty()) {
+			left_out += (left_out.empty() ? "" : ", ") + auth.name;
+		}
+	}
+	for (auto &login : definitions.logins) {
+		if (login.secret_missing) {
+			left_out += (left_out.empty() ? "" : ", ") + login.name;
+		}
+	}
+	if (!left_out.empty()) {
+		status += ". Not saved: the secret of " + left_out;
+	}
+	return {{Value(status)}};
+}
+
+unique_ptr<FunctionData> RestoreBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+                                     vector<Identifier> &names) {
+	VarcharColumns(return_types, names, {"kind", "name", "problem"});
+	return make_uniq<TableFunctionData>();
+}
+
+vector<vector<Value>> Restore(ClientContext &context, const FunctionData &) {
+	vector<vector<Value>> rows;
+	for (auto &restored : QuackapiRestoreSaved(*context.db)) {
+		rows.push_back({Value(restored.kind), Value(restored.name),
+		                restored.problem.empty() ? Value(LogicalType::VARCHAR) : Value(restored.problem)});
+	}
+	return rows;
+}
+
+unique_ptr<FunctionData> SavedBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+                                   vector<Identifier> &names) {
+	VarcharColumns(return_types, names, {"kind", "name", "definition"});
+	return make_uniq<TableFunctionData>();
+}
+
+//! Reads the file only: nothing is registered and no saved SQL is prepared.
+vector<vector<Value>> Saved(ClientContext &context, const FunctionData &) {
+	auto &db = *context.db;
+	std::lock_guard<std::mutex> lock(SavedState::Get(db).mutex);
+	auto saved = SavedTable(db).Read();
+	vector<vector<Value>> rows;
+	if (saved.empty()) {
+		return rows;
+	}
+	DecodeFormat(saved);
+	Definitions definitions;
+	for (idx_t i = 1; i < saved.size(); i++) {
+		DecodeRow(saved[i], definitions);
+	}
+	ForEachKind(definitions, [&](const char *kind, auto &list) {
+		for (auto &definition : list) {
+			rows.push_back({Value(kind), Value(DisplayName(definition)),
+			                Value(DefinitionWriter::Write(definition, SecretMode::LISTING))});
+		}
+	});
+	return rows;
+}
+
+unique_ptr<FunctionData> ForgetBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+                                    vector<Identifier> &names) {
+	VarcharColumns(return_types, names, {"status"});
+	return make_uniq<TableFunctionData>();
+}
+
+vector<vector<Value>> Forget(ClientContext &context, const FunctionData &) {
+	auto &db = *context.db;
+	auto &state = SavedState::Get(db);
+	std::lock_guard<std::mutex> lock(state.mutex);
+	SavedTable table(db);
+	auto dropped = table.Drop();
+	state.in_use = false;
+	state.include_secrets = false;
+	return {{Value(dropped ? "Removed the saved definitions from " + table.Database() +
+	                             ". Those in use now last until it closes"
+	                       : "Nothing was saved in " + table.Database())}};
+}
+
+} // namespace
+
+vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
+	auto &state = SavedState::Get(db);
+	std::lock_guard<std::mutex> lock(state.mutex);
+	SavedTable table(db);
+	if (state.in_use) {
+		// Already the same set: a second restore, or a second server, only reports it.
+		auto definitions = SnapshotDefinitions(db);
+		return DescribeDefinitions(db, table.GetConnection(), definitions);
+	}
+	auto saved = table.Read();
+	if (saved.empty()) {
+		return {};
+	}
+	// Read everything before registering anything: a route without the policy, scheme or middleware
+	// that could not be read would be more open than the one that was saved.
+	auto format = DecodeFormat(saved);
+	Definitions definitions;
+	for (idx_t i = 1; i < saved.size(); i++) {
+		DecodeRow(saved[i], definitions);
+	}
+	for (auto &binding : definitions.row_access_bindings) {
+		FollowRename(binding.table_name, format.database, table.Database());
+	}
+	for (auto &binding : definitions.masking_bindings) {
+		FollowRename(binding.table_name, format.database, table.Database());
+	}
+	auto present = SnapshotDefinitions(db);
+	if (CountDefinitions(present) > 0) {
+		throw InvalidInputException("This session already has definitions of its own. Restore the saved ones before "
+		                            "creating any, or replace them with quackapi_save(replace := true)");
+	}
+	try {
+		ForEachKind(definitions, [&](const char *, auto &list) {
+			for (auto &definition : list) {
+				Register(db, definition);
+			}
+		});
+	} catch (...) {
+		Unregister(db);
+		throw;
+	}
+	state.in_use = true;
+	state.read_only = table.ReadOnly();
+	state.include_secrets = format.include_secrets;
+	return DescribeDefinitions(db, table.GetConnection(), definitions);
+}
+
+void QuackapiKeepSaved(ClientContext &context) {
+	auto &db = *context.db;
+	auto &state = SavedState::Get(db);
+	std::lock_guard<std::mutex> lock(state.mutex);
+	if (!state.in_use || state.read_only) {
+		return;
+	}
+	try {
+		auto definitions = SnapshotDefinitions(db);
+		SavedTable table(db);
+		table.Write(EncodeRows(definitions, state.include_secrets, table.Database()));
+	} catch (std::exception &ex) {
+		throw IOException("The change is in effect, but it could not be saved, so a restart would undo it. Run "
+		                  "quackapi_save() to try again. The error was: %s",
+		                  ErrorData(ex).RawMessage());
+	}
+}
+
+bool QuackapiHasUnusedSaved(DatabaseInstance &db) {
+	auto &state = SavedState::Get(db);
+	std::lock_guard<std::mutex> lock(state.mutex);
+	return !state.in_use && SavedTable(db).Exists();
+}
+
+void RegisterQuackapiSavedFunctions(ExtensionLoader &loader) {
+	TableFunction save("quackapi_save", {}, RowsExec<Save>, SaveBind, RowsInit);
+	AddNamedParameter(save, "include_secrets", LogicalType::BOOLEAN);
+	AddNamedParameter(save, "replace", LogicalType::BOOLEAN);
+	loader.RegisterFunction(save);
+	loader.RegisterFunction(TableFunction("quackapi_restore", {}, RowsExec<Restore>, RestoreBind, RowsInit));
+	loader.RegisterFunction(TableFunction("quackapi_saved", {}, RowsExec<Saved>, SavedBind, RowsInit));
+	loader.RegisterFunction(TableFunction("quackapi_forget", {}, RowsExec<Forget>, ForgetBind, RowsInit));
+}
+
+} // namespace duckdb
