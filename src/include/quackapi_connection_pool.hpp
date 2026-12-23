@@ -33,6 +33,8 @@ struct QuackapiConnection {
 	std::string remote_addr, local_addr;
 	int remote_port = 0, local_port = 0;
 	size_t requests_served = 0;
+	//! Bytes that must be waiting before the poller reports the socket; above 1 while a request is arriving.
+	std::atomic<size_t> low_water {1};
 	//! steady_clock ticks since the connection went idle, or one of the states below.
 	std::atomic<int64_t> idle_since {ACTIVE};
 
@@ -111,6 +113,8 @@ private:
 	void Serve(QuackapiConnection &connection);
 	//! Watch for the next request. After this returns another worker may own the connection.
 	bool Arm(QuackapiConnection &connection, bool first);
+	//! Watch until `bytes` are waiting, so a request that trickles in holds no worker meanwhile.
+	bool Watch(QuackapiConnection &connection, bool first, size_t bytes);
 	void Close(QuackapiConnection &connection);
 	void ExpireIdle();
 
