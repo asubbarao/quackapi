@@ -3,7 +3,8 @@
 // marked "quackapi" below: its own namespace, request-scoped payload limits,
 // SocketStream::set_write_timeout
 // for per-route IO deadlines, the file request handler running for HEAD and
-// 304s, and 0.56's server WebSocket read timeout (ws::Timeout).
+// 304s, 0.56's server WebSocket read timeout (ws::Timeout), and binding that
+// stops at the first of a host's addresses whose port is in use.
 
 //
 //  httplib.h
@@ -13071,12 +13072,25 @@ Server::create_server_socket(const std::string &host, int port,
   return detail::create_socket(
       host, std::string(), port, address_family_, socket_flags, tcp_nodelay_,
       ipv6_v6only_, std::move(socket_options),
-      [&](socket_t sock, struct addrinfo &ai, bool & /*quit*/) -> bool {
+      [&](socket_t sock, struct addrinfo &ai, bool &quit) -> bool {
+        // quackapi: a port in use on one of the host's addresses is a failure.
+        // Trying the next one would serve "localhost" on ::1 while another
+        // server answers on 127.0.0.1.
+        auto address_in_use = []() {
+#ifdef _WIN32
+          auto error = WSAGetLastError();
+          return error == WSAEADDRINUSE || error == WSAEACCES;
+#else
+          return errno == EADDRINUSE;
+#endif
+        };
         if (::bind(sock, ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen))) {
+          quit = address_in_use();
           output_error_log(Error::BindIPAddress, nullptr);
           return false;
         }
         if (::listen(sock, CPPHTTPLIB_LISTEN_BACKLOG)) {
+          quit = address_in_use();
           output_error_log(Error::Listen, nullptr);
           return false;
         }

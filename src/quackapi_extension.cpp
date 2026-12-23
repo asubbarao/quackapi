@@ -352,6 +352,13 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		}
 		bind_data->limits.cancel_on_disconnect = cancel_entry->second.GetValue<bool>();
 	}
+	auto reuse_port_entry = input.named_parameters.find("reuse_port");
+	if (reuse_port_entry != input.named_parameters.end()) {
+		if (reuse_port_entry->second.IsNull()) {
+			throw InvalidInputException("reuse_port must not be NULL");
+		}
+		bind_data->limits.reuse_port = reuse_port_entry->second.GetValue<bool>();
+	}
 	auto cache_entry = input.named_parameters.find("handler_cache");
 	if (cache_entry != input.named_parameters.end()) {
 		if (cache_entry->second.IsNull()) {
@@ -672,14 +679,23 @@ static void RequestExec(ClientContext &context, TableFunctionInput &data_p, Data
 	string body;
 	string content_type;
 	unordered_map<string, string> resp_headers;
+	const auto nesting = QuackapiGetNesting(context);
 	QuackapiServeOptions opts = bind_data.limits;
+	opts.nesting = nesting.Inner();
 	opts.log_level = ParseQuackapiLogLevel(bind_data.log_level);
 	opts.access_log = false;
 	if (!bind_data.access_log.empty()) {
 		ParseAccessLogString(bind_data.access_log, opts.access_log, opts.access_log_table);
 	}
-	QuackapiInProcessRequest(*context.db, bind_data.method, bind_data.path, bind_data.body, status, body, content_type,
-	                         &bind_data.req_headers, &resp_headers, &opts);
+	if (nesting.AtLimit()) {
+		status = 508;
+		content_type = "application/json";
+		body = StringUtil::Format("{\"detail\":\"quackapi_request nested past quackapi_max_nesting_depth (%lld)\"}",
+		                          nesting.max_depth);
+	} else {
+		QuackapiInProcessRequest(*context.db, bind_data.method, bind_data.path, bind_data.body, status, body,
+		                         content_type, &bind_data.req_headers, &resp_headers, &opts);
+	}
 	output.SetValue(0, 0, Value::INTEGER(status));
 	output.SetValue(1, 0, Value::BLOB(const_data_ptr_cast(body.data()), body.size()));
 	output.SetValue(2, 0, Value(content_type));
@@ -1228,6 +1244,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "quackapi_selfdispatch tasks admitted to DuckDB's native scheduler at once; past it, rows run "
 	    "one at a time on the calling thread (0: always)",
 	    LogicalType::BIGINT, Value::BIGINT(256));
+	config.AddExtensionOption("quackapi_max_nesting_depth",
+	                          "How many quackapi_selfdispatch and quackapi_request calls may nest inside one another; "
+	                          "a deeper dispatch returns a 422 receipt and a deeper request a 508 response",
+	                          LogicalType::BIGINT, Value::BIGINT(32));
 	config.AddExtensionOption("quackapi_graphql_allow_all", "Explicit legacy opt-in to public GraphQL catalog exposure",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	// quackapi_serve() / quackapi_serve(port) with batteries-included options.
@@ -1260,6 +1280,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "http_client", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "pg_dsn", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "block", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "reuse_port", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "cancel_on_disconnect", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "handler_cache", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "query_timeout_ms", LogicalType::BIGINT);
