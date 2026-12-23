@@ -47,6 +47,7 @@
 #include "duckdb/parser/literal.hpp"
 
 #include "quackapi_auth.hpp"
+#include "quackapi_direct_select.hpp"
 #include "quackapi_graphql.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_policy.hpp"
@@ -5128,9 +5129,8 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			}
 		}
 
-		// Fresh DuckDB prepare every request:
-		// no SQL-keyed body/plan cache — mutable tables and volatile functions
-		// (now/uuid) must re-execute.
+		// Plan the handler on every request: no SQL-keyed body/plan cache —
+		// mutable tables and volatile functions (now/uuid) must re-execute.
 		if (has_body_named && match.route.body_blob && !exec_route) {
 			handler_sql = RewriteTypedBodyParameter(handler_sql, "BLOB");
 		} else if (has_body_named && !match.route.body_type.empty() && !exec_route) {
@@ -5149,15 +5149,30 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		// An exec route prepares a stand-in that names its one parameter, so the
 		// request's SQL text goes through the same binding and PARAM validation
 		// (MIN_LENGTH, DEFAULT, HEADER, …) as any other route parameter.
-		auto prepared_owned = con.Prepare(exec_route ? "SELECT $" + exec_param : handler_sql);
+		// A handler already described under this catalog skips Prepare; its one plan
+		// is made at execute, with the request's values.
+		QuackapiCatalogStamp catalog_stamp;
+		shared_ptr<const QuackapiHandlerSignature> signature;
+		if (options.handler_cache && !exec_route) {
+			catalog_stamp = QuackapiHandlerCache::Stamp(con);
+			signature = qa_state.HandlerCache().Find(handler_sql, catalog_stamp);
+		}
+		unique_ptr<PreparedStatement> prepared;
+		if (!signature) {
+			prepared = con.Prepare(exec_route ? "SELECT $" + exec_param : handler_sql);
+		}
 		sql_prepare_ms =
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prepare_started).count();
-		if (prepared_owned->HasError()) {
-			SetInternalError(res, prepared_owned->GetError());
-			finish();
-			return;
+		if (prepared) {
+			if (prepared->HasError()) {
+				SetInternalError(res, prepared->GetError());
+				finish();
+				return;
+			}
+			if (options.handler_cache && !exec_route) {
+				qa_state.HandlerCache().Store(con, handler_sql, catalog_stamp, *prepared);
+			}
 		}
-		PreparedStatement *prepared = prepared_owned.get();
 		const BodyFormat body_format = ResolveBodyFormat(match.route, req);
 
 		// The database types the columns: cast each provided param to the type
@@ -5165,13 +5180,14 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		// $claims_* params are server-verified: bind from claims or SQL NULL
 		// (never 422 for a missing claim).
 		// PARAM … DEFAULT makes a query/path param optional (bind default/NULL).
-		auto expected_types = prepared->GetExpectedParameterTypes();
+		const auto expected_types = signature ? signature->expected_types : prepared->GetExpectedParameterTypes();
+		const auto &named_parameters = signature ? signature->named_parameters : prepared->GetNamedParameterMap();
 		identifier_map_t<BoundParameterData> named_values;
 		vector<QuackapiValidationIssue> validation_issues;
 		// Track raw strings for execute-time conversion error → param name recovery.
 		case_insensitive_map_t<std::pair<string, string>> bound_raw; // name -> (loc, raw)
 
-		for (auto &entry : prepared->GetNamedParameterMap()) {
+		for (auto &entry : named_parameters) {
 			auto &param_name = entry.first.GetIdentifierName();
 			if (match.route.body_blob && StringUtil::CIEquals(param_name, "body")) {
 				// No text cast, UTF-8 check or escape decoding. Reserved binding wins
@@ -5544,6 +5560,31 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				}
 				finish();
 				return;
+			}
+		} else if (signature) {
+			if (signature->direct) {
+				bool applicable = true;
+				result = QuackapiDirectSelect::TryRun(con, *signature->statement, named_values, applicable);
+				if (!applicable) {
+					signature->direct = false;
+				}
+			}
+			if (!result) {
+				QueryParameters parameters;
+				parameters.statement_args = named_values;
+				result = con.context->Query(signature->statement->Copy(), parameters);
+			}
+			sql_execute_ms =
+			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
+			if (result->HasError() && !deadline.Expired() && !deadline.Disconnected()) {
+				// Planning and execution now fail in one place. A handler that cannot be
+				// planned without values either is broken, whatever the client sent.
+				auto recheck = con.Prepare(handler_sql);
+				if (recheck->HasError()) {
+					SetInternalError(res, recheck->GetError());
+					finish();
+					return;
+				}
 			}
 		} else {
 			result = prepared->Execute(named_values);

@@ -77,6 +77,8 @@ struct QuackapiServeOptions {
 	int64_t max_request_bytes = static_cast<int64_t>(QUACKAPI_PAYLOAD_MAX_LENGTH);
 	//! Treat downstream socket EOF as cancellation (opt-in; half-close is otherwise legal).
 	bool cancel_on_disconnect = false;
+	//! Remember each handler's parameters so a repeat request plans its SQL once instead of twice.
+	bool handler_cache = true;
 
 	// --- Batteries: logging (ON by default) ---
 	//! Access log + server log verbosity. Default INFO.
