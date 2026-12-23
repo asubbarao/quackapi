@@ -385,7 +385,7 @@ execution paths that are intentionally separate.
 
 | Object | Survives process restart? |
 |--------|---------------------------|
-| Routes, auth, groups, queues (options), streams, policies | **No** — re-run DDL after reopen (instance registry) |
+| Routes, auth, groups, queues (options), streams, policies, middleware, GraphQL | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
 | `quackapi_jobs` rows | **Yes** — normal table in your `.db` file |
 | Table data | **Yes** |
 

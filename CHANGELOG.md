@@ -35,6 +35,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   process ([#76]).
 - `trusted_proxies := '127.0.0.1'` on `quackapi_serve` gives rate limits and logs each visitor's address when a proxy is
   in front. The new [HTTPS guide](docs/guide/https.md) has tested Caddy and nginx setups ([#97]).
+- `quackapi_save()` keeps routes, auth schemes, groups, streams and the rest in the database file, and
+  `quackapi_serve(8000, restore := true)` brings them back ([#94]). JWT secrets are left out unless you ask for them.
+  See [Keep your API after a restart](docs/guide/after-a-restart.md).
 
 ### Changed
 
@@ -159,3 +162,4 @@ DuckDB 1.5.4.
 [#100]: https://github.com/asubbarao/quackapi/pull/100
 [#99]: https://github.com/asubbarao/quackapi/pull/99
 [#98]: https://github.com/asubbarao/quackapi/pull/98
+[#94]: https://github.com/asubbarao/quackapi/pull/94

@@ -1,0 +1,105 @@
+# name: test/sql/quackapi_saved_routes.test
+# description: Table APIs, checked parameters and route descriptions after quackapi_restore
+# group: [sql]
+
+require quackapi
+
+require json
+
+load {TEST_DIR}/quackapi_saved_routes.db
+
+statement ok
+CREATE TYPE size AS ENUM ('small', 'large');
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+INSERT INTO items VALUES (1, 'pen');
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('keys', 'saved-routes-key', 'svc');
+
+statement ok
+CREATE API FOR TABLE items WRITABLE REQUIRE keys;
+
+statement ok
+CREATE ROUTE checked GET '/checked' SUMMARY 'Sizes' DESCRIPTION 'By code' TAGS 'a,b' DEPRECATED
+  PARAM code VARCHAR PATTERN '^[a-z]+$' PARAM size size
+  AS SELECT $code AS code, $size::VARCHAR AS size;
+
+statement ok
+CREATE ROUTE rows GET '/rows' FORMAT csv WITH (stream := true) AS SELECT 1 AS n;
+
+statement ok
+FROM quackapi_save();
+
+statement ok
+CREATE TABLE before_restart AS SELECT position, kind, name, definition FROM _quackapi.definitions;
+
+restart
+
+query I
+SELECT count(problem) FROM quackapi_restore();
+----
+0
+
+# Every definition came back exactly as it was saved.
+statement ok
+FROM quackapi_forget();
+
+statement ok
+FROM quackapi_save();
+
+query I
+SELECT count(*) FROM (
+  (SELECT position, kind, name, definition FROM _quackapi.definitions EXCEPT ALL FROM before_restart)
+  UNION ALL
+  (FROM before_restart EXCEPT ALL SELECT position, kind, name, definition FROM _quackapi.definitions));
+----
+0
+
+# The table API still asks for a key, and still writes.
+query I
+SELECT status FROM quackapi_request('GET', '/items');
+----
+401
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/items?name=pen',
+  headers := MAP {'X-API-Key': 'saved-routes-key'});
+----
+200	[{"id":1,"name":"pen"}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/items', body := '{"id":2,"name":"ink"}',
+  headers := MAP {'X-API-Key': 'saved-routes-key', 'Content-Type': 'application/json'});
+----
+201
+
+# Types and patterns are checked again.
+query I
+SELECT status FROM quackapi_request('GET', '/checked?code=abc&size=small');
+----
+200
+
+query I
+SELECT status FROM quackapi_request('GET', '/checked?code=123&size=small');
+----
+422
+
+query I
+SELECT status FROM quackapi_request('GET', '/checked?code=abc&size=huge');
+----
+422
+
+statement ok
+DROP API FOR TABLE items;
+
+query I
+SELECT count(*) FROM quackapi_saved() WHERE contains(definition, 'table_api');
+----
+0

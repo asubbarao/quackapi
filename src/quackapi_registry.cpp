@@ -342,37 +342,42 @@ string QuackapiState::AddApiKey(const string &auth_name, const string &raw_key, 
 	if (subject.empty()) {
 		throw InvalidInputException("quackapi_add_api_key: subject must not be empty");
 	}
+	QuackapiApiKeyEntry entry;
+	entry.auth_name = auth_name;
+	entry.key_hash = QuackapiSha256(raw_key);
+	entry.subject = subject;
+	AddApiKeyEntry(std::move(entry));
+	return subject;
+}
+
+void QuackapiState::AddApiKeyEntry(QuackapiApiKeyEntry entry) {
 	// Validate auth scheme under the same lock as the key insert.
 	std::lock_guard<std::mutex> lock(auths_mutex);
 	const QuackapiAuth *auth_ptr = nullptr;
 	for (auto &auth : auths) {
-		if (StringUtil::CIEquals(auth.name, auth_name)) {
+		if (StringUtil::CIEquals(auth.name, entry.auth_name)) {
 			auth_ptr = &auth;
 			break;
 		}
 	}
 	if (!auth_ptr) {
-		throw InvalidInputException("Auth \"%s\" does not exist", auth_name);
+		throw InvalidInputException("Auth \"%s\" does not exist", entry.auth_name);
 	}
 	if (auth_ptr->kind != QuackapiAuthKind::API_KEY) {
-		throw InvalidInputException("Auth \"%s\" is not an API_KEY scheme", auth_name);
+		throw InvalidInputException("Auth \"%s\" is not an API_KEY scheme", entry.auth_name);
 	}
-	QuackapiApiKeyEntry entry;
 	// Store the canonical scheme name from the registry (not the caller's casing).
 	entry.auth_name = auth_ptr->name;
-	entry.key_hash = QuackapiSha256(raw_key);
-	entry.subject = subject;
 	// Replace existing key with the same hash (same raw key re-added).
 	for (auto &existing : api_keys) {
 		if (StringUtil::CIEquals(existing.auth_name, entry.auth_name) &&
 		    QuackapiConstantTimeEquals(existing.key_hash, entry.key_hash)) {
-			existing.subject = subject;
+			existing.subject = entry.subject;
 			existing.auth_name = entry.auth_name;
-			return subject;
+			return;
 		}
 	}
 	api_keys.push_back(std::move(entry));
-	return subject;
 }
 
 vector<QuackapiApiKeyEntry> QuackapiState::SnapshotApiKeys(const string &auth_name) {
