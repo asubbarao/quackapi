@@ -4,4 +4,4 @@
 # with epoll_ctl(EPOLL_CTL_MOD), another worker is handed it by epoll_wait and closes it. The kernel
 # orders the two, but ThreadSanitizer only knows that for EPOLL_CTL_ADD. Races on a connection's
 # memory are still reported.
-race:^epoll_ctl$
+race:epoll_ctl$

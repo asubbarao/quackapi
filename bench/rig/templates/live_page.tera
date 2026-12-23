@@ -1,0 +1,17 @@
+{# The live page: an empty body that the server fills every 2 seconds. No row. #}
+<style>
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 24px 32px }
+.charts svg { width: 100%; height: auto; display: block }
+.charts h3 { margin-bottom: 4px }
+#live section > h3 { margin-top: 20px }
+#live td.sql, #live th.sql { text-align: left; white-space: normal; min-width: 240px }
+</style>
+<main class="wide" id="live"><section><h1>Waiting for the first sample</h1></section></main>
+<script>
+{
+  const live = document.getElementById('live'), source = new EventSource('/live/events')
+  source.onmessage = event => { live.innerHTML = JSON.parse(event.data).html }
+  source.onerror = () => { const state = document.getElementById('state'); if (state) { state.textContent = 'Connection lost: the run has ended or the runner stopped.'; state.className = 'error' } }
+}
+</script>
