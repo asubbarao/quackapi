@@ -217,6 +217,17 @@ SELECT status, decode(body) FROM quackapi_request('PUT', '/items/1', '{"name":"i
 ----
 200	{"id":1,"name":"ink","price":null,"size":null,"tags":null,"location":null,"status":"new","label":"ink!"}
 
+# DuckDB keeps text of 12 bytes or less inside the value, so only longer text shows a read of freed memory.
+query II
+SELECT status, decode(body)::JSON ->> '$.tags[0]' FROM quackapi_request('PATCH', '/items/1', '{"tags":["a tag of more than 12 bytes"]}');
+----
+200	a tag of more than 12 bytes
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/items/1', '{"tags":null}');
+----
+200
+
 query II
 SELECT status, decode(body) FROM quackapi_request('PUT', '/items/1', '{"price":3}');
 ----
