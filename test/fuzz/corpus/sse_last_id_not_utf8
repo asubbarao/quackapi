@@ -1,0 +1,3 @@
+GET /stream/sse?last_id=%A5 HTTP/1.1
+Host: x
+

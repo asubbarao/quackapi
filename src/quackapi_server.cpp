@@ -1343,6 +1343,10 @@ bool BindParamValue(const string &raw, const LogicalType &expected, const string
 			return false;
 		}
 	}
+	if (!QuackapiIsValidUtf8(raw)) {
+		err_json = ValidationErrorJson(loc_kind, param_name, "Input should be valid UTF-8 text", "type_error");
+		return false;
+	}
 	Value raw_value(raw);
 	if (expected.id() != LogicalTypeId::VARCHAR && expected.id() != LogicalTypeId::UNKNOWN) {
 		Value casted;
@@ -3828,7 +3832,6 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 				return true;
 			}
 		} catch (std::exception &ex) {
-			// e.g. a binary frame that is not UTF-8: httplib checks UTF-8 on text frames only.
 			err_json = ValidationErrorJson("body", "message", ErrorData(ex).RawMessage(), "value_error");
 		}
 		ws.send(err_json);
