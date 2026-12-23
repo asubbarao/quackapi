@@ -142,6 +142,25 @@ string JoinGroupPrefix(const string &prefix, const string &path) {
 	return p + r;
 }
 
+} // namespace
+
+void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route) {
+	QuackapiGroup group;
+	if (!state.GetGroup(route.group_name, group)) {
+		throw InvalidInputException("Group \"%s\" does not exist", route.group_name);
+	}
+	route.pattern = JoinGroupPrefix(group.prefix, route.pattern);
+	if (route.require_auth.empty()) {
+		route.require_auth = group.require_auth;
+	}
+	if (route.docs.tags.empty()) {
+		route.docs.tags = group.tags;
+	}
+	// policy seam: group.policy reserved for future shared policy; unused in v1.
+}
+
+namespace {
+
 //! TIMEOUT and WITH (timeout_sec): 30 | '30' | '30s' | '5m' | '1h'. Max 24h.
 bool ParseRouteTimeoutSec(const string &raw, int32_t &seconds, string &error) {
 	static const QuackapiDurationRule RULE {"timeout", "timeout must be positive", false, 86400};
@@ -780,26 +799,6 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 	return QuackapiStatement<RouteStatement>::Parsed(std::move(statement));
 }
 
-//! Expand GROUP prefix / default auth / tags before registry insert.
-//! Runtime MatchPattern stays absolute — no request-time rewrite.
-void ExpandGroup(QuackapiState &state, QuackapiRoute &route) {
-	if (route.group_name.empty()) {
-		return;
-	}
-	QuackapiGroup group;
-	if (!state.GetGroup(route.group_name, group)) {
-		throw InvalidInputException("Group \"%s\" does not exist", route.group_name);
-	}
-	route.pattern = JoinGroupPrefix(group.prefix, route.pattern);
-	if (route.require_auth.empty()) {
-		route.require_auth = group.require_auth;
-	}
-	if (route.docs.tags.empty()) {
-		route.docs.tags = group.tags;
-	}
-	// policy seam: group.policy reserved for future shared policy; unused in v1.
-}
-
 //! Load what BODY SCHEMA needs and check that the schema is JSON.
 void ValidateBodySchema(Connection &con, const QuackapiRoute &route) {
 	// BODY SCHEMA depends on Query.Farm's json_schema extension on DuckDB 2.0. Resolve it
@@ -880,7 +879,9 @@ string RouteStatement::Apply(ClientContext &context) {
 		return StringUtil::Format("Dropped route %s", route.name);
 	}
 	QuackapiResolveParams(context, route.params);
-	ExpandGroup(state, route);
+	if (!route.group_name.empty()) {
+		QuackapiJoinGroup(state, route);
+	}
 	// Also rejects a path that is not well formed.
 	const bool has_path_params = HasRoutePathParams(route.pattern);
 	if (!route.schedule.empty() && has_path_params) {

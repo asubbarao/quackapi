@@ -70,6 +70,7 @@ RETURNING *;
 | You want | You write | Guide |
 |---|---|---|
 | An endpoint | `CREATE ROUTE … AS SELECT …` | [Routes](docs/guide/routes-and-params.md) |
+| A whole API from one table | `CREATE API FOR TABLE … WRITABLE` | [Table API](docs/guide/table-api.md) |
 | Checked input, with defaults and limits | `PARAM n INTEGER DEFAULT 20 LE 100` | [Parameters](docs/guide/routes-and-params.md), [request bodies](docs/guide/request-bodies.md) |
 | Sign-in by API key or JWT | `CREATE AUTH …`, then `REQUIRE …` on a route | [Auth](docs/guide/auth.md) |
 | Rows each caller may see | `CREATE ROW ACCESS POLICY …` | [Policies](docs/guide/policies.md) |

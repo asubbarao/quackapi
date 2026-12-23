@@ -18,6 +18,7 @@
 
 #include "quackapi_handler_cache.hpp"
 #include "quackapi_server.hpp"
+#include "quackapi_table_routes.hpp"
 
 namespace duckdb_re2 {
 class Regex;
@@ -201,6 +202,9 @@ struct QuackapiRoute {
 	//! Optional six-field cron expression (seconds first), owned by cronjob.
 	//! Empty means this route is not scheduled.
 	string schedule;
+	//! Set for a route made by CREATE API FOR TABLE, whose SQL is written per request. `handler_sql` is then what it
+	//! runs for a plain request, and what quackapi_routes() shows.
+	shared_ptr<const QuackapiTableApi> table_api;
 };
 
 //! Row-access policy: predicate over table columns + $claims_* (JWT/auth claims).
@@ -287,6 +291,10 @@ public:
 	//! CREATE [OR REPLACE] ROUTE. Throws on duplicate name unless or_replace.
 	void AddRoute(const QuackapiRoute &route, bool or_replace);
 	void AddRoutes(const vector<QuackapiRoute> &new_routes, bool or_replace);
+	//! Publish the routes of one table's API at once. Replacing an API also removes the routes the new one lacks.
+	void AddTableApi(const string &table, const vector<QuackapiRoute> &new_routes, bool or_replace);
+	//! Remove the generated routes of a table and return how many there were.
+	idx_t DropTableApi(const string &table);
 	//! DROP ROUTE. Returns false if no such route.
 	bool DropRoute(const string &name);
 	vector<QuackapiRoute> SnapshotRoutes();
@@ -413,6 +421,7 @@ public:
 	vector<QuackapiGraphqlRoute> SnapshotGraphqlRoutes();
 
 private:
+	void AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes, bool or_replace);
 	void PublishRoutes();
 	void PublishStreams();
 

@@ -4210,6 +4210,8 @@ struct QuackapiRouteRun {
 	string *handler_sql = nullptr;
 	string *exec_param = nullptr;
 	const bool *exec_route = nullptr;
+	//! Set for a generated update that cannot return its row. See QuackapiRunTableUpdate.
+	string *table_read_back = nullptr;
 	Connection *con = nullptr;
 	QuackapiQueryDeadline *deadline = nullptr;
 	case_insensitive_map_t<std::pair<string, string>> *provided = nullptr;
@@ -5149,8 +5151,10 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	bool authenticated = !match.route.require_auth.empty() && auth_result.ok;
 	bool deny_unauth = false;
 	string policy_error;
-	string handler_sql =
-	    RewriteHandlerWithPolicies(*db, match.route.handler_sql, authenticated, deny_unauth, policy_error);
+	// A table route applies them when it writes its SQL, below.
+	string handler_sql = match.route.table_api ? match.route.handler_sql
+	                                           : RewriteHandlerWithPolicies(*db, match.route.handler_sql, authenticated,
+	                                                                        deny_unauth, policy_error);
 	// Exec route (`AS $sql`): the bound parameter is the SQL to run. With row
 	// access or masking policies bound, the handler cannot be policy-rewritten,
 	// so the check above already fails closed (403) before any request SQL runs.
@@ -5284,6 +5288,25 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 					res.set_header(header.first, header.second);
 				}
 			};
+		}
+
+		string table_read_back;
+		route.table_read_back = &table_read_back;
+		if (match.route.table_api) {
+			const vector<std::pair<string, string>> query(req.params.begin(), req.params.end());
+			const auto body_media = ContentTypeMedia(*route.headers);
+			auto plan = QuackapiPlanTableRequest(con, match.route, match.path_params,
+			                                     {query, req.body, body_media.empty() || IsJsonMediaType(body_media),
+			                                      authenticated, auth_result.claims});
+			if (plan.status != 0) {
+				SetJson(res, plan.status, std::move(plan.error_body));
+				finish();
+				return true;
+			}
+			*route.handler_sql = std::move(plan.sql);
+			table_read_back = std::move(plan.read_back_sql);
+			match.route.params.insert(match.route.params.end(), plan.params.begin(), plan.params.end());
+			match.path_params.insert(match.path_params.end(), plan.values.begin(), plan.values.end());
 		}
 
 		route.con = &con;
@@ -6148,6 +6171,11 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				finish();
 				return true;
 			}
+		} else if (!route.table_read_back->empty()) {
+			result = QuackapiRunTableUpdate(con, handler_sql, *route.table_read_back, named_values,
+			                                route.auth_result->claims, stop_retrying);
+			sql_execute_ms =
+			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
 		} else if (signature) {
 			auto execute = [&]() {
 				QueryParameters parameters;
@@ -6225,7 +6253,12 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			                 StringUtil::Contains(err_lower, "limit cannot be negative") ||
 			                 StringUtil::Contains(err_lower, "offset cannot be negative");
 
-			if (QuackapiIsWriteConflict(*result)) {
+			int table_status = 0;
+			string table_error;
+			if (match.route.table_api && !QuackapiIsWriteConflict(*result) &&
+			    QuackapiTableError(*result, table_status, table_error)) {
+				SetJson(res, table_status, std::move(table_error));
+			} else if (QuackapiIsWriteConflict(*result)) {
 				fprintf(stderr, "quackapi: write conflict → 409: %s\n", err.c_str());
 				SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(err) + "\"}");
 			} else if (SetHandlerError(res, result->GetErrorObject())) {
@@ -6422,7 +6455,8 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		auto names = QuackapiNames(direct ? direct->names : result->GetNames());
 		const auto &types = direct ? direct->types : result->GetTypes();
 		// Columns that shape the answer (location, set_cookie, response_status, response_headers) stay out of the body.
-		QuackapiControlColumns control(names);
+		// The columns of a table are data, whatever they are called.
+		QuackapiControlColumns control(match.route.table_api ? vector<string>(names.size()) : names);
 		auto &data_cols = control.DataColumns();
 		// Last step of every answer below: the status and headers the rows asked for.
 		auto apply_control = [&]() {
@@ -6438,7 +6472,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		for (auto c : data_cols) {
 			data_names.push_back(names[c]);
 		}
-		auto mode = ResponseModeFor(data_names);
+		auto mode = match.route.table_api ? ResponseMode::JSON : ResponseModeFor(data_names);
 		const bool object_envelope =
 		    StringUtil::Lower(match.route.response_envelope.empty() ? "array" : match.route.response_envelope) ==
 		    "object";

@@ -8,6 +8,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
+- [`CREATE API FOR TABLE … WRITABLE`](docs/guide/table-api.md) also makes create, replace, update and delete routes.
+  Every list route made from a table filters by any column, sorts, and pages by key. The statement takes `REQUIRE`
+  and `GROUP`, and `DROP API FOR TABLE` removes its routes ([#98]).
 - `quackapi_get` calls another service with GET, with the same options and answer columns as `quackapi_post` ([#70]).
 - `BODY BLOB` gives a route the exact bytes of the request ([#60]).
 - [`quack_to_fastapi`](bridges/to_fastapi/README.md), SQL files that write a route out as FastAPI, Pydantic and
@@ -43,6 +46,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   stays exact ([#99]).
 - Mistakes inside a nested JSON body are all reported, each at its own place, such as `["body","items",2,"qty"]`
   ([#99]).
+- **List routes made by `CREATE API FOR TABLE` answer 422 to a query parameter they do not know.** They used to
+  ignore it ([#98]).
 - **Starting a second server on a port in use is now an error.** Before, both started and shared the requests. To
   run several processes on one port, pass `reuse_port := true` to each ([#78]).
 - **Writes that collide on one row are tried again** when that is safe, and answer 409 when it is not. They used to
@@ -60,6 +65,11 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Fixed
 
+- **Row policies could be bypassed** by naming a table as `database.table`, and in five similar ways. All six are
+  closed ([#100]).
+- One row policy no longer blocks every route that writes. Routes that touch no protected table now run; writes to a
+  protected table, and anything that can't be checked, still answer 403. See [Policies](docs/guide/policies.md)
+  ([#100]).
 - A request that waited for a free worker longer than `keep_alive_timeout_sec` was dropped without an answer ([#104]).
 - "Try it out" in `/docs` did not work on a page loaded over HTTPS or from another machine: `/openapi.json` named the
   server's own address ([#97]).
@@ -146,4 +156,6 @@ DuckDB 1.5.4.
 [#97]: https://github.com/asubbarao/quackapi/pull/97
 [#92]: https://github.com/asubbarao/quackapi/pull/92
 [#92]: https://github.com/asubbarao/quackapi/pull/92
+[#100]: https://github.com/asubbarao/quackapi/pull/100
 [#99]: https://github.com/asubbarao/quackapi/pull/99
+[#98]: https://github.com/asubbarao/quackapi/pull/98
