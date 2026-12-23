@@ -103,6 +103,28 @@ ArrowErrorCode ArrowIpcInputStreamInitBuffer(struct ArrowIpcInputStream* stream,
   return NANOARROW_OK;
 }
 
+#if defined(QUACKAPI_ARROW_CODECS)
+// quackapi: the sender chose these sizes, so compare them with what is left of an input
+// that is already in memory before allocating them
+static ArrowErrorCode ArrowIpcInputStreamCheckRemaining(
+    struct ArrowIpcInputStream* stream, int64_t size_bytes, struct ArrowError* error) {
+  if (stream->read != &ArrowIpcInputStreamBufferRead) {
+    return NANOARROW_OK;
+  }
+  struct ArrowIpcInputStreamBufferPrivate* private_data =
+      (struct ArrowIpcInputStreamBufferPrivate*)stream->private_data;
+  int64_t bytes_remaining = private_data->input.size_bytes - private_data->cursor_bytes;
+  if (size_bytes > bytes_remaining) {
+    ArrowErrorSet(error,
+                  "Expected a message part of %" PRId64 " bytes but only %" PRId64
+                  " bytes are left",
+                  size_bytes, bytes_remaining);
+    return ESPIPE;
+  }
+  return NANOARROW_OK;
+}
+#endif
+
 struct ArrowIpcInputStreamFilePrivate {
   FILE* file_ptr;
   int stream_finished;
@@ -328,6 +350,11 @@ static int ArrowIpcArrayStreamReaderNextHeader(
 
   // Read the header bytes
   int64_t expected_header_bytes = private_data->decoder.header_size_bytes - 8;
+#if defined(QUACKAPI_ARROW_CODECS)
+  NANOARROW_RETURN_NOT_OK(ArrowIpcInputStreamCheckRemaining(
+      &private_data->input, expected_header_bytes - extra_bytes_already_read,
+      &private_data->error));
+#endif
   NANOARROW_RETURN_NOT_OK_WITH_ERROR(
       ArrowBufferReserve(&private_data->header,
                          expected_header_bytes - extra_bytes_already_read),
@@ -371,6 +398,11 @@ static int ArrowIpcArrayStreamReaderNextBody(
     struct ArrowIpcArrayStreamReaderPrivate* private_data) {
   int64_t bytes_read;
   int64_t bytes_to_read = private_data->decoder.body_size_bytes;
+
+#if defined(QUACKAPI_ARROW_CODECS)
+  NANOARROW_RETURN_NOT_OK(ArrowIpcInputStreamCheckRemaining(
+      &private_data->input, bytes_to_read, &private_data->error));
+#endif
 
   // Read the body bytes
   private_data->body.size_bytes = 0;
