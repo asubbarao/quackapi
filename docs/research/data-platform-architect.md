@@ -8,7 +8,7 @@ Quack API is worth building on, and the reason is not the HTTP server. It is `qu
 
 I ran one statement that read the catalog, called ten APIs, built and updated ten tables in ten transactions, wrote ten files, changed their permissions, had Python read them, and joined the results. It took about 0.4 seconds, and each API call alone took 0.3.
 
-None of the systems I compared ships this. Postgres can do the same list after a superuser writes three small Python functions, but it ran the steps one at a time and took 3.4 seconds.
+None of the systems I compared ships this. Postgres can do the same list after a superuser writes three small Python functions, but it ran the steps one at a time and took 3.4 seconds, 3 of them waiting for the APIs.
 
 Use it when one DuckDB can own the data: internal platforms, data products, agent tools, automation. The same power is the main risk, so keep it away from untrusted input. The README still calls the extension experimental.
 
@@ -63,7 +63,7 @@ The test is one composable statement, with each result usable as rows by the nex
 | System | Shell, network, files | DDL and transactions inside a SELECT | Verdict |
 | --- | --- | --- | --- |
 | **Quack API with shellfs** | Yes. Ran in parallel | Yes, each dispatch has its own transaction | **All of it, from published extensions** |
-| Postgres 16 (run) | Not built in. `COPY ... PROGRAM` runs shell but is a separate statement | Refuses CREATE in a CTE | **Closest.** Three superuser functions in Python matched the list in 3.4 s against 0.4 s. They ran one at a time, and one failure undid everything |
+| Postgres 16 (run) | Not built in. `COPY ... PROGRAM` runs shell but is a separate statement | Refuses CREATE in a CTE | **Closest.** Three superuser functions in Python matched the list, on a different machine. They ran one at a time, and one failure undid everything |
 | Omnigres (docs) | HTTP server and client, file reads and writes, Python inside Postgres. No chmod function found | As Postgres | The nearest product. Should match with the same kind of custom function. Not run |
 | ClickHouse 27.1 (run) | Reads files only in its own folder, and refused `chmod` because it runs only scripts installed on the server | Refuses CREATE in a CTE | Not as shipped. With an installed script that runs whatever it is sent, shell and DDL both worked |
 | SQL Server (docs) | `xp_cmdshell` returns text rows and is off by default. REST calls are a stored procedure | Functions cannot change data or use dynamic SQL | Has the pieces, but as separate procedure calls. Not run |
@@ -90,10 +90,10 @@ I read GitHub's monthly availability reports for July to October 2026 as one pub
 
 | Problem | Evidence | Does Quack API help? |
 | --- | --- | --- |
-| The shared database or its connections are overloaded | 7 of 22 incidents | **Partly.** For data DuckDB owns there is no network hop and no pool to exhaust. The limit moves to 32 server threads. An attached Postgres still has a pool. |
+| The shared database or its connections are overloaded | 7 of 22 incidents | **Partly.** For data DuckDB owns there is no network hop and no pool to exhaust. The limit moves to the server's threads, 32 by default. An attached Postgres still has a pool. |
 | A deploy, setting or schema change breaks the service | 7 of 22 | **Partly.** A route that cannot run is refused with a 422 and the old one keeps serving. Renaming a column under a live route is still allowed, and the route then answers 500. |
 | Retries and reconnects keep an overload going | 5 of 22. A study of 21 such failures found retries sustaining more than half | **Partly.** A route can have a rate limit per caller that answers 429 with a retry time. Idle connections are a setting: see the measurements. When the whole server is full it closes connections instead of answering 503. |
-| A provider you call goes down | 4 of 22 | **Mostly no.** Outbound calls hold a thread while they wait. The built-in durable queue lets a route answer first and do the work later. |
+| A provider you call goes down | 4 of 22 | **Partly.** A failed call comes back as a row, so the other calls finish. Outbound calls hold a thread while they wait. The built-in durable queue lets a route answer first and do the work later. |
 | An expired or wrong credential | 2 of 22 | **No.** |
 | API docs are incomplete or out of date | Top blocker for 49.7% of 8,953 people in Postman's 2026 survey | **Yes, with a bug.** Response columns come from the prepared query, so they cannot drift. POST body fields are currently documented as query parameters. |
 | Broken login and access checks | Broken authentication was 23.5% and object-level access 12.5% of 200 API vulnerabilities | **Partly.** Row policies are written once and fail closed. Tokens are HS256 only, with no OpenID Connect. A route that runs shell or raw SQL sits outside that protection. |
