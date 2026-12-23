@@ -79,10 +79,10 @@ SELECT v.ok, v.reason LIKE '%quackapi_hash_password%' FROM (SELECT quackapi_veri
 ----
 false	true
 
-query I
-SELECT v.claims_json FROM (SELECT quackapi_verify_auth('staff', 'ada:new') AS v);
+query II
+SELECT v.claims_json->>'sub', v.claims_json->>'role' FROM (SELECT quackapi_verify_auth('staff', 'ada:new') AS v);
 ----
-{"role":"admin","sub":"ada"}
+ada	admin
 
 statement error
 CREATE AUTH broken AS BASIC (SELECT nothing FROM users WHERE name = $username);
