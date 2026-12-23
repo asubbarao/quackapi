@@ -361,7 +361,8 @@ def writers_at_once():
     check(post("/count-up", body)[1] == [{"n": 101}])
     # Several statements read the same body, on a repeated request too.
     for step in (7, 8):
-        answer = post("/set-steps", pa.table({"id": pa.array([1], pa.int32()), "step": [step]}))[1]
+        sent = pa.table({"id": pa.array([1], pa.int32()), "step": [step]})
+        answer = post("/set-steps", stream_bytes(sent))[1]
         check(answer == [{"sent": 1, "total": step}], answer)
 
 
