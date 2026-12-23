@@ -27,7 +27,7 @@ for a real client, and nothing depends on how the code inside is arranged.
 
 A crash or a sanitizer report fails the run. So do these answers:
 
-- none within 20 seconds
+- none within 8 seconds
 - bytes that are not an HTTP response
 - a 500: no handler in `routes.sql` can fail, so a 500 means client input got through as a server error
 - an `application/json` body that is not JSON, or not UTF-8

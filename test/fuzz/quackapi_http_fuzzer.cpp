@@ -40,7 +40,7 @@ extern "C" size_t LLVMFuzzerMutate(uint8_t *data, size_t size, size_t max_size);
 
 namespace {
 
-constexpr int ANSWER_TIMEOUT_SEC = 20;
+constexpr int ANSWER_TIMEOUT_SEC = 8;
 constexpr int STREAM_PAUSE_MS = 50;
 
 duckdb::DuckDB *database = nullptr;
