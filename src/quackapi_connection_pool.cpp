@@ -136,6 +136,9 @@ void QuackapiConnectionPool::Work() {
 		// One at a time: a second connection would wait behind this one's query.
 		if (Wait(ready, 1, EXPIRY_INTERVAL_MS) > 0) {
 			Serve(*ready[0]);
+			// With more ready requests than cores, a worker that kept taking new ones would
+			// hold its core while others, preempted halfway through a query, wait for it.
+			std::this_thread::yield();
 		}
 		ExpireIdle();
 	}
@@ -156,8 +159,7 @@ void QuackapiConnectionPool::Serve(QuackapiConnection &connection) {
 	}
 	size_t buffered;
 	do {
-		const bool last =
-		    ++connection.requests_served >= max_requests || stopping.load(std::memory_order_acquire);
+		const bool last = ++connection.requests_served >= max_requests || stopping.load(std::memory_order_acquire);
 		bool keep = false;
 		try {
 			keep = serve(connection, last);

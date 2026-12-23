@@ -44,7 +44,7 @@ static constexpr int64_t QUACKAPI_MAX_PAYLOAD_MAX_LENGTH = 1024ll * 1024ll * 102
 //! Default HTTP worker thread-pool size (httplib TaskQueue).
 static constexpr size_t QUACKAPI_DEFAULT_WORKER_THREADS = 32;
 //! Default keep-alive max requests per connection.
-static constexpr size_t QUACKAPI_DEFAULT_KEEP_ALIVE_MAX = 128;
+static constexpr size_t QUACKAPI_DEFAULT_KEEP_ALIVE_MAX = 10000;
 //! Default keep-alive idle timeout (seconds).
 static constexpr time_t QUACKAPI_DEFAULT_KEEP_ALIVE_TIMEOUT_SEC = 10;
 //! Default socket read/write timeout (seconds).
@@ -110,7 +110,7 @@ struct QuackapiServeOptions {
 	// --- Batteries: transport (overridable; sensible server defaults) ---
 	//! httplib worker threads (max concurrent handlers). Default 32.
 	int32_t worker_threads = static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
-	//! Keep-alive max requests per connection. Default 128.
+	//! Keep-alive max requests per connection. Default 10000.
 	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	//! Keep-alive idle timeout seconds. Default 10.
 	int32_t keep_alive_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_TIMEOUT_SEC);

@@ -172,8 +172,8 @@ struct QuackapiHttplibServer : quackapi_httplib::Server {
 
 	//! Runs on the accept thread: hands the socket to the pool and returns.
 	bool process_and_close_socket(socket_t sock) override {
-		auto connection = make_uniq<QuackapiConnection>(sock, read_timeout_sec_, read_timeout_usec_,
-		                                                write_timeout_sec_, write_timeout_usec_);
+		auto connection = make_uniq<QuackapiConnection>(sock, read_timeout_sec_, read_timeout_usec_, write_timeout_sec_,
+		                                                write_timeout_usec_);
 		quackapi_httplib::detail::get_remote_ip_and_port(sock, connection->remote_addr, connection->remote_port);
 		quackapi_httplib::detail::get_local_ip_and_port(sock, connection->local_addr, connection->local_port);
 		return connection_pool->Add(std::move(connection));
