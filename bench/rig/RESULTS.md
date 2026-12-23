@@ -94,8 +94,10 @@ Run `2026-12-23-pr101`: PR 101 at `3072fa2` and the build above, on the same ser
 DuckDB and Postgres lookups and lists stayed within 3% of the old build. `insert` measured 0.95 of it, but four alternating profiles
 found no difference in CPU time per request.
 
-A profile of the new build shows a third of the CPU time of `body 1 MB` in the check for deeply nested JSON, which reads the
-body one byte at a time.
+A profile of that build showed a third of the CPU time of `body 1 MB` in the check for deeply nested JSON, which read the
+body one byte at a time. PR 113 fixed that. An equivalent patch, measured the same way beside `3072fa2` (run
+`2026-12-23-pr101-nesting`, 15 repeats), brought `body 1 MB` to 1.23 times FastAPI and `body 100 KB` to 0.98, too close to
+call. `upload 1 MB` stayed at 0.74.
 
 In a load of two minutes with mixed reads, no request failed. Memory grew by 73 MB for quackapi and 110 MB for FastAPI
 on DuckDB, and by 1 MB or less for both on Postgres. That test ran once.
@@ -107,8 +109,7 @@ both get the same two cores, and FastAPI gets a process for each.
 
 ## Worth doing next
 
-1. Scan for JSON nesting by jumping between quotes instead of byte by byte, then measure the bodies again.
-2. Profile `upload 1 MB`, which the body work barely changed.
-3. Run everything 100 times on the merged build, with the richer data, writes, SQLite, MySQL and Parquet.
-4. Repeat on a larger machine with the load generator on a second one. Here the generator limits some of the fastest tests.
-5. Ask for fewer round trips per query in DuckDB's `postgres` extension.
+1. Make uploads faster: `upload 1 MB` is the largest gap left on DuckDB.
+2. Finish the run of 100 repeats on `3e41bd4`, which adds the richer data, writes, SQLite, MySQL and Parquet.
+3. Repeat on a larger machine with the load generator on a second one. Here the generator limits some of the fastest tests.
+4. Ask for fewer round trips per query in DuckDB's `postgres` extension.
