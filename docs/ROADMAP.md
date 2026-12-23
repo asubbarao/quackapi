@@ -80,13 +80,13 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
-| F6 | Response cache: `CACHE TTL`, `ETag`, `If-None-Match` and 304 | A cached aggregate costs no query. FastAPI has none built in. The cache is a table, so it can be read and cleared with SQL. | M | R1 |
-| F7 | Stream large JSON results | A JSON response is built whole in memory, capped at 16 MiB by default. B1 does this for CSV and NDJSON; this extends it to the default JSON array, which is what most routes return. | S to M | B1's streaming, R1 |
+| F6 | Response cache: `CACHE TTL`, `ETag`, `If-None-Match` and 304 | A cached aggregate costs no query. FastAPI has none built in. `quackapi_cache()` lists it and `quackapi_clear_cache()` empties it. Done, PR #N. Stale answers are noticed by commits to the database, so `CACHE` needs no TTL. | M | R1 |
+| F7 | Stream large JSON results | A JSON response is built whole in memory, capped at 16 MiB by default. B1 does this for CSV and NDJSON; this extends it to the default JSON array, which is what most routes return. Done, PR #N, compressed on the way. | S to M | B1's streaming, R1 |
 | F8 | Show which path each route runs on | Routes now take one of several paths (no planner, index lookup, Postgres direct, general), each with rules. `quackapi_routes()` should say which one a route gets and why it missed a faster one. Otherwise a small edit to a handler silently costs 5x. | S to M | S1, R1 |
-| F9 | Errors as RFC 9457 `application/problem+json`, as an option | FastAPI's 422 shape stays the default. | S | R1 |
-| F10 | Static files under a URL prefix, with ranges and download names | Today only one `static_dir` at the root. | S | R1 |
-| F11 | Start and stop hooks, and a drain time on stop | FastAPI's lifespan. PR 88 already finishes running requests. | S | 88 |
-| F12 | Paging in the DDL: `PAGINATE` with keyset and a `Link` header | Today it is a recipe to copy. | S | R1 |
+| F9 | Errors as RFC 9457 `application/problem+json`, as an option | FastAPI's 422 shape stays the default. Done, PR #N. | S | R1 |
+| F10 | Static files under a URL prefix, with ranges and download names | Today only one `static_dir` at the root. Done, PR #N, with sign-in, groups and single-page apps. | S | R1 |
+| F11 | Start and stop hooks, and a drain time on stop | FastAPI's lifespan. PR 88 already finishes running requests. Done, PR #N. | S | 88 |
+| F12 | Paging in the DDL: `PAGINATE` with keyset and a `Link` header | Today it is a recipe to copy. Done, PR #N. | S | R1 |
 | R2 | Time per stage in `quackapi_requests()` | Only SQL prepare and execute are timed today. | S | R1 |
 | I4 | Live tail of finished requests over server-sent events | | S | I1 |
 | I5 | `/metrics` in Prometheus text format | The counters from I2 and I3 in the format operators ask for first. | S | 92 |

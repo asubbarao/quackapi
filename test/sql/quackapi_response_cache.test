@@ -544,13 +544,17 @@ BYPASS
 
 # A handler's own ETag is the only one.
 statement ok
-CREATE ROUTE own_tag GET '/own_tag' CACHE TTL '1h' AS SELECT 1 AS n, {'ETag': '"mine"'} AS response_headers;
+SET GLOBAL quackapi_cache_max_bytes = 1000000;
 
-foreach outcome MISS HIT
+statement ok
+CREATE ROUTE own_tag GET '/own_tag' CACHE TTL '1h' AS SELECT 1 AS n, {'ETag': '"mine"'} AS response_headers;
 
 query II
 SELECT headers['ETag'], headers['X-Cache'] FROM quackapi_request('GET', '/own_tag');
 ----
-"mine"	{outcome}
+"mine"	MISS
 
-endloop
+query II
+SELECT headers['ETag'], headers['X-Cache'] FROM quackapi_request('GET', '/own_tag');
+----
+"mine"	HIT
