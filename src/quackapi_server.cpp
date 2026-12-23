@@ -872,8 +872,8 @@ bool TransformVariantTypedBody(Connection &con, const string &body_type, const s
 	}
 	try {
 		auto json_value = Value(raw_body).CastAs(*con.context, LogicalType::JSON());
-		auto intermediate_value = json_value.CastAs(*con.context, intermediate_type, true);
-		out = intermediate_value.CastAs(*con.context, target_type, true);
+		auto intermediate_value = QuackapiCastJson(*con.context, json_value, intermediate_type, true);
+		out = QuackapiCastJson(*con.context, intermediate_value, target_type, true);
 		return true;
 	} catch (std::exception &ex) {
 		err_json = ValidationErrorJsonBody(ex.what(), "type_error");
@@ -5312,7 +5312,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 					}
 					try {
 						auto json_value = Value(json_it->second).CastAs(*con.context, LogicalType::JSON());
-						native_variant = json_value.CastAs(*con.context, LogicalType::VARIANT());
+						native_variant = QuackapiCastJson(*con.context, json_value, LogicalType::VARIANT(), false);
 						has_native_variant = true;
 					} catch (std::exception &) {
 						validation_issues.push_back(

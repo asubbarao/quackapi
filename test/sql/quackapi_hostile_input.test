@@ -120,3 +120,15 @@ query I
 SELECT status FROM quackapi_request('GET', '/hostile/bound?v=11&other=%FF');
 ----
 200
+
+# DuckDB freed the strings of a typed JSON body before they were read, so longer ones could come back as other bytes.
+statement ok
+CREATE ROUTE hostile_typed_strings POST '/hostile/typed-strings' BODY TYPE '{"name":"VARCHAR","tags":["VARCHAR"],"value":"VARIANT"}'
+  AS SELECT $body.name AS name, $body.tags AS tags, $body.value AS value;
+
+query II
+SELECT status, decode(body)
+FROM quackapi_request('POST', '/hostile/typed-strings',
+  '{"name":"a name that does not fit inline","tags":["a tag that does not fit inline"],"value":{"key that does not fit inline":"text that does not fit inline"}}');
+----
+200	[{"name":"a name that does not fit inline","tags":["a tag that does not fit inline"],"value":{"key that does not fit inline":"text that does not fit inline"}}]

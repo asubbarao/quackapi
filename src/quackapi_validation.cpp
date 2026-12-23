@@ -2,6 +2,11 @@
 
 #include "quackapi_util.hpp"
 
+#include "duckdb/common/types/vector.hpp"
+#include "duckdb/function/cast/cast_function_set.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "utf8proc_wrapper.hpp"
+
 namespace duckdb {
 
 namespace {
@@ -552,6 +557,39 @@ bool QuackapiDuckdbTransformRestoreVariantLeaves(const LogicalType &intermediate
 	}
 	result_type = RestoreVariantLeaves(intermediate_type, structure);
 	return true;
+}
+
+bool QuackapiIsValidUtf8(const string &text) {
+	return Utf8Proc::IsValid(text.data(), text.size());
+}
+
+string QuackapiValidUtf8(string text) {
+	if (!QuackapiIsValidUtf8(text)) {
+		Utf8Proc::MakeValid(&text[0], text.size());
+	}
+	return text;
+}
+
+Value QuackapiCastJson(ClientContext &context, const Value &json, const LogicalType &type, bool strict) {
+	if (json.type() == type) {
+		return json;
+	}
+	GetCastFunctionInput input(context);
+	auto cast = CastFunctionSet::Get(context).GetCastFunction(json.type(), type, input);
+	// Lives until the result is read: it owns the result's strings.
+	unique_ptr<FunctionLocalState> local_state;
+	if (cast.HasInitLocalState()) {
+		CastLocalStateParameters local_parameters(input.context, cast.GetCastData());
+		local_state = cast.InitLocalState(local_parameters);
+	}
+	Vector source(json, count_t(1));
+	Vector result(type);
+	string error;
+	CastParameters parameters(cast.GetCastData().get(), strict, &error, local_state.get());
+	if (!cast.Cast(source, result, 1, parameters)) {
+		throw InvalidInputException("Failed to cast value: %s", error);
+	}
+	return result.GetValue(0);
 }
 
 bool QuackapiJsonNestingExceeds(const string &json, idx_t max_depth) {
