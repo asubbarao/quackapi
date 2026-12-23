@@ -95,7 +95,7 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
-| F13 | Browser login with an identity provider: OIDC code flow | F1 already gives cookie sessions and the `Origin` check; this adds the redirect, callback and token exchange. | M | F1 |
+| F13 | Browser login with an identity provider: OIDC code flow | F1 already gives cookie sessions and the `Origin` check; this adds the redirect, callback and token exchange. In progress, PR 96. Not included: SAML, and OAuth2 providers without OpenID Connect, such as GitHub login. | M | F1 |
 | F18 | HTTPS through a proxy | `trusted_proxies` gives rate limits and logs the visitor's address, and `/openapi.json` uses a relative URL so `/docs` works over https. Replaces F14. In progress, PR 97, which makes small edits in `src/quackapi_server.cpp` on top of 87; R1 should expect them. | S | 87 |
 | F15 | Export traces as OpenTelemetry | Trace and span IDs are already recorded per request. | M | I1 |
 | F16 | Serve routes as MCP tools | The OpenAPI description already has what a tool needs. `duckdb_mcp` does not cover it: by its docs it runs a separate server with one shared token, so quackapi's auth and row policies never apply. In progress, PR 95. Left out there: OAuth login for hosted assistants, resources, prompts. | M | none |
