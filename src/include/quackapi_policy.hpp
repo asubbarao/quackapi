@@ -42,6 +42,11 @@ struct QuackapiTablePolicy {
 	vector<std::pair<string, string>> masks;
 };
 
+//! Look up the policies on `table_name`, a bare table or view name, for a request that reads it. False when a handler
+//! that reads it would be refused.
+bool QuackapiGetTableReadPolicy(DatabaseInstance &db, const string &table_name, bool authenticated,
+                                QuackapiTablePolicy &policy);
+
 //! Look up the policies on `table_name`, a bare table name, for a request that writes to it. The caller applies them.
 //! False when the request has to be refused, which is also so when a trigger that `event` fires reaches a protected
 //! table.

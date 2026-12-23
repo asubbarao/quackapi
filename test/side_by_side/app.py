@@ -30,6 +30,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
+from shop_graphql import graphql_router
 
 
 class Genre(str, Enum):
@@ -88,6 +89,7 @@ async def lifespan(app: FastAPI):
           ('Cosmos', '9780345539434', 'science', 14.50, '1980-10-12');
         """
     )
+    app.include_router(graphql_router(database))
     yield
 
 

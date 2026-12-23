@@ -22,8 +22,11 @@ bool QuackapiConsumeCreate(string &rest, const string &noun, bool &or_replace) {
 }
 
 bool QuackapiStartsWithKeyword(const string &text, const string &keyword) {
-	return text.size() >= keyword.size() && StringUtil::CIEquals(text.substr(0, keyword.size()), keyword) &&
-	       (text.size() == keyword.size() || StringUtil::CharacterIsSpace(text[keyword.size()]));
+	if (text.size() < keyword.size() || !StringUtil::CIEquals(text.substr(0, keyword.size()), keyword)) {
+		return false;
+	}
+	auto next = text.size() == keyword.size() ? ' ' : text[keyword.size()];
+	return StringUtil::CharacterIsSpace(next) || next == ',' || next == '(';
 }
 
 bool QuackapiConsumeKeyword(string &rest, const string &keyword) {

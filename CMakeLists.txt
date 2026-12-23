@@ -54,12 +54,20 @@ set(EXTENSION_SOURCES
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
     src/quackapi_table_routes.cpp
+    src/quackapi_table_shape.cpp
     src/quackapi_openapi.cpp
     src/quackapi_param.cpp
     src/quackapi_password.cpp
     src/quackapi_graphql.cpp
+    src/quackapi_graphql_execute.cpp
+    src/quackapi_graphql_http.cpp
+    src/quackapi_graphql_introspection.cpp
+    src/quackapi_graphql_language.cpp
+    src/quackapi_graphql_operation.cpp
+    src/quackapi_graphql_schema.cpp
     src/quackapi_mcp.cpp
     src/quackapi_queue.cpp
+    src/quackapi_route_call.cpp
     src/quackapi_policy.cpp
     src/quackapi_postgres_call.cpp
     src/quackapi_stream.cpp

@@ -231,65 +231,69 @@ Filters, request bodies, errors and policies: [table API guide](../guide/table-a
 
 ## 5. CREATE GRAPHQL FOR TABLE
 
-Optional allowlist for the built-in thin GraphQL endpoint (`POST /graphql`, `GET /graphql/schema`). With an empty allowlist the endpoint is **closed**: it serves no table until you name one here. `SET GLOBAL quackapi_graphql_allow_all = true` opens every main-schema table to every caller. See [graphql-v0.md](../guide/graphql-v0.md).
+Puts tables, views and routes in the schema at `/graphql`. Nothing is served there until you name something. What the
+fields are and how policies apply is in the [GraphQL guide](../guide/graphql.md).
 
 ```sql
-CREATE [OR REPLACE] GRAPHQL FOR TABLE <table> [, <table> ...];
+CREATE [OR REPLACE] GRAPHQL FOR TABLE <table> [WRITABLE [(CREATE, UPDATE, DELETE)]] [, <table> ...];
+CREATE [OR REPLACE] GRAPHQL FOR ROUTE <route> [, <route> ...];
 
 DROP GRAPHQL FOR TABLE <table> [, <table> ...];
-
-DROP GRAPHQL ALL;   -- clear allowlist → closed again
+DROP GRAPHQL FOR ROUTE <route> [, <route> ...];
+DROP GRAPHQL ALL;   -- nothing is served at /graphql again
 ```
 
 | Piece | Rules |
 |-------|--------|
-| **table** | Bare id or `"quoted""ident"`; must exist in schema `main` at CREATE |
-| **OR REPLACE** | Idempotent re-register (no error if already listed) |
-| **DROP … ALL** | Clears entire allowlist |
-
-Inspect:
+| **table** | A table or view in the schema `main` |
+| **WRITABLE** | Adds the mutations, or only those in the list. Needs a primary key of one column |
+| **route** | An existing route that answers with JSON |
+| **DROP … ALL** | Empties `/graphql`; GraphQL routes and relations stay |
 
 ```sql
-SELECT * FROM quackapi_graphql_tables();
--- open mode: one row mode='open', table_name NULL
--- allowlist: mode='allowlist', one row per table_name
+CREATE GRAPHQL FOR TABLE users, posts WRITABLE (CREATE, UPDATE);
 ```
 
-**Example:**
+`SET GLOBAL quackapi_graphql_allow_all = true` opens every table in `main` to every caller, for reading.
+
+### CREATE GRAPHQL RELATION
+
+Relates two tables that have no foreign key, or renames the fields that a foreign key made.
 
 ```sql
-CREATE GRAPHQL FOR TABLE users, posts;
+CREATE [OR REPLACE] GRAPHQL RELATION <field> ON <table> (<column> [, ...])
+  REFERENCES <table> (<column> [, ...])
+  [INVERSE <field>];
+
+DROP GRAPHQL RELATION <field> ON <table>;
 ```
 
 ### CREATE GRAPHQL ROUTE
 
-Named path mounts independent of the built-in `/graphql` allowlist. See [graphql-v0.md](../guide/graphql-v0.md).
+An API of its own, apart from what is served at `/graphql`.
 
 ```sql
 CREATE [OR REPLACE] GRAPHQL ROUTE <name>
   POST '<path>'
-  FROM <table> [, <table> ...]
+  FROM <table> [WRITABLE [(...)]] | ROUTE <route> [, ...]
   [REQUIRE <auth>]
-  [LIMIT <n>];
+  [LIMIT <n>]
+  [WITH (max_depth = <n>, max_rows = <n>, introspection = true | false)];
 
 DROP GRAPHQL ROUTE <name>;
 ```
 
 | Piece | Rules |
 |-------|--------|
-| **path** | Absolute; not reserved (`/graphql`, `/graphql/schema`); unique among GraphQL routes |
-| **FROM** | Required; tables must exist in `main` |
-| **REQUIRE** | Optional; auth scheme must already exist |
-| **LIMIT** | Optional 1..100000 (default 100) |
+| **path** | Absolute; not `/graphql` or `/graphql/schema`; one GraphQL route per path |
+| **REQUIRE** | An existing auth scheme |
+| **LIMIT** | Rows in a list when the query gives no `limit` (default 100) |
+| **WITH** | [Limits](../guide/graphql.md#limits) of this API, instead of the settings |
 
-Inspect:
+It answers at `<path>`, `<path>/schema` and `<path>/schema.graphql`.
 
-```sql
-SELECT * FROM quackapi_graphql_routes();
--- name, method, path, tables, require_auth, limit
-```
-
-HTTP: `POST <path>` (query body) and `GET <path>/schema`.
+List them with [`quackapi_graphql_tables()`, `quackapi_graphql_relations()` and
+`quackapi_graphql_routes()`](functions.md#other-registered-functions).
 
 ---
 

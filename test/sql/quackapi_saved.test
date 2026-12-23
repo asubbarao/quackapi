@@ -88,6 +88,15 @@ PARAM sid COOKIE 'session' DEFAULT none
 TIMEOUT 5
 AS SELECT $qty AS qty, $price AS price, $label AS label, $trace AS trace, $sid AS sid;
 
+statement ok
+CREATE TABLE notes(id INTEGER PRIMARY KEY, item INTEGER);
+
+statement ok
+CREATE GRAPHQL RELATION subject ON notes (item) REFERENCES items (id) INVERSE notes;
+
+statement ok
+CREATE GRAPHQL ROUTE notes_graph POST '/notes' FROM notes WRITABLE (CREATE, DELETE), items, ROUTE checked WITH (max_depth = 4, max_rows = 5000, introspection = false);
+
 query I
 SELECT decode(body) FROM quackapi_request('GET', '/checked', headers := MAP {'X-Site-Key': 'raw-key-material'});
 ----
@@ -96,7 +105,7 @@ SELECT decode(body) FROM quackapi_request('GET', '/checked', headers := MAP {'X-
 query I
 FROM quackapi_save();
 ----
-Saved 16 definitions in quackapi_saved. Later CREATE and DROP statements update them. Not saved: the secret of site
+Saved 18 definitions in quackapi_saved. Later CREATE and DROP statements update them. Not saved: the secret of site
 
 # The file has neither the secret nor the raw key. The listing has no key hash either.
 query II
@@ -131,7 +140,7 @@ SELECT count(*) FROM quackapi_routes();
 query I
 SELECT count(*) FROM quackapi_saved();
 ----
-16
+18
 
 # Saving now would throw away what is in the file.
 statement ok
@@ -184,6 +193,16 @@ query I
 SELECT status FROM quackapi_request('GET', '/checked', headers := MAP {'X-Site-Key': 'wrong'});
 ----
 401
+
+query IIIII
+SELECT tables, writable_tables, routes, max_depth, introspection FROM quackapi_graphql_routes() WHERE name = 'notes_graph';
+----
+[notes, items]	[notes]	[checked]	4	false
+
+query IIII
+SELECT name, table_name, referenced_table, inverse FROM quackapi_graphql_relations();
+----
+subject	notes	items	notes
 
 # A scheme without its secret refuses everything, also a token signed with an empty key.
 query I
@@ -274,7 +293,7 @@ svc
 svc2
 
 query I
-SELECT count(*) FROM quackapi_saved() WHERE kind = 'graphql route';
+SELECT count(*) FROM quackapi_saved() WHERE kind = 'graphql route' AND name = 'items_graph';
 ----
 0
 

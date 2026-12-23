@@ -89,5 +89,8 @@ CREATE STREAM chat WS '/stream/ws/:room' AS SELECT $room::VARCHAR AS room, $mess
 CREATE STREAM push WS '/stream/push' AS SELECT id FROM items;
 
 -- GraphQL
-CREATE GRAPHQL FOR TABLE items;
-CREATE GRAPHQL ROUTE items_api POST '/gql' FROM items;
+CREATE TABLE notes (id INTEGER PRIMARY KEY, item INTEGER, body VARCHAR, extra JSON, day DATE);
+INSERT INTO notes SELECT i, i % 16, 'note ' || i, '{"n": [1]}', DATE '2026-01-01' FROM range(40) t(i);
+CREATE GRAPHQL RELATION subject ON notes (item) REFERENCES items (id) INVERSE notes;
+CREATE GRAPHQL FOR TABLE items, notes;
+CREATE GRAPHQL ROUTE items_api POST '/gql' FROM items, notes WRITABLE (UPDATE), ROUTE path_int, ROUTE body_fields;

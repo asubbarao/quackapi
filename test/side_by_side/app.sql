@@ -18,6 +18,17 @@ CREATE TABLE users (name VARCHAR PRIMARY KEY, password VARCHAR NOT NULL);
 INSERT INTO users VALUES ('ann', quackapi_hash_password('correct horse'));
 CREATE TABLE sent_mail (address VARCHAR);
 
+CREATE TABLE authors (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL);
+INSERT INTO authors SELECT i, 'Author ' || i FROM range(1, 101) t(i);
+CREATE TABLE essays (
+  id INTEGER PRIMARY KEY,
+  author_id INTEGER NOT NULL REFERENCES authors (id),
+  title VARCHAR NOT NULL,
+  words INTEGER NOT NULL CHECK (words > 0),
+  published DATE
+);
+INSERT INTO essays SELECT i, 1 + i % 100, 'Essay ' || i, 100 + i, DATE '2020-01-01' + i::INTEGER FROM range(1, 2001) t(i);
+
 CREATE AUTH staff AS API_KEY;
 SELECT * FROM quackapi_add_api_key('staff', 'staff-key', 'sam');
 CREATE QUEUE mail;
@@ -74,6 +85,9 @@ SELECT $seen AS seen, 'seen=yes; HttpOnly' AS set_cookie;
 CREATE ROUTE files GET '/files/{name:path}' ENVELOPE object AS SELECT $name AS name;
 CREATE ROUTE slow GET '/slow' ENVELOPE object AS
 SELECT count(*) AS n FROM range(100000000000) t(i) WHERE hash(i) = 1;
+
+CREATE GRAPHQL FOR TABLE authors, essays WRITABLE (CREATE);
+CREATE GRAPHQL FOR ROUTE get_book;
 
 CREATE STREAM prices GET '/prices' AS SELECT id, price FROM books WHERE id <= 2 ORDER BY id;
 CREATE STREAM echo WS '/echo' AS SELECT upper($message) AS said;

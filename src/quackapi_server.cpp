@@ -3236,7 +3236,7 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 			return Response::Unhandled;
 		if (req.path == "/openapi.json" || req.path == "/docs" || req.path == "/docs/" || req.path == "/redoc" ||
 		    req.path == "/redoc/" || req.path == "/graphql" || req.path == "/graphql/schema" ||
-		    req.path == "/graphql/schema/" ||
+		    req.path == "/graphql/schema/" || req.path == "/graphql/schema.graphql" ||
 		    (options.health_routes && (req.path == "/health" || req.path == "/healthz"))) {
 			HandleRequest(req, res);
 			return Response::Handled;
@@ -3312,17 +3312,11 @@ void QuackapiHttpServer::Dispatch(const quackapi_httplib::Request &req, quackapi
 	}
 }
 
-bool QuackapiHttpServer::HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
-	auto db = db_ptr.lock();
-	if (!db || !QuackapiMcpEnabled(QuackapiState::Get(*db))) {
-		return false;
-	}
-	const auto started = std::chrono::steady_clock::now();
-	const auto received_at = Timestamp::GetCurrentTimestamp().value;
-	auto reaches_route = [&](const string &method, const string &path, const string &route_name) {
+QuackapiRouteCaller QuackapiHttpServer::RouteCaller(DatabaseInstance &db) {
+	auto reaches_route = [&db](const string &method, const string &path, const string &route_name) {
 		vector<std::pair<string, string>> captures;
-		const auto routes = QuackapiState::Get(*db).LiveRoutes();
-		const auto streams = QuackapiState::Get(*db).LiveStreams();
+		const auto routes = QuackapiState::Get(db).LiveRoutes();
+		const auto streams = QuackapiState::Get(db).LiveStreams();
 		auto route = FindMostSpecific(*routes, method, path, captures);
 		// A WebSocket stream has a method of its own.
 		auto stream = FindMostSpecific(*streams, method, path, captures);
@@ -3331,18 +3325,24 @@ bool QuackapiHttpServer::HandleMcp(const quackapi_httplib::Request &req, quackap
 		}
 		return (route ? route->name : string()) == route_name;
 	};
-	QuackapiMcpServer mcp {*db,
-	                       cors_origins,
-	                       options.max_request_bytes,
-	                       host + ":" + std::to_string(port),
-	                       reaches_route,
-	                       [this](const quackapi_httplib::Request &call, quackapi_httplib::Response &answer) {
-		                       HandleRequest(call, answer);
-	                       }};
+	return {db, reaches_route, [this](const quackapi_httplib::Request &call, quackapi_httplib::Response &answer) {
+		        HandleRequest(call, answer);
+	        }};
+}
+
+bool QuackapiHttpServer::HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+	auto db = db_ptr.lock();
+	if (!db || !QuackapiMcpEnabled(QuackapiState::Get(*db))) {
+		return false;
+	}
+	const auto started = std::chrono::steady_clock::now();
+	const auto received_at = Timestamp::GetCurrentTimestamp().value;
+	auto routes = RouteCaller(*db);
+	QuackapiMcpServer mcp {*db, cors_origins, options.max_request_bytes, host + ":" + std::to_string(port), routes};
 	bool ran_route = false;
 	if (req.path == QUACKAPI_MCP_PATH) {
 		ran_route = mcp.Handle(req, res);
-	} else if (!reaches_route("GET", req.path, string()) || !mcp.HandleMetadata(req, res)) {
+	} else if (!routes.reaches_route("GET", req.path, string()) || !mcp.HandleMetadata(req, res)) {
 		return false;
 	}
 	auto request_id = res.get_header_value("X-Request-ID");
@@ -4545,6 +4545,106 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	ServeRoute(run);
 }
 
+//! /graphql and the paths of CREATE GRAPHQL ROUTE. True when it answered.
+bool QuackapiHttpServer::ServeGraphql(QuackapiRequestRun &run) {
+	auto &req = run.req;
+	auto &res = run.res;
+	auto &db = run.db;
+	QuackapiGraphqlRoute endpoint;
+	GraphqlResource resource;
+	if (!GraphqlFindEndpoint(*db, req.path, endpoint, resource)) {
+		return false;
+	}
+	const bool is_read = req.method == "GET" || req.method == "HEAD";
+	const bool is_endpoint = resource == GraphqlResource::ENDPOINT;
+	const bool wants_page = is_endpoint && is_read && options.docs && !req.has_param("query") &&
+	                        StringUtil::Contains(req.get_header_value("Accept"), "text/html");
+	const bool runs = is_endpoint ? req.method == "POST" || (req.method == "GET" && req.has_param("query")) : is_read;
+	const char *allow = is_endpoint ? "GET, POST" : "GET, HEAD";
+	const bool preflight = req.method == "OPTIONS" && !cors_origins.empty();
+	const bool is_built_in = endpoint.path == "/graphql";
+	if (!runs && !wants_page && !is_built_in) {
+		// Another method on the path of a CREATE GRAPHQL ROUTE can be a route of its own.
+		return false;
+	}
+	run.route_name = endpoint.name + (is_endpoint ? "" : ".schema");
+	run.route_path = is_endpoint || !is_built_in ? endpoint.path + (is_endpoint ? "" : "/schema") : "/graphql/schema";
+	auto finish = [&run]() {
+		run.finish_step(run.finish_argument);
+		return true;
+	};
+	if (wants_page) {
+		// The page holds nothing about the API. It asks for the schema itself, with the headers entered there.
+		res.status = 200;
+		res.set_content(GraphqlPageHtml(), "text/html; charset=utf-8");
+		return finish();
+	}
+	if (!runs) {
+		res.set_header("Allow", string(allow) + (preflight ? ", OPTIONS" : ""));
+		if (preflight) {
+			res.status = 204;
+			res.body.clear();
+		} else {
+			SetJson(res, 405, "{\"detail\":\"Method Not Allowed\"}");
+		}
+		return finish();
+	}
+	auto headers = CollectHeaders(req);
+	GraphqlHttpRequest request;
+	if (!endpoint.require_auth.empty()) {
+		auto auth_result = Authenticate(*db, endpoint.require_auth, req, headers);
+		if (!auth_result.ok) {
+			if (!auth_result.www_authenticate.empty()) {
+				res.set_header("WWW-Authenticate", auth_result.www_authenticate);
+			}
+			SetJson(res, auth_result.status, auth_result.body);
+			return finish();
+		}
+		request.authenticated = true;
+		request.claims = std::move(auth_result.claims);
+	}
+	const auto media = ContentTypeMedia(headers);
+	if (req.method == "POST" && (media.empty() ? req.has_header("Origin") : !IsJsonMediaType(media))) {
+		// Also what keeps a page on another site from sending a mutation: a browser asks first before it sends JSON,
+		// but not before it sends a body without a type. It always says where that comes from.
+		SetJson(res, 415, "{\"detail\":\"Send GraphQL requests as application/json\"}");
+		return finish();
+	}
+	request.method = req.method;
+	request.accept = req.get_header_value("Accept");
+	request.body = req.body;
+	request.parameters.assign(req.params.begin(), req.params.end());
+	request.query_timeout_ms = options.query_timeout_ms;
+	request.max_response_bytes = options.max_response_bytes;
+	request.nesting = options.nesting;
+	auto routes = RouteCaller(*db);
+	request.call_route = [&](const QuackapiRouteCall &route, duckdb_yyjson::yyjson_val *arguments) {
+		quackapi_httplib::Response answer;
+		GraphqlRouteAnswer result;
+		if (routes.Call(route, arguments, req, answer, result.error)) {
+			result.status = answer.status;
+			result.body = std::move(answer.body);
+			// A route that signs someone in does so for whoever called it.
+			for (auto cookies = answer.headers.equal_range("Set-Cookie"); cookies.first != cookies.second;
+			     ++cookies.first) {
+				res.headers.emplace("Set-Cookie", cookies.first->second);
+			}
+		}
+		return result;
+	};
+	try {
+		auto response = GraphqlServe(*db, endpoint, resource, request);
+		res.status = response.status;
+		res.set_content(std::move(response.body), response.content_type);
+		if (response.status == 405) {
+			res.set_header("Allow", "POST");
+		}
+	} catch (std::exception &ex) {
+		SetInternalError(res, ErrorData(ex).Message());
+	}
+	return finish();
+}
+
 //! Health, GraphQL and documentation routes, which need no registered route. True when it answered.
 bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 	auto &req = run.req;
@@ -4618,155 +4718,7 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 		}
 	}
 
-	// Named GraphQL mounts (CREATE GRAPHQL ROUTE) — before built-in /graphql.
-	// POST <path> + GET <path>/schema; optional REQUIRE auth; per-route tables.
-	{
-		auto &gql_state = QuackapiState::Get(*db);
-		QuackapiGraphqlRoute gql_route;
-		if (req.method == "POST" && gql_state.GetGraphqlRouteByPath(req.path, req.method, gql_route)) {
-			route_name = gql_route.name;
-			route_path = gql_route.path;
-			QuackapiAuthResult auth_result;
-			if (!gql_route.require_auth.empty()) {
-				QuackapiRoute auth_probe;
-				auth_probe.require_auth = gql_route.require_auth;
-				auto headers = CollectHeaders(req);
-				auth_result = Authenticate(*db, auth_probe.require_auth, req, headers);
-				if (!auth_result.ok) {
-					if (!auth_result.www_authenticate.empty()) {
-						res.set_header("WWW-Authenticate", auth_result.www_authenticate);
-					}
-					SetJson(res, auth_result.status, auth_result.body);
-					finish();
-					return true;
-				}
-			}
-			string gql_query;
-			string gql_err;
-			if (!GraphqlExtractQuery(*db, req.body, gql_query, gql_err)) {
-				SetJson(res, 400, gql_err);
-				finish();
-				return true;
-			}
-			try {
-				GraphqlExecOptions opts;
-				opts.allowed_tables = &gql_route.tables;
-				opts.authenticated = !gql_route.require_auth.empty() && auth_result.ok;
-				opts.claims = &auth_result.claims;
-				opts.query_timeout_ms = options.query_timeout_ms;
-				opts.max_response_bytes = options.max_response_bytes;
-				opts.nesting = options.nesting;
-				opts.limit = gql_route.limit == 0 ? QUACKAPI_GRAPHQL_DEFAULT_LIMIT : gql_route.limit;
-				SetJson(res, 200, ExecuteGraphqlQuery(*db, gql_query, opts));
-			} catch (std::exception &ex) {
-				SetJson(res, 200, string("{\"errors\":[{\"message\":\"") + QuackapiJsonEscape(ex.what()) + "\"}]}");
-			} catch (...) {
-				SetJson(res, 200, "{\"errors\":[{\"message\":\"graphql execution failed\"}]}");
-			}
-			finish();
-			return true;
-		}
-		if ((req.method == "GET" || req.method == "HEAD") &&
-		    gql_state.GetGraphqlRouteBySchemaPath(req.path, gql_route)) {
-			route_name = gql_route.name + ".schema";
-			route_path = gql_route.path + "/schema";
-			QuackapiAuthResult auth_result;
-			if (!gql_route.require_auth.empty()) {
-				QuackapiRoute auth_probe;
-				auth_probe.require_auth = gql_route.require_auth;
-				auto headers = CollectHeaders(req);
-				auth_result = Authenticate(*db, auth_probe.require_auth, req, headers);
-				if (!auth_result.ok) {
-					if (!auth_result.www_authenticate.empty()) {
-						res.set_header("WWW-Authenticate", auth_result.www_authenticate);
-					}
-					SetJson(res, auth_result.status, auth_result.body);
-					finish();
-					return true;
-				}
-			}
-			try {
-				GraphqlExecOptions opts;
-				opts.allowed_tables = &gql_route.tables;
-				opts.mode = "route";
-				opts.authenticated = !gql_route.require_auth.empty() && auth_result.ok;
-				opts.claims = &auth_result.claims;
-				opts.query_timeout_ms = options.query_timeout_ms;
-				opts.max_response_bytes = options.max_response_bytes;
-				opts.route_name = gql_route.name;
-				SetJson(res, 200, BuildGraphqlSchema(*db, opts));
-			} catch (std::exception &ex) {
-				SetJson(res, 200, string("{\"errors\":[{\"message\":\"") + QuackapiJsonEscape(ex.what()) + "\"}]}");
-			} catch (...) {
-				SetJson(res, 200, "{\"errors\":[{\"message\":\"graphql schema failed\"}]}");
-			}
-			finish();
-			return true;
-		}
-	}
-
-	// Built-in thin GraphQL v0 (catalog-only table selection; not full GraphQL).
-	// POST /graphql  — JSON body {"query":"query { table { col } }"}
-	// GET  /graphql/schema — main-schema tables → column names
-	// Public in v0 (no auth). Not listed in quackapi_routes().
-	if (req.path == "/graphql" || req.path == "/graphql/") {
-		route_name = "graphql";
-		route_path = "/graphql";
-		if (req.method == "POST") {
-			string gql_query;
-			string gql_err;
-			if (!GraphqlExtractQuery(*db, req.body, gql_query, gql_err)) {
-				SetJson(res, 400, gql_err);
-				finish();
-				return true;
-			}
-			try {
-				GraphqlExecOptions opts;
-				opts.query_timeout_ms = options.query_timeout_ms;
-				opts.max_response_bytes = options.max_response_bytes;
-				opts.nesting = options.nesting;
-				SetJson(res, 200, ExecuteGraphqlQuery(*db, gql_query, opts));
-			} catch (std::exception &ex) {
-				SetJson(res, 200, string("{\"errors\":[{\"message\":\"") + QuackapiJsonEscape(ex.what()) + "\"}]}");
-			} catch (...) {
-				SetJson(res, 200, "{\"errors\":[{\"message\":\"graphql execution failed\"}]}");
-			}
-			finish();
-			return true;
-		}
-		if (req.method == "OPTIONS") {
-			if (cors_origins.empty()) {
-				res.set_header("Allow", "POST");
-				SetJson(res, 405, "{\"detail\":\"Method Not Allowed\"}");
-			} else {
-				res.status = 204;
-				res.set_header("Allow", "POST, OPTIONS");
-				res.body.clear();
-			}
-			finish();
-			return true;
-		}
-		// GET /graphql without schema path → 405 with Allow: POST
-		res.set_header("Allow", "POST");
-		SetJson(res, 405, "{\"detail\":\"Method Not Allowed\"}");
-		finish();
-		return true;
-	}
-	if ((req.method == "GET" || req.method == "HEAD") &&
-	    (req.path == "/graphql/schema" || req.path == "/graphql/schema/")) {
-		route_name = "graphql.schema";
-		route_path = "/graphql/schema";
-		try {
-			GraphqlExecOptions opts;
-			opts.query_timeout_ms = options.query_timeout_ms;
-			opts.max_response_bytes = options.max_response_bytes;
-			SetJson(res, 200, BuildGraphqlSchema(*db, opts));
-		} catch (std::exception &ex) {
-			SetJson(res, 200, string("{\"errors\":[{\"message\":\"") + QuackapiJsonEscape(ex.what()) + "\"}]}");
-		} catch (...) {
-			SetJson(res, 200, "{\"errors\":[{\"message\":\"graphql schema failed\"}]}");
-		}
-		finish();
+	if (ServeGraphql(run)) {
 		return true;
 	}
 

@@ -36,7 +36,8 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Endpoints that run the SQL they are sent | [SQL over HTTP](guide/sql-over-http.md) | `quackapi_exec_route.test`, `quackapi_selfdispatch.test` |
 | What a server is doing now, cancelling a request, numbers per route | [Running a server](guide/running-a-server.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
 | Calls to other services | [Outbound HTTP](curl_httpfs.md) | `quackapi_get.test`, `quackapi_post_typed_rows.test` |
-| Read-only GraphQL over chosen tables | [GraphQL](guide/graphql-v0.md) | `quackapi_graphql.test` |
+| GraphQL over chosen tables: relations, filters, paging, totals, writes, introspection | [GraphQL](guide/graphql.md) | `quackapi_graphql*.test`, `test/python/test_graphql_spec.py` |
+| Routes as GraphQL fields | [GraphQL](guide/graphql.md#routes-as-fields) | `quackapi_graphql_route_fields.test` |
 | `/openapi.json`, `/docs`, `/redoc` | [OpenAPI](guide/openapi.md) | `quackapi_openapi_contract_regression.test` |
 | Summaries, tags, limits and body fields in the API description | [OpenAPI](guide/openapi.md) | `quackapi_api_docs.test` |
 | Many open streams and slow queries without holding up other requests | [Running a server](guide/running-a-server.md) | `test/python/test_many_connections.py` |
@@ -63,7 +64,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | `ETag` and cached answers | Cache at a proxy |
 | A URL prefix for static files | Put the files in a subfolder of `static_dir` |
 | Create, update and delete endpoints made from a table | Write the route yourself, as in the [orders example](../examples/orders/README.md) |
-| GraphQL mutations, nested relations and schema introspection | |
+| GraphQL subscriptions, Relay connections and stored queries | A [stream](guide/stream.md) for live data; `limit` and `after` for pages |
 | Checking an answer against a declared schema | The `SELECT` list decides which fields are sent |
 | Hooks at server start and stop | Run SQL before `quackapi_serve` and after `quackapi_stop` |
 | RFC 9457 "problem details" errors | Errors use FastAPI's shape |

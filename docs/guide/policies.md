@@ -114,6 +114,18 @@ INSERT INTO order_log SELECT id, now() FROM pol_orders RETURNING id;
 
 A write to a protected table is refused because the policy says which rows a caller may see. It does not say which rows they may change.
 
+### What constraints give away
+
+A constraint holds over all rows, hidden or not. So a caller who may write to a table can learn one fact at a time from what is refused:
+
+- A primary key or `UNIQUE` column says that a value is taken, also by a hidden row.
+- A foreign key says whether a row exists in the table it refers to, and whether other rows refer to the one being deleted.
+- A `CHECK` that compares a column with a masked one can be tried until the masked value is known.
+
+A masking policy that answers `NULL` lets a caller fill in a value that really is `NULL`, because the two look the same.
+
+Where that matters, use random keys such as `uuid()`, and let callers write through a route that decides what to say. PostgreSQL's row security [has the same limit](https://www.postgresql.org/docs/current/ddl-rowsecurity.html).
+
 Every 403 from a policy writes the reason and the SQL to the server's error output. The client gets only the 403.
 
 A policy belongs to the table under every name it has: `orders`, `main.orders` and `mydb.orders` are the same table. Renaming a table does not move its policy, so bind it again after a rename.

@@ -28,22 +28,26 @@ CREATE TABLE cells (id INTEGER PRIMARY KEY, owner VARCHAR, c0 INTEGER, c1 INTEGE
 INSERT INTO cells (id, owner) VALUES (1, 'ann');
 CREATE TABLE guarded AS FROM cells;
 CREATE UNIQUE INDEX guarded_id ON guarded (id);
+CREATE TABLE owned AS FROM cells;
+ALTER TABLE owned ADD PRIMARY KEY (id);
 CREATE TABLE parents (id INTEGER PRIMARY KEY, owner VARCHAR, c0 INTEGER, c1 INTEGER, c2 INTEGER, c3 INTEGER, c4 INTEGER,
   c5 INTEGER, c6 INTEGER, c7 INTEGER);
 INSERT INTO parents FROM cells;
 CREATE TABLE children (parent INTEGER REFERENCES parents (id));
 INSERT INTO children VALUES (1);
+CREATE AUTH keys AS API_KEY;
+FROM quackapi_add_api_key('keys', 'k', 'ann');
 CREATE API FOR TABLE cells WRITABLE;
 CREATE API FOR TABLE parents WRITABLE;
+CREATE GRAPHQL ROUTE gql POST '/gql' FROM cells WRITABLE, parents WRITABLE, owned WRITABLE REQUIRE keys;
 """
 
 # Last, because a policy on any table stops ordinary routes from writing.
 GUARDED = """
-CREATE AUTH keys AS API_KEY;
-FROM quackapi_add_api_key('keys', 'k', 'ann');
 CREATE API FOR TABLE guarded WRITABLE REQUIRE keys;
 CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
 ALTER TABLE guarded ADD ROW ACCESS POLICY own ON (owner);
+ALTER TABLE owned ADD ROW ACCESS POLICY own ON (owner);
 """
 
 
@@ -113,6 +117,40 @@ def check_table(shell, pool, port, table):
     assert statuses == [201] + [409] * 15, statuses
 
 
+def check_graphql(shell, pool, port, table):
+    """Mutations of one row, each with two writes that count or fail together."""
+
+    def mutate(text):
+        status, body = send(port, "POST", "/gql", json.dumps({"query": "mutation {" + text + "}"}).encode())
+        assert status == 200, (status, body)
+        return body
+
+    def count(column):
+        for n in range(26, 46):
+            answer = mutate(
+                f"a: update_{table}(id: 1, input: {{c{column}: {-n}}}) {{ id }}"
+                f"b: update_{table}(id: 1, input: {{c{column}: {n}}}) {{ c{column} }}"
+            )
+            assert answer == {"data": {"a": {"id": 1}, "b": {f"c{column}": n}}}, answer
+
+    list(pool.map(count, range(8)))
+    columns = ", ".join(f"c{column}" for column in range(8))
+    assert shell.run(f"SELECT {columns} FROM {table} WHERE id = 1;") == [",".join(["45"] * 8)]
+    # Of the mutations that create the same key one wins, and the others leave nothing behind.
+    answers = list(
+        pool.map(
+            lambda n: mutate(
+                f'a: create_{table}(input: {{id: {100 + n}, owner: "ann"}}) {{ id }}'
+                f'b: create_{table}(input: {{id: 99, owner: "ann"}}) {{ id }}'
+            ),
+            range(16),
+        )
+    )
+    codes = [answer["errors"][0]["extensions"]["code"] for answer in answers if "errors" in answer]
+    assert codes == ["CONFLICT"] * 15, answers
+    assert shell.run(f"SELECT count(*) FROM {table} WHERE id >= 99;") == ["2"]
+
+
 def check(binary, extension, handler_cache):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
@@ -139,6 +177,7 @@ def check(binary, extension, handler_cache):
 
             # Updates of one row through a generated API, each worker counting in a column of its own.
             check_table(shell, pool, port, "cells")
+            check_graphql(shell, pool, port, "cells")
 
             # A plain duplicate is the client's to resolve, and is not tried again.
             assert post(port, "/insert/1")[0] == 409
@@ -170,10 +209,12 @@ def check(binary, extension, handler_cache):
             # The check of a row access policy is part of the statement that is run again.
             shell.run(GUARDED)
             check_table(shell, pool, port, "guarded")
+            check_graphql(shell, pool, port, "owned")
             # An update of a row that a foreign key refers to is two statements, and both are run again.
             check_table(shell, pool, port, "parents")
+            check_graphql(shell, pool, port, "parents")
         print(
-            f"Write conflicts, handler_cache {handler_cache}: concurrent updates, upserts and table API writes all applied; a held row and a calling handler gave 409"
+            f"Write conflicts, handler_cache {handler_cache}: concurrent updates, upserts, table API writes and GraphQL mutations all applied; a held row and a calling handler gave 409"
         )
     finally:
         shell.close()
