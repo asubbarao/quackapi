@@ -42,17 +42,16 @@ What this replaces in an ordinary stack:
 
 Three things to know before building on it.
 
-**Rows are parallel, and an ordered array is a procedure.** My first test of ordered steps was wrong, and then my second answer (change a setting) was the wrong fix. The scalar form starts a batch of rows in parallel (`ExecScalar`, `src/quackapi_http_fetch.cpp`), so it never sees an order: at default settings, array_agg with ORDER BY, `UNNEST … WITH ORDINALITY`, an outer ORDER BY, LATERAL and `list_transform` all ran six dependent steps out of order, 10 runs each. This pull request fixes that in the extension. `quackapi_selfdispatch` now also takes an array of statements and runs it in array order, with no setting:
+**Unordered is the feature.** A batch of dispatched rows runs in parallel, in whatever rows DuckDB hands over. That is what gives the fan-out numbers above, and it is by design. I first reported it as a fault, and that was my misunderstanding. Order is something the query author states in DuckDB, not something Quack API imposes. What I measured for six steps that depend on each other, 8 to 10 runs each with a sequence recording the real order:
 
-```sql
-WITH dispatched AS (
-    SELECT quackapi_selfdispatch(array_agg(executable_sql ORDER BY step)) AS receipts FROM steps
-)
-SELECT idx, receipt.status, receipt.rows
-FROM dispatched CROSS JOIN UNNEST(receipts) WITH ORDINALITY AS t(receipt, idx);
-```
+| How the order is stated | Result at default settings |
+|---|---|
+| The ordered array joined into one program: `quackapi_selfdispatch(string_agg(sql, ';' ORDER BY step))`, as duckstack's `async.sql` does | In order every time |
+| Each step in its own CTE stage, built from the receipt of the stage before | In order every time |
+| A recursive CTE, one step per iteration | In order every time |
+| One dispatch per row of an ordered array (`UNNEST … WITH ORDINALITY`, `array_agg(... ORDER BY)`) | The rows ran in parallel, so dependent steps overlapped. With `SET quackapi_selfdispatch_max_threads = 0` they ran 1 to 6 every time |
 
-Six shuffled steps ran 1, 2, 3, 4, 5, 6 on 20 of 20 runs, and CREATE, ALTER, INSERT, SELECT, DROP returned `{'n': 3, 'total': 4.5}` in the fourth receipt (`test/sql/quackapi_selfdispatch_ordered.test`). Separate rows stay parallel, so fan-out is unchanged. On builds without the change, the ordered forms are one program built with `string_agg(sql, ';' ORDER BY step)`, a recursive CTE, or `SET quackapi_selfdispatch_max_threads = 0`.
+So independent work goes one statement per row and runs in parallel, and dependent steps go in one ordered program or in successive CTE stages.
 
 **The receipt is the error handling.** A dispatched program that fails does not fail the outer query. It returns a receipt with status 422. A route that forgets to check it answers 200 with the failure inside.
 
