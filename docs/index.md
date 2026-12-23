@@ -231,7 +231,7 @@ amd64. wasm, Windows MinGW/rtools, and Windows arm64 are excluded.
 ## Honest limits (so you plan correctly)
 
 - **Single-writer DuckDB** — fine for many concurrent readers and light writes; not a pooled OLTP app tier.
-- **JWT** — checks tokens (HS256, RS256, ES256); it does not run the browser redirect to a provider's login page.
+- **Logins** — OpenID Connect ([`CREATE LOGIN`](guide/auth.md#signing-in-from-a-browser)); no SAML.
 - **`CREATE API FOR TABLE`** — read routes only (list + get by key).
 - **WebSocket** — a stream, not a route: [`CREATE STREAM … WS`](guide/stream.md#websocket).
 - **Response gzip / zstd** — [compression guide](guide/compression.md).

@@ -152,13 +152,66 @@ SELECT name, keys_loaded, keys_error FROM quackapi_auths();
 
 ---
 
+## Signing in from a browser
+
+`CREATE LOGIN` adds the two routes a web page needs to sign people in with a provider. It uses OpenID Connect's
+authorization code flow with PKCE, and ends with a session cookie of your own:
+
+```sql
+CREATE AUTH session AS JWT ( SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session' );
+
+CREATE LOGIN google AT '/login' (
+  ISSUER 'https://accounts.google.com',
+  CLIENT_ID '<client id>', CLIENT_SECRET '<client secret>',
+  CALLBACK 'https://orders.example/login/callback',
+  SESSION session
+);
+
+CREATE ROUTE me GET '/me' REQUIRE session AS
+SELECT $claims_sub AS id, $claims_email AS email, $claims_name AS name;
+```
+
+1. At the provider, register an application with `CALLBACK` as its redirect address, character for character.
+2. Link to `/login`. Add `?return_to=/orders` to come back to a page; only paths on this server are followed.
+3. Use `REQUIRE session` on routes, streams and WebSockets.
+
+`ISSUER` is the value from the table above. The provider's other addresses and keys come from its discovery document,
+`<issuer>/.well-known/openid-configuration`, under the same rules as `JWKS`.
+
+| Option | Meaning |
+|---|---|
+| `CLIENT_SECRET` | Leave out for a public client |
+| `SCOPE` | Default `openid email profile` |
+| `CLAIMS` | Claims copied from the ID token to the session, default `email, email_verified, name` |
+| `EXPIRES` | Length of the session in seconds, default 3600 |
+| `RETURN_TO` | Where to go without `return_to`, default `/` |
+| `ALGORITHM` | `RS256` (default) or `ES256`, for the ID token |
+
+- The session holds `sub`, the copied claims, and `login`, the name of the `CREATE LOGIN`. With more than one
+  provider, a user is `login` and `sub` together.
+- `sub` is the user's ID. Trust `email` only when `email_verified` is `true`.
+- Only the browser that started a login can finish it, within 10 minutes. Open the site at the host that `CALLBACK`
+  names, or the cookie is not there on the way back.
+- A failed login answers 401, and 503 when the provider cannot be reached. The reason is in
+  `SELECT name, last_error FROM quackapi_logins()` and on stderr.
+- `DROP LOGIN <name>` removes both routes. People who are signed in stay so until their session expires.
+
+To sign out, clear the cookie. `REQUIRE session` on the route keeps other sites from doing it:
+
+```sql
+CREATE ROUTE sign_out POST '/logout' REQUIRE session AS
+SELECT '__Host-session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax' AS set_cookie;
+```
+
+---
+
 ## Your own sessions
 
 `quackapi_sign_token(scheme, claims, expires_in_seconds)` signs a token with a scheme's secret, so a login route
 never has to spell the secret out. With `COOKIE '<name>'` the scheme also reads its token from a cookie, which is how
 a browser signs in to pages, [event streams and WebSockets](stream.md): those cannot send an `Authorization` header.
 
-This route takes a token from the identity provider above and starts a one-hour session:
+`CREATE LOGIN` does this for browsers. An app that already has a provider's token can swap it for a session:
 
 ```sql
 CREATE AUTH session AS JWT ( SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session' );

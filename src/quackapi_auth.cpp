@@ -17,6 +17,7 @@
 #include "mbedtls/md.h"
 #include "mbedtls/sha256.h"
 
+#include <algorithm>
 #include <cstring>
 #include "quackapi_jwt.hpp"
 #include "quackapi_util.hpp"
@@ -73,7 +74,7 @@ bool QuackapiConstantTimeEquals(const string &a, const string &b) {
 	return mbedtls_ct_memcmp(a.data(), b.data(), a.size()) == 0;
 }
 
-string QuackapiBase64UrlEncode(const string &data) {
+string QuackapiBase64Encode(const string &data) {
 	size_t olen = 0;
 	mbedtls_base64_encode(nullptr, 0, &olen, reinterpret_cast<const unsigned char *>(data.data()), data.size());
 	string std_b64;
@@ -83,6 +84,11 @@ string QuackapiBase64UrlEncode(const string &data) {
 		throw InternalException("quackapi: base64 encode failed");
 	}
 	std_b64.resize(olen);
+	return std_b64;
+}
+
+string QuackapiBase64UrlEncode(const string &data) {
+	const auto std_b64 = QuackapiBase64Encode(data);
 	// Standard base64 → base64url: +/ → -_, strip padding.
 	string out;
 	out.reserve(std_b64.size());
@@ -422,6 +428,82 @@ void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader) {
 	RegisterFallible(loader, sign);
 }
 
+string QuackapiParseOptions(string &rest, const string &noun, const vector<string> &quoted, const vector<string> &bare,
+                            unordered_map<string, string> &options) {
+	auto listed = [](const vector<string> &names, const string &name) {
+		return std::find(names.begin(), names.end(), name) != names.end();
+	};
+	idx_t pos = 1;
+	auto skip = [&](bool commas) {
+		while (pos < rest.size() && (StringUtil::CharacterIsSpace(rest[pos]) || (commas && rest[pos] == ','))) {
+			pos++;
+		}
+	};
+	for (skip(true); pos < rest.size() && rest[pos] != ')'; skip(true)) {
+		const auto name_start = pos;
+		while (pos < rest.size() && (StringUtil::CharacterIsAlpha(rest[pos]) || rest[pos] == '_')) {
+			pos++;
+		}
+		const auto name = StringUtil::Upper(rest.substr(name_start, pos - name_start));
+		const bool is_quoted = listed(quoted, name);
+		if (!is_quoted && !listed(bare, name)) {
+			return noun + " options: " + StringUtil::Join(quoted, ", ") + ", " + StringUtil::Join(bare, ", ");
+		}
+		skip(false);
+		string value;
+		if (is_quoted) {
+			if (pos >= rest.size() || rest[pos] != '\'') {
+				return name + " expects a quoted string";
+			}
+			for (pos++;; pos++) {
+				if (pos >= rest.size()) {
+					return "Unterminated " + name + " string";
+				}
+				if (rest[pos] == '\'') {
+					if (pos + 1 < rest.size() && rest[pos + 1] == '\'') {
+						pos++;
+					} else {
+						break;
+					}
+				}
+				value += rest[pos];
+			}
+			pos++;
+		} else {
+			const auto value_start = pos;
+			while (pos < rest.size() && (StringUtil::CharacterIsAlphaNumeric(rest[pos]) || rest[pos] == '_')) {
+				pos++;
+			}
+			value = rest.substr(value_start, pos - value_start);
+		}
+		if (value.empty()) {
+			return name + " must not be empty";
+		}
+		if (!options.emplace(name, value).second) {
+			return name + " specified more than once";
+		}
+	}
+	if (pos >= rest.size()) {
+		return "Unterminated " + noun + " options";
+	}
+	rest = QuackapiTrim(rest.substr(pos + 1));
+	return "";
+}
+
+bool QuackapiReadSeconds(const unordered_map<string, string> &options, const string &name, int64_t min, int64_t max,
+                         int64_t &out) {
+	auto option = options.find(name);
+	if (option == options.end()) {
+		return true;
+	}
+	auto &text = option->second;
+	if (text.size() > 8 || text.find_first_not_of("0123456789") != string::npos) {
+		return false;
+	}
+	out = std::stoll(text);
+	return out >= min && out <= max;
+}
+
 //===--------------------------------------------------------------------===//
 // CREATE AUTH / DROP AUTH parser extension
 //===--------------------------------------------------------------------===//
@@ -450,61 +532,12 @@ struct AuthDdlParseData : public ParserExtensionParseData {
 //! `rest` starts at the parenthesis and is left after the closing one.
 string ParseJwtOptions(string &rest, QuackapiAuth &auth) {
 	unordered_map<string, string> options;
-	idx_t pos = 1;
-	auto skip = [&](bool commas) {
-		while (pos < rest.size() && (StringUtil::CharacterIsSpace(rest[pos]) || (commas && rest[pos] == ','))) {
-			pos++;
-		}
-	};
-	for (skip(true); pos < rest.size() && rest[pos] != ')'; skip(true)) {
-		const auto name_start = pos;
-		while (pos < rest.size() && (StringUtil::CharacterIsAlpha(rest[pos]) || rest[pos] == '_')) {
-			pos++;
-		}
-		const auto name = StringUtil::Upper(rest.substr(name_start, pos - name_start));
-		const bool quoted_option = name == "SECRET" || name == "JWKS" || name == "ISSUER" || name == "AUDIENCE" ||
-		                           name == "AUDIENCE_CLAIM" || name == "COOKIE";
-		if (!quoted_option && name != "ALGORITHM" && name != "LEEWAY" && name != "REFRESH") {
-			return "JWT options: SECRET, JWKS, ALGORITHM, ISSUER, AUDIENCE, AUDIENCE_CLAIM, COOKIE, LEEWAY, REFRESH";
-		}
-		skip(false);
-		string value;
-		if (quoted_option) {
-			if (pos >= rest.size() || rest[pos] != '\'') {
-				return name + " expects a quoted string";
-			}
-			for (pos++;; pos++) {
-				if (pos >= rest.size()) {
-					return "Unterminated " + name + " string";
-				}
-				if (rest[pos] == '\'') {
-					if (pos + 1 < rest.size() && rest[pos + 1] == '\'') {
-						pos++;
-					} else {
-						break;
-					}
-				}
-				value += rest[pos];
-			}
-			pos++;
-		} else {
-			const auto value_start = pos;
-			while (pos < rest.size() && StringUtil::CharacterIsAlphaNumeric(rest[pos])) {
-				pos++;
-			}
-			value = StringUtil::Upper(rest.substr(value_start, pos - value_start));
-		}
-		if (value.empty()) {
-			return name + " must not be empty";
-		}
-		if (!options.emplace(name, value).second) {
-			return name + " specified more than once";
-		}
+	auto parse_error =
+	    QuackapiParseOptions(rest, "JWT", {"SECRET", "JWKS", "ISSUER", "AUDIENCE", "AUDIENCE_CLAIM", "COOKIE"},
+	                         {"ALGORITHM", "LEEWAY", "REFRESH"}, options);
+	if (!parse_error.empty()) {
+		return parse_error;
 	}
-	if (pos >= rest.size()) {
-		return "Unterminated JWT options";
-	}
-	rest = QuackapiTrim(rest.substr(pos + 1));
 
 	auto has = [&](const char *name) {
 		return options.find(name) != options.end();
@@ -512,7 +545,8 @@ string ParseJwtOptions(string &rest, QuackapiAuth &auth) {
 	if (has("SECRET") == has("JWKS")) {
 		return "JWT requires SECRET '<secret>' or JWKS '<address>', and not both";
 	}
-	const auto algorithm = has("ALGORITHM") ? options["ALGORITHM"] : string(has("SECRET") ? "HS256" : "");
+	const auto algorithm =
+	    has("ALGORITHM") ? StringUtil::Upper(options["ALGORITHM"]) : string(has("SECRET") ? "HS256" : "");
 	if (has("SECRET")) {
 		if (algorithm != "HS256") {
 			return "Only ALGORITHM HS256 works with SECRET";
@@ -532,7 +566,7 @@ string ParseJwtOptions(string &rest, QuackapiAuth &auth) {
 			return "JWT with JWKS requires ISSUER and AUDIENCE: the provider's keys also sign tokens meant for others";
 		}
 		string error;
-		if (!QuackapiJwksUrlAllowed(options["JWKS"], error)) {
+		if (!QuackapiProviderUrlAllowed("JWKS", options["JWKS"], error)) {
 			return error;
 		}
 		auth.kind = algorithm == "RS256" ? QuackapiAuthKind::JWT_RS256 : QuackapiAuthKind::JWT_ES256;
@@ -552,21 +586,10 @@ string ParseJwtOptions(string &rest, QuackapiAuth &auth) {
 			return "COOKIE must be a valid cookie name";
 		}
 	}
-	auto seconds = [&](const char *name, int64_t min, int64_t max, int64_t &out) {
-		if (!has(name)) {
-			return true;
-		}
-		auto &text = options[name];
-		if (text.size() > 6 || text.find_first_not_of("0123456789") != string::npos) {
-			return false;
-		}
-		out = std::stoll(text);
-		return out >= min && out <= max;
-	};
-	if (!seconds("LEEWAY", 0, 300, auth.leeway_seconds)) {
+	if (!QuackapiReadSeconds(options, "LEEWAY", 0, 300, auth.leeway_seconds)) {
 		return "LEEWAY expects 0 to 300 seconds";
 	}
-	if (!seconds("REFRESH", 1, 86400, auth.refresh_seconds)) {
+	if (!QuackapiReadSeconds(options, "REFRESH", 1, 86400, auth.refresh_seconds)) {
 		return "REFRESH expects 1 to 86400 seconds";
 	}
 	return "";

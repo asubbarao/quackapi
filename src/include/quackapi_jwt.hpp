@@ -38,8 +38,13 @@ QuackapiJwtResult QuackapiVerifyJwt(DatabaseInstance &db, const QuackapiAuth &au
 //! audience; throws when the claims already name one of those.
 string QuackapiSignJwt(const QuackapiAuth &auth, const string &claims_json, int64_t expires_in_seconds);
 
-//! Where keys may be fetched from: https://, or http:// on this machine. Fills `error` otherwise.
-bool QuackapiJwksUrlAllowed(const string &url, string &error);
+//! An identity provider's address may be https://, or http:// on this machine. Fills `error`, which names `option`,
+//! otherwise.
+bool QuackapiProviderUrlAllowed(const string &option, const string &url, string &error);
+
+//! The members of a JSON object as text: strings as they are, other values as JSON, nulls left out. False when `json`
+//! is not an object with unique names.
+bool QuackapiReadJsonObject(const string &json, unordered_map<string, string> &members);
 
 //! Key cache state of a JWKS address, for quackapi_auths().
 struct QuackapiJwksState {

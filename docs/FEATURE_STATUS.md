@@ -179,8 +179,8 @@ These are **not** counted against the 100% harness score; they are product/roadm
 
 | Gap | Notes | Cite |
 |-----|-------|------|
-| **OIDC / OAuth2 SSO** browser code flow | Tokens from a provider are checked (RS256 / ES256 with JWKS, `test/python/test_identity_provider.py`); the redirect to its login page is not built | `/tmp/quackapi_spec_oidc/SPEC.md` |
-| **Signed cookie sessions + CSRF** | not built | `/tmp/quackapi_spec_sessions/SPEC.md` |
+| **SAML** and OAuth2 providers without OpenID Connect (GitHub login) | OpenID Connect is built: `CREATE LOGIN`, `test/python/test_browser_login.py`, `test/sql/quackapi_login.test` | `/tmp/quackapi_spec_oidc/SPEC.md` |
+| **Signed cookie sessions + CSRF** | **built** for browsers: `COOKIE` on a JWT scheme, `quackapi_sign_token`, and an `Origin` check on writes | `docs/guide/auth.md` |
 | **Middleware BEFORE/AFTER SQL** | **shipped** — `CREATE MIDDLEWARE` around ordinary routes and `quackapi_request` | `docs/MIDDLEWARE.md`, middleware tests |
 | **Response gzip/zstd** | **shipped** — Accept-Encoding negotiate; `compression` serve knobs | `quackapi_server.cpp` MaybeCompress |
 | **FORMAT / Accept** | **implemented** json/ndjson/csv/**parquet**/**arrow**; Arrow uses vendored nanoarrow IPC encoding, Parquet uses native DuckDB 2.0 submitted COPY | format tests; Accept stream/file |

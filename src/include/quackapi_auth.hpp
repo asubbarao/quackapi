@@ -29,6 +29,8 @@ bool QuackapiConstantTimeEquals(const string &a, const string &b);
 
 //! Base64url (RFC 7515) encode/decode. Decode returns false on invalid input.
 string QuackapiBase64UrlEncode(const string &data);
+//! Standard base64, padded (HTTP Basic).
+string QuackapiBase64Encode(const string &data);
 bool QuackapiBase64UrlDecode(const string &input, string &out);
 
 //===--------------------------------------------------------------------===//
@@ -92,5 +94,13 @@ TableFunction GetQuackapiAddApiKeyFunction();
 
 //! Register the SQL auth verifier used by REST route authentication.
 void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader);
+
+//! Read `( NAME 'value', NAME value, ... )` at the start of `rest`, and leave `rest` after it. `quoted` options take
+//! a string, `bare` ones a word or number. Returns an error, or "".
+string QuackapiParseOptions(string &rest, const string &noun, const vector<string> &quoted, const vector<string> &bare,
+                            unordered_map<string, string> &options);
+//! Read a number of seconds from the options into `out`, unchanged when absent. False when it is out of range.
+bool QuackapiReadSeconds(const unordered_map<string, string> &options, const string &name, int64_t min, int64_t max,
+                         int64_t &out);
 
 } // namespace duckdb

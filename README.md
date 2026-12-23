@@ -457,6 +457,7 @@ limit semantics.
 CREATE [OR REPLACE] AUTH <name> AS API_KEY [( HEADER 'X-Custom-Key' )];
 CREATE [OR REPLACE] AUTH <name> AS JWT ( SECRET '…' [, COOKIE 'session'] );
 CREATE [OR REPLACE] AUTH <name> AS JWT ( JWKS 'https://…', ALGORITHM RS256, ISSUER '…', AUDIENCE '…' );
+CREATE [OR REPLACE] LOGIN <name> AT '/login' ( ISSUER '…', CLIENT_ID '…', CALLBACK 'https://…', SESSION <auth> );
 DROP AUTH <name>;
 
 SELECT * FROM quackapi_add_api_key('site', 'raw-key', 'alice');  -- stores SHA-256 only
@@ -856,8 +857,8 @@ C++17 by the repository CMake configuration.
   answers each client message. `REQUIRE`, `GROUP` and middleware work on them as on routes.
 - **`CREATE API FOR TABLE`** scaffolds **GET list + GET by key** only.
 - **JWT:** HS256 with a shared secret, or RS256 / ES256 with an identity provider's
-  keys (Auth0, Okta, Google, Cognito). The browser redirect to the provider's login
-  page is yours to build; see [docs/guide/auth.md](docs/guide/auth.md).
+  keys (Auth0, Okta, Google, Cognito). `CREATE LOGIN` signs browsers in with them;
+  see [docs/guide/auth.md](docs/guide/auth.md). No SAML.
 - **Not a general multi-tenant SaaS framework:** policies are claims-keyed
   helpers, not a full RBAC product.
 

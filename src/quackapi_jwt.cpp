@@ -96,6 +96,28 @@ string StringMember(yyjson_val *object, const char *name) {
 	return yyjson_is_str(value) ? JsonObject::Text(value) : string();
 }
 
+//! Every member as text: strings as they are, other values as JSON, nulls left out.
+bool ReadMembers(const JsonObject &object, unordered_map<string, string> &members) {
+	size_t index, count;
+	yyjson_val *key, *member;
+	yyjson_obj_foreach(object.Root(), index, count, key, member) {
+		if (yyjson_is_null(member)) {
+			continue;
+		}
+		if (yyjson_is_str(member)) {
+			members[JsonObject::Text(key)] = JsonObject::Text(member);
+			continue;
+		}
+		size_t size = 0;
+		std::unique_ptr<char, decltype(&free)> json(yyjson_val_write(member, 0, &size), free);
+		if (!json) {
+			return false;
+		}
+		members[JsonObject::Text(key)] = string(json.get(), size);
+	}
+	return true;
+}
+
 //! True when `value` is the string `expected`, or an array that has it.
 bool IsOrContains(yyjson_val *value, const string &expected) {
 	if (yyjson_is_str(value)) {
@@ -300,7 +322,7 @@ private:
 		string failure;
 		auto fetched = make_shared_ptr<JwksKeySet>();
 		try {
-			auto response = QuackapiHttpFetch::GetTrusted(db, url, JWKS_TIMEOUT_MS, MAX_JWKS_BYTES);
+			auto response = QuackapiHttpFetch::Trusted(db, url, nullptr, {}, JWKS_TIMEOUT_MS, MAX_JWKS_BYTES);
 			if (!response.request_error.empty()) {
 				failure = response.request_error;
 			} else if (response.status != HTTPStatusCode::OK_200) {
@@ -556,22 +578,8 @@ QuackapiJwtResult QuackapiVerifyJwt(DatabaseInstance &db, const QuackapiAuth &au
 		return Invalid("the token's claims are not a JSON object with unique names");
 	}
 	QuackapiJwtResult result;
-	size_t index, count;
-	yyjson_val *key, *member;
-	yyjson_obj_foreach(payload.Root(), index, count, key, member) {
-		if (yyjson_is_null(member)) {
-			continue;
-		}
-		if (yyjson_is_str(member)) {
-			result.claims[JsonObject::Text(key)] = JsonObject::Text(member);
-			continue;
-		}
-		size_t size = 0;
-		std::unique_ptr<char, decltype(&free)> json(yyjson_val_write(member, 0, &size), free);
-		if (!json) {
-			return Invalid("a claim cannot be read");
-		}
-		result.claims[JsonObject::Text(key)] = string(json.get(), size);
+	if (!ReadMembers(payload, result.claims)) {
+		return Invalid("a claim cannot be read");
 	}
 
 	bool has_exp, has_nbf;
@@ -657,7 +665,7 @@ string QuackapiSignJwt(const QuackapiAuth &auth, const string &claims_json, int6
 	return signing_input + "." + QuackapiBase64UrlEncode(QuackapiHmacSha256(auth.secret, signing_input));
 }
 
-bool QuackapiJwksUrlAllowed(const string &url, string &error) {
+bool QuackapiProviderUrlAllowed(const string &option, const string &url, string &error) {
 	const auto lower = StringUtil::Lower(url);
 	const auto authority_start = lower.find("://");
 	const auto authority_end = authority_start == string::npos ? 0 : lower.find_first_of("/?#", authority_start + 3);
@@ -668,12 +676,12 @@ bool QuackapiJwksUrlAllowed(const string &url, string &error) {
 	                       authority_end == string::npos ? string::npos : authority_end - authority_start - 3);
 	for (unsigned char c : url) {
 		if (c <= ' ' || c == 0x7f || c == '\\') {
-			error = "JWKS must not contain spaces, control characters or backslashes";
+			error = option + " must not contain spaces, control characters or backslashes";
 			return false;
 		}
 	}
 	if (authority.empty() || authority.find('@') != string::npos) {
-		error = "JWKS expects an address such as 'https://issuer.example/.well-known/jwks.json'";
+		error = option + " expects an address such as 'https://issuer.example/path'";
 		return false;
 	}
 	if (StringUtil::StartsWith(lower, "https://")) {
@@ -685,8 +693,13 @@ bool QuackapiJwksUrlAllowed(const string &url, string &error) {
 	if (StringUtil::StartsWith(lower, "http://") && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")) {
 		return true;
 	}
-	error = "JWKS must use https:// (http:// is accepted only for localhost)";
+	error = option + " must use https:// (http:// is accepted only for localhost)";
 	return false;
+}
+
+bool QuackapiReadJsonObject(const string &json, unordered_map<string, string> &members) {
+	JsonObject object(json);
+	return object.Valid() && ReadMembers(object, members);
 }
 
 QuackapiJwksState QuackapiGetJwksState(DatabaseInstance &db, const string &url) {

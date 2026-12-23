@@ -363,7 +363,7 @@ result alone does not update the hosted package.
 4. **Body size** — 8 MiB default. Server `max_request_bytes` is the hard ceiling
    (maximum 1 GiB); route `WITH (max_request_bytes = …)` opts into a larger upload
    within it. Raising only the server ceiling leaves routes at 8 MiB.
-5. **JWT** — checks tokens; the browser redirect to a provider's login page is not built in.
+5. **Logins** — OpenID Connect (`CREATE LOGIN`); no SAML.
 6. **Table API** — read-only GET scaffold.
 7. **WebSockets are streams only** (`CREATE STREAM … WS`). `REQUIRE`, `GROUP` and middleware work on them.
 8. **Cancellation** — `cancel_on_disconnect := true` interrupts route SQL and

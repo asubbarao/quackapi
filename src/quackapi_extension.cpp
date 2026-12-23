@@ -41,6 +41,7 @@
 #include "quackapi_server.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_stream.hpp"
+#include "quackapi_login.hpp"
 #include "quackapi_table_api.hpp"
 #include "quackapi_util.hpp"
 
@@ -1358,6 +1359,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// REST route auth verifier (independent of core quack RPC callbacks).
 	RegisterQuackapiVerifyAuthFunction(loader);
+	RegisterQuackapiLogin(loader);
 
 	// CREATE STREAM + quackapi_streams() (SSE and WebSocket push).
 	RegisterQuackapiStreamFunctions(loader);
@@ -1385,6 +1387,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ExtensionCallbackManager::Get(db).Register(RouteDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(GroupDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(AuthDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(LoginDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(TableApiDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(QueueDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(MiddlewareDdlParserExtension());

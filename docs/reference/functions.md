@@ -276,6 +276,17 @@ SELECT (quackapi_verify_auth('site', 'wrong')).status;    -- 401
 
 ---
 
+### `quackapi_logins()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `name`, `path`, `issuer`, `client_id`, `callback`, `session`, `last_error` — **never** the client secret |
+
+`last_error` is why the latest failed login failed.
+
+---
+
 ### `quackapi_sign_token(scheme, claims, expires_in_seconds)`
 
 | | |

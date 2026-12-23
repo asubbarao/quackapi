@@ -119,6 +119,21 @@ DROP AUTH <name>;
 
 See the [auth guide](../guide/auth.md).
 
+### CREATE LOGIN
+
+```text
+CREATE [OR REPLACE] LOGIN <name> AT '<path>' (
+  ISSUER '<iss>', CLIENT_ID '<id>' [, CLIENT_SECRET '<secret>'],
+  CALLBACK '<full address>', SESSION <auth>
+  [, SCOPE '<scopes>'] [, CLAIMS '<a, b>'] [, RETURN_TO '<path>'] [, EXPIRES <seconds>] [, ALGORITHM RS256 | ES256]
+);
+DROP LOGIN <name>;
+```
+
+Signs browsers in with an OpenID Connect provider. Adds the routes `<name>_login` at `AT` and `<name>_callback` at the
+path of `CALLBACK`. `SESSION` names a `JWT` scheme with a `SECRET` and a `COOKIE`. See
+[Signing in from a browser](../guide/auth.md#signing-in-from-a-browser).
+
 **Example:**
 
 ```sql
