@@ -33,7 +33,7 @@ If you know FastAPI, use the table to find the quackapi way of doing the same th
 | `/openapi.json`, `/docs`, `/redoc` | the same addresses |
 | 422 errors | the same `{"detail":[{"loc","msg","type"}]}` shape |
 
-What has no equivalent, such as OpenID Connect sign-in, is under
+What has no equivalent, such as HTTPS, is under
 [not built](FEATURE_STATUS.md#not-built).
 
 ## What behaves differently

@@ -109,6 +109,7 @@ ws.onopen = () => ws.send('hello');
   that does not cast is answered with the 422 JSON body and the session continues.
 - An upgrade that cannot proceed is answered over HTTP before switching protocols:
   404 (no WS stream at the path, even where a GET route or static file exists),
+  401 (no valid credential where the stream has `REQUIRE`),
   403 (policy, or a browser `Origin` that is neither this server nor in `cors_origins`),
   422 (a missing or invalid parameter), 503 (too many open sessions).
   A plain HTTP request to a WS path gets 426.
@@ -122,11 +123,35 @@ ws.onopen = () => ws.send('hello');
 
 ---
 
+## Who may open a stream
+
+`REQUIRE` and `GROUP` work as on a route. A group gives the stream its prefix, its auth and its middleware.
+
+```sql
+CREATE AUTH session AS JWT ( SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session' );
+
+CREATE STREAM my_jobs GET '/my/jobs' REQUIRE session WITH (interval='1s') AS
+SELECT id, status FROM jobs WHERE owner = $claims_sub;
+```
+
+- The credential is checked before anything runs. Without a valid one the answer is 401, for a WebSocket too.
+- A browser's `EventSource` and `WebSocket` cannot send an `Authorization` header. Give the scheme a
+  [cookie](auth.md#your-own-sessions).
+- When the token that opened a stream expires, the stream ends: SSE closes, a WebSocket closes with 1008
+  `token expired`. The client signs in again and reconnects.
+- `$claims_<name>` comes only from the checked credential. On a public stream it is NULL, whatever the query says.
+- [Policies](policies.md) see the claims, so a stream can read a protected table.
+- [Middleware](../MIDDLEWARE.md) runs too: `BEFORE` when a stream opens, and it can refuse it; `AFTER` once when it
+  ends, with `$status` 200 (SSE) or 101 (WebSocket) and the length of the session in `$elapsed_ms`.
+
+A stream without `REQUIRE` is public.
+
+---
+
 ## Notes
 
 - Streams are **not** listed in `quackapi_routes()` — use `quackapi_streams()`.
 - Path must start with `/`.
-- Streams do not take `REQUIRE` auth in the current version, and middleware does not run for them.
 - Ordinary routes win over an SSE stream on the same path; a WebSocket upgrade only ever reaches WS streams.
 
 ```sql

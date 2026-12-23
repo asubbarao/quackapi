@@ -105,7 +105,7 @@ struct StreamDdlParseData : public ParserExtensionParseData {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
-//!     [WITH (interval='1s'|1000)]
+//!     [WITH (interval='1s'|1000)] [REQUIRE <auth>] [GROUP <group> | IN GROUP <group>]
 //!     AS <select>
 //!   DROP STREAM <name>
 ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &query) {
@@ -172,7 +172,8 @@ ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &q
 		return ParserExtensionParseResult("Unterminated stream path");
 	}
 	auto pattern = rest.substr(1, path_end - 1);
-	if (pattern.empty() || pattern[0] != '/') {
+	// A stream in a group may leave the slash out, as a route may; checked again at CREATE.
+	if (pattern.empty()) {
 		return ParserExtensionParseResult("Stream path must start with '/'");
 	}
 	rest = QuackapiTrim(rest.substr(path_end + 1));
@@ -184,6 +185,36 @@ ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &q
 	stream.pattern = pattern;
 	stream.interval_ms = 0;
 	stream.transport = StreamTransportForMethod(method);
+
+	// optional REQUIRE <auth> and GROUP <group>, on either side of WITH
+	auto parse_access = [&]() -> string {
+		while (true) {
+			auto keyword = StringUtil::StartsWith(rest_upper, "REQUIRE ")    ? string("REQUIRE ")
+			               : StringUtil::StartsWith(rest_upper, "GROUP ")    ? string("GROUP ")
+			               : StringUtil::StartsWith(rest_upper, "IN GROUP ") ? string("IN GROUP ")
+			                                                                 : string();
+			if (keyword.empty()) {
+				return "";
+			}
+			auto &target = keyword == "REQUIRE " ? stream.require_auth : stream.group_name;
+			rest = QuackapiTrim(rest.substr(keyword.size()));
+			auto end = rest.find(' ');
+			auto value = rest.substr(0, end);
+			if (value.empty() || StringUtil::CIEquals(value, "AS")) {
+				return keyword + "expects a name";
+			}
+			if (!target.empty()) {
+				return keyword + "specified more than once";
+			}
+			target = value;
+			rest = end == string::npos ? string() : QuackapiTrim(rest.substr(end));
+			rest_upper = StringUtil::Upper(rest);
+		}
+	};
+	auto access_error = parse_access();
+	if (!access_error.empty()) {
+		return ParserExtensionParseResult(access_error);
+	}
 
 	// optional WITH ( interval=... )
 	if (StringUtil::StartsWith(rest_upper, "WITH") &&
@@ -270,6 +301,11 @@ ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &q
 		}
 	}
 
+	access_error = parse_access();
+	if (!access_error.empty()) {
+		return ParserExtensionParseResult(access_error);
+	}
+
 	// AS <select>
 	if (!(StringUtil::StartsWith(rest_upper, "AS") && rest.size() > 2 && StringUtil::CharacterIsSpace(rest[2]))) {
 		return ParserExtensionParseResult("Expected AS <select> in CREATE STREAM");
@@ -304,6 +340,8 @@ unique_ptr<FunctionData> ApplyStreamBind(ClientContext &, TableFunctionBindInput
 	bind_data->stream.pattern = input.inputs[4].GetValue<string>();
 	bind_data->stream.handler_sql = input.inputs[5].GetValue<string>();
 	bind_data->stream.interval_ms = input.inputs[6].GetValue<int64_t>();
+	bind_data->stream.require_auth = input.inputs[7].GetValue<string>();
+	bind_data->stream.group_name = input.inputs[8].GetValue<string>();
 	bind_data->stream.transport = StreamTransportForMethod(bind_data->stream.method);
 	BindStatusColumn(return_types, names);
 	return std::move(bind_data);
@@ -317,6 +355,18 @@ void ApplyStreamExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	auto &state = QuackapiState::Get(*context.db);
 	string message;
 	if (bind_data.action == "CREATE") {
+		if (!bind_data.stream.group_name.empty()) {
+			QuackapiGroup group;
+			if (!state.GetGroup(bind_data.stream.group_name, group)) {
+				throw InvalidInputException("Group \"%s\" does not exist", bind_data.stream.group_name);
+			}
+			bind_data.stream.pattern = QuackapiJoinGroupPrefix(group.prefix, bind_data.stream.pattern);
+			if (bind_data.stream.require_auth.empty()) {
+				bind_data.stream.require_auth = group.require_auth;
+			}
+		} else if (bind_data.stream.pattern[0] != '/') {
+			throw InvalidInputException("Stream path must start with '/'");
+		}
 		{
 			Connection con(*context.db);
 			auto prepared = con.Prepare(bind_data.stream.handler_sql);
@@ -347,7 +397,8 @@ void ApplyStreamExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 TableFunction MakeApplyStreamFunction() {
 	return MakeApplyDdlFunction("quackapi_apply_stream",
 	                            {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT},
+	                             LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::VARCHAR,
+	                             LogicalType::VARCHAR},
 	                            ApplyStreamExec, ApplyStreamBind);
 }
 
@@ -363,6 +414,8 @@ ParserExtensionPlanResult StreamDdlPlan(ParserExtensionInfo *, ClientContext &,
 	result.parameters.push_back(Value(data.stream.pattern));
 	result.parameters.push_back(Value(data.stream.handler_sql));
 	result.parameters.push_back(Value::BIGINT(data.stream.interval_ms));
+	result.parameters.push_back(Value(data.stream.require_auth));
+	result.parameters.push_back(Value(data.stream.group_name));
 	FinishDdlPlan(result);
 	return result;
 }
@@ -392,6 +445,10 @@ unique_ptr<FunctionData> StreamsBind(ClientContext &, TableFunctionBindInput &, 
 	names.emplace_back("interval_ms");
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("handler");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("require_auth");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("group_name");
 	return make_uniq<StreamsBindData>();
 }
 
@@ -412,6 +469,8 @@ void StreamsExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output)
 		output.SetValue(3, row, Value(StringUtil::Lower(StreamTransportName(s.transport))));
 		output.SetValue(4, row, Value::BIGINT(s.interval_ms));
 		output.SetValue(5, row, Value(s.handler_sql));
+		output.SetValue(6, row, Value(s.require_auth));
+		output.SetValue(7, row, Value(s.group_name));
 		row++;
 		state.offset++;
 	}

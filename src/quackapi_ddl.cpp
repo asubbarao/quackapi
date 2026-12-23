@@ -202,30 +202,6 @@ vector<QuackapiParamSpec> ParamSpecsFromValue(const Value &value) {
 	return specs;
 }
 
-//! Join group.prefix + route path once at CREATE time (flat registry at runtime).
-//! prefix='/api/v1' + '/items' or 'items' → '/api/v1/items'. Rejects double-prefix.
-string JoinGroupPrefix(const string &prefix, const string &path) {
-	if (prefix.empty() || prefix[0] != '/') {
-		throw InvalidInputException("Group prefix must start with '/'");
-	}
-	string p = prefix;
-	while (p.size() > 1 && p.back() == '/') {
-		p.pop_back();
-	}
-	string r = path;
-	if (r.empty()) {
-		return p.empty() ? string("/") : p;
-	}
-	if (r[0] != '/') {
-		r = "/" + r;
-	}
-	if (r == p || StringUtil::StartsWith(r, p + "/")) {
-		throw InvalidInputException(
-		    "Route path \"%s\" already starts with group prefix \"%s\" — omit the prefix or drop GROUP", path, prefix);
-	}
-	return p + r;
-}
-
 //! Parse route IO timeout seconds: 30 | '30' | '30s' | '5m' | '1h'. Max 24h.
 bool ParseRouteTimeoutSec(const string &raw, int32_t &out_sec, string &err) {
 	auto s = QuackapiTrim(raw);
@@ -1299,7 +1275,7 @@ void ApplyRouteExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 			if (!state.GetGroup(bind_data.route.group_name, group)) {
 				throw InvalidInputException("Group \"%s\" does not exist", bind_data.route.group_name);
 			}
-			bind_data.route.pattern = JoinGroupPrefix(group.prefix, bind_data.route.pattern);
+			bind_data.route.pattern = QuackapiJoinGroupPrefix(group.prefix, bind_data.route.pattern);
 			if (bind_data.route.require_auth.empty() && !group.require_auth.empty()) {
 				bind_data.route.require_auth = group.require_auth;
 			}

@@ -711,6 +711,87 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Get(DatabaseInstance &db, const strin
 	});
 }
 
+QuackapiHttpFetchResult QuackapiHttpFetch::Trusted(DatabaseInstance &db, const string &url, const string *form,
+                                                   const unordered_map<string, string> &extra_headers,
+                                                   int64_t timeout_ms, idx_t max_bytes) {
+	QuackapiHttpFetchResult out;
+	string fetch_url;
+	if (!NormalizeFetchURL(url, "quackapi", fetch_url, out.request_error)) {
+		return out;
+	}
+	if (!IsSupportedScheme(fetch_url)) {
+		out.request_error = "the address must use http:// or https://";
+		return out;
+	}
+	const char *too_large = "the response is too large";
+	const char *form_type = "application/x-www-form-urlencoded";
+	if (IsPlainHTTP(fetch_url)) {
+		string origin, path, body;
+		SplitURL(fetch_url, origin, path);
+		auto client = DialPlain(origin);
+		client->set_follow_location(false);
+		client->set_keep_alive(false);
+		client->set_max_timeout(static_cast<time_t>(timeout_ms));
+		client->set_connection_timeout(static_cast<time_t>(timeout_ms / 1000), (timeout_ms % 1000) * 1000);
+		quackapi_httplib::Request request;
+		request.method = form ? "POST" : "GET";
+		request.start_time_ = std::chrono::steady_clock::now(); // the time limit counts from here
+		request.path = path;
+		for (auto &header : extra_headers) {
+			request.set_header(header.first, header.second);
+		}
+		if (form) {
+			request.set_header("Content-Type", form_type);
+			request.body = *form;
+		}
+		request.content_receiver = [&](const char *data, size_t size, size_t, size_t) {
+			body.append(data, size);
+			return body.size() <= max_bytes;
+		};
+		auto response = client->send(request);
+		if (body.size() > max_bytes) {
+			out.request_error = too_large;
+			return out;
+		}
+		out = FromHttplibResult(response);
+		out.body = std::move(body);
+		return out;
+	}
+
+	auto &http_util = HTTPUtil::Get(db);
+	if (http_util.GetName() == "Built-In") {
+		out.request_error = "https needs an HTTP client with TLS: LOAD httpfs or curl_httpfs";
+		return out;
+	}
+	auto params = http_util.InitializeParameters(db, fetch_url);
+	params->timeout = timeout_ms / 1000;
+	params->timeout_usec = (timeout_ms % 1000) * 1000;
+	params->retries = 0;
+	params->keep_alive = false;
+	params->follow_location = false;
+	// httpfs checks certificates only when asked to; never inherit that setting here.
+	params->override_verify_ssl = true;
+	params->verify_ssl = true;
+	HTTPHeaders headers(db);
+	InsertExtraHeaders(headers, extra_headers);
+	unique_ptr<HTTPClient> client;
+	if (form) {
+		headers.Insert("Content-Type", form_type);
+		PostRequestInfo request(fetch_url, headers, *params, const_data_ptr_cast(form->data()), form->size());
+		request.try_request = true;
+		out = FromResponse(http_util.Request(request, client));
+	} else {
+		GetRequestInfo request(fetch_url, headers, *params, nullptr, nullptr);
+		request.try_request = true;
+		out = FromResponse(http_util.Request(request, client));
+	}
+	if (out.body.size() > max_bytes) {
+		out.body.clear();
+		out.request_error = too_large;
+	}
+	return out;
+}
+
 vector<QuackapiHttpPoolStats> QuackapiHttpFetch::PoolStats() {
 	vector<QuackapiHttpPoolStats> out;
 	auto &pool = ConnectionPool::Get();

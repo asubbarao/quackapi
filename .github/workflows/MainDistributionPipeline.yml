@@ -157,6 +157,12 @@ jobs:
           uv run --with duckdb==2.0.0 python -c "import duckdb; con = duckdb.connect(); con.execute('INSTALL httpfs'); con.close()"
           uv run --with duckdb==2.0.0 python test/python/test_http_pool_shutdown.py build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify identity provider tokens and stream auth
+        run: uv run --with cryptography python test/python/test_identity_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension --https
+
+      - name: Verify browser login with an identity provider
+        run: uv run --with cryptography python test/python/test_browser_login.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify disconnect cancellation
         run: |
           c++ -std=c++17 -pthread -Wall -Wextra -Werror -isystem duckdb/src/include test/cpp/quackapi_disconnect_test.cpp -Lbuild/release/src -lduckdb -Wl,-rpath,"$PWD/build/release/src" -o /tmp/quackapi-disconnect-test

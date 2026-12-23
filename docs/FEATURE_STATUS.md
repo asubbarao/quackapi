@@ -17,6 +17,10 @@ Each row names the test that proves it. Test names without a folder are in `test
 | JSON, NDJSON, CSV, Parquet, Arrow, HTML and text answers | [Response formats](guide/response-formats.md) | `quackapi_format.test`, `quackapi_arrow.test`, `quackapi_parquet_native.test` |
 | One object instead of a list, and a status for "no rows" | [Response formats](guide/response-formats.md) | `quackapi_envelope.test` |
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
+| Tokens from Auth0, Okta, Google, Cognito and similar (RS256, ES256), with issuer and audience checks | [Auth](guide/auth.md#tokens-from-an-identity-provider) | `test/python/test_identity_provider.py`, `quackapi_jwt_provider.test` |
+| Browser sign-in through those providers (OpenID Connect) | [Auth](guide/auth.md#signing-in-from-a-browser) | `test/python/test_browser_login.py`, `quackapi_login.test` |
+| Browser sessions in a cookie, with an `Origin` check on writes | [Auth](guide/auth.md#your-own-sessions) | `test/python/test_identity_provider.py` |
+| `REQUIRE`, groups and middleware on event streams and WebSockets | [Streams](guide/stream.md#who-may-open-a-stream) | `test/python/test_identity_provider.py` |
 | Row access and masking policies | [Policies](guide/policies.md) | `quackapi_policy.test` |
 | Route groups with a shared prefix and sign-in | [Groups](guide/groups.md) | `quackapi_group.test` |
 | List and get endpoints made from a table | [Table API](guide/table-api.md) | `quackapi_table_api.test` |
@@ -42,11 +46,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 
 | Missing | What to do today |
 |---|---|
-| Sign-in through Google, Okta and similar (OpenID Connect) | Sign in at a proxy or another service that issues HS256 JWTs |
-| RS256 and other JWT signatures; checks of a JWT's issuer and audience | Compare the claims you need in the handler, as `$claims_iss` and so on |
-| Browser sessions and CSRF tokens | |
-| The OAuth login that hosted AI assistants use for MCP | Configure the assistant with an API key or bearer token |
-| `REQUIRE` and middleware on event streams and WebSockets | Protect the path at a proxy |
+| Sign-in with SAML, or OAuth2 without OpenID Connect (GitHub) | Sign in at a proxy or another service that issues JWTs |
 | HTTPS | Put nginx, Caddy or similar in front |
 | `ETag` and cached answers | Cache at a proxy |
 | A URL prefix for static files | Put the files in a subfolder of `static_dir` |
