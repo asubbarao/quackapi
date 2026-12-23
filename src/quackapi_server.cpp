@@ -53,6 +53,7 @@
 #include "quackapi_auth.hpp"
 #include "quackapi_direct_select.hpp"
 #include "quackapi_error_handler.hpp"
+#include "quackapi_mount.hpp"
 #include "quackapi_graphql.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_param.hpp"
@@ -4704,6 +4705,128 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	ServeRoute(run);
 }
 
+//! Has the server behind a mount answer. A short answer is read whole; a long or endless one passes through.
+void QuackapiHttpServer::ServeMount(QuackapiRequestRun &run, const QuackapiMount &mount) {
+	static constexpr idx_t SHORT_ANSWER = 1024 * 1024;
+	auto &req = run.req;
+	auto &res = run.res;
+	run.route_name = mount.name;
+	run.route_path = mount.path;
+	run.live_request.Matched(mount.name, mount.path);
+	auto finish = [&run]() {
+		run.finish_step(run.finish_argument);
+	};
+	auto auth = Authenticate(*run.db, mount.require_auth, req, CollectHeaders(req), mount.cors, mount.auth_optional);
+	if (!auth.ok) {
+		if (!auth.www_authenticate.empty()) {
+			res.set_header("WWW-Authenticate", auth.www_authenticate);
+		}
+		SetJson(res, auth.status, auth.body);
+		finish();
+		return;
+	}
+	auto &origins = Origins(mount.cors);
+	const bool own_cors = !origins.empty() && !StringUtil::CIEquals(origins, "none");
+	if (own_cors && req.method == "OPTIONS" && req.has_header("Access-Control-Request-Method")) {
+		// Which methods exist there is not known here.
+		res.status = 204;
+		res.set_header("Allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+		finish();
+		return;
+	}
+	bool timed_out = false;
+	shared_ptr<QuackapiForwardedAnswer> answer(
+	    QuackapiForward(mount, req, auth, run.request_id, options.query_timeout_ms, timed_out).release());
+	if (!answer) {
+		SetJson(res, timed_out ? 504 : 502,
+		        timed_out ? "{\"detail\":\"The server behind this path took too long\"}"
+		                  : "{\"detail\":\"The server behind this path did not answer\"}");
+		finish();
+		return;
+	}
+	run.own_answer = true;
+	res.status = answer->status;
+	for (auto &header : answer->headers) {
+		if (!own_cors || !StringUtil::StartsWith(StringUtil::Lower(header.first), "access-control-")) {
+			res.headers.emplace(header.first, header.second);
+		}
+	}
+	const bool no_body = req.method == "HEAD" || res.status == 204 || res.status == 304;
+	const bool is_short = answer->length.IsValid() && answer->length.GetIndex() <= SHORT_ANSWER;
+	if (no_body || is_short || !server) {
+		string body;
+		auto read = no_body ? QuackapiForwardedAnswer::Read::DONE : QuackapiForwardedAnswer::Read::DATA;
+		while (read == QuackapiForwardedAnswer::Read::DATA || read == QuackapiForwardedAnswer::Read::WAITING) {
+			const bool late =
+			    std::chrono::steady_clock::now() - run.t0 >= std::chrono::milliseconds(options.query_timeout_ms);
+			if (late || run.live_request.Cancelled() || (server && !is_running.load()) ||
+			    body.size() > static_cast<size_t>(options.max_response_bytes)) {
+				break; // finish() says why
+			}
+			read = answer->Next(body);
+		}
+		if (read == QuackapiForwardedAnswer::Read::FAILED) {
+			res.headers.clear();
+			SetJson(res, 502, "{\"detail\":\"The server behind this path broke off its answer\"}");
+		} else if (!answer->content_type.empty()) {
+			res.set_content(std::move(body), answer->content_type);
+		} else {
+			res.body = std::move(body);
+		}
+		finish();
+		return;
+	}
+
+	if (open_streams.fetch_add(1) >= stream_limit) {
+		open_streams.fetch_sub(1);
+		res.headers.clear();
+		SetJson(res, 503, "{\"detail\":\"Too many open streams\"}");
+		finish();
+		return;
+	}
+	// Leaves with the last copy of the content provider.
+	shared_ptr<void> place(nullptr, [this](void *) { open_streams.fetch_sub(1); });
+	ApplyCorsHeaders(req, res, mount.cors);
+	res.set_header("X-Request-ID", run.request_id);
+	StartStreaming(run.live_request);
+	auto sent_bytes = make_shared_ptr<idx_t>(0);
+	auto send = [this, answer, sent_bytes, place](quackapi_httplib::DataSink &sink) {
+		string text;
+		// Returning false drops the connection, so that a client can tell a broken answer from a complete one.
+		if (!is_running.load() || QuackapiServingScope::Cancelled() || !sink.is_writable()) {
+			return false;
+		}
+		const auto read = answer->Next(text);
+		if (read == QuackapiForwardedAnswer::Read::FAILED || (!text.empty() && !sink.write(text.data(), text.size()))) {
+			return false;
+		}
+		*sent_bytes += text.size();
+		if (read == QuackapiForwardedAnswer::Read::DONE) {
+			sink.done();
+		}
+		return true;
+	};
+	const auto status = res.status;
+	auto log = [this, sent_bytes, status, req = req, t0 = run.t0, received_at_micros = run.received_at_micros,
+	            request_id = run.request_id, mount, trace_id = run.trace_id, span_id = run.span_id,
+	            parent_span_id = run.parent_span_id, sampled = run.sampled](bool) {
+		quackapi_httplib::Response completed;
+		completed.status = status;
+		completed.set_header("Content-Length", std::to_string(*sent_bytes));
+		auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		EmitAccessLog(MakeRequestRecord(req, completed, request_id, mount.name, mount.path, elapsed, received_at_micros,
+		                                -1, -1, -1, trace_id, span_id, parent_span_id, sampled, options));
+	};
+	if (answer->length.IsValid()) {
+		res.set_content_provider(
+		    answer->length.GetIndex(), answer->content_type,
+		    [send](size_t, size_t, quackapi_httplib::DataSink &sink) mutable { return send(sink); }, log);
+	} else {
+		res.set_chunked_content_provider(
+		    answer->content_type, [send](size_t, quackapi_httplib::DataSink &sink) mutable { return send(sink); }, log);
+	}
+}
+
 //! Health, GraphQL and documentation routes, which need no registered route. True when it answered.
 bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 	auto &req = run.req;
@@ -5099,7 +5222,14 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 			}
 		}
 	}
-	if (match.matched) {
+	QuackapiMount mount;
+	// A path with routes for other methods goes there too, so that they can move over one by one. The preflight of
+	// such a path is answered here.
+	const bool mounted = !match.matched && !stream_match.matched &&
+	                     (req.method != "OPTIONS" || methods_for_path.empty()) && qa_state.FindMount(req.path, mount);
+	if (mounted) {
+		run.route_cors = mount.cors;
+	} else if (match.matched) {
 		run.route_cors = match.route.cors;
 	} else if (stream_match.matched) {
 		run.route_cors = stream_match.stream.cors;
@@ -5117,6 +5247,11 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 	if (req.body.size() > effective_body_limit) {
 		SetJson(res, 413, "{\"detail\":\"Request body too large\"}");
 		finish();
+		return true;
+	}
+
+	if (mounted) {
+		ServeMount(run, mount);
 		return true;
 	}
 

@@ -8,7 +8,8 @@
 // connection after an unparsable request or a "Connection: close" response,
 // keep-alive after a handler's 4xx/5xx, sending before polling for writability,
 // matching ".*" without a regex, memchr/memcpy in the multipart parser, and
-// reading every X-Forwarded-For line.
+// reading every X-Forwarded-For line, and in open_stream honoring
+// set_decompress(false) and waiting for data with a limit.
 
 //
 //  httplib.h
@@ -2638,6 +2639,8 @@ public:
     void parse_trailers_if_needed();
     Error get_read_error() const { return body_reader_.last_error; }
     bool has_read_error() const { return body_reader_.has_error(); }
+    // quackapi: false when read() would find nothing for this long.
+    bool wait_readable_for(time_t usec) const;
 
     bool trailers_parsed_ = false;
 
@@ -14405,7 +14408,8 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
       detail::is_chunked_transfer_encoding(handle.response->headers);
 
   auto content_encoding = handle.response->get_header_value("Content-Encoding");
-  if (!content_encoding.empty()) {
+  // quackapi: only with set_decompress(true), like the buffered calls.
+  if (!content_encoding.empty() && decompress_) {
     // Same policy as prepare_content_receiver(): reject a coding we know about
     // but were not built with, pass an unrecognized one through as-is.
     handle.decompressor_ = detail::create_decompressor(content_encoding);
@@ -14423,6 +14427,15 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
   }
 
   return handle;
+}
+
+// quackapi
+inline bool ClientImpl::StreamHandle::wait_readable_for(time_t usec) const {
+  return !stream_ || body_reader_.eof ||
+         (body_reader_.has_content_length &&
+          body_reader_.bytes_read >= body_reader_.content_length) ||
+         stream_->is_readable() ||
+         detail::select_read(stream_->socket(), 0, usec) != 0;
 }
 
 inline ssize_t ClientImpl::StreamHandle::read(char *buf, size_t len) {

@@ -1,0 +1,79 @@
+# name: test/sql/quackapi_mount.test
+# description: CREATE MOUNT syntax and listing (requests: test/python/test_mount.py)
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE AUTH login AS API_KEY;
+
+statement ok
+CREATE MOUNT legacy AT '/legacy' TO 'http://127.0.0.1:9/v1' REQUIRE login OPTIONAL CORS 'https://app.example.com';
+
+query IIIIII
+SELECT * FROM quackapi_mounts();
+----
+legacy	/legacy	http://127.0.0.1:9/v1	login	true	https://app.example.com
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/legacy/x');
+----
+502	{"detail":"The server behind this path did not answer"}
+
+query I
+SELECT status FROM quackapi_request('GET', '/legacy/x', headers := '{"X-API-Key": "no"}'::JSON);
+----
+401
+
+query I
+SELECT status FROM quackapi_request('GET', '/other');
+----
+404
+
+statement error
+CREATE MOUNT legacy AT '/old' TO 'http://127.0.0.1:9';
+----
+already exists
+
+statement error
+CREATE MOUNT second AT '/legacy' TO 'http://127.0.0.1:9';
+----
+already belongs to mount
+
+foreach path legacy /a/ /:id /a?b /a%20
+
+statement error
+CREATE MOUNT broken AT '{path}' TO 'http://127.0.0.1:9';
+----
+AT expects a path
+
+endloop
+
+foreach target https://example.com 127.0.0.1:9 http:// http:///x http://a@b http://a?b
+
+statement error
+CREATE MOUNT broken AT '/b' TO '{target}';
+----
+TO expects an http:// address
+
+endloop
+
+statement error
+CREATE MOUNT broken AT '/b' TO 'http://127.0.0.1:9' LATER;
+----
+Unexpected token in CREATE MOUNT
+
+statement ok
+DROP MOUNT legacy;
+
+statement error
+DROP MOUNT legacy;
+----
+does not exist
+
+query I
+SELECT status FROM quackapi_request('GET', '/legacy/x');
+----
+404

@@ -41,6 +41,7 @@ class Value;
 struct QuackapiAuthResult;
 struct QuackapiStream;
 struct QuackapiStreamAccess;
+struct QuackapiMount;
 bool QuackapiInRequest();
 void QuackapiLogSqlSubmission(Connection &con, const string &sql, timestamp_t started_at, double duration,
                               const string &origin, bool success, const string &error);
@@ -391,6 +392,7 @@ private:
 	QuackapiAuthResult Authenticate(DatabaseInstance &db, const string &require_auth,
 	                                const quackapi_httplib::Request &req, const case_insensitive_map_t<string> &headers,
 	                                const string &route_cors = string(), bool optional = false) const;
+	void ServeMount(QuackapiRequestRun &run, const QuackapiMount &mount);
 	void AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res, const string &request_id,
 	                   const string &route_name) const;
 	bool OpenStream(DatabaseInstance &db, const QuackapiStream &stream, const quackapi_httplib::Request &req,

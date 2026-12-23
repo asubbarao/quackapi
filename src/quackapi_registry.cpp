@@ -1,3 +1,4 @@
+#include "quackapi_mount.hpp"
 #include "quackapi_state.hpp"
 
 #include <algorithm>
@@ -237,6 +238,40 @@ shared_ptr<const vector<QuackapiStream>> QuackapiState::LiveStreams() {
 		PublishStreams();
 	}
 	return streams_live;
+}
+
+void QuackapiState::AddMount(const QuackapiMount &mount, bool or_replace) {
+	std::lock_guard<std::mutex> lock(mounts_mutex);
+	for (auto &other : mounts) {
+		if (other.path == mount.path && !StringUtil::CIEquals(other.name, mount.name)) {
+			throw InvalidInputException("Path \"%s\" already belongs to mount \"%s\"", mount.path, other.name);
+		}
+	}
+	PutNamed(mounts, mount, or_replace, "Mount", "MOUNT");
+}
+
+bool QuackapiState::DropMount(const string &name) {
+	std::lock_guard<std::mutex> lock(mounts_mutex);
+	return DropNamed(mounts, name);
+}
+
+bool QuackapiState::FindMount(const string &path, QuackapiMount &out) {
+	std::lock_guard<std::mutex> lock(mounts_mutex);
+	const QuackapiMount *best = nullptr;
+	for (auto &mount : mounts) {
+		if (QuackapiMountCovers(mount, path) && (!best || mount.path.size() > best->path.size())) {
+			best = &mount;
+		}
+	}
+	if (best) {
+		out = *best;
+	}
+	return best != nullptr;
+}
+
+vector<QuackapiMount> QuackapiState::SnapshotMounts() {
+	std::lock_guard<std::mutex> lock(mounts_mutex);
+	return mounts;
 }
 
 void QuackapiState::AddErrorHandler(const QuackapiErrorHandler &handler, bool or_replace) {

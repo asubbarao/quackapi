@@ -180,6 +180,19 @@ struct QuackapiQueue {
 	int32_t backoff_base_sec = 2;
 };
 
+//! CREATE MOUNT: a path below which another server answers what no route here does.
+struct QuackapiMount {
+	string name;
+	//! '/legacy', or '/' for everything.
+	string path;
+	//! 'http://host:port', with a path that takes the place of `path` when there is one.
+	string target;
+	string require_auth;
+	bool auth_optional = false;
+	//! As on a route.
+	string cors;
+};
+
 //! CREATE ERROR HANDLER: what answers a request that failed.
 struct QuackapiErrorHandler {
 	//! "404", "4XX", "5XX" or "ANY".
@@ -406,6 +419,12 @@ public:
 	shared_ptr<const vector<QuackapiStream>> LiveStreams();
 
 	//! CREATE [OR REPLACE] GROUP. Throws on duplicate name unless or_replace.
+	void AddMount(const QuackapiMount &mount, bool or_replace);
+	bool DropMount(const string &name);
+	//! The mount with the longest path that covers this one.
+	bool FindMount(const string &path, QuackapiMount &out);
+	vector<QuackapiMount> SnapshotMounts();
+
 	void AddErrorHandler(const QuackapiErrorHandler &handler, bool or_replace);
 	bool DropErrorHandler(const string &name);
 	//! The handler for exactly this status, else for its class, else for any.
@@ -546,6 +565,9 @@ private:
 
 	std::mutex groups_mutex;
 	vector<QuackapiGroup> groups;
+
+	std::mutex mounts_mutex;
+	vector<QuackapiMount> mounts;
 
 	std::mutex error_handlers_mutex;
 	vector<QuackapiErrorHandler> error_handlers;
