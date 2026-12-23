@@ -73,17 +73,17 @@ Speed is measured separately, in [`bench/`](../bench/README.md).
 
 | Measured | Quackapi | FastAPI |
 |---|---|---|
-| Start to first answer, median of 10 | 413 ms | 606 ms |
-| Memory when idle | 60 MB | 100 MB |
-| Memory after the first tenth of 5 minutes, 16 clients | 129 MB | 145 MB |
-| Memory in the last tenth | 148 MB | 162 MB |
-| Requests answered in that time | 474,228 | 128,546 |
+| Start to first answer, median of 10 | 426 ms | 757 ms |
+| Memory when idle | 67 MB | 130 MB |
+| Memory after the first tenth of 5 minutes, 16 clients | 187 MB | 193 MB |
+| Memory in the last tenth | 201 MB | 206 MB |
+| Requests answered in that time | 475,555 | 119,579 |
 | Wrong or missing answers | 0 | 0 |
-| A GraphQL query for 20 authors with 400 essays, 8 clients, median | 24.7 ms | 257.8 ms |
-| Such queries a second | 307 | 30 |
+| A GraphQL query for 20 authors with 400 essays, 8 clients, median | 22.7 ms | 272.2 ms |
+| Such queries a second | 341 | 29 |
 
-Lines of code: app.sql 92, app.py 258.
-Run 2026-12-23: fastapi 0.168.4, uvicorn 0.58.0, pydantic 2.14.4, duckdb 2.0.1, Python 3.13.18.
+Lines of code: app.sql 104, app.py 260, shop_graphql.py 90.
+Run 2026-12-23: fastapi 0.168.4, strawberry-graphql 0.348.0, uvicorn 0.58.0, pydantic 2.14.4, duckdb 2.0.0, Python 3.13.18.
 <!-- end -->
 
 The last table comes from one shared 4-core machine, with the load on the same cores and one FastAPI process, as
