@@ -325,6 +325,8 @@ public:
 	bool StopServer(int port);
 	//! Stop all servers (used at teardown).
 	void StopAllServers();
+	//! Wait until the stopped servers on this port (0 = every stopped server) have finished their running requests.
+	void WaitForStoppedServers(int port = 0);
 	//! Permanently reject new work, then drain HTTP closers and admitted native SQL calls.
 	void Shutdown();
 	//! Admission is balanced by EndNativeSqlCall after all child tasks have finished.
@@ -442,7 +444,11 @@ private:
 	std::mutex servers_mutex;
 	unordered_map<string, unique_ptr<QuackapiHttpServer>> servers;
 	//! Promise-backed futures do not join their producers during state destruction.
-	vector<std::shared_future<void>> server_closers;
+	struct ServerCloser {
+		int port;
+		std::shared_future<void> done;
+	};
+	vector<ServerCloser> server_closers;
 	std::condition_variable native_sql_drained;
 	idx_t native_sql_calls = 0;
 	bool draining = false;

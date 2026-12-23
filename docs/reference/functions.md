@@ -40,7 +40,8 @@ SELECT * FROM quackapi_serve(8000, block := true);
 
 **`block`:** default `false` — serve returns immediately after bind (backward compatible).
 With `block := true`, the query emits `listen_url` then waits until `quackapi_stop`
-(or SIGINT/SIGTERM / query interrupt). Prefer this over shell `sleep` / `lsof` keepalive loops.
+(or SIGINT/SIGTERM / query interrupt). It returns once the requests that were running have finished; SIGTERM
+stops every server of the process. Prefer this over shell `sleep` / `lsof` keepalive loops.
 
 **`reuse_port`:** default `false` — serving a port that is already in use is an error, also when the other
 server is a `quackapi_serve` in another process. With `reuse_port := true` on every one of them, several processes
