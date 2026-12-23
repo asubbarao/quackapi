@@ -479,7 +479,7 @@ not application-facing functions.
 | `SET quackapi_max_request_bytes = N` | Server upload ceiling; default `8388608`, maximum `1073741824`; routes without an explicit override still use 8 MiB |
 | `SET quackapi_max_pending_requests = N` | Pending request cap; default `256` |
 | `SET quackapi_selfdispatch_max_threads = N` | Process-wide self-dispatch task admission cap (no private worker threads); exhausted admission runs inline; default `256`, `0` always inline |
-| `SET quackapi_selfdispatch_max_depth = N` | How many self-dispatch calls may nest; a deeper call returns a 422 receipt; default `32`, must be positive |
+| `SET quackapi_max_nesting_depth = N` | How many `quackapi_selfdispatch` and `quackapi_request` calls may nest inside one another; a deeper dispatch returns a 422 receipt, a deeper request a 508 response; default `32`, must be positive |
 | `SET quackapi_graphql_allow_all = true\|false` | Legacy global GraphQL open mode; default `false` |
 
 ```sql

@@ -665,14 +665,23 @@ static void RequestExec(ClientContext &context, TableFunctionInput &data_p, Data
 	string body;
 	string content_type;
 	unordered_map<string, string> resp_headers;
+	const auto nesting = QuackapiGetNesting(context);
 	QuackapiServeOptions opts = bind_data.limits;
+	opts.nesting = nesting.Inner();
 	opts.log_level = ParseQuackapiLogLevel(bind_data.log_level);
 	opts.access_log = false;
 	if (!bind_data.access_log.empty()) {
 		ParseAccessLogString(bind_data.access_log, opts.access_log, opts.access_log_table);
 	}
-	QuackapiInProcessRequest(*context.db, bind_data.method, bind_data.path, bind_data.body, status, body, content_type,
-	                         &bind_data.req_headers, &resp_headers, &opts);
+	if (nesting.AtLimit()) {
+		status = 508;
+		content_type = "application/json";
+		body = StringUtil::Format("{\"detail\":\"quackapi_request nested past quackapi_max_nesting_depth (%lld)\"}",
+		                          nesting.max_depth);
+	} else {
+		QuackapiInProcessRequest(*context.db, bind_data.method, bind_data.path, bind_data.body, status, body,
+		                         content_type, &bind_data.req_headers, &resp_headers, &opts);
+	}
 	output.SetValue(0, 0, Value::INTEGER(status));
 	output.SetValue(1, 0, Value::BLOB(const_data_ptr_cast(body.data()), body.size()));
 	output.SetValue(2, 0, Value(content_type));
@@ -1221,8 +1230,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "quackapi_selfdispatch tasks admitted to DuckDB's native scheduler at once; past it, rows run "
 	    "one at a time on the calling thread (0: always)",
 	    LogicalType::BIGINT, Value::BIGINT(256));
-	config.AddExtensionOption("quackapi_selfdispatch_max_depth",
-	                          "How many quackapi_selfdispatch calls may nest; a deeper call returns a 422 receipt",
+	config.AddExtensionOption("quackapi_max_nesting_depth",
+	                          "How many quackapi_selfdispatch and quackapi_request calls may nest inside one another; "
+	                          "a deeper dispatch returns a 422 receipt and a deeper request a 508 response",
 	                          LogicalType::BIGINT, Value::BIGINT(32));
 	config.AddExtensionOption("quackapi_graphql_allow_all", "Explicit legacy opt-in to public GraphQL catalog exposure",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));

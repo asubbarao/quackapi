@@ -1175,9 +1175,8 @@ struct ExecCall {
 	//! A served request's budgets, passed on so nested calls apply them too (0: none).
 	int64_t serving_timeout_ms = 0;
 	int64_t serving_max_response_bytes = 0;
-	//! Self-dispatch calls enclosing the caller, and how many may nest.
-	int64_t depth = 0;
-	int64_t max_depth = 0;
+	//! The caller's nesting; rows run one level deeper.
+	QuackapiNesting nesting;
 	std::mutex mutex;
 	std::condition_variable finished;
 	unordered_set<Connection *> running;
@@ -1209,21 +1208,13 @@ std::shared_ptr<ExecCall> NewExecCall(ClientContext &context, idx_t count) {
 	call->max_response_bytes = NumericCast<idx_t>(max_response_bytes);
 	call->deadline = std::min(QuackapiContextDeadline(context),
 	                          std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
-	if (!QuackapiGetSelfDispatchDepth(context, call->depth, call->max_depth)) {
-		call->max_depth = PositiveSetting(context, "quackapi_selfdispatch_max_depth", 32);
-	}
+	call->nesting = QuackapiGetNesting(context);
 	return call;
 }
 
-//! A nested scalar call runs on its caller's stack, so unbounded nesting would
-//! overflow it. Both forms count: either can nest inside the other.
-bool ExecNestedTooDeep(const ExecCall &call) {
-	return call.depth >= call.max_depth;
-}
-
 QuackapiExecResponse ExecTooDeepResponse(const ExecCall &call) {
-	return QuackapiExecErrorResponse(
-	    StringUtil::Format("quackapi_selfdispatch nested past quackapi_selfdispatch_max_depth (%lld)", call.max_depth));
+	return QuackapiExecErrorResponse(StringUtil::Format(
+	    "quackapi_selfdispatch nested past quackapi_max_nesting_depth (%lld)", call.nesting.max_depth));
 }
 
 //! Keep interrupted operations alive until DuckDB's executor has retired their
@@ -1278,7 +1269,7 @@ void RunExecRow(ExecCall &call, idx_t i, ClientContext *parent) {
 			}
 		}
 		Connection con(*call.db);
-		QuackapiSetSelfDispatchDepth(con, call.depth + 1, call.max_depth);
+		QuackapiSetNesting(con, call.nesting.Inner());
 		if (call.serving_timeout_ms > 0) {
 			QuackapiSetServingBudget(con, call.serving_timeout_ms, call.serving_max_response_bytes);
 		}
@@ -1365,7 +1356,7 @@ public:
 			}
 			if (!connection) {
 				connection = make_uniq<Connection>(*call.db);
-				QuackapiSetSelfDispatchDepth(*connection, call.depth + 1, call.max_depth);
+				QuackapiSetNesting(*connection, call.nesting.Inner());
 				QuackapiBeginSqlSubmission(*connection, "selfdispatch", call.parent_query_id,
 				                           call.parent_connection_id);
 				if (call.serving_timeout_ms > 0) {
@@ -1549,7 +1540,7 @@ void ExecScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 		return;
 	}
 
-	if (ExecNestedTooDeep(*call)) {
+	if (call->nesting.AtLimit()) {
 		for (idx_t i = 0; i < count; i++) {
 			result.SetValue(i, call->skip[i] ? Value(FetchResultType())
 			                                 : ToValue(ExecReceipt(ExecTooDeepResponse(*call))));
@@ -1945,7 +1936,7 @@ void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 				    receipt = ExecReceipt(QuackapiExecPolicyDeniedResponse());
 				    return true;
 			    }
-			    if (ExecNestedTooDeep(*call)) {
+			    if (call->nesting.AtLimit()) {
 				    receipt = ExecReceipt(ExecTooDeepResponse(*call));
 				    return true;
 			    }

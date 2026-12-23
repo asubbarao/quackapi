@@ -1,4 +1,5 @@
 #include "quackapi_limits.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection.hpp"
@@ -19,8 +20,8 @@ struct QuackapiContextBudget : public ClientContextState {
 	std::atomic<QuackapiClock::rep> deadline {QuackapiClock::time_point::max().time_since_epoch().count()};
 	std::atomic<int64_t> query_timeout_ms {0};
 	std::atomic<int64_t> max_response_bytes {0};
-	std::atomic<int64_t> selfdispatch_depth {0};
-	std::atomic<int64_t> selfdispatch_max_depth {0};
+	std::atomic<int64_t> nesting_depth {0};
+	std::atomic<int64_t> nesting_max_depth {0};
 	void QueryBegin(ClientContext &context) override {
 		auto absolute = deadline.load();
 		if (absolute == QuackapiClock::time_point::max().time_since_epoch().count()) {
@@ -260,18 +261,27 @@ bool QuackapiGetServingBudget(ClientContext &context, int64_t &query_timeout_ms,
 	max_response_bytes = budget->max_response_bytes;
 	return true;
 }
-void QuackapiSetSelfDispatchDepth(Connection &connection, int64_t depth, int64_t max_depth) {
+void QuackapiSetNesting(Connection &connection, const QuackapiNesting &nesting) {
 	auto budget = BudgetFor(connection);
-	budget->selfdispatch_depth = depth;
-	budget->selfdispatch_max_depth = max_depth;
+	budget->nesting_depth = nesting.depth;
+	budget->nesting_max_depth = nesting.max_depth;
 }
-bool QuackapiGetSelfDispatchDepth(ClientContext &context, int64_t &depth, int64_t &max_depth) {
+QuackapiNesting QuackapiGetNesting(ClientContext &context) {
+	QuackapiNesting nesting;
 	auto budget = BudgetOf(context);
-	if (!budget || budget->selfdispatch_depth <= 0) {
-		return false;
+	if (budget && budget->nesting_depth > 0) {
+		nesting.depth = budget->nesting_depth;
+		nesting.max_depth = budget->nesting_max_depth;
+		return nesting;
 	}
-	depth = budget->selfdispatch_depth;
-	max_depth = budget->selfdispatch_max_depth;
-	return true;
+	Value setting;
+	nesting.max_depth = 32;
+	if (context.TryGetCurrentSetting("quackapi_max_nesting_depth", setting) && !setting.IsNull()) {
+		nesting.max_depth = setting.GetValue<int64_t>();
+	}
+	if (nesting.max_depth <= 0) {
+		throw InvalidInputException("quackapi_max_nesting_depth must be > 0");
+	}
+	return nesting;
 }
 } // namespace duckdb

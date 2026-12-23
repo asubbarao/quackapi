@@ -4109,6 +4109,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				opts.claims = &auth_result.claims;
 				opts.query_timeout_ms = options.query_timeout_ms;
 				opts.max_response_bytes = options.max_response_bytes;
+				opts.nesting = options.nesting;
 				opts.limit = gql_route.limit == 0 ? QUACKAPI_GRAPHQL_DEFAULT_LIMIT : gql_route.limit;
 				SetJson(res, 200, ExecuteGraphqlQuery(*db, gql_query, opts));
 			} catch (std::exception &ex) {
@@ -4177,6 +4178,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				GraphqlExecOptions opts;
 				opts.query_timeout_ms = options.query_timeout_ms;
 				opts.max_response_bytes = options.max_response_bytes;
+				opts.nesting = options.nesting;
 				SetJson(res, 200, ExecuteGraphqlQuery(*db, gql_query, opts));
 			} catch (std::exception &ex) {
 				SetJson(res, 200, string("{\"errors\":[{\"message\":\"") + QuackapiJsonEscape(ex.what()) + "\"}]}");
@@ -4501,6 +4503,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			con->context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
 			QuackapiQueryDeadline initial_deadline(*con, options.query_timeout_ms);
 			QuackapiSetServingBudget(*con, options.query_timeout_ms, options.max_response_bytes);
+			QuackapiSetNesting(*con, options.nesting);
 			auto prepared = con->Prepare(stream_sql);
 			if (prepared->HasError()) {
 				SetInternalError(res, prepared->GetError());
@@ -4760,6 +4763,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			deadline.WatchDisconnect(req.is_connection_closed);
 		}
 		QuackapiSetServingBudget(con, options.query_timeout_ms, options.max_response_bytes);
+		QuackapiSetNesting(con, options.nesting);
 		auto &middleware_registry = QuackapiMiddlewareRegistry::Get(*db);
 		if (!middleware_registry.Snapshot(QuackapiMiddlewarePhase::BEFORE, match.route.group_name).empty() ||
 		    !middleware_registry.Snapshot(QuackapiMiddlewarePhase::AFTER, match.route.group_name).empty()) {

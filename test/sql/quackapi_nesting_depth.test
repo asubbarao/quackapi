@@ -1,0 +1,207 @@
+# name: test/sql/quackapi_nesting_depth.test
+# description: quackapi_selfdispatch and quackapi_request refuse to nest past quackapi_max_nesting_depth, so SQL that calls itself cannot overflow the stack
+# group: [sql]
+
+require quackapi
+
+require json
+
+# A statement that dispatches itself. Without a depth limit every level adds
+# frames to one thread's stack until the process dies.
+statement ok
+CREATE TABLE endless AS SELECT 'SELECT (quackapi_selfdispatch(sql)).status AS inner_status FROM endless' AS sql;
+
+query II
+SELECT (r).status, (r).body FROM (SELECT quackapi_selfdispatch(sql) AS r FROM endless);
+----
+200	[{"inner_status":200}]
+
+# The same program over HTTP leaves the server answering.
+statement ok
+CREATE ROUTE sql POST '/sql' AS $sql;
+
+query I
+SELECT * FROM quackapi_serve(29323, host := '127.0.0.1', access_log := false);
+----
+http://127.0.0.1:29323
+
+query I
+SELECT quackapi_post('http://127.0.0.1:29323/sql', (SELECT json_object('sql', sql)::VARCHAR FROM endless)).status;
+----
+200
+
+query I
+SELECT quackapi_post('http://127.0.0.1:29323/sql', '{"sql":"SELECT 1 AS alive"}').body;
+----
+[{"alive":1}]
+
+statement ok
+SELECT * FROM quackapi_stop(29323);
+
+# quackapi_request runs the handler inside the caller's query too, so a route
+# that requests itself, or a statement sent back to an exec route, also ends.
+statement ok
+CREATE TABLE warm AS SELECT 1 AS x;
+
+statement ok
+CREATE ROUTE again GET '/again' AS SELECT status AS inner_status FROM quackapi_request('GET', '/again');
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/again');
+----
+200	[{"inner_status":200}]
+
+statement ok
+CREATE VIEW again_exec AS SELECT status AS inner_status FROM quackapi_request('POST', '/sql', '{"sql":"FROM again_exec"}');
+
+query I
+FROM again_exec;
+----
+200
+
+# Alternating the two does not reset the count.
+statement ok
+CREATE VIEW again_mixed AS SELECT (quackapi_selfdispatch($$SELECT status FROM quackapi_request('POST', '/sql', '{"sql":"FROM again_mixed"}')$$)).status AS inner_status;
+
+query I
+FROM again_mixed;
+----
+200
+
+# GraphQL and stream handlers open their own connections.
+statement ok
+CREATE VIEW again_gql AS SELECT status AS inner_status FROM quackapi_request('POST', '/gql', '{"query":"{ again_gql { inner_status } }"}');
+
+statement ok
+CREATE GRAPHQL ROUTE gql POST '/gql' FROM again_gql;
+
+query I
+FROM again_gql;
+----
+200
+
+statement ok
+CREATE STREAM again_stream GET '/again_stream' AS SELECT status AS inner_status FROM quackapi_request('GET', '/again_stream');
+
+query I
+SELECT status FROM quackapi_request('GET', '/again_stream');
+----
+200
+
+# A request counts as one level, under the outermost caller's limit.
+statement ok
+CREATE ROUTE refused GET '/refused' AS SELECT status AS inner_status, decode(body) AS inner_body FROM quackapi_request('GET', '/health');
+
+statement ok
+SET SESSION quackapi_max_nesting_depth = 1;
+
+query II
+SELECT status, json_extract(decode(body), '$[0].inner_status') FROM quackapi_request('GET', '/refused');
+----
+200	508
+
+query I
+SELECT json_extract_string(decode(body), '$[0].inner_body') FROM quackapi_request('GET', '/refused');
+----
+{"detail":"quackapi_request nested past quackapi_max_nesting_depth (1)"}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/sql', '{"sql":"SELECT (quackapi_selfdispatch(''SELECT 1'')).status AS dispatched"}');
+----
+[{"dispatched":422}]
+
+statement ok
+SET SESSION quackapi_max_nesting_depth = 2;
+
+query I
+SELECT json_extract(decode(body), '$[0].inner_status') FROM quackapi_request('GET', '/refused');
+----
+200
+
+statement ok
+RESET SESSION quackapi_max_nesting_depth;
+
+# Level n dispatches level n + 1 and adds one to what it found, so `levels` is how many ran.
+statement ok
+CREATE TABLE program AS
+SELECT n AS level,
+       'SELECT coalesce((r).rows[1].levels::BIGINT, 0) + 1 AS levels, coalesce((r).rows[1].refusal::VARCHAR, CASE WHEN (r).status <> 200 THEN (r).body END) AS refusal
+        FROM (SELECT quackapi_selfdispatch(sql) AS r FROM program WHERE level = ' || (n + 1) || ')' AS sql
+FROM range(1, 100) t(n);
+
+statement ok
+CREATE MACRO run_program() AS TABLE
+SELECT (r).status AS status, (r).rows[1].levels::BIGINT AS levels, (r).rows[1].refusal::VARCHAR AS refusal
+FROM (SELECT quackapi_selfdispatch(sql) AS r FROM program WHERE level = 1);
+
+query III
+FROM run_program();
+----
+200	32	{"detail":[{"loc":["body","sql"],"msg":"quackapi_selfdispatch nested past quackapi_max_nesting_depth (32)","type":"value_error"}]}
+
+# The caller's session value holds for the whole chain, though each level runs on a new connection.
+statement ok
+SET SESSION quackapi_max_nesting_depth = 3;
+
+query I
+SELECT levels FROM run_program();
+----
+3
+
+# A level cannot raise the limit it runs under.
+query II
+SELECT (r).status, (r).body
+FROM (SELECT quackapi_selfdispatch('SET SESSION quackapi_max_nesting_depth = 50; SELECT levels FROM run_program()') AS r);
+----
+200	[{"levels":2}]
+
+statement ok
+SET SESSION quackapi_max_nesting_depth = 50;
+
+query I
+SELECT levels FROM run_program();
+----
+50
+
+# Rows running on the calling thread count the same.
+statement ok
+SET GLOBAL quackapi_selfdispatch_max_threads = 0;
+
+query I
+SELECT levels FROM run_program();
+----
+50
+
+statement ok
+RESET GLOBAL quackapi_selfdispatch_max_threads;
+
+# At a limit of 1 a dispatch works and one inside it is refused. NULL stays NULL.
+statement ok
+SET SESSION quackapi_max_nesting_depth = 1;
+
+query I
+SELECT (quackapi_selfdispatch('SELECT list((quackapi_selfdispatch(s)).status) AS inner_statuses FROM (SELECT unnest([''SELECT 1'', NULL]) AS s)')).body;
+----
+[{"inner_statuses":[422,null]}]
+
+# The table form counts too, so mixing the forms does not reset the depth.
+query II
+SELECT status, body FROM quackapi_selfdispatch('SELECT status AS inner_status FROM quackapi_selfdispatch(''SELECT 1'')');
+----
+200	[{"inner_status":422}]
+
+query I
+SELECT body FROM quackapi_selfdispatch('SELECT (quackapi_selfdispatch(''SELECT 1'')).status AS inner_status');
+----
+[{"inner_status":422}]
+
+statement ok
+SET SESSION quackapi_max_nesting_depth = 0;
+
+statement error
+SELECT quackapi_selfdispatch('SELECT 1');
+----
+quackapi_max_nesting_depth must be > 0
+
+statement ok
+RESET SESSION quackapi_max_nesting_depth;
