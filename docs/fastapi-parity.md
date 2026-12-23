@@ -1,6 +1,83 @@
-# FastAPI features and their quackapi equivalents
+# quackapi compared with FastAPI
 
-If you know FastAPI, use the table to find the quackapi way of doing the same thing.
+Both were run, not read about. `test/side_by_side/` holds one shop built twice, with FastAPI in
+[`app.py`](../test/side_by_side/app.py) and with quackapi in [`app.sql`](../test/side_by_side/app.sql), over the same
+DuckDB engine. [`compare.py`](../test/side_by_side/compare.py) starts both, asks them the same questions over HTTP and
+writes the table below. CI repeats the questions on every change and fails if quackapi gets one wrong.
+
+"no" means that the server does not do it as installed. For FastAPI most of these can be added with code or another
+package, and one is a choice: Pydantic sends a decimal as text so that no digit is lost, and quackapi sends a number.
+Speed is measured separately, in [`bench/`](../bench/README.md).
+
+<!-- compare.py --minutes 5 --markdown -->
+| | Quackapi | FastAPI |
+|---|---|---|
+| **Requests** | | |
+| A wrong type in the path is a 422 that names the parameter | yes | yes |
+| All mistakes in a body come back at once, in order | yes | yes |
+| A mistake deep inside a body is named at its exact place | yes | yes |
+| A rule over a whole nested body, with its own message | yes | yes |
+| A value outside an enum is refused, with the allowed values | yes | yes |
+| A repeated query value becomes a list (?genre=a&genre=b) | yes | yes |
+| Dates are parsed, and 31 February is refused | yes | yes |
+| A path parameter can hold slashes | yes | yes |
+| A path that climbs out with .. is refused before the handler sees it | yes | no |
+| A 64 MB body is refused without any setting | yes | no |
+| File upload | yes | yes |
+| **Answers** | | |
+| Create: 201 with the new row and its Location | yes | yes |
+| A duplicate is a 409 | yes | yes |
+| The handler picks 404 and its message at run time | yes | yes |
+| A decimal column is a JSON number | yes | no |
+| Cookies are read and set | yes | yes |
+| Large answers are compressed when the client asks | yes | yes |
+| The same URL as CSV, by asking for text/csv | yes | no |
+| A CSV export arrives while the query still runs | yes | yes |
+| Server-sent events | yes | yes |
+| WebSocket | yes | yes |
+| 500 WebSockets open at once, and the server still answers others | yes | yes |
+| **Security** | | |
+| An API key guards a route | yes | yes |
+| Login against a salted password hash | yes | yes |
+| Cross-origin requests work for the listed site only | yes | yes |
+| **Docs** | | |
+| /docs, /redoc and an OpenAPI 3.1 document | yes | yes |
+| The document describes the body, its limits and its allowed values | yes | yes |
+| **Running it** | | |
+| Work after the answer (sign up now, send mail later) | yes | yes |
+| Health check without writing one | yes | no |
+| 60 clients on a query that never ends do not stop the others | yes | no |
+| A query that never ends is stopped after 30 seconds without any setting | yes | no |
+
+| Measured | Quackapi | FastAPI |
+|---|---|---|
+| Start to first answer, median of 10 | 4839 ms | 603 ms |
+| Memory when idle | 61 MB | 98 MB |
+| Memory after the first tenth of 5 minutes, 16 clients | 124 MB | 142 MB |
+| Memory in the last tenth | 141 MB | 157 MB |
+| Requests answered in that time | 257,163 | 108,569 |
+| Wrong or missing answers | 0 | 0 |
+
+Lines of code: app.sql 64, app.py 183.
+Run 2026-12-23: fastapi 0.168.4, uvicorn 0.58.0, pydantic 2.14.4, duckdb 2.0.1, Python 3.13.18.
+<!-- end -->
+
+## Reasons to choose FastAPI
+
+These come from what quackapi is, and are not going to be closed:
+
+- **Your handler needs Python.** A quackapi handler is a SQL query. It can call other services
+  ([`quackapi_get`, `quackapi_post`](curl_httpfs.md)) and any DuckDB extension, but not a Python library, a model in
+  memory or an SDK. If most of your routes are Python code, use FastAPI.
+- **Validators and dependencies written in Python.** Here a rule is a constraint on a `PARAM`, a JSON Schema, or a
+  line of SQL that calls `quackapi_error`, and shared steps are [middleware](MIDDLEWARE.md) or a [group](guide/groups.md).
+- **The ecosystem.** FastAPI has years of answers, plugins and people who know it.
+- **Many writers.** One process writes to a DuckDB file. For a busy checkout keep the data in
+  [Postgres](guide/postgres.md), which works from both.
+- **HTTPS inside the server.** uvicorn can do it. quackapi needs a proxy, as most uvicorn deployments have anyway.
+
+What is planned is in the [roadmap](ROADMAP.md), and what is missing today is under
+[not built](FEATURE_STATUS.md#not-built).
 
 ## Where to find what
 
@@ -15,7 +92,14 @@ If you know FastAPI, use the table to find the quackapi way of doing the same th
 | `Form()` | the same `$field` |
 | `File()`, `UploadFile` | `$file`, `$filename` |
 | `status_code=201` | `STATUS 201` |
+| `HTTPException(409, "…")` | [`quackapi_error(409, '…')`](guide/headers-cookies-redirects.md#errors-from-a-handler) |
 | `HTTPException(404)` for a missing row | `EMPTY STATUS 404` |
+| `Query(pattern=…)`, `list[str] = Query()`, `date`, `Decimal`, `Enum` | `PATTERN '…'`, `PARAM tag VARCHAR[]`, any DuckDB type |
+| `{name:path}` | `{name:path}` |
+| `Response(status_code=…, headers=…)` | columns `response_status` and `response_headers` |
+| `StreamingResponse` for an export | [`WITH (stream := true)`](guide/response-formats.md#large-csv-and-ndjson-answers-sent-as-they-are-made) |
+| `summary=`, `description=`, `tags=`, `deprecated=` | `SUMMARY`, `DESCRIPTION`, `TAGS`, `DEPRECATED` |
+| passlib or pwdlib | [`quackapi_hash_password`, `quackapi_verify_password`](guide/auth.md#passwords) |
 | Returning one object | `ENVELOPE object` |
 | `RedirectResponse` | `STATUS 307 AS SELECT '/new' AS location` |
 | `Response.set_cookie` | a column named `set_cookie` |

@@ -40,6 +40,12 @@ cores one query may use.
 
 For a setting that makes every route faster on Linux, see [running the server fast](performance.md).
 
+## A machine without internet access
+
+At start `quackapi_serve` looks for `curl_httpfs`, a faster client for the calls that your SQL makes to other
+services, and downloads it if it is not installed. Where the download host cannot be reached, that adds seconds to
+every start. Pass `http_client := 'httplib'` there, or anywhere your routes call nobody.
+
 ## Logs
 
 `access_log` defaults to structured stderr JSON; `false` disables it and a table

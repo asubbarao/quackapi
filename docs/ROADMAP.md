@@ -58,7 +58,7 @@ Judge the result against the "done when" column; do not start a second copy.
 | T5 | Sanitizer builds and an HTTP fuzzer | 90 | A nightly job runs the tests under ASan and TSan, and fuzz targets cover the JSON body, route matching and query string parsers |
 | I1 to I3 | Requests running now, cancel by ID, rolling numbers per route, saturation | 92 | `quackapi_active_requests()`, per-route rate, errors, p50 and p99 kept as counters, and busy workers, waiting and rejected requests in `quackapi_servers()` |
 | D1 to D3, E1, P1 | README rewrite, old claims and stale docs removed, example app, changelog | 91 | Install, two routes and `curl` come first; each fact has one home; the example is the application the rig measures |
-| B1 | Compare with FastAPI beyond speed, and close the gaps | PRNUM | The comparison is [docs/fastapi-parity.md](fastapi-parity.md), made by `test/side_by_side/compare.py`, which CI runs. Merged when CI is green on top of 87, 91 and 92 |
+| B1 | Compare with FastAPI beyond speed, and close the gaps | 99 | The comparison is [docs/fastapi-parity.md](fastapi-parity.md), made by `test/side_by_side/compare.py`, which CI runs. Merged when CI is green on top of 87, 91 and 92 |
 | R0 | Make the code smaller, with no behaviour change | none yet | One PR: the nine DDL nouns stop copying their fields by hand four times (`CREATE ROUTE` has 23 numbered slots, and a missed edit is silent); one helper for the dozen inspection functions; one quoted-string reader, one duration parser and one `WITH (key = value)` loop where there are eight, three and three; `quackapi_post` and `quackapi_get` no longer duplicated in scalar and table form; one find, replace and drop in the registry; dead declarations removed |
 
 ## Features

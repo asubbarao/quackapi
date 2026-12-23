@@ -90,7 +90,8 @@ class Answer:
 
 def quackapi(arguments):
     script = f"LOAD '{Path(arguments.extension).resolve()}';\n{(HERE / 'app.sql').read_text()}\n"
-    script += f"FROM quackapi_serve({QUACKAPI_PORT}, cors_origins := 'https://shop.example', access_log := false);\n"
+    # The shop calls nobody, so there is no need to look for a faster client for outgoing calls, which may download one.
+    script += f"FROM quackapi_serve({QUACKAPI_PORT}, http_client := 'httplib', cors_origins := 'https://shop.example', access_log := false);\n"
     command = [
         str(Path(arguments.duckdb).resolve()),
         "-unsigned",

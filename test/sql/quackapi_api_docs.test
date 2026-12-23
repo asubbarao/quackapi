@@ -76,3 +76,31 @@ statement error
 CREATE ROUTE bad_summary GET '/bad-summary' SUMMARY oops AS SELECT 1 AS x;
 ----
 SUMMARY expects a quoted string
+
+# What a server says about its API, and a server that says nothing.
+statement ok
+SELECT * FROM quackapi_serve(29376, access_log := false, api_title := 'Shop', api_version := '2.1', api_description := 'Books');
+
+query I
+SELECT decode(body_blob)::JSON->'info' FROM (SELECT unnest(quackapi_get('http://127.0.0.1:29376/openapi.json')));
+----
+{"title":"Shop","version":"2.1","description":"Books"}
+
+statement ok
+SELECT * FROM quackapi_stop(29376);
+
+statement ok
+SELECT * FROM quackapi_serve(29376, access_log := false, docs := false);
+
+query I
+SELECT list(quackapi_get('http://127.0.0.1:29376' || path).status) FROM (VALUES ('/docs'), ('/redoc'), ('/openapi.json')) t(path);
+----
+[404, 404, 404]
+
+statement ok
+SELECT * FROM quackapi_stop(29376);
+
+statement error
+SELECT * FROM quackapi_serve(29376, max_streams := 0);
+----
+max_streams must be between 1 and

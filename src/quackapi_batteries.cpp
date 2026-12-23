@@ -367,6 +367,8 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 			// auto | curl — probe curl_httpfs. auto falls back; curl fails hard.
 			string fail_detail;
 			bool loaded = false;
+			// Set when the download host cannot be reached. Trying again takes seconds, on every start.
+			string offline_error;
 
 			// Best-effort: ensure core httpfs first (curl_httpfs is 100% compatible
 			// with it and usually loads it, but explicit order matches the README).
@@ -375,12 +377,16 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 				auto httpfs_inst = con.Query("INSTALL httpfs");
 				if (!httpfs_inst->HasError()) {
 					httpfs_load = con.Query("LOAD httpfs");
+				} else if (httpfs_inst->GetError().find("Could not establish connection") != string::npos) {
+					offline_error = httpfs_inst->GetError();
 				}
 			}
 			// httpfs failure is non-fatal here — curl_httpfs may still provide the layer.
 
 			auto curl_load = con.Query("LOAD curl_httpfs");
-			if (curl_load->HasError()) {
+			if (curl_load->HasError() && !offline_error.empty() && pref == "auto") {
+				fail_detail = offline_error;
+			} else if (curl_load->HasError()) {
 				auto curl_inst = con.Query("INSTALL curl_httpfs FROM community");
 				if (curl_inst->HasError()) {
 					fail_detail = curl_inst->GetError();
