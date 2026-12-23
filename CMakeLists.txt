@@ -49,6 +49,8 @@ set(EXTENSION_SOURCES
     src/quackapi_live_functions.cpp
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
+    src/quackapi_telemetry.cpp
+    src/quackapi_trace.cpp
     src/quackapi_openapi.cpp
     src/quackapi_graphql.cpp
     src/quackapi_queue.cpp

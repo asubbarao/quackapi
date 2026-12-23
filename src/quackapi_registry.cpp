@@ -504,10 +504,10 @@ void QuackapiState::ForEachServer(const std::function<void(QuackapiHttpServer &)
 	}
 }
 
-vector<QuackapiRequestRecord> QuackapiState::SnapshotRequests(int port) {
+vector<QuackapiRequestRecord> QuackapiState::SnapshotRequests(int port, int64_t after) {
 	std::lock_guard<std::mutex> lock(servers_mutex);
 	auto server = SelectServer(servers, port, "quackapi_requests");
-	return server ? server->SnapshotRequests() : vector<QuackapiRequestRecord>();
+	return server ? server->SnapshotRequests(after) : vector<QuackapiRequestRecord>();
 }
 
 vector<QuackapiTelemetryStatus> QuackapiState::SnapshotTelemetryStatus(int port) {

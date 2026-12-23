@@ -343,7 +343,7 @@ public:
 	void ForEachServer(const std::function<void(QuackapiHttpServer &)> &callback);
 	//! Snapshot one server's request ring; port 0 means the only running server.
 	//! A port is required when more than one server is running.
-	vector<QuackapiRequestRecord> SnapshotRequests(int port = 0);
+	vector<QuackapiRequestRecord> SnapshotRequests(int port = 0, int64_t after = 0);
 	//! Snapshot telemetry sinks; port 0 means the only running server.
 	//! A port is required when more than one server is running.
 	vector<QuackapiTelemetryStatus> SnapshotTelemetryStatus(int port = 0);

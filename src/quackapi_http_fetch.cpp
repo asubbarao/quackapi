@@ -620,6 +620,18 @@ QuackapiHttpFetchResult WithUtilClient(DatabaseInstance &db, const string &url, 
 // Public API
 //===--------------------------------------------------------------------===//
 
+QuackapiHttpFetchResult QuackapiHttpFetch::PostPlain(const string &url, const string &body, const string &content_type,
+                                                     const unordered_map<string, string> &extra_headers) {
+	// The vendored httplib implements POST, so plain HTTP needs no companion
+	// extension at all — unlike the HTTPUtil path in Post().
+	string origin, path;
+	SplitURL(url, origin, path);
+	auto headers = ToHttplibHeaders(extra_headers);
+	const auto &ct = content_type.empty() ? string("application/octet-stream") : content_type;
+	return WithPlainClient(origin,
+	                       [&](quackapi_httplib::Client &client) { return client.Post(path, headers, body, ct); });
+}
+
 QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const string &url, const string &body,
                                                 const string &content_type,
                                                 const unordered_map<string, string> &extra_headers) {
@@ -635,14 +647,7 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const stri
 		return out;
 	}
 	if (IsPlainHTTP(fetch_url)) {
-		// The vendored httplib implements POST, so plain HTTP needs no companion
-		// extension at all — unlike the HTTPUtil path below.
-		string origin, path;
-		SplitURL(fetch_url, origin, path);
-		auto headers = ToHttplibHeaders(extra_headers);
-		const auto &ct = content_type.empty() ? string("application/octet-stream") : content_type;
-		return WithPlainClient(origin,
-		                       [&](quackapi_httplib::Client &client) { return client.Post(path, headers, body, ct); });
+		return PostPlain(fetch_url, body, content_type, extra_headers);
 	}
 
 	// Built-In HTTPLibClient does not implement POST (http_util.cpp). Surface a

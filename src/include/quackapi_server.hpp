@@ -12,10 +12,12 @@
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_stages.hpp"
 #include "quackapi_util.hpp"
 
 namespace quackapi_httplib {
@@ -65,6 +67,17 @@ enum class QuackapiLogLevel : uint8_t {
 //! Response compression policy. AUTO negotiates zstd/gzip from Accept-Encoding.
 enum class QuackapiCompressionMode : uint8_t { OFF = 0, GZIP = 1, ZSTD = 2, AUTO = 3 };
 
+//! Where finished requests go as OpenTelemetry traces, and how many.
+struct QuackapiTraceOptions {
+	//! The collector's trace URL. Empty (default): traces are recorded and not sent.
+	string endpoint;
+	//! Extra request headers, such as the collector's credentials.
+	unordered_map<string, string> headers;
+	string service_name = "quackapi";
+	//! The share of traces that start here to export. A caller's trace follows the caller's choice.
+	double sample_rate = 1;
+};
+
 //! Serve options (static files, CORS, batteries-included server defaults,
 //! response compression). Defaults are correct-by-default for a server
 //! process: logging on, health routes on, throughput-oriented DuckDB SETs
@@ -109,6 +122,7 @@ struct QuackapiServeOptions {
 	//! Number of completed TCP requests retained for quackapi_requests().
 	//! Zero disables the ring and its allocation.
 	int64_t request_ring = 10000;
+	QuackapiTraceOptions trace;
 
 	// --- Batteries: health routes (ON by default) ---
 	//! Auto-register GET /health + GET /healthz. Default true.
@@ -184,8 +198,8 @@ struct QuackapiRequestRecord {
 	string route_path;
 	int status;
 	double duration_ms;
-	double sql_prepare_ms = -1;
-	double sql_execute_ms = -1;
+	QuackapiStageTimes stages;
+	QuackapiExecutionPath execution_path = QuackapiExecutionPath::NONE;
 	int64_t rows_out = -1;
 	int64_t bytes_in;
 	int64_t bytes_out;
@@ -202,6 +216,8 @@ struct QuackapiRequestRecord {
 	unordered_map<string, string> headers;
 	bool query_logged = false;
 	string query;
+	//! When it entered the ring, in microseconds since 1970, and later than the one before it.
+	int64_t seq = 0;
 };
 
 struct QuackapiTelemetryStatus {
@@ -224,10 +240,6 @@ public:
 	virtual QuackapiTelemetryStatus Status() const = 0;
 };
 
-//! Convert the opt-in request fields to the access-log MAP/VARCHAR values.
-Value QuackapiRequestHeadersValue(const QuackapiRequestRecord &entry);
-Value QuackapiRequestQueryValue(const QuackapiRequestRecord &entry);
-
 //! Fixed storage keeps request recording bounded while the mutex makes snapshots
 //! safe without holding the request path behind a reader's work.
 class QuackapiRequestRing {
@@ -241,6 +253,9 @@ public:
 		if (records.empty()) {
 			return;
 		}
+		// A clock, not a counter, so that a reader's place outlives the server and the process.
+		last_seq = MaxValue(last_seq + 1, Timestamp::GetCurrentTimestamp().value);
+		record.seq = last_seq;
 		std::swap(records[head], record);
 		head = (head + 1) % records.size();
 		if (count < records.size()) {
@@ -248,16 +263,18 @@ public:
 		}
 	}
 
-	std::vector<QuackapiRequestRecord> Snapshot() const {
+	//! The requests with a `seq` above `after`, oldest first.
+	std::vector<QuackapiRequestRecord> Snapshot(int64_t after = 0) const {
 		std::lock_guard<std::mutex> lock(mutex);
 		std::vector<QuackapiRequestRecord> result;
-		result.reserve(count);
-		if (records.empty()) {
-			return result;
+		const auto size = records.size();
+		size_t newer = 0;
+		while (newer < count && records[(head + size - newer - 1) % size].seq > after) {
+			newer++;
 		}
-		const auto first = count == records.size() ? head : 0;
-		for (size_t i = 0; i < count; i++) {
-			result.push_back(records[(first + i) % records.size()]);
+		result.reserve(newer);
+		for (size_t i = newer; i > 0; i--) {
+			result.push_back(records[(head + size - i) % size]);
 		}
 		return result;
 	}
@@ -267,6 +284,7 @@ private:
 	mutable std::mutex mutex;
 	size_t head = 0;
 	size_t count = 0;
+	int64_t last_seq = 0;
 };
 
 //! How loaded one server is, as quackapi_servers() lists it. -1 where the platform's pool cannot tell.
@@ -332,7 +350,7 @@ public:
 		return options;
 	}
 	//! Copy the retained records oldest-first while holding only the ring lock.
-	std::vector<QuackapiRequestRecord> SnapshotRequests() const;
+	std::vector<QuackapiRequestRecord> SnapshotRequests(int64_t after = 0) const;
 	//! Requests in progress and per-route counters.
 	QuackapiLive &Live() {
 		return live;
@@ -390,7 +408,9 @@ private:
 	idx_t websocket_session_limit = 1;
 	unique_ptr<QuackapiRequestRing> request_ring;
 	QuackapiLive live;
+	//! The access log. Obeys access_log and log_level.
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;
+	unique_ptr<QuackapiTelemetrySink> trace_sink;
 };
 
 //! In-process HTTP-shape invoke (no TCP). Builds a Request, runs Dispatch, returns

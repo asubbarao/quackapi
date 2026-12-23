@@ -58,6 +58,8 @@
 #include "quackapi_limits.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_telemetry.hpp"
+#include "quackapi_trace.hpp"
 #include "quackapi_util.hpp"
 
 #include "quackapi_connection_pool.hpp"
@@ -2419,474 +2421,17 @@ void ApplyExecResponse(quackapi_httplib::Response &res, QuackapiExecResponse res
 
 } // namespace
 
-enum class QuackapiAccessLogColumn : uint8_t {
-	REQUEST_ID,
-	RECEIVED_AT,
-	METHOD,
-	PATH,
-	ROUTE_NAME,
-	ROUTE_PATH,
-	STATUS,
-	DURATION_MS,
-	SQL_PREPARE_MS,
-	SQL_EXECUTE_MS,
-	ROWS_OUT,
-	BYTES_IN,
-	BYTES_OUT,
-	CLIENT_IP,
-	USER_AGENT,
-	HTTP_VERSION,
-	ERROR_TYPE,
-	ERROR_MESSAGE,
-	TRACE_ID,
-	SPAN_ID,
-	PARENT_SPAN_ID,
-	SAMPLED,
-	HEADERS,
-	QUERY,
-};
-
-static constexpr const char *QUACKAPI_ACCESS_LOG_COLUMNS[] = {
-    "request_id", "received_at", "method",         "path",           "route_name", "route_path",
-    "status",     "duration_ms", "sql_prepare_ms", "sql_execute_ms", "rows_out",   "bytes_in",
-    "bytes_out",  "client_ip",   "user_agent",     "http_version",   "error_type", "error_message",
-    "trace_id",   "span_id",     "parent_span_id", "sampled",        "headers",    "query"};
-
-static std::mutex quackapi_access_log_flush_mutex;
-
-Value QuackapiRequestHeadersValue(const QuackapiRequestRecord &entry) {
-	if (!entry.headers_logged) {
-		return Value();
-	}
-	vector<Value> keys;
-	vector<Value> values;
-	keys.reserve(entry.headers.size());
-	values.reserve(entry.headers.size());
-	for (auto &header : entry.headers) {
-		keys.emplace_back(header.first);
-		values.emplace_back(header.second);
-	}
-	return Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values));
-}
-
-Value QuackapiRequestQueryValue(const QuackapiRequestRecord &entry) {
-	return entry.query_logged ? Value(entry.query) : Value();
-}
-
-static Value AccessLogValue(const QuackapiRequestRecord &entry, QuackapiAccessLogColumn column) {
-	switch (column) {
-	case QuackapiAccessLogColumn::REQUEST_ID:
-		return Value(entry.request_id);
-	case QuackapiAccessLogColumn::RECEIVED_AT:
-		return Value::TIMESTAMP(timestamp_t(entry.received_at_micros));
-	case QuackapiAccessLogColumn::METHOD:
-		return Value(entry.method);
-	case QuackapiAccessLogColumn::PATH:
-		return Value(entry.path);
-	case QuackapiAccessLogColumn::ROUTE_NAME:
-		return entry.route_name.empty() ? Value() : Value(entry.route_name);
-	case QuackapiAccessLogColumn::ROUTE_PATH:
-		return entry.route_path.empty() ? Value() : Value(entry.route_path);
-	case QuackapiAccessLogColumn::STATUS:
-		return Value::INTEGER(entry.status);
-	case QuackapiAccessLogColumn::DURATION_MS:
-		return Value::DOUBLE(entry.duration_ms);
-	case QuackapiAccessLogColumn::SQL_PREPARE_MS:
-		return entry.sql_prepare_ms < 0 ? Value() : Value::DOUBLE(entry.sql_prepare_ms);
-	case QuackapiAccessLogColumn::SQL_EXECUTE_MS:
-		return entry.sql_execute_ms < 0 ? Value() : Value::DOUBLE(entry.sql_execute_ms);
-	case QuackapiAccessLogColumn::ROWS_OUT:
-		return entry.rows_out < 0 ? Value() : Value::BIGINT(entry.rows_out);
-	case QuackapiAccessLogColumn::BYTES_IN:
-		return Value::BIGINT(entry.bytes_in);
-	case QuackapiAccessLogColumn::BYTES_OUT:
-		return Value::BIGINT(entry.bytes_out);
-	case QuackapiAccessLogColumn::CLIENT_IP:
-		return Value(entry.client_ip);
-	case QuackapiAccessLogColumn::USER_AGENT:
-		return Value(entry.user_agent);
-	case QuackapiAccessLogColumn::HTTP_VERSION:
-		return entry.http_version.empty() ? Value() : Value(entry.http_version);
-	case QuackapiAccessLogColumn::ERROR_TYPE:
-		return entry.error_type.empty() ? Value() : Value(entry.error_type);
-	case QuackapiAccessLogColumn::ERROR_MESSAGE:
-		return entry.error_message.empty() ? Value() : Value(entry.error_message);
-	case QuackapiAccessLogColumn::TRACE_ID:
-		return entry.trace_id.empty() ? Value() : Value(entry.trace_id);
-	case QuackapiAccessLogColumn::SPAN_ID:
-		return entry.span_id.empty() ? Value() : Value(entry.span_id);
-	case QuackapiAccessLogColumn::PARENT_SPAN_ID:
-		return entry.parent_span_id.empty() ? Value() : Value(entry.parent_span_id);
-	case QuackapiAccessLogColumn::SAMPLED:
-		return Value::BOOLEAN(entry.sampled);
-	case QuackapiAccessLogColumn::HEADERS:
-		return QuackapiRequestHeadersValue(entry);
-	case QuackapiAccessLogColumn::QUERY:
-		return QuackapiRequestQueryValue(entry);
-	}
-	throw InternalException("unknown quackapi access-log column");
-}
-
-static vector<string> SplitAccessLogTable(const string &table) {
-	vector<string> parts = StringUtil::Split(table, '.');
-	for (auto &part : parts) {
-		StringUtil::Trim(part);
-	}
-	if (parts.empty() || parts.size() > 3) {
-		throw InvalidInputException("access_log table must be a table, schema.table, or database.schema.table");
-	}
-	for (auto &part : parts) {
-		if (part.empty()) {
-			throw InvalidInputException("access_log table name contains an empty identifier");
-		}
-	}
-	return parts;
-}
-
-static unique_ptr<TableDescription> AccessLogTableInfo(Connection &con, const vector<string> &parts) {
-	if (parts.size() == 1) {
-		return con.TableInfo(Identifier(parts[0]));
-	}
-	if (parts.size() == 2) {
-		return con.TableInfo(Identifier(parts[0]), Identifier(parts[1]));
-	}
-	return con.TableInfo(Identifier(parts[0]), Identifier(parts[1]), Identifier(parts[2]));
-}
-
-static unique_ptr<Appender> AccessLogAppender(Connection &con, const vector<string> &parts) {
-	if (parts.size() == 1) {
-		return make_uniq<Appender>(con, Identifier(parts[0]));
-	}
-	if (parts.size() == 2) {
-		return make_uniq<Appender>(con, Identifier(parts[0]), Identifier(parts[1]));
-	}
-	return make_uniq<Appender>(con, Identifier(parts[0]), Identifier(parts[1]), Identifier(parts[2]));
-}
-
-static string JsonEscape(const string &value) {
-	return QuackapiJsonEscape(value);
-}
-
-static void EmitAccessLogStderr(const QuackapiRequestRecord &entry) {
-	string path_esc;
-	path_esc.reserve(entry.path.size() + 8);
-	for (unsigned char c : entry.path) {
-		if (c == '"' || c == '\\') {
-			path_esc += '\\';
-			path_esc += static_cast<char>(c);
-		} else if (c < 0x20) {
-			char buf[8];
-			snprintf(buf, sizeof(buf), "\\u%04x", c);
-			path_esc += buf;
-		} else {
-			path_esc += static_cast<char>(c);
-		}
-	}
-	fprintf(stderr,
-	        "{\"type\":\"access\",\"method\":\"%s\",\"path\":\"%s\",\"status\":%d,"
-	        "\"latency_ms\":%.3f,\"request_id\":\"%s\",\"bytes\":%llu,\"client_ip\":\"%s\","
-	        "\"user_agent\":\"%s\",\"route_path\":\"%s\",\"trace_id\":\"%s\"}\n",
-	        JsonEscape(entry.method).c_str(), path_esc.c_str(), entry.status, entry.duration_ms,
-	        JsonEscape(entry.request_id).c_str(), (unsigned long long)entry.bytes_out,
-	        JsonEscape(entry.client_ip).c_str(), JsonEscape(entry.user_agent).c_str(),
-	        JsonEscape(entry.route_path).c_str(), JsonEscape(entry.trace_id).c_str());
-}
-
 static constexpr const char *QUACKAPI_STATIC_LOG_MARKER = "X-Quackapi-Static-Access-Log";
 static constexpr const char *QUACKAPI_STATIC_LOG_STARTED = "X-Quackapi-Static-Started";
 static constexpr const char *QUACKAPI_STATIC_LOG_RECEIVED = "X-Quackapi-Static-Received";
-static constexpr idx_t QUACKAPI_ACCESS_LOG_QUEUE_CAPACITY = 10000;
-
-static int64_t TelemetryExportAgeMs(const std::chrono::steady_clock::time_point &last_export, bool has_export) {
-	if (!has_export) {
-		return -1;
-	}
-	auto age = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - last_export);
-	return age.count() < 0 ? 0 : age.count();
-}
-
-class QuackapiStderrTelemetrySink final : public QuackapiTelemetrySink {
-public:
-	void Enqueue(const QuackapiRequestRecord &entry) override {
-		// Keep the existing line writer synchronous so stderr retains its current ordering.
-		EmitAccessLogStderr(entry);
-		// Atomics, not a mutex: this runs on every request and must not serialize workers.
-		exported_total.fetch_add(1, std::memory_order_relaxed);
-		last_export_ticks.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
-	}
-
-	void FlushPending() override {
-	}
-
-	void Flush() override {
-	}
-
-	QuackapiTelemetryStatus Status() const override {
-		QuackapiTelemetryStatus result;
-		result.sink = "stderr";
-		result.exported_total = exported_total.load(std::memory_order_relaxed);
-		auto ticks = last_export_ticks.load(std::memory_order_relaxed);
-		result.last_export_age_ms = TelemetryExportAgeMs(
-		    std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(ticks)), ticks != NO_EXPORT);
-		return result;
-	}
-
-private:
-	static constexpr int64_t NO_EXPORT = NumericLimits<int64_t>::Minimum();
-	std::atomic<idx_t> exported_total {0};
-	std::atomic<int64_t> last_export_ticks {NO_EXPORT};
-};
-
-class QuackapiTableTelemetrySink final : public QuackapiTelemetrySink {
-public:
-	QuackapiTableTelemetrySink(DatabaseInstance &db, string table_p)
-	    : db_ptr(db.shared_from_this()), table(std::move(table_p)) {
-		worker = std::thread(&QuackapiTableTelemetrySink::Run, this);
-	}
-
-	~QuackapiTableTelemetrySink() override {
-		Flush();
-	}
-
-	void Enqueue(const QuackapiRequestRecord &entry) override {
-		bool fallback;
-		bool overflow = false;
-		bool warn_overflow = false;
-		idx_t overflow_count_snapshot = 0;
-		{
-			std::lock_guard<std::mutex> lock(mutex);
-			fallback = failed && std::chrono::steady_clock::now() < retry_at;
-			if (!fallback) {
-				if (pending.size() >= QUACKAPI_ACCESS_LOG_QUEUE_CAPACITY) {
-					overflow = true;
-					overflow_count_snapshot = ++overflow_count;
-					if (!overflow_warning_emitted) {
-						overflow_warning_emitted = true;
-						warn_overflow = true;
-					}
-				} else {
-					pending.push_back(entry);
-					if (pending.size() >= 100) {
-						condition.notify_one();
-					}
-				}
-			}
-		}
-		if (overflow) {
-			if (warn_overflow) {
-				fprintf(stderr,
-				        "quackapi: access_log table \"%s\" queue full; falling back to stderr "
-				        "(overflow_count=%llu)\n",
-				        table.c_str(), (unsigned long long)overflow_count_snapshot);
-			}
-			EmitAccessLogStderr(entry);
-		} else if (fallback) {
-			EmitAccessLogStderr(entry);
-		}
-	}
-
-	void FlushPending() override {
-		std::unique_lock<std::mutex> lock(mutex);
-		if (!worker.joinable() || stopping || (pending.empty() && !flushing)) {
-			return;
-		}
-		flush_requested = true;
-		condition.notify_one();
-		condition.wait(lock, [&] { return !flush_requested && !flushing; });
-	}
-
-	void Flush() override {
-		Shutdown();
-	}
-
-	QuackapiTelemetryStatus Status() const override {
-		std::lock_guard<std::mutex> lock(mutex);
-		QuackapiTelemetryStatus result;
-		result.sink = "table";
-		result.target = table;
-		result.queued = pending.size();
-		result.exported_total = exported_total;
-		result.dropped_total = overflow_count;
-		result.last_error = last_error;
-		result.last_export_age_ms = TelemetryExportAgeMs(last_export, has_export);
-		return result;
-	}
-
-private:
-	void Shutdown() {
-		if (!worker.joinable()) {
-			return;
-		}
-		{
-			std::lock_guard<std::mutex> lock(mutex);
-			stopping = true;
-		}
-		condition.notify_one();
-		worker.join();
-	}
-
-	void FlushBatch(const vector<QuackapiRequestRecord> &batch) {
-		if (table_parts.empty()) {
-			table_parts = SplitAccessLogTable(table);
-		}
-		std::lock_guard<std::mutex> write_lock(quackapi_access_log_flush_mutex);
-		auto db = db_ptr.lock();
-		if (!db) {
-			throw InvalidInputException("database is shutting down");
-		}
-		Connection con(*db);
-		auto info = AccessLogTableInfo(con, table_parts);
-		if (!info) {
-			throw CatalogException("access_log table \"%s\" does not exist", table);
-		}
-		auto appender = AccessLogAppender(con, table_parts);
-		appender->ClearColumns();
-
-		vector<QuackapiAccessLogColumn> selected;
-		for (idx_t i = 0; i < sizeof(QUACKAPI_ACCESS_LOG_COLUMNS) / sizeof(QUACKAPI_ACCESS_LOG_COLUMNS[0]); i++) {
-			for (auto &column : info->columns) {
-				if (!column.Generated() &&
-				    StringUtil::CIEquals(column.Name().GetIdentifierName(), QUACKAPI_ACCESS_LOG_COLUMNS[i])) {
-					appender->AddColumn(column.Name());
-					selected.push_back(static_cast<QuackapiAccessLogColumn>(i));
-					break;
-				}
-			}
-		}
-		if (selected.empty()) {
-			throw InvalidInputException("access_log table has no recognized request columns");
-		}
-		for (auto &entry : batch) {
-			appender->BeginRow();
-			for (auto column : selected) {
-				appender->Append(AccessLogValue(entry, column));
-			}
-			appender->EndRow();
-		}
-		appender->Flush();
-	}
-
-	void MarkExported(idx_t count) {
-		std::lock_guard<std::mutex> lock(mutex);
-		exported_total += count;
-		last_export = std::chrono::steady_clock::now();
-		has_export = true;
-	}
-
-	void MarkFailed(const string &reason) {
-		std::lock_guard<std::mutex> lock(mutex);
-		last_error = reason;
-		if (!failed) {
-			failed = true;
-			fprintf(stderr,
-			        "quackapi: access_log table \"%s\" failed; falling back to stderr "
-			        "(overflow_count=%llu): %s\n",
-			        table.c_str(), (unsigned long long)overflow_count, reason.c_str());
-		}
-		retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(retry_delay_seconds);
-		retry_delay_seconds = std::min<int64_t>(retry_delay_seconds * 2, 60);
-	}
-
-	void MarkRecovered() {
-		std::lock_guard<std::mutex> lock(mutex);
-		if (!failed) {
-			return;
-		}
-		failed = false;
-		retry_delay_seconds = 1;
-		fprintf(stderr, "quackapi: access_log table \"%s\" recovered; resuming table logging\n", table.c_str());
-	}
-
-	void Run() {
-		try {
-			table_parts = SplitAccessLogTable(table);
-		} catch (std::exception &ex) {
-			MarkFailed(ex.what());
-		}
-		for (;;) {
-			vector<QuackapiRequestRecord> batch;
-			{
-				std::unique_lock<std::mutex> lock(mutex);
-				condition.wait_for(lock, std::chrono::seconds(1),
-				                   [&] { return stopping || flush_requested || pending.size() >= 100; });
-				batch.assign(std::make_move_iterator(pending.begin()), std::make_move_iterator(pending.end()));
-				pending.clear();
-				if (batch.empty() && flush_requested) {
-					flush_requested = false;
-					condition.notify_all();
-				}
-				if (batch.empty() && stopping) {
-					break;
-				}
-				if (!batch.empty()) {
-					flushing = true;
-				}
-			}
-			if (batch.empty()) {
-				continue;
-			}
-			bool use_stderr;
-			{
-				std::lock_guard<std::mutex> lock(mutex);
-				use_stderr = failed && std::chrono::steady_clock::now() < retry_at;
-			}
-			if (!use_stderr) {
-				try {
-					FlushBatch(batch);
-					MarkExported(batch.size());
-					MarkRecovered();
-				} catch (std::exception &ex) {
-					MarkFailed(ex.what());
-					use_stderr = true;
-				} catch (...) {
-					MarkFailed("unknown append error");
-					use_stderr = true;
-				}
-			}
-			if (use_stderr) {
-				for (auto &entry : batch) {
-					EmitAccessLogStderr(entry);
-				}
-			}
-			{
-				std::lock_guard<std::mutex> lock(mutex);
-				flushing = false;
-				if (flush_requested && pending.empty()) {
-					flush_requested = false;
-				}
-				condition.notify_all();
-			}
-		}
-	}
-
-	weak_ptr<DatabaseInstance> db_ptr;
-	string table;
-	vector<string> table_parts;
-	mutable std::mutex mutex;
-	std::condition_variable condition;
-	vector<QuackapiRequestRecord> pending;
-	std::thread worker;
-	bool stopping = false;
-	bool flush_requested = false;
-	bool flushing = false;
-	bool failed = false;
-	std::chrono::steady_clock::time_point retry_at;
-	int64_t retry_delay_seconds = 1;
-	idx_t overflow_count = 0;
-	idx_t exported_total = 0;
-	string last_error;
-	std::chrono::steady_clock::time_point last_export;
-	bool has_export = false;
-	bool overflow_warning_emitted = false;
-};
 
 string SanitizeClientRequestId(const string &s);
-static void MakeTraceContext(const string &traceparent, string &trace_id, string &span_id, string &parent_span_id,
-                             bool &sampled);
+static void MakeTraceContext(const quackapi_httplib::Request &req, const QuackapiServeOptions &options, string &trace_id,
+                             string &span_id, string &parent_span_id, bool &sampled);
 static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &req,
                                                const quackapi_httplib::Response &res, const string &request_id,
                                                const string &route_name, const string &route_path, double latency_ms,
-                                               int64_t received_at_micros, double sql_prepare_ms, double sql_execute_ms,
+                                               int64_t received_at_micros,
                                                int64_t rows_out, const string &trace_id, const string &span_id,
                                                const string &parent_span_id, bool sampled,
                                                const QuackapiServeOptions &options);
@@ -2961,9 +2506,9 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
       compression_min_bytes(opts.compression_min_bytes) {
 	if (options.access_log) {
 		if (options.access_log_table.empty()) {
-			telemetry_sinks.push_back(make_uniq<QuackapiStderrTelemetrySink>());
+			telemetry_sinks.push_back(MakeQuackapiStderrSink());
 		} else {
-			telemetry_sinks.push_back(make_uniq<QuackapiTableTelemetrySink>(db, options.access_log_table));
+			telemetry_sinks.push_back(MakeQuackapiTableSink(db, options.access_log_table));
 		}
 	}
 	// In-process only (quackapi_request): no TCP server object, no bind.
@@ -2972,6 +2517,9 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		return;
 	}
 
+	if (!options.trace.endpoint.empty()) {
+		trace_sink = MakeQuackapiTraceSink(db, options.trace);
+	}
 	server = make_uniq<QuackapiHttplibServer>(live);
 	static_cast<QuackapiHttplibServer &>(*server).request_setup = [this](quackapi_httplib::Request &req) {
 		SetRequestPayloadLimit(req);
@@ -3030,9 +2578,9 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		}
 		string trace_id, span_id, parent_span_id;
 		bool sampled;
-		MakeTraceContext(req.get_header_value("traceparent"), trace_id, span_id, parent_span_id, sampled);
+		MakeTraceContext(req, options, trace_id, span_id, parent_span_id, sampled);
 		EmitAccessLog(MakeRequestRecord(req, res, res.get_header_value("X-Request-ID"), "static", string(), latency_ms,
-		                                received_at, -1, -1, -1, trace_id, span_id, parent_span_id, sampled, options));
+		                                received_at, -1, trace_id, span_id, parent_span_id, sampled, options));
 	});
 
 	// Transport defaults (overridable via serve opts) — correct-by-default for servers.
@@ -3285,47 +2833,13 @@ string SanitizeClientRequestId(const string &s) {
 	return out;
 }
 
-static bool IsHexString(const string &value) {
-	for (auto c : value) {
-		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-			return false;
-		}
-	}
-	return true;
-}
-
-static bool IsAllZero(const string &value) {
-	for (auto c : value) {
-		if (c != '0') {
-			return false;
-		}
-	}
-	return true;
-}
-
-static string RandomTraceHex(idx_t length) {
-	auto raw = StringUtil::Replace(QuackapiRandomUuid(), "-", "");
-	return length == 16 ? raw.substr(16, length) : raw.substr(0, length);
-}
-
-static void MakeTraceContext(const string &traceparent, string &trace_id, string &span_id, string &parent_span_id,
-                             bool &sampled) {
-	trace_id = RandomTraceHex(32);
-	span_id = RandomTraceHex(16);
-	parent_span_id.clear();
-	sampled = true;
-	if (traceparent.size() == 55 && traceparent[2] == '-' && traceparent[35] == '-' && traceparent[52] == '-' &&
-	    traceparent.compare(0, 2, "00") == 0) {
-		auto inbound_trace = traceparent.substr(3, 32);
-		auto inbound_parent = traceparent.substr(36, 16);
-		auto flags = traceparent.substr(53, 2);
-		if (IsHexString(inbound_trace) && IsHexString(inbound_parent) && IsHexString(flags) &&
-		    !IsAllZero(inbound_trace) && !IsAllZero(inbound_parent)) {
-			trace_id = StringUtil::Lower(inbound_trace);
-			parent_span_id = StringUtil::Lower(inbound_parent);
-			sampled = (std::strtoul(flags.c_str(), nullptr, 16) & 1U) != 0;
-		}
-	}
+static void MakeTraceContext(const quackapi_httplib::Request &req, const QuackapiServeOptions &options, string &trace_id,
+                             string &span_id, string &parent_span_id, bool &sampled) {
+	auto context = QuackapiStartTrace(req.get_header_value("traceparent"), options.trace.sample_rate);
+	trace_id = std::move(context.trace_id);
+	span_id = std::move(context.span_id);
+	parent_span_id = std::move(context.parent_span_id);
+	sampled = context.sampled;
 }
 
 static string ErrorMessageFromResponse(const string &body) {
@@ -3451,7 +2965,7 @@ static string RedactRawQuery(const string &target) {
 static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &req,
                                                const quackapi_httplib::Response &res, const string &request_id,
                                                const string &route_name, const string &route_path, double latency_ms,
-                                               int64_t received_at_micros, double sql_prepare_ms, double sql_execute_ms,
+                                               int64_t received_at_micros,
                                                int64_t rows_out, const string &trace_id, const string &span_id,
                                                const string &parent_span_id, bool sampled,
                                                const QuackapiServeOptions &options) {
@@ -3464,8 +2978,6 @@ static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &
 	entry.route_path = route_path;
 	entry.status = res.status;
 	entry.duration_ms = latency_ms;
-	entry.sql_prepare_ms = sql_prepare_ms;
-	entry.sql_execute_ms = sql_execute_ms;
 	entry.rows_out = rows_out;
 	entry.bytes_in = static_cast<int64_t>(req.body.size());
 	entry.bytes_out = ResponseBytes(res);
@@ -3518,8 +3030,11 @@ QuackapiServerLoad QuackapiHttpServer::Load() {
 }
 
 void QuackapiHttpServer::EmitAccessLog(QuackapiRequestRecord entry) {
-	live.CountRequest(entry.route_name, entry.route_path, entry.status, entry.duration_ms);
+	live.CountRequest(entry.route_name, entry.route_path, entry.status, entry.duration_ms, entry.stages);
 	ExportAccessLog(entry);
+	if (trace_sink) {
+		trace_sink->Enqueue(entry);
+	}
 	if (request_ring) {
 		request_ring->Push(entry);
 	}
@@ -3552,8 +3067,8 @@ void QuackapiHttpServer::ExportAccessLog(const QuackapiRequestRecord &entry) {
 	}
 }
 
-std::vector<QuackapiRequestRecord> QuackapiHttpServer::SnapshotRequests() const {
-	return request_ring ? request_ring->Snapshot() : std::vector<QuackapiRequestRecord>();
+std::vector<QuackapiRequestRecord> QuackapiHttpServer::SnapshotRequests(int64_t after) const {
+	return request_ring ? request_ring->Snapshot(after) : std::vector<QuackapiRequestRecord>();
 }
 
 std::vector<QuackapiTelemetryStatus> QuackapiHttpServer::SnapshotTelemetryStatus() const {
@@ -3562,6 +3077,9 @@ std::vector<QuackapiTelemetryStatus> QuackapiHttpServer::SnapshotTelemetryStatus
 	for (auto &sink : telemetry_sinks) {
 		result.push_back(sink->Status());
 	}
+	if (trace_sink) {
+		result.push_back(trace_sink->Status());
+	}
 	return result;
 }
 
@@ -3569,12 +3087,15 @@ void QuackapiHttpServer::FlushTelemetryPending() {
 	for (auto &sink : telemetry_sinks) {
 		sink->FlushPending();
 	}
+	if (trace_sink) {
+		trace_sink->FlushPending();
+	}
 }
 
 idx_t QuackapiHttpServer::AccessLogOverflowCount() const {
 	idx_t result = 0;
-	for (auto &status : SnapshotTelemetryStatus()) {
-		result += status.dropped_total;
+	for (auto &sink : telemetry_sinks) {
+		result += sink->Status().dropped_total;
 	}
 	return result;
 }
@@ -3801,7 +3322,7 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 	auto pending = make_uniq<QuackapiPendingWebSocket>();
 	pending->started = std::chrono::steady_clock::now();
 	pending->received_at_micros = Timestamp::GetCurrentTimestamp().value;
-	MakeTraceContext(req.get_header_value("traceparent"), pending->trace_id, pending->span_id, pending->parent_span_id,
+	MakeTraceContext(req, options, pending->trace_id, pending->span_id, pending->parent_span_id,
 	                 pending->sampled);
 	auto reject = [&](int status, const string &body) {
 		if (status > 0) {
@@ -3814,7 +3335,7 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pending->started).count();
 		EmitAccessLog(MakeRequestRecord(req, res, pending->request_id.empty() ? string("-") : pending->request_id,
 		                                pending->stream.name, pending->stream.pattern, latency_ms,
-		                                pending->received_at_micros, -1, -1, -1, pending->trace_id, pending->span_id,
+		                                pending->received_at_micros, -1, pending->trace_id, pending->span_id,
 		                                pending->parent_span_id, pending->sampled, options));
 		return true;
 	};
@@ -4029,7 +3550,7 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 	auto latency_ms =
 	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pending->started).count();
 	EmitAccessLog(MakeRequestRecord(req, res, pending->request_id, pending->stream.name, pending->stream.pattern,
-	                                latency_ms, pending->received_at_micros, -1, -1, rows_sent, pending->trace_id,
+	                                latency_ms, pending->received_at_micros, rows_sent, pending->trace_id,
 	                                pending->span_id, pending->parent_span_id, pending->sampled, options));
 }
 
@@ -4069,8 +3590,8 @@ struct QuackapiRequestRun {
 	string &span_id;
 	string &parent_span_id;
 	bool &sampled;
-	double &sql_prepare_ms;
-	double &sql_execute_ms;
+	QuackapiStageClock &stages;
+	QuackapiExecutionPath &execution_path;
 	int64_t &rows_out;
 	std::function<void()> &after_middleware;
 	//! Finishes the response: limits, headers, compression and the access log. A plain function and its
@@ -4134,13 +3655,14 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	string route_path;
 	string trace_id, span_id, parent_span_id;
 	bool sampled = true;
-	double sql_prepare_ms = -1;
-	double sql_execute_ms = -1;
+	QuackapiStageClock stages(t0);
+	auto execution_path = QuackapiExecutionPath::NONE;
 	int64_t rows_out = -1;
-	MakeTraceContext(req.get_header_value("traceparent"), trace_id, span_id, parent_span_id, sampled);
+	MakeTraceContext(req, options, trace_id, span_id, parent_span_id, sampled);
 
 	std::function<void()> after_middleware;
 	auto finish = [&]() {
+		stages.Enter(QuackapiStage::FINISH);
 		if (after_middleware) {
 			auto run_after = std::move(after_middleware);
 			after_middleware = nullptr;
@@ -4174,9 +3696,12 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		MaybeCompressResponse(req, res);
 		auto t1 = std::chrono::steady_clock::now();
 		double latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-		EmitAccessLog(MakeRequestRecord(req, res, request_id.empty() ? string("-") : request_id, route_name, route_path,
-		                                latency_ms, received_at_micros, sql_prepare_ms, sql_execute_ms, rows_out,
-		                                trace_id, span_id, parent_span_id, sampled, options));
+		auto record =
+		    MakeRequestRecord(req, res, request_id.empty() ? string("-") : request_id, route_name, route_path, latency_ms,
+		                      received_at_micros, rows_out, trace_id, span_id, parent_span_id, sampled, options);
+		record.stages = stages.Stop(t1);
+		record.execution_path = execution_path;
+		EmitAccessLog(std::move(record));
 	};
 
 	auto db = db_ptr.lock();
@@ -4212,8 +3737,8 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	                        span_id,
 	                        parent_span_id,
 	                        sampled,
-	                        sql_prepare_ms,
-	                        sql_execute_ms,
+	                        stages,
+	                        execution_path,
 	                        rows_out,
 	                        after_middleware,
 	                        finish_step,
@@ -4948,7 +4473,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 				    auto elapsed =
 				        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 				    EmitAccessLog(MakeRequestRecord(req, completed, request_id, route_name, route_path, elapsed,
-				                                    received_at_micros, -1, -1, state->rows_sent, trace_id, span_id,
+				                                    received_at_micros, state->rows_sent, trace_id, span_id,
 				                                    parent_span_id, sampled, options));
 			    });
 			// Do not call finish() again — CORS already applied; provider owns body.
@@ -4977,8 +4502,6 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	auto &route_path = run.route_path;
 	auto &trace_id = run.trace_id;
 	auto &span_id = run.span_id;
-	auto &sql_prepare_ms = run.sql_prepare_ms;
-	auto &sql_execute_ms = run.sql_execute_ms;
 	auto &rows_out = run.rows_out;
 	auto &after_middleware = run.after_middleware;
 	auto finish = [&run]() {
@@ -4997,6 +4520,7 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 		ApplyRouteIoTimeout(static_cast<time_t>(match.route.timeout_sec));
 	}
 
+	run.stages.Enter(QuackapiStage::AUTH);
 	// ---- AUTH ENFORCEMENT (before prepare/execute) ----
 	route_name = match.route.name;
 	route_path = match.route.pattern;
@@ -5086,6 +4610,7 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 
 //! Opens the request's connection and deadline and runs the middleware that comes before the handler.
 bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &route) {
+	run.stages.Enter(QuackapiStage::SETUP);
 	auto &req = run.req;
 	auto &res = run.res;
 	auto &db = run.db;
@@ -5174,6 +4699,7 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 
 //! Gathers what the request provides: path, query, header, cookie and body values, by name.
 bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, QuackapiRouteRun &route) {
+	run.stages.Enter(QuackapiStage::PARAMS);
 	auto &req = run.req;
 	auto &res = run.res;
 	auto &db = run.db;
@@ -5473,10 +4999,10 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 
 //! Finds the handler's remembered signature, or prepares the handler.
 bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRouteRun &route) {
+	run.stages.Enter(QuackapiStage::PREPARE);
 	auto &req = run.req;
 	auto &res = run.res;
 	auto &db = run.db;
-	auto &sql_prepare_ms = run.sql_prepare_ms;
 	auto finish = [&run]() {
 		run.finish_step(run.finish_argument);
 	};
@@ -5490,7 +5016,6 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 	auto &catalog_stamp = *route.catalog_stamp;
 	auto &transaction = *route.transaction;
 	{
-		auto prepare_started = std::chrono::steady_clock::now();
 		// An exec route prepares a stand-in that names its one parameter, so the
 		// request's SQL text goes through the same binding and PARAM validation
 		// (MIN_LENGTH, DEFAULT, HEADER, …) as any other route parameter.
@@ -5523,8 +5048,6 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				prepared = con.Prepare(handler_sql);
 			}
 		}
-		sql_prepare_ms =
-		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prepare_started).count();
 		if (prepared) {
 			if (prepared->HasError()) {
 				SetInternalError(res, prepared->GetError());
@@ -5546,6 +5069,7 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 
 //! Checks each provided value against its parameter and binds it; answers 422 with every issue found.
 bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRouteRun &route) {
+	run.stages.Enter(QuackapiStage::BIND);
 	auto &req = run.req;
 	auto &res = run.res;
 	auto &db = run.db;
@@ -5923,9 +5447,9 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 
 //! Runs the handler.
 bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRouteRun &route) {
+	run.stages.Enter(QuackapiStage::EXECUTE);
 	auto &req = run.req;
 	auto &res = run.res;
-	auto &sql_execute_ms = run.sql_execute_ms;
 	auto &rows_out = run.rows_out;
 	auto finish = [&run]() {
 		run.finish_step(run.finish_argument);
@@ -5943,7 +5467,6 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 	auto &bound_raw = *route.bound_raw;
 	auto &transaction = *route.transaction;
 	{
-		auto execute_started = std::chrono::steady_clock::now();
 		auto stop_retrying = [&]() {
 			return deadline.Expired() || deadline.Disconnected() || (server && !is_running.load());
 		};
@@ -5960,14 +5483,12 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				finish();
 				return true;
 			}
+			run.execution_path = QuackapiExecutionPath::REQUEST_SQL;
 			if (IsPlainExecRoute(match.route, body_format)) {
 				// The same code quackapi_selfdispatch() runs, so a receipt reads the same either way.
 				auto response = QuackapiExecSql(
 				    con, sql_it->second.second, NumericCast<idx_t>(options.max_response_bytes), deadline,
 				    sql_it->second.first, exec_param, [&deadline]() { return deadline.Disconnected(); });
-				sql_execute_ms =
-				    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started)
-				        .count();
 				rows_out = NumericCast<int64_t>(response.rows);
 				ApplyExecResponse(res, std::move(response));
 				finish();
@@ -5977,8 +5498,6 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			const bool exec_ok = ExecuteRequestSql(con, sql_it->second.second, result, exec_error, [&deadline]() {
 				return deadline.Expired() || deadline.Disconnected();
 			});
-			sql_execute_ms =
-			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
 			if (!exec_ok) {
 				if (deadline.Expired()) {
 					SetJson(res, 504, "{\"detail\":\"Query execution deadline exceeded\"}");
@@ -5995,6 +5514,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				return con.context->Query(signature->statement->Copy(), parameters);
 			};
 			auto plan_and_run = [&]() {
+				run.execution_path = QuackapiExecutionPath::PLANNED;
 				result = QuackapiExecuteHandler(con, handler_sql, named_values, execute, stop_retrying);
 			};
 			// The columnar formats serialize a whole query result.
@@ -6010,11 +5530,14 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				}
 			}
 			if (direct) {
+				run.execution_path =
+				    direct->IsLookup() ? QuackapiExecutionPath::INDEX_LOOKUP : QuackapiExecutionPath::DIRECT;
 				transaction.Commit();
 			} else {
 				transaction.Rollback();
 			}
 			if (signature->postgres_call) {
+				run.execution_path = QuackapiExecutionPath::POSTGRES;
 				result = signature->postgres_call->TryExecute(con, named_values);
 				if (!result && (deadline.Expired() || deadline.Disconnected())) {
 					result = make_uniq<QueryResult>(ErrorData(InterruptException()));
@@ -6032,8 +5555,6 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			     retry++) {
 				plan_and_run();
 			}
-			sql_execute_ms =
-			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
 			if (result && result->HasError() && !deadline.Expired() && !deadline.Disconnected()) {
 				// Planning and execution now fail in one place. A handler that cannot be
 				// planned without values either is broken, whatever the client sent.
@@ -6045,10 +5566,9 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				}
 			}
 		} else {
+			run.execution_path = QuackapiExecutionPath::REPLANNED;
 			result = QuackapiExecuteHandler(
 			    con, handler_sql, named_values, [&]() { return prepared->Execute(named_values); }, stop_retrying);
-			sql_execute_ms =
-			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
 		}
 		if (result && result->HasError()) {
 			// Preserve the status mapping while returning DuckDB's diagnostic so clients can fix bad input.
@@ -6136,6 +5656,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 
 //! Writes the result as the response: status, headers, cookies and the body in the route's format.
 bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRouteRun &route) {
+	run.stages.Enter(QuackapiStage::ENCODE);
 	auto &res = run.res;
 	auto &rows_out = run.rows_out;
 	auto finish = [&run]() {
@@ -6499,6 +6020,9 @@ QuackapiHttpServer::~QuackapiHttpServer() {
 		Close();
 		for (auto &sink : telemetry_sinks) {
 			sink->Flush();
+		}
+		if (trace_sink) {
+			trace_sink->Flush();
 		}
 	} catch (std::exception &) {
 	}

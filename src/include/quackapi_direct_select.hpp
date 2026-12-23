@@ -37,6 +37,10 @@ struct QuackapiDirectResult {
 
 	//! The next rows, or null after the last. Valid until the next call.
 	optional_ptr<DataChunk> Next();
+	//! Whether it read a table.
+	bool IsLookup() const {
+		return rows != nullptr;
+	}
 
 private:
 	friend struct QuackapiDirectSelect;
