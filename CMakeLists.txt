@@ -44,6 +44,7 @@ set(EXTENSION_SOURCES
     src/quackapi_ddl.cpp
     src/quackapi_auth.cpp
     src/quackapi_clause.cpp
+    src/quackapi_hook.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_limits.cpp
     src/quackapi_live.cpp
@@ -56,11 +57,14 @@ set(EXTENSION_SOURCES
     src/quackapi_graphql.cpp
     src/quackapi_queue.cpp
     src/quackapi_policy.cpp
+    src/quackapi_problem.cpp
     src/quackapi_postgres_call.cpp
+    src/quackapi_static.cpp
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp
     src/quackapi_write_conflict.cpp
+    src/quackapi_response_cache.cpp
     src/quackapi_row_stream.cpp
     src/quackapi_row_writer.cpp
     ${NANOARROW_SOURCES})

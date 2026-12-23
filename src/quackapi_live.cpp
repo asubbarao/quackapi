@@ -90,6 +90,14 @@ std::vector<QuackapiActiveRequest> QuackapiLive::ActiveRequests() const {
 }
 
 bool QuackapiLive::Cancel(const string &request_id) {
+	return !request_id.empty() && CancelRequests(&request_id);
+}
+
+void QuackapiLive::CancelAll() {
+	CancelRequests(nullptr);
+}
+
+bool QuackapiLive::CancelRequests(const string *request_id) {
 	bool found = false;
 	std::lock_guard<std::mutex> guard(slots_mutex);
 	for (auto &item : slots) {
@@ -98,7 +106,7 @@ bool QuackapiLive::Cancel(const string &request_id) {
 			continue;
 		}
 		std::lock_guard<std::mutex> slot_guard(slot->mutex);
-		if (!slot->active || request_id.empty() || slot->request.request_id != request_id) {
+		if (!slot->active || (request_id && slot->request.request_id != *request_id)) {
 			continue;
 		}
 		auto query = slot->query.lock();

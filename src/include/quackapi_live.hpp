@@ -78,6 +78,8 @@ public:
 	std::vector<QuackapiActiveRequest> ActiveRequests() const;
 	//! Interrupts the query of every request with this ID. False when none is running one.
 	bool Cancel(const string &request_id);
+	//! Interrupts the query of every request.
+	void CancelAll();
 
 	void CountRequest(const string &route_name, const string &route_path, int status, double duration_ms);
 	std::vector<QuackapiRouteStats> RouteStats() const;
@@ -101,6 +103,8 @@ private:
 		std::array<Slice, SLICES> slices;
 	};
 
+	//! With no ID, every request.
+	bool CancelRequests(const string *request_id);
 	static idx_t BucketOf(double duration_ms);
 	static double BucketMillis(idx_t bucket);
 	int64_t SliceNow() const;

@@ -254,6 +254,21 @@ string AuthKindString(QuackapiAuthKind kind) {
 
 } // namespace
 
+static constexpr const char *VALIDATION_RESPONSE =
+    "\"422\":{\"description\":\"Validation error (FastAPI-shaped detail)\",\"content\":{\"application/json\":{\"schema\":"
+    "{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}}}}";
+static constexpr const char *PROBLEM_RESPONSES =
+    "\"422\":{\"description\":\"Validation error\",\"content\":{\"application/problem+json\":{\"schema\":"
+    "{\"$ref\":\"#/components/schemas/Problem\"}}}},"
+    "\"default\":{\"description\":\"Any other error\",\"content\":{\"application/problem+json\":{\"schema\":"
+    "{\"$ref\":\"#/components/schemas/Problem\"}}}}";
+static constexpr const char *PROBLEM_SCHEMA =
+    "{\"type\":\"object\",\"description\":\"Problem details (RFC 9457)\",\"required\":[\"type\",\"title\",\"status\"],"
+    "\"properties\":{\"type\":{\"type\":\"string\",\"format\":\"uri-reference\"},\"title\":{\"type\":\"string\"},"
+    "\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},"
+    "\"instance\":{\"type\":\"string\",\"format\":\"uri-reference\"},"
+    "\"errors\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}";
+
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 	auto routes = QuackapiState::Get(db).SnapshotRoutes();
 	auto auths = QuackapiState::Get(db).SnapshotAuths();
@@ -747,23 +762,22 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 		                   JsonString(content_type) + ":{\"schema\":" + response_schema +
 		                   "}}"
 		                   "}," +
-		                   "\"422\":{"
-		                   "\"description\":\"Validation error (FastAPI-shaped detail)\","
-		                   "\"content\":{\"application/json\":{\"schema\":{"
-		                   "\"type\":\"object\","
-		                   "\"properties\":{\"detail\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}"
-		                   "}}}}";
+		                   (info.problem_errors ? PROBLEM_RESPONSES : VALIDATION_RESPONSE);
 		if (route.empty_status != 0) {
 			string empty_key = std::to_string(route.empty_status);
 			string empty_desc = "Empty result set (EMPTY STATUS)";
-			string empty_schema = "{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":\"string\"}}}";
+			// A BODY of its own may have any shape.
+			const bool problem = info.problem_errors && route.empty_status >= 400 && route.empty_body.empty();
+			string empty_schema = problem ? "{\"$ref\":\"#/components/schemas/Problem\"}"
+			                              : "{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":\"string\"}}}";
 			responses += "," + JsonString(empty_key) +
 			             ":{"
 			             "\"description\":" +
 			             JsonString(empty_desc) +
 			             ","
-			             "\"content\":{\"application/json\":{\"schema\":" +
-			             empty_schema + "}}}";
+			             "\"content\":{" +
+			             JsonString(problem ? "application/problem+json" : "application/json") +
+			             ":{\"schema\":" + empty_schema + "}}}";
 		}
 		responses += "}";
 
@@ -890,7 +904,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 	// The host the document came from, so that "Try it out" also works behind a proxy or a public name.
 	doc += "\"servers\":[{\"url\":\"/\"}],";
 	doc += "\"paths\":" + paths + ",";
-	doc += "\"components\":{\"securitySchemes\":" + schemes + "}";
+	doc += "\"components\":{\"securitySchemes\":" + schemes;
+	if (info.problem_errors) {
+		doc += string(",\"schemas\":{\"Problem\":") + PROBLEM_SCHEMA + "}";
+	}
+	doc += "}";
 	doc += "}";
 	return doc;
 }

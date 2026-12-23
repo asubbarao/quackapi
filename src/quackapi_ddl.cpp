@@ -10,6 +10,7 @@
 
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
+#include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -213,6 +214,7 @@ private:
 	string Description();
 	string Tags();
 	string Deprecated();
+	string Cache();
 	string Body();
 	string Param();
 	void ParamSource(QuackapiParamSpec &spec);
@@ -466,6 +468,30 @@ string RouteClauses::Deprecated() {
 	return string();
 }
 
+//! CACHE [TTL '<duration>']
+string RouteClauses::Cache() {
+	if (route.cache) {
+		return "CACHE specified more than once";
+	}
+	route.cache = true;
+	if (!QuackapiConsumeKeyword(rest, "TTL")) {
+		return string();
+	}
+	string value;
+	if (!QuackapiConsumeQuoted(rest, value)) {
+		value = QuackapiConsumeToken(rest);
+	}
+	static const QuackapiDurationRule RULE {"CACHE TTL", "CACHE TTL must be positive", true, 366 * 86400};
+	string error;
+	if (QuackapiParseDuration(value, RULE, route.cache_ttl_ms, error) && route.cache_ttl_ms <= 0) {
+		error = "CACHE TTL must be positive";
+	}
+	if (route.cache_ttl_ms > 366LL * 86400 * 1000) {
+		error = "CACHE TTL can be a year at most";
+	}
+	return error;
+}
+
 //! BODY BLOB | BODY SCHEMA '<json-schema>' | BODY TYPE '<duckdb-json-structure>'. BODY TYPE is DuckDB's
 //! json_transform structure syntax, not a second application-model language.
 string RouteClauses::Body() {
@@ -694,7 +720,7 @@ string RouteClauses::Parse() {
 	        Consume("IN GROUP", &RouteClauses::Group, error) || Consume("SCHEDULE", &RouteClauses::Schedule, error) ||
 	        Consume("SUMMARY", &RouteClauses::Summary, error) ||
 	        Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
-	        Consume("DEPRECATED", &RouteClauses::Deprecated, error))) {
+	        Consume("DEPRECATED", &RouteClauses::Deprecated, error) || Consume("CACHE", &RouteClauses::Cache, error))) {
 	}
 	if (!error.empty()) {
 		return error;
@@ -741,7 +767,7 @@ string RouteClauses::Parse() {
 //!     [STATUS <n>] [REQUIRE <auth>] [FORMAT json|ndjson|csv|parquet|arrow|binary]
 //!     [ENVELOPE array|object] [EMPTY STATUS <n> [BODY '<json>']]
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
-//!     [GROUP <name> | IN GROUP <name>]
+//!     [GROUP <name> | IN GROUP <name>] [CACHE [TTL '30s'|'5m']]
 //!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED]
 //!     [BODY SCHEMA '<json-schema>'] [BODY TYPE '<duckdb-json-structure>']
 //!     [PARAM <name> [<type>] [HEADER|COOKIE [wire-name]]
@@ -871,6 +897,45 @@ void ValidateHandler(Connection &con, const QuackapiRoute &route) {
 	}
 }
 
+//! Refuses a CACHE that could give a wrong answer, and starts watching for changes.
+void PrepareCache(ClientContext &context, Connection &con, const QuackapiRoute &route) {
+	if (route.method != "GET" && route.method != "HEAD") {
+		throw InvalidInputException("CACHE is for GET routes; \"%s\" is a %s route", route.name, route.method);
+	}
+	if (route.stream) {
+		throw InvalidInputException("CACHE keeps whole answers in memory, so it cannot be used with stream := true");
+	}
+	string exec_param;
+	if (QuackapiExecRouteParam(route.handler_sql, exec_param)) {
+		throw InvalidInputException("CACHE cannot be used on a route that runs the SQL of its request");
+	}
+	QuackapiReplaceParameters(route.handler_sql, [&](const string &name) -> string {
+		auto lower = StringUtil::Lower(name);
+		if (lower == "request_id" || lower == "trace_id" || lower == "span_id") {
+			throw InvalidInputException("CACHE cannot be used with $%s, which is new for every request", name);
+		}
+		return "$" + name;
+	});
+	if (route.cache_ttl_ms == 0) {
+		// Without a type a parameter hides the rest of the query. The first request, which has values, checks again.
+		identifier_map_t<BoundParameterData> values;
+		for (auto &param : route.params) {
+			if (param.type.id() != LogicalTypeId::INVALID && param.type.id() != LogicalTypeId::SQLNULL) {
+				values[Identifier(param.name)] = BoundParameterData(Value(param.type));
+			}
+		}
+		auto reads = QuackapiReadSet::Of(con, route.handler_sql, values);
+		if (!reads.untracked.empty()) {
+			throw InvalidInputException("CACHE keeps an answer until the data changes, and for route \"%s\" a change "
+			                            "could go unnoticed: %s. Say how old an answer may be instead, for example "
+			                            "CACHE TTL '30s'",
+			                            route.name, reads.untracked);
+		}
+	}
+	// With a TTL too: answers under a row policy are also dropped when the data changes.
+	QuackapiState::Get(*context.db).ResponseCache().WatchChanges(*context.db);
+}
+
 string RouteStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
 	if (drop) {
@@ -895,6 +960,9 @@ string RouteStatement::Apply(ClientContext &context) {
 		ValidateBodySchema(con, route);
 	}
 	ValidateHandler(con, route);
+	if (route.cache) {
+		PrepareCache(context, con, route);
+	}
 	state.AddRoute(route, or_replace);
 	return StringUtil::Format("Route %s: %s %s", route.name, route.method, route.pattern);
 }
