@@ -33,7 +33,7 @@ SELECT status, headers['Content-Type'], decode(body) FROM quackapi_request('GET'
 # The headers of the answer it replaces stay.
 query IIII
 SELECT status, headers['X-Pot'], headers['X-Handled'], decode(body)
-FROM quackapi_request('GET', '/teapot', headers := '{"X-Request-ID": "r1"}'::JSON);
+FROM quackapi_request('GET', '/teapot', headers := MAP {'X-Request-ID': 'r1'});
 ----
 418	full	yes	{"code":418,"message":"I am a teapot","route":"teapot","id":"r1"}
 
@@ -75,7 +75,7 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/nowhere');
 404	{"detail":"Not Found"}
 
 query II
-SELECT headers['Content-Type'], decode(body) FROM quackapi_request('GET', '/nowhere', headers := '{"Accept": "text/html"}'::JSON);
+SELECT headers['Content-Type'], decode(body) FROM quackapi_request('GET', '/nowhere', headers := MAP {'Accept': 'text/html'});
 ----
 text/plain; charset=utf-8	gone
 

@@ -23,7 +23,7 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/legacy/x');
 502	{"detail":"The server behind this path did not answer"}
 
 query I
-SELECT status FROM quackapi_request('GET', '/legacy/x', headers := '{"X-API-Key": "no"}'::JSON);
+SELECT status FROM quackapi_request('GET', '/legacy/x', headers := MAP {'X-API-Key': 'no'});
 ----
 401
 

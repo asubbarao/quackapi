@@ -30,14 +30,14 @@ SELECT status, headers['WWW-Authenticate'], decode(body) FROM quackapi_request('
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/me',
-  headers := {'Authorization': 'Basic ' || base64('ada:love:lace'::BLOB)}::JSON);
+  headers := MAP {'Authorization': 'Basic ' || base64('ada:love:lace'::BLOB)});
 ----
 200	[{"name":"ada","role":"admin"}]
 
 # A second request answers from the remembered password, until the hash changes.
 query I
 SELECT status FROM quackapi_request('GET', '/me',
-  headers := {'Authorization': 'basic ' || base64('ada:love:lace'::BLOB)}::JSON);
+  headers := MAP {'Authorization': 'basic ' || base64('ada:love:lace'::BLOB)});
 ----
 200
 
@@ -48,7 +48,7 @@ foreach credential ada:love:lace ada:wrong ada: bob: bob:x nobody:x :x
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/me',
-  headers := {'Authorization': 'Basic ' || base64('{credential}'::BLOB)}::JSON);
+  headers := MAP {'Authorization': 'Basic ' || base64('{credential}'::BLOB)});
 ----
 401	{"detail":"Invalid authentication credentials"}
 
@@ -57,7 +57,7 @@ endloop
 foreach header Basic Basic_!!! Basic_YWRh Bearer_x
 
 query I
-SELECT status FROM quackapi_request('GET', '/me', headers := {'Authorization': replace('{header}', '_', ' ')}::JSON);
+SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'Authorization': replace('{header}', '_', ' ')});
 ----
 401
 
@@ -68,7 +68,7 @@ foreach user eve twin
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/me',
-  headers := {'Authorization': 'Basic ' || base64('{user}:x'::BLOB)}::JSON);
+  headers := MAP {'Authorization': 'Basic ' || base64('{user}:x'::BLOB)});
 ----
 503	{"detail":"Authentication is temporarily unavailable"}
 
@@ -113,16 +113,16 @@ BASIC requires
 statement ok
 CREATE ROUTE change POST '/change' REQUIRE staff AS SELECT 1 AS n;
 
-foreach pair {}|200 {"Origin":"https://evil.example"}|403
+query I
+SELECT status FROM quackapi_request('POST', '/change', headers := MAP {'Authorization': 'Basic ' || base64('ada:new'::BLOB)});
+----
+200
 
 query I
-SELECT status = split_part('{pair}', '|', 2)::INTEGER FROM quackapi_request('POST', '/change',
-  headers := json_merge_patch(split_part('{pair}', '|', 1)::JSON,
-                              {'Authorization': 'Basic ' || base64('ada:new'::BLOB)}::JSON));
+SELECT status FROM quackapi_request('POST', '/change',
+  headers := MAP {'Authorization': 'Basic ' || base64('ada:new'::BLOB), 'Origin': 'https://evil.example'});
 ----
-true
-
-endloop
+403
 
 # ---------------------------------------------------------------------------
 # API keys in the address or a cookie
@@ -156,18 +156,18 @@ SELECT status FROM quackapi_request('GET', '/feed');
 401
 
 query I
-SELECT status FROM quackapi_request('GET', '/feed', headers := '{"Cookie": "pass_cookie=k1"}'::JSON);
+SELECT status FROM quackapi_request('GET', '/feed', headers := MAP {'Cookie': 'pass_cookie=k1'});
 ----
 200
 
 query I
-SELECT status FROM quackapi_request('POST', '/feed', headers := '{"Cookie": "pass_cookie=k1"}'::JSON);
+SELECT status FROM quackapi_request('POST', '/feed', headers := MAP {'Cookie': 'pass_cookie=k1'});
 ----
 403
 
 # Only the places that were named.
 query I
-SELECT status FROM quackapi_request('GET', '/feed', headers := '{"X-API-Key": "k1"}'::JSON);
+SELECT status FROM quackapi_request('GET', '/feed', headers := MAP {'X-API-Key': 'k1'});
 ----
 401
 
@@ -198,18 +198,18 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/home');
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/home',
-  headers := {'Authorization': 'Bearer ' || quackapi_sign_token('login', '{"sub":"ada"}', 60)}::JSON);
+  headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('login', '{"sub":"ada"}', 60)});
 ----
 200	[{"who":"ada"}]
 
 query I
-SELECT status FROM quackapi_request('GET', '/home', headers := '{"Authorization": "Bearer nonsense"}'::JSON);
+SELECT status FROM quackapi_request('GET', '/home', headers := MAP {'Authorization': 'Bearer nonsense'});
 ----
 401
 
 # A browser keeps sending an old cookie, so it only counts as not signed in.
 query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/home', headers := '{"Cookie": "session=old"}'::JSON);
+SELECT status, decode(body) FROM quackapi_request('GET', '/home', headers := MAP {'Cookie': 'session=old'});
 ----
 200	[{"who":"guest"}]
 
@@ -246,7 +246,7 @@ SELECT status FROM quackapi_request('GET', '/notes');
 
 query I
 SELECT status FROM quackapi_request('GET', '/notes',
-  headers := {'Authorization': 'Bearer ' || quackapi_sign_token('login', '{"sub":"ada"}', 60)}::JSON);
+  headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('login', '{"sub":"ada"}', 60)});
 ----
 200
 
