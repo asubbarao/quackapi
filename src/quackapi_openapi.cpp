@@ -10,6 +10,7 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 
+#include "quackapi_row_writer.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
@@ -414,8 +415,10 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 				else {
 					auto cast = Value(spec->default_raw).DefaultTryCastAs(ptype);
 					if (cast) {
-						auto value = StringUtil::Lower(cast->ToString());
-						if (value != "nan" && value != "inf" && value != "-inf")
+						// Quoted unless the type is a JSON number, boolean or container. NaN and the infinities have
+						// no JSON form and come back as null, which is not this parameter's default.
+						auto value = QuackapiValueToJson(*cast);
+						if (value != "null")
 							AppendOasProperty(schema, "default", value);
 					}
 				}

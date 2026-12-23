@@ -67,6 +67,7 @@
 #include "zstd.h"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
+#include "quackapi_write_conflict.hpp"
 
 #include "nanoarrow/nanoarrow.h"
 #include "nanoarrow/nanoarrow_ipc.h"
@@ -3024,6 +3025,30 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	}
 	is_running.store(true);
 
+	// httplib sets SO_REUSEPORT by default. With it a second process binds the same port without an error, and the
+	// kernel then gives each connection to one of the two servers.
+	const bool reuse_port = options.reuse_port;
+#ifndef SO_REUSEPORT
+	if (reuse_port) {
+		throw InvalidInputException("quackapi_serve: reuse_port is not available on this platform");
+	}
+#endif
+	server->set_socket_options([reuse_port](socket_t sock) {
+#ifdef _WIN32
+		(void)reuse_port;
+		quackapi_httplib::set_socket_opt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+		// Bind again right after a stop, while old connections are still in TIME_WAIT. A listening socket still blocks
+		// it.
+		quackapi_httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+#ifdef SO_REUSEPORT
+		if (reuse_port) {
+			quackapi_httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEPORT, 1);
+		}
+#endif
+#endif
+	});
+
 	// Bind synchronously so EADDRINUSE etc. propagate to quackapi_serve()
 	if (!server->bind_to_port(host, port)) {
 		throw IOException("quackapi: failed to bind to %s:%d (address in use, permission denied, or invalid host)",
@@ -4040,6 +4065,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				opts.claims = &auth_result.claims;
 				opts.query_timeout_ms = options.query_timeout_ms;
 				opts.max_response_bytes = options.max_response_bytes;
+				opts.nesting = options.nesting;
 				opts.limit = gql_route.limit == 0 ? QUACKAPI_GRAPHQL_DEFAULT_LIMIT : gql_route.limit;
 				SetJson(res, 200, ExecuteGraphqlQuery(*db, gql_query, opts));
 			} catch (std::exception &ex) {
@@ -4108,6 +4134,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				GraphqlExecOptions opts;
 				opts.query_timeout_ms = options.query_timeout_ms;
 				opts.max_response_bytes = options.max_response_bytes;
+				opts.nesting = options.nesting;
 				SetJson(res, 200, ExecuteGraphqlQuery(*db, gql_query, opts));
 			} catch (std::exception &ex) {
 				SetJson(res, 200, string("{\"errors\":[{\"message\":\"") + QuackapiJsonEscape(ex.what()) + "\"}]}");
@@ -4432,6 +4459,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			con->context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
 			QuackapiQueryDeadline initial_deadline(*con, options.query_timeout_ms);
 			QuackapiSetServingBudget(*con, options.query_timeout_ms, options.max_response_bytes);
+			QuackapiSetNesting(*con, options.nesting);
 			auto prepared = con->Prepare(stream_sql);
 			if (prepared->HasError()) {
 				SetInternalError(res, prepared->GetError());
@@ -4691,6 +4719,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			deadline.WatchDisconnect(req.is_connection_closed);
 		}
 		QuackapiSetServingBudget(con, options.query_timeout_ms, options.max_response_bytes);
+		QuackapiSetNesting(con, options.nesting);
 		auto &middleware_registry = QuackapiMiddlewareRegistry::Get(*db);
 		if (!middleware_registry.Snapshot(QuackapiMiddlewarePhase::BEFORE, match.route.group_name).empty() ||
 		    !middleware_registry.Snapshot(QuackapiMiddlewarePhase::AFTER, match.route.group_name).empty()) {
@@ -5371,6 +5400,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		}
 
 		auto execute_started = std::chrono::steady_clock::now();
+		auto stop_retrying = [&]() {
+			return deadline.Expired() || deadline.Disconnected() || (server && !is_running.load());
+		};
 		unique_ptr<QueryResult> result;
 		if (exec_route) {
 			// The request's SQL is client input: any statement failure is a 422
@@ -5420,9 +5452,12 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				}
 			}
 			if (!result) {
-				QueryParameters parameters;
-				parameters.statement_args = named_values;
-				result = con.context->Query(signature->statement->Copy(), parameters);
+				auto execute = [&]() {
+					QueryParameters parameters;
+					parameters.statement_args = named_values;
+					return con.context->Query(signature->statement->Copy(), parameters);
+				};
+				result = QuackapiExecuteHandler(con, handler_sql, named_values, execute, stop_retrying);
 			}
 			sql_execute_ms =
 			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
@@ -5437,7 +5472,8 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				}
 			}
 		} else {
-			result = prepared->Execute(named_values);
+			result = QuackapiExecuteHandler(
+			    con, handler_sql, named_values, [&]() { return prepared->Execute(named_values); }, stop_retrying);
 			sql_execute_ms =
 			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
 		}
@@ -5446,6 +5482,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			// - Conversion errors → 422 with recovered param name (not "_")
 			// - LIMIT/OFFSET negative → empty 200 [] (FastAPI unconstrained int)
 			// - Other binder/invalid-input from values → 422
+			// - Another transaction wrote the same rows first → 409
 			// - True handler bugs → 500 with DuckDB's diagnostic
 			auto err = result->GetError();
 			auto err_lower = StringUtil::Lower(err);
@@ -5455,7 +5492,10 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			                 StringUtil::Contains(err_lower, "limit cannot be negative") ||
 			                 StringUtil::Contains(err_lower, "offset cannot be negative");
 
-			if (limit_neg) {
+			if (QuackapiIsWriteConflict(*result)) {
+				fprintf(stderr, "quackapi: write conflict → 409: %s\n", err.c_str());
+				SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(err) + "\"}");
+			} else if (limit_neg) {
 				// FastAPI returns [] for limit=-1 without ge constraint; never 500.
 				fprintf(stderr, "quackapi: client limit/offset negative → []: %s\n", err.c_str());
 				SetJson(res, 200, "[]");

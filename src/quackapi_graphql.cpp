@@ -1094,6 +1094,7 @@ string ExecuteGraphqlQuery(DatabaseInstance &db, const string &query, const Grap
 	auto &state = QuackapiState::Get(db);
 	const bool route_mode = options.allowed_tables != nullptr;
 	Connection con(db);
+	QuackapiSetNesting(con, options.nesting);
 	const bool legacy_open = !route_mode && GraphqlLegacyOpenEnabled(con);
 	const auto global_tables = state.SnapshotGraphqlTables();
 	const bool global_allowlist = !route_mode && !legacy_open;
