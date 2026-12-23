@@ -38,6 +38,8 @@ few for all these connections, it accepts fewer, so that DuckDB can always open 
 On Windows every open connection holds a worker. None of this is DuckDB's `threads` setting, which says how many
 cores one query may use.
 
+For a setting that makes every route faster on Linux, see [running the server fast](performance.md).
+
 ## Logs
 
 `access_log` defaults to structured stderr JSON; `false` disables it and a table

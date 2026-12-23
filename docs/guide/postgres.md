@@ -13,3 +13,27 @@ The former quackapi `pg_dsn` option and `quackapi_pg_dsn` setting are retired:
 nonempty values now fail explicitly. Attach the database with the PostgreSQL
 extension and use the attached catalog in route SQL. PostgreSQL-specific SQL can
 also use the extension's `postgres_query` and `postgres_execute` functions.
+
+## The fastest way to write a route
+
+The fastest Postgres route is a single `postgres_query` call. DuckDB has nothing
+to plan in it, so a repeat request goes straight to Postgres, which also does the
+filtering, ordering and limiting:
+
+```sql
+CREATE ROUTE order_fast GET '/orders-fast/:id' AS
+  SELECT * FROM postgres_query('pg', 'SELECT * FROM orders WHERE id = $1',
+                               params := row($id::BIGINT));
+```
+
+It runs inside `BEGIN … COMMIT` like any other handler. Add
+`use_transaction := false` to let the one statement be its own transaction, which
+saves two round trips. Each request still starts with a clean Postgres session.
+
+`quackapi_serve` keeps one Postgres connection per HTTP worker and turns off the
+pool's `SELECT 1` health check, unless the pool's settings were changed. After
+Postgres drops idle connections, a request takes a new one. The exception is a
+`POST`, `PUT`, `PATCH` or `DELETE` whose SQL uses attached tables: it can fail
+once, because DuckDB may already have run another part of it. Set
+`pg_pool_health_check_query` to any other query, such as `SELECT 2`, to keep the
+check.
