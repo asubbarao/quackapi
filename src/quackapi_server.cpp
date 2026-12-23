@@ -92,8 +92,11 @@ struct QuackapiStreamAccess {
 	std::unique_ptr<QuackapiMiddlewareContext> middleware;
 	std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 
-	//! The token that opened the stream has expired since.
+	//! The token or key that opened the stream has expired or was revoked since.
 	bool Expired() const {
+		if (auth.api_key && auth.api_key->Stopped(Timestamp::GetCurrentTimestamp().value)) {
+			return true;
+		}
 		return auth.expires_at > 0 &&
 		       std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
 		               .count() >= auth.expires_at;
@@ -2690,6 +2693,7 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	if (!options.trace.endpoint.empty()) {
 		trace_sink = MakeQuackapiTraceSink(db, options.trace);
 	}
+	usage_saver = make_uniq<QuackapiUsageSaver>(db);
 	server = make_uniq<QuackapiHttplibServer>(live);
 	static_cast<QuackapiHttplibServer &>(*server).request_setup = [this](quackapi_httplib::Request &req) {
 		SetRequestPayloadLimit(req);
@@ -3522,6 +3526,17 @@ void QuackapiState::ClearRouteRateLimit(const string &route) {
 	}
 }
 
+//! The answer to a request that authentication or QuackapiAuthorize turned away.
+static void SetAuthError(quackapi_httplib::Response &res, const QuackapiAuthResult &auth) {
+	if (!auth.www_authenticate.empty()) {
+		res.set_header("WWW-Authenticate", auth.www_authenticate);
+	}
+	if (auth.retry_after > 0) {
+		res.set_header("Retry-After", std::to_string(auth.retry_after));
+	}
+	SetJson(res, auth.status, auth.body);
+}
+
 static string RateLimitClientKey(DatabaseInstance &db, const quackapi_httplib::Request &req, const string &by,
                                  const QuackapiRoute &route, const QuackapiAuthResult &verified) {
 	if (by == "token" || by == "key") {
@@ -3702,11 +3717,9 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 	}
 	auto &access = pending->access;
 	access.auth = Authenticate(*db, pending->stream.require_auth, req, CollectHeaders(req));
-	if (!access.auth.ok) {
-		if (!access.auth.www_authenticate.empty()) {
-			res.set_header("WWW-Authenticate", access.auth.www_authenticate);
-		}
-		return reject(access.auth.status, access.auth.body);
+	if (!QuackapiAuthorize(access.auth, pending->stream.require_scope, pending->stream.name)) {
+		SetAuthError(res, access.auth);
+		return reject(0, string());
 	}
 	access.authenticated = !pending->stream.require_auth.empty();
 	if (open_streams.fetch_add(1) >= stream_limit) {
@@ -3891,7 +3904,8 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 		ws.close(CloseStatus::InternalError, "unknown exception");
 	}
 	if (ws.is_open() && pending->access.Expired()) {
-		ws.close(CloseStatus::PolicyViolation, "token expired");
+		ws.close(CloseStatus::PolicyViolation,
+		         pending->access.auth.api_key ? "API key expired or revoked" : "token expired");
 	}
 	if (ws.is_open()) {
 		ws.close(is_running.load() ? CloseStatus::Normal : CloseStatus::GoingAway);
@@ -4203,15 +4217,10 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 			route_path = gql_route.path;
 			QuackapiAuthResult auth_result;
 			if (!gql_route.require_auth.empty()) {
-				QuackapiRoute auth_probe;
-				auth_probe.require_auth = gql_route.require_auth;
 				auto headers = CollectHeaders(req);
-				auth_result = Authenticate(*db, auth_probe.require_auth, req, headers);
-				if (!auth_result.ok) {
-					if (!auth_result.www_authenticate.empty()) {
-						res.set_header("WWW-Authenticate", auth_result.www_authenticate);
-					}
-					SetJson(res, auth_result.status, auth_result.body);
+				auth_result = Authenticate(*db, gql_route.require_auth, req, headers);
+				if (!QuackapiAuthorize(auth_result, gql_route.require_scope, route_name)) {
+					SetAuthError(res, auth_result);
 					finish();
 					return true;
 				}
@@ -4248,15 +4257,10 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 			route_path = gql_route.path + "/schema";
 			QuackapiAuthResult auth_result;
 			if (!gql_route.require_auth.empty()) {
-				QuackapiRoute auth_probe;
-				auth_probe.require_auth = gql_route.require_auth;
 				auto headers = CollectHeaders(req);
-				auth_result = Authenticate(*db, auth_probe.require_auth, req, headers);
-				if (!auth_result.ok) {
-					if (!auth_result.www_authenticate.empty()) {
-						res.set_header("WWW-Authenticate", auth_result.www_authenticate);
-					}
-					SetJson(res, auth_result.status, auth_result.body);
+				auth_result = Authenticate(*db, gql_route.require_auth, req, headers);
+				if (!QuackapiAuthorize(auth_result, gql_route.require_scope, route_name)) {
+					SetAuthError(res, auth_result);
 					finish();
 					return true;
 				}
@@ -4644,11 +4648,8 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 			auto headers = CollectHeaders(req);
 			auto access = std::make_shared<QuackapiStreamAccess>();
 			access->auth = Authenticate(*db, stream_match.stream.require_auth, req, headers);
-			if (!access->auth.ok) {
-				if (!access->auth.www_authenticate.empty()) {
-					res.set_header("WWW-Authenticate", access->auth.www_authenticate);
-				}
-				SetJson(res, access->auth.status, access->auth.body);
+			if (!QuackapiAuthorize(access->auth, stream_match.stream.require_scope, route_name)) {
+				SetAuthError(res, access->auth);
 				finish();
 				return true;
 			}
@@ -4946,11 +4947,8 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 			return;
 		}
 	}
-	if (!auth_result.ok) {
-		if (!auth_result.www_authenticate.empty()) {
-			res.set_header("WWW-Authenticate", auth_result.www_authenticate);
-		}
-		SetJson(res, auth_result.status, auth_result.body);
+	if (!QuackapiAuthorize(auth_result, match.route.require_scope, match.route.name)) {
+		SetAuthError(res, auth_result);
 		finish();
 		return;
 	}

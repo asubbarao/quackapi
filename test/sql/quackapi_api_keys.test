@@ -1,0 +1,605 @@
+# name: test/sql/quackapi_api_keys.test
+# description: Issuing, listing, rotating, revoking and limiting API keys, and SCOPE on what they open
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE AUTH site AS API_KEY;
+
+statement ok
+CREATE AUTH other AS API_KEY;
+
+statement ok
+CREATE AUTH tokens AS JWT (SECRET 'a-secret-that-is-long-enough-for-a-test');
+
+statement ok
+CREATE ROUTE me GET '/me' REQUIRE site AS SELECT $claims_sub AS sub, $claims_key_id AS key_id, $claims_scope AS scope;
+
+statement ok
+CREATE ROUTE other_me GET '/other' REQUIRE other AS SELECT $claims_sub AS sub;
+
+# ---------------------------------------------------------------------------
+# Create: the key is shown once and works
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE issued AS SELECT 'alice' AS who, * FROM quackapi_create_api_key('site', 'alice');
+
+query IIII
+SELECT regexp_full_match(api_key, 'qk_[A-Za-z0-9]{12}_[A-Za-z0-9]{43}'), starts_with(api_key, key_id || '_'), scopes, expires_at FROM issued;
+----
+true	true	[]	NULL
+
+statement ok
+SET VARIABLE alice = (SELECT api_key FROM issued);
+
+query II
+SELECT status, json_extract_string(decode(body), '$[0].sub') FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+200	alice
+
+query I
+SELECT json_extract_string(decode(body), '$[0].key_id') = (SELECT key_id FROM issued) FROM quackapi_request('GET', '/me', headers := MAP {'Authorization': 'Bearer ' || getvariable('alice')});
+----
+true
+
+# A key opens only its own scheme, and its public part opens nothing.
+query I
+SELECT status FROM quackapi_request('GET', '/other', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+401
+
+query I
+SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('alice')[1:15]});
+----
+401
+
+# The listing has neither the key nor its hash.
+query IIIIIII
+SELECT auth_name, subject, name, scopes, status, quota, requests FROM quackapi_api_keys();
+----
+site	alice	NULL	[]	active	NULL	2
+
+query I
+SELECT count(*) FROM quackapi_api_keys() k WHERE k::VARCHAR LIKE '%' || getvariable('alice')[17:] || '%' OR lower(k::VARCHAR) LIKE '%' || sha256(getvariable('alice')) || '%';
+----
+0
+
+# The arguments can come from rows. Each row gets its own key.
+statement ok
+CREATE TABLE customers AS SELECT 'c' || i AS email, i AS n FROM range(3000) t(i);
+
+query III
+SELECT count(*), count(DISTINCT api_key), count(DISTINCT subject) FROM customers, quackapi_create_api_key('other', email, name := 'key ' || n, quota := n + 1, quota_per := 'day');
+----
+3000	3000	3000
+
+query III
+SELECT name, quota, quota_per FROM quackapi_api_keys() WHERE subject = 'c41';
+----
+key 41	42	day
+
+# A route can issue keys, more than once.
+statement ok
+CREATE ROUTE new_key POST '/keys' REQUIRE site AS SELECT subject, api_key FROM quackapi_create_api_key('site', $claims_sub, name := $label);
+
+query II
+SELECT status, json_extract_string(decode(body), '$[0].subject') FROM quackapi_request('POST', '/keys', '{"label":"laptop"}', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+200	alice
+
+query II
+SELECT status, json_extract_string(decode(body), '$[0].subject') FROM quackapi_request('POST', '/keys', '{"label":"phone"}', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+200	alice
+
+query I
+SELECT name FROM quackapi_api_keys() WHERE name IN ('laptop', 'phone') ORDER BY name;
+----
+laptop
+phone
+
+# Mistakes
+statement error
+FROM quackapi_create_api_key('nope', 'x');
+----
+Auth "nope" does not exist
+
+statement error
+FROM quackapi_create_api_key('tokens', 'x');
+----
+not an API_KEY scheme
+
+statement error
+FROM quackapi_create_api_key('site', '');
+----
+subject must not be empty
+
+statement error
+FROM quackapi_create_api_key('site', NULL);
+----
+subject must not be empty
+
+statement error
+FROM quackapi_create_api_key('site', 'x', scope := ['a']);
+----
+Invalid named parameter "scope"
+
+statement error
+FROM quackapi_create_api_key('site', 'x', 'laptop');
+----
+come only named arguments
+
+statement error
+FROM quackapi_create_api_key('site', 'x', 'y');
+----
+come only named arguments
+
+statement error
+FROM quackapi_create_api_key('site', 'x', quota := 5);
+----
+quota and quota_per belong together
+
+statement error
+FROM quackapi_create_api_key('site', 'x', quota := 0, quota_per := 'day');
+----
+quota must be at least 1
+
+statement error
+FROM quackapi_create_api_key('site', 'x', quota := 5, quota_per := 'week');
+----
+quota_per is 'day' or 'month'
+
+statement error
+FROM quackapi_create_api_key('site', 'x', expires_in := INTERVAL '-1 day');
+----
+expires_in must be in the future
+
+statement error
+FROM quackapi_create_api_key('site', 'x', expires_in := INTERVAL 1 DAY, expires_at := TIMESTAMPTZ '2100-01-01');
+----
+not both
+
+statement error
+FROM quackapi_create_api_key('site', 'x', scopes := ['quote"']);
+----
+A scope can hold
+
+# ---------------------------------------------------------------------------
+# Expiry
+# ---------------------------------------------------------------------------
+query II
+SELECT round((epoch_us(expires_at) - epoch_us(now())) / 86400e6) = 30, name FROM (SELECT expires_at, 'month' AS name FROM quackapi_create_api_key('site', 'bob', expires_in := INTERVAL 30 DAY));
+----
+true	month
+
+query I
+SELECT expires_at FROM quackapi_create_api_key('site', 'bob', expires_at := TIMESTAMPTZ '2100-01-01 00:00:00+00');
+----
+2100-01-01 00:00:00+00
+
+statement ok
+CREATE TABLE brief AS FROM quackapi_create_api_key('site', 'brief', expires_in := INTERVAL 200 MILLISECONDS);
+
+statement ok
+SET VARIABLE brief = (SELECT api_key FROM brief);
+
+sleep 300 milliseconds
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('brief')});
+----
+401	{"detail":"Invalid authentication credentials"}
+
+query II
+SELECT k.status, (quackapi_verify_auth('site', getvariable('brief'))).reason FROM quackapi_api_keys() k WHERE subject = 'brief';
+----
+expired	the API key has expired
+
+# ---------------------------------------------------------------------------
+# Revoke: at once, for good
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE leaked AS FROM quackapi_create_api_key('site', 'carol');
+
+statement ok
+SET VARIABLE carol = (SELECT api_key FROM leaked);
+
+query I
+SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('carol')});
+----
+200
+
+query I
+SELECT quackapi_revoke_api_key(key_id) FROM leaked;
+----
+true
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('carol')});
+----
+401	{"detail":"Invalid authentication credentials"}
+
+query II
+SELECT k.status, revoked_at <= now() FROM quackapi_api_keys() k WHERE subject = 'carol';
+----
+revoked	true
+
+query IIII
+SELECT quackapi_revoke_api_key(key_id), quackapi_revoke_api_key('qk_nothing'), quackapi_revoke_api_key(NULL), (quackapi_verify_auth('site', getvariable('carol'))).reason FROM leaked;
+----
+false	false	NULL	the API key was revoked
+
+# Adding a revoked key again does not bring it back.
+statement error
+FROM quackapi_add_api_key('site', getvariable('carol'), 'carol');
+----
+was revoked and cannot be added again
+
+# ---------------------------------------------------------------------------
+# Scopes
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE orders GET '/orders' REQUIRE site SCOPE 'orders:read' AS SELECT $claims_scope AS scope;
+
+statement ok
+CREATE ROUTE both GET '/both' SCOPE 'orders:write  orders:read' REQUIRE site AS SELECT 1 AS ok;
+
+query II
+SELECT name, require_scope FROM quackapi_routes() WHERE name IN ('orders', 'both', 'me') ORDER BY name;
+----
+both	orders:read orders:write
+me	(empty)
+orders	orders:read
+
+statement ok
+SET VARIABLE reader = (SELECT api_key FROM quackapi_create_api_key('site', 'reader', scopes := ['orders:read', 'items:read', 'items:read']));
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/orders', headers := MAP {'X-API-Key': getvariable('reader')});
+----
+200	[{"scope":"items:read orders:read"}]
+
+query III
+SELECT status, decode(body), headers['WWW-Authenticate'] FROM quackapi_request('GET', '/both', headers := MAP {'X-API-Key': getvariable('reader')});
+----
+403	{"detail":"Not enough permissions"}	Bearer scope="orders:read orders:write"
+
+# No scopes means none, not all. No key is still a 401.
+query I
+SELECT status FROM quackapi_request('GET', '/orders', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+403
+
+query I
+SELECT status FROM quackapi_request('GET', '/orders');
+----
+401
+
+# Part of a scope's name is not the scope.
+statement ok
+SET VARIABLE nearly = (SELECT api_key FROM quackapi_create_api_key('site', 'nearly', scopes := ['orders:rea', 'orders:read2', 'xorders:read']));
+
+query I
+SELECT status FROM quackapi_request('GET', '/orders', headers := MAP {'X-API-Key': getvariable('nearly')});
+----
+403
+
+# Tokens: scope and scp, as text or as a list, and Auth0's permissions
+statement ok
+CREATE ROUTE token_orders GET '/token/orders' REQUIRE tokens SCOPE 'orders:read' AS SELECT $claims_sub AS sub;
+
+query II
+SELECT claims, (SELECT status FROM quackapi_request('GET', '/token/orders')) FROM (VALUES (1)) t(claims);
+----
+1	401
+
+foreach claims {'sub':'u','scope':'items:read_orders:read'} {'sub':'u','scp':['orders:read']} {'sub':'u','permissions':['a','orders:read']}
+
+query I
+SELECT status FROM quackapi_request('GET', '/token/orders', headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('tokens', replace({claims}::JSON::VARCHAR, '_', ' ')::JSON, 60)});
+----
+200
+
+endloop
+
+foreach claims {'sub':'u'} {'sub':'orders:read'} {'sub':'u','scope':'orders'} {'sub':'u','scp':[{'x':'orders:read'}]} {'sub':'u','scope':{'orders:read':true}}
+
+query I
+SELECT status FROM quackapi_request('GET', '/token/orders', headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('tokens', {claims}::JSON, 60)});
+----
+403
+
+endloop
+
+# A group's scope adds to its routes' scopes. A route with another scheme leaves both behind.
+statement ok
+CREATE GROUP admin PREFIX '/admin' REQUIRE site SCOPE 'admin';
+
+statement ok
+CREATE GROUP admin2 WITH (prefix='/admin2', auth=site, scope='admin');
+
+statement ok
+CREATE ROUTE admin_home GET '/home' GROUP admin AS SELECT 1 AS ok;
+
+statement ok
+CREATE ROUTE admin_users GET '/users' GROUP admin SCOPE 'users' AS SELECT 1 AS ok;
+
+statement ok
+CREATE ROUTE admin_site GET '/site' GROUP admin2 REQUIRE SITE AS SELECT 1 AS ok;
+
+statement ok
+CREATE ROUTE admin_other GET '/other' GROUP admin REQUIRE other AS SELECT 1 AS ok;
+
+query II
+SELECT name, require_scope FROM quackapi_routes() WHERE group_name LIKE 'admin%' ORDER BY name;
+----
+admin_home	admin
+admin_other	(empty)
+admin_site	admin
+admin_users	admin users
+
+query II
+SELECT name, require_scope FROM quackapi_groups() ORDER BY name;
+----
+admin	admin
+admin2	admin
+
+statement error
+CREATE ROUTE broken GET '/broken' SCOPE 'x' AS SELECT 1 AS ok;
+----
+SCOPE needs REQUIRE
+
+statement error
+CREATE GROUP broken PREFIX '/b' SCOPE 'x';
+----
+needs an auth scheme
+
+statement error
+CREATE ROUTE broken GET '/broken' REQUIRE site SCOPE x AS SELECT 1 AS ok;
+----
+SCOPE expects a quoted string
+
+statement error
+CREATE ROUTE broken GET '/broken' REQUIRE site SCOPE ' ' AS SELECT 1 AS ok;
+----
+SCOPE must not be empty
+
+query II
+SELECT json_extract(decode(body), '$.paths."/both".get.security'), json_extract(decode(body), '$.paths."/me".get.security') FROM quackapi_request('GET', '/openapi.json');
+----
+[{"site":["orders:read","orders:write"]}]	[{"site":[]}]
+
+# GraphQL mounts
+statement ok
+CREATE GRAPHQL ROUTE shop POST '/shop' FROM customers REQUIRE site SCOPE 'orders:read' LIMIT 1;
+
+query I
+SELECT status FROM quackapi_request('POST', '/shop', '{"query":"{ customers { n } }"}', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+403
+
+query I
+SELECT status FROM quackapi_request('GET', '/shop/schema', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+403
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/shop', '{"query":"{ customers { n } }"}', headers := MAP {'X-API-Key': getvariable('reader')});
+----
+200	{"data":{"customers":[{"n":0}]}}
+
+# ---------------------------------------------------------------------------
+# Quotas: what is over is refused and does not count as used
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE limited AS FROM quackapi_create_api_key('site', 'dave', quota := 2, quota_per := 'month');
+
+statement ok
+SET VARIABLE dave = (SELECT api_key FROM limited);
+
+# A request without the right scope does not use the quota.
+query I
+SELECT status FROM quackapi_request('GET', '/orders', headers := MAP {'X-API-Key': getvariable('dave')});
+----
+403
+
+loop i 0 2
+
+query I
+SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('dave')});
+----
+200
+
+endloop
+
+query III
+SELECT status, decode(body), headers['Retry-After']::INT BETWEEN 1 AND 31 * 86400 + 1 FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('dave')});
+----
+429	{"detail":"API key quota exceeded"}	true
+
+query IIIII
+SELECT quota, quota_per, quota_used, epoch_us(quota_resets_at) = epoch_us(date_trunc('month', make_timestamp(epoch_us(now()))) + INTERVAL 1 MONTH), requests FROM quackapi_api_keys() WHERE subject = 'dave';
+----
+2	month	2	true	2
+
+query IIII
+SELECT route, day = make_timestamp(epoch_us(now()))::DATE, requests, refused FROM quackapi_api_key_usage() JOIN limited USING (key_id) ORDER BY route;
+----
+me	true	2	1
+orders	true	0	1
+
+# Checking a key by hand is not usage.
+query I
+SELECT (quackapi_verify_auth('site', getvariable('dave'))).ok;
+----
+true
+
+# ---------------------------------------------------------------------------
+# Rotate: same rights, new key. The quota carries over.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE rotated AS SELECT r.* FROM limited, quackapi_rotate_api_key(limited.key_id) r;
+
+query I
+SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('dave')});
+----
+401
+
+statement ok
+SET VARIABLE dave2 = (SELECT api_key FROM rotated);
+
+query I
+SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('dave2')});
+----
+429
+
+query IIII
+SELECT k.status, k.subject, k.quota_used, k.rotated_from = (SELECT key_id FROM limited) FROM quackapi_api_keys() k JOIN rotated USING (key_id);
+----
+active	dave	2	true
+
+# With a grace period both work, and the old one gets an end.
+statement ok
+CREATE TABLE first_key AS FROM quackapi_create_api_key('site', 'erin', name := 'ci', scopes := ['orders:read'], expires_in := INTERVAL 90 DAY);
+
+statement ok
+CREATE TABLE second_key AS FROM quackapi_rotate_api_key((SELECT key_id FROM first_key), grace := INTERVAL 1 DAY);
+
+statement ok
+SET VARIABLE erin1 = (SELECT api_key FROM first_key);
+
+statement ok
+SET VARIABLE erin2 = (SELECT api_key FROM second_key);
+
+query II
+SELECT (SELECT status FROM quackapi_request('GET', '/orders', headers := MAP {'X-API-Key': getvariable('erin1')})), (SELECT status FROM quackapi_request('GET', '/orders', headers := MAP {'X-API-Key': getvariable('erin2')}));
+----
+200	200
+
+query IIII
+SELECT name, scopes, k.status, (epoch_us(expires_at) - epoch_us(now())) // 86400000000 FROM quackapi_api_keys() k WHERE subject = 'erin' ORDER BY expires_at;
+----
+ci	['orders:read']	active	0
+ci	['orders:read']	active	89
+
+statement error
+FROM quackapi_rotate_api_key((SELECT key_id FROM first_key));
+----
+was already replaced by
+
+statement error
+FROM quackapi_rotate_api_key((SELECT key_id FROM leaked));
+----
+was revoked or has expired
+
+statement error
+FROM quackapi_rotate_api_key('qk_nothing');
+----
+does not exist
+
+statement error
+FROM quackapi_rotate_api_key((SELECT key_id FROM second_key), grace := INTERVAL '-1 day');
+----
+grace must not be negative
+
+# ---------------------------------------------------------------------------
+# Keys you bring yourself take the same settings; adding one again replaces them
+# ---------------------------------------------------------------------------
+query I
+FROM quackapi_add_api_key('site', 'my-own-key', 'frank', scopes := ['orders:read']);
+----
+frank
+
+query I
+SELECT status FROM quackapi_request('GET', '/orders', headers := MAP {'X-API-Key': 'my-own-key'});
+----
+200
+
+query I
+FROM quackapi_add_api_key('site', 'my-own-key', 'fred');
+----
+fred
+
+query II
+SELECT subject, scopes FROM quackapi_api_keys() WHERE subject IN ('frank', 'fred');
+----
+fred	[]
+
+query I
+SELECT status FROM quackapi_request('GET', '/orders', headers := MAP {'X-API-Key': 'my-own-key'});
+----
+403
+
+# ---------------------------------------------------------------------------
+# Keys go with their scheme
+# ---------------------------------------------------------------------------
+statement ok
+CREATE OR REPLACE AUTH Site AS API_KEY;
+
+query II
+SELECT DISTINCT auth_name, true FROM quackapi_api_keys() WHERE subject = 'alice';
+----
+Site	true
+
+query I
+SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+200
+
+statement ok
+DROP AUTH site;
+
+query I
+SELECT count(*) FROM quackapi_api_keys() WHERE auth_name ILIKE 'site';
+----
+0
+
+statement ok
+CREATE AUTH site AS API_KEY;
+
+query I
+SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('alice')});
+----
+401
+
+# A table's API takes one scope for reading and one for writing.
+statement ok
+CREATE UNIQUE INDEX customers_n ON customers(n);
+
+statement ok
+CREATE API FOR TABLE customers AT '/customers' KEY 'n' WRITABLE REQUIRE other READ SCOPE 'customers:read' WRITE SCOPE 'customers:write';
+
+query II
+SELECT DISTINCT method, require_scope FROM quackapi_routes() WHERE pattern LIKE '/customers%' ORDER BY method;
+----
+DELETE	customers:write
+GET	customers:read
+PATCH	customers:write
+POST	customers:write
+PUT	customers:write
+
+# ---------------------------------------------------------------------------
+# Streams take scopes too, and a group's
+# ---------------------------------------------------------------------------
+statement ok
+CREATE GROUP live WITH (prefix='/live', auth=site, scope='live:read');
+
+statement ok
+CREATE STREAM ticks GET '/ticks' GROUP live SCOPE 'ticks:read' AS SELECT 1 AS n;
+
+statement ok
+CREATE STREAM others GET '/others' GROUP live REQUIRE other AS SELECT 1 AS n;
+
+query II
+SELECT name, require_scope FROM quackapi_streams() ORDER BY name;
+----
+others	(empty)
+ticks	live:read ticks:read
+
+statement error
+CREATE STREAM open GET '/open-ticks' SCOPE 'ticks:read' AS SELECT 1 AS n;
+----
+SCOPE needs REQUIRE

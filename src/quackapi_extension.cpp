@@ -33,6 +33,7 @@
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/main/settings.hpp"
 
+#include "quackapi_api_keys.hpp"
 #include "quackapi_auth.hpp"
 #include "quackapi_ddl.hpp"
 #include "quackapi_from_x.hpp"
@@ -861,6 +862,7 @@ static TableFunction RoutesFunction() {
 	     {"schedule", LogicalType::VARCHAR},
 	     {"max_request_bytes", LogicalType::BIGINT},
 	     {"mcp_tool", LogicalType::VARCHAR},
+	     {"require_scope", LogicalType::VARCHAR},
 	     {"execution_path", LogicalType::VARCHAR},
 	     {"execution_path_reason", LogicalType::VARCHAR}},
 	    ListRoutes, [](const ListedRoute &entry) -> vector<Value> {
@@ -881,6 +883,7 @@ static TableFunction RoutesFunction() {
 		            route.schedule.empty() ? Value() : Value(route.schedule),
 		            route.max_request_bytes > 0 ? Value::BIGINT(route.max_request_bytes) : Value(),
 		            route.mcp_description.empty() ? Value() : Value(route.mcp_description),
+		            Value(route.require_scope),
 		            path ? Value(path) : Value(),
 		            Value(entry.handler.reason)};
 	    });
@@ -1170,7 +1173,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// Auth inspection + API key management (secrets/hashes never exposed).
 	loader.RegisterFunction(GetQuackapiAuthsFunction());
-	loader.RegisterFunction(GetQuackapiAddApiKeyFunction());
+	RegisterQuackapiApiKeyFunctions(loader);
 
 	// Row-access + masking policy inspection (claims-keyed, not DB roles).
 	loader.RegisterFunction(GetQuackapiPoliciesFunction());

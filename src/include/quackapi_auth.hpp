@@ -48,6 +48,10 @@ struct QuackapiAuthResult {
 	//! Non-string / nested JSON values are stored as compact JSON text.
 	//! Absent claims are simply missing from the map (bind SQL NULL).
 	unordered_map<string, string> claims;
+	//! For an API key: what its requests are counted on.
+	shared_ptr<QuackapiApiKeyMeter> api_key;
+	//! Seconds for a Retry-After header; 0 = none.
+	int64_t retry_after = 0;
 	//! Why a token was refused. For the operator only; never part of an HTTP response.
 	string reason;
 	//! Unix second at which the credential stops being accepted; 0 = never. Open streams end then.
@@ -83,6 +87,11 @@ bool QuackapiAuthHasTenants(DatabaseInstance &db, const string &require_auth);
 //! theirs and not the shared database's. Throws when no tenant's database is attached.
 void QuackapiEnterExampleTenant(Connection &connection, const string &require_auth);
 
+//! The second half of the check, once the credential was accepted and the request is about to run: `require_scope`
+//! (every one of them) and the quota of an API key. Counts the request in the key's usage under `route`. False when
+//! the request must not run; `auth` then holds the answer.
+bool QuackapiAuthorize(QuackapiAuthResult &auth, const string &require_scope, const string &route);
+
 //===--------------------------------------------------------------------===//
 // CREATE AUTH / DROP AUTH parser extension (mirrors CREATE ROUTE pattern)
 //===--------------------------------------------------------------------===//
@@ -95,7 +104,6 @@ ParserExtension AuthDdlParserExtension();
 //===--------------------------------------------------------------------===//
 
 TableFunction GetQuackapiAuthsFunction();
-TableFunction GetQuackapiAddApiKeyFunction();
 
 //! Register the SQL auth verifier used by REST route authentication.
 void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader);

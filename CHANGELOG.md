@@ -60,6 +60,11 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `quackapi_save()` keeps routes, auth schemes, groups, streams and the rest in the database file, and
   `quackapi_serve(8000, restore := true)` brings them back ([#94]). JWT secrets are left out unless you ask for them.
   See [Keep your API after a restart](docs/guide/after-a-restart.md).
+- API keys that quackapi makes, limits and counts: `quackapi_create_api_key`, `quackapi_rotate_api_key` and
+  `quackapi_revoke_api_key`, with expiry, scopes, and quotas per day or month. `quackapi_api_keys()` and
+  `quackapi_api_key_usage()` list the keys and what they use ([#111]). See [API keys](docs/guide/api-keys.md).
+- `SCOPE 'orders:read'` after `REQUIRE`, on routes, groups, streams, GraphQL mounts and table APIs, for API keys and for
+  tokens from an identity provider ([#111]).
 
 ### Changed
 
@@ -85,6 +90,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   ([#108]). See [How values are written as JSON](docs/guide/routes-and-params.md#how-values-are-written-as-json).
 - A body that doesn't fit its `BODY TYPE` is rejected with the place that is wrong, such as
   `["body","moves",0,"stock_id"]`, instead of `["body"]` ([#108]).
+- Checking an API key takes the same time with one key as with ten thousand. It used to copy every key ([#111]).
 - Less work per request: handlers are planned once instead of twice, handlers that read no table skip planning, and
   rows and JSON bodies are converted without extra queries ([#74], [#77], [#81]). Lookups by an indexed column and
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
@@ -203,6 +209,7 @@ DuckDB 1.5.4.
 [#99]: https://github.com/asubbarao/quackapi/pull/99
 [#107]: https://github.com/asubbarao/quackapi/pull/107
 [#98]: https://github.com/asubbarao/quackapi/pull/98
+[#111]: https://github.com/asubbarao/quackapi/pull/111
 [#94]: https://github.com/asubbarao/quackapi/pull/94
 [#93]: https://github.com/asubbarao/quackapi/pull/93
 [#108]: https://github.com/asubbarao/quackapi/pull/108

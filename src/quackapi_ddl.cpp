@@ -11,6 +11,7 @@
 #include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
+#include "quackapi_api_keys.hpp"
 #include "quackapi_mcp.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_state.hpp"
@@ -131,6 +132,9 @@ void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route) {
 	if (route.require_auth.empty()) {
 		route.require_auth = group.require_auth;
 	}
+	if (StringUtil::CIEquals(route.require_auth, group.require_auth)) {
+		route.require_scope = QuackapiNormalizeScopes(route.require_scope + " " + group.require_scope);
+	}
 	if (route.docs.tags.empty()) {
 		route.docs.tags = group.tags;
 	}
@@ -200,6 +204,7 @@ private:
 	string Status();
 	string RateLimit();
 	string Require();
+	string Scope();
 	string Format();
 	string Envelope();
 	string Empty();
@@ -310,6 +315,11 @@ string RouteClauses::RateLimit() {
 string RouteClauses::Require() {
 	route.require_auth = QuackapiConsumeToken(rest);
 	return route.require_auth.empty() ? "Expected AS <select> after REQUIRE <auth>" : string();
+}
+
+//! SCOPE '<scope> [<scope> ...]'
+string RouteClauses::Scope() {
+	return QuackapiConsumeScopes(rest, route.require_scope);
 }
 
 //! FORMAT json|ndjson|csv|parquet|arrow|binary
@@ -700,11 +710,11 @@ string RouteClauses::Parse() {
 	// Any order, before PARAM and BODY.
 	while (error.empty() &&
 	       (Consume("STATUS", &RouteClauses::Status, error) || Consume("RATE", &RouteClauses::RateLimit, error) ||
-	        Consume("REQUIRE", &RouteClauses::Require, error) || Consume("FORMAT", &RouteClauses::Format, error) ||
-	        Consume("ENVELOPE", &RouteClauses::Envelope, error) || Consume("EMPTY", &RouteClauses::Empty, error) ||
-	        Consume("TIMEOUT", &RouteClauses::Timeout, error) || Consume("GROUP", &RouteClauses::Group, error) ||
-	        Consume("IN GROUP", &RouteClauses::Group, error) || Consume("SCHEDULE", &RouteClauses::Schedule, error) ||
-	        Consume("SUMMARY", &RouteClauses::Summary, error) ||
+	        Consume("REQUIRE", &RouteClauses::Require, error) || Consume("SCOPE", &RouteClauses::Scope, error) ||
+	        Consume("FORMAT", &RouteClauses::Format, error) || Consume("ENVELOPE", &RouteClauses::Envelope, error) ||
+	        Consume("EMPTY", &RouteClauses::Empty, error) || Consume("TIMEOUT", &RouteClauses::Timeout, error) ||
+	        Consume("GROUP", &RouteClauses::Group, error) || Consume("IN GROUP", &RouteClauses::Group, error) ||
+	        Consume("SCHEDULE", &RouteClauses::Schedule, error) || Consume("SUMMARY", &RouteClauses::Summary, error) ||
 	        Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
 	        Consume("DEPRECATED", &RouteClauses::Deprecated, error) || Consume("MCP", &RouteClauses::McpTool, error))) {
 	}
@@ -756,7 +766,7 @@ string RouteClauses::Parse() {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
-//!     [STATUS <n>] [REQUIRE <auth>] [FORMAT json|ndjson|csv|parquet|arrow|binary]
+//!     [STATUS <n>] [REQUIRE <auth>] [SCOPE '<scopes>'] [FORMAT json|ndjson|csv|parquet|arrow|binary]
 //!     [ENVELOPE array|object] [EMPTY STATUS <n> [BODY '<json>']]
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
 //!     [GROUP <name> | IN GROUP <name>]

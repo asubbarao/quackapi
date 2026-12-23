@@ -21,6 +21,7 @@
 #include "quackapi_limits.hpp"
 #include "quackapi_stages.hpp"
 #include "quackapi_openapi.hpp"
+#include "quackapi_saved.hpp"
 #include "quackapi_util.hpp"
 
 namespace quackapi_httplib {
@@ -440,6 +441,7 @@ private:
 	//! The access log. Obeys access_log and log_level.
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;
 	unique_ptr<QuackapiTelemetrySink> trace_sink;
+	unique_ptr<QuackapiUsageSaver> usage_saver;
 };
 
 struct QuackapiRoute;
