@@ -271,6 +271,19 @@ def add_writable_routes(app: FastAPI, query) -> None:
     def remove_stock(id: int) -> None:
         write("DELETE FROM stock WHERE id = $1", id)
 
+    # Not measured: the rig puts the tables back with these before each repeat.
+    @app.post("/stock/refill")
+    def refill_stock() -> Added:
+        sql = (
+            "INSERT INTO stock SELECT range::INTEGER, 0 FROM range(1, 2000001) "
+            "WHERE range::INTEGER NOT IN (SELECT id FROM stock)"
+        )
+        return Added(**one(write(sql)))
+
+    @app.delete("/stock-moves")
+    def clear_moves() -> Added:
+        return Added(**one(write("DELETE FROM stock_moves")))
+
 
 def one(rows: list[dict]) -> dict:
     if not rows:

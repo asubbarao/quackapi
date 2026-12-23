@@ -15,6 +15,7 @@ SELECT UNNEST([
 
 -- `during` is a second load, {method, target, body, connections, rate}, that runs beside the measured one.
 -- `before_load` is a shell command run before the warmup: the big table starts with nothing cached, whichever server went first.
+-- The tests that insert or delete put the table back first, so every repeat does the same work.
 -- The skewed pattern picks each length of id equally often, so ids 1 to 9 get as many requests as ids 1,000,000 to 9,999,999.
 -- That is Zipf's law with exponent 1.
 CREATE OR REPLACE VIEW data_tests AS
@@ -40,12 +41,12 @@ SELECT UNNEST([
     {test: 'empty page', area: 'data', kind: 'answer', sample: '/orders?after=999999'},
     {test: 'nested values', area: 'data', target: '/customers\?after=[1-4][0-9]{3}', sample: '/customers?after=1&n=1000', backends: ['duckdb']},
     {test: 'vectors', area: 'data', target: '/vectors\?after=[1-9][0-9]{2}', sample: '/vectors?after=1&n=1000', backends: ['duckdb']},
-    {test: 'insert a row', area: 'writes', method: 'POST', target: '/stock-moves', sample: '/stock-moves', body: '{"stock_id":5,"change":-3}', expected: '201', backends: ['duckdb writable']},
-    {test: 'insert 1000 rows', area: 'writes', method: 'POST', target: '/stock-moves/batch', sample: '/stock-moves/batch', expected: '201', backends: ['duckdb writable'],
+    {test: 'insert a row', area: 'writes', method: 'POST', target: '/stock-moves', sample: '/stock-moves', body: '{"stock_id":5,"change":-3}', expected: '201', backends: ['duckdb writable'], before_load: 'curl -s -o /dev/null -X DELETE $url/stock-moves'},
+    {test: 'insert 1000 rows', area: 'writes', method: 'POST', target: '/stock-moves/batch', sample: '/stock-moves/batch', expected: '201', backends: ['duckdb writable'], before_load: 'curl -s -o /dev/null -X DELETE $url/stock-moves',
      body: to_json({moves: list_transform(range(1, 1001), lambda i: {stock_id: i, change: i % 7 - 3})})::VARCHAR},
     {test: 'update a row', area: 'writes', method: 'PUT', target: '/stock/[1-9][0-9]{5}', sample: '/stock/9', body: '{"quantity":5}', backends: ['duckdb writable']},
     {test: 'update 5 hot rows', area: 'writes', method: 'PUT', target: '/stock/[1-5]', sample: '/stock/5', body: '{"quantity":5}', backends: ['duckdb writable']},
-    {test: 'delete a row', area: 'writes', method: 'DELETE', target: '/stock/1[0-9]{6}', sample: '/stock/2000000', expected: '204', backends: ['duckdb writable']},
+    {test: 'delete a row', area: 'writes', method: 'DELETE', target: '/stock/1[0-9]{6}', sample: '/stock/2000000', expected: '204', backends: ['duckdb writable'], before_load: 'curl -s -o /dev/null -X POST $url/stock/refill'},
     {test: 'lookup, nothing writing', area: 'writes', target: '/stock/[1-9][0-9]{5}', sample: '/stock/77', backends: ['duckdb writable']},
     {test: 'lookup during 200 writes/s', area: 'writes', target: '/stock/[1-9][0-9]{5}', sample: '/stock/77', backends: ['duckdb writable'],
      during: {method: 'PUT', target: '/stock/[1-9][0-9]{5}', body: '{"quantity":5}', connections: 4, rate: 200}},

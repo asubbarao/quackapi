@@ -1,10 +1,12 @@
--- The routes of quackapi_data.sql on Postgres, sending the same SQL text that fastapi_data.py sends.
+-- The routes of quackapi_data.sql on Postgres, sending the same SQL text that fastapi_data.py sends. One exception: /accounts casts
+-- balance to text in Postgres, where FastAPI turns its Decimal into text itself. A cast around postgres_query would leave the fast path,
+-- which takes only a plain SELECT * FROM postgres_query(...).
 
 CREATE ROUTE accounts GET '/accounts'
   PARAM after INTEGER GE 0
   PARAM n INTEGER DEFAULT 20 GE 1 LE 5000
-  AS SELECT * REPLACE (balance::VARCHAR AS balance) FROM postgres_query('bench',
-       'SELECT id, active, visits, ledger, balance, score, opened, updated_at, seen_at, alarm, token, encode(avatar, ''base64'') AS avatar, label FROM accounts WHERE id >= $1 ORDER BY id LIMIT $2',
+  AS SELECT * FROM postgres_query('bench',
+       'SELECT id, active, visits, ledger, balance::text AS balance, score, opened, updated_at, seen_at, alarm, token, encode(avatar, ''base64'') AS avatar, label FROM accounts WHERE id >= $1 ORDER BY id LIMIT $2',
        params := row($after::INTEGER, $n::BIGINT), use_transaction := false);
 
 CREATE ROUTE wide GET '/wide'
