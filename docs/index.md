@@ -36,10 +36,11 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 
 19. [Install](guide/install.md)
 20. [Running a server](guide/running-a-server.md)
-21. [Limits on time, size and memory](RESOURCE_LIMITS.md)
-22. [Compression](guide/compression.md)
-23. [Static files](guide/static-files.md)
-24. [Logging the SQL that runs](../QUERY_LOGGING.md)
+21. [Docker](guide/docker.md)
+22. [Limits on time, size and memory](RESOURCE_LIMITS.md)
+23. [Compression](guide/compression.md)
+24. [Static files](guide/static-files.md)
+25. [Logging the SQL that runs](../QUERY_LOGGING.md)
 
 ## Reference
 

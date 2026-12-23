@@ -50,6 +50,8 @@ one command:
 duckdb orders.duckdb -f examples/orders/app.sql
 ```
 
+The [Docker image](docs/guide/docker.md) runs a file like this too.
+
 This is its endpoint for adding an order:
 
 ```sql
