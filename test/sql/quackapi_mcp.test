@@ -342,6 +342,18 @@ SELECT status, octet_length(body) FROM quackapi_request('POST', '/mcp', '{"jsonr
 202	0
 
 # A call without an id is a notification, so it runs nothing
+# A tool without parameters, called without arguments.
+statement ok
+CREATE ROUTE hello GET '/hello' MCP TOOL 'Says hello' AS SELECT 'hello' AS answer;
+
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', rpc('tools/call', '{"name":"hello"}'));
+----
+[{"answer":"hello"}]
+
+statement ok
+DROP ROUTE hello;
+
 query I
 SELECT status FROM quackapi_request('POST', '/mcp',
   '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"order_add","arguments":{"id":555,"tenant":"t","total":1}}}');

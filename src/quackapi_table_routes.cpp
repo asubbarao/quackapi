@@ -292,7 +292,14 @@ ValueProblem CheckValue(ClientContext &context, const LogicalType &type, const s
 	bool valid;
 	if (is_json) {
 		auto json = Value(text).TryCastAs(context, LogicalType::JSON());
-		valid = json && (type.IsJSONType() || json->TryCastAs(context, type, nullptr, true));
+		valid = json.has_value();
+		if (valid) {
+			try {
+				QuackapiCastJson(context, *json, type, true);
+			} catch (std::exception &) {
+				valid = false;
+			}
+		}
 	} else {
 		valid = (!type.IsIntegral() || IsIntegerText(text)) && Value(text).TryCastAs(context, type, nullptr, true);
 	}
