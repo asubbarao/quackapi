@@ -15,6 +15,8 @@ CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
   [RATE LIMIT <n> PER <seconds> [BY ip|token|key]]
   [FORMAT json|ndjson|csv|parquet|arrow|binary]
   [ENVELOPE array|object]
+  [CACHE [TTL <seconds>|'30s'|'5m']]
+  [PAGINATE BY <column> [ASC|DESC] [, …] [LIMIT <n> [MAX <m>]]]
   [EMPTY STATUS <n> [BODY '<json>']]
   [TIMEOUT <n>|'30s'|'5m'|'1h']
   [GROUP <group> | IN GROUP <group>]
@@ -40,6 +42,8 @@ DROP ROUTE <name>;
 | **FORMAT** | Response body for row data: `json` (default, array of objects), `ndjson` (`application/x-ndjson`), `csv` (`text/csv`), `parquet` (`application/vnd.apache.parquet` file bytes, magic `PAR1`), `arrow` (Arrow IPC stream using the vendored nanoarrow encoder, `application/vnd.apache.arrow.stream`, magic `0xFFFFFFFF`). Explicit `ndjson`/`csv`/`parquet`/`arrow` win over `Accept`; default/`json` allows Accept negotiation (`application/x-ndjson`, `application/jsonl`, `text/csv`, `application/vnd.apache.parquet`, `application/parquet`, `application/vnd.apache.arrow.stream`, `application/vnd.apache.arrow.file`). `binary` sends one row’s `body` BLOB unchanged, with optional `content_type` (default `application/octet-stream`). It requires exactly one row and rejects invalid content types. Column modes `html`/`text` apply to other formats. |
 | **ENVELOPE** | JSON shape for `FORMAT json`: `array` (default, `[{…}]`) or `object` (exactly one row → `{…}`; 0 rows → `null` unless `EMPTY STATUS`; >1 rows → 500). Only valid with `FORMAT json`. OpenAPI advertises `type: object` when set. |
 | **EMPTY STATUS** | When the handler returns **0 rows**, respond with this HTTP status instead of success `STATUS` + `[]`/`null`. Optional `BODY '<json>'` (default `{"detail":"Not Found"}`). Works with array or object envelope. Listed in OpenAPI responses. |
+| **CACHE** | Keep the answer in memory until its data changes, or for the `TTL`. GET and HEAD. See [cached answers](../guide/cache.md) |
+| **PAGINATE** | One page at a time, with a `Link` header to the next. GET. See [pages](../guide/pagination.md) |
 | **TIMEOUT** / **WITH (timeout_sec)** | Per-request httplib socket read/write deadline in seconds (also `'30s'` / `'5m'` / `'1h'`, max 24h). Default omit/`0` = serve defaults (`quackapi_serve` `read_timeout_sec`/`write_timeout_sec`, usually 30). When set, the matched request extends `SocketStream` select timeouts and `SO_RCVTIMEO`/`SO_SNDTIMEO` on that connection through handler + response write. Synonyms: `TIMEOUT 180` or `WITH (timeout_sec := 180)`. |
 | **GROUP / IN GROUP** | Join group prefix + inherit auth/tags |
 | **MCP TOOL** | Offer the route to AI assistants at `POST /mcp`. The description is required. See [routes as tools](../guide/mcp-tools.md) |
@@ -47,7 +51,7 @@ DROP ROUTE <name>;
 | **BODY TYPE** | Quoted DuckDB `json_transform` structure; native typed body validation; may appear before or after PARAM |
 | **PARAM** | Zero or more. Any DuckDB type, also `DECIMAL(10,2)`, an `ENUM` by name, `VARCHAR[]` (repeated query or form values) and `STRUCT(…)` (JSON bodies). `PATTERN` is an RE2 regular expression. JSON body VARIANT values preserve their JSON value kinds; text-wire values remain strings. Native default literal types are retained. Numeric/length constraints require matching value kinds. |
 | **SUMMARY**, **DESCRIPTION**, **TAGS**, **DEPRECATED** | Shown in [the API description](../guide/openapi.md#describe-a-route) |
-| **WITH (stream)** | `stream := true` sends `FORMAT csv`, `ndjson` or `arrow` [while the query runs](../guide/response-formats.md#large-csv-ndjson-and-arrow-answers-sent-as-they-are-made), at any size |
+| **WITH (stream)** | `stream := true` sends `FORMAT json`, `csv`, `ndjson` or `arrow` [while the query runs](../guide/response-formats.md#large-answers-sent-as-they-are-made), at any size |
 | **AS** | Any SQL returning a result; validated at CREATE time |
 
 **Example:**
@@ -421,11 +425,39 @@ execution paths that are intentionally separate.
 
 ---
 
+## 11. CREATE STATIC
+
+```sql
+CREATE [OR REPLACE] STATIC <name> '<path>' FROM '<folder>'
+  [REQUIRE <auth>]
+  [GROUP <group>]
+  [WITH (fallback = true, download = true, max_age = '1h')];
+
+DROP STATIC <name>;
+```
+
+Serves the files of a folder. See [static files](../guide/static-files.md).
+
+---
+
+## 12. CREATE HOOK
+
+```sql
+CREATE [OR REPLACE] HOOK <name> ON START|ON STOP
+  AS <one statement>;
+
+DROP HOOK <name>;
+```
+
+Runs SQL when a server starts or stops, with `$host`, `$port` and `$url`. See [hooks](../guide/hooks.md).
+
+---
+
 ## Lifecycle reminder
 
 | Object | Survives process restart? |
 |--------|---------------------------|
-| Routes, auth, groups, queues (options), streams, policies, middleware, GraphQL | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
+| Routes, auth, groups, queues (options), streams, policies, middleware, GraphQL, static folders, hooks | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
 | `quackapi_jobs` rows | **Yes** — normal table in your `.db` file |
 | Table data | **Yes** |
 

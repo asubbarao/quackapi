@@ -67,4 +67,6 @@ If only people you trust can read the file, `FROM quackapi_save(include_secrets 
 
 What is not saved: options of `quackapi_serve`, settings, and extensions you loaded. Put those in your start script. Queued jobs were always in the file.
 
+Folders from [`CREATE STATIC`](static-files.md) are saved as a path; the files are not in the database. Saved [hooks](hooks.md) run again when a server starts after a restore, as they would have before.
+
 The definitions are in the table `_quackapi.definitions`. Its layout can change between versions, so read it through `quackapi_saved()`.

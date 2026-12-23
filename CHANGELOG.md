@@ -8,6 +8,15 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
+- [`CACHE`](docs/guide/cache.md) keeps a route's answer until its data changes, or for a time with `CACHE TTL '30s'`.
+  Answers have an `ETag`, and a client whose copy is current gets a 304.
+- [`PAGINATE BY id`](docs/guide/pagination.md) answers a list one page at a time, with a `Link` to the next.
+- [`CREATE STATIC`](docs/guide/static-files.md) serves a folder under any path, with sign-in, ranges, downloads and
+  single-page apps.
+- [`CREATE HOOK … ON START` and `ON STOP`](docs/guide/hooks.md) run SQL with the server, and `drain_timeout_sec` limits
+  how long a stop waits for requests.
+- `WITH (stream := true)` also sends JSON lists of any size, and streamed answers are compressed.
+- `error_format := 'problem'` answers errors as [RFC 9457 problem details](docs/guide/headers-cookies-redirects.md#errors-as-problemjson).
 - [`CREATE API FOR TABLE … WRITABLE`](docs/guide/table-api.md) also makes create, replace, update and delete routes.
   Every list route made from a table filters by any column, sorts, and pages by key. The statement takes `REQUIRE`
   and `GROUP`, and `DROP API FOR TABLE` removes its routes ([#98]).

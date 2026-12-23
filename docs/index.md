@@ -13,38 +13,41 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 4. [Headers, cookies, redirects and status codes](guide/headers-cookies-redirects.md)
 5. [A whole API from one table](guide/table-api.md)
 6. [Groups: a shared prefix and sign-in](guide/groups.md)
-7. [OpenAPI and the `/docs` page](guide/openapi.md)
-8. [GraphQL over chosen tables](guide/graphql-v0.md)
+7. [Long lists, one page at a time](guide/pagination.md)
+8. [OpenAPI and the `/docs` page](guide/openapi.md)
+9. [GraphQL over chosen tables](guide/graphql-v0.md)
 
 **Control who sees what**
 
-9. [Sign-in by API key, JWT, or Google, Okta and similar](guide/auth.md)
-10. [Row access and masking policies](guide/policies.md)
-11. [SQL before and after each request](MIDDLEWARE.md)
+10. [Sign-in by API key, JWT, or Google, Okta and similar](guide/auth.md)
+11. [Row access and masking policies](guide/policies.md)
+12. [SQL before and after each request](MIDDLEWARE.md)
 
 **Go beyond request and answer**
 
-12. [Live updates: event streams and WebSockets](guide/stream.md)
-13. [Background jobs](guide/queue.md)
-14. [Routes that also run on a schedule](guide/scheduled-routes.md)
-15. [Endpoints that run the SQL they are sent](guide/sql-over-http.md)
-16. [Routes as tools for AI assistants (MCP)](guide/mcp-tools.md)
-17. [Calling other services](curl_httpfs.md)
-18. [Data from Postgres](guide/postgres.md)
-19. [Recipes with other DuckDB extensions](guide/extension-composition.md)
+13. [Live updates: event streams and WebSockets](guide/stream.md)
+14. [Background jobs](guide/queue.md)
+15. [Routes that also run on a schedule](guide/scheduled-routes.md)
+16. [Endpoints that run the SQL they are sent](guide/sql-over-http.md)
+17. [Routes as tools for AI assistants (MCP)](guide/mcp-tools.md)
+18. [Calling other services](curl_httpfs.md)
+19. [Data from Postgres](guide/postgres.md)
+20. [Recipes with other DuckDB extensions](guide/extension-composition.md)
 
 **Run it**
 
-20. [Install](guide/install.md)
-21. [Running a server](guide/running-a-server.md)
-22. [Docker](guide/docker.md)
-23. [HTTPS](guide/https.md)
-24. [Keeping your API after a restart](guide/after-a-restart.md)
-25. [Running the server fast](guide/performance.md)
-26. [Limits on time, size and memory](RESOURCE_LIMITS.md)
-27. [Compression](guide/compression.md)
-28. [Static files](guide/static-files.md)
-29. [Logging the SQL that runs](../QUERY_LOGGING.md)
+21. [Install](guide/install.md)
+22. [Running a server](guide/running-a-server.md)
+23. [SQL when a server starts and stops](guide/hooks.md)
+24. [Docker](guide/docker.md)
+25. [HTTPS](guide/https.md)
+26. [Keeping your API after a restart](guide/after-a-restart.md)
+27. [Cached answers](guide/cache.md)
+28. [Running the server fast](guide/performance.md)
+29. [Limits on time, size and memory](RESOURCE_LIMITS.md)
+30. [Compression](guide/compression.md)
+31. [Static files](guide/static-files.md)
+32. [Logging the SQL that runs](../QUERY_LOGGING.md)
 
 ## Reference
 

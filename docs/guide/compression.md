@@ -22,6 +22,8 @@ leaves responses unchanged. The default is `auto`. Boolean values remain
 accepted for compatibility:
 `true` means `auto` and `false` means `off`.
 
+[Streamed answers](response-formats.md) are compressed piece by piece, so the first rows still arrive at once.
+
 Bodies smaller than 1024 bytes by default, Server-Sent Events
 (`text/event-stream`), and responses that already have `Content-Encoding` are
 never compressed. Images/audio/video that are already compressed are also

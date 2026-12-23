@@ -18,7 +18,10 @@ Each row names the test that proves it. Test names without a folder are in `test
 | One object instead of a list, and a status for "no rows" | [Response formats](guide/response-formats.md) | `quackapi_envelope.test` |
 | Any DuckDB type as a parameter, patterns, repeated values, the rest of a path | [Routes](guide/routes-and-params.md) | `quackapi_param_types.test` |
 | Status, headers and errors decided by the handler; 409 and 422 for broken constraints | [Errors](guide/headers-cookies-redirects.md#errors-from-a-handler) | `quackapi_handler_answers.test` |
-| CSV, NDJSON and Arrow of any size, sent while the query runs | [Response formats](guide/response-formats.md) | `test/python/test_stream_rows.py`, `test/python/test_arrow.py` |
+| JSON, CSV, NDJSON and Arrow of any size, sent while the query runs, compressed on the way | [Response formats](guide/response-formats.md) | `test/python/test_stream_rows.py`, `test/python/test_cache_files_pages.py`, `test/python/test_arrow.py` |
+| Lists answered one page at a time, with a `Link` to the next | [Pages](guide/pagination.md) | `quackapi_paginate.test`, `test/python/test_cache_files_pages.py` |
+| Answers kept in memory until the data changes, `ETag` and 304 | [Cache](guide/cache.md) | `quackapi_response_cache.test`, `test/python/test_cache_files_pages.py` |
+| RFC 9457 problem details, when switched on | [Errors](guide/headers-cookies-redirects.md#errors-as-problemjson) | `quackapi_problem.test` |
 | Many rows in one request as Arrow, from pyarrow, pandas, Polars or JavaScript | [Request bodies](guide/request-bodies.md#arrow-many-rows-at-once) | `quackapi_arrow_body.test`, `test/python/test_arrow.py` |
 | Password hashing | [Auth](guide/auth.md#passwords) | `quackapi_passwords.test` |
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
@@ -45,7 +48,9 @@ Each row names the test that proves it. Test names without a folder are in `test
 | The same app in FastAPI and here, asked the same questions | [FastAPI](fastapi-parity.md) | `test/side_by_side/compare.py` |
 | Routes as tools for AI assistants (MCP) | [Routes as tools](guide/mcp-tools.md) | `quackapi_mcp.test`, `test/python/test_mcp_tools.py` |
 | OAuth sign-in for AI assistants | [Routes as tools](guide/mcp-tools.md#signing-in-with-oauth) | `test/python/test_mcp_sign_in.py` |
-| Static files, CORS | [Static files](guide/static-files.md) | `quackapi_static_precedence.test`, `test/ultra/` |
+| Folders of files under a path, with sign-in, ranges and single-page apps | [Static files](guide/static-files.md) | `quackapi_static.test`, `quackapi_static_precedence.test`, `test/python/test_cache_files_pages.py` |
+| CORS | [Functions](reference/functions.md) | `test/ultra/` |
+| SQL at server start and stop, and a limit on how long a stop takes | [Hooks](guide/hooks.md) | `quackapi_hooks.test`, `test/python/test_cache_files_pages.py` |
 | gzip and zstd | [Compression](guide/compression.md) | `quackapi_compression.test` |
 | Request log, recent requests, request ids | [Running a server](guide/running-a-server.md) | `quackapi_access_log.test`, `quackapi_requests_ring.test` |
 | Routes, sign-in and the rest kept in the database file | [After a restart](guide/after-a-restart.md) | `quackapi_saved.test`, `quackapi_saved_versions.test`, `test/python/test_saved_definitions.py` |
@@ -61,14 +66,10 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Issuing OAuth tokens to AI assistants without an identity provider | Use a provider, or an API key |
 | Sign-in with SAML, or OAuth2 without OpenID Connect (GitHub) | Sign in at a proxy or another service that issues JWTs |
 | HTTPS | Put nginx, Caddy or similar in front |
-| `ETag` and cached answers | Cache at a proxy |
-| A URL prefix for static files | Put the files in a subfolder of `static_dir` |
 | Create, update and delete endpoints made from a table | Write the route yourself, as in the [orders example](../examples/orders/README.md) |
 | GraphQL mutations, nested relations and schema introspection | |
 | Checking an answer against a declared schema | The `SELECT` list decides which fields are sent |
-| Hooks at server start and stop | Run SQL before `quackapi_serve` and after `quackapi_stop` |
-| RFC 9457 "problem details" errors | Errors use FastAPI's shape |
-| Sending a large JSON list or Parquet file piece by piece | Use CSV, NDJSON or Arrow [`WITH (stream := true)`](guide/response-formats.md) |
+| Sending a Parquet file piece by piece | Use JSON, CSV, NDJSON or Arrow [`WITH (stream := true)`](guide/response-formats.md) |
 
 What is planned next, and what was considered and turned down, is decided in the [roadmap](ROADMAP.md). Older design
 notes for some of these are in the [archive](archive/README.md).
