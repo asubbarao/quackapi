@@ -112,8 +112,8 @@ ws.onopen = () => ws.send('hello');
   403 (policy, or a browser `Origin` that is neither this server nor in `cors_origins`),
   422 (a missing or invalid parameter), 503 (too many open sessions).
   A plain HTTP request to a WS path gets 426.
-- Each open SSE or WebSocket session holds one HTTP worker thread. Together they share a limit of at most half of `worker_threads`
-  (at least one) are admitted at a time; the rest stay free for HTTP.
+- Open SSE and WebSocket sessions do not use up the workers that answer requests. Up to `max_streams` (1,000 unless
+  you set it) can be open at once. On Windows each holds a worker, and at most half of `worker_threads` can be open.
 - A failed SELECT closes with 1011 and the error as the reason; going past
   `max_response_bytes` for the whole session closes with 1009.
 - `quackapi_stop` closes open sessions within 100 ms. A client that stops partway

@@ -26,17 +26,29 @@ Every option and setting, with its default, is in the
 
 ## How many requests at once
 
-HTTP concurrency is server-wide: by default up to 32 requests are active at
-once (`worker_threads`). On Linux and macOS a worker is taken per request, so an
-open connection that is not sending anything costs no worker; on Windows each open
-connection holds one. Up to `worker_threads + max_pending_requests` connections
-(32 + 10,000) can be open, or 64 fewer than the process may open files
-(`ulimit -n`) if that is lower. These are configurable server-wide limits,
-not per-route limits; all routes share the same pool. Connections past the limit
-are closed without a guaranteed HTTP error response. This is separate
-from DuckDB's `threads` setting, which controls query execution.
+| Option | Default | What it limits |
+|---|---|---|
+| `worker_threads` | 32 | Requests being answered at the same time |
+| `max_streams` | 1,000 | Open event streams, WebSockets and [streamed answers](response-formats.md#large-csv-and-ndjson-answers-sent-as-they-are-made), which do not count as one of the above |
+| `max_pending_requests` | 10,000 | Other open connections: requests waiting for their turn, and idle ones |
+
+They hold for the whole server, not per route. When slow requests hold up the workers, more threads stand in for
+them, up to 128 workers, so a few heavy reports do not stop everyone else or the health check. If you set
+`worker_threads` yourself, that number is exact. Connections past the limit are closed without an answer.
+
+`quackapi_serve` raises the process's own limit on open files as far as the system lets it. If that still leaves too
+few for all these connections, it accepts fewer, so that DuckDB can always open the files it needs.
+
+On Windows every open connection holds a worker. None of this is DuckDB's `threads` setting, which says how many
+cores one query may use.
 
 For a setting that makes every route faster on Linux, see [running the server fast](performance.md).
+
+## A machine without internet access
+
+At start `quackapi_serve` looks for `curl_httpfs`, a faster client for the calls that your SQL makes to other
+services, and downloads it if it is not installed. Where the download host cannot be reached, that adds seconds to
+every start. Pass `http_client := 'httplib'` there, or anywhere your routes call nobody.
 
 ## Logs
 

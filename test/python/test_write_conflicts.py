@@ -96,8 +96,8 @@ def check(binary, extension, handler_cache):
                 answers = list(pool.map(lambda _: post(port, f"/upsert/{key}"), range(16)))
                 assert {status for status, _ in answers} == {200}, [a for a in answers if a[0] != 200][:3]
 
-            # A plain duplicate is still the handler's own error.
-            assert post(port, "/insert/1")[0] == 500
+            # A plain duplicate is the client's to resolve, and is not tried again.
+            assert post(port, "/insert/1")[0] == 409
 
             # RETURNING on the held update makes DuckDB rewrite the row, as the routes' own updates do. DuckDB does not
             # see a conflict between a rewrite and an in-place update of a table with a primary key.

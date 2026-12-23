@@ -202,6 +202,60 @@ Valid range for `STATUS` is **100–599**. Default is **200**.
 
 ---
 
+A column can set the status per answer. These columns set the answer and are left out of its body:
+
+| Column | Sets |
+|---|---|
+| `location` | the `Location` header |
+| `set_cookie` | a cookie; one per row when there are several |
+| `response_status` | the status, instead of the route's `STATUS` |
+| `response_headers` | more headers, from a `MAP` or `STRUCT` of names and values |
+
+```sql
+CREATE ROUTE put_item PUT '/items/:id' ENVELOPE object AS
+SELECT $id::INTEGER AS id,
+       CASE WHEN $id::INTEGER > 100 THEN 201 ELSE 200 END AS response_status,
+       {'X-Store': 'main'} AS response_headers;
+```
+
+The first row decides, apart from cookies, which add up. A header with a line break in it, or one that the server
+sets itself such as `Content-Length`, is refused.
+
+---
+
+## Errors from a handler
+
+`quackapi_error(status, detail [, headers])` ends the request with that answer, wherever it is reached in the query.
+The status is 400 to 599. `detail` is text or any other value, such as a `STRUCT`, which becomes JSON.
+
+```sql
+CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner VARCHAR NOT NULL, email VARCHAR UNIQUE, balance INTEGER);
+INSERT INTO accounts VALUES (1, 'ann', 'ann@example.com', 50);
+
+CREATE ROUTE withdraw GET '/withdraw/:amount' ENVELOPE object AS
+SELECT CASE WHEN balance >= $amount::INTEGER THEN balance - $amount::INTEGER
+            ELSE quackapi_error(409, 'Only ' || balance || ' left') END AS balance
+FROM accounts WHERE id = 1;
+```
+
+```sh
+curl http://127.0.0.1:8000/withdraw/80
+# {"detail":"Only 50 left"}
+# HTTP 409
+```
+
+It works in middleware too. The change the request was making is rolled back.
+
+A write that breaks a table's own rules answers without any of this:
+
+| The table says | Answer |
+|---|---|
+| `PRIMARY KEY`, `UNIQUE`, `REFERENCES` | **409** |
+| `NOT NULL` | **422** at `["body","<column>"]` |
+| `CHECK` | **422** at `["body"]` |
+
+---
+
 ## Content types via column names
 
 ### JSON (default)
