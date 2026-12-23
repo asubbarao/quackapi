@@ -334,37 +334,6 @@ SELECT count(*) FROM _quackapi.definitions WHERE contains(definition, 'saved-tes
 0
 
 # ---------------------------------------------------------------------------
-# A read-only database: restoring works, and changes stay in memory
-# ---------------------------------------------------------------------------
-load {TEST_DIR}/quackapi_saved.db readonly
-
-statement ok
-FROM quackapi_restore();
-
-query I
-SELECT count(*) FROM quackapi_routes() WHERE name = 'own';
-----
-1
-
-statement ok
-CREATE ROUTE temporary GET '/temporary' AS SELECT 1 AS n;
-
-query I
-SELECT count(*) FROM quackapi_saved() WHERE name = 'temporary';
-----
-0
-
-statement error
-FROM quackapi_save();
-----
-is open read-only
-
-statement error
-FROM quackapi_forget();
-----
-is open read-only
-
-# ---------------------------------------------------------------------------
 # Forgetting
 # ---------------------------------------------------------------------------
 load {TEST_DIR}/quackapi_saved_forget.db

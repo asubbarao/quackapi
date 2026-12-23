@@ -87,6 +87,26 @@ FROM quackapi_save();
                 assert status(port, "/items") == (200, '[{"id":1}]')
                 assert status(port, "/private")[0] == 401
                 assert 'restored auth "site", but its secret is not saved' in errors, errors
+
+        # Read-only: restoring works, a change stays in memory, and writing the file is refused. This is not a
+        # SQLLogic test because CI loads extensions at each open, and one of them creates objects.
+        def read_only(sql):
+            return subprocess.run(
+                [binary, "-unsigned", "-bail", "-readonly", "-list", "-noheader", str(database), "-c"]
+                + [f"LOAD '{extension}'; SELECT count(*) FROM quackapi_restore(); {sql}"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+
+        changed = read_only(
+            "CREATE ROUTE temporary GET '/temporary' AS SELECT 1 AS n; "
+            "SELECT count(*) || ' routes' FROM quackapi_routes(); SELECT count(*) || ' saved' FROM quackapi_saved();"
+        )
+        assert changed.returncode == 0, changed.stderr
+        assert "4 routes" in changed.stdout and "4 saved" in changed.stdout, changed.stdout
+        for call in ("quackapi_save()", "quackapi_forget()"):
+            assert "is open read-only" in read_only(f"FROM {call};").stderr
     print("saved definitions: ok")
 
 
