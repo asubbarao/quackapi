@@ -1,0 +1,247 @@
+#include "quackapi_connection_pool.hpp"
+
+#ifdef QUACKAPI_EVENT_CONNECTIONS
+
+#include <cerrno>
+#include <chrono>
+#include <stdexcept>
+
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#else
+#include <sys/event.h>
+#endif
+
+namespace duckdb {
+
+//! How often idle connections are checked, and the longest a worker sleeps.
+static constexpr int EXPIRY_INTERVAL_MS = 1000;
+
+static int64_t Now() {
+	return std::chrono::steady_clock::now().time_since_epoch().count();
+}
+
+static int64_t Ticks(std::chrono::milliseconds duration) {
+	return std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration).count();
+}
+
+QuackapiConnectionPool::QuackapiConnectionPool(size_t workers, size_t max_pending, size_t max_requests,
+                                               time_t idle_timeout_sec, ServeRequest serve_p)
+    : max_connections(max_pending == 0 ? 0 : workers + max_pending), max_requests(max_requests),
+      idle_timeout(Ticks(std::chrono::seconds(idle_timeout_sec))), serve(std::move(serve_p)) {
+	bool ready;
+#ifdef __linux__
+	poller = epoll_create1(EPOLL_CLOEXEC);
+	wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	epoll_event event {};
+	event.events = EPOLLIN;
+	event.data.ptr = nullptr;
+	ready = poller >= 0 && wake_fd >= 0 && epoll_ctl(poller, EPOLL_CTL_ADD, wake_fd, &event) == 0;
+#else
+	poller = kqueue();
+	struct kevent event;
+	EV_SET(&event, 0, EVFILT_USER, EV_ADD, 0, 0, nullptr);
+	ready = poller >= 0 && kevent(poller, &event, 1, nullptr, 0, nullptr) == 0;
+#endif
+	try {
+		if (!ready) {
+			throw std::runtime_error("quackapi: cannot create the HTTP connection poller");
+		}
+		threads.reserve(workers);
+		for (size_t i = 0; i < workers; i++) {
+			threads.emplace_back([this]() { Work(); });
+		}
+	} catch (...) {
+		shutdown();
+		throw;
+	}
+}
+
+QuackapiConnectionPool::~QuackapiConnectionPool() {
+	shutdown();
+}
+
+bool QuackapiConnectionPool::enqueue(std::function<void()> fn) {
+	fn();
+	return true;
+}
+
+bool QuackapiConnectionPool::Add(std::unique_ptr<QuackapiConnection> connection) {
+	auto &ref = *connection;
+	bool full;
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		full = max_connections > 0 && connections.size() >= max_connections;
+		if (!full) {
+			connections.emplace(&ref, std::move(connection));
+		}
+	}
+	if (full) {
+		quackapi_httplib::detail::shutdown_socket(ref.sock);
+		quackapi_httplib::detail::close_socket(ref.sock);
+		return false;
+	}
+	if (!Arm(ref, true)) {
+		Close(ref);
+		return false;
+	}
+	return true;
+}
+
+bool QuackapiConnectionPool::Arm(QuackapiConnection &connection, bool first) {
+	const auto sock = connection.sock;
+	connection.stream.set_readable_hint();
+	connection.idle_since.store(Now(), std::memory_order_release);
+#ifdef __linux__
+	epoll_event event {};
+	event.events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT;
+	event.data.ptr = &connection;
+	return epoll_ctl(poller, first ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, sock, &event) == 0;
+#else
+	(void)first;
+	struct kevent event;
+	EV_SET(&event, sock, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, &connection);
+	return kevent(poller, &event, 1, nullptr, 0, nullptr) == 0;
+#endif
+}
+
+int QuackapiConnectionPool::Wait(QuackapiConnection **ready, int capacity, int timeout_ms) {
+	int count = 0;
+#ifdef __linux__
+	epoll_event events[2] {};
+	const int received = epoll_wait(poller, events, capacity, timeout_ms);
+	for (int i = 0; i < received; i++) {
+		if (events[i].data.ptr) {
+			ready[count++] = static_cast<QuackapiConnection *>(events[i].data.ptr);
+		}
+	}
+#else
+	struct kevent events[2];
+	timespec timeout {timeout_ms / 1000, (timeout_ms % 1000) * 1000000L};
+	const int received = kevent(poller, nullptr, 0, events, capacity, &timeout);
+	for (int i = 0; i < received; i++) {
+		if (events[i].udata) {
+			ready[count++] = static_cast<QuackapiConnection *>(events[i].udata);
+		}
+	}
+#endif
+	return count;
+}
+
+void QuackapiConnectionPool::Work() {
+	QuackapiConnection *ready[2];
+	while (!stopping.load(std::memory_order_acquire)) {
+		// One at a time: a second connection would wait behind this one's query.
+		if (Wait(ready, 1, EXPIRY_INTERVAL_MS) > 0) {
+			Serve(*ready[0]);
+			// With more ready requests than cores, a worker that kept taking new ones would
+			// hold its core while others, preempted halfway through a query, wait for it.
+			std::this_thread::yield();
+		}
+		ExpireIdle();
+	}
+	// Requests that arrived before the stop still get an answer, with Connection: close.
+	// Room for two, because the wake-up event stays ready next to them.
+	for (int count; (count = Wait(ready, 2, 0)) > 0;) {
+		for (int i = 0; i < count; i++) {
+			Serve(*ready[i]);
+		}
+	}
+}
+
+void QuackapiConnectionPool::Serve(QuackapiConnection &connection) {
+	if (connection.idle_since.exchange(QuackapiConnection::ACTIVE, std::memory_order_acq_rel) ==
+	    QuackapiConnection::EXPIRED) {
+		Close(connection);
+		return;
+	}
+	size_t buffered;
+	do {
+		const bool last = ++connection.requests_served >= max_requests || stopping.load(std::memory_order_acquire);
+		bool keep = false;
+		try {
+			keep = serve(connection, last);
+		} catch (...) {
+			// One broken request must not take the worker, and with it the process, down.
+		}
+		if (!keep || last) {
+			Close(connection);
+			return;
+		}
+		// A pipelining client's next request may already be in the stream's buffer,
+		// where the poller cannot see it.
+		connection.stream.buffered_data(buffered);
+	} while (buffered > 0);
+	if (!Arm(connection, false)) {
+		Close(connection);
+	}
+}
+
+void QuackapiConnectionPool::Close(QuackapiConnection &connection) {
+	std::unique_ptr<QuackapiConnection> owned;
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		auto entry = connections.find(&connection);
+		owned = std::move(entry->second);
+		connections.erase(entry);
+	}
+	quackapi_httplib::detail::shutdown_socket(owned->sock);
+	quackapi_httplib::detail::close_socket(owned->sock);
+}
+
+void QuackapiConnectionPool::ExpireIdle() {
+	const auto now = Now();
+	auto due = next_expiry.load(std::memory_order_relaxed);
+	if (now < due || !next_expiry.compare_exchange_strong(
+	                     due, now + Ticks(std::chrono::milliseconds(EXPIRY_INTERVAL_MS)), std::memory_order_relaxed)) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(mutex);
+	for (auto &entry : connections) {
+		auto &connection = *entry.second;
+		auto since = connection.idle_since.load(std::memory_order_acquire);
+		// Shutting the socket down makes it readable, so a worker claims it and closes it.
+		// Closing it here could free a connection another worker was just handed.
+		if (since >= 0 && now - since > idle_timeout &&
+		    connection.idle_since.compare_exchange_strong(since, QuackapiConnection::EXPIRED,
+		                                                  std::memory_order_acq_rel)) {
+			quackapi_httplib::detail::shutdown_socket(connection.sock);
+		}
+	}
+}
+
+void QuackapiConnectionPool::shutdown() {
+	stopping.store(true, std::memory_order_release);
+#ifdef __linux__
+	if (wake_fd >= 0) {
+		// Stays readable: every sleeping worker wakes.
+		const uint64_t one = 1;
+		ssize_t written = write(wake_fd, &one, sizeof(one));
+		(void)written;
+	}
+#else
+	if (poller >= 0) {
+		struct kevent event;
+		EV_SET(&event, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+		kevent(poller, &event, 1, nullptr, 0, nullptr);
+	}
+#endif
+	for (auto &thread : threads) {
+		thread.join();
+	}
+	threads.clear();
+	while (!connections.empty()) {
+		Close(*connections.begin()->first);
+	}
+	for (auto fd : {&wake_fd, &poller}) {
+		if (*fd >= 0) {
+			close(*fd);
+			*fd = -1;
+		}
+	}
+}
+
+} // namespace duckdb
+#endif

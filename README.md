@@ -392,11 +392,12 @@ negotiates client q-values with zstd winning ties, skips bodies below 1024 bytes
 and adds `Vary: Accept-Encoding` to responses eligible for compression.
 
 HTTP concurrency is server-wide: by default up to 32 requests are active at
-once (`worker_threads`), and up to 256 accepted connections can wait for a
-worker (`max_pending_requests`). These are configurable server-wide limits,
-not per-route limits; all routes share the same pool. Requests
-that arrive after the pending queue fills are closed at the connection
-admission layer, without a guaranteed HTTP error response. This is separate
+once (`worker_threads`). On Linux and macOS a worker is taken per request, so an
+open connection that is not sending anything costs no worker; on Windows each open
+connection holds one. Up to `worker_threads + max_pending_requests` connections
+(32 + 256) can be open. These are configurable server-wide limits,
+not per-route limits; all routes share the same pool. Connections past the limit
+are closed without a guaranteed HTTP error response. This is separate
 from DuckDB's `threads` setting, which controls query execution.
 
 Access-log headers are opt-in through the `log_headers` allowlist (empty by
