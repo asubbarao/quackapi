@@ -1,0 +1,273 @@
+# name: test/sql/quackapi_sign_in.test
+# description: CREATE AUTH ... AS BASIC, REQUIRE ... OPTIONAL, API keys in the address or a cookie, TOKEN_URL
+# group: [sql]
+
+require quackapi
+
+require json
+
+# ---------------------------------------------------------------------------
+# BASIC: user name and password in every request
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE users (name VARCHAR, password_hash VARCHAR, role VARCHAR);
+
+statement ok
+INSERT INTO users VALUES ('ada', quackapi_hash_password('love:lace'), 'admin'), ('bob', NULL, 'guest'),
+  ('eve', 'plain text', 'guest'), ('twin', 'a', 'a'), ('twin', 'b', 'b');
+
+statement ok
+CREATE AUTH staff AS BASIC (SELECT password_hash, role FROM users WHERE name = $username);
+
+statement ok
+CREATE ROUTE me GET '/me' REQUIRE staff AS SELECT $claims_sub AS name, $claims_role AS role;
+
+query III
+SELECT status, headers['WWW-Authenticate'], decode(body) FROM quackapi_request('GET', '/me');
+----
+401	Basic realm="staff", charset="UTF-8"	{"detail":"Not authenticated"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/me',
+  headers := MAP {'Authorization': 'Basic ' || base64('ada:love:lace'::BLOB)});
+----
+200	[{"name":"ada","role":"admin"}]
+
+# A second request answers from the remembered password, until the hash changes.
+query I
+SELECT status FROM quackapi_request('GET', '/me',
+  headers := MAP {'Authorization': 'basic ' || base64('ada:love:lace'::BLOB)});
+----
+200
+
+statement ok
+UPDATE users SET password_hash = quackapi_hash_password('new') WHERE name = 'ada';
+
+foreach credential ada:love:lace ada:wrong ada: bob: bob:x nobody:x :x
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/me',
+  headers := MAP {'Authorization': 'Basic ' || base64('{credential}'::BLOB)});
+----
+401	{"detail":"Invalid authentication credentials"}
+
+endloop
+
+foreach header Basic Basic_!!! Basic_YWRh Bearer_x
+
+query I
+SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'Authorization': replace('{header}', '_', ' ')});
+----
+401
+
+endloop
+
+# What is wrong with the table is for the operator, not for the client.
+foreach user eve twin
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/me',
+  headers := MAP {'Authorization': 'Basic ' || base64('{user}:x'::BLOB)});
+----
+503	{"detail":"Authentication is temporarily unavailable"}
+
+endloop
+
+query II
+SELECT v.ok, v.reason LIKE '%quackapi_hash_password%' FROM (SELECT quackapi_verify_auth('staff', 'eve:x') AS v);
+----
+false	true
+
+query II
+SELECT v.claims_json->>'sub', v.claims_json->>'role' FROM (SELECT quackapi_verify_auth('staff', 'ada:new') AS v);
+----
+ada	admin
+
+statement error
+CREATE AUTH broken AS BASIC (SELECT nothing FROM users WHERE name = $username);
+----
+Invalid query for auth "broken"
+
+statement error
+CREATE AUTH broken AS BASIC (SELECT password_hash FROM users);
+----
+$username as its only parameter
+
+statement error
+CREATE AUTH broken AS BASIC (DELETE FROM users WHERE name = $username);
+----
+BASIC expects one SELECT
+
+statement error
+CREATE AUTH broken AS BASIC;
+----
+BASIC requires
+
+statement error
+CREATE AUTH broken AS BASIC ();
+----
+BASIC requires
+
+# A page on another site can make a browser send the password it remembers; a program names no origin.
+statement ok
+CREATE ROUTE change POST '/change' REQUIRE staff AS SELECT 1 AS n;
+
+query I
+SELECT status FROM quackapi_request('POST', '/change', headers := MAP {'Authorization': 'Basic ' || base64('ada:new'::BLOB)});
+----
+200
+
+query I
+SELECT status FROM quackapi_request('POST', '/change',
+  headers := MAP {'Authorization': 'Basic ' || base64('ada:new'::BLOB), 'Origin': 'https://evil.example'});
+----
+403
+
+# ---------------------------------------------------------------------------
+# API keys in the address or a cookie
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE AUTH link AS API_KEY (QUERY 'pass', COOKIE 'pass_cookie');
+
+statement ok
+SELECT * FROM quackapi_add_api_key('link', 'k1', 'partner');
+
+statement ok
+CREATE ROUTE feed GET '/feed' REQUIRE link WITH (extra := 'forbid') AS SELECT $claims_sub AS who;
+
+statement ok
+CREATE ROUTE post_feed POST '/feed' REQUIRE link AS SELECT $claims_sub AS who;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/feed?pass=k1');
+----
+200	[{"who":"partner"}]
+
+query I
+SELECT status FROM quackapi_request('GET', '/feed?pass=k2');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('GET', '/feed');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('GET', '/feed', headers := MAP {'Cookie': 'pass_cookie=k1'});
+----
+200
+
+query I
+SELECT status FROM quackapi_request('POST', '/feed', headers := MAP {'Cookie': 'pass_cookie=k1'});
+----
+403
+
+# Only the places that were named.
+query I
+SELECT status FROM quackapi_request('GET', '/feed', headers := MAP {'X-API-Key': 'k1'});
+----
+401
+
+statement error
+CREATE AUTH broken AS API_KEY (COOKIE 'a b');
+----
+valid cookie name
+
+statement error
+CREATE AUTH broken AS API_KEY (BODY 'x');
+----
+API_KEY options: HEADER, QUERY, COOKIE
+
+# ---------------------------------------------------------------------------
+# REQUIRE ... OPTIONAL
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE AUTH login AS JWT (SECRET 'a-secret-of-some-length', COOKIE 'session', TOKEN_URL '/token');
+
+statement ok
+CREATE ROUTE home GET '/home' REQUIRE login OPTIONAL AS SELECT coalesce($claims_sub, 'guest') AS who;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/home');
+----
+200	[{"who":"guest"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/home',
+  headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('login', '{"sub":"ada"}', 60)});
+----
+200	[{"who":"ada"}]
+
+query I
+SELECT status FROM quackapi_request('GET', '/home', headers := MAP {'Authorization': 'Bearer nonsense'});
+----
+401
+
+# A browser keeps sending an old cookie, so it only counts as not signed in.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/home', headers := MAP {'Cookie': 'session=old'});
+----
+200	[{"who":"guest"}]
+
+query II
+SELECT name, auth_optional FROM quackapi_routes() WHERE require_auth = 'login';
+----
+home	true
+
+statement ok
+CREATE STREAM news GET '/news' REQUIRE login OPTIONAL AS SELECT $claims_sub AS who;
+
+query I
+SELECT auth_optional FROM quackapi_streams();
+----
+true
+
+# A row policy still refuses who did not sign in.
+statement ok
+CREATE TABLE notes (owner VARCHAR, body VARCHAR);
+
+statement ok
+CREATE ROW ACCESS POLICY own_notes AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE notes ADD ROW ACCESS POLICY own_notes ON (owner);
+
+statement ok
+CREATE ROUTE notes GET '/notes' REQUIRE login OPTIONAL AS SELECT body FROM notes;
+
+query I
+SELECT status FROM quackapi_request('GET', '/notes');
+----
+403
+
+query I
+SELECT status FROM quackapi_request('GET', '/notes',
+  headers := MAP {'Authorization': 'Bearer ' || quackapi_sign_token('login', '{"sub":"ada"}', 60)});
+----
+200
+
+# ---------------------------------------------------------------------------
+# What /docs is told
+# ---------------------------------------------------------------------------
+
+query III
+SELECT s->'$.staff', s->'$.link', s->'$.login'
+FROM (SELECT decode(body)->'$.components.securitySchemes' AS s FROM quackapi_request('GET', '/openapi.json'));
+----
+{"type":"http","scheme":"basic"}	{"type":"apiKey","in":"query","name":"pass"}	{"type":"oauth2","flows":{"password":{"tokenUrl":"/token","scopes":{}}}}
+
+query I
+SELECT decode(body)->'$.paths./home.get.security' FROM quackapi_request('GET', '/openapi.json');
+----
+[{"login":[]},{}]
+
+query IIIII
+SELECT name, header, query_param, cookie, token_url FROM quackapi_auths() ORDER BY name;
+----
+link	NULL	pass	pass_cookie	NULL
+login	Authorization	NULL	session	/token
+staff	Authorization	NULL	NULL	NULL

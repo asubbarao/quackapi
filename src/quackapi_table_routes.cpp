@@ -2,11 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
-#include "duckdb/catalog/catalog.hpp"
-#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
-#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
-#include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_config.hpp"
@@ -15,19 +12,17 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/prepared_statement.hpp"
-#include "duckdb/parser/constraints/foreign_key_constraint.hpp"
-#include "duckdb/parser/constraints/not_null_constraint.hpp"
-#include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
-#include "duckdb/storage/table_storage_info.hpp"
 #include "yyjson.hpp"
 
+#include "quackapi_clause.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_table_shape.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
@@ -39,176 +34,16 @@ using namespace duckdb_yyjson; // NOLINT
 
 namespace {
 
-constexpr idx_t MAX_IN_VALUES = 100;
-constexpr idx_t MAX_LISTED_ENUM_VALUES = 20;
 constexpr const char *POLICY_DENIED = "A row access or masking policy denies this write";
-
-struct TableColumn {
-	string name;
-	LogicalType type;
-	bool generated = false;
-	bool not_null = false;
-	bool has_default = false;
-};
-
-struct TableShape {
-	bool is_view = false;
-	bool key_is_unique = false;
-	//! A foreign key in another table refers to this one.
-	bool is_referenced = false;
-	vector<TableColumn> columns;
-
-	const TableColumn *Find(const string &name) const {
-		for (auto &column : columns) {
-			if (column.name == name) {
-				return &column;
-			}
-		}
-		return nullptr;
-	}
-	//! Column names are case-insensitive in SQL, and KEY is written in SQL.
-	const TableColumn *FindKey(const string &key) const {
-		for (auto &column : columns) {
-			if (StringUtil::CIEquals(column.name, key)) {
-				return &column;
-			}
-		}
-		return nullptr;
-	}
-};
-
-string QuoteName(const string &name) {
-	return "\"" + StringUtil::Replace(name, "\"", "\"\"") + "\"";
-}
-
-//! Must run inside a transaction.
-TableShape ReadTable(ClientContext &context, const string &table_name, const string &key) {
-	auto entry =
-	    Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table_name))),
-	                      OnEntryNotFound::THROW_EXCEPTION);
-	TableShape shape;
-	if (entry->type == CatalogType::VIEW_ENTRY) {
-		auto &view = entry->Cast<ViewCatalogEntry>();
-		view.BindView(context);
-		auto info = view.GetColumnInfo();
-		shape.is_view = true;
-		for (idx_t i = 0; info && i < info->names.size(); i++) {
-			TableColumn column;
-			column.name = info->names[i].GetIdentifierName();
-			column.type = info->types[i];
-			shape.columns.push_back(std::move(column));
-		}
-		return shape;
-	}
-	auto &table = entry->Cast<TableCatalogEntry>();
-	for (auto &definition : table.GetColumns().Logical()) {
-		TableColumn column;
-		column.name = definition.Name().GetIdentifierName();
-		column.type = definition.Type();
-		column.generated = definition.Generated();
-		column.has_default = !column.generated && definition.HasDefaultValue();
-		shape.columns.push_back(std::move(column));
-	}
-	for (auto &constraint : table.GetConstraints()) {
-		if (constraint->type == ConstraintType::NOT_NULL) {
-			shape.columns[constraint->Cast<NotNullConstraint>().index.index].not_null = true;
-		} else if (constraint->type == ConstraintType::UNIQUE) {
-			auto &unique = constraint->Cast<UniqueConstraint>();
-			auto indexes = unique.GetLogicalIndexes(table.GetColumns());
-			for (auto &index : indexes) {
-				auto &column = shape.columns[index.index];
-				column.not_null = column.not_null || unique.IsPrimaryKey();
-				if (indexes.size() == 1 && StringUtil::CIEquals(column.name, key)) {
-					shape.key_is_unique = true;
-				}
-			}
-		} else if (constraint->type == ConstraintType::FOREIGN_KEY) {
-			shape.is_referenced =
-			    shape.is_referenced || constraint->Cast<ForeignKeyConstraint>().info.IsDeleteConstraint();
-		}
-	}
-	if (!shape.key_is_unique && table.IsDuckTable() && table.ColumnExists(Identifier(key))) {
-		auto physical = table.GetColumn(Identifier(key)).Physical().index;
-		for (auto &index : table.GetStorageInfo(context).index_info) {
-			shape.key_is_unique = shape.key_is_unique || (index.is_unique && index.column_set.size() == 1 &&
-			                                              index.column_set.count(physical) > 0);
-		}
-	}
-	return shape;
-}
-
-bool IsJsonShaped(const LogicalType &type) {
-	return type.IsNested() || type.IsJSONType() || type.id() == LogicalTypeId::VARIANT;
-}
-
-bool IsText(const LogicalType &type) {
-	return type.id() == LogicalTypeId::VARCHAR && !type.IsJSONType();
-}
-
-bool HasOrder(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::DATE:
-	case LogicalTypeId::TIME:
-	case LogicalTypeId::TIME_TZ:
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_TZ:
-	case LogicalTypeId::TIMESTAMP_SEC:
-	case LogicalTypeId::TIMESTAMP_MS:
-	case LogicalTypeId::TIMESTAMP_NS:
-	case LogicalTypeId::UUID:
-		return true;
-	default:
-		return type.IsNumeric() || IsText(type);
-	}
-}
-
-//! Columns that can be compared with a value from the query string, and sorted by.
-bool IsComparable(const LogicalType &type) {
-	return HasOrder(type) || type.id() == LogicalTypeId::BOOLEAN || type.id() == LogicalTypeId::ENUM;
-}
-
-enum class FilterOperator : uint8_t { EQ, NE, GT, GTE, LT, LTE, IN, CONTAINS, STARTSWITH, ISNULL };
-
-struct FilterName {
-	FilterOperator op;
-	const char *suffix;
-	const char *description;
-};
-
-const FilterName FILTERS[] = {{FilterOperator::EQ, "eq", "equal to"},
-                              {FilterOperator::NE, "ne", "different from; NULL counts as different"},
-                              {FilterOperator::GT, "gt", "greater than"},
-                              {FilterOperator::GTE, "gte", "greater than or equal to"},
-                              {FilterOperator::LT, "lt", "less than"},
-                              {FilterOperator::LTE, "lte", "less than or equal to"},
-                              {FilterOperator::IN, "in", "equal to one of these comma-separated values (at most 100)"},
-                              {FilterOperator::CONTAINS, "contains", "containing this text; case-sensitive"},
-                              {FilterOperator::STARTSWITH, "startswith", "starting with this text; case-sensitive"},
-                              {FilterOperator::ISNULL, "isnull", "NULL (true) or not NULL (false)"}};
-
-bool AllowsFilter(const LogicalType &type, FilterOperator op) {
-	switch (op) {
-	case FilterOperator::ISNULL:
-		return true;
-	case FilterOperator::EQ:
-	case FilterOperator::NE:
-	case FilterOperator::IN:
-		return IsComparable(type);
-	case FilterOperator::CONTAINS:
-	case FilterOperator::STARTSWITH:
-		return IsText(type);
-	default:
-		return HasOrder(type);
-	}
-}
 
 bool IsPagingName(const string &name) {
 	return name == "limit" || name == "offset" || name == "sort" || name == "after";
 }
 
 //! `column` or `column__operator`. A column whose own name reads like a filter wins.
-const TableColumn *ParseFilter(const TableShape &shape, const string &name, FilterOperator &op) {
-	op = FilterOperator::EQ;
+const QuackapiTableColumn *ParseFilter(const QuackapiTableShape &shape, const string &name,
+                                       QuackapiFilterOperator &op) {
+	op = QuackapiFilterOperator::EQ;
 	auto column = shape.Find(name);
 	if (!column) {
 		auto split = name.rfind("__");
@@ -218,7 +53,7 @@ const TableColumn *ParseFilter(const TableShape &shape, const string &name, Filt
 		column = shape.Find(name.substr(0, split));
 		auto suffix = name.substr(split + 2);
 		bool known = false;
-		for (auto &filter : FILTERS) {
+		for (auto &filter : QuackapiFilters()) {
 			if (suffix == filter.suffix) {
 				op = filter.op;
 				known = true;
@@ -228,7 +63,7 @@ const TableColumn *ParseFilter(const TableShape &shape, const string &name, Filt
 			return nullptr;
 		}
 	}
-	return column && AllowsFilter(column->type, op) ? column : nullptr;
+	return column && QuackapiAllowsFilter(column->type, op) ? column : nullptr;
 }
 
 string Location(const char *place, const string &name) {
@@ -239,189 +74,38 @@ string Detail(const string &message) {
 	return "{\"detail\":\"" + QuackapiJsonEscape(message) + "\"}";
 }
 
-//! DuckDB rounds 1.5 to 2 when it casts text to an integer.
-bool IsIntegerText(const string &text) {
-	idx_t start = !text.empty() && text[0] == '-' ? 1 : 0;
-	return text.size() > start && std::all_of(text.begin() + static_cast<int64_t>(start), text.end(),
-	                                          [](char c) { return StringUtil::CharacterIsDigit(c); });
-}
-
-string EnumMessage(const LogicalType &type) {
-	auto count = EnumType::GetSize(type);
-	if (count == 0 || count > MAX_LISTED_ENUM_VALUES) {
-		return "Input should be one of the values of the column's ENUM type";
-	}
-	string message = "Input should be ";
-	for (idx_t i = 0; i < count; i++) {
-		if (i > 0) {
-			message += i + 1 == count ? " or " : ", ";
-		}
-		message += "'" + EnumType::GetString(type, i).GetString() + "'";
-	}
-	return message;
-}
-
-//! The problem with a value for this column, or an empty `message`.
-struct ValueProblem {
-	string message;
-	string type;
-};
-
-ValueProblem TypeProblem(const LogicalType &type) {
-	if (type.id() == LogicalTypeId::ENUM) {
-		return {EnumMessage(type), "enum"};
-	}
-	string name = type.WithAlias("").ToString();
-	if (type.IsIntegral()) {
-		name = "integer";
-	} else if (IsText(type)) {
-		name = "string";
-	} else if (type.id() == LogicalTypeId::BOOLEAN) {
-		name = "boolean";
-	} else if (type.IsJSONType()) {
-		name = "JSON";
-	}
-	return {"Input should be a valid " + name, "type_error"};
-}
-
-//! `text` is what a cast to the type reads. With `is_json`, it is cast to JSON first.
-ValueProblem CheckValue(ClientContext &context, const LogicalType &type, const string &text, bool is_json = false) {
-	if (!Value::StringIsValid(text)) {
-		return {"Input should be valid UTF-8 text", "type_error"};
-	}
-	bool valid;
-	if (is_json) {
-		auto json = Value(text).TryCastAs(context, LogicalType::JSON());
-		valid = json.has_value();
-		if (valid) {
-			try {
-				QuackapiCastJson(context, *json, type, true);
-			} catch (std::exception &) {
-				valid = false;
-			}
-		}
-	} else {
-		valid = (!type.IsIntegral() || IsIntegerText(text)) && Value(text).TryCastAs(context, type, nullptr, true);
-	}
-	return valid ? ValueProblem() : TypeProblem(type);
-}
-
-//! Collects the SQL's parameters. Every one is bound as text, and the SQL says what it is cast to.
-class Parameters {
-public:
-	Parameters(QuackapiTablePlan &plan_p, const string &key_p) : plan(plan_p), key(key_p) {
-	}
-
-	string Add(const string &text) {
-		string name;
-		do {
-			name = "value_" + std::to_string(++count);
-		} while (StringUtil::CIEquals(name, key));
+//! Declared as VARCHAR, so that text which happens to look like a number is left alone.
+void AddParameters(QuackapiTablePlan &plan, const QuackapiTableParameters &parameters) {
+	for (auto &value : parameters.Values()) {
 		QuackapiParamSpec spec;
-		spec.name = name;
-		// Declared, so that text which happens to look like a number is left alone.
+		spec.name = value.first;
 		spec.type_name = "VARCHAR";
 		plan.params.push_back(std::move(spec));
-		plan.values.emplace_back(name, text);
-		return "$" + name;
+		plan.values.push_back(value);
 	}
-
-	//! For comparing with a column of this type.
-	string AddTyped(const LogicalType &type, const string &text) {
-		auto parameter = Add(text);
-		if (IsText(type) || type.id() == LogicalTypeId::ENUM) {
-			return parameter;
-		}
-		return "CAST(" + parameter + " AS " + type.WithAlias("").ToString() + ")";
-	}
-
-	//! For storing in a column of this type; the write itself casts to it.
-	string AddStored(const LogicalType &type, const string &text, bool is_json) {
-		auto parameter = Add(text);
-		if (!is_json) {
-			return parameter;
-		}
-		auto json = "CAST(" + parameter + " AS JSON)";
-		return type.id() == LogicalTypeId::VARIANT ? "CAST(" + json + " AS VARIANT)" : json;
-	}
-
-private:
-	QuackapiTablePlan &plan;
-	const string &key;
-	idx_t count = 0;
-};
+}
 
 string KeyCondition(const QuackapiTableApi &api) {
-	return QuoteName(api.key) + " = $" + api.key;
+	auto &parameter = api.key_parameter.empty() ? api.key : api.key_parameter;
+	const bool plain = std::all_of(parameter.begin(), parameter.end(),
+	                               [](char c) { return StringUtil::CharacterIsAlphaNumeric(c) || c == '_'; }) &&
+	                   !StringUtil::CharacterIsDigit(parameter[0]);
+	return QuackapiQuoteIdentifier(api.key) + " = $" + (plain ? parameter : QuackapiQuoteIdentifier(parameter));
 }
 
 string SelectByKey(const QuackapiTableApi &api) {
-	return "SELECT * FROM " + QuoteName(api.table) + " WHERE " + KeyCondition(api);
+	return "SELECT * FROM " + QuackapiQuoteIdentifier(api.table) + " WHERE " + KeyCondition(api);
 }
 
-string FilterSql(const TableColumn &column, FilterOperator op, const string &text, Parameters &parameters) {
-	auto name = QuoteName(column.name);
-	switch (op) {
-	case FilterOperator::EQ:
-		return name + " = " + parameters.AddTyped(column.type, text);
-	case FilterOperator::NE:
-		return name + " IS DISTINCT FROM " + parameters.AddTyped(column.type, text);
-	case FilterOperator::GT:
-		return name + " > " + parameters.AddTyped(column.type, text);
-	case FilterOperator::GTE:
-		return name + " >= " + parameters.AddTyped(column.type, text);
-	case FilterOperator::LT:
-		return name + " < " + parameters.AddTyped(column.type, text);
-	case FilterOperator::LTE:
-		return name + " <= " + parameters.AddTyped(column.type, text);
-	case FilterOperator::CONTAINS:
-		return "contains(" + name + ", " + parameters.Add(text) + ")";
-	case FilterOperator::STARTSWITH:
-		return "starts_with(" + name + ", " + parameters.Add(text) + ")";
-	case FilterOperator::IN: {
-		string list;
-		for (auto &value : StringUtil::Split(text, ',')) {
-			list += (list.empty() ? "" : ", ") + parameters.AddTyped(column.type, value);
-		}
-		return name + " IN (" + list + ")";
-	}
-	default:
-		return name + (text == "true" ? " IS NULL" : " IS NOT NULL");
-	}
-}
-
-ValueProblem CheckFilter(ClientContext &context, const TableColumn &column, FilterOperator op, const string &text) {
-	if (op == FilterOperator::ISNULL) {
-		return text == "true" || text == "false" ? ValueProblem() : TypeProblem(LogicalType::BOOLEAN);
-	}
-	if (op != FilterOperator::IN) {
-		return CheckValue(context, column.type, text);
-	}
-	auto values = StringUtil::Split(text, ',');
-	if (values.empty()) {
-		return TypeProblem(column.type);
-	}
-	if (values.size() > MAX_IN_VALUES) {
-		return {"List should have at most " + std::to_string(MAX_IN_VALUES) + " items", "too_long"};
-	}
-	for (auto &value : values) {
-		auto problem = CheckValue(context, column.type, value);
-		if (!problem.message.empty()) {
-			return problem;
-		}
-	}
-	return {};
-}
-
-void PlanList(ClientContext &context, const QuackapiTableApi &api, const TableShape &shape,
+void PlanList(ClientContext &context, const QuackapiTableApi &api, const QuackapiTableShape &shape,
               const QuackapiTableRequest &request, QuackapiTablePlan &plan, vector<QuackapiValidationIssue> &issues) {
-	Parameters parameters(plan, api.key);
+	QuackapiTableParameters parameters(api.key);
 	auto key = shape.FindKey(api.key);
 	vector<string> conditions;
 	vector<string> order;
 	bool sorted_by_key = false;
 	bool key_descending = false;
-	auto add_issue = [&](const string &name, const ValueProblem &problem) {
+	auto add_issue = [&](const string &name, const QuackapiValueProblem &problem) {
 		issues.push_back({Location("query", name), problem.message, problem.type});
 	};
 
@@ -433,7 +117,7 @@ void PlanList(ClientContext &context, const QuackapiTableApi &api, const TableSh
 			const bool descending = item[0] == '-';
 			auto name = descending ? item.substr(1) : item;
 			auto column = shape.Find(name);
-			if (!column || !IsComparable(column->type)) {
+			if (!column || !QuackapiIsComparable(column->type)) {
 				add_issue("sort", {"Cannot sort by \"" + name + "\"", "value_error"});
 				continue;
 			}
@@ -441,19 +125,19 @@ void PlanList(ClientContext &context, const QuackapiTableApi &api, const TableSh
 				sorted_by_key = true;
 				key_descending = descending;
 			}
-			order.push_back(QuoteName(name) + (descending ? " DESC" : ""));
+			order.push_back(QuackapiQuoteIdentifier(name) + (descending ? " DESC" : ""));
 		}
 	}
 	const bool key_order = order.empty() || (order.size() == 1 && sorted_by_key);
 	if (!sorted_by_key) {
-		order.push_back(QuoteName(api.key));
+		order.push_back(QuackapiQuoteIdentifier(api.key));
 	}
 
 	for (auto &entry : request.query) {
 		auto &name = entry.first;
 		auto &text = entry.second;
-		if (name == "after" && key && HasOrder(key->type)) {
-			auto problem = CheckValue(context, key->type, text);
+		if (name == "after" && key && QuackapiHasOrder(key->type)) {
+			auto problem = QuackapiCheckValue(context, key->type, text);
 			if (!key_order) {
 				problem = {"after pages by the key; sort by the key alone, or page with offset", "value_error"};
 			}
@@ -461,27 +145,29 @@ void PlanList(ClientContext &context, const QuackapiTableApi &api, const TableSh
 				add_issue(name, problem);
 				continue;
 			}
-			conditions.push_back(QuoteName(api.key) + (key_descending ? " < " : " > ") +
+			conditions.push_back(QuackapiQuoteIdentifier(api.key) + (key_descending ? " < " : " > ") +
 			                     parameters.AddTyped(key->type, text));
 			continue;
 		}
 		if (IsPagingName(name) && name != "after") {
 			continue;
 		}
-		FilterOperator op;
+		QuackapiFilterOperator op;
 		auto column = name == "after" ? nullptr : ParseFilter(shape, name, op);
 		if (!column) {
 			add_issue(name, {"Unknown query parameter", "extra_forbidden"});
 			continue;
 		}
-		auto problem = CheckFilter(context, *column, op, text);
+		auto values = op == QuackapiFilterOperator::IN ? StringUtil::Split(text, ',') : vector<string> {text};
+		auto problem = QuackapiCheckFilter(context, *column, op, values);
 		if (!problem.message.empty()) {
 			add_issue(name, problem);
 			continue;
 		}
-		conditions.push_back(FilterSql(*column, op, text, parameters));
+		conditions.push_back(QuackapiFilterSql(*column, op, values, parameters));
 	}
-	plan.sql = "SELECT * FROM " + QuoteName(api.table) +
+	AddParameters(plan, parameters);
+	plan.sql = "SELECT * FROM " + QuackapiQuoteIdentifier(api.table) +
 	           (conditions.empty() ? string() : " WHERE " + StringUtil::Join(conditions, " AND ")) + " ORDER BY " +
 	           StringUtil::Join(order, ", ") + " LIMIT $limit OFFSET $offset";
 }
@@ -510,7 +196,7 @@ BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 		field.is_null = true;
 		return field;
 	}
-	if (IsJsonShaped(type)) {
+	if (QuackapiIsJsonShaped(type)) {
 		field.is_json = true;
 		if (yyjson_is_str(value) && type.id() != LogicalTypeId::VARIANT) {
 			// Responses show JSON, MAP and ARRAY columns as text. Take that text back for what it says, so that a row
@@ -553,12 +239,12 @@ BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 }
 
 //! What a write sets: the SQL value for each column, in table order.
-using Assignments = vector<std::pair<const TableColumn *, string>>;
+using Assignments = vector<std::pair<const QuackapiTableColumn *, string>>;
 
 //! Reads the body as fields of the table. A create or replace needs every field without a default.
-Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const TableShape &shape,
+Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const QuackapiTableShape &shape,
                      const vector<std::pair<string, string>> &path_params, const QuackapiTableRequest &request,
-                     Parameters &parameters, vector<QuackapiValidationIssue> &issues) {
+                     QuackapiTableParameters &parameters, vector<QuackapiValidationIssue> &issues) {
 	Assignments assignments;
 	std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> document(
 	    request.json_body ? yyjson_read(request.body.data(), request.body.size(), YYJSON_READ_NUMBER_AS_RAW) : nullptr,
@@ -619,8 +305,8 @@ Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const 
 			}
 			continue;
 		}
-		auto problem =
-		    field.kind_matches ? CheckValue(context, column.type, field.text, field.is_json) : TypeProblem(column.type);
+		auto problem = field.kind_matches ? QuackapiCheckValue(context, column.type, field.text, field.is_json)
+		                                  : QuackapiTypeProblem(column.type);
 		if (!problem.message.empty()) {
 			issues.push_back({location, problem.message, problem.type});
 			continue;
@@ -680,14 +366,14 @@ string ReturningExpression(const string &sql, ClientContext &context, const unor
 
 //! The row to write must be one the policy lets the caller see, and it comes back masked as a read would show it.
 //! RETURNING sees the new row, defaults included, and an error in it undoes the statement.
-string Returning(ClientContext &context, const TableShape &shape, const QuackapiTablePolicy &policy,
+string Returning(ClientContext &context, const QuackapiTableShape &shape, const QuackapiTablePolicy &policy,
                  const unordered_map<string, string> &claims) {
 	if (!policy.bound) {
 		return " RETURNING *";
 	}
 	string result;
 	for (auto &column : shape.columns) {
-		auto name = QuoteName(column.name);
+		auto name = QuackapiQuoteIdentifier(column.name);
 		auto value = name;
 		for (auto &mask : policy.masks) {
 			if (StringUtil::CIEquals(mask.first, column.name)) {
@@ -714,7 +400,7 @@ string WriteCondition(const QuackapiTableApi &api, const QuackapiTablePolicy &po
 		for (auto &assignment : assignments) {
 			if (StringUtil::CIEquals(mask.first, assignment.first->name)) {
 				unmasked += (unmasked.empty() ? "(" : " AND (") + mask.second + ") IS NOT DISTINCT FROM " +
-				            QuoteName(mask.first);
+				            QuackapiQuoteIdentifier(mask.first);
 			}
 		}
 	}
@@ -725,17 +411,17 @@ string WriteCondition(const QuackapiTableApi &api, const QuackapiTablePolicy &po
 	return condition + " AND CASE WHEN " + condition + " THEN " + DenyUnless(unmasked, "true") + " ELSE false END";
 }
 
-string WriteSql(ClientContext &context, const QuackapiTableApi &api, const TableShape &shape,
+string WriteSql(ClientContext &context, const QuackapiTableApi &api, const QuackapiTableShape &shape,
                 const QuackapiTablePolicy &policy, const Assignments &assignments,
                 const unordered_map<string, string> &claims) {
-	auto table = QuoteName(api.table);
+	auto table = QuackapiQuoteIdentifier(api.table);
 	if (api.operation == QuackapiTableOperation::REMOVE) {
 		return "DELETE FROM " + table + " WHERE " + WriteCondition(api, policy, assignments) + " RETURNING " +
-		       QuoteName(api.key);
+		       QuackapiQuoteIdentifier(api.key);
 	}
 	vector<string> names, values, pairs;
 	for (auto &assignment : assignments) {
-		names.push_back(QuoteName(assignment.first->name));
+		names.push_back(QuackapiQuoteIdentifier(assignment.first->name));
 		values.push_back(assignment.second);
 		pairs.push_back(names.back() + " = " + assignment.second);
 	}
@@ -751,14 +437,14 @@ string WriteSql(ClientContext &context, const QuackapiTableApi &api, const Table
 }
 
 //! What quackapi_routes() shows for a write, and what CREATE prepares to prove that the table takes such a write.
-string ExampleWriteSql(ClientContext &context, const QuackapiTableApi &api, const TableShape &shape) {
-	QuackapiTablePlan plan;
-	Parameters parameters(plan, api.key);
+string ExampleWriteSql(ClientContext &context, const QuackapiTableApi &api, const QuackapiTableShape &shape) {
+	QuackapiTableParameters parameters(api.key);
 	Assignments assignments;
 	auto key = shape.FindKey(api.key);
 	for (auto &column : shape.columns) {
 		if (!column.generated && (&column != key || api.operation == QuackapiTableOperation::CREATE)) {
-			assignments.emplace_back(&column, parameters.AddStored(column.type, string(), IsJsonShaped(column.type)));
+			assignments.emplace_back(&column,
+			                         parameters.AddStored(column.type, string(), QuackapiIsJsonShaped(column.type)));
 		}
 	}
 	if (assignments.empty() && api.operation != QuackapiTableOperation::REMOVE) {
@@ -805,9 +491,9 @@ QuackapiTablePlan PolicyDenied() {
 
 vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &table, const string &base_path,
                                               const string &key, const vector<QuackapiTableOperation> &writes) {
-	TableShape shape;
+	QuackapiTableShape shape;
 	try {
-		con.context->RunFunctionInTransaction([&]() { shape = ReadTable(*con.context, table, key); });
+		con.context->RunFunctionInTransaction([&]() { shape = QuackapiReadTable(*con.context, table, key); });
 	} catch (std::exception &ex) {
 		throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", table, ErrorData(ex).Message());
 	}
@@ -840,7 +526,7 @@ vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &tab
 			route.response_envelope = "object";
 			route.empty_status = 404;
 		}
-		if (IsText(key_column->type)) {
+		if (QuackapiIsText(key_column->type)) {
 			// Declared, so that a text key which looks like a number is left alone.
 			QuackapiParamSpec spec;
 			spec.name = key;
@@ -853,8 +539,8 @@ vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &tab
 			route.pattern = base_path;
 			route.response_envelope = "array";
 			route.empty_status = 0;
-			route.handler_sql =
-			    "SELECT * FROM " + QuoteName(table) + " ORDER BY " + QuoteName(key) + " LIMIT $limit OFFSET $offset";
+			route.handler_sql = "SELECT * FROM " + QuackapiQuoteIdentifier(table) + " ORDER BY " +
+			                    QuackapiQuoteIdentifier(key) + " LIMIT $limit OFFSET $offset";
 			auto limit = PagingParam("limit", "INTEGER", "100", 1);
 			limit.has_le = true;
 			limit.le = Value::INTEGER(1000);
@@ -930,15 +616,16 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 		vector<QuackapiValidationIssue> issues;
 		con.context->RunFunctionInTransaction([&]() {
 			auto &context = *con.context;
-			auto shape = ReadTable(context, api.table, api.key);
+			auto shape = QuackapiReadTable(context, api.table, api.key);
 			if (is_read) {
 				PlanList(context, api, shape, request, plan, issues);
 				return;
 			}
 			Assignments assignments;
 			if (TakesBody(api.operation)) {
-				Parameters parameters(plan, api.key);
+				QuackapiTableParameters parameters(api.key);
 				assignments = ReadBody(context, api, shape, path_params, request, parameters, issues);
+				AddParameters(plan, parameters);
 				if (assignments.empty() && api.operation != QuackapiTableOperation::CREATE) {
 					// Nothing to change: answer with the row as it is.
 					plan.sql = SelectByKey(api);
@@ -955,6 +642,7 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 		if (!issues.empty()) {
 			plan.status = 422;
 			plan.error_body = QuackapiValidationErrorsJson(issues);
+			plan.issues = std::move(issues);
 			return plan;
 		}
 	}
@@ -971,47 +659,53 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 	return plan;
 }
 
+unique_ptr<QueryResult> QuackapiRunWithParameters(Connection &con, const string &sql,
+                                                  const identifier_map_t<BoundParameterData> &values,
+                                                  const unordered_map<string, string> &claims) {
+	auto statements = con.ExtractStatements(sql);
+	identifier_map_t<BoundParameterData> arguments;
+	for (auto &entry : statements[0]->named_param_map) {
+		auto &name = entry.first.GetIdentifierName();
+		auto value = values.find(entry.first);
+		if (value != values.end()) {
+			arguments.emplace(entry.first, value->second);
+		} else if (StringUtil::StartsWith(StringUtil::Lower(name), CLAIMS_PREFIX)) {
+			auto claim = claims.find(name.substr(string(CLAIMS_PREFIX).size()));
+			arguments.emplace(entry.first, BoundParameterData(claim == claims.end() ? Value() : Value(claim->second)));
+		}
+	}
+	QueryParameters parameters;
+	parameters.statement_args = arguments;
+	return con.context->Query(std::move(statements[0]), parameters);
+}
+
+unique_ptr<QueryResult> QuackapiRunTableWrite(Connection &con, const string &sql, const string &read_back_sql,
+                                              const identifier_map_t<BoundParameterData> &values,
+                                              const unordered_map<string, string> &claims) {
+	auto written = QuackapiRunWithParameters(con, sql, values, claims);
+	if (written->HasError() || read_back_sql.empty()) {
+		return written;
+	}
+	auto chunk = written->Fetch();
+	const bool found = chunk && chunk->size() > 0 && chunk->GetValue(0, 0).GetValue<int64_t>() > 0;
+	auto row = QuackapiRunWithParameters(con, read_back_sql, values, claims);
+	// Counting also finishes the read, so nothing of it is left to run after COMMIT.
+	if (!row->HasError() && found && row->RowCount() == 0) {
+		return make_uniq<QueryResult>(ErrorData(ExceptionType::PERMISSION, POLICY_DENIED));
+	}
+	return row;
+}
+
 unique_ptr<QueryResult> QuackapiRunTableUpdate(Connection &con, const string &sql, const string &read_back_sql,
                                                const identifier_map_t<BoundParameterData> &values,
                                                const unordered_map<string, string> &claims,
                                                const std::function<bool()> &stop) {
-	auto run = [&](const string &text) {
-		auto statements = con.ExtractStatements(text);
-		identifier_map_t<BoundParameterData> arguments;
-		for (auto &entry : statements[0]->named_param_map) {
-			auto &name = entry.first.GetIdentifierName();
-			auto value = values.find(entry.first);
-			if (value != values.end()) {
-				arguments.emplace(entry.first, value->second);
-			} else if (StringUtil::StartsWith(StringUtil::Lower(name), CLAIMS_PREFIX)) {
-				auto claim = claims.find(name.substr(string(CLAIMS_PREFIX).size()));
-				arguments.emplace(entry.first,
-				                  BoundParameterData(claim == claims.end() ? Value() : Value(claim->second)));
-			}
-		}
-		QueryParameters parameters;
-		parameters.statement_args = arguments;
-		return con.context->Query(std::move(statements[0]), parameters);
-	};
 	auto execute = [&]() -> unique_ptr<QueryResult> {
 		con.BeginTransaction();
-		auto written = run(sql);
-		if (written->HasError()) {
-			con.Rollback();
-			return written;
-		}
-		auto chunk = written->Fetch();
-		const bool found = chunk && chunk->size() > 0 && chunk->GetValue(0, 0).GetValue<int64_t>() > 0;
-		auto row = run(read_back_sql);
+		auto row = QuackapiRunTableWrite(con, sql, read_back_sql, values, claims);
 		if (row->HasError()) {
 			con.Rollback();
 			return row;
-		}
-		// Counting also finishes the read, so nothing of it is left to run after COMMIT.
-		const auto rows = row->RowCount();
-		if (found && rows == 0) {
-			con.Rollback();
-			return make_uniq<QueryResult>(ErrorData(ExceptionType::PERMISSION, POLICY_DENIED));
 		}
 		auto committed = con.Query("COMMIT");
 		return committed->HasError() ? unique_ptr<QueryResult>(std::move(committed)) : std::move(row);
@@ -1046,8 +740,8 @@ bool QuackapiTableError(QueryResult &result, int &status, string &body) {
 }
 
 QuackapiTableDescription QuackapiDescribeTableRoute(Connection &con, const QuackapiTableApi &api) {
-	TableShape shape;
-	con.context->RunFunctionInTransaction([&]() { shape = ReadTable(*con.context, api.table, api.key); });
+	QuackapiTableShape shape;
+	con.context->RunFunctionInTransaction([&]() { shape = QuackapiReadTable(*con.context, api.table, api.key); });
 	QuackapiTableDescription description;
 	auto key = shape.FindKey(api.key);
 	for (auto &column : shape.columns) {
@@ -1068,18 +762,18 @@ QuackapiTableDescription QuackapiDescribeTableRoute(Connection &con, const Quack
 		if (api.operation != QuackapiTableOperation::LIST) {
 			continue;
 		}
-		for (auto &filter : FILTERS) {
-			if (!AllowsFilter(column.type, filter.op)) {
+		for (auto &filter : QuackapiFilters()) {
+			if (!QuackapiAllowsFilter(column.type, filter.op)) {
 				continue;
 			}
 			QuackapiTableField parameter;
 			parameter.name = column.name;
-			if (filter.op != FilterOperator::EQ || IsPagingName(column.name)) {
+			if (filter.op != QuackapiFilterOperator::EQ || IsPagingName(column.name)) {
 				parameter.name += "__" + string(filter.suffix);
 			}
-			parameter.type = filter.op == FilterOperator::ISNULL ? LogicalType::BOOLEAN
-			                 : filter.op == FilterOperator::IN   ? LogicalType::VARCHAR
-			                                                     : column.type;
+			parameter.type = filter.op == QuackapiFilterOperator::ISNULL ? LogicalType::BOOLEAN
+			                 : filter.op == QuackapiFilterOperator::IN   ? LogicalType::VARCHAR
+			                                                             : column.type;
 			parameter.description = "Rows with " + column.name + " " + filter.description;
 			description.query.push_back(std::move(parameter));
 		}
@@ -1090,7 +784,7 @@ QuackapiTableDescription QuackapiDescribeTableRoute(Connection &con, const Quack
 		sort.type = LogicalType::VARCHAR;
 		sort.description = "Comma-separated columns; - before a name sorts it descending";
 		description.query.push_back(std::move(sort));
-		if (key && HasOrder(key->type)) {
+		if (key && QuackapiHasOrder(key->type)) {
 			QuackapiTableField after;
 			after.name = "after";
 			after.type = key->type;

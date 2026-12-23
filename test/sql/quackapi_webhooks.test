@@ -1,0 +1,186 @@
+# name: test/sql/quackapi_webhooks.test
+# description: CREATE WEBHOOK and CREATE AUTH … HMAC: grammar, listing, signatures and saved definitions
+# group: [sql]
+
+require quackapi
+
+require json
+
+load {TEST_DIR}/quackapi_webhooks.db
+
+# ---------------------------------------------------------------------------
+# CREATE WEBHOOK
+# ---------------------------------------------------------------------------
+statement error
+CREATE WEBHOOK bad URL 'https://example.com/in' SECRET 'short';
+----
+The SECRET of a webhook
+
+statement error
+CREATE WEBHOOK bad URL 'http://example.com/in' SECRET 'whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=';
+----
+a webhook address must start with https://
+
+statement error
+CREATE WEBHOOK bad SECRET 'whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=' WITH (retries=3);
+----
+Unknown WEBHOOK option "retries"
+
+statement ok
+CREATE WEBHOOK orders URL 'https://example.com/in' SECRET 'whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=';
+
+statement ok
+CREATE WEBHOOK customers SECRET 'whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=' WITH (timeout='30s');
+
+statement error
+CREATE WEBHOOK orders SECRET 'whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=';
+----
+already exists
+
+query IIIIII
+FROM quackapi_webhooks() ORDER BY name;
+----
+customers	NULL	webhooks	30	false	false
+orders	https://example.com/in	webhooks	10	false	false
+
+query III
+SELECT name, max_attempts, backoff_base_sec FROM quackapi_queues();
+----
+webhooks	10	4
+
+# Sending only stores the message; a server sends it.
+query I
+SELECT quackapi_send_webhook('orders', '{"id": 7}');
+----
+1
+
+query II
+SELECT payload->>'webhook', payload->'payload' FROM (SELECT payload::JSON AS payload FROM quackapi_jobs);
+----
+orders	{"id":7}
+
+statement error
+SELECT quackapi_send_webhook('orders', 'not json');
+----
+the payload must be JSON
+
+statement error
+SELECT quackapi_send_webhook('nothing', '{}');
+----
+does not exist
+
+statement error
+SELECT quackapi_send_webhook('customers', '{}', 'http://example.com/in');
+----
+a webhook address must start with https://
+
+# Each address has a secret of its own.
+query II
+SELECT quackapi_webhook_secret('customers', 'https://a.example.com/') LIKE 'whsec\_%' ESCAPE '\',
+       quackapi_webhook_secret('customers', 'https://a.example.com/') = quackapi_webhook_secret('customers', 'https://b.example.com/');
+----
+true	false
+
+# ---------------------------------------------------------------------------
+# CREATE AUTH … HMAC
+# ---------------------------------------------------------------------------
+statement error
+CREATE AUTH bad AS HMAC (STYLE paypal, SECRET 'x');
+----
+STYLE must be standard, stripe, github or slack
+
+statement error
+CREATE AUTH bad AS HMAC (STYLE github, SECRET 'x', TOLERANCE '5m');
+----
+TOLERANCE does not apply to STYLE github
+
+statement error
+CREATE AUTH bad AS HMAC (STYLE stripe, SECRET 'x', HEADER 'X-Mine');
+----
+HEADER applies to STYLE github only
+
+statement error
+CREATE AUTH bad AS HMAC (STYLE stripe, SECRET 'x', TOLERANCE '2h');
+----
+TOLERANCE
+
+statement error
+CREATE AUTH bad AS HMAC (STYLE stripe);
+----
+HMAC requires
+
+# The secret, body and signature are the example in GitHub's documentation.
+statement ok
+CREATE AUTH github AS HMAC (STYLE github, SECRET 'It''s a Secret to Everybody');
+
+statement ok
+CREATE ROUTE hook POST '/hook' REQUIRE github BODY BLOB AS SELECT $claims_sub AS sender, decode($body) AS body;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/hook', 'Hello, World!', headers := MAP {
+  'Content-Type': 'application/octet-stream', 'X-Hub-Signature-256': 'sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17'});
+----
+200	[{"sender":"github","body":"Hello, World!"}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/hook', 'Hello, World?', headers := MAP {
+  'Content-Type': 'application/octet-stream', 'X-Hub-Signature-256': 'sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17'});
+----
+401
+
+query I
+SELECT status FROM quackapi_request('POST', '/hook', 'Hello, World!');
+----
+401
+
+query I
+SELECT json_keys(decode(body)::JSON->'$.components.securitySchemes') FROM quackapi_request('GET', '/openapi.json');
+----
+[github]
+
+# ---------------------------------------------------------------------------
+# Saved without secrets: a restored scheme refuses everything, and a restored webhook does not send
+# ---------------------------------------------------------------------------
+statement ok
+FROM quackapi_save();
+
+restart
+
+require quackapi
+
+require json
+
+statement ok
+FROM quackapi_restore();
+
+query II
+SELECT name, url FROM quackapi_webhooks() ORDER BY name;
+----
+customers	NULL
+orders	https://example.com/in
+
+query I
+SELECT status FROM quackapi_request('POST', '/hook', 'Hello, World!', headers := MAP {
+  'Content-Type': 'application/octet-stream', 'X-Hub-Signature-256': 'sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17'});
+----
+401
+
+# HMAC with an empty key, which anyone could make.
+query I
+SELECT status FROM quackapi_request('POST', '/hook', 'Hello, World!', headers := MAP {
+  'Content-Type': 'application/octet-stream', 'X-Hub-Signature-256': 'sha256=2bbcfa9524f3218c7a34b30e6936f8b1a4516cb097f1a85a1c7d98b5977ec769'});
+----
+401
+
+statement error
+SELECT quackapi_webhook_secret('customers', 'https://a.example.com/');
+----
+has no usable secret
+
+statement ok
+DROP WEBHOOK customers;
+
+statement error
+DROP WEBHOOK customers;
+----
+does not exist

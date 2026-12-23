@@ -7,6 +7,7 @@
 | *(default)* | JSON **array of row objects** — types follow DuckDB column types |
 | `ENVELOPE object` | One JSON object instead of a list. No row gives `null`, or the status in `EMPTY STATUS 404` |
 | `FORMAT CSV`, `FORMAT NDJSON`, or that type in `Accept` | CSV, or one JSON object per line |
+| `FORMAT SSE` | [Server-sent events](stream.md#events-from-a-route), one per row, from any method |
 | `FORMAT PARQUET` | A complete Parquet file |
 | `FORMAT ARROW` or Arrow `Accept` | Arrow IPC stream; `BLOB` columns are byte arrays in Arrow, not a raw file response |
 | `FORMAT binary` | Exact `BLOB` response body from one row (`body` plus optional `content_type`) |
@@ -14,6 +15,21 @@
 | single column `text` | `text/plain; charset=utf-8` |
 | `location` | `Location` header (use with `STATUS 3xx` for redirects) |
 | `set_cookie` / `set-cookie` | `Set-Cookie` header (stripped from JSON body) |
+
+## Promise the columns of an answer
+
+`RETURNS` names the columns and types that a route answers. `CREATE ROUTE` fails when the handler does something else:
+
+```sql
+CREATE TABLE people (id INTEGER, name VARCHAR);
+
+CREATE ROUTE person GET '/people/:id' RETURNS (id INTEGER, name VARCHAR) ENVELOPE object EMPTY STATUS 404 AS
+SELECT * FROM people WHERE id = $id;
+```
+
+If someone adds a `password` column to `people` later, this route answers 500 instead of sending it. Without `RETURNS`,
+`SELECT *` would. The API description uses the declaration, and columns that shape the answer, such as `set_cookie`,
+are not part of it.
 
 ## Large answers, sent as they are made
 

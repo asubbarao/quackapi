@@ -80,7 +80,8 @@ The [Docker image](docs/guide/docker.md) runs a file like this too.
 | Its own errors, status and headers | `quackapi_error(404, 'No such order')`, a column named `response_status` | [Errors](docs/guide/headers-cookies-redirects.md#errors-from-a-handler) |
 | HTML, CSV, Parquet, Arrow or files | a column named `html`, or `FORMAT …` | [Response formats](docs/guide/response-formats.md) |
 | Live updates | `CREATE STREAM …` | [Streams and WebSockets](docs/guide/stream.md) |
-| Background jobs | `CREATE QUEUE …` | [Queues](docs/guide/queue.md) |
+| Slow work in the background | `ASYNC` on a route, or `CREATE QUEUE …` | [Background jobs](docs/guide/background-jobs.md), [queues](docs/guide/queue.md) |
+| Webhooks in and out, signed | `CREATE AUTH … AS HMAC`, `CREATE WEBHOOK …` | [Webhooks](docs/guide/webhooks.md) |
 | Data from Postgres | `ATTACH … (TYPE postgres)` | [Postgres](docs/guide/postgres.md) |
 | An OpenAPI description | nothing, it is built in | [OpenAPI](docs/guide/openapi.md) |
 

@@ -1,0 +1,202 @@
+# name: test/sql/quackapi_graphql_mutation.test
+# description: GraphQL mutations: create, update and delete, all or nothing, and the errors a client gets
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE SEQUENCE user_ids START 10;
+
+statement ok
+CREATE TABLE users (id INTEGER PRIMARY KEY DEFAULT nextval('user_ids'), email VARCHAR NOT NULL UNIQUE, "full name" VARCHAR DEFAULT 'nobody',
+  age INTEGER CHECK (age >= 0), tags VARCHAR[], extra JSON, joined DATE, label VARCHAR GENERATED ALWAYS AS (upper(email)));
+
+statement ok
+CREATE TABLE posts (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES users (id), title VARCHAR);
+
+statement ok
+CREATE TABLE no_key (a INTEGER);
+
+statement ok
+CREATE TABLE two_keys (a INTEGER, b INTEGER, PRIMARY KEY (a, b));
+
+statement ok
+CREATE VIEW a_view AS FROM users;
+
+statement ok
+INSERT INTO users (id, email) VALUES (1, 'a@x'), (2, 'b@x');
+
+statement ok
+INSERT INTO posts VALUES (1, 1, 'first');
+
+statement error
+CREATE GRAPHQL FOR TABLE no_key WRITABLE;
+----
+primary key of one column
+
+statement error
+CREATE GRAPHQL FOR TABLE posts WRITABLE, two_keys WRITABLE;
+----
+primary key of one column
+
+statement error
+CREATE GRAPHQL FOR TABLE a_view WRITABLE;
+----
+cannot be WRITABLE
+
+statement error
+CREATE GRAPHQL FOR TABLE users WRITABLE (REPLACE);
+----
+any of (CREATE, UPDATE, DELETE)
+
+statement error
+CREATE GRAPHQL FOR TABLE users WRITABLE (TRUNCATE);
+----
+any of (CREATE, UPDATE, DELETE)
+
+# Nothing of a statement that failed is registered.
+query I
+SELECT mode FROM quackapi_graphql_tables();
+----
+disabled
+
+query I
+CREATE GRAPHQL FOR TABLE users WRITABLE, posts WRITABLE (CREATE, DELETE), two_keys;
+----
+GraphQL registered: users WRITABLE, posts WRITABLE, two_keys (allowlist mode on POST /graphql)
+
+query IIII
+FROM quackapi_graphql_tables() ORDER BY table_name;
+----
+allowlist	posts	[CREATE, DELETE]	NULL
+allowlist	two_keys	[]	NULL
+allowlist	users	[CREATE, UPDATE, DELETE]	NULL
+
+statement ok
+CREATE MACRO ask(q, v := '{}') AS TABLE
+  SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', json_object('query', q, 'variables', v::JSON)::VARCHAR);
+
+# Defaults and generated columns come back with the row, and so does anything else about it.
+query II
+FROM ask('mutation { create_users(input: {email: "c@x"}) { id email full_name label posts { id } } }');
+----
+200	{"data":{"create_users":{"id":10,"email":"c@x","full_name":"nobody","label":"C@X","posts":[]}}}
+
+query II
+FROM ask('mutation ($input: users_create_input!) { create_users(input: $input) { id tags extra joined age } }',
+  '{"input": {"id": 20, "email": "d@x", "tags": ["p", "q"], "extra": {"deep": [1, {"x": null}]}, "joined": "2026-02-03", "age": 3}}');
+----
+200	{"data":{"create_users":{"id":20,"tags":["p","q"],"extra":{"deep":[1,{"x":null}]},"joined":"2026-02-03","age":3}}}
+
+query II
+FROM ask('mutation { create_posts(input: {id: 2, author_id: 20, title: "hello"}) { title author { email posts { id } } } }');
+----
+200	{"data":{"create_posts":{"title":"hello","author":{"email":"d@x","posts":[{"id":2}]}}}}
+
+# An update changes the columns it is sent and no other. null is a value.
+query II
+FROM ask('mutation { update_users(id: 20, input: {age: 4, joined: null}) { email age joined tags } }');
+----
+200	{"data":{"update_users":{"email":"d@x","age":4,"joined":null,"tags":["p","q"]}}}
+
+# DuckDB cannot return the row an update changed when a foreign key refers to it. The answer comes from a read.
+query II
+FROM ask('mutation { update_users(id: 1, input: {full_name: "Ada"}) { full_name posts { title } } }');
+----
+200	{"data":{"update_users":{"full_name":"Ada","posts":[{"title":"first"}]}}}
+
+query II
+FROM ask('mutation { update_users(id: 1, input: {}) { full_name } }');
+----
+200	{"data":{"update_users":{"full_name":"Ada"}}}
+
+query II
+FROM ask('mutation { update_users(id: 99, input: {age: 1}) { id } delete_posts(id: 99) { id } }');
+----
+200	{"data":{"update_users":null,"delete_posts":null}}
+
+# A deleted row is answered as it was.
+query II
+FROM ask('mutation { delete_posts(id: 2) { title author { id } } } ');
+----
+200	{"data":{"delete_posts":{"title":"hello","author":{"id":20}}}}
+
+# Fields run in order, and each sees what the ones before it did.
+query II
+FROM ask('mutation { a: create_posts(input: {id: 5, title: "x"}) { id } b: delete_posts(id: 5) { title } c: delete_posts(id: 5) { title } __typename }');
+----
+200	{"data":{"a":{"id":5},"b":{"title":"x"},"c":null,"__typename":"Mutation"}}
+
+# All or nothing.
+query II
+FROM ask('mutation { a: create_users(input: {id: 30, email: "e@x"}) { id } b: create_users(input: {id: 31, email: "a@x"}) { id } }');
+----
+200	{"errors":[{"message":"Duplicate key \"email: a@x\" violates unique constraint.","path":["b"],"extensions":{"code":"CONFLICT"}}],"data":null}
+
+query II
+FROM ask('{ users_by_id(id: 30) { id } }');
+----
+200	{"data":{"users_by_id":null}}
+
+# What the table refuses.
+query II
+FROM ask('mutation { create_users(input: {email: "f@x", age: -1}) { id } }');
+----
+200	{"errors":[{"message":"CHECK constraint failed on table \"users\" with expression CHECK((age >= 0))","path":["create_users"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+
+query II
+FROM ask('mutation { create_posts(input: {id: 9, author_id: 77}) { id } }');
+----
+200	{"errors":[{"message":"Violates foreign key constraint because key \"id: 77\" does not exist in the referenced table","path":["create_posts"],"extensions":{"code":"CONFLICT"}}],"data":null}
+
+query II
+FROM ask('mutation { delete_users(id: 1) { id } }');
+----
+200	{"errors":[{"message":"Violates foreign key constraint because key \"author_id: 1\" is still referenced by a foreign key in a different table. If this is an unexpected constraint violation, please refer to our foreign key limitations in the documentation","path":["delete_users"],"extensions":{"code":"CONFLICT"}}],"data":null}
+
+query II
+FROM ask('mutation { create_users(input: {email: "f@x", joined: "someday"}) { id } }');
+----
+200	{"errors":[{"message":"Input should be a valid DATE at [\"body\",\"joined\"].","locations":[{"line":1,"column":12}],"path":["create_users"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+
+# What the schema refuses.
+query II
+FROM ask('mutation { create_users(input: {full_name: "x"}) { id } }');
+----
+200	{"errors":[{"message":"Field \"users_create_input.email\" of required type \"String!\" was not provided.","locations":[{"line":1,"column":32}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query II
+FROM ask('mutation { create_users(input: {email: "g@x", label: "G"}) { id } update_posts(id: 1, input: {title: "x"}) { id } update_users(id: 1, input: {id: 3}) { id } }');
+----
+200	{"errors":[{"message":"Field \"label\" is not defined by type \"users_create_input\".","locations":[{"line":1,"column":54}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Cannot query field \"update_posts\" on type \"Mutation\".","locations":[{"line":1,"column":67}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Field \"id\" is not defined by type \"users_update_input\".","locations":[{"line":1,"column":147}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query II
+FROM ask('mutation { create_two_keys(input: {a: 1, b: 2}) { a } }');
+----
+200	{"errors":[{"message":"Cannot query field \"create_two_keys\" on type \"Mutation\".","locations":[{"line":1,"column":12}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query IIII
+SELECT id, email, "full name", age FROM users ORDER BY id;
+----
+1	a@x	Ada	NULL
+2	b@x	nobody	NULL
+10	c@x	nobody	NULL
+20	d@x	nobody	4
+
+# A link on another site can make a browser send a GET, so a GET only reads.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/graphql?query=mutation%7Bdelete_posts(id:1)%7Bid%7D%7D');
+----
+405	{"errors":[{"message":"A mutation has to be sent with POST.","extensions":{"code":"BAD_USER_INPUT"}}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/graphql?query=query(%24i:Int!)%7Bposts_by_id(id:%24i)%7Btitle%7D%7D&variables=%7B%22i%22:1%7D');
+----
+200	{"data":{"posts_by_id":{"title":"first"}}}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', 'query=mutation', headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
+----
+415	{"detail":"Send GraphQL requests as application/json"}

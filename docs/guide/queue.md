@@ -4,6 +4,9 @@ Jobs live in an ordinary DuckDB table: **`quackapi_jobs`**. No external broker. 
 
 All examples run against `build/release/duckdb -unsigned` with `LOAD quackapi;`.
 
+To run a slow route in the background you don't need a queue of your own: see [`ASYNC` routes](background-jobs.md),
+which run on this one. This page is for jobs that you claim and finish with your own SQL.
+
 ---
 
 ## Create a queue
@@ -139,7 +142,8 @@ machines, use a broker such as Redis or NATS.
 
 ## Worker options
 
-quackapi has no worker of its own: something has to claim the jobs.
+quackapi's own workers only run [`ASYNC` routes](background-jobs.md) and send [webhooks](webhooks.md). Something else has
+to claim the jobs that you enqueue yourself.
 
 1. **An endpoint**, as `/drain` above, called by cron or another process.
 2. **A schedule inside DuckDB**, with the `cronjob` extension from

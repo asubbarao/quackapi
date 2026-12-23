@@ -29,10 +29,13 @@
 
 #include "quackapi_arrow.hpp"
 #include "quackapi_auth.hpp"
+#include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_recording.hpp"
+#include "quackapi_returns.hpp"
+#include "quackapi_script.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
@@ -206,8 +209,13 @@ bool IsHarmlessOfOurs(const string &function) {
 	                  "quackapi_logins",
 	                  "quackapi_queues",
 	                  "quackapi_policies",
+	                  "quackapi_mounts",
+	                  "quackapi_error_handlers",
+	                  "quackapi_statics",
+	                  "quackapi_hooks",
 	                  "quackapi_servers",
 	                  "quackapi_saved",
+	                  "quackapi_graphql_relations",
 	                  "quackapi_graphql_routes",
 	                  "quackapi_graphql_tables",
 	                  "quackapi_requests",
@@ -364,6 +372,56 @@ bool BindHandler(ClientContext &context, const SQLStatement &statement, const Qu
 	return true;
 }
 
+//! Whether `text` begins with the keyword WITH, and RECURSIVE after it. Returns where the next thing starts.
+idx_t AfterWith(const string &text) {
+	auto rest = text;
+	if (!QuackapiConsumeKeyword(rest, "WITH")) {
+		return 0;
+	}
+	QuackapiConsumeKeyword(rest, "RECURSIVE");
+	return text.size() - rest.size();
+}
+
+//! `sql` with a stand-in for the table that a LET before it keeps: the same columns and no rows.
+string WithLetTable(const string &sql, const string &name, const vector<QuackapiColumnShape> &columns) {
+	vector<string> shape;
+	for (auto &column : columns) {
+		// A plain NULL goes with everything.
+		const bool known = column.type.id() != LogicalTypeId::UNKNOWN && column.type.id() != LogicalTypeId::SQLNULL;
+		shape.push_back((known ? "CAST(NULL AS " + column.type.ToString() + ")" : string("NULL")) + " AS " +
+		                QuackapiQuoteIdentifier(column.name));
+	}
+	const auto table = QuackapiQuoteIdentifier(name) + " AS (SELECT " + StringUtil::Join(shape, ", ") + " WHERE false)";
+	const auto text = QuackapiTrim(sql);
+	const auto after = AfterWith(text);
+	return after == 0 ? "WITH " + table + " " + text : text.substr(0, after) + " " + table + ", " + text.substr(after);
+}
+
+//! Adds what one statement of a script does to what the script does. The last one gives the answer.
+void AddStep(QuackapiHandlerPlan &plan, QuackapiHandlerPlan step) {
+	for (auto &dependency : step.dependencies) {
+		AddDependency(plan, std::move(dependency));
+	}
+	for (auto &parameter : step.parameters) {
+		if (std::none_of(plan.parameters.begin(), plan.parameters.end(),
+		                 [&](const QuackapiColumnShape &known) { return known.name == parameter.name; })) {
+			plan.parameters.push_back(std::move(parameter));
+		}
+	}
+	auto add = [](vector<string> &all, vector<string> &more) {
+		for (auto &name : more) {
+			if (std::find(all.begin(), all.end(), name) == all.end()) {
+				all.push_back(std::move(name));
+			}
+		}
+	};
+	add(plan.modified_databases, step.modified_databases);
+	add(plan.outside_functions, step.outside_functions);
+	plan.read_only = plan.read_only && step.read_only;
+	plan.leaves_database = plan.leaves_database || step.leaves_database;
+	plan.answer = std::move(step.answer);
+}
+
 //! Whether the error names something that is not there, rather than a value of the wrong type.
 bool NamesSomethingMissing(const ErrorData &error) {
 	if (error.Type() == ExceptionType::CATALOG) {
@@ -389,6 +447,32 @@ QuackapiHandlerPlan Unknown(string detail) {
 
 } // namespace
 
+static QuackapiHandlerPlan PlanStatement(ClientContext &context, const QuackapiHandler &handler, const string &sql);
+
+//! Plans the statements of `AS $$ ...; ... $$` one after the other. None of them can change a table's columns.
+static QuackapiHandlerPlan PlanScript(ClientContext &context, const QuackapiHandler &handler, const string &sql) {
+	QuackapiHandlerPlan plan;
+	plan.read_only = true;
+	vector<std::pair<string, vector<QuackapiColumnShape>>> tables;
+	for (auto &step : QuackapiScript::Parse(sql).steps) {
+		auto text = step.sql;
+		for (auto table = tables.rbegin(); table != tables.rend(); ++table) {
+			text = WithLetTable(text, table->first, table->second);
+		}
+		auto planned = PlanStatement(context, handler, text);
+		if (planned.status != QuackapiPlanStatus::OK) {
+			return planned;
+		}
+		if (!step.name.empty()) {
+			tables.emplace_back(step.name, planned.answer);
+		}
+		AddStep(plan, std::move(planned));
+	}
+	std::sort(plan.parameters.begin(), plan.parameters.end(),
+	          [](const QuackapiColumnShape &left, const QuackapiColumnShape &right) { return left.name < right.name; });
+	return plan;
+}
+
 bool QuackapiRequestSql(Connection &requests, const QuackapiHandler &handler, bool policies, string &sql,
                         string &error) {
 	sql = handler.sql;
@@ -410,13 +494,12 @@ bool QuackapiRequestSql(Connection &requests, const QuackapiHandler &handler, bo
 	if (QuackapiExecRouteParam(handler.sql, exec_param)) {
 		return true;
 	}
-	if (handler.body_blob) {
-		sql = QuackapiRewriteTypedBody(sql, "BLOB");
-	} else if (!handler.body_type.empty()) {
-		string body_type;
-		if (!QuackapiTypedBodySqlType(requests, handler.body_type, body_type, error)) {
-			return false;
-		}
+	string body_type = handler.body_blob ? "BLOB" : "";
+	if (!handler.body_blob && !handler.body_type.empty() &&
+	    !QuackapiTypedBodySqlType(requests, handler.body_type, body_type, error)) {
+		return false;
+	}
+	if (!body_type.empty()) {
 		sql = QuackapiRewriteTypedBody(sql, body_type);
 	}
 	return true;
@@ -433,6 +516,21 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 	if (handler.body_arrow && handler.body_columns.empty()) {
 		return Unknown("reads the columns that each request sends: declare them with BODY ARROW (<name> <type>, ...)");
 	}
+	auto plan = QuackapiScript::Is(sql) ? PlanScript(context, handler, sql) : PlanStatement(context, handler, sql);
+	if (plan.status == QuackapiPlanStatus::OK && !handler.returns.empty()) {
+		vector<string> names;
+		for (auto &column : plan.answer) {
+			names.push_back(column.name);
+		}
+		if (!QuackapiAnswersReturns(handler.returns, names)) {
+			plan.status = QuackapiPlanStatus::BROKEN;
+			plan.detail = "answers other columns than its RETURNS declares";
+		}
+	}
+	return plan;
+}
+
+static QuackapiHandlerPlan PlanStatement(ClientContext &context, const QuackapiHandler &handler, const string &sql) {
 	bool typed_parameters = false;
 	try {
 		FreshSearchPath search_path(context, handler.tenant_database);
@@ -494,6 +592,7 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 		handler.body_blob = route.body_blob;
 		handler.body_arrow = route.body_arrow;
 		handler.body_columns = route.body_columns;
+		handler.returns = route.returns;
 		handlers.push_back(std::move(handler));
 	}
 	for (auto &stream : state.SnapshotStreams()) {
@@ -516,6 +615,22 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 		handler.authenticated = true;
 		handlers.push_back(std::move(handler));
 	}
+	for (auto &error_handler : state.SnapshotErrorHandlers()) {
+		QuackapiHandler handler;
+		handler.kind = "error handler";
+		handler.name = error_handler.name;
+		handler.sql = error_handler.handler_sql;
+		handlers.push_back(std::move(handler));
+	}
+	for (auto &auth : state.SnapshotAuths()) {
+		if (!auth.users_sql.empty()) {
+			QuackapiHandler handler;
+			handler.kind = "auth";
+			handler.name = auth.name;
+			handler.sql = auth.users_sql;
+			handlers.push_back(std::move(handler));
+		}
+	}
 	for (auto &mount : state.SnapshotGraphqlRoutes()) {
 		QuackapiHandler handler;
 		handler.kind = "graphql";
@@ -526,7 +641,13 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 		// A query picks its columns, so the mount depends on all of them: one STRUCT per table.
 		vector<string> tables;
 		for (auto &table : mount.tables) {
-			tables.push_back(SQLQuotedIdentifier::ToString(table));
+			// A route is a handler of its own.
+			if (!table.is_route) {
+				tables.push_back(SQLQuotedIdentifier::ToString(table.name));
+			}
+		}
+		if (tables.empty()) {
+			continue;
 		}
 		auto list = StringUtil::Join(tables, ", ");
 		handler.sql = "SELECT " + list + " FROM " + list;

@@ -22,6 +22,11 @@ string QuackapiTrim(const string &input);
 //! JSON string escape including control bytes as \u00XX (auth + OpenAPI + responses).
 string QuackapiJsonEscape(const string &input);
 
+bool QuackapiIsJson(const string &text);
+bool QuackapiIsJsonObject(const string &text);
+//! `patch` merged into `json` as RFC 7396 says: objects merge, null removes, anything else replaces.
+string QuackapiMergeJson(const string &json, const string &patch);
+
 //! An exec route's handler is exactly one named parameter (`AS $sql`). The
 //! request binds that parameter and quackapi executes its text as SQL on the
 //! request connection instead of preparing the handler. Returns the parameter

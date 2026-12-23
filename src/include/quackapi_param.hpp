@@ -19,6 +19,10 @@ void QuackapiResolveParams(ClientContext &context, vector<QuackapiParamSpec> &pa
 //! The type to bind and document a parameter as: the declared one, or what the handler's SQL implies.
 LogicalType QuackapiParamType(const QuackapiParamSpec *spec, const LogicalType &inferred);
 
+//! PARAM photo UPLOAD, PARAM photos UPLOAD[]: files of a multipart form, each a STRUCT with its name, type, size and
+//! bytes.
+bool QuackapiIsUpload(const QuackapiParamSpec &spec);
+
 bool QuackapiMatchesPattern(const QuackapiParamSpec &spec, const string &text);
 
 //! What a value of this type should have looked like, for a 422.

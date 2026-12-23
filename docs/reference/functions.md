@@ -6,7 +6,7 @@ Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ## Server lifecycle
 
-### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, docs := …, api_title := …, api_version := …, api_description := …, drain_timeout_sec := …, error_format := …)`
+### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, job_workers := …, docs := …, api_title := …, api_version := …, api_description := …, openapi := …, docs_url := …, redoc_url := …, openapi_url := …, docs_assets := …, swagger_ui_parameters := …, cors_credentials := …, cors_methods := …, cors_headers := …, cors_expose_headers := …, cors_max_age := …, trusted_hosts := …, https_redirect := …, security_headers := …, hide_errors := …, strict_content_type := …, drain_timeout_sec := …, error_format := …)`
 
 The former `pg_dsn` / `quackapi_pg_dsn` native adapter is removed. Nonempty
 legacy settings fail explicitly; use DuckDB's `postgres` extension and an
@@ -17,7 +17,7 @@ attached catalog instead.
 |--|--|
 | **Kind** | Table function |
 | **Args** | `port INTEGER` optional (default in implementation if omitted — prefer passing explicitly, e.g. `8000`) |
-| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`, and up to 128 while slow requests hold those up; a number you set is exact), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `restore BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `admin_auth VARCHAR` and `admin_claim VARCHAR` (default: no admin page), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `max_streams BIGINT` (default `1000`; open event streams, WebSockets and streamed answers), `otlp_endpoint VARCHAR` (default empty; where to send [traces](../guide/monitoring.md#opentelemetry-traces)), `otlp_headers MAP(VARCHAR, VARCHAR)`, `trace_sample DOUBLE` (default `1`), `service_name VARCHAR` (default `quackapi`), `docs BOOLEAN` (default `true`; `false` turns off `/docs`, `/redoc` and `/openapi.json`), `api_title VARCHAR`, `api_version VARCHAR`, `api_description VARCHAR` (what the API description says about itself), `drain_timeout_sec INTEGER` (omitted: a stop waits for running requests as long as they take; `0` cancels them at once), `error_format VARCHAR` (default `detail`, FastAPI's shape; `problem` for [problem+json](../guide/headers-cookies-redirects.md#errors-as-problemjson)), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
+| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`, and up to 128 while slow requests hold those up; a number you set is exact), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `restore BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `admin_auth VARCHAR` and `admin_claim VARCHAR` (default: no admin page), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `max_streams BIGINT` (default `1000`; open event streams, WebSockets and streamed answers), `job_workers INTEGER` (default `2`, `0` to `64`; threads that run [`ASYNC` handlers](../guide/background-jobs.md); `0` also stops sending webhooks), `docs BOOLEAN` (default `true`; `false` turns off `/docs`, `/redoc` and `/openapi.json`), `api_title VARCHAR`, `api_version VARCHAR`, `api_description VARCHAR` (what the API description says about itself), `openapi VARCHAR` (JSON merged into it), `docs_url`, `redoc_url`, `openapi_url VARCHAR` (`''` turns one off), `docs_assets VARCHAR` (default unpkg.com), `swagger_ui_parameters VARCHAR`, `cors_credentials BOOLEAN` (default `false`), `cors_methods`, `cors_headers`, `cors_expose_headers VARCHAR`, `cors_max_age`, `trusted_hosts VARCHAR` (default empty: any), `https_redirect`, `security_headers`, `hide_errors BOOLEAN` (default `false`; see [which sites and hosts may use it](../guide/running-a-server.md#which-sites-and-hosts-may-use-it)), `strict_content_type BOOLEAN` (default `true`; a JSON body needs its `Content-Type`), `drain_timeout_sec INTEGER` (omitted: a stop waits for running requests as long as they take; `0` cancels them at once), `error_format VARCHAR` (default `detail`, FastAPI's shape; `problem` for [problem+json](../guide/headers-cookies-redirects.md#errors-as-problemjson)), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
 | **Returns** | `listen_url VARCHAR` |
 
 ```sql
@@ -270,10 +270,11 @@ addresses and SQL, and can stop their requests: put `REQUIRE <scheme>` on any ro
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes`, `mcp_tool`, `require_scope`, `execution_path`, `execution_path_reason` |
+| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes`, `mcp_tool`, `require_scope`, `execution_path`, `execution_path_reason`, `auth_optional` |
 
-The last two say [how the handler runs, and why not faster](../guide/monitoring.md#why-a-route-is-fast-or-slow). Reading
-them plans every handler.
+`execution_path` and the column after it say
+[how the handler runs, and why not faster](../guide/monitoring.md#why-a-route-is-fast-or-slow). Reading them plans every
+handler.
 
 ```sql
 SELECT name, method, pattern FROM quackapi_routes();
@@ -285,7 +286,7 @@ SELECT name, method, pattern FROM quackapi_routes();
 
 | | |
 |--|--|
-| **Returns** | `name`, `kind`, `header`, `cookie`, `issuer`, `audience`, `jwks`, `keys_loaded`, `keys_error`, `tenant_claim` — **never** secrets or key hashes |
+| **Returns** | `name`, `kind`, `header`, `cookie`, `issuer`, `audience`, `jwks`, `keys_loaded`, `keys_error`, `tenant_claim`, `query_param`, `token_url`, `users` (the query of a `BASIC` scheme) — **never** secrets or key hashes |
 
 `keys_loaded` and `keys_error` describe the last fetch from a `JWKS` address; 0 and NULL mean no token has needed it yet.
 
@@ -300,7 +301,7 @@ SELECT name, kind, header FROM quackapi_auths();
 
 | | |
 |--|--|
-| **Returns** | `name`, `prefix`, `require_auth`, `tags`, `members`, `require_scope` |
+| **Returns** | `name`, `prefix`, `require_auth`, `tags`, `members`, `require_scope`, `cors` |
 
 ```sql
 SELECT name, prefix, members FROM quackapi_groups();
@@ -324,11 +325,27 @@ SELECT name, depth, in_flight, dead FROM quackapi_queues();
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `transport`, `interval_ms`, `handler`, `require_auth`, `group_name`, `require_scope` |
+| **Returns** | `name`, `method`, `pattern`, `transport`, `interval_ms`, `handler`, `require_auth`, `group_name`, `require_scope`, `cors`, `auth_optional` |
 
 ```sql
 SELECT name, pattern, transport, interval_ms FROM quackapi_streams();
 ```
+
+---
+
+### `quackapi_error_handlers()`
+
+| | |
+|--|--|
+| **Returns** | `status` (`404`, `4XX`, `ANY`), `handler` |
+
+---
+
+### `quackapi_mounts()`
+
+| | |
+|--|--|
+| **Returns** | `name`, `path`, `target`, `require_auth`, `auth_optional`, `cors`, `require_scope` |
 
 ---
 
@@ -431,7 +448,7 @@ Guide: [Catch breaking changes before you ship them](../guide/catch-breaking-cha
 | | |
 |--|--|
 | **Kind** | Table function |
-| **Returns** | `name VARCHAR`, `kind VARCHAR` (`route`, `stream`, `middleware` or `graphql`), `method VARCHAR`, `path VARCHAR`, `status VARCHAR` (`ok`, `changed`, `broken` or `unknown`), `detail VARCHAR`, `answer STRUCT("name" VARCHAR, "type" VARCHAR)[]` |
+| **Returns** | `name VARCHAR`, `kind VARCHAR` (`route`, `stream`, `middleware`, `error handler`, `auth` or `graphql`), `method VARCHAR`, `path VARCHAR`, `status VARCHAR` (`ok`, `changed`, `broken` or `unknown`), `detail VARCHAR`, `answer STRUCT("name" VARCHAR, "type" VARCHAR)[]` |
 
 Plans the SQL behind every route in the caller's transaction, without running it. In a transaction that changed the
 schema, it shows which routes that change breaks.
@@ -704,6 +721,26 @@ SELECT quackapi_renew('default', 1, 1);
 
 ---
 
+## Webhooks
+
+See [webhooks](../guide/webhooks.md).
+
+### `quackapi_send_webhook(webhook, payload [, url])`
+
+Stores a message for a running server to sign and send. `payload` is JSON. `url` is for a webhook created without one.
+Returns the job's id in `quackapi_jobs`. Delivered at least once. The message is stored even if the calling
+transaction rolls back.
+
+### `quackapi_webhook_secret(webhook, url)`
+
+The secret for one address of a webhook created without `URL`. Show it to the owner of that address.
+
+### `quackapi_webhooks()`
+
+→ `name, url, queue, timeout_sec, allow_http, allow_private_addresses`. Secrets are never listed.
+
+---
+
 ## Durable table
 
 ### `quackapi_jobs`
@@ -812,8 +849,9 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 |----------|--------------------|
 | `quackapi_request` | `quackapi_request(method VARCHAR, path VARCHAR [, body VARCHAR], headers := MAP, access_log := ANY, log_level := VARCHAR, slow_request_ms := BIGINT, log_headers := VARCHAR, log_query := BOOLEAN, query_timeout_ms := BIGINT, max_response_bytes := BIGINT)` → `status INTEGER, body BLOB, content_type VARCHAR, headers MAP(VARCHAR, VARCHAR)`; no TCP listener is required. Access logging defaults to off; `true` enables stderr JSON and a table name selects a table sink. `log_level` inherits the session setting (default `info`); the default slow threshold is `1000` ms |
 | `quackapi_middlewares()` | → `name, phase, group_name, handler_sql, registration_order` |
-| `quackapi_graphql_tables()` | → `mode, table_name` |
-| `quackapi_graphql_routes()` | → `name, method, path, tables, require_auth, limit` |
+| `quackapi_graphql_tables()` | → `mode, table_name, writes, route_name` |
+| `quackapi_graphql_relations()` | → `name, table_name, columns, referenced_table, referenced_columns, inverse` |
+| `quackapi_graphql_routes()` | → `name, method, path, tables, require_auth, limit, writable_tables, max_depth, max_rows, introspection, routes, require_scope` |
 | `quack_from_routes(framework VARCHAR, path VARCHAR)` | → `method, path, handler_name, file, start_line, evidence` |
 | `quack_from_models(framework VARCHAR, path VARCHAR)` | → `model_name, field_name, field_type, is_required, is_optional, has_default, default_expr, file, field_line` |
 
@@ -841,9 +879,13 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `SET quackapi_max_streams = N` | Open event streams, WebSockets and streamed answers; default `1000` |
 | `SET GLOBAL quackapi_cache_max_bytes = N` | Memory for [cached answers](../guide/cache.md); default `67108864`, `0` keeps none |
 | `SET quackapi_error_format = 'detail' \| 'problem'` | The form of error answers; default `detail` |
+| `SET quackapi_job_workers = N` | Threads of each server that run `ASYNC` handlers; default `2`, at most `64`. `0`: no background work, and no webhooks are sent |
 | `SET quackapi_selfdispatch_max_threads = N` | Process-wide self-dispatch task admission cap (no private worker threads); exhausted admission runs inline; default `256`, `0` always inline |
 | `SET quackapi_max_nesting_depth = N` | How many `quackapi_selfdispatch` and `quackapi_request` calls may nest inside one another; a deeper dispatch returns a 422 receipt, a deeper request a 508 response; default `32`, must be positive |
-| `SET quackapi_graphql_allow_all = true\|false` | Legacy global GraphQL open mode; default `false` |
+| `SET quackapi_graphql_allow_all = true\|false` | Put every table of the schema `main` at `/graphql`, for anyone to read; default `false` |
+| `SET GLOBAL quackapi_graphql_max_depth = N` | Levels of nested fields in one GraphQL query; default `10` |
+| `SET GLOBAL quackapi_graphql_max_rows = N` | Rows one GraphQL query may ask for, counting each list at its `limit`; default `100000` |
+| `SET GLOBAL quackapi_graphql_introspection = true\|false` | Whether clients can read the GraphQL schema; default `true` |
 
 ```sql
 SET quackapi_cors_origins = '*';

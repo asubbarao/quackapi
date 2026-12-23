@@ -28,6 +28,10 @@ void QuackapiEnterTenant(Connection &connection, const string &database);
 //! The database that QuackapiEnterTenant was given.
 string QuackapiGetTenant(ClientContext &context);
 
+//! What to write before the name of one of quackapi's own tables, which are in the shared database: empty on a
+//! connection without a tenant.
+string QuackapiSharedPrefix(Connection &connection);
+
 //! Install the check on every statement.
 void RegisterQuackapiTenant(DatabaseInstance &db);
 

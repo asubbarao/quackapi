@@ -1,0 +1,381 @@
+# name: test/sql/quackapi_graphql_access.test
+# description: GraphQL with logins, row access and masking policies, limits, and GraphQL over HTTP
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE teams (id INTEGER PRIMARY KEY, owner VARCHAR, name VARCHAR);
+
+statement ok
+CREATE TABLE people (id INTEGER PRIMARY KEY, team_id INTEGER REFERENCES teams (id), owner VARCHAR, name VARCHAR, salary INTEGER NOT NULL);
+
+statement ok
+CREATE TABLE open_notes (id INTEGER PRIMARY KEY, person_id INTEGER REFERENCES people (id), body VARCHAR);
+
+statement ok
+CREATE VIEW everyone AS FROM people;
+
+statement ok
+INSERT INTO teams VALUES (1, 'ann', 'Ann''s'), (2, 'bea', 'Bea''s');
+
+statement ok
+INSERT INTO people VALUES (1, 1, 'ann', 'p1', 100), (2, 2, 'bea', 'p2', 200), (3, 1, 'bea', 'p3', 300);
+
+statement ok
+INSERT INTO open_notes VALUES (1, 1, 'about p1'), (2, 2, 'about p2'), (3, 3, 'about p3');
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+SELECT quackapi_add_api_key FROM quackapi_add_api_key('keys', 'ann-key', 'ann');
+
+statement ok
+SELECT quackapi_add_api_key FROM quackapi_add_api_key('keys', 'bea-key', 'bea');
+
+statement ok
+CREATE GRAPHQL FOR TABLE teams, people, open_notes, everyone;
+
+query I
+CREATE GRAPHQL ROUTE inside POST '/inside' FROM teams WRITABLE, people WRITABLE, open_notes, everyone REQUIRE keys LIMIT 50 WITH (max_depth = 5, max_rows = 3000);
+----
+GraphQL route inside: POST /inside FROM teams WRITABLE, people WRITABLE, open_notes, everyone REQUIRE keys LIMIT 50
+
+query IIIIIIII
+SELECT name, tables, require_auth, "limit", writable_tables, max_depth, max_rows, introspection FROM quackapi_graphql_routes();
+----
+inside	[teams, people, open_notes, everyone]	keys	50	[teams, people]	5	3000	NULL
+
+statement error
+CREATE GRAPHQL ROUTE other POST '/other' FROM teams WITH (depth = 5);
+----
+unknown option
+
+statement error
+CREATE GRAPHQL ROUTE other POST '/other' FROM teams WITH (max_rows = 0);
+----
+max_rows must be between
+
+statement ok
+CREATE MACRO ask(k, q) AS TABLE
+  SELECT status, decode(body) FROM quackapi_request('POST', '/inside', json_object('query', q)::VARCHAR, headers := MAP {'X-API-Key': k});
+
+statement ok
+CREATE MACRO anyone(q) AS TABLE
+  SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', json_object('query', q)::VARCHAR);
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE people ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+CREATE MASKING POLICY hide ON INTEGER USING (CASE WHEN $claims_sub = 'bea' THEN val END);
+
+statement ok
+ALTER TABLE people MODIFY COLUMN salary SET MASKING POLICY hide;
+
+query II
+FROM ask('wrong', '{ people { id } }');
+----
+401	{"detail":"Invalid authentication credentials"}
+
+query II
+FROM ask('ann-key', '{ people { id name salary } }');
+----
+200	{"data":{"people":[{"id":1,"name":"p1","salary":null}]}}
+
+query II
+FROM ask('bea-key', '{ people { id name salary } }');
+----
+200	{"data":{"people":[{"id":2,"name":"p2","salary":200},{"id":3,"name":"p3","salary":300}]}}
+
+# A policy holds wherever the table is reached from: relations, filters, sorting, aggregates and groups.
+query II
+FROM ask('ann-key', '{ teams { name people { id } people_aggregate { count max { salary } } } open_notes { id person { name } } }');
+----
+200	{"data":{"teams":[{"name":"Ann's","people":[{"id":1}],"people_aggregate":{"count":1,"max":{"salary":null}}},{"name":"Bea's","people":[],"people_aggregate":{"count":0,"max":{"salary":null}}}],"open_notes":[{"id":1,"person":{"name":"p1"}},{"id":2,"person":null},{"id":3,"person":null}]}}
+
+query II
+FROM ask('ann-key', '{ open_notes(where: {person: {name: {startswith: "p"}}}) { id } teams(where: {people: {id: {eq: 3}}}) { id } }');
+----
+200	{"data":{"open_notes":[{"id":1}],"teams":[]}}
+
+query II
+FROM ask('ann-key', '{ people(where: {salary: {gt: 1}}) { id } people_aggregate { count sum { salary } } people_groups(by: [owner]) { key { owner } count } people_by_id(id: 2) { id } }');
+----
+200	{"data":{"people":[],"people_aggregate":{"count":1,"sum":{"salary":null}},"people_groups":[{"key":{"owner":"ann"},"count":1}],"people_by_id":null}}
+
+# A policy says nothing about a view that reads its table, so nobody can read the view, in GraphQL or in a route.
+statement ok
+CREATE ROUTE everyone_route GET '/everyone' REQUIRE keys AS SELECT id FROM everyone;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/everyone', headers := MAP {'X-API-Key': 'ann-key'});
+----
+403	{"detail":"Policy denies unauthenticated access"}
+
+query II
+FROM ask('ann-key', '{ everyone { id salary } }');
+----
+200	{"errors":[{"message":"Cannot query field \"everyone\" on type \"Query\".","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+# The mask can answer NULL, so the schema no longer promises a salary.
+query II
+FROM ask('ann-key', '{ __type(name: "people") { fields { name type { kind } } } }');
+----
+200	{"data":{"__type":{"fields":[{"name":"id","type":{"kind":"NON_NULL"}},{"name":"team_id","type":{"kind":"SCALAR"}},{"name":"owner","type":{"kind":"SCALAR"}},{"name":"name","type":{"kind":"SCALAR"}},{"name":"salary","type":{"kind":"SCALAR"}},{"name":"team","type":{"kind":"OBJECT"}},{"name":"open_notes","type":{"kind":"NON_NULL"}},{"name":"open_notes_aggregate","type":{"kind":"NON_NULL"}}]}}}
+
+# Without a login a protected table is not there, and neither is a view, which could be reading one.
+query II
+FROM anyone('{ __type(name: "Query") { fields { name } } }');
+----
+200	{"data":{"__type":{"fields":[{"name":"open_notes"},{"name":"open_notes_by_id"},{"name":"open_notes_aggregate"},{"name":"open_notes_groups"},{"name":"teams"},{"name":"teams_by_id"},{"name":"teams_aggregate"},{"name":"teams_groups"}]}}}
+
+query II
+FROM anyone('{ people { id } }');
+----
+200	{"errors":[{"message":"Cannot query field \"people\" on type \"Query\".","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query II
+FROM anyone('{ open_notes { id person { name } } }');
+----
+200	{"errors":[{"message":"Cannot query field \"person\" on type \"open_notes\".","locations":[{"line":1,"column":19}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/graphql/schema');
+----
+{"mode":"allowlist","tables":{"open_notes":["id","person_id","body"],"teams":["id","owner","name"]}}
+
+# Writes: only rows the caller may see, and no masked value is written over the real one.
+query II
+FROM ask('ann-key', 'mutation { update_people(id: 2, input: {name: "mine"}) { id } delete_people(id: 3) { id } }');
+----
+200	{"data":{"update_people":null,"delete_people":null}}
+
+query II
+FROM ask('ann-key', 'mutation { update_people(id: 1, input: {name: "new"}) { name salary } }');
+----
+200	{"data":{"update_people":{"name":"new","salary":null}}}
+
+query II
+FROM ask('ann-key', 'mutation { create_people(input: {id: 9, owner: "bea", name: "x", salary: 1}) { id } }');
+----
+200	{"errors":[{"message":"A table policy denies this.","path":["create_people"],"extensions":{"code":"FORBIDDEN"}}],"data":null}
+
+query II
+FROM ask('ann-key', 'mutation { update_people(id: 1, input: {owner: "bea"}) { id } }');
+----
+200	{"errors":[{"message":"A table policy denies this.","path":["update_people"],"extensions":{"code":"FORBIDDEN"}}],"data":null}
+
+query II
+FROM ask('ann-key', 'mutation { update_people(id: 1, input: {salary: 5}) { id } }');
+----
+200	{"errors":[{"message":"A table policy denies this.","path":["update_people"],"extensions":{"code":"FORBIDDEN"}}],"data":null}
+
+query II
+FROM ask('bea-key', 'mutation { create_people(input: {id: 9, owner: "bea", name: "x", salary: 1, team_id: 2}) { id salary team { name } } }');
+----
+200	{"data":{"create_people":{"id":9,"salary":1,"team":{"name":"Bea's"}}}}
+
+query IIII
+SELECT id, owner, name, salary FROM people ORDER BY id;
+----
+1	ann	new	100
+2	bea	p2	200
+3	bea	p3	300
+9	bea	x	1
+
+# A mask of another type than its column answers null where the schema says Int.
+statement ok
+ALTER TABLE people MODIFY COLUMN salary UNSET MASKING POLICY;
+
+statement ok
+CREATE MASKING POLICY stars ON VARCHAR USING ('***');
+
+statement ok
+ALTER TABLE people MODIFY COLUMN salary SET MASKING POLICY stars;
+
+query II
+FROM ask('bea-key', '{ people(limit: 1) { salary } people_aggregate { sum { salary } max { salary } } }');
+----
+200	{"data":{"people":[{"salary":null}],"people_aggregate":{"sum":{"salary":null},"max":{"salary":null}}}}
+
+# Limits. Depth and rows of the route, then the settings.
+query II
+FROM ask('ann-key', '{ teams { people { team { people { team { id } } } } } }');
+----
+200	{"errors":[{"message":"Fields may be nested 5 levels deep here.","locations":[{"line":1,"column":43}],"extensions":{"code":"QUERY_TOO_COMPLEX"}}]}
+
+query II
+FROM ask('ann-key', '{ teams { people(limit: 60) { id } } }');
+----
+200	{"errors":[{"message":"This query could answer with more than 3000 rows, counting every list at its limit. Give \"people\" or the lists around it a smaller limit.","locations":[{"line":1,"column":11}],"path":["teams","people"],"extensions":{"code":"QUERY_TOO_COMPLEX"}}],"data":null}
+
+query II
+FROM ask('ann-key', '{ teams(limit: 5) { people(limit: 60) { id } } }');
+----
+200	{"data":{"teams":[{"people":[{"id":1}]},{"people":[]}]}}
+
+query II
+FROM anyone('{ open_notes { id a: __typename } b: open_notes(limit: 1000) { id } }');
+----
+200	{"data":{"open_notes":[{"id":1,"a":"open_notes"},{"id":2,"a":"open_notes"},{"id":3,"a":"open_notes"}],"b":[{"id":1},{"id":2},{"id":3}]}}
+
+statement ok
+SET GLOBAL quackapi_graphql_max_rows = 10;
+
+query II
+FROM anyone('{ open_notes { id } }');
+----
+200	{"errors":[{"message":"This query could answer with more than 10 rows, counting every list at its limit. Give \"open_notes\" or the lists around it a smaller limit.","locations":[{"line":1,"column":3}],"path":["open_notes"],"extensions":{"code":"QUERY_TOO_COMPLEX"}}],"data":null}
+
+query II
+FROM anyone('{ open_notes(limit: 10) { id } }');
+----
+200	{"data":{"open_notes":[{"id":1},{"id":2},{"id":3}]}}
+
+statement ok
+RESET GLOBAL quackapi_graphql_max_rows;
+
+# Asking for one table many times over under other names, or in filters, is limited as well.
+statement ok
+SET VARIABLE long = (SELECT '{' || string_agg('a' || i || ': open_notes_aggregate { count }', ' ') || '}' FROM range(101) t(i));
+
+query II
+SELECT status, body[:200] FROM (SELECT status, decode(body) AS body FROM quackapi_request('POST', '/graphql',
+  json_object('query', getvariable('long'))::VARCHAR));
+----
+200	{"errors":[{"message":"One request may read 100 lists, aggregates and relations, counting those in filters.","locations":[{"line":1,"column":3592}],"path":["a100"],"extensions":{"code":"QUERY_TOO_COMP
+
+query II
+SELECT status, body[:200] FROM (SELECT status, decode(body) AS body FROM quackapi_request('POST', '/graphql',
+  json_object('query', '{ open_notes(where: {OR: [' || repeat('{id: {eq: 1}} ', 501) || ']}) { id } }')::VARCHAR));
+----
+200	{"errors":[{"message":"One request may use 1000 conditions.","locations":[{"line":1,"column":4689}],"path":["open_notes"],"extensions":{"code":"QUERY_TOO_COMPLEX"}}],"data":null}
+
+statement ok
+SET VARIABLE long = (SELECT '{ ...a0 } fragment a14 on Query { __typename } ' ||
+  string_agg('fragment a' || i || ' on Query { ...a' || (i + 1) || ' x: __typename ...a' || (i + 1) || ' }', ' ') FROM range(14) t(i));
+
+query II
+SELECT status, body[:200] FROM (SELECT status, decode(body) AS body FROM quackapi_request('POST', '/graphql',
+  json_object('query', getvariable('long'))::VARCHAR));
+----
+200	{"data":{"__typename":"Query","x":"Query"}}
+
+# In either order of the definitions.
+statement ok
+SET VARIABLE long = (SELECT '{ ...f0 } fragment f51 on Query { __typename } ' ||
+  string_agg('fragment f' || i || ' on Query { ...f' || (i + 1) || ' }', ' ' ORDER BY i DESC) FROM range(51) t(i));
+
+query II
+FROM anyone(getvariable('long'));
+----
+200	{"errors":[{"message":"Fragments may be nested 50 deep.","locations":[{"line":1,"column":1673}],"extensions":{"code":"QUERY_TOO_COMPLEX"}}]}
+
+statement ok
+SET VARIABLE long = (SELECT '{ ...f0 } ' ||
+  string_agg('fragment f' || i || ' on Query { ...f' || (i + 1) || ' }', ' ' ORDER BY i) || ' fragment f51 on Query { __typename }' FROM range(51) t(i));
+
+query II
+FROM anyone(getvariable('long'));
+----
+200	{"errors":[{"message":"Fragments may be nested 50 deep.","locations":[{"line":1,"column":1633}],"extensions":{"code":"QUERY_TOO_COMPLEX"}}]}
+
+statement ok
+SET VARIABLE long = (SELECT '{ ' || string_agg('a' || i || ': __typename', ' ') || ' }' FROM range(3500) t(i));
+
+query II
+SELECT status, length(body) FROM (SELECT status, decode(body) AS body FROM quackapi_request('POST', '/graphql',
+  json_object('query', getvariable('long'))::VARCHAR));
+----
+200	54900
+
+query II
+SELECT status, body[:200] FROM (SELECT status, decode(body) AS body FROM quackapi_request('POST', '/graphql',
+  json_object('query', repeat('{a', 300))::VARCHAR));
+----
+200	{"errors":[{"message":"Syntax Error: Document is nested too deeply","locations":[{"line":1,"column":401}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query II
+SELECT status, body[:200] FROM (SELECT status, decode(body) AS body FROM quackapi_request('POST', '/graphql',
+  '{"query": "{ __typename }", "variables": ' || repeat('[', 5000) || repeat(']', 5000) || '}'));
+----
+400	{"errors":[{"message":"The request body is nested too deeply.","extensions":{"code":"BAD_USER_INPUT"}}]}
+
+query II
+SELECT status, body[:200] FROM (SELECT status, decode(body) AS body FROM quackapi_request('POST', '/graphql',
+  json_object('query', '{ __typename }' || repeat(' ', 70000))::VARCHAR));
+----
+400	{"errors":[{"message":"The GraphQL document is longer than 64 KiB.","extensions":{"code":"QUERY_TOO_COMPLEX"}}]}
+
+# GraphQL over HTTP. A client that asks for the newer media type can tell a refused query from its status.
+query II
+SELECT status, headers['Content-Type'] FROM quackapi_request('POST', '/graphql', '{"query": "{ nope }"}');
+----
+200	application/json
+
+query II
+SELECT status, headers['Content-Type'] FROM quackapi_request('POST', '/graphql', '{"query": "{ nope }"}',
+  headers := MAP {'Accept': 'application/graphql-response+json, application/json;q=0.9'});
+----
+400	application/graphql-response+json
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', '{"query": 1}');
+----
+400	{"errors":[{"message":"\"query\" must be a string with a GraphQL document.","extensions":{"code":"BAD_USER_INPUT"}}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', '[{"query": "{ __typename }"}]');
+----
+400	{"errors":[{"message":"The request body must be a JSON object with a \"query\". Batches are not supported.","extensions":{"code":"BAD_USER_INPUT"}}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', '{"query": ');
+----
+400	{"errors":[{"message":"The request body is not valid JSON.","extensions":{"code":"BAD_USER_INPUT"}}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', '{"query": "{ __typename }", "variables": [1]}');
+----
+400	{"errors":[{"message":"\"variables\" must be an object.","extensions":{"code":"BAD_USER_INPUT"}}]}
+
+query II
+SELECT status, headers['Allow'] FROM quackapi_request('GET', '/graphql');
+----
+405	GET, POST
+
+query II
+SELECT status, headers['Allow'] FROM quackapi_request('DELETE', '/graphql');
+----
+405	GET, POST
+
+query III
+SELECT status, headers['Content-Type'], decode(body) LIKE '%graphiql%' FROM quackapi_request('GET', '/graphql', headers := MAP {'Accept': 'text/html'});
+----
+200	text/html; charset=utf-8	true
+
+# Another method on the path of a GraphQL route can be a route of its own.
+statement ok
+CREATE ROUTE beside GET '/inside' AS SELECT 'beside' AS answer;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/inside');
+----
+200	[{"answer":"beside"}]
+
+statement error
+CREATE GRAPHQL ROUTE sdl POST '/inside/schema.graphql' FROM teams;
+----
+collides
+
+statement error
+CREATE GRAPHQL ROUTE sdl POST '/graphql/schema.graphql' FROM teams;
+----
+reserved

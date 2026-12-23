@@ -1,0 +1,217 @@
+# name: test/sql/quackapi_kept_answers_combined.test
+# description: ASYNC and IDEMPOTENT next to scopes, API keys, Arrow bodies, CACHE, PAGINATE, GraphQL and replay
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE AUTH site AS API_KEY;
+
+statement ok
+CREATE TABLE items (id INTEGER, name VARCHAR);
+
+# ---------------------------------------------------------------------------
+# What a job cannot keep is refused
+# ---------------------------------------------------------------------------
+
+statement error
+CREATE ROUTE bad GET '/bad' ASYNC CACHE TTL '1h' AS SELECT 1 AS n;
+----
+ASYNC cannot be combined with CACHE
+
+statement error
+CREATE ROUTE bad GET '/bad' ASYNC PAGINATE BY id AS SELECT id FROM items;
+----
+ASYNC cannot be combined with PAGINATE
+
+statement error
+CREATE ROUTE bad POST '/bad' ASYNC BODY ARROW (id INTEGER) AS SELECT * FROM quackapi_body();
+----
+ASYNC cannot be combined with BODY ARROW
+
+statement ok
+CREATE ROUTE report POST '/report' REQUIRE site SCOPE 'reports:run' ASYNC AS SELECT 7 AS n;
+
+statement error
+CREATE GRAPHQL FOR ROUTE report;
+----
+ASYNC answers with a job
+
+# ---------------------------------------------------------------------------
+# A scope guards the job as well as the request that started it
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE issued AS SELECT 'full' AS who, * FROM quackapi_create_api_key('site', 'ann', scopes := ['reports:run']);
+
+statement ok
+INSERT INTO issued SELECT 'bare', * FROM quackapi_create_api_key('site', 'ann');
+
+statement ok
+INSERT INTO issued SELECT 'other', * FROM quackapi_create_api_key('site', 'bob', scopes := ['reports:run']);
+
+statement ok
+CREATE MACRO as_key(name) AS MAP {'X-API-Key': (SELECT api_key FROM issued WHERE who = name)};
+
+statement ok
+SET VARIABLE bare = (SELECT as_key('bare'));
+
+statement ok
+SET VARIABLE full_key = (SELECT as_key('full'));
+
+statement ok
+SET VARIABLE other = (SELECT as_key('other'));
+
+query I
+SELECT status FROM quackapi_request('POST', '/report', '{}', headers := getvariable('bare'));
+----
+403
+
+query I
+SELECT count(*) FROM quackapi_jobs;
+----
+0
+
+statement ok
+SET VARIABLE address = (SELECT decode(body)::JSON->>'status_url' FROM quackapi_request('POST', '/report', '{}', headers := getvariable('full_key')));
+
+query II
+SELECT status, decode(body)::JSON->>'status' FROM quackapi_request('GET', getvariable('address'), headers := getvariable('full_key'));
+----
+200	queued
+
+# The same person, with a key that may not run reports.
+query I
+SELECT status FROM quackapi_request('GET', getvariable('address'), headers := getvariable('bare'));
+----
+403
+
+query I
+SELECT status FROM quackapi_request('GET', getvariable('address'), headers := getvariable('other'));
+----
+404
+
+# ---------------------------------------------------------------------------
+# An Arrow upload that is sent twice is inserted once
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE source GET '/source' FORMAT arrow AS SELECT i::INTEGER AS id, 'item ' || i AS name FROM range($n::BIGINT) t(i);
+
+statement ok
+CREATE ROUTE load POST '/load' STATUS 201 IDEMPOTENT (shared_keys = true) BODY ARROW (id INTEGER, name VARCHAR)
+AS INSERT INTO items SELECT * FROM quackapi_body() RETURNING id;
+
+statement ok
+SET VARIABLE two = (SELECT body FROM quackapi_request('GET', '/source?n=2'));
+
+statement ok
+SET VARIABLE three = (SELECT body FROM quackapi_request('GET', '/source?n=3'));
+
+statement ok
+SET VARIABLE upload = MAP {'Content-Type': 'application/vnd.apache.arrow.stream', 'Idempotency-Key': 'first'};
+
+loop i 0 2
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/load', getvariable('two'), headers := getvariable('upload'));
+----
+201	[{"id":0},{"id":1}]
+
+endloop
+
+query I
+SELECT status FROM quackapi_request('POST', '/load', getvariable('three'), headers := getvariable('upload'));
+----
+422
+
+query I
+SELECT count(*) FROM items;
+----
+2
+
+# ---------------------------------------------------------------------------
+# Handlers of several statements
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE sales (id INTEGER PRIMARY KEY, customer VARCHAR);
+
+statement ok
+CREATE TABLE sale_lines (sale_id INTEGER, item VARCHAR);
+
+statement ok
+CREATE ROUTE sell POST '/sell' STATUS 201 IDEMPOTENT (shared_keys = true) PARAM id INTEGER AS $$
+  LET added AS INSERT INTO sales VALUES ($id, $customer) RETURNING id;
+  INSERT INTO sale_lines SELECT id, $item FROM added;
+  SELECT s.id, s.customer, l.item FROM sales s JOIN sale_lines l ON l.sale_id = s.id JOIN added USING (id);
+$$;
+
+loop i 0 2
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/sell', '{"id":1,"customer":"ann","item":"tea"}', headers := MAP {'Idempotency-Key': 's1'});
+----
+201	[{"id":1,"customer":"ann","item":"tea"}]
+
+endloop
+
+query II
+SELECT (SELECT count(*) FROM sales), (SELECT count(*) FROM sale_lines);
+----
+1	1
+
+# A failure keeps nothing: neither the rows nor the key.
+query I
+SELECT status FROM quackapi_request('POST', '/sell', '{"id":1,"customer":"bob","item":"cup"}', headers := MAP {'Idempotency-Key': 's2'});
+----
+409
+
+query I
+SELECT status FROM quackapi_request('POST', '/sell', '{"id":2,"customer":"bob","item":"cup"}', headers := MAP {'Idempotency-Key': 's2'});
+----
+201
+
+query II
+SELECT (SELECT count(*) FROM sales), (SELECT count(*) FROM sale_lines);
+----
+2	2
+
+# Everyone who does not sign in shares one set of keys.
+statement error
+CREATE ROUTE bad POST '/bad' REQUIRE site OPTIONAL IDEMPOTENT AS SELECT 1 AS n;
+----
+IDEMPOTENT needs REQUIRE
+
+# ---------------------------------------------------------------------------
+# A replay neither queues a job again nor touches the answers kept for clients
+# ---------------------------------------------------------------------------
+statement ok
+FROM quackapi_record();
+
+statement ok
+SELECT status FROM quackapi_request('POST', '/report', '{}', headers := getvariable('full_key'));
+
+statement ok
+SELECT status FROM quackapi_request('GET', getvariable('address'), headers := getvariable('full_key'));
+
+statement ok
+SELECT status FROM quackapi_request('POST', '/sell', '{"id":1,"customer":"ann","item":"tea"}', headers := MAP {'Idempotency-Key': 's1'});
+
+statement ok
+FROM quackapi_record_stop();
+
+query I
+SELECT count(*) FROM quackapi_jobs;
+----
+2
+
+query III
+SELECT route, outcome, detail FROM quackapi_replay(writes := true) ORDER BY route;
+----
+report	skipped	ASYNC: it would queue the job again
+sell	skipped	IDEMPOTENT: it would answer from, or add to, the answers kept for clients
+
+query I
+SELECT count(*) FROM quackapi_jobs;
+----
+2

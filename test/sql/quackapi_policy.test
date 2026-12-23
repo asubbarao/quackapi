@@ -388,7 +388,7 @@ SELECT status, decode(body) FROM quackapi_request(
   '{"query":"{ policy_orders { id } }"}'
 );
 ----
-200	{"errors":[{"message":"access denied by table policy"}]}
+200	{"errors":[{"message":"This GraphQL API has no tables you can read.","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
 # Schema discovery uses the same named-route auth gate and does not expose a
 # registered protected table through the unauthenticated built-in schema.

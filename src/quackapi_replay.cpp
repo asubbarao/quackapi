@@ -426,6 +426,12 @@ RouteDecision DecideHandler(const ReplayBindData &bind_data, ReplayState &state,
 //! The route and every middleware around it.
 RouteDecision Decide(const ReplayBindData &bind_data, ReplayState &state, DatabaseInstance &db,
                      const QuackapiRoute &route) {
+	if (!route.async_queue.empty()) {
+		return Refuse("ASYNC: it would queue the job again");
+	}
+	if (!route.idempotency_header.empty()) {
+		return Refuse("IDEMPOTENT: it would answer from, or add to, the answers kept for clients");
+	}
 	Connection requests(db);
 	RouteDecision decision;
 	decision.run = true;

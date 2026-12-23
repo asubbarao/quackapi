@@ -52,6 +52,8 @@ CREATE OR REPLACE AUTH site AS JWT (SECRET 'your-secret');
 FROM quackapi_serve(8000);
 ```
 
+The secrets of `HMAC` schemes and of [webhooks](webhooks.md) are left out too. Until you create them again, the scheme refuses every request and the webhook's messages are not sent.
+
 If only people you trust can read the file, `FROM quackapi_save(include_secrets := true)` stores secrets in it as plain text, and a restart needs no extra step. The file remembers this choice. `FROM quackapi_save(include_secrets := false)` takes them out again, but change the secret too: a copy can remain in unused parts of the file.
 
 **API keys are saved as SHA-256 hashes**, with their settings and their [usage](api-keys.md#after-a-restart). A long random key cannot be found from its hash. A short or guessable one can, so use random keys.

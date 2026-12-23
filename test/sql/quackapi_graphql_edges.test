@@ -1,0 +1,199 @@
+# name: test/sql/quackapi_graphql_edges.test
+# description: GraphQL over awkward names, masked keys, decimals, and limits that count all mutations together
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE MACRO ask(q) AS TABLE SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', to_json({query: q})::VARCHAR);
+
+statement ok
+CREATE MACRO ask_ann(q) AS TABLE SELECT status, decode(body) FROM quackapi_request('POST', '/inside', to_json({query: q})::VARCHAR, headers := MAP {'X-API-Key': 'ann-key'});
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+SELECT quackapi_add_api_key FROM quackapi_add_api_key('keys', 'ann-key', 'ann');
+
+# Columns with the names the generated SQL could use itself.
+statement ok
+CREATE TABLE par (id INTEGER PRIMARY KEY, rn INTEGER, c0 INTEGER, v VARCHAR);
+
+statement ok
+CREATE TABLE kid (id INTEGER PRIMARY KEY, par_id INTEGER REFERENCES PAR (id), rn INTEGER, v VARCHAR, k0 INTEGER, found BOOLEAN);
+
+statement ok
+INSERT INTO par VALUES (1, 500, 7, 'a'), (2, NULL, 8, 'b');
+
+statement ok
+INSERT INTO kid VALUES (1, 1, 500, 'x', 9, false), (2, 1, 0, 'y', 8, true), (3, 1, NULL, 'z', 7, NULL), (4, 2, 1, 'w', 6, NULL);
+
+statement ok
+CREATE GRAPHQL FOR TABLE par WRITABLE, kid WRITABLE;
+
+# The foreign key was declared with the table's name in capitals.
+query II
+FROM ask('{ par { id rn c0 v kid(offset: 1) { id rn v k0 found } kid_aggregate { count } } }');
+----
+200	{"data":{"par":[{"id":1,"rn":500,"c0":7,"v":"a","kid":[{"id":2,"rn":0,"v":"y","k0":8,"found":true},{"id":3,"rn":null,"v":"z","k0":7,"found":null}],"kid_aggregate":{"count":3}},{"id":2,"rn":null,"c0":8,"v":"b","kid":[],"kid_aggregate":{"count":1}}]}}
+
+query II
+FROM ask('{ kid_groups(by: [rn]) { key { rn } count } }');
+----
+200	{"data":{"kid_groups":[{"key":{"rn":0},"count":1},{"key":{"rn":1},"count":1},{"key":{"rn":500},"count":1},{"key":{"rn":null},"count":1}]}}
+
+query II
+FROM ask('{ kid_groups(by: [v, k0], limit: 2) { key { v k0 } count } }');
+----
+200	{"data":{"kid_groups":[{"key":{"v":"w","k0":6},"count":1},{"key":{"v":"x","k0":9},"count":1}]}}
+
+query II
+FROM ask('{ kid(where: {v: {icontains: "X"}}) { v } }');
+----
+200	{"data":{"kid":[{"v":"x"}]}}
+
+# Keys that are not plain identifiers can be written by.
+statement ok
+CREATE TABLE odd ("my id" INTEGER PRIMARY KEY, x INTEGER);
+
+statement ok
+CREATE GRAPHQL FOR TABLE odd WRITABLE;
+
+query II
+FROM ask('mutation { create_odd(input: {my_id: 1, x: 1}) { my_id } update_odd(my_id: 1, input: {x: 2}) { my_id x } delete_odd(my_id: 1) { x } }');
+----
+200	{"data":{"create_odd":{"my_id":1},"update_odd":{"my_id":1,"x":2},"delete_odd":{"x":2}}}
+
+# A value with more decimals than the column is compared as it is, not rounded first.
+statement ok
+CREATE TABLE prices (id INTEGER PRIMARY KEY, price DECIMAL(10, 2), wide DECIMAL(38, 10));
+
+statement ok
+INSERT INTO prices VALUES (1, 1.00, 1), (2, 2.01, 2);
+
+statement ok
+CREATE GRAPHQL FOR TABLE prices;
+
+query II
+FROM ask('{ eq: prices(where: {price: {eq: 1.004}}) { id } lt: prices(where: {price: {lt: 1.004}}) { id } gte: prices(where: {price: {gte: 1.001}}) { id } same: prices(where: {price: {eq: 1.000}}) { id } small: prices(where: {price: {gt: 100001e-5}}) { id } wide: prices(where: {wide: {lt: 1.000000000000001}}) { id } }');
+----
+200	{"data":{"eq":[],"lt":[{"id":1}],"gte":[{"id":2}],"same":[{"id":1}],"small":[{"id":2}],"wide":[{"id":1}]}}
+
+# All mutations of a request share the limits, which are checked before the first one writes.
+statement ok
+SET GLOBAL quackapi_graphql_max_rows = 1000;
+
+query II
+FROM ask('mutation { a: update_par(id: 1, input: {c0: 0}) { kid(limit: 900) { id } } b: update_par(id: 2, input: {c0: 0}) { kid(limit: 900) { id } } }');
+----
+200	{"errors":[{"message":"This query could answer with more than 1000 rows, counting every list at its limit. Give \"kid\" or the lists around it a smaller limit.","locations":[{"line":1,"column":115}],"path":["b","kid"],"extensions":{"code":"QUERY_TOO_COMPLEX"}}],"data":null}
+
+query I
+SELECT c0 FROM par ORDER BY id;
+----
+7
+8
+
+statement ok
+RESET GLOBAL quackapi_graphql_max_rows;
+
+# An answer that is too large undoes the writes it was about.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', to_json({query: 'mutation { update_par(id: 1, input: {v: "' || repeat('long', 100) || '"}) { v } }'})::VARCHAR, max_response_bytes := 200);
+----
+200	{"errors":[{"message":"The answer is larger than this server allows. Ask for fewer rows or fields.","extensions":{"code":"QUERY_TOO_COMPLEX"}}],"data":null}
+
+query I
+SELECT v FROM par ORDER BY id;
+----
+a
+b
+
+# The key a client sends is never taken for a claim of the caller.
+statement ok
+CREATE TABLE claimed (claims_sub VARCHAR PRIMARY KEY, owner VARCHAR, x INTEGER);
+
+statement ok
+CREATE TABLE refers (id INTEGER PRIMARY KEY, claimed VARCHAR REFERENCES claimed (claims_sub));
+
+statement ok
+INSERT INTO claimed VALUES ('ann', 'ann', 1), ('bea', 'bea', 1);
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE claimed ADD ROW ACCESS POLICY own ON (owner);
+
+# A masked key does not tell rows apart.
+statement ok
+CREATE MASKING POLICY zero ON INTEGER USING (0);
+
+statement ok
+CREATE TABLE account (id INTEGER PRIMARY KEY, code INTEGER UNIQUE);
+
+statement ok
+CREATE TABLE payment (id INTEGER PRIMARY KEY, code INTEGER REFERENCES account (code));
+
+statement ok
+CREATE TABLE secret (id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+INSERT INTO account VALUES (1, 10), (2, 20);
+
+statement ok
+INSERT INTO payment VALUES (1, 10), (2, 20);
+
+statement ok
+INSERT INTO secret VALUES (1, 'one'), (2, 'two');
+
+statement ok
+ALTER TABLE account MODIFY COLUMN code SET MASKING POLICY zero;
+
+statement ok
+ALTER TABLE payment MODIFY COLUMN code SET MASKING POLICY zero;
+
+statement ok
+ALTER TABLE secret MODIFY COLUMN id SET MASKING POLICY zero;
+
+statement ok
+CREATE GRAPHQL ROUTE inside POST '/inside' FROM claimed WRITABLE, account, payment, secret WRITABLE REQUIRE keys;
+
+query II
+FROM ask_ann('mutation { bea: update_claimed(claims_sub: "bea", input: {x: 66}) { x } ann: update_claimed(claims_sub: "ann", input: {x: 2}) { x } }');
+----
+200	{"data":{"bea":null,"ann":{"x":2}}}
+
+query III
+FROM claimed ORDER BY claims_sub;
+----
+ann	ann	2
+bea	bea	1
+
+query II
+FROM ask_ann('{ payment { id account { id } } }');
+----
+200	{"data":{"payment":[{"id":1,"account":{"id":1}},{"id":2,"account":{"id":1}}]}}
+
+query II
+FROM ask_ann('{ secret { id name } secret_by_id(id: 0) { name } }');
+----
+200	{"errors":[{"message":"Cannot query field \"secret_by_id\" on type \"Query\".","locations":[{"line":1,"column":22}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query II
+FROM ask_ann('mutation { update_secret(id: 1, input: {name: "changed"}) { name } }');
+----
+200	{"errors":[{"message":"Cannot query field \"update_secret\" on type \"Mutation\".","locations":[{"line":1,"column":12}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+statement error
+CREATE API FOR TABLE claimed AT '/claimed' KEY 'claims_sub';
+----
+is a claim of the caller
+
+statement error
+CREATE GRAPHQL RELATION wrong ON kid (v) REFERENCES par (id);
+----
+are never equal

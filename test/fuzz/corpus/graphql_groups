@@ -1,0 +1,6 @@
+POST /graphql HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 230
+
+{"query": "{ notes_groups(by: [item], where: {day: {gte: \"2025-01-01\"}}, order_by: [{count: desc}, {key: {item: asc}}], limit: 4) { key { item } count avg { id } } notes_aggregate { count_distinct { item } } }", "variables": {}}

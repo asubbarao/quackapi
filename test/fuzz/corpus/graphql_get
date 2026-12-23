@@ -1,0 +1,3 @@
+GET /graphql?query=query(%24i:Int!)%7Bnotes_by_id(id:%24i)%7Bbody%7D%7D&variables=%7B%22i%22:1%7D HTTP/1.1
+Host: x
+

@@ -10,6 +10,7 @@
 
 #include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
+#include "quackapi_edge.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -53,11 +54,19 @@ string ParseStreamOptions(string &rest, QuackapiStream &stream) {
 	});
 }
 
-//! Reads REQUIRE <auth>, SCOPE '<scopes>' and [IN] GROUP <group>, in any order. Returns an error, or "".
+//! Reads REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>', CORS '<origins>' and [IN] GROUP <group>, in any order. Returns
+//! an error, or "".
 string ParseStreamAccess(string &rest, QuackapiStream &stream) {
 	while (true) {
 		if (QuackapiConsumeKeyword(rest, "SCOPE")) {
 			auto error = QuackapiConsumeScopes(rest, stream.require_scope);
+			if (!error.empty()) {
+				return error;
+			}
+			continue;
+		}
+		if (QuackapiConsumeKeyword(rest, "CORS")) {
+			auto error = QuackapiParseCors(rest, stream.cors);
 			if (!error.empty()) {
 				return error;
 			}
@@ -77,12 +86,16 @@ string ParseStreamAccess(string &rest, QuackapiStream &stream) {
 			return keyword + " specified more than once";
 		}
 		target = value;
+		if (require) {
+			stream.auth_optional = QuackapiConsumeKeyword(rest, "OPTIONAL");
+		}
 	}
 }
 
 //! Grammar:
 //!   CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
-//!     [WITH (interval='1s'|1000)] [REQUIRE <auth>] [SCOPE '<scopes>'] [GROUP <group> | IN GROUP <group>]
+//!     [WITH (interval='1s'|1000)] [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scopes>'] [GROUP <group> | IN GROUP <group>]
+//!     [CORS '<origins>'|'none']
 //!     AS <select>
 //!   DROP STREAM <name>
 ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &query) {
@@ -175,6 +188,9 @@ string StreamStatement::Apply(ClientContext &context) {
 		if (StringUtil::CIEquals(stream.require_auth, group.require_auth)) {
 			stream.require_scope = QuackapiNormalizeScopes(stream.require_scope + " " + group.require_scope);
 		}
+		if (stream.cors.empty()) {
+			stream.cors = group.cors;
+		}
 	} else if (stream.pattern[0] != '/') {
 		throw InvalidInputException("Stream path must start with '/'");
 	}
@@ -210,7 +226,9 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 	     {"handler", LogicalType::VARCHAR},
 	     {"require_auth", LogicalType::VARCHAR},
 	     {"group_name", LogicalType::VARCHAR},
-	     {"require_scope", LogicalType::VARCHAR}},
+	     {"require_scope", LogicalType::VARCHAR},
+	     {"cors", LogicalType::VARCHAR},
+	     {"auth_optional", LogicalType::BOOLEAN}},
 	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotStreams(); },
 	    [](const QuackapiStream &stream) -> vector<Value> {
 		    return {Value(stream.name),
@@ -221,7 +239,9 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 		            Value(stream.handler_sql),
 		            Value(stream.require_auth),
 		            Value(stream.group_name),
-		            Value(stream.require_scope)};
+		            Value(stream.require_scope),
+		            Value(stream.cors),
+		            Value::BOOLEAN(stream.auth_optional)};
 	    }));
 }
 
