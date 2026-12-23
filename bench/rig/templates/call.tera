@@ -10,6 +10,7 @@ FROM read_json($src$
     machine() { grep -E '^cpu[0-9]' /proc/stat; }
     now() { date -u +%FT%T.%3NZ; }
     started=$(now)
+    url={{ url }}
     {{ before_load }}
     {{ beside_command }} > /dev/null 2>&1 & beside=$!
     {{ load }} -z {{ warmup }} {{ request }} > /dev/null

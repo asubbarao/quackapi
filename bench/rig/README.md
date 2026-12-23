@@ -254,6 +254,9 @@ row number, so everyone who builds it with the same DuckDB version gets the same
 | `events` | 10,000,000 | 800 MB on disk for a server with 512 MB of memory, asked for evenly and by Zipf's law |
 | `stock`, `stock_moves` | 2,000,000 | Insert, update and delete, alone, on the same few rows, and while others read |
 
+The tests that insert or delete put their table back before every repeat (`before_load` in `setup_data.sql`), through two routes that are not
+measured. Otherwise the faster server would have fewer rows left to delete in each later repeat.
+
 `setup_data.sql` declares the tests and the two server setups this needs, `duckdb writable` and `duckdb big`. In both, FastAPI and
 quackapi get the same CPU, memory and file. FastAPI writes from one process, because processes cannot share a DuckDB file
 they write, so there it can use only one of the two cores for Python. Every server has 32 handlers in both setups; the tuning run has

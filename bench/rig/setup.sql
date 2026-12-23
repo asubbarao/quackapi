@@ -74,7 +74,7 @@ FROM declared;
 -- `area` groups tests. Tests that read no data run on the DuckDB servers only, because the store cannot matter to them; `json` checks that. `rate` fixes the arrivals per second and counts waiting time; NULL means as fast as it goes.
 -- `body_file` is a file that run.tera writes, sent as the body or, when `form` is set, as a form upload.
 -- `beside` is what other clients do during the load: 'idle' clients connect and stay silent, 'slow' ones never finish a request.
--- `before_load` is a shell command run before the warmup. `during` is a second load, {method, target, body, connections, rate}, beside the measured one.
+-- `before_load` is a shell command run before the warmup; `$url` is the server's address. `during` is a second load, {method, target, body, connections, rate}, beside the measured one.
 CREATE OR REPLACE VIEW tests AS
 WITH declared AS (
     SELECT UNNEST([
