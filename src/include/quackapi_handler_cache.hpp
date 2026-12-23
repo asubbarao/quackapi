@@ -5,6 +5,9 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
+#include "quackapi_postgres_call.hpp"
+
+#include <chrono>
 #include <mutex>
 
 namespace duckdb {
@@ -32,6 +35,11 @@ struct QuackapiHandlerSignature {
 	identifier_map_t<idx_t> named_parameters;
 	case_insensitive_map_t<LogicalType> expected_types;
 	QuackapiCatalogStamp stamp;
+	//! When the handler must be described again even though the stamp still matches. Only a handler that reads an
+	//! attached Postgres database expires: that catalog has no version to compare.
+	std::chrono::steady_clock::time_point expires = std::chrono::steady_clock::time_point::max();
+	//! Set when the handler is a single postgres_query call, which needs no plan at all.
+	shared_ptr<const QuackapiPostgresCall> postgres_call;
 };
 
 //! Handler signatures by SQL text.
@@ -42,6 +50,10 @@ struct QuackapiHandlerSignature {
 class QuackapiHandlerCache {
 public:
 	static constexpr idx_t MAX_ENTRIES = 1024;
+	//! How long the parameter types of a handler over Postgres tables are trusted. A column whose type changed in
+	//! that time still gets the right comparison: the request's SQL is planned against the current table, which
+	//! casts the value once more.
+	static constexpr std::chrono::seconds POSTGRES_LIFETIME = std::chrono::seconds(1);
 
 	static QuackapiCatalogStamp Stamp(Connection &con);
 
