@@ -35,9 +35,9 @@ Sizes are estimates of one agent's time: S is under 2 hours, M is 2 to 6, L is m
 | Wave | When | Items | In parallel? |
 |------|------|-------|--------------|
 | 0 | Running now | S1, S2, S4, T1, T5, I1 to I3, D1 to D3, E1, P1, B1, R0 | Yes |
-| 1 | Now | F1, F2, F3, F4, F5 | Yes. None of them edits `HandleRequest`. |
+| 1 | Now | F1, F2, F3, F4, F5 | Yes. None of them edits `HandleRequest`. F1, F2 and F4 add `CREATE` clauses in the files R0 rewrites, so whichever merges second resolves the conflict; they get easier after R0. |
 | 2 | When 87 and 92 are on main | R1 | No. It is the only change allowed in `src/quackapi_server.cpp` while it runs. |
-| 3 | When R1 is on main | F6, F7, F8, F9, F10, F11, F12, R2, I4, I5 | Yes. After R1 each lands in its own stage. |
+| 3 | When R1 is on main | F6, F7, F8, F9, F10, F11, F12, R2, R3, I4, I5 | Yes. After R1 each lands in its own stage. |
 | 4 | When their dependencies are on main | F13, F14, F15, F16 | Yes |
 | 5 | Last | T4, the final 100-repeat run on the final build, P1 release, P2 | In that order |
 
@@ -59,7 +59,7 @@ Judge the result against the "done when" column; do not start a second copy.
 | I1 to I3 | Requests running now, cancel by ID, rolling numbers per route, saturation | 92 | `quackapi_active_requests()`, per-route rate, errors, p50 and p99 kept as counters, and busy workers, waiting and rejected requests in `quackapi_servers()` |
 | D1 to D3, E1, P1 | README rewrite, old claims and stale docs removed, example app, changelog | 91 | Install, two routes and `curl` come first; each fact has one home; the example is the application the rig measures |
 | B1 | Compare with FastAPI beyond speed, and close the gaps | none yet | All of: a handler picks its status and detail at run time, and constraint failures answer 409 or 422, not 500; status and headers from columns; `PARAM` of any DuckDB type, `PATTERN`, and repeated query values as a list; OpenAPI summary, description, tags, deprecated, and body fields documented as a body; password hashing functions; CSV and NDJSON sent in pieces past the 16 MiB cap; catch-all path captures; one tested comparison page with start-up, memory and long-run numbers |
-| R0 | Review the whole codebase for code that can be removed or simplified | none yet | Its findings are rows in this file |
+| R0 | Make the code smaller, with no behaviour change | none yet | One PR: the nine DDL nouns stop copying their fields by hand four times (`CREATE ROUTE` has 23 numbered slots, and a missed edit is silent); one helper for the dozen inspection functions; one quoted-string reader, one duration parser and one `WITH (key = value)` loop where there are eight, three and three; `quackapi_post` and `quackapi_get` no longer duplicated in scalar and table form; one find, replace and drop in the registry; dead declarations removed |
 
 ## Features
 
@@ -104,6 +104,7 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 | ID | Item | Status | Why, and done when |
 |----|------|--------|--------------------|
 | R1 | Split `HandleRequest` into stages | blocked on 87 and 92 | One function does CORS, health, static files, route matching, auth, policy, body parsing, binding, execution, encoding, compression and logging. Done when each is a function taking one request context, no behaviour changes, every test passes unchanged, and the rig shows no route slower. Size L. |
+| R3 | Per-request waste and duplication around request handling | blocked on R1 | API-key auth copies every key of a scheme on each request, looks the scheme up twice and scans linearly; middleware definitions are copied under a lock per request; `SplitPath` and the response-mode rule exist in both server and OpenAPI code; the GraphQL mount repeats auth and error handling four times. Done when each exists once and the rig shows the API-key route no slower. Size M. |
 | T3 | Run the rig's answer tests in CI | blocked on 82 | They compare quackapi's responses with FastAPI's and need no stable timing. Size S. |
 | D4 | Retire the old harness | blocked on 82 | `bench/run.sh`, the k6 scenarios and `bench/fastapi_app.py` are a second harness with different routes. Move the fan-out and LLM gateway scenarios into the rig, then delete the rest. Size S. |
 | T4 | A machine fit for published numbers | needs alok | Four-core results are preliminary. Published numbers need at least 8 dedicated cores, so server, load generator, runner and Postgres each have their own. |
