@@ -84,6 +84,10 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - One row policy no longer blocks every route that writes. Routes that touch no protected table now run; writes to a
   protected table, and anything that can't be checked, still answer 403. See [Policies](docs/guide/policies.md)
   ([#100]).
+- Stopping a `quackapi_serve(…, block := true)` process while requests ran could crash it. It now answers them first,
+  so stopping can take as long as the slowest one ([#88]).
+- Hostile requests found by a fuzzer: deeply nested JSON could end the process, `GET //host/path/` could redirect to
+  another site, and JSON that is not UTF-8 was a 500. It is now a 422, and bodies nest at most 256 levels ([#90]).
 - A request that waited for a free worker longer than `keep_alive_timeout_sec` was dropped without an answer ([#104]).
 - "Try it out" in `/docs` did not work on a page loaded over HTTPS or from another machine: `/openapi.json` named the
   server's own address ([#97]).
@@ -165,6 +169,8 @@ DuckDB 1.5.4.
 [#81]: https://github.com/asubbarao/quackapi/pull/81
 [#86]: https://github.com/asubbarao/quackapi/pull/86
 [#87]: https://github.com/asubbarao/quackapi/pull/87
+[#88]: https://github.com/asubbarao/quackapi/pull/88
+[#90]: https://github.com/asubbarao/quackapi/pull/90
 [#95]: https://github.com/asubbarao/quackapi/pull/95
 [#96]: https://github.com/asubbarao/quackapi/pull/96
 [#101]: https://github.com/asubbarao/quackapi/pull/101
