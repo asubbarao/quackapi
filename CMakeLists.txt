@@ -62,6 +62,7 @@ set(EXTENSION_SOURCES
     src/quackapi_script.cpp
     src/quackapi_graphql.cpp
     src/quackapi_error_handler.cpp
+    src/quackapi_json.cpp
     src/quackapi_mcp.cpp
     src/quackapi_mount.cpp
     src/quackapi_queue.cpp

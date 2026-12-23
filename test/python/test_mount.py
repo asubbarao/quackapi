@@ -81,6 +81,12 @@ class Behind(BaseHTTPRequestHandler):
                 time.sleep(0.4)
             self.wfile.write(b"0\r\n\r\n")
             return None
+        if path == "/closing":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"until I hang up")
+            self.close_connection = True
+            return None
         if path == "/slow":
             time.sleep(4)
         seen = {
@@ -190,6 +196,7 @@ def checks():
     first = response.read1()
     check(first == b"data: 0\n\n" and time.monotonic() - started < 0.35, "events arrive when they happen")
     check(first + response.read() == b"data: 0\n\ndata: 1\n\ndata: 2\n\n", "every event arrives")
+    check(ask("GET", "/closing")[1] == b"until I hang up", "an answer that ends when the connection does")
     try:
         ask("GET", "/cut")
         check(False, "a broken answer must not look complete")

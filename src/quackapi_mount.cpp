@@ -103,11 +103,13 @@ public:
 			out.append(buffer, static_cast<size_t>(count));
 			return Read::DATA;
 		}
-		return count == 0 && !handle.has_read_error() ? Read::DONE : Read::FAILED;
+		return count == 0 && (ends_by_closing || !handle.has_read_error()) ? Read::DONE : Read::FAILED;
 	}
 
 	unique_ptr<quackapi_httplib::Client> client;
 	quackapi_httplib::ClientImpl::StreamHandle handle;
+	//! The answer says neither its length nor that it comes in chunks.
+	bool ends_by_closing = false;
 };
 
 struct MountStatement {
@@ -282,6 +284,7 @@ unique_ptr<QuackapiForwardedAnswer> QuackapiForward(const QuackapiMount &mount, 
 	if (!length.empty() && length.size() < 19 && length.find_first_not_of("0123456789") == string::npos) {
 		answer->length = std::stoull(length);
 	}
+	answer->ends_by_closing = length.empty() && !response.has_header("Transfer-Encoding");
 	for (auto &header : response.headers) {
 		if (StringUtil::CIEquals(header.first, "Content-Type")) {
 			answer->content_type = header.second;
