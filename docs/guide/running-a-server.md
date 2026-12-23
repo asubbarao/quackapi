@@ -14,6 +14,7 @@ usable. It listens on `127.0.0.1` only. Routes you create, replace or drop take 
 | To see what is running | `FROM quackapi_servers();` |
 | To see recent requests | `FROM quackapi_requests();` |
 | To stop it | `FROM quackapi_stop(8000);` |
+| HTTPS | [a proxy in front](https.md) |
 | Other machines to reach it | `host := '0.0.0.0'`, after reading [Security](../../README.md#security) |
 
 Every option and setting, with its default, is in the

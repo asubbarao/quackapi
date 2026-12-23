@@ -376,6 +376,10 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		}
 		bind_data->limits.reuse_port = reuse_port_entry->second.GetValue<bool>();
 	}
+	auto proxies_entry = input.named_parameters.find("trusted_proxies");
+	if (proxies_entry != input.named_parameters.end()) {
+		bind_data->limits.trusted_proxies = ParseQuackapiTrustedProxies(proxies_entry->second);
+	}
 	auto cache_entry = input.named_parameters.find("handler_cache");
 	if (cache_entry != input.named_parameters.end()) {
 		if (cache_entry->second.IsNull()) {
@@ -1143,6 +1147,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "pg_dsn", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "block", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "reuse_port", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "trusted_proxies", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "cancel_on_disconnect", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "handler_cache", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "query_timeout_ms", LogicalType::BIGINT);

@@ -16,6 +16,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   [SQL execution logging](QUERY_LOGGING.md).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
   process ([#76]).
+- `trusted_proxies := '127.0.0.1'` on `quackapi_serve` gives rate limits and logs each visitor's address when a proxy is
+  in front. The new [HTTPS guide](docs/guide/https.md) has tested Caddy and nginx setups ([#97]).
 
 ### Changed
 
@@ -36,6 +38,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 ### Fixed
 
 - A request that waited for a free worker longer than `keep_alive_timeout_sec` was dropped without an answer ([#104]).
+- "Try it out" in `/docs` did not work on a page loaded over HTTPS or from another machine: `/openapi.json` named the
+  server's own address ([#97]).
 - `/openapi.json` was invalid JSON when a parameter had certain defaults, such as a date ([#78]).
 - The process could crash on exit after an HTTPS call ([#66]).
 - Outbound calls handle relative redirects, 204 answers and the response size limit correctly ([#70]).
@@ -116,3 +120,4 @@ DuckDB 1.5.4.
 [#87]: https://github.com/asubbarao/quackapi/pull/87
 [#101]: https://github.com/asubbarao/quackapi/pull/101
 [#104]: https://github.com/asubbarao/quackapi/pull/104
+[#97]: https://github.com/asubbarao/quackapi/pull/97

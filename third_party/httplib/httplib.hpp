@@ -7,7 +7,8 @@
 // at the first of a host's addresses whose port is in use, closing the
 // connection after an unparsable request or a "Connection: close" response,
 // keep-alive after a handler's 4xx/5xx, sending before polling for writability,
-// matching ".*" without a regex, and memchr/memcpy in the multipart parser.
+// matching ".*" without a regex, memchr/memcpy in the multipart parser, and
+// reading every X-Forwarded-For line.
 
 //
 //  httplib.h
@@ -13607,7 +13608,13 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       [&](const std::string &proxy) { return proxy == remote_addr; });
 
   if (is_trusted_peer && req.has_header("X-Forwarded-For")) {
-    auto x_forwarded_for = req.get_header_value("X-Forwarded-For");
+    // quackapi: a proxy may add its own line after the client's instead of
+    // extending it, so read the lines as one list.
+    std::string x_forwarded_for;
+    auto lines = req.headers.equal_range("X-Forwarded-For");
+    for (auto line = lines.first; line != lines.second; ++line) {
+      x_forwarded_for += (x_forwarded_for.empty() ? "" : ",") + line->second;
+    }
     auto derived = get_client_ip(x_forwarded_for, trusted_proxies_);
     req.remote_addr = derived.empty() ? remote_addr : derived;
   } else {
