@@ -7,7 +7,8 @@
 // at the first of a host's addresses whose port is in use, closing the
 // connection after an unparsable request or a "Connection: close" response,
 // keep-alive after a handler's 4xx/5xx, sending before polling for writability,
-// matching ".*" without a regex, and memchr/memcpy in the multipart parser.
+// matching ".*" without a regex, memchr/memcpy in the multipart parser, and
+// reading every X-Forwarded-For line.
 
 //
 //  httplib.h
@@ -13543,6 +13544,12 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   res.version = "HTTP/1.1";
   res.headers = default_headers_;
 
+  // quackapi: a response that says "Connection: close" is the last one, whichever path wrote it. Reading on could
+  // take the rest of a rejected request for a new one.
+  auto close_after_last_response = detail::scope_exit([&]() {
+    if (res.get_header_value("Connection") == "close") { connection_closed = true; }
+  });
+
   // Request line and headers
   if (!parse_request_line(line_reader.ptr(), req)) {
     // quackapi: what follows an unparsable request must not be read as a new one.
@@ -13601,7 +13608,13 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       [&](const std::string &proxy) { return proxy == remote_addr; });
 
   if (is_trusted_peer && req.has_header("X-Forwarded-For")) {
-    auto x_forwarded_for = req.get_header_value("X-Forwarded-For");
+    // quackapi: a proxy may add its own line after the client's instead of
+    // extending it, so read the lines as one list.
+    std::string x_forwarded_for;
+    auto lines = req.headers.equal_range("X-Forwarded-For");
+    for (auto line = lines.first; line != lines.second; ++line) {
+      x_forwarded_for += (x_forwarded_for.empty() ? "" : ",") + line->second;
+    }
     auto derived = get_client_ip(x_forwarded_for, trusted_proxies_);
     req.remote_addr = derived.empty() ? remote_addr : derived;
   } else {
@@ -13675,7 +13688,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     if (pre_routing_handler_ &&
         pre_routing_handler_(req, res) == HandlerResponse::Handled) {
       if (res.status == -1) { res.status = StatusCode::OK_200; }
-      return write_response(strm, close_connection, req, res);
+      // quackapi: with_content adds Content-Length; without it a client waits for the close to end the answer.
+      return write_response_with_content(strm, close_connection, req, res);
     }
     // Find matching WebSocket handler
     for (const auto &entry : websocket_handlers_) {

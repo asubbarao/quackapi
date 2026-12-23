@@ -37,6 +37,50 @@
 
 namespace duckdb {
 
+QuackapiRequestTransaction::~QuackapiRequestTransaction() {
+	Rollback();
+}
+
+void QuackapiRequestTransaction::Begin(Connection &con) {
+	con.context->transaction.BeginTransaction();
+	connection = &con;
+}
+
+void QuackapiRequestTransaction::Commit() {
+	if (connection && connection->HasActiveTransaction()) {
+		connection->context->transaction.Commit();
+	}
+	connection = nullptr;
+}
+
+void QuackapiRequestTransaction::Rollback() {
+	try {
+		if (connection && connection->HasActiveTransaction()) {
+			connection->context->transaction.Rollback(nullptr);
+		}
+	} catch (std::exception &) {
+		// An invalidated database cannot roll back either. The request has its own error to report.
+	}
+	connection = nullptr;
+}
+
+optional_ptr<DataChunk> QuackapiDirectResult::Next() {
+	if (done) {
+		return nullptr;
+	}
+	if (rows) {
+		chunk.Reset();
+		done = !rows->Scan(scan, chunk);
+	} else {
+		done = true;
+	}
+	if (chunk.size() == 0) {
+		return nullptr;
+	}
+	chunk.Flatten();
+	return &chunk;
+}
+
 bool QuackapiDirectSelect::IsCandidate(const SQLStatement &statement) {
 	if (statement.type != StatementType::SELECT_STATEMENT) {
 		return false;
@@ -370,16 +414,17 @@ static unique_ptr<ColumnDataCollection> RunLookup(ClientContext &context, TableL
 	return rows;
 }
 
-unique_ptr<QueryResult> QuackapiDirectSelect::TryRun(Connection &con, const SQLStatement &statement,
-                                                     const identifier_map_t<BoundParameterData> &parameters,
-                                                     bool &applicable) {
+unique_ptr<QuackapiDirectResult> QuackapiDirectSelect::TryRun(Connection &con, const SQLStatement &statement,
+                                                              const identifier_map_t<BoundParameterData> &parameters,
+                                                              bool &applicable) {
 	for (auto &parameter : statement.named_param_map) {
 		if (parameters.find(parameter.first) == parameters.end()) {
 			return nullptr;
 		}
 	}
 	auto &context = *con.context;
-	unique_ptr<QueryResult> result;
+	auto result = make_uniq<QuackapiDirectResult>();
+	bool ran = false;
 	try {
 		context.RunFunctionInTransaction([&]() {
 			if (IsObserved(context)) {
@@ -404,43 +449,46 @@ unique_ptr<QueryResult> QuackapiDirectSelect::TryRun(Connection &con, const SQLS
 					extension.post_bind_function(input, bound);
 				}
 			}
-			auto &properties = binder->GetStatementProperties();
 			auto &plan = *bound.plan;
-			if (!properties.modified_databases.empty()) {
+			if (!binder->GetStatementProperties().modified_databases.empty()) {
 				applicable = false;
 				return;
 			}
-			unique_ptr<ColumnDataCollection> rows;
 			TableLookup lookup;
 			if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION && plan.children.size() == 1 &&
 			    plan.children[0]->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN && ArePure(plan.expressions)) {
-				DataChunk row;
-				row.Initialize(context, bound.types, 1);
-				ExpressionExecutor executor(context, plan.expressions);
-				executor.Execute(row);
-				rows = make_uniq<ColumnDataCollection>(context, bound.types);
-				rows->Append(row);
+				result->executor = make_uniq<ExpressionExecutor>(context, plan.expressions);
+				result->chunk.Initialize(context, bound.types, 1);
+				result->executor->Execute(result->chunk);
+				result->binder = std::move(binder);
+				result->plan = std::move(bound.plan);
 			} else if (MatchLookup(plan, lookup)) {
-				rows = RunLookup(context, lookup, bound.types, applicable);
+				result->rows = RunLookup(context, lookup, bound.types, applicable);
+				if (!result->rows) {
+					return;
+				}
+				result->rows->InitializeScan(result->scan);
+				result->rows->InitializeScanChunk(result->chunk);
 			} else {
 				applicable = false;
-			}
-			if (!rows) {
 				return;
 			}
 			context.InterruptCheck();
-			result = make_uniq<QueryResult>(StatementType::SELECT_STATEMENT, properties, std::move(bound.names),
-			                                std::move(rows), context.GetClientProperties());
+			result->names = std::move(bound.names);
+			result->types = std::move(bound.types);
+			ran = true;
 		});
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		if (error.Type() == ExceptionType::INTERRUPT) {
-			return make_uniq<QueryResult>(std::move(error));
+			result = make_uniq<QuackapiDirectResult>();
+			result->error = std::move(error);
+			return result;
 		}
 		// DuckDB reports every other failure itself, so its messages and error types stay the same.
 		return nullptr;
 	}
-	return result;
+	return ran ? std::move(result) : nullptr;
 }
 
 } // namespace duckdb

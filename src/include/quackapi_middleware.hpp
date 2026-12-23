@@ -129,13 +129,8 @@ private:
 };
 
 //! Parser extension for CREATE [OR REPLACE] / DROP MIDDLEWARE.
-class MiddlewareDdlParserExtension : public ParserExtension {
-public:
-	MiddlewareDdlParserExtension();
-};
+ParserExtension MiddlewareDdlParserExtension();
 
-//! Internal DDL application table function (registered by the extension).
-TableFunction GetApplyMiddlewareFunction();
 //! Introspection: name, phase, group_name, handler_sql, registration_order.
 TableFunction GetQuackapiMiddlewaresFunction();
 

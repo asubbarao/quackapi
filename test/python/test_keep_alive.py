@@ -3,6 +3,7 @@
 Usage: python test/python/test_keep_alive.py DUCKDB_BINARY QUACKAPI_EXTENSION
 """
 
+import resource
 import socket
 import subprocess
 import sys
@@ -11,6 +12,9 @@ import time
 from pathlib import Path
 
 PORT = 29361
+DEFAULTS_PORT = 29362
+FEW_FILES_PORT = 29363
+MANY = 1000
 
 
 def wait_for_server(process, port):
@@ -26,8 +30,8 @@ def wait_for_server(process, port):
 
 
 class Client:
-    def __init__(self):
-        self.socket = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+    def __init__(self, port=PORT, timeout=10):
+        self.socket = socket.create_connection(("127.0.0.1", port), timeout=timeout)
         self.buffer = b""
 
     def send(self, path, method="GET", body=b"", headers=""):
@@ -133,6 +137,19 @@ def test_slow_requests_do_not_hold_workers():
     check(elapsed < 6, f"half-sent request stayed open for {elapsed:.1f}s, expected about 2")
 
 
+def test_truncated_request_ends_at_once():
+    # The poller reported such a client again and again, so a worker spun until the idle timeout.
+    for request in (b"GET /hello HTTP/1.1\r\nHost: loc", Client.encode("/hello") + b"GET /he"):
+        client = Client()
+        started = time.monotonic()
+        client.socket.sendall(request)
+        client.socket.shutdown(socket.SHUT_WR)
+        while client.socket.recv(65536):
+            pass
+        elapsed = time.monotonic() - started
+        check(elapsed < 1, f"a truncated request stayed open for {elapsed:.1f}s")
+
+
 def test_unparsable_request_closes():
     for request in (b"NONSENSE\r\n\r\n", b"GET / HTTP/1.1\r\nbad header\r\n\r\n"):
         client = Client()
@@ -154,6 +171,55 @@ def test_max_count_and_idle_timeout():
     check(client.closed(), "keep_alive_timeout_sec")
     elapsed = time.monotonic() - started
     check(1.5 < elapsed < 6, f"idle connection closed after {elapsed:.1f}s, expected about 2")
+
+
+def test_waiting_requests_outlive_the_idle_timeout():
+    # Two workers and a client count that makes the last ones wait past keep_alive_timeout_sec := 2.
+    clients = [Client(timeout=30) for _ in range(8)]
+    started = time.monotonic()
+    for client in clients:
+        client.send("/sleep")
+    for client in clients:
+        check(client.read()[0] == 200, "request that waited for a worker")
+    elapsed = time.monotonic() - started
+    check(elapsed > 3.5, f"the requests took {elapsed:.1f}s, too little to outwait the idle timeout")
+
+
+def test_many_connections():
+    # Every connection is open before the first request, as with a load balancer or a busy page.
+    clients = [Client(DEFAULTS_PORT, timeout=30) for _ in range(MANY)]
+    for _ in range(2):
+        for client in clients:
+            client.send("/hello")
+        for client in clients:
+            check(client.read()[0] == 200, f"request on one of {MANY} connections")
+
+
+def test_connections_leave_files_for_the_database(binary, extension):
+    # 128 open files, far more connections: the surplus is refused and queries can still open files.
+    process = start(
+        binary,
+        f"""LOAD '{extension}';
+CREATE ROUTE file GET '/file' AS SELECT count(*) AS n FROM read_text('{Path(__file__).resolve()}');
+SELECT * FROM quackapi_serve({FEW_FILES_PORT}, host := '127.0.0.1', access_log := false, worker_threads := 2);
+""",
+        files=128,
+    )
+    try:
+        wait_for_server(process, FEW_FILES_PORT)
+        served = 0
+        clients = [Client(FEW_FILES_PORT) for _ in range(300)]
+        for client in clients:
+            try:
+                answer = client.get("/file")
+            except (EOFError, ConnectionError):
+                continue
+            check(answer[0] == 200, f"query beside many connections: {answer}")
+            served += 1
+        check(32 <= served < 128, f"{served} connections served with 128 files")
+    finally:
+        process.kill()
+        process.wait()
 
 
 def test_admission_limit():
@@ -181,35 +247,58 @@ def test_stop_answers_running_requests(process):
     check(process.wait(timeout=15) == 0, "exit code")
 
 
+def start(binary, sql, files):
+    def limit_files():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (files, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+
+    process = subprocess.Popen(
+        [binary, "-unsigned", "-init", "/dev/null", ":memory:"],
+        stdin=subprocess.PIPE,
+        text=True,
+        preexec_fn=limit_files,
+    )
+    process.stdin.write(sql)
+    process.stdin.flush()
+    return process
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit("Usage: test_keep_alive.py DUCKDB_BINARY QUACKAPI_EXTENSION")
     extension = str(Path(sys.argv[2]).resolve()).replace("'", "''")
-    process = subprocess.Popen(
-        [sys.argv[1], "-unsigned", "-init", "/dev/null", ":memory:"], stdin=subprocess.PIPE, text=True
-    )
-    try:
-        process.stdin.write(
-            f"""LOAD '{extension}';
+    files = max(4 * MANY, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+    resource.setrlimit(resource.RLIMIT_NOFILE, (files, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+    process = start(
+        sys.argv[1],
+        f"""LOAD '{extension}';
 CREATE ROUTE hello GET '/hello' AS SELECT 'world' AS msg;
 CREATE ROUTE item GET '/item/:id' AS SELECT $id::INTEGER AS id;
 CREATE ROUTE slow GET '/slow' AS SELECT count(*) AS n FROM range(1000000000) t(i) WHERE i % 7 = 3;
+CREATE ROUTE sleep GET '/sleep' AS SELECT sleep_ms(1000) AS slept;
 SELECT * FROM quackapi_serve({PORT}, host := '127.0.0.1', access_log := false, worker_threads := 2,
 	max_pending_requests := 20, keep_alive_max_count := 50, keep_alive_timeout_sec := 2);
-"""
-        )
-        process.stdin.flush()
+SELECT * FROM quackapi_serve({DEFAULTS_PORT}, host := '127.0.0.1', access_log := false, keep_alive_timeout_sec := 30);
+""",
+        files,
+    )
+    try:
         wait_for_server(process, PORT)
+        wait_for_server(process, DEFAULTS_PORT)
         for test in (
             test_idle_connections_do_not_hold_workers,
             test_pipelined_requests,
             test_errors_keep_the_connection,
             test_slow_requests_do_not_hold_workers,
+            test_truncated_request_ends_at_once,
             test_unparsable_request_closes,
             test_max_count_and_idle_timeout,
+            test_waiting_requests_outlive_the_idle_timeout,
+            test_many_connections,
         ):
             test()
             print("ok", test.__name__, flush=True)
+        test_connections_leave_files_for_the_database(sys.argv[1], extension)
+        print("ok test_connections_leave_files_for_the_database", flush=True)
         time.sleep(4)  # let the connections above expire
         test_admission_limit()
         print("ok test_admission_limit", flush=True)

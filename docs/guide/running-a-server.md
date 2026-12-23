@@ -14,6 +14,7 @@ usable. It listens on `127.0.0.1` only. Routes you create, replace or drop take 
 | To see what is running | `FROM quackapi_servers();` |
 | To see recent requests | `FROM quackapi_requests();` |
 | To stop it | `FROM quackapi_stop(8000);` |
+| HTTPS | [a proxy in front](https.md) |
 | Other machines to reach it | `host := '0.0.0.0'`, after reading [Security](../../README.md#security) |
 
 Every option and setting, with its default, is in the
@@ -26,7 +27,8 @@ HTTP concurrency is server-wide: by default up to 32 requests are active at
 once (`worker_threads`). On Linux and macOS a worker is taken per request, so an
 open connection that is not sending anything costs no worker; on Windows each open
 connection holds one. Up to `worker_threads + max_pending_requests` connections
-(32 + 256) can be open. These are configurable server-wide limits,
+(32 + 10,000) can be open, or 64 fewer than the process may open files
+(`ulimit -n`) if that is lower. These are configurable server-wide limits,
 not per-route limits; all routes share the same pool. Connections past the limit
 are closed without a guaranteed HTTP error response. This is separate
 from DuckDB's `threads` setting, which controls query execution.

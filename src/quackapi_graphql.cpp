@@ -11,12 +11,15 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
-#include "duckdb/parser/parser_extension.hpp"
 
+#include "quackapi_clause.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_listing.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_validation.hpp"
 
 namespace duckdb {
 
@@ -26,20 +29,6 @@ string GraphqlError(const string &message) {
 	return "{\"errors\":[{\"message\":\"" + QuackapiJsonEscape(message) + "\"}]}";
 }
 
-string QuoteIdent(const string &ident) {
-	string out = "\"";
-	for (char c : ident) {
-		if (c == '"') {
-			out += "\"\"";
-		} else {
-			out += c;
-		}
-	}
-	out += "\"";
-	return out;
-}
-
-//! GraphQL Name: [_A-Za-z][_0-9A-Za-z]* — character scan, no regex.
 bool IsGraphqlNameStart(char c) {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
 }
@@ -325,8 +314,8 @@ bool ColumnExists(Connection &con, const string &table, const string &column) {
 }
 
 string QuoteGraphqlObject(const GraphqlCatalogObject &object) {
-	return QuoteIdent(object.database_name) + "." + QuoteIdent(object.schema_name) + "." +
-	       QuoteIdent(object.object_name);
+	return QuackapiQuoteIdentifier(object.database_name) + "." + QuackapiQuoteIdentifier(object.schema_name) + "." +
+	       QuackapiQuoteIdentifier(object.object_name);
 }
 
 bool GraphqlLegacyOpenEnabled(Connection &con) {
@@ -351,7 +340,7 @@ string SelectTableJson(Connection &con, const string &source_sql, const vector<s
 		if (c > 0) {
 			select_list += ", ";
 		}
-		select_list += QuoteIdent(columns[c]);
+		select_list += QuackapiQuoteIdentifier(columns[c]);
 	}
 	// Build json_object('col', "col", …) so types follow DuckDB → JSON.
 	string json_obj = "json_object(";
@@ -359,7 +348,7 @@ string SelectTableJson(Connection &con, const string &source_sql, const vector<s
 		if (c > 0) {
 			json_obj += ", ";
 		}
-		json_obj += "'" + StringUtil::Replace(columns[c], "'", "''") + "', " + QuoteIdent(columns[c]);
+		json_obj += "'" + StringUtil::Replace(columns[c], "'", "''") + "', " + QuackapiQuoteIdentifier(columns[c]);
 	}
 	json_obj += ")";
 
@@ -408,185 +397,117 @@ string SelectTableJson(Connection &con, const string &source_sql, const vector<s
 // CREATE / DROP GRAPHQL FOR TABLE (allowlist for built-in /graphql)
 //===--------------------------------------------------------------------===//
 
-//! Parse a SQL identifier: bare token OR double-quoted with "" escapes.
-bool ParseIdent(string &rest, string &out) {
-	rest = QuackapiTrim(rest);
-	if (rest.empty()) {
-		return false;
-	}
-	if (rest[0] == '"') {
-		string result;
-		idx_t i = 1;
-		while (i < rest.size()) {
-			if (rest[i] == '"') {
-				if (i + 1 < rest.size() && rest[i + 1] == '"') {
-					result += '"';
-					i += 2;
-					continue;
-				}
-				out = result;
-				rest = QuackapiTrim(rest.substr(i + 1));
-				return !out.empty();
-			}
-			result += rest[i];
-			i++;
-		}
-		return false; // unterminated
-	}
-	// Bare identifier: up to whitespace or comma.
-	idx_t i = 0;
-	while (i < rest.size() && !StringUtil::CharacterIsSpace(rest[i]) && rest[i] != ',') {
-		if (rest[i] == '"') {
-			return false;
-		}
-		i++;
-	}
-	if (i == 0) {
-		return false;
-	}
-	out = rest.substr(0, i);
-	rest = QuackapiTrim(rest.substr(i));
-	return true;
-}
+//! CREATE / DROP GRAPHQL FOR TABLE, DROP GRAPHQL ALL, CREATE / DROP GRAPHQL ROUTE.
+struct GraphqlStatement {
+	static constexpr const char *FUNCTION = "quackapi_apply_graphql";
 
-bool ParseTableList(string &rest, vector<string> &tables, string &err) {
-	tables.clear();
-	while (true) {
-		string name;
-		if (!ParseIdent(rest, name)) {
-			err = "invalid table name — use a bare identifier or \"quoted\"\"ident\"";
-			return false;
-		}
-		if (name.find('\'') != string::npos) {
-			err = "invalid table name";
-			return false;
-		}
-		tables.push_back(name);
-		rest = QuackapiTrim(rest);
-		if (rest.empty()) {
-			return true;
-		}
-		if (rest[0] == ',') {
-			rest = QuackapiTrim(rest.substr(1));
-			if (rest.empty()) {
-				err = "trailing comma in table list";
-				return false;
-			}
-			continue;
-		}
-		err = "unexpected trailing content after table list";
-		return false;
-	}
-}
+	enum class Action : uint8_t { CREATE_TABLES, DROP_TABLES, CLEAR_TABLES, CREATE_ROUTE, DROP_ROUTE };
 
-struct GraphqlDdlParseData : public ParserExtensionParseData {
-	//! "CREATE" | "DROP" | "CLEAR" | "CREATE_ROUTE" | "DROP_ROUTE"
-	string action;
+	Action action = Action::CREATE_TABLES;
 	bool or_replace = false;
 	vector<string> tables;
-	//! CREATE/DROP GRAPHQL ROUTE fields
-	string route_name;
-	string method = "POST";
-	string path;
-	string require_auth;
-	idx_t limit = QUACKAPI_GRAPHQL_DEFAULT_LIMIT;
-	bool has_limit = false;
+	//! For the ROUTE actions. The other actions leave it empty.
+	QuackapiGraphqlRoute route;
 
-	unique_ptr<ParserExtensionParseData> Copy() const override {
-		auto copy = make_uniq<GraphqlDdlParseData>();
-		copy->action = action;
-		copy->or_replace = or_replace;
-		copy->tables = tables;
-		copy->route_name = route_name;
-		copy->method = method;
-		copy->path = path;
-		copy->require_auth = require_auth;
-		copy->limit = limit;
-		copy->has_limit = has_limit;
-		return std::move(copy);
-	}
-	string ToString() const override {
-		if (action == "CLEAR") {
-			return "DROP GRAPHQL ALL";
-		}
-		if (action == "DROP_ROUTE") {
-			return "DROP GRAPHQL ROUTE " + route_name;
-		}
-		if (action == "CREATE_ROUTE") {
-			string s = string(or_replace ? "CREATE OR REPLACE" : "CREATE") + " GRAPHQL ROUTE " + route_name + " " +
-			           method + " '" + path + "' FROM";
-			for (idx_t i = 0; i < tables.size(); i++) {
-				s += (i == 0 ? " " : ", ") + tables[i];
-			}
-			if (!require_auth.empty()) {
-				s += " REQUIRE " + require_auth;
-			}
-			if (has_limit) {
-				s += " LIMIT " + std::to_string(limit);
-			}
-			return s;
-		}
-		string s = action + " GRAPHQL FOR TABLE";
-		for (idx_t i = 0; i < tables.size(); i++) {
-			s += (i == 0 ? " " : ", ") + tables[i];
-		}
-		return s;
-	}
+	string ToString() const;
+	string Apply(ClientContext &context);
+
+private:
+	string CreateTables(QuackapiState &state, Connection &con) const;
+	string DropTables(QuackapiState &state) const;
+	string CreateRoute(QuackapiState &state, Connection &con);
 };
 
-//! Parse table list that may be followed by REQUIRE / LIMIT keywords.
-bool ParseTableListUntilKeywords(string &rest, vector<string> &tables, string &err) {
-	tables.clear();
-	while (true) {
-		rest = QuackapiTrim(rest);
-		if (rest.empty()) {
-			if (tables.empty()) {
-				err = "expected at least one table name";
-				return false;
-			}
-			return true;
-		}
-		auto upper = StringUtil::Upper(rest);
-		// Stop before optional clauses.
-		if ((StringUtil::StartsWith(upper, "REQUIRE") && (rest.size() == 7 || StringUtil::CharacterIsSpace(rest[7]))) ||
-		    (StringUtil::StartsWith(upper, "LIMIT") && (rest.size() == 5 || StringUtil::CharacterIsSpace(rest[5])))) {
-			if (tables.empty()) {
-				err = "expected at least one table name before " + rest.substr(0, 6);
-				return false;
-			}
-			return true;
-		}
+using GraphqlAction = GraphqlStatement::Action;
+
+string RouteDescription(const QuackapiGraphqlRoute &route) {
+	return route.method + " " + route.path + " FROM " + QuackapiJoinNames(route.tables) +
+	       (route.require_auth.empty() ? "" : " REQUIRE " + route.require_auth) + " LIMIT " +
+	       std::to_string(route.limit);
+}
+
+string GraphqlStatement::ToString() const {
+	switch (action) {
+	case Action::CLEAR_TABLES:
+		return "DROP GRAPHQL ALL";
+	case Action::DROP_ROUTE:
+		return "DROP GRAPHQL ROUTE " + route.name;
+	case Action::CREATE_ROUTE:
+		return "CREATE GRAPHQL ROUTE " + route.name + " " + RouteDescription(route);
+	default:
+		return string(action == Action::DROP_TABLES ? "DROP" : "CREATE") + " GRAPHQL FOR TABLE " +
+		       QuackapiJoinNames(tables);
+	}
+}
+
+//! <table> [, <table> ...], at least one. Returns an error message, or an empty string; `rest` is what follows the
+//! list.
+string ParseTableList(string &rest, vector<string> &tables) {
+	do {
 		string name;
-		if (!ParseIdent(rest, name)) {
-			err = "invalid table name — use a bare identifier or \"quoted\"\"ident\"";
-			return false;
+		if (!QuackapiConsumeIdentifier(rest, name)) {
+			return "invalid table name — use a bare identifier or \"quoted\"\"ident\"";
 		}
 		if (name.find('\'') != string::npos) {
-			err = "invalid table name";
-			return false;
+			return "invalid table name";
 		}
 		tables.push_back(name);
-		rest = QuackapiTrim(rest);
-		if (rest.empty()) {
-			return true;
+		if (rest.empty() || rest[0] != ',') {
+			return string();
 		}
-		if (rest[0] == ',') {
-			rest = QuackapiTrim(rest.substr(1));
-			if (rest.empty()) {
-				err = "trailing comma in table list";
-				return false;
-			}
-			continue;
-		}
-		// Next token may be REQUIRE/LIMIT — loop will stop.
-		upper = StringUtil::Upper(rest);
-		if ((StringUtil::StartsWith(upper, "REQUIRE") && (rest.size() == 7 || StringUtil::CharacterIsSpace(rest[7]))) ||
-		    (StringUtil::StartsWith(upper, "LIMIT") && (rest.size() == 5 || StringUtil::CharacterIsSpace(rest[5])))) {
-			return true;
-		}
-		err = "unexpected trailing content after table list";
-		return false;
+		rest = QuackapiTrim(rest.substr(1));
+	} while (!rest.empty());
+	return "trailing comma in table list";
+}
+
+//! <name> POST '<path>' FROM <tables> [REQUIRE <auth>] [LIMIT <n>]
+string ParseGraphqlRoute(string &rest, QuackapiGraphqlRoute &route) {
+	route.name = QuackapiConsumeToken(rest);
+	if (rest.empty()) {
+		return "CREATE GRAPHQL ROUTE <name> POST '<path>' FROM <table> [, …]";
 	}
+	route.method = StringUtil::Upper(QuackapiConsumeToken(rest));
+	if (route.method != "POST") {
+		return "CREATE GRAPHQL ROUTE only supports POST in v0 (got " + route.method + ")";
+	}
+	if (!QuackapiConsumeQuoted(rest, route.path)) {
+		return "Expected quoted '<path>' after POST";
+	}
+	if (route.path.empty() || route.path[0] != '/') {
+		return "GraphQL route path must be absolute (start with '/')";
+	}
+	if (!QuackapiConsumeKeyword(rest, "FROM")) {
+		return "Expected FROM <table> [, …] after path";
+	}
+	if (rest.empty() || QuackapiStartsWithKeyword(rest, "REQUIRE") || QuackapiStartsWithKeyword(rest, "LIMIT")) {
+		return "CREATE GRAPHQL ROUTE: expected at least one table name";
+	}
+	auto error = ParseTableList(rest, route.tables);
+	if (!error.empty()) {
+		return "CREATE GRAPHQL ROUTE: " + error;
+	}
+	while (!rest.empty()) {
+		if (QuackapiConsumeKeyword(rest, "REQUIRE")) {
+			route.require_auth = QuackapiConsumeToken(rest);
+			if (route.require_auth.empty()) {
+				return "REQUIRE expects an auth name";
+			}
+		} else if (QuackapiConsumeKeyword(rest, "LIMIT")) {
+			auto token = QuackapiConsumeToken(rest);
+			Value limit;
+			if (token.empty() || token.find_first_not_of("0123456789") != string::npos ||
+			    !QuackapiTryCast(Value(token), LogicalType::UBIGINT, limit)) {
+				return "LIMIT expects a positive integer";
+			}
+			route.limit = limit.GetValue<uint64_t>();
+			if (route.limit == 0 || route.limit > 100000) {
+				return "LIMIT must be between 1 and 100000";
+			}
+		} else {
+			return "Unexpected trailing content after GRAPHQL ROUTE: " + rest;
+		}
+	}
+	return string();
 }
 
 //! Grammar:
@@ -597,447 +518,137 @@ bool ParseTableListUntilKeywords(string &rest, vector<string> &tables, string &e
 //!        [REQUIRE <auth>] [LIMIT <n>]
 //!   DROP GRAPHQL ROUTE <name>
 ParserExtensionParseResult GraphqlDdlParse(ParserExtensionInfo *, const string &query) {
-	auto q = QuackapiTrim(query);
-	auto upper = StringUtil::Upper(q);
-
-	// DROP GRAPHQL ALL — token boundary so "DROP GRAPHQL ALLOWED" is not ours.
-	if (StringUtil::StartsWith(upper, "DROP GRAPHQL ALL") &&
-	    (upper.size() == 16 || (!StringUtil::CharacterIsAlphaNumeric(upper[16]) && upper[16] != '_'))) {
-		auto tail = QuackapiTrim(q.substr(16));
-		if (!tail.empty()) {
-			return ParserExtensionParseResult("DROP GRAPHQL ALL takes no arguments");
+	auto rest = QuackapiTrim(query);
+	GraphqlStatement statement;
+	string error;
+	if (QuackapiConsumeKeyword(rest, "DROP GRAPHQL ALL")) {
+		statement.action = GraphqlAction::CLEAR_TABLES;
+		error = rest.empty() ? string() : "DROP GRAPHQL ALL takes no arguments";
+	} else if (QuackapiConsumePrefix(rest, "DROP GRAPHQL ROUTE")) {
+		statement.action = GraphqlAction::DROP_ROUTE;
+		statement.route.name = rest;
+		error = QuackapiIsSingleName(rest) ? string() : "DROP GRAPHQL ROUTE expects a single route name";
+	} else if (QuackapiConsumeCreate(rest, "GRAPHQL ROUTE", statement.or_replace)) {
+		statement.action = GraphqlAction::CREATE_ROUTE;
+		error = ParseGraphqlRoute(rest, statement.route);
+	} else if (QuackapiConsumePrefix(rest, "DROP GRAPHQL FOR TABLE")) {
+		statement.action = GraphqlAction::DROP_TABLES;
+		error = ParseTableList(rest, statement.tables);
+		if (error.empty() && !rest.empty()) {
+			error = "unexpected trailing content after table list";
 		}
-		auto data = make_uniq<GraphqlDdlParseData>();
-		data->action = "CLEAR";
-		return ParserExtensionParseResult(std::move(data));
-	}
-
-	// DROP GRAPHQL ROUTE <name>
-	if (StringUtil::StartsWith(upper, "DROP GRAPHQL ROUTE ")) {
-		auto name = QuackapiTrim(q.substr(19));
-		if (name.empty() || name.find(' ') != string::npos) {
-			return ParserExtensionParseResult("DROP GRAPHQL ROUTE expects a single route name");
+		error = error.empty() ? error : "DROP GRAPHQL FOR TABLE: " + error;
+	} else if (QuackapiConsumeCreate(rest, "GRAPHQL FOR TABLE", statement.or_replace)) {
+		statement.action = GraphqlAction::CREATE_TABLES;
+		error = ParseTableList(rest, statement.tables);
+		if (error.empty() && !rest.empty()) {
+			error = "unexpected trailing content after table list";
 		}
-		auto data = make_uniq<GraphqlDdlParseData>();
-		data->action = "DROP_ROUTE";
-		data->route_name = name;
-		return ParserExtensionParseResult(std::move(data));
-	}
-
-	// CREATE [OR REPLACE] GRAPHQL ROUTE …
-	bool route_or_replace = false;
-	idx_t route_pos = 0;
-	if (StringUtil::StartsWith(upper, "CREATE GRAPHQL ROUTE ")) {
-		route_pos = 21;
-	} else if (StringUtil::StartsWith(upper, "CREATE OR REPLACE GRAPHQL ROUTE ")) {
-		route_pos = 32;
-		route_or_replace = true;
-	}
-	if (route_pos > 0) {
-		auto rest = QuackapiTrim(q.substr(route_pos));
-		// <name>
-		auto sp = rest.find(' ');
-		if (sp == string::npos) {
-			return ParserExtensionParseResult("CREATE GRAPHQL ROUTE <name> POST '<path>' FROM <table> [, …]");
-		}
-		auto name = rest.substr(0, sp);
-		rest = QuackapiTrim(rest.substr(sp));
-		// POST
-		sp = rest.find(' ');
-		if (sp == string::npos) {
-			return ParserExtensionParseResult("Expected POST '<path>' after GRAPHQL ROUTE name");
-		}
-		auto method = StringUtil::Upper(rest.substr(0, sp));
-		if (method != "POST") {
-			return ParserExtensionParseResult("CREATE GRAPHQL ROUTE only supports POST in v0 (got " + method + ")");
-		}
-		rest = QuackapiTrim(rest.substr(sp));
-		// '<path>'
-		if (rest.empty() || rest[0] != '\'') {
-			return ParserExtensionParseResult("Expected quoted '<path>' after POST");
-		}
-		auto path_end = rest.find('\'', 1);
-		if (path_end == string::npos) {
-			return ParserExtensionParseResult("Unterminated GraphQL route path");
-		}
-		auto path = rest.substr(1, path_end - 1);
-		if (path.empty() || path[0] != '/') {
-			return ParserExtensionParseResult("GraphQL route path must be absolute (start with '/')");
-		}
-		rest = QuackapiTrim(rest.substr(path_end + 1));
-		// FROM
-		auto rest_u = StringUtil::Upper(rest);
-		if (!StringUtil::StartsWith(rest_u, "FROM") || !(rest.size() == 4 || StringUtil::CharacterIsSpace(rest[4]))) {
-			return ParserExtensionParseResult("Expected FROM <table> [, …] after path");
-		}
-		rest = QuackapiTrim(rest.substr(4));
-		vector<string> tables;
-		string err;
-		if (!ParseTableListUntilKeywords(rest, tables, err)) {
-			return ParserExtensionParseResult("CREATE GRAPHQL ROUTE: " + err);
-		}
-		string require_auth;
-		idx_t limit = QUACKAPI_GRAPHQL_DEFAULT_LIMIT;
-		bool has_limit = false;
-		for (int round = 0; round < 4; round++) {
-			rest = QuackapiTrim(rest);
-			if (rest.empty()) {
-				break;
-			}
-			rest_u = StringUtil::Upper(rest);
-			if (StringUtil::StartsWith(rest_u, "REQUIRE") &&
-			    (rest.size() == 7 || StringUtil::CharacterIsSpace(rest[7]))) {
-				rest = QuackapiTrim(rest.substr(7));
-				idx_t te = 0;
-				while (te < rest.size() && !StringUtil::CharacterIsSpace(rest[te])) {
-					te++;
-				}
-				if (te == 0) {
-					return ParserExtensionParseResult("REQUIRE expects an auth name");
-				}
-				require_auth = rest.substr(0, te);
-				rest = QuackapiTrim(rest.substr(te));
-				continue;
-			}
-			if (StringUtil::StartsWith(rest_u, "LIMIT") &&
-			    (rest.size() == 5 || StringUtil::CharacterIsSpace(rest[5]))) {
-				rest = QuackapiTrim(rest.substr(5));
-				idx_t te = 0;
-				while (te < rest.size() && !StringUtil::CharacterIsSpace(rest[te])) {
-					te++;
-				}
-				if (te == 0) {
-					return ParserExtensionParseResult("LIMIT expects a positive integer");
-				}
-				auto lim_s = rest.substr(0, te);
-				for (char c : lim_s) {
-					if (c < '0' || c > '9') {
-						return ParserExtensionParseResult("LIMIT expects a positive integer");
-					}
-				}
-				try {
-					limit = (idx_t)std::stoull(lim_s);
-				} catch (...) {
-					return ParserExtensionParseResult("LIMIT expects a positive integer");
-				}
-				if (limit == 0 || limit > 100000) {
-					return ParserExtensionParseResult("LIMIT must be between 1 and 100000");
-				}
-				has_limit = true;
-				rest = QuackapiTrim(rest.substr(te));
-				continue;
-			}
-			return ParserExtensionParseResult("Unexpected trailing content after GRAPHQL ROUTE: " + rest);
-		}
-		auto data = make_uniq<GraphqlDdlParseData>();
-		data->action = "CREATE_ROUTE";
-		data->or_replace = route_or_replace;
-		data->route_name = name;
-		data->method = method;
-		data->path = path;
-		data->tables = std::move(tables);
-		data->require_auth = require_auth;
-		data->limit = limit;
-		data->has_limit = has_limit;
-		return ParserExtensionParseResult(std::move(data));
-	}
-
-	bool or_replace = false;
-	bool is_drop = false;
-	idx_t pos = 0;
-	if (StringUtil::StartsWith(upper, "CREATE GRAPHQL FOR TABLE ")) {
-		pos = 25;
-	} else if (StringUtil::StartsWith(upper, "CREATE OR REPLACE GRAPHQL FOR TABLE ")) {
-		pos = 36;
-		or_replace = true;
-	} else if (StringUtil::StartsWith(upper, "DROP GRAPHQL FOR TABLE ")) {
-		pos = 23;
-		is_drop = true;
+		error = error.empty() ? error : "CREATE GRAPHQL FOR TABLE: " + error;
 	} else {
 		// Not ours — let the core parser (or another extension) handle it.
 		return ParserExtensionParseResult();
 	}
-
-	auto rest = QuackapiTrim(q.substr(pos));
-	if (rest.empty()) {
-		return ParserExtensionParseResult(is_drop ? "DROP GRAPHQL FOR TABLE expects at least one table name"
-		                                          : "CREATE GRAPHQL FOR TABLE expects at least one table name");
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
 	}
-
-	vector<string> tables;
-	string err;
-	if (!ParseTableList(rest, tables, err)) {
-		return ParserExtensionParseResult(string(is_drop ? "DROP" : "CREATE") + " GRAPHQL FOR TABLE: " + err);
-	}
-
-	auto data = make_uniq<GraphqlDdlParseData>();
-	data->action = is_drop ? "DROP" : "CREATE";
-	data->or_replace = or_replace;
-	data->tables = std::move(tables);
-	return ParserExtensionParseResult(std::move(data));
+	return QuackapiStatement<GraphqlStatement>::Parsed(std::move(statement));
 }
 
-struct ApplyGraphqlBindData : public TableFunctionData {
-	string action;
-	bool or_replace = false;
-	vector<string> tables;
-	string route_name;
-	string method = "POST";
-	string path;
-	string require_auth;
-	idx_t limit = QUACKAPI_GRAPHQL_DEFAULT_LIMIT;
-	bool finished = false;
-};
-
-unique_ptr<FunctionData> ApplyGraphqlBind(ClientContext &, TableFunctionBindInput &input,
-                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto bind_data = make_uniq<ApplyGraphqlBindData>();
-	bind_data->action = input.inputs[0].GetValue<string>();
-	bind_data->or_replace = input.inputs[1].GetValue<bool>();
-	// tables as VARCHAR[] (LIST)
-	if (!input.inputs[2].IsNull() && input.inputs[2].type().id() == LogicalTypeId::LIST) {
-		for (auto &child : ListValue::GetChildren(input.inputs[2])) {
-			if (!child.IsNull()) {
-				bind_data->tables.push_back(child.ToString());
+string GraphqlStatement::CreateTables(QuackapiState &state, Connection &con) const {
+	// Validate the full table list before mutating so a mid-list miss/duplicate
+	// cannot half-apply earlier names (CREATE GRAPHQL ROUTE already does this).
+	for (auto &table : tables) {
+		if (!TableExists(con, table)) {
+			throw InvalidInputException("CREATE GRAPHQL FOR TABLE: table or view \"%s\" not found in schema main",
+			                            table);
+		}
+	}
+	if (!or_replace) {
+		auto existing = state.SnapshotGraphqlTables();
+		for (auto &table : tables) {
+			if (ContainsGraphqlName(existing, table)) {
+				throw InvalidInputException(
+				    "GraphQL table \"%s\" already registered — use CREATE OR REPLACE GRAPHQL FOR TABLE", table);
 			}
 		}
 	}
-	if (input.inputs.size() > 3 && !input.inputs[3].IsNull()) {
-		bind_data->route_name = input.inputs[3].GetValue<string>();
+	for (auto &table : tables) {
+		state.AddGraphqlTable(table, or_replace);
 	}
-	if (input.inputs.size() > 4 && !input.inputs[4].IsNull()) {
-		bind_data->method = input.inputs[4].GetValue<string>();
-	}
-	if (input.inputs.size() > 5 && !input.inputs[5].IsNull()) {
-		bind_data->path = input.inputs[5].GetValue<string>();
-	}
-	if (input.inputs.size() > 6 && !input.inputs[6].IsNull()) {
-		bind_data->require_auth = input.inputs[6].GetValue<string>();
-	}
-	if (input.inputs.size() > 7 && !input.inputs[7].IsNull()) {
-		bind_data->limit = (idx_t)input.inputs[7].GetValue<int64_t>();
-	}
-	BindStatusColumn(return_types, names);
-	return std::move(bind_data);
+	return "GraphQL registered: " + QuackapiJoinNames(tables) + " (allowlist mode on POST /graphql)";
 }
 
-void ApplyGraphqlExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<ApplyGraphqlBindData>();
-	if (bind_data.finished) {
-		return;
+string GraphqlStatement::DropTables(QuackapiState &state) const {
+	vector<string> dropped;
+	vector<string> missing;
+	for (auto &table : tables) {
+		(state.DropGraphqlTable(table) ? dropped : missing).push_back(table);
 	}
+	if (dropped.empty()) {
+		throw InvalidInputException("DROP GRAPHQL FOR TABLE: no matching registered tables");
+	}
+	auto message = "GraphQL unregistered: " + QuackapiJoinNames(dropped);
+	if (state.SnapshotGraphqlTables().empty()) {
+		message += " (allowlist empty → catalog closed)";
+	}
+	if (!missing.empty()) {
+		message += "; not registered: " + QuackapiJoinNames(missing);
+	}
+	return message;
+}
+
+string GraphqlStatement::CreateRoute(QuackapiState &state, Connection &con) {
+	for (auto &table : route.tables) {
+		if (!TableExists(con, table)) {
+			throw InvalidInputException("CREATE GRAPHQL ROUTE: table or view \"%s\" not found in schema main", table);
+		}
+	}
+	QuackapiAuth auth;
+	if (!route.require_auth.empty() && !state.GetAuth(route.require_auth, auth)) {
+		throw InvalidInputException("CREATE GRAPHQL ROUTE: auth scheme \"%s\" does not exist", route.require_auth);
+	}
+	state.AddGraphqlRoute(route, or_replace);
+	return "GraphQL route " + route.name + ": " + RouteDescription(route);
+}
+
+string GraphqlStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
 	Connection con(*context.db);
-
-	if (bind_data.action == "CLEAR") {
+	switch (action) {
+	case Action::CLEAR_TABLES:
 		state.ClearGraphqlTables();
-		EmitOneShotStatus(output, bind_data.finished, "GraphQL allowlist cleared (catalog closed)");
-		return;
+		return "GraphQL allowlist cleared (catalog closed)";
+	case Action::CREATE_ROUTE:
+		return CreateRoute(state, con);
+	case Action::DROP_ROUTE:
+		if (!state.DropGraphqlRoute(route.name)) {
+			throw InvalidInputException("GraphQL route \"%s\" does not exist", route.name);
+		}
+		return "Dropped GraphQL route " + route.name;
+	case Action::CREATE_TABLES:
+		return CreateTables(state, con);
+	case Action::DROP_TABLES:
+		return DropTables(state);
 	}
-
-	if (bind_data.action == "CREATE_ROUTE") {
-		for (auto &table : bind_data.tables) {
-			if (!TableExists(con, table)) {
-				throw InvalidInputException("CREATE GRAPHQL ROUTE: table or view \"%s\" not found in schema main",
-				                            table);
-			}
-		}
-		if (!bind_data.require_auth.empty()) {
-			QuackapiAuth auth;
-			if (!state.GetAuth(bind_data.require_auth, auth)) {
-				throw InvalidInputException("CREATE GRAPHQL ROUTE: auth scheme \"%s\" does not exist",
-				                            bind_data.require_auth);
-			}
-		}
-		QuackapiGraphqlRoute route;
-		route.name = bind_data.route_name;
-		route.method = bind_data.method;
-		route.path = bind_data.path;
-		route.tables = bind_data.tables;
-		route.require_auth = bind_data.require_auth;
-		route.limit = bind_data.limit == 0 ? QUACKAPI_GRAPHQL_DEFAULT_LIMIT : bind_data.limit;
-		state.AddGraphqlRoute(route, bind_data.or_replace);
-		string msg = "GraphQL route " + route.name + ": " + route.method + " " + route.path + " FROM ";
-		for (idx_t i = 0; i < route.tables.size(); i++) {
-			if (i > 0) {
-				msg += ", ";
-			}
-			msg += route.tables[i];
-		}
-		if (!route.require_auth.empty()) {
-			msg += " REQUIRE " + route.require_auth;
-		}
-		msg += " LIMIT " + std::to_string(route.limit);
-		EmitOneShotStatus(output, bind_data.finished, msg);
-		return;
-	}
-
-	if (bind_data.action == "DROP_ROUTE") {
-		if (state.DropGraphqlRoute(bind_data.route_name)) {
-			EmitOneShotStatus(output, bind_data.finished, "Dropped GraphQL route " + bind_data.route_name);
-		} else {
-			throw InvalidInputException("GraphQL route \"%s\" does not exist", bind_data.route_name);
-		}
-		return;
-	}
-
-	if (bind_data.action == "CREATE") {
-		// Validate the full table list before mutating so a mid-list miss/duplicate
-		// cannot half-apply earlier names (CREATE GRAPHQL ROUTE already does this).
-		for (auto &table : bind_data.tables) {
-			if (!TableExists(con, table)) {
-				throw InvalidInputException("CREATE GRAPHQL FOR TABLE: table or view \"%s\" not found in schema main",
-				                            table);
-			}
-		}
-		if (!bind_data.or_replace) {
-			auto existing = state.SnapshotGraphqlTables();
-			for (auto &table : bind_data.tables) {
-				for (auto &e : existing) {
-					if (e == table) {
-						throw InvalidInputException(
-						    "GraphQL table \"%s\" already registered — use CREATE OR REPLACE GRAPHQL FOR TABLE", table);
-					}
-				}
-			}
-		}
-		for (auto &table : bind_data.tables) {
-			state.AddGraphqlTable(table, bind_data.or_replace);
-		}
-		string msg = "GraphQL registered: ";
-		for (idx_t i = 0; i < bind_data.tables.size(); i++) {
-			if (i > 0) {
-				msg += ", ";
-			}
-			msg += bind_data.tables[i];
-		}
-		msg += " (allowlist mode on POST /graphql)";
-		EmitOneShotStatus(output, bind_data.finished, msg);
-		return;
-	}
-
-	if (bind_data.action == "DROP") {
-		vector<string> dropped;
-		vector<string> missing;
-		for (auto &table : bind_data.tables) {
-			if (state.DropGraphqlTable(table)) {
-				dropped.push_back(table);
-			} else {
-				missing.push_back(table);
-			}
-		}
-		if (dropped.empty()) {
-			throw InvalidInputException("DROP GRAPHQL FOR TABLE: no matching registered tables");
-		}
-		string msg = "GraphQL unregistered: ";
-		for (idx_t i = 0; i < dropped.size(); i++) {
-			if (i > 0) {
-				msg += ", ";
-			}
-			msg += dropped[i];
-		}
-		if (state.SnapshotGraphqlTables().empty()) {
-			msg += " (allowlist empty → catalog closed)";
-		}
-		if (!missing.empty()) {
-			msg += "; not registered: ";
-			for (idx_t i = 0; i < missing.size(); i++) {
-				if (i > 0) {
-					msg += ", ";
-				}
-				msg += missing[i];
-			}
-		}
-		EmitOneShotStatus(output, bind_data.finished, msg);
-		return;
-	}
-
-	throw InvalidInputException("internal: unknown GraphQL DDL action \"%s\"", bind_data.action);
+	throw InternalException("Unknown GraphQL statement");
 }
 
-TableFunction MakeApplyGraphqlFunction() {
-	return MakeApplyDdlFunction("quackapi_apply_graphql",
-	                            {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::LIST(LogicalType::VARCHAR),
-	                             LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	                             LogicalType::BIGINT},
-	                            ApplyGraphqlExec, ApplyGraphqlBind);
-}
-
-ParserExtensionPlanResult GraphqlDdlPlan(ParserExtensionInfo *, ClientContext &,
-                                         unique_ptr<ParserExtensionParseData> parse_data) {
-	auto &data = static_cast<GraphqlDdlParseData &>(*parse_data);
-	ParserExtensionPlanResult result;
-	result.function = MakeApplyGraphqlFunction();
-	result.parameters.push_back(Value(data.action));
-	result.parameters.push_back(Value::BOOLEAN(data.or_replace));
-	vector<Value> table_vals;
-	for (auto &t : data.tables) {
-		table_vals.emplace_back(t);
-	}
-	result.parameters.push_back(Value::LIST(LogicalType::VARCHAR, table_vals));
-	result.parameters.push_back(Value(data.route_name));
-	result.parameters.push_back(Value(data.method));
-	result.parameters.push_back(Value(data.path));
-	result.parameters.push_back(Value(data.require_auth));
-	result.parameters.push_back(Value::BIGINT((int64_t)data.limit));
-	FinishDdlPlan(result);
-	return result;
-}
-
-//===--------------------------------------------------------------------===//
-// quackapi_graphql_tables() — inspect allowlist
-//===--------------------------------------------------------------------===//
-
-struct GraphqlTablesBindData : public TableFunctionData {};
-
-struct GraphqlTablesGlobalState : public GlobalTableFunctionState {
-	vector<string> tables;
-	bool allowlist_active = false;
-	bool legacy_open = false;
-	idx_t offset = 0;
-	bool emitted_mode = false;
-};
-
-unique_ptr<FunctionData> GraphqlTablesBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
-                                           vector<Identifier> &names) {
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("mode");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("table_name");
-	return make_uniq<GraphqlTablesBindData>();
-}
-
-unique_ptr<GlobalTableFunctionState> GraphqlTablesInit(ClientContext &context, TableFunctionInitInput &) {
-	auto state = make_uniq<GraphqlTablesGlobalState>();
-	auto &api = QuackapiState::Get(*context.db);
-	state->tables = api.SnapshotGraphqlTables();
+//! quackapi_graphql_tables(): the allowlist, or one row with the mode when none is in force.
+vector<vector<Value>> SnapshotGraphqlTableEntries(ClientContext &context, const vector<Value> &) {
 	Connection con(*context.db);
-	state->legacy_open = GraphqlLegacyOpenEnabled(con);
-	state->allowlist_active = !state->legacy_open && !state->tables.empty();
-	return std::move(state);
-}
-
-void GraphqlTablesExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<GraphqlTablesGlobalState>();
-	if (!state.allowlist_active) {
-		// One informational row: explicit legacy open or secure closed mode.
-		if (state.emitted_mode) {
-			return;
-		}
-		output.SetValue(0, 0, Value(state.legacy_open ? "open" : "disabled"));
-		output.SetValue(1, 0, Value());
-		output.SetChildCardinality(1);
-		state.emitted_mode = true;
-		return;
+	auto tables = QuackapiState::Get(*context.db).SnapshotGraphqlTables();
+	if (GraphqlLegacyOpenEnabled(con)) {
+		return {{Value("open"), Value()}};
 	}
-	idx_t row = 0;
-	while (state.offset < state.tables.size() && row < STANDARD_VECTOR_SIZE) {
-		output.SetValue(0, row, Value("allowlist"));
-		output.SetValue(1, row, Value(state.tables[state.offset]));
-		row++;
-		state.offset++;
+	if (tables.empty()) {
+		return {{Value("disabled"), Value()}};
 	}
-	output.SetChildCardinality(row);
+	vector<vector<Value>> entries;
+	for (auto &table : tables) {
+		entries.push_back({Value("allowlist"), Value(table)});
+	}
+	return entries;
 }
 
 } // namespace
@@ -1045,6 +656,10 @@ void GraphqlTablesExec(ClientContext &, TableFunctionInput &data_p, DataChunk &o
 bool GraphqlExtractQuery(DatabaseInstance &db, const string &raw_body, string &query_out, string &error_json) {
 	if (raw_body.empty()) {
 		error_json = GraphqlError("request body is empty; expected JSON {\"query\":\"...\"}");
+		return false;
+	}
+	if (!QuackapiIsValidUtf8(raw_body)) {
+		error_json = GraphqlError("invalid JSON body");
 		return false;
 	}
 	Connection con(db);
@@ -1069,15 +684,6 @@ bool GraphqlExtractQuery(DatabaseInstance &db, const string &raw_body, string &q
 		return false;
 	}
 	return true;
-}
-
-bool TableInList(const vector<string> &tables, const string &name) {
-	for (auto &t : tables) {
-		if (t == name) {
-			return true;
-		}
-	}
-	return false;
 }
 
 string ExecuteGraphqlQuery(DatabaseInstance &db, const string &query, const GraphqlExecOptions &options) {
@@ -1111,11 +717,11 @@ string ExecuteGraphqlQuery(DatabaseInstance &db, const string &query, const Grap
 	bool first = true;
 	for (auto &field : doc.roots) {
 		if (route_mode) {
-			if (!TableInList(*options.allowed_tables, field.name)) {
+			if (!ContainsGraphqlName(*options.allowed_tables, field.name)) {
 				return GraphqlError("table '" + field.name +
 				                    "' is not on this GraphQL route — CREATE GRAPHQL ROUTE … FROM " + field.name);
 			}
-		} else if (global_allowlist && !TableInList(global_tables, field.name)) {
+		} else if (global_allowlist && !ContainsGraphqlName(global_tables, field.name)) {
 			return GraphqlError("table '" + field.name + "' is not registered for GraphQL — CREATE GRAPHQL FOR TABLE " +
 			                    field.name);
 		}
@@ -1133,7 +739,7 @@ string ExecuteGraphqlQuery(DatabaseInstance &db, const string &query, const Grap
 			if (c > 0) {
 				source_sql += ", ";
 			}
-			source_sql += QuoteIdent(field.columns[c]);
+			source_sql += QuackapiQuoteIdentifier(field.columns[c]);
 		}
 		source_sql += " FROM " + QuoteGraphqlObject(object->second) + " LIMIT " + std::to_string(limit);
 		bool deny_unauthenticated = false;
@@ -1210,7 +816,7 @@ string BuildGraphqlSchema(DatabaseInstance &db, const GraphqlExecOptions &option
 	}
 	std::sort(names.begin(), names.end());
 	for (auto &table : names) {
-		if ((route_mode || allowlist) && !TableInList(allowed, table)) {
+		if ((route_mode || allowlist) && !ContainsGraphqlName(allowed, table)) {
 			continue;
 		}
 		// Schema discovery follows the same policy gate as execution. A public
@@ -1239,71 +845,34 @@ string BuildGraphqlSchema(DatabaseInstance &db, const GraphqlExecOptions &option
 	return body;
 }
 
-GraphqlDdlParserExtension::GraphqlDdlParserExtension() {
-	parse_function = QuackapiTokenParse<GraphqlDdlParse>;
-	plan_function = GraphqlDdlPlan;
-}
-
-//===--------------------------------------------------------------------===//
-// quackapi_graphql_routes() — inspect named mounts
-//===--------------------------------------------------------------------===//
-
-struct GraphqlRoutesBindData : public TableFunctionData {};
-
-struct GraphqlRoutesGlobalState : public GlobalTableFunctionState {
-	vector<QuackapiGraphqlRoute> routes;
-	idx_t offset = 0;
-};
-
-unique_ptr<FunctionData> GraphqlRoutesBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
-                                           vector<Identifier> &names) {
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("name");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("method");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("path");
-	return_types.emplace_back(LogicalType::LIST(LogicalType::VARCHAR));
-	names.emplace_back("tables");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("require_auth");
-	return_types.emplace_back(LogicalType::BIGINT);
-	names.emplace_back("limit");
-	return make_uniq<GraphqlRoutesBindData>();
-}
-
-unique_ptr<GlobalTableFunctionState> GraphqlRoutesInit(ClientContext &context, TableFunctionInitInput &) {
-	auto state = make_uniq<GraphqlRoutesGlobalState>();
-	state->routes = QuackapiState::Get(*context.db).SnapshotGraphqlRoutes();
-	return std::move(state);
-}
-
-void GraphqlRoutesExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<GraphqlRoutesGlobalState>();
-	idx_t row = 0;
-	while (state.offset < state.routes.size() && row < STANDARD_VECTOR_SIZE) {
-		auto &r = state.routes[state.offset];
-		output.SetValue(0, row, Value(r.name));
-		output.SetValue(1, row, Value(r.method));
-		output.SetValue(2, row, Value(r.path));
-		vector<Value> table_vals;
-		for (auto &t : r.tables) {
-			table_vals.emplace_back(t);
-		}
-		output.SetValue(3, row, Value::LIST(LogicalType::VARCHAR, table_vals));
-		output.SetValue(4, row, r.require_auth.empty() ? Value() : Value(r.require_auth));
-		output.SetValue(5, row, Value::BIGINT((int64_t)r.limit));
-		row++;
-		state.offset++;
-	}
-	output.SetChildCardinality(row);
+ParserExtension GraphqlDdlParserExtension() {
+	return QuackapiStatement<GraphqlStatement>::Extension<GraphqlDdlParse>();
 }
 
 void RegisterQuackapiGraphqlFunctions(ExtensionLoader &loader) {
-	TableFunction tf("quackapi_graphql_tables", {}, GraphqlTablesExec, GraphqlTablesBind, GraphqlTablesInit);
-	loader.RegisterFunction(tf);
-	TableFunction routes("quackapi_graphql_routes", {}, GraphqlRoutesExec, GraphqlRoutesBind, GraphqlRoutesInit);
-	loader.RegisterFunction(routes);
+	loader.RegisterFunction(QuackapiListing<vector<Value>>::Function(
+	    "quackapi_graphql_tables", {}, {{"mode", LogicalType::VARCHAR}, {"table_name", LogicalType::VARCHAR}},
+	    SnapshotGraphqlTableEntries, [](const vector<Value> &entry) { return entry; }));
+	loader.RegisterFunction(QuackapiListing<QuackapiGraphqlRoute>::Function(
+	    "quackapi_graphql_routes", {},
+	    {{"name", LogicalType::VARCHAR},
+	     {"method", LogicalType::VARCHAR},
+	     {"path", LogicalType::VARCHAR},
+	     {"tables", LogicalType::LIST(LogicalType::VARCHAR)},
+	     {"require_auth", LogicalType::VARCHAR},
+	     {"limit", LogicalType::BIGINT}},
+	    [](ClientContext &context, const vector<Value> &) {
+		    return QuackapiState::Get(*context.db).SnapshotGraphqlRoutes();
+	    },
+	    [](const QuackapiGraphqlRoute &route) -> vector<Value> {
+		    vector<Value> tables(route.tables.begin(), route.tables.end());
+		    return {Value(route.name),
+		            Value(route.method),
+		            Value(route.path),
+		            Value::LIST(LogicalType::VARCHAR, std::move(tables)),
+		            route.require_auth.empty() ? Value() : Value(route.require_auth),
+		            Value::BIGINT(NumericCast<int64_t>(route.limit))};
+	    }));
 }
 
 } // namespace duckdb

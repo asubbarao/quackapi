@@ -1,0 +1,3 @@
+GET /out/ndjson?q=%0A HTTP/1.1
+Host: x
+

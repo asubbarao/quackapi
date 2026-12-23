@@ -9,7 +9,7 @@ SELECT * FROM quackapi_serve(
   8000, host := '127.0.0.1',
   query_timeout_ms := 30000,
   max_response_bytes := 16777216,
-  max_pending_requests := 256
+  max_pending_requests := 10000
 );
 
 SELECT status, body FROM quackapi_request(
@@ -17,8 +17,8 @@ SELECT status, body FROM quackapi_request(
 );
 ```
 
-The defaults are a 30-second execution budget, a 16 MiB response cap, and 256
-pending HTTP worker tasks (accepted connections). Configure the defaults with
+The defaults are a 30-second execution budget, a 16 MiB response cap, and 10,000
+open connections beyond one per worker. Configure the defaults with
 `quackapi_query_timeout_ms`, `quackapi_max_response_bytes`, and
 `quackapi_max_pending_requests`, or pass the named server options. In-process
 requests accept the execution and response options too. All limits must be
@@ -79,8 +79,16 @@ PostgreSQL access uses DuckDB's `postgres` extension and its connection and
 query controls. The former quackapi-specific `pg_dsn` execution path is removed.
 
 The HTTP server keeps at most `worker_threads + max_pending_requests` connections
-open. Connections past that are closed; the admission mechanism does not promise
-an HTTP 503 response. Active requests remain bounded by `worker_threads`.
+open. On Linux and macOS it also stays 64 below the number of files the process may
+open, so that queries can still open theirs: with the common `ulimit -n` of 1024
+that is 960 connections, and with the macOS default of 256 it is 192. Raise
+`ulimit -n` (`LimitNOFILE=` under systemd) to serve more. Connections past the limit
+are closed; the admission mechanism does not promise an HTTP 503 response.
+
+Active requests remain bounded by `worker_threads`. The others wait for a worker for
+as long as it takes; `keep_alive_timeout_sec` closes only connections with no request
+waiting. Lower `max_pending_requests` to turn clients away instead of letting them
+wait.
 
 SSE applies a finite execution budget to each query/fetch operation and a
 cumulative output cap. Once headers have been sent, a limit closes the stream;
@@ -123,6 +131,10 @@ the smaller of the route limit and server ceiling. Routes with no override keep
 8 MiB even when the server ceiling is raised. The header/body reader enforces
 this for Content-Length and chunked transfers; supported request decompression
 is also bounded. Unsupported request content encodings return 415.
+
+A JSON request body may nest objects and arrays 256 levels deep; a deeper one is
+a 422. DuckDB converts JSON to `VARIANT` by recursion, so without a limit one
+request could overflow the stack and end the process.
 
 `cancel_on_disconnect := true` on `quackapi_serve` enables ordinary-route
 cancellation on downstream socket EOF. The default is false to preserve clients

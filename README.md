@@ -108,7 +108,7 @@ stay in the database file.
 
 - The server listens on `127.0.0.1`, so only your own machine can reach it. `host := '0.0.0.0'` opens it to the
   network. Anything an endpoint's SQL can read, its callers can read, so put `REQUIRE` on every endpoint first.
-- There is no HTTPS. Put a proxy such as nginx or Caddy in front.
+- quackapi does not serve HTTPS itself. Put Caddy or nginx in front: [HTTPS](docs/guide/https.md) has both setups.
 - WebSocket and event streams are public until you give them `REQUIRE` too.
 
 ## Documentation

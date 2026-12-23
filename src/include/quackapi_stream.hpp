@@ -15,12 +15,7 @@ namespace duckdb {
 //!
 //! GET serves Server-Sent Events, WS a WebSocket. Authentication and BEFORE
 //! middleware run before either opens.
-class StreamDdlParserExtension : public ParserExtension {
-public:
-	StreamDdlParserExtension();
-};
-
-TableFunction GetApplyStreamFunction();
+ParserExtension StreamDdlParserExtension();
 
 //! Register quackapi_streams() inspection table function.
 void RegisterQuackapiStreamFunctions(ExtensionLoader &loader);

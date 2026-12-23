@@ -38,11 +38,13 @@ set(EXTENSION_SOURCES
     src/quackapi_validation.cpp
     src/quackapi_batteries.cpp
     src/quackapi_direct_select.cpp
+    src/quackapi_group.cpp
     src/quackapi_handler_cache.cpp
     src/quackapi_ddl.cpp
     src/quackapi_auth.cpp
     src/quackapi_jwt.cpp
     src/quackapi_login.cpp
+    src/quackapi_clause.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_limits.cpp
     src/quackapi_middleware.cpp
@@ -189,4 +191,22 @@ if(WIN32)
     POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:duckdb>
             $<TARGET_FILE_DIR:quackapi_shutdown_test>)
+endif()
+
+# Fuzzing (test/fuzz/README.md). Needs clang: libFuzzer's coverage counters go
+# into quackapi's own code only, so the fuzzer is guided by our request handling
+# and not by DuckDB's planner.
+option(QUACKAPI_FUZZ "Build the HTTP request fuzzer." OFF)
+if(QUACKAPI_FUZZ)
+  target_compile_options(${EXTENSION_NAME} PRIVATE -fsanitize=fuzzer-no-link)
+  add_executable(quackapi_http_fuzzer test/fuzz/quackapi_http_fuzzer.cpp)
+  target_compile_options(quackapi_http_fuzzer PRIVATE -fsanitize=fuzzer-no-link)
+  target_compile_definitions(
+    quackapi_http_fuzzer
+    PRIVATE QUACKAPI_FUZZ_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fuzz")
+  target_include_directories(
+    quackapi_http_fuzzer
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/yyjson/include)
+  target_link_options(quackapi_http_fuzzer PRIVATE -fsanitize=fuzzer)
+  target_link_libraries(quackapi_http_fuzzer duckdb duckdb_yyjson)
 endif()

@@ -10,12 +10,8 @@ class ExtensionLoader;
 
 //! CREATE / DROP ROW ACCESS POLICY, CREATE / DROP MASKING POLICY,
 //! ALTER TABLE … ADD/DROP ROW ACCESS POLICY, ALTER TABLE … SET/UNSET MASKING POLICY.
-class PolicyDdlParserExtension : public ParserExtension {
-public:
-	PolicyDdlParserExtension();
-};
+ParserExtension PolicyDdlParserExtension();
 
-TableFunction GetApplyPolicyFunction();
 TableFunction GetQuackapiPoliciesFunction();
 
 //! Rewrite handler SQL so parsed references to policy-bound base tables become

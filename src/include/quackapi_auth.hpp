@@ -78,12 +78,7 @@ QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
 //===--------------------------------------------------------------------===//
 
 //! CREATE [OR REPLACE] AUTH / DROP AUTH syntax.
-class AuthDdlParserExtension : public ParserExtension {
-public:
-	AuthDdlParserExtension();
-};
-
-TableFunction GetApplyAuthFunction();
+ParserExtension AuthDdlParserExtension();
 
 //===--------------------------------------------------------------------===//
 // Table / scalar functions registered from LoadInternal

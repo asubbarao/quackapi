@@ -1,5 +1,6 @@
 #include "quackapi_http_fetch.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_listing.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_query_log.hpp"
@@ -1020,111 +1021,81 @@ int64_t PositiveSetting(ClientContext &context, const string &name, int64_t fall
 void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHttpFetchResult &response,
                         ResponseFormat format, std::chrono::steady_clock::time_point deadline);
 
-void PostScalar(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &db = *state.GetContext().db;
+//! One quackapi_get or quackapi_post call, from either the scalar or the table form.
+struct OutboundRequest {
+	bool is_post = false;
+	string url;
+	string body;
+	string content_type = "application/json";
+	ResponseFormat response_format = ResponseFormat::RAW;
+	unordered_map<string, string> headers;
+
+	QuackapiHttpFetchResult Perform(ClientContext &context, DatabaseInstance &db,
+	                                std::chrono::steady_clock::time_point deadline) const {
+		auto response = is_post ? QuackapiHttpFetch::Post(db, url, body, content_type, headers)
+		                        : QuackapiHttpFetch::Get(db, url, headers);
+		DecodePostResponse(context, db, response, response_format, deadline);
+		return response;
+	}
+};
+
+//! The timeout_ms argument. NULL means no limit of its own, which callers pass on as 0.
+int64_t CallTimeoutMs(const Value &timeout) {
+	if (timeout.IsNull()) {
+		return 0;
+	}
+	const auto timeout_ms = timeout.GetValue<int64_t>();
+	if (timeout_ms <= 0) {
+		throw InvalidInputException("timeout_ms must be > 0");
+	}
+	return timeout_ms;
+}
+
+//! The last two arguments are always response_format and timeout_ms; the positional ones are
+//! (url, body[, content_type[, headers]]) for POST and (url[, headers]) for GET.
+template <bool IS_POST>
+void FetchScalar(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	auto &db = *context.db;
 	const auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 
 	vector<bool> skip(count, false);
-	vector<string> urls(count);
-	vector<string> bodies(count);
-	vector<string> content_types(count);
-	vector<ResponseFormat> response_formats(count, ResponseFormat::RAW);
-	vector<unordered_map<string, string>> headers(count);
+	vector<OutboundRequest> requests(count);
 	vector<std::chrono::steady_clock::time_point> deadlines(count);
 	const auto positional_count = args.ColumnCount() - 2;
+	// A NULL in any POST argument skips the row. For GET only a NULL url does: NULL headers mean no extras.
+	const idx_t required_count = IS_POST ? positional_count : 1;
+	const idx_t headers_column = IS_POST ? 3 : 1;
 	for (idx_t i = 0; i < count; i++) {
-		auto url = args.data[0].GetValue(i);
-		if (url.IsNull()) {
-			skip[i] = true;
-			continue;
-		}
-		// Keep positional NULL behavior while the optional timeout defaults to NULL.
-		for (idx_t col = 1; col < positional_count; col++) {
-			if (args.data[col].GetValue(i).IsNull()) {
-				skip[i] = true;
-				break;
-			}
+		for (idx_t col = 0; col < required_count && !skip[i]; col++) {
+			skip[i] = args.data[col].GetValue(i).IsNull();
 		}
 		if (skip[i]) {
 			continue;
 		}
-		auto response_format = args.data[args.ColumnCount() - 2].GetValue(i);
-		response_formats[i] = ParseResponseFormat(response_format.IsNull() ? "raw" : response_format.ToString());
-		auto timeout = args.data[args.ColumnCount() - 1].GetValue(i);
-		const auto call_timeout_ms = timeout.IsNull() ? 0 : timeout.GetValue<int64_t>();
-		if (!timeout.IsNull() && call_timeout_ms <= 0) {
-			throw InvalidInputException("timeout_ms must be > 0");
-		}
-		deadlines[i] = OutboundDeadline(state.GetContext(), call_timeout_ms);
-		urls[i] = url.ToString();
-		auto body = args.data[1].GetValue(i);
-		bodies[i] = body.IsNull() ? string() : body.ToString();
-		content_types[i] = "application/json";
-		if (positional_count > 2) {
-			auto ct = args.data[2].GetValue(i);
-			if (!ct.IsNull()) {
-				content_types[i] = ct.ToString();
+		auto &request = requests[i];
+		request.is_post = IS_POST;
+		auto response_format = args.data[positional_count].GetValue(i);
+		request.response_format = ParseResponseFormat(response_format.IsNull() ? "raw" : response_format.ToString());
+		deadlines[i] = OutboundDeadline(context, CallTimeoutMs(args.data[positional_count + 1].GetValue(i)));
+		request.url = args.data[0].GetValue(i).ToString();
+		if (IS_POST) {
+			request.body = args.data[1].GetValue(i).ToString();
+			if (positional_count > 2) {
+				request.content_type = args.data[2].GetValue(i).ToString();
 			}
 		}
-		if (positional_count > 3) {
-			headers[i] = HeadersFromValue(args.data[3].GetValue(i));
+		if (positional_count > headers_column) {
+			request.headers = HeadersFromValue(args.data[headers_column].GetValue(i));
 		}
-		ApplyResponseAccept(headers[i], response_formats[i]);
+		ApplyResponseAccept(request.headers, request.response_format);
 	}
 
 	vector<QuackapiHttpFetchResult> out(count);
-	FanOutRequests(state.GetContext(), count, skip, out, [&](idx_t i) {
+	FanOutRequests(context, count, skip, out, [&](idx_t i) {
 		ScopedOutboundDeadline per_call(deadlines[i]);
-		auto response = QuackapiHttpFetch::Post(db, urls[i], bodies[i], content_types[i], headers[i]);
-		DecodePostResponse(state.GetContext(), db, response, response_formats[i], deadlines[i]);
-		return response;
-	});
-
-	for (idx_t i = 0; i < count; i++) {
-		result.SetValue(i, skip[i] ? Value(FetchResultType()) : ToValue(out[i]));
-	}
-}
-
-void GetScalar(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &db = *state.GetContext().db;
-	const auto count = args.size();
-	result.SetVectorType(VectorType::FLAT_VECTOR);
-
-	vector<bool> skip(count, false);
-	vector<string> urls(count);
-	vector<ResponseFormat> response_formats(count, ResponseFormat::RAW);
-	vector<unordered_map<string, string>> headers(count);
-	vector<std::chrono::steady_clock::time_point> deadlines(count);
-	const auto positional_count = args.ColumnCount() - 2;
-	for (idx_t i = 0; i < count; i++) {
-		auto url = args.data[0].GetValue(i);
-		if (url.IsNull()) {
-			skip[i] = true;
-			continue;
-		}
-		auto response_format = args.data[args.ColumnCount() - 2].GetValue(i);
-		response_formats[i] = ParseResponseFormat(response_format.IsNull() ? "raw" : response_format.ToString());
-		auto timeout = args.data[args.ColumnCount() - 1].GetValue(i);
-		const auto call_timeout_ms = timeout.IsNull() ? 0 : timeout.GetValue<int64_t>();
-		if (!timeout.IsNull() && call_timeout_ms <= 0) {
-			throw InvalidInputException("timeout_ms must be > 0");
-		}
-		deadlines[i] = OutboundDeadline(state.GetContext(), call_timeout_ms);
-		urls[i] = url.ToString();
-		// NULL headers means no extras, not a skipped row (unlike POST's body).
-		if (positional_count > 1) {
-			headers[i] = HeadersFromValue(args.data[1].GetValue(i));
-		}
-		ApplyResponseAccept(headers[i], response_formats[i]);
-	}
-
-	vector<QuackapiHttpFetchResult> out(count);
-	FanOutRequests(state.GetContext(), count, skip, out, [&](idx_t i) {
-		ScopedOutboundDeadline per_call(deadlines[i]);
-		auto response = QuackapiHttpFetch::Get(db, urls[i], headers[i]);
-		DecodePostResponse(state.GetContext(), db, response, response_formats[i], deadlines[i]);
-		return response;
+		return requests[i].Perform(context, db, deadlines[i]);
 	});
 
 	for (idx_t i = 0; i < count; i++) {
@@ -1753,18 +1724,9 @@ void ExecScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 	}
 }
 
-struct PoolGlobalState : public GlobalTableFunctionState {
-	vector<QuackapiHttpPoolStats> rows;
-	idx_t offset = 0;
-};
-
 struct FetchTableBindData : public TableFunctionData {
-	string url;
-	string body;
-	string content_type = "application/json";
-	ResponseFormat response_format = ResponseFormat::RAW;
+	OutboundRequest request;
 	int64_t timeout_ms = 0;
-	unordered_map<string, string> headers;
 	unique_ptr<FunctionData> Copy() const override {
 		return make_uniq<FetchTableBindData>(*this);
 	}
@@ -1827,196 +1789,114 @@ struct ExecTableBindData : public TableFunctionData {
 	}
 };
 
-unique_ptr<FunctionData> PoolBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
-                                  vector<Identifier> &names) {
-	names = {"host", "idle", "dialed", "reused"};
-	return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT};
-	return nullptr;
+//! Adds one scalar overload with the shared response_format and timeout_ms options.
+void AddFetchOverload(ScalarFunctionSet &set, vector<LogicalType> arguments, scalar_function_t function) {
+	ScalarFunction overload(set.name, std::move(arguments), FetchResultType(), std::move(function));
+	// VOLATILE on every overload, deliberately. Without it DuckDB constant-folds
+	// a call whose arguments are all literals — `FROM range(1000)` around a fetch
+	// with a fixed URL executes ONE request and copies the answer 1000 times.
+	// That is wrong for a function with side effects and it silently invalidates
+	// any benchmark built on it.
+	overload.SetVolatile();
+	overload.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	overload.GetSignature().AddKeywordOnly("response_format", LogicalType::VARCHAR, Value("raw"));
+	overload.GetSignature().AddKeywordOnly("timeout_ms", LogicalType::BIGINT, Value(LogicalType::BIGINT));
+	set.AddFunction(overload);
 }
 
-unique_ptr<GlobalTableFunctionState> PoolInit(ClientContext &, TableFunctionInitInput &) {
-	auto state = make_uniq<PoolGlobalState>();
-	state->rows = QuackapiHttpFetch::PoolStats();
+template <bool IS_POST>
+unique_ptr<FunctionData> FetchTableBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
+                                        vector<Identifier> &names) {
+	for (auto &argument : input.inputs) {
+		if (argument.IsNull()) {
+			throw InvalidInputException(IS_POST ? "quackapi_post table arguments must be non-NULL"
+			                                    : "quackapi_get table argument must be non-NULL");
+		}
+	}
+	auto option = [&](const char *name) -> Value {
+		auto entry = input.named_parameters.find(name);
+		return entry == input.named_parameters.end() ? Value() : entry->second;
+	};
+	auto bind = make_uniq<FetchTableBindData>();
+	auto &request = bind->request;
+	request.is_post = IS_POST;
+	request.url = input.inputs[0].GetValue<string>();
+	if (IS_POST) {
+		request.body = input.inputs[1].GetValue<string>();
+		const Value content_type = option("content_type");
+		if (!content_type.IsNull()) {
+			request.content_type = content_type.GetValue<string>();
+		}
+	}
+	const Value headers = option("headers");
+	if (!headers.IsNull()) {
+		request.headers = HeadersFromValue(headers);
+	}
+	const Value response_format = option("response_format");
+	if (!response_format.IsNull()) {
+		request.response_format = ParseResponseFormat(response_format.GetValue<string>());
+	}
+	ApplyResponseAccept(request.headers, request.response_format);
+	bind->timeout_ms = CallTimeoutMs(option("timeout_ms"));
+	ReceiptColumns(types, names);
+	return std::move(bind);
+}
+
+unique_ptr<GlobalTableFunctionState> FetchTableInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<FetchTableBindData>();
+	auto state = make_uniq<FetchTableGlobalState>();
+	const auto deadline = OutboundDeadline(context, bind.timeout_ms);
+	auto db = context.db;
+	state->perform = [&bind, db, deadline, &context]() {
+		ScopedOutboundDeadline scoped(deadline);
+		ScopedOutboundContext context_scope(context);
+		return bind.request.Perform(context, *db, deadline);
+	};
 	return std::move(state);
 }
 
-void PoolExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<PoolGlobalState>();
-	idx_t row = 0;
-	while (state.offset < state.rows.size() && row < STANDARD_VECTOR_SIZE) {
-		auto &entry = state.rows[state.offset];
-		output.SetValue(0, row, Value(entry.host));
-		output.SetValue(1, row, Value::BIGINT(NumericCast<int64_t>(entry.idle)));
-		output.SetValue(2, row, Value::BIGINT(NumericCast<int64_t>(entry.dialed)));
-		output.SetValue(3, row, Value::BIGINT(NumericCast<int64_t>(entry.reused)));
-		row++;
-		state.offset++;
-	}
-	output.SetChildCardinality(row);
+//! Adds the options both table forms take.
+void AddFetchOptions(TableFunction &function, const LogicalType &header_type) {
+	AddNamedParameter(function, "headers", header_type);
+	AddNamedParameter(function, "response_format", LogicalType::VARCHAR);
+	AddNamedParameter(function, "timeout_ms", LogicalType::BIGINT);
 }
 
 } // namespace
 
 void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 	const auto header_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
-	const auto result_type = FetchResultType();
 
-	// VOLATILE on every overload, deliberately. Without it DuckDB constant-folds
-	// a call whose arguments are all literals — `FROM range(1000)` around a fetch
-	// with a fixed URL executes ONE request and copies the answer 1000 times.
-	// That is wrong for a function with side effects and it silently invalidates
-	// any benchmark built on it.
 	ScalarFunctionSet post_set("quackapi_post");
-	ScalarFunction post2("quackapi_post", {LogicalType::VARCHAR, LogicalType::VARCHAR}, result_type, PostScalar);
-	post2.SetVolatile();
-	post2.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	post2.GetSignature().AddKeywordOnly("response_format", LogicalType::VARCHAR, Value("raw"));
-	post2.GetSignature().AddKeywordOnly("timeout_ms", LogicalType::BIGINT, Value(LogicalType::BIGINT));
-	ScalarFunction post2j("quackapi_post", {LogicalType::VARCHAR, LogicalType::JSON()}, result_type, PostScalar);
-	post2j.SetVolatile();
-	post2j.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	post2j.GetSignature().AddKeywordOnly("response_format", LogicalType::VARCHAR, Value("raw"));
-	post2j.GetSignature().AddKeywordOnly("timeout_ms", LogicalType::BIGINT, Value(LogicalType::BIGINT));
-	ScalarFunction post3("quackapi_post", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                     result_type, PostScalar);
-	post3.SetVolatile();
-	post3.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	post3.GetSignature().AddKeywordOnly("response_format", LogicalType::VARCHAR, Value("raw"));
-	post3.GetSignature().AddKeywordOnly("timeout_ms", LogicalType::BIGINT, Value(LogicalType::BIGINT));
-	ScalarFunction post4("quackapi_post",
-	                     {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, header_type}, result_type,
-	                     PostScalar);
-	post4.SetVolatile();
-	post4.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	post4.GetSignature().AddKeywordOnly("response_format", LogicalType::VARCHAR, Value("raw"));
-	post4.GetSignature().AddKeywordOnly("timeout_ms", LogicalType::BIGINT, Value(LogicalType::BIGINT));
-	post_set.AddFunction(post2);
-	post_set.AddFunction(post2j);
-	post_set.AddFunction(post3);
-	post_set.AddFunction(post4);
+	AddFetchOverload(post_set, {LogicalType::VARCHAR, LogicalType::VARCHAR}, FetchScalar<true>);
+	AddFetchOverload(post_set, {LogicalType::VARCHAR, LogicalType::JSON()}, FetchScalar<true>);
+	AddFetchOverload(post_set, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, FetchScalar<true>);
+	AddFetchOverload(post_set, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, header_type},
+	                 FetchScalar<true>);
 	RegisterFallible(loader, post_set);
 
 	// GET parity with POST: same receipt, same knobs, no body parameter —
 	// a GET with a body is refused by having no way to supply one.
 	ScalarFunctionSet get_set("quackapi_get");
-	ScalarFunction get1("quackapi_get", {LogicalType::VARCHAR}, result_type, GetScalar);
-	get1.SetVolatile();
-	get1.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	get1.GetSignature().AddKeywordOnly("response_format", LogicalType::VARCHAR, Value("raw"));
-	get1.GetSignature().AddKeywordOnly("timeout_ms", LogicalType::BIGINT, Value(LogicalType::BIGINT));
-	ScalarFunction get2("quackapi_get", {LogicalType::VARCHAR, header_type}, result_type, GetScalar);
-	get2.SetVolatile();
-	get2.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	get2.GetSignature().AddKeywordOnly("response_format", LogicalType::VARCHAR, Value("raw"));
-	get2.GetSignature().AddKeywordOnly("timeout_ms", LogicalType::BIGINT, Value(LogicalType::BIGINT));
-	get_set.AddFunction(get1);
-	get_set.AddFunction(get2);
+	AddFetchOverload(get_set, {LogicalType::VARCHAR}, FetchScalar<false>);
+	AddFetchOverload(get_set, {LogicalType::VARCHAR, header_type}, FetchScalar<false>);
 	RegisterFallible(loader, get_set);
 
 	// Table forms yield the SQL pipeline while DuckDB's async pool performs the
 	// request. Scalar overloads keep their existing receipt and row-alignment contract.
-	TableFunction post_tf(
-	    "quackapi_post", {LogicalType::VARCHAR, LogicalType::VARCHAR}, AsyncReceiptExec,
-	    [](ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
-	       vector<Identifier> &names) -> unique_ptr<FunctionData> {
-		    if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
-			    throw InvalidInputException("quackapi_post table arguments must be non-NULL");
-		    }
-		    auto bind = make_uniq<FetchTableBindData>();
-		    bind->url = input.inputs[0].GetValue<string>();
-		    bind->body = input.inputs[1].GetValue<string>();
-		    auto content_type = input.named_parameters.find("content_type");
-		    if (content_type != input.named_parameters.end() && !content_type->second.IsNull()) {
-			    bind->content_type = content_type->second.GetValue<string>();
-		    }
-		    auto headers = input.named_parameters.find("headers");
-		    if (headers != input.named_parameters.end() && !headers->second.IsNull()) {
-			    bind->headers = HeadersFromValue(headers->second);
-		    }
-		    auto response_format = input.named_parameters.find("response_format");
-		    if (response_format != input.named_parameters.end() && !response_format->second.IsNull()) {
-			    bind->response_format = ParseResponseFormat(response_format->second.GetValue<string>());
-		    }
-		    ApplyResponseAccept(bind->headers, bind->response_format);
-		    auto timeout = input.named_parameters.find("timeout_ms");
-		    if (timeout != input.named_parameters.end() && !timeout->second.IsNull()) {
-			    bind->timeout_ms = timeout->second.GetValue<int64_t>();
-			    if (bind->timeout_ms <= 0) {
-				    throw InvalidInputException("timeout_ms must be > 0");
-			    }
-		    }
-		    ReceiptColumns(types, names);
-		    return std::move(bind);
-	    },
-	    [](ClientContext &context, TableFunctionInitInput &input) -> unique_ptr<GlobalTableFunctionState> {
-		    auto &bind = input.bind_data->Cast<FetchTableBindData>();
-		    auto state = make_uniq<FetchTableGlobalState>();
-		    const auto deadline = OutboundDeadline(context, bind.timeout_ms);
-		    auto db = context.db;
-		    state->perform = [&bind, db, deadline, &context]() {
-			    ScopedOutboundDeadline scoped(deadline);
-			    ScopedOutboundContext context_scope(context);
-			    auto response = QuackapiHttpFetch::Post(*db, bind.url, bind.body, bind.content_type, bind.headers);
-			    DecodePostResponse(context, *db, response, bind.response_format, deadline);
-			    return response;
-		    };
-		    return std::move(state);
-	    });
-	AddNamedParameter(post_tf, "headers", header_type);
-	AddNamedParameter(post_tf, "content_type", LogicalType::VARCHAR);
-	AddNamedParameter(post_tf, "response_format", LogicalType::VARCHAR);
-	AddNamedParameter(post_tf, "timeout_ms", LogicalType::BIGINT);
-	loader.RegisterFunction(post_tf);
+	TableFunction post_table("quackapi_post", {LogicalType::VARCHAR, LogicalType::VARCHAR}, AsyncReceiptExec,
+	                         FetchTableBind<true>, FetchTableInit);
+	AddFetchOptions(post_table, header_type);
+	AddNamedParameter(post_table, "content_type", LogicalType::VARCHAR);
+	loader.RegisterFunction(post_table);
 
-	TableFunction get_tf(
-	    "quackapi_get", {LogicalType::VARCHAR}, AsyncReceiptExec,
-	    [](ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
-	       vector<Identifier> &names) -> unique_ptr<FunctionData> {
-		    if (input.inputs[0].IsNull()) {
-			    throw InvalidInputException("quackapi_get table argument must be non-NULL");
-		    }
-		    auto bind = make_uniq<FetchTableBindData>();
-		    bind->url = input.inputs[0].GetValue<string>();
-		    auto headers = input.named_parameters.find("headers");
-		    if (headers != input.named_parameters.end() && !headers->second.IsNull()) {
-			    bind->headers = HeadersFromValue(headers->second);
-		    }
-		    auto response_format = input.named_parameters.find("response_format");
-		    if (response_format != input.named_parameters.end() && !response_format->second.IsNull()) {
-			    bind->response_format = ParseResponseFormat(response_format->second.GetValue<string>());
-		    }
-		    ApplyResponseAccept(bind->headers, bind->response_format);
-		    auto timeout = input.named_parameters.find("timeout_ms");
-		    if (timeout != input.named_parameters.end() && !timeout->second.IsNull()) {
-			    bind->timeout_ms = timeout->second.GetValue<int64_t>();
-			    if (bind->timeout_ms <= 0) {
-				    throw InvalidInputException("timeout_ms must be > 0");
-			    }
-		    }
-		    ReceiptColumns(types, names);
-		    return std::move(bind);
-	    },
-	    [](ClientContext &context, TableFunctionInitInput &input) -> unique_ptr<GlobalTableFunctionState> {
-		    auto &bind = input.bind_data->Cast<FetchTableBindData>();
-		    auto state = make_uniq<FetchTableGlobalState>();
-		    const auto deadline = OutboundDeadline(context, bind.timeout_ms);
-		    auto db = context.db;
-		    state->perform = [&bind, db, deadline, &context]() {
-			    ScopedOutboundDeadline scoped(deadline);
-			    ScopedOutboundContext context_scope(context);
-			    auto response = QuackapiHttpFetch::Get(*db, bind.url, bind.headers);
-			    DecodePostResponse(context, *db, response, bind.response_format, deadline);
-			    return response;
-		    };
-		    return std::move(state);
-	    });
-	AddNamedParameter(get_tf, "headers", header_type);
-	AddNamedParameter(get_tf, "response_format", LogicalType::VARCHAR);
-	AddNamedParameter(get_tf, "timeout_ms", LogicalType::BIGINT);
-	loader.RegisterFunction(get_tf);
+	TableFunction get_table("quackapi_get", {LogicalType::VARCHAR}, AsyncReceiptExec, FetchTableBind<false>,
+	                        FetchTableInit);
+	AddFetchOptions(get_table, header_type);
+	loader.RegisterFunction(get_table);
 
 	// Local execution preserves native result rows in addition to receipt metadata.
-	ScalarFunction exec("quackapi_selfdispatch", {LogicalType::VARCHAR}, result_type, ExecScalar);
+	ScalarFunction exec("quackapi_selfdispatch", {LogicalType::VARCHAR}, FetchResultType(), ExecScalar);
 	exec.SetVolatile();
 	RegisterFallible(loader, exec);
 
@@ -2060,7 +1940,17 @@ void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 	    });
 	loader.RegisterFunction(exec_tf);
 
-	loader.RegisterFunction(TableFunction("quackapi_http_pool", {}, PoolExec, PoolBind, PoolInit));
+	loader.RegisterFunction(QuackapiListing<QuackapiHttpPoolStats>::Function(
+	    "quackapi_http_pool", {},
+	    {{"host", LogicalType::VARCHAR},
+	     {"idle", LogicalType::BIGINT},
+	     {"dialed", LogicalType::BIGINT},
+	     {"reused", LogicalType::BIGINT}},
+	    [](ClientContext &, const vector<Value> &) { return QuackapiHttpFetch::PoolStats(); },
+	    [](const QuackapiHttpPoolStats &host) -> vector<Value> {
+		    return {Value(host.host), Value::BIGINT(NumericCast<int64_t>(host.idle)),
+		            Value::BIGINT(NumericCast<int64_t>(host.dialed)), Value::BIGINT(NumericCast<int64_t>(host.reused))};
+	    }));
 }
 
 } // namespace duckdb

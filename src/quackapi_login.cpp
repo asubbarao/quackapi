@@ -10,9 +10,12 @@
 #include "duckdb/storage/object_cache.hpp"
 
 #include "quackapi_auth.hpp"
+#include "quackapi_clause.hpp"
 #include "quackapi_http_fetch.hpp"
 #include "quackapi_jwt.hpp"
+#include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
 
 #include <algorithm>
@@ -595,22 +598,18 @@ vector<QuackapiRoute> LoginRoutes(const LoginOptions &options) {
 	return {begin, finish};
 }
 
-//! Parsed CREATE/DROP LOGIN, carried from parse to plan.
-struct LoginDdlParseData : public ParserExtensionParseData {
+//! CREATE [OR REPLACE] LOGIN / DROP LOGIN.
+struct LoginStatement {
+	static constexpr const char *FUNCTION = "quackapi_apply_login";
+
 	bool drop = false;
 	bool or_replace = false;
 	LoginOptions login;
 
-	unique_ptr<ParserExtensionParseData> Copy() const override {
-		auto copy = make_uniq<LoginDdlParseData>();
-		copy->drop = drop;
-		copy->or_replace = or_replace;
-		copy->login = login;
-		return std::move(copy);
-	}
-	string ToString() const override {
+	string ToString() const {
 		return (drop ? "DROP LOGIN " : "CREATE LOGIN ") + login.name;
 	}
+	string Apply(ClientContext &context);
 };
 
 bool IsLoginName(const string &name) {
@@ -699,41 +698,30 @@ string ReadLoginOptions(string &rest, LoginOptions &login) {
 //!   DROP LOGIN <name>;
 ParserExtensionParseResult LoginDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
-	const auto upper = StringUtil::Upper(rest);
-	auto data = make_uniq<LoginDdlParseData>();
-	if (StringUtil::StartsWith(upper, "DROP LOGIN ")) {
-		data->drop = true;
-		data->login.name = QuackapiTrim(rest.substr(11));
-		if (!IsLoginName(data->login.name)) {
+	LoginStatement statement;
+	auto &login = statement.login;
+	if (QuackapiConsumePrefix(rest, "DROP LOGIN")) {
+		statement.drop = true;
+		login.name = rest;
+		if (!IsLoginName(login.name)) {
 			return ParserExtensionParseResult("DROP LOGIN expects a single login name");
 		}
-		return ParserExtensionParseResult(std::move(data));
+		return QuackapiStatement<LoginStatement>::Parsed(std::move(statement));
 	}
-	if (StringUtil::StartsWith(upper, "CREATE LOGIN ")) {
-		rest = QuackapiTrim(rest.substr(13));
-	} else if (StringUtil::StartsWith(upper, "CREATE OR REPLACE LOGIN ")) {
-		rest = QuackapiTrim(rest.substr(24));
-		data->or_replace = true;
-	} else {
+	if (!QuackapiConsumeCreate(rest, "LOGIN", statement.or_replace)) {
 		return ParserExtensionParseResult();
 	}
 
-	auto &login = data->login;
-	auto space = rest.find(' ');
-	login.name = rest.substr(0, space);
+	login.name = QuackapiConsumeToken(rest);
 	if (!IsLoginName(login.name)) {
 		return ParserExtensionParseResult("CREATE LOGIN: a name has letters, digits and _, at most 64");
 	}
-	rest = space == string::npos ? string() : QuackapiTrim(rest.substr(space));
-	auto close = rest.size() > 4 ? rest.find('\'', 4) : string::npos;
-	if (!StringUtil::StartsWith(StringUtil::Upper(rest), "AT '") || close == string::npos) {
+	if (!QuackapiConsumeKeyword(rest, "AT") || !QuackapiConsumeQuoted(rest, login.path)) {
 		return ParserExtensionParseResult("Expected AT '<path>' after the login name");
 	}
-	login.path = rest.substr(4, close - 4);
 	if (!IsPlainRoutePath(login.path)) {
 		return ParserExtensionParseResult("CREATE LOGIN: AT expects a plain path such as '/login'");
 	}
-	rest = QuackapiTrim(rest.substr(close + 1));
 	if (rest.empty() || rest[0] != '(') {
 		return ParserExtensionParseResult("Expected ( ISSUER '<iss>', CLIENT_ID '<id>', ... ) after the path");
 	}
@@ -744,44 +732,15 @@ ParserExtensionParseResult LoginDdlParse(ParserExtensionInfo *, const string &qu
 	if (!rest.empty()) {
 		return ParserExtensionParseResult("Unexpected tokens after LOGIN options");
 	}
-	return ParserExtensionParseResult(std::move(data));
+	return QuackapiStatement<LoginStatement>::Parsed(std::move(statement));
 }
 
-struct ApplyLoginBindData : public TableFunctionData {
-	bool drop = false;
-	bool or_replace = false;
-	LoginOptions login;
-	bool finished = false;
-};
-
-unique_ptr<FunctionData> ApplyLoginBind(ClientContext &, TableFunctionBindInput &input,
-                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto data = make_uniq<ApplyLoginBindData>();
-	auto &login = data->login;
-	data->drop = input.inputs[0].GetValue<bool>();
-	data->or_replace = input.inputs[1].GetValue<bool>();
-	idx_t next = 2;
-	for (auto field : {&login.name, &login.path, &login.issuer, &login.client_id, &login.client_secret, &login.callback,
-	                   &login.callback_path, &login.session, &login.scope, &login.claims, &login.return_to}) {
-		*field = input.inputs[next++].GetValue<string>();
-	}
-	login.algorithm = static_cast<QuackapiAuthKind>(input.inputs[next++].GetValue<uint8_t>());
-	login.expires_seconds = input.inputs[next].GetValue<int64_t>();
-	BindStatusColumn(return_types, names);
-	return std::move(data);
-}
-
-void ApplyLoginExec(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-	auto &data = input.bind_data->CastNoConst<ApplyLoginBindData>();
-	if (data.finished) {
-		return;
-	}
+string LoginStatement::Apply(ClientContext &context) {
 	auto &db = *context.db;
 	auto &state = QuackapiState::Get(db);
 	auto registry = LoginRegistry::Get(db);
-	auto &login = data.login;
 	auto existing = registry->Find(login.name);
-	if (data.drop) {
+	if (drop) {
 		if (!existing) {
 			throw InvalidInputException("Login \"%s\" does not exist", login.name);
 		}
@@ -789,10 +748,9 @@ void ApplyLoginExec(ClientContext &context, TableFunctionInput &input, DataChunk
 		for (auto &route : LoginRoutes(existing->options)) {
 			state.DropRoute(route.name);
 		}
-		EmitOneShotStatus(output, data.finished, "Dropped login " + login.name);
-		return;
+		return "Dropped login " + login.name;
 	}
-	if (existing && !data.or_replace) {
+	if (existing && !or_replace) {
 		throw InvalidInputException("Login \"%s\" already exists — use CREATE OR REPLACE LOGIN", login.name);
 	}
 	QuackapiAuth session;
@@ -801,75 +759,15 @@ void ApplyLoginExec(ClientContext &context, TableFunctionInput &input, DataChunk
 		throw InvalidInputException(error);
 	}
 	// Refuses a name or path that another route has, so the login is only registered once its routes are.
-	state.AddRoutes(LoginRoutes(login), data.or_replace);
+	state.AddRoutes(LoginRoutes(login), or_replace);
 	registry->Set(login);
-	EmitOneShotStatus(output, data.finished,
-	                  StringUtil::Format("Login %s: GET %s, GET %s", login.name, login.path, login.callback_path));
-}
-
-ParserExtensionPlanResult LoginDdlPlan(ParserExtensionInfo *, ClientContext &,
-                                       unique_ptr<ParserExtensionParseData> parse_data) {
-	auto &data = static_cast<LoginDdlParseData &>(*parse_data);
-	auto &login = data.login;
-	ParserExtensionPlanResult result;
-	vector<LogicalType> types {LogicalType::BOOLEAN, LogicalType::BOOLEAN};
-	result.parameters.push_back(Value::BOOLEAN(data.drop));
-	result.parameters.push_back(Value::BOOLEAN(data.or_replace));
-	for (auto field : {&login.name, &login.path, &login.issuer, &login.client_id, &login.client_secret, &login.callback,
-	                   &login.callback_path, &login.session, &login.scope, &login.claims, &login.return_to}) {
-		types.push_back(LogicalType::VARCHAR);
-		result.parameters.push_back(Value(*field));
-	}
-	types.push_back(LogicalType::UTINYINT);
-	result.parameters.push_back(Value::UTINYINT(static_cast<uint8_t>(login.algorithm)));
-	types.push_back(LogicalType::BIGINT);
-	result.parameters.push_back(Value::BIGINT(login.expires_seconds));
-	result.function = MakeApplyDdlFunction("quackapi_apply_login", std::move(types), ApplyLoginExec, ApplyLoginBind);
-	FinishDdlPlan(result);
-	return result;
-}
-
-//===--------------------------------------------------------------------===//
-// quackapi_logins() (never the client secret)
-//===--------------------------------------------------------------------===//
-
-struct LoginsBindData : public TableFunctionData {
-	idx_t offset = 0;
-	vector<shared_ptr<Login>> logins;
-};
-
-unique_ptr<FunctionData> LoginsBind(ClientContext &context, TableFunctionBindInput &, vector<LogicalType> &return_types,
-                                    vector<Identifier> &names) {
-	for (auto name : {"name", "path", "issuer", "client_id", "callback", "session", "last_error"}) {
-		return_types.emplace_back(LogicalType::VARCHAR);
-		names.emplace_back(name);
-	}
-	auto data = make_uniq<LoginsBindData>();
-	data->logins = LoginRegistry::Get(*context.db)->All();
-	return std::move(data);
-}
-
-void LoginsExec(ClientContext &, TableFunctionInput &input, DataChunk &output) {
-	auto &data = input.bind_data->CastNoConst<LoginsBindData>();
-	idx_t row = 0;
-	for (; data.offset < data.logins.size() && row < STANDARD_VECTOR_SIZE; data.offset++, row++) {
-		auto &login = *data.logins[data.offset];
-		idx_t column = 0;
-		for (auto field : {&login.options.name, &login.options.path, &login.options.issuer, &login.options.client_id,
-		                   &login.options.callback, &login.options.session}) {
-			output.SetValue(column++, row, Value(*field));
-		}
-		auto error = login.LastError();
-		output.SetValue(column, row, error.empty() ? Value(LogicalType::VARCHAR) : Value(error));
-	}
-	output.SetChildCardinality(row);
+	return StringUtil::Format("Login %s: GET %s, GET %s", login.name, login.path, login.callback_path);
 }
 
 } // namespace
 
-LoginDdlParserExtension::LoginDdlParserExtension() {
-	parse_function = QuackapiTokenParse<LoginDdlParse>;
-	plan_function = LoginDdlPlan;
+ParserExtension LoginDdlParserExtension() {
+	return QuackapiStatement<LoginStatement>::Extension<LoginDdlParse>();
 }
 
 void RegisterQuackapiLogin(ExtensionLoader &loader) {
@@ -883,7 +781,28 @@ void RegisterQuackapiLogin(ExtensionLoader &loader) {
 		function->SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		RegisterFallible(loader, *function);
 	}
-	loader.RegisterFunction(TableFunction("quackapi_logins", {}, LoginsExec, LoginsBind));
+	// Never the client secret.
+	loader.RegisterFunction(QuackapiListing<shared_ptr<Login>>::Function(
+	    "quackapi_logins", {},
+	    {{"name", text},
+	     {"path", text},
+	     {"issuer", text},
+	     {"client_id", text},
+	     {"callback", text},
+	     {"session", text},
+	     {"last_error", text}},
+	    [](ClientContext &context, const vector<Value> &) { return LoginRegistry::Get(*context.db)->All(); },
+	    [](const shared_ptr<Login> &login) -> vector<Value> {
+		    auto &options = login->options;
+		    auto error = login->LastError();
+		    return {Value(options.name),
+		            Value(options.path),
+		            Value(options.issuer),
+		            Value(options.client_id),
+		            Value(options.callback),
+		            Value(options.session),
+		            error.empty() ? Value(LogicalType::VARCHAR) : Value(error)};
+	    }));
 }
 
 } // namespace duckdb

@@ -61,8 +61,6 @@ private:
 	idx_t row_payload_bytes = 0;
 };
 
-QuackapiTypedResult QuackapiTypedRowsFromResult(QueryResult &result, idx_t max_bytes);
-
 //! group prefix + path, once at CREATE time. Rejects a path that already has the prefix (quackapi_ddl.cpp).
 string QuackapiJoinGroupPrefix(const string &prefix, const string &path);
 
@@ -153,39 +151,6 @@ inline vector<string> QuackapiNames(const vector<Identifier> &names) {
 		result.push_back(name.GetIdentifierName());
 	}
 	return result;
-}
-
-//===--------------------------------------------------------------------===//
-// DDL apply-table-function shell (CREATE/DROP ROUTE|GROUP|AUTH|… plan→exec)
-//
-// Bind/exec *payloads* stay per-noun (different fields + registry side effects).
-// These helpers only kill the repeated wiring:
-//   return_types = {VARCHAR} / names = {"status"}
-//   TableFunction(name, arg_types, exec, bind)
-//   plan.requires_valid_transaction = false + QUERY_RESULT
-//   one-shot status row emit
-//===--------------------------------------------------------------------===//
-
-inline void BindStatusColumn(vector<LogicalType> &return_types, vector<Identifier> &names) {
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("status");
-}
-
-inline TableFunction MakeApplyDdlFunction(const char *name, vector<LogicalType> arg_types, table_function_t function,
-                                          table_function_bind_t bind) {
-	return TableFunction(name, std::move(arg_types), function, bind);
-}
-
-inline void FinishDdlPlan(ParserExtensionPlanResult &result) {
-	result.requires_valid_transaction = false;
-	result.return_type = StatementReturnType::QUERY_RESULT;
-}
-
-//! Emit the single VARCHAR status row and mark the apply TF finished.
-inline void EmitOneShotStatus(DataChunk &output, bool &finished, const string &message) {
-	output.data[0].SetValue(0, Value(message));
-	output.SetChildCardinality(1);
-	finished = true;
 }
 
 } // namespace duckdb

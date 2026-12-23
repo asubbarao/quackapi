@@ -138,14 +138,6 @@ QuackapiTypedResult QuackapiTypedRowCollector::Finish() {
 	return result;
 }
 
-QuackapiTypedResult QuackapiTypedRowsFromResult(QueryResult &result, idx_t max_bytes) {
-	QuackapiTypedRowCollector collector(QuackapiNames(result.GetNames()), result.GetTypes(), max_bytes);
-	while (auto chunk = result.Fetch()) {
-		collector.AppendChunk(*chunk);
-	}
-	return collector.Finish();
-}
-
 string QuackapiTrim(const string &input) {
 	idx_t begin = 0;
 	idx_t end = input.size();

@@ -83,10 +83,7 @@ string BuildGraphqlSchema(DatabaseInstance &db, const GraphqlExecOptions &option
 //! `DROP GRAPHQL ALL`
 //! `CREATE [OR REPLACE] GRAPHQL ROUTE <name> POST '<path>' FROM … [REQUIRE …] [LIMIT n]`
 //! `DROP GRAPHQL ROUTE <name>`
-class GraphqlDdlParserExtension : public ParserExtension {
-public:
-	GraphqlDdlParserExtension();
-};
+ParserExtension GraphqlDdlParserExtension();
 
 //! Register quackapi_graphql_tables() + quackapi_graphql_routes() inspection TFs.
 void RegisterQuackapiGraphqlFunctions(ExtensionLoader &loader);

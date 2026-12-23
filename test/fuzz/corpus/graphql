@@ -1,0 +1,6 @@
+POST /graphql HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 56
+
+{"query":"query Q { items { id name } }","variables":{}}

@@ -6,7 +6,7 @@ Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ## Server lifecycle
 
-### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, reuse_port := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, handler_cache := …)`
+### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, reuse_port := …, trusted_proxies := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, handler_cache := …)`
 
 The former `pg_dsn` / `quackapi_pg_dsn` native adapter is removed. Nonempty
 legacy settings fail explicitly; use DuckDB's `postgres` extension and an
@@ -17,7 +17,7 @@ attached catalog instead.
 |--|--|
 | **Kind** | Table function |
 | **Args** | `port INTEGER` optional (default in implementation if omitted — prefer passing explicitly, e.g. `8000`) |
-| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `256`), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
+| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
 | **Returns** | `listen_url VARCHAR` |
 
 ```sql
@@ -40,11 +40,16 @@ SELECT * FROM quackapi_serve(8000, block := true);
 
 **`block`:** default `false` — serve returns immediately after bind (backward compatible).
 With `block := true`, the query emits `listen_url` then waits until `quackapi_stop`
-(or SIGINT/SIGTERM / query interrupt). Prefer this over shell `sleep` / `lsof` keepalive loops.
+(or SIGINT/SIGTERM / query interrupt). It returns once the requests that were running have finished; SIGTERM
+stops every server of the process. Prefer this over shell `sleep` / `lsof` keepalive loops.
 
 **`reuse_port`:** default `false` — serving a port that is already in use is an error, also when the other
 server is a `quackapi_serve` in another process. With `reuse_port := true` on every one of them, several processes
 serve the same port and the kernel spreads connections over them (`SO_REUSEPORT`; not available on Windows).
+
+**`trusted_proxies`:** default empty. A comma-separated list of the IP addresses of your own proxies. On connections from
+them, the client address comes from `X-Forwarded-For`; it is what `RATE LIMIT ... BY ip`, `$client_ip` in middleware and
+the access log use. See [HTTPS](../guide/https.md#what-trusted_proxies-accepts).
 
 **Memory limit precedence:** named param → `SET quackapi_memory_limit` → else DuckDB's `memory_limit` is left as it is. `preserve_insertion_order` is set only when the named parameter is given.
 
@@ -492,9 +497,6 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `quack_from_routes(framework VARCHAR, path VARCHAR)` | → `method, path, handler_name, file, start_line, evidence` |
 | `quack_from_models(framework VARCHAR, path VARCHAR)` | → `model_name, field_name, field_type, is_required, is_optional, has_default, default_expr, file, field_line` |
 
-`quackapi_apply_*` planner functions are internal DDL implementation helpers,
-not application-facing functions.
-
 ---
 
 ## Settings
@@ -515,7 +517,7 @@ not application-facing functions.
 | `SET quackapi_query_timeout_ms = N` | Query execution budget; default `30000` |
 | `SET quackapi_max_response_bytes = N` | Uncompressed response cap; default `16777216` |
 | `SET quackapi_max_request_bytes = N` | Server upload ceiling; default `8388608`, maximum `1073741824`; routes without an explicit override still use 8 MiB |
-| `SET quackapi_max_pending_requests = N` | Pending request cap; default `256` |
+| `SET quackapi_max_pending_requests = N` | Open connections allowed beyond one per worker; default `10000` |
 | `SET quackapi_selfdispatch_max_threads = N` | Process-wide self-dispatch task admission cap (no private worker threads); exhausted admission runs inline; default `256`, `0` always inline |
 | `SET quackapi_max_nesting_depth = N` | How many `quackapi_selfdispatch` and `quackapi_request` calls may nest inside one another; a deeper dispatch returns a 422 receipt, a deeper request a 508 response; default `32`, must be positive |
 | `SET quackapi_graphql_allow_all = true\|false` | Legacy global GraphQL open mode; default `false` |

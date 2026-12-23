@@ -1,0 +1,3 @@
+GET /openapi.json HTTP/1.1
+Host: x
+

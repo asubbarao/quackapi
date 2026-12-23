@@ -10,10 +10,7 @@ namespace duckdb {
 // authorization code flow with PKCE) and start a session of our own.
 //===--------------------------------------------------------------------===//
 
-class LoginDdlParserExtension : public ParserExtension {
-public:
-	LoginDdlParserExtension();
-};
+ParserExtension LoginDdlParserExtension();
 
 //! quackapi_logins(), and the two functions that the routes of a login call.
 void RegisterQuackapiLogin(ExtensionLoader &loader);

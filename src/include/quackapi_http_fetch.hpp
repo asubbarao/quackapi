@@ -45,10 +45,6 @@ struct QuackapiHttpFetchResult {
 	bool reused_connection = false;
 	//! Native schema and row values from local exec or explicitly decoded POST responses.
 	QuackapiTypedResult typed_result;
-
-	bool Ok() const {
-		return success && request_error.empty();
-	}
 };
 
 //! Snapshot of the outbound connection pool, exposed as quackapi_http_pool().

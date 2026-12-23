@@ -21,6 +21,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `CREATE LOGIN` signs browsers in through those providers and starts a session in a cookie ([#96]).
 - `quackapi_sign_token` signs a token with a scheme's secret, and `COOKIE` reads one from a cookie ([#96]).
 - `REQUIRE`, groups and middleware on event streams and WebSockets ([#96]).
+- `trusted_proxies := '127.0.0.1'` on `quackapi_serve` gives rate limits and logs each visitor's address when a proxy is
+  in front. The new [HTTPS guide](docs/guide/https.md) has tested Caddy and nginx setups ([#97]).
 
 ### Changed
 
@@ -35,17 +37,28 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
 - On Linux and macOS, an open connection that sends nothing no longer holds one of the `worker_threads`. A connection
   can now carry 10,000 requests before it is closed, up from 128 ([#87]).
+- 10,000 connections can be open at once instead of 256, as far as the process's open-file limit allows ([#104]). See
+  [limits](docs/RESOURCE_LIMITS.md).
 - `quackapi_serve` sizes the Postgres connection pool to the number of workers and turns off its health check, unless
   you changed those settings ([#87]). See [Postgres](docs/guide/postgres.md).
 
 ### Fixed
 
+- A request that waited for a free worker longer than `keep_alive_timeout_sec` was dropped without an answer ([#104]).
+- "Try it out" in `/docs` did not work on a page loaded over HTTPS or from another machine: `/openapi.json` named the
+  server's own address ([#97]).
 - `/openapi.json` was invalid JSON when a parameter had certain defaults, such as a date ([#78]).
 - The process could crash on exit after an HTTPS call ([#66]).
 - Outbound calls handle relative redirects, 204 answers and the response size limit correctly ([#70]).
 - Decimals between -1 and 1 could be written as invalid JSON, such as `.50` ([#87]).
 - Closing the database right after interrupting `quackapi_selfdispatch` could crash the process ([#86]).
 - Reading models from Gin code gave some fields to the wrong model ([#63]).
+- `PARAM x INTEGER DEFAULT -5` works. It was a syntax error ([#101]).
+- `''` inside a quoted value means one quote in every statement, such as a route path or a `HEADER` name ([#101]).
+
+### Removed
+
+- `quackapi_apply_middleware`, an internal function that was callable by accident ([#101]).
 
 ## 0.2.0 (2026-10-27)
 
@@ -113,3 +126,6 @@ DuckDB 1.5.4.
 [#86]: https://github.com/asubbarao/quackapi/pull/86
 [#87]: https://github.com/asubbarao/quackapi/pull/87
 [#96]: https://github.com/asubbarao/quackapi/pull/96
+[#101]: https://github.com/asubbarao/quackapi/pull/101
+[#104]: https://github.com/asubbarao/quackapi/pull/104
+[#97]: https://github.com/asubbarao/quackapi/pull/97

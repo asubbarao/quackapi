@@ -1,0 +1,9 @@
+POST /body/upload HTTP/1.1
+Host: x
+Contentform-daength: 10
+Host: x
+Content-Type: multipart/%00orm-data; n-Typ_: multipart/form-data; bo0x1Fundary=b
+Content-Length: 10
+Host: x
+Content-Type: Content-Type: application/octet-stream
+b--
