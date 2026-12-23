@@ -57,6 +57,8 @@ set(EXTENSION_SOURCES
     src/quackapi_util.cpp
     src/quackapi_write_conflict.cpp
     src/quackapi_row_writer.cpp
+    src/quackapi_arrow.cpp
+    src/quackapi_arrow_codecs.cpp
     ${NANOARROW_SOURCES})
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
@@ -96,8 +98,9 @@ target_compile_definitions(${LOADABLE_EXTENSION_NAME}
 # link on Linux. Its #ifndef guards take these compiler builtins instead.
 set_source_files_properties(
   ${NANOARROW_SOURCES}
-  PROPERTIES COMPILE_DEFINITIONS
-             "bswap32=__builtin_bswap32;bswap64=__builtin_bswap64")
+  PROPERTIES
+    COMPILE_DEFINITIONS
+    "bswap32=__builtin_bswap32;bswap64=__builtin_bswap64;QUACKAPI_ARROW_CODECS")
 
 # The vendored httplib default backlog is 5. That drops loopback connections
 # when the outbound pool fans out to its 32-client cap before the server can

@@ -150,6 +150,10 @@ struct QuackapiRoute {
 	string body_type;
 	//! Explicit BODY BLOB: reserved $body binds exact application/octet-stream bytes.
 	bool body_blob = false;
+	//! BODY ARROW: quackapi_body() returns the rows of an Arrow IPC request body.
+	bool body_arrow = false;
+	//! The text of BODY ARROW (<name> <type>, ...). Empty = the columns the client sends.
+	string body_columns;
 	//! Group this route joined (empty if none). Pattern/auth already expanded.
 	string group_name;
 	//! OpenAPI tags CSV (from group inheritance or future per-route tags).

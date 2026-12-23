@@ -746,10 +746,12 @@ bool RewritePolicySelect(SelectStatement &statement, PolicyRewriteContext &ctx) 
 	return RewritePolicyQueryNode(*statement.node, ctx);
 }
 
-//! Built-in table functions that turn their arguments into rows and read nothing else. Any other table function may
+//! Built-in table functions that turn their arguments into rows and read nothing else, and quackapi_body(),
+//! which reads the request. Any other table function may
 //! run SQL or read a table by name.
 bool ReadsOnlyItsArguments(const QualifiedName &name, PolicyRewriteContext &ctx) {
-	static const vector<string> functions = {"unnest", "range", "generate_series", "json_each", "json_tree"};
+	static const vector<string> functions = {"unnest",    "range",     "generate_series",
+	                                         "json_each", "json_tree", "quackapi_body"};
 	auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_FUNCTION_ENTRY, name);
 	return entry && entry->type == CatalogType::TABLE_FUNCTION_ENTRY && entry->ParentCatalog().IsSystemCatalog() &&
 	       std::any_of(functions.begin(), functions.end(),

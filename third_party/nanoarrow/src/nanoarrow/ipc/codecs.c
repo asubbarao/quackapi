@@ -19,6 +19,14 @@
 
 #include "nanoarrow/nanoarrow_ipc.h"
 
+#if defined(QUACKAPI_ARROW_CODECS)
+// quackapi: src/quackapi_arrow_codecs.cpp
+ArrowErrorCode QuackapiArrowDecompressZstd(struct ArrowBufferView source, uint8_t* target,
+                                           int64_t target_size, struct ArrowError* error);
+ArrowErrorCode QuackapiArrowDecompressLz4(struct ArrowBufferView source, uint8_t* target,
+                                          int64_t target_size, struct ArrowError* error);
+#endif
+
 #if defined(NANOARROW_IPC_WITH_ZSTD)
 #include <zstd.h>
 
@@ -49,6 +57,8 @@ static ArrowErrorCode ArrowIpcDecompressZstd(struct ArrowBufferView src, uint8_t
 ArrowIpcDecompressFunction ArrowIpcGetZstdDecompressionFunction(void) {
 #if defined(NANOARROW_IPC_WITH_ZSTD)
   return &ArrowIpcDecompressZstd;
+#elif defined(QUACKAPI_ARROW_CODECS)
+  return &QuackapiArrowDecompressZstd;
 #else
   return NULL;
 #endif
@@ -108,6 +118,8 @@ static ArrowErrorCode ArrowIpcDecompressLZ4(struct ArrowBufferView src, uint8_t*
 ArrowIpcDecompressFunction ArrowIpcGetLZ4DecompressionFunction(void) {
 #if defined(NANOARROW_IPC_WITH_LZ4)
   return &ArrowIpcDecompressLZ4;
+#elif defined(QUACKAPI_ARROW_CODECS)
+  return &QuackapiArrowDecompressLz4;
 #else
   return NULL;
 #endif

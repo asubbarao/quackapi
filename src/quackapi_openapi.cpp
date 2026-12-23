@@ -1,5 +1,7 @@
 #include "quackapi_openapi.hpp"
 
+#include "quackapi_arrow.hpp"
+
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/variant.hpp"
@@ -273,6 +275,9 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 		// columns depend on the request, so it advertises none.
 		string exec_param;
 		const bool exec_route = QuackapiExecRouteParam(route.handler_sql, exec_param);
+		if (route.body_arrow) {
+			QuackapiSetRequestBody(con, route, nullptr);
+		}
 		auto prepared = con.Prepare(exec_route ? "SELECT $" + exec_param + "::VARCHAR" : route.handler_sql);
 		if (!prepared->HasError()) {
 			if (!exec_route) {
@@ -517,10 +522,17 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			    "\"requestBody\":{\"required\":true,\"content\":{\"application/octet-stream\":{\"schema\":"
 			    "{\"type\":\"string\",\"format\":\"binary\"}}}},";
 		}
+		if (route.body_arrow) {
+			auto description = "The rows as an Arrow IPC stream or file" +
+			                   (route.body_columns.empty() ? string() : ", with the columns " + route.body_columns);
+			request_body_json = "\"requestBody\":{\"required\":true,\"description\":" + JsonString(description) +
+			                    ",\"content\":{" + JsonString(QUACKAPI_ARROW_STREAM_TYPE) +
+			                    ":{\"schema\":{\"type\":\"string\",\"format\":\"binary\"}}}},";
+		}
 		string variant_body_overlay;
 		vector<string> variant_body_required_props;
 		bool has_required_variant_input = false;
-		if (body_capable && !route.body_blob) {
+		if (body_capable && !route.body_blob && !route.body_arrow) {
 			string properties = "{";
 			bool first_property = true;
 			for (const auto &spec : route.params) {

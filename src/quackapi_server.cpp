@@ -12,7 +12,6 @@
 #include <thread>
 
 #include "duckdb/common/case_insensitive_map.hpp"
-#include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/file_open_flags.hpp"
@@ -43,12 +42,12 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
-#include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/literal.hpp"
 
+#include "quackapi_arrow.hpp"
 #include "quackapi_auth.hpp"
 #include "quackapi_direct_select.hpp"
 #include "quackapi_graphql.hpp"
@@ -68,9 +67,6 @@
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 #include "quackapi_write_conflict.hpp"
-
-#include "nanoarrow/nanoarrow.h"
-#include "nanoarrow/nanoarrow_ipc.h"
 
 using namespace duckdb_yyjson; // NOLINT
 
@@ -1671,9 +1667,7 @@ bool MediaTypeToBodyFormat(const string &media, BodyFormat &out) {
 		out = BodyFormat::PARQUET;
 		return true;
 	}
-	// Arrow IPC stream (what nanoarrow FORMAT ARROWS emits) or file.
-	if (m == "application/vnd.apache.arrow.stream" || m == "application/vnd.apache.arrow.file" ||
-	    m == "application/x-apache-arrow-stream" || m == "application/arrow") {
+	if (QuackapiIsArrowMediaType(m)) {
 		out = BodyFormat::ARROW;
 		return true;
 	}
@@ -1954,122 +1948,28 @@ ParquetResponseData SerializeResultParquet(Connection &con, QueryResult &result,
 	}
 }
 
-//! Serialize result rows as Arrow IPC stream bytes using DuckDB's Arrow C data
-//! converter and the vendored nanoarrow IPC encoder. Magic is 0xFFFFFFFF
-//! stream continuation (not ARROW1 file). Content-Type:
-//! application/vnd.apache.arrow.stream.
+//! The whole Arrow answer. `visit` sees every chunk, for the columns that become headers.
 string SerializeResultArrow(Connection &con, QueryResult &result, const vector<string> &names,
-                            const vector<LogicalType> &types, const vector<idx_t> &data_cols, idx_t max_response_bytes,
-                            idx_t &row_count, const std::function<void(DataChunk &)> &visit) {
-	if (data_cols.empty()) {
-		throw InvalidInputException("arrow serialize: no data columns");
-	}
-	vector<string> arrow_names;
-	vector<LogicalType> arrow_types;
-	for (auto col : data_cols) {
-		arrow_names.push_back(names[col]);
-		arrow_types.push_back(types[col]);
-	}
-
-	ClientProperties properties = con.context->GetClientProperties();
-	auto extension_types = ArrowTypeExtensionData::GetExtensionTypes(*con.context, arrow_types);
-	ArrowSchema schema;
-	ArrowSchemaInit(&schema);
-	ArrowIpcEncoder encoder;
-	memset(&encoder, 0, sizeof(encoder));
-	ArrowBuffer output;
-	ArrowBuffer body;
-	ArrowBufferInit(&output);
-	ArrowBufferInit(&body);
-	ArrowError error;
-	ArrowErrorInit(&error);
-	bool encoder_initialized = false;
-
-	auto check_arrow = [&](ArrowErrorCode code, const char *operation) {
-		if (code != NANOARROW_OK) {
-			throw InvalidInputException("arrow serialize %s: %s", operation, ArrowErrorMessage(&error));
+                            const vector<idx_t> &data_cols, idx_t max_response_bytes, idx_t &row_count,
+                            const std::function<void(DataChunk &)> &visit) {
+	QuackapiArrowWriter writer(*con.context, names, result.GetTypes(), data_cols);
+	string body;
+	while (auto chunk = result.Fetch()) {
+		if (chunk->size() == 0) {
+			break;
 		}
-	};
-
-	try {
-		ArrowConverter::ToArrowSchema(&schema, arrow_types, arrow_names, properties);
-		check_arrow(ArrowIpcEncoderInit(&encoder), "encoder init");
-		encoder_initialized = true;
-
-		check_arrow(ArrowIpcEncoderEncodeSchema(&encoder, &schema, &error), "schema encode");
-		check_arrow(ArrowIpcEncoderFinalizeBuffer(&encoder, 1, &output), "schema finalize");
-
-		if (static_cast<idx_t>(output.size_bytes) + 8 > max_response_bytes) {
+		row_count += chunk->size();
+		visit(*chunk);
+		writer.Append(*chunk, body);
+		if (body.size() > max_response_bytes) {
 			throw ResponseTooLarge {};
 		}
-		while (auto chunk = result.Fetch()) {
-			if (chunk->size() == 0) {
-				break;
-			}
-			row_count += chunk->size();
-			visit(*chunk);
-			DataChunk input;
-			input.InitializeEmpty(arrow_types);
-			input.ReferenceColumns(*chunk, data_cols);
-
-			ArrowArray array;
-			array.Init();
-			ArrowArrayView view;
-			memset(&view, 0, sizeof(view));
-			bool view_initialized = false;
-			try {
-				ArrowConverter::ToArrowArray(input, &array, properties, extension_types);
-				check_arrow(ArrowArrayViewInitFromSchema(&view, &schema, &error), "array view init");
-				view_initialized = true;
-				check_arrow(ArrowArrayViewSetArray(&view, &array, &error), "array view set");
-				check_arrow(ArrowIpcEncoderEncodeSimpleRecordBatch(&encoder, &view, &body, &error),
-				            "record batch encode");
-				check_arrow(ArrowIpcEncoderFinalizeBuffer(&encoder, 1, &output), "record batch finalize");
-				if (static_cast<idx_t>(output.size_bytes + body.size_bytes) + 8 > max_response_bytes) {
-					throw ResponseTooLarge {};
-				}
-				check_arrow(ArrowBufferAppend(&output, body.data, body.size_bytes), "record batch append");
-			} catch (...) {
-				if (view_initialized) {
-					ArrowArrayViewReset(&view);
-				}
-				if (array.release) {
-					ArrowArrayRelease(&array);
-				}
-				throw;
-			}
-			if (view_initialized) {
-				ArrowArrayViewReset(&view);
-			}
-			if (array.release) {
-				ArrowArrayRelease(&array);
-			}
-			ArrowBufferReset(&body);
-		}
-
-		const uint8_t end_of_stream[] = {0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0};
-		check_arrow(ArrowBufferAppend(&output, end_of_stream, sizeof(end_of_stream)), "end-of-stream append");
-		string result(reinterpret_cast<const char *>(output.data), output.size_bytes);
-		if (encoder_initialized) {
-			ArrowIpcEncoderReset(&encoder);
-		}
-		ArrowBufferReset(&body);
-		ArrowBufferReset(&output);
-		if (schema.release) {
-			ArrowSchemaRelease(&schema);
-		}
-		return result;
-	} catch (...) {
-		if (encoder_initialized) {
-			ArrowIpcEncoderReset(&encoder);
-		}
-		ArrowBufferReset(&body);
-		ArrowBufferReset(&output);
-		if (schema.release) {
-			ArrowSchemaRelease(&schema);
-		}
-		throw;
 	}
+	writer.Finish(body);
+	if (body.size() > max_response_bytes) {
+		throw ResponseTooLarge {};
+	}
+	return body;
 }
 
 void SetInternalError(quackapi_httplib::Response &res, const string &server_side_detail) {
@@ -4014,6 +3914,51 @@ static bool LostIdlePostgresConnection(const string &error) {
 	return false;
 }
 
+//! Decodes a BODY ARROW request body for quackapi_body(), or answers the request and returns false.
+static bool ReadArrowBody(Connection &con, const QuackapiRoute &route, const quackapi_httplib::Request &req,
+                          quackapi_httplib::Response &res, const string &media) {
+	if (!QuackapiIsArrowMediaType(media)) {
+		SetJson(res, 415,
+		        ValidationErrorJsonBody(string("BODY ARROW requires ") + QUACKAPI_ARROW_STREAM_TYPE,
+		                                "unsupported_media_type"));
+		return false;
+	}
+	shared_ptr<QuackapiArrowBody> body;
+	try {
+		body = make_shared_ptr<QuackapiArrowBody>(req.body, NumericCast<idx_t>(req.payload_max_length));
+	} catch (std::exception &ex) {
+		SetJson(res, 422,
+		        ValidationErrorJsonBody("Invalid Arrow data: " + ErrorData(ex).RawMessage(), "arrow_invalid"));
+		return false;
+	}
+	QuackapiSetRequestBody(con, route, body);
+	vector<QuackapiValidationIssue> missing;
+	for (auto &column : QuackapiGetBodyColumns(con)) {
+		if (!body->HasColumn(column.name)) {
+			missing.push_back({ValidationLocJson("body", column.name), "Field required", "missing"});
+		}
+	}
+	if (!missing.empty()) {
+		SetJson(res, 422, QuackapiValidationErrorsJson(missing));
+		return false;
+	}
+	return true;
+}
+
+//! True when the handler of a BODY ARROW route cannot be planned because of the columns the client sent, and not
+//! because the handler itself is broken.
+static bool ArrowBodyDoesNotFit(Connection &con, const QuackapiRoute &route, const string &handler_sql) {
+	if (!route.body_arrow) {
+		return false;
+	}
+	if (route.body_columns.empty()) {
+		// Nothing says which columns the handler expects.
+		return true;
+	}
+	QuackapiSetRequestBody(con, route, nullptr);
+	return !con.Prepare(handler_sql)->HasError();
+}
+
 //! What the stages of one request share. HandleRequest owns the values up to the request ID, and the
 //! stages see them by reference; MatchRoute fills in the route or stream.
 struct QuackapiRequestRun {
@@ -4725,7 +4670,11 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 			QuackapiSetNesting(*con, options.nesting);
 			auto prepared = con->Prepare(stream_sql);
 			if (prepared->HasError()) {
-				SetInternalError(res, prepared->GetError());
+				if (ArrowBodyDoesNotFit(con, match.route, handler_sql)) {
+					SetJson(res, 422, ValidationErrorJsonBody(prepared->GetError(), "type_error"));
+				} else {
+					SetInternalError(res, prepared->GetError());
+				}
 				finish();
 				return true;
 			}
@@ -4992,7 +4941,7 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	}
 
 	const auto body_media = ContentTypeMedia(headers);
-	const bool json_body = !match.route.body_blob &&
+	const bool json_body = !match.route.body_blob && !match.route.body_arrow &&
 	                       (IsJsonMediaType(body_media) ||
 	                        (body_media.empty() && !req.body.empty() && (req.body[0] == '{' || req.body[0] == '[')));
 	if (json_body && !QuackapiIsValidUtf8(req.body)) {
@@ -5071,8 +5020,8 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 			context->route_name = match.route.name;
 			context->group_name = match.route.group_name;
 			context->request_id = request_id;
-			context->request_body = match.route.body_blob ? req.body : QuackapiValidUtf8(req.body);
-			context->body_blob = match.route.body_blob;
+			context->body_blob = match.route.body_blob || match.route.body_arrow;
+			context->request_body = context->body_blob ? req.body : QuackapiValidUtf8(req.body);
 			context->client_ip = req.remote_addr;
 			auto subject = auth_result.claims.find("sub");
 			if (subject != auth_result.claims.end()) {
@@ -5270,6 +5219,11 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 				SetJson(
 				    res, 415,
 				    ValidationErrorJsonBody("BODY BLOB requires application/octet-stream", "unsupported_media_type"));
+				finish();
+				return true;
+			}
+		} else if (match.route.body_arrow) {
+			if (!ReadArrowBody(con, match.route, req, res, media)) {
 				finish();
 				return true;
 			}
@@ -5984,7 +5938,11 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				// planned without values either is broken, whatever the client sent.
 				auto recheck = con.Prepare(handler_sql);
 				if (recheck->HasError()) {
-					SetInternalError(res, recheck->GetError());
+					if (ArrowBodyDoesNotFit(con, match.route, handler_sql)) {
+						SetJson(res, 422, ValidationErrorJsonBody(recheck->GetError(), "type_error"));
+					} else {
+						SetInternalError(res, recheck->GetError());
+					}
 					finish();
 					return true;
 				}
@@ -6033,6 +5991,11 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 						pname = kv.first;
 						loc_kind = kv.second.first;
 					}
+				}
+				if (pname == "_" && match.route.body_arrow) {
+					SetJson(res, 422, ValidationErrorJsonBody(err, "type_error"));
+					finish();
+					return true;
 				}
 				// Fallback: single non-claims bound param.
 				if (pname == "_" && bound_raw.size() == 1) {
@@ -6147,8 +6110,8 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 			};
 			string body;
 			try {
-				body = SerializeResultArrow(con, *result, names, result->GetTypes(), data_cols,
-				                            options.max_response_bytes, row_count, visit);
+				body = SerializeResultArrow(con, *result, names, data_cols,
+				                            NumericCast<idx_t>(options.max_response_bytes), row_count, visit);
 			} catch (const ResponseTooLarge &) {
 				SetJson(res, 507, "{\"detail\":\"Response exceeds configured byte limit\"}");
 				finish();

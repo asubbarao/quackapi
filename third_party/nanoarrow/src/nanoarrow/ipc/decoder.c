@@ -2005,6 +2005,11 @@ struct ArrowIpcBufferFactory {
   void* private_data;
 };
 
+#if defined(QUACKAPI_ARROW_CODECS)
+// quackapi: src/quackapi_arrow_codecs.cpp
+ArrowErrorCode QuackapiArrowReserveDecoded(int64_t size, struct ArrowError* error);
+#endif
+
 static ArrowErrorCode ArrowIpcDecompressBufferFromView(
     struct ArrowIpcDecompressor* decompressor,
     enum ArrowIpcCompressionType compression_type, struct ArrowBufferView src,
@@ -2036,6 +2041,11 @@ static ArrowErrorCode ArrowIpcDecompressBufferFromView(
                   uncompressed_size);
     return EINVAL;
   }
+
+#if defined(QUACKAPI_ARROW_CODECS)
+  // quackapi: the sender chose this size, so check it before allocating it
+  NANOARROW_RETURN_NOT_OK(QuackapiArrowReserveDecoded(uncompressed_size, error));
+#endif
 
   // Prepare the source and destination
   src.data.as_uint8 += sizeof(int64_t);
