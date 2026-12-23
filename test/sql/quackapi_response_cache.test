@@ -198,6 +198,8 @@ SELECT cache FROM ask('/brief');
 ----
 MISS
 
+sleep 20 milliseconds
+
 query I
 SELECT cache FROM ask('/brief');
 ----
