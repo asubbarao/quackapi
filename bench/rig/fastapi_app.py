@@ -5,6 +5,8 @@ BACKEND picks the data path, so both ends of a track read the same store:
   duckdb  sync handlers, one DuckDB cursor per thread over the same read-only file quackapi reads
   sync    sync handlers, psycopg3 pool on Postgres
   async   async handlers, asyncpg pool on Postgres
+  mysql   async handlers, asyncmy pool on MySQL
+  sqlite  sync handlers, one connection of Python's own sqlite3 module per thread
 DATA picks the routes over the richer data (fastapi_data.py): rich, big or writable.
 """
 
@@ -12,6 +14,7 @@ import os
 import re
 import threading
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from typing import Annotated
 
 import anyio.to_thread
@@ -22,7 +25,14 @@ from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from fastapi_data import DUCKDB_PAGES, POSTGRES_PAGES, add_big_routes, add_data_routes, add_writable_routes
+from fastapi_data import (
+    DUCKDB_PAGES,
+    POSTGRES_PAGES,
+    add_big_routes,
+    add_data_routes,
+    add_sqlite_writable_routes,
+    add_writable_routes,
+)
 
 BACKEND = os.environ["BACKEND"]
 DATA = os.environ.get("DATA", "rich")
@@ -117,6 +127,45 @@ duck = None
 local = threading.local()
 
 
+class MySqlPool:
+    """An asyncmy pool that answers to asyncpg's fetch and fetchrow, so both databases have the same handlers."""
+
+    @classmethod
+    async def open(cls):
+        import asyncmy
+        from asyncmy.cursors import DictCursor
+
+        self = cls()
+        address = dict(part.split("=", 1) for part in os.environ["MYSQL_DSN"].split())
+        address["db"] = address.pop("database")
+        address["port"] = int(address["port"])
+        self.pool = await asyncmy.create_pool(
+            **address, minsize=POOL, maxsize=POOL, autocommit=True, cursor_cls=DictCursor
+        )
+        return self
+
+    async def fetch(self, sql: str, *args):
+        text, order = mysql_sql(sql)
+        async with self.pool.acquire() as connection, connection.cursor() as cursor:
+            await cursor.execute(text, [args[position] for position in order])
+            return await cursor.fetchall()
+
+    async def fetchrow(self, sql: str, *args):
+        rows = await self.fetch(sql, *args)
+        return rows[0] if rows else None
+
+    async def close(self):
+        self.pool.close()
+        await self.pool.wait_closed()
+
+
+@lru_cache
+def mysql_sql(sql: str) -> tuple[str, list[int]]:
+    """MySQL has no :: casts, and its placeholders have no numbers, so $1 used twice is sent twice."""
+    plain = re.sub(r"::\w+", "", sql)
+    return re.sub(r"\$\d+", "%s", plain), [int(number) - 1 for number in re.findall(r"\$(\d+)", plain)]
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global pool, duck
@@ -135,6 +184,12 @@ async def lifespan(_: FastAPI):
             DSN, min_size=POOL, max_size=POOL, kwargs={"row_factory": dict_row, "autocommit": True}
         ) as pool:
             yield
+    elif BACKEND == "mysql":
+        pool = await MySqlPool.open()
+        yield
+        await pool.close()
+    elif BACKEND == "sqlite":
+        yield
     else:
         import duckdb
 
@@ -155,7 +210,8 @@ def require_key(key: Annotated[str | None, Depends(api_key)]) -> None:
 
 
 def fetch(name: str, *args):
-    return query_psycopg(SQL[name], *args) if BACKEND == "sync" else query_duckdb(SQL[name], *args)
+    query = {"sync": query_psycopg, "sqlite": query_sqlite}.get(BACKEND, query_duckdb)
+    return query(SQL[name], *args)
 
 
 def query_duckdb(sql: str, *args):
@@ -164,6 +220,29 @@ def query_duckdb(sql: str, *args):
         cursor = local.cursor = duck.cursor()
     result = cursor.execute(sql, args)
     columns = [column[0] for column in result.description]
+    return [dict(zip(columns, row)) for row in result.fetchall()]
+
+
+def sqlite_connection():
+    connection = getattr(local, "connection", None)
+    if connection is None:
+        import sqlite3
+
+        mode = "rw" if DATA == "writable" else "ro"
+        connection = sqlite3.connect(f"file:{DUCKDB_FILE}?mode={mode}", uri=True, isolation_level=None)
+        local.connection = connection
+    return connection
+
+
+@lru_cache
+def sqlite_sql(sql: str) -> str:
+    """SQLite numbers its parameters ?1 and has no :: casts."""
+    return re.sub(r"\$(\d+)", r"?\1", re.sub(r"::\w+", "", sql))
+
+
+def query_sqlite(sql: str, *args):
+    result = sqlite_connection().execute(sqlite_sql(sql), args)
+    columns = [column[0] for column in result.description or []]
     return [dict(zip(columns, row)) for row in result.fetchall()]
 
 
@@ -206,7 +285,7 @@ async def events() -> StreamingResponse:
     return StreamingResponse(rows(), media_type="text/event-stream")
 
 
-if BACKEND == "async":
+if BACKEND in ("async", "mysql"):
 
     @app.get("/world/{id}")
     async def world(id: int) -> World:
@@ -271,8 +350,14 @@ async def query_asyncpg(sql: str, *args):
 
 if DATA == "big":
     add_big_routes(app, query_duckdb)
+elif DATA == "writable" and BACKEND == "sqlite":
+    add_sqlite_writable_routes(app, query_sqlite, sqlite_connection)
 elif DATA == "writable":
     add_writable_routes(app, query_duckdb)
+elif BACKEND == "sqlite":
+    add_data_routes(app, query_sqlite, [])
+elif BACKEND == "mysql":
+    add_data_routes(app, query_asyncpg, [])
 elif BACKEND == "duckdb":
     add_data_routes(app, query_duckdb, DUCKDB_PAGES)
 else:

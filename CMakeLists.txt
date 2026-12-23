@@ -221,6 +221,16 @@ if(WIN32)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:duckdb>
             $<TARGET_FILE_DIR:quackapi_shutdown_test>)
 endif()
+add_executable(quackapi_serve_threads_test
+               test/cpp/quackapi_serve_threads_test.cpp)
+target_link_libraries(quackapi_serve_threads_test duckdb)
+if(WIN32)
+  add_custom_command(
+    TARGET quackapi_serve_threads_test
+    POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:duckdb>
+            $<TARGET_FILE_DIR:quackapi_serve_threads_test>)
+endif()
 
 # Fuzzing (test/fuzz/README.md). Needs clang: libFuzzer's coverage counters go
 # into quackapi's own code only, so the fuzzer is guided by our request handling

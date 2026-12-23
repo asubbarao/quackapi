@@ -487,6 +487,11 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		}
 		bind_data->restore = restore_entry->second.GetValue<bool>();
 	}
+	// Last, so that a call refused above changes nothing. ServeExec would be too late: it runs on a worker this
+	// resizes.
+	if (!bind_data->threads.empty() && !ApplyQuackapiServeThreads(context, bind_data->threads)) {
+		bind_data->threads.clear();
+	}
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("listen_url");
 	return std::move(bind_data);

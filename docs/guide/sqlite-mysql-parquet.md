@@ -1,0 +1,65 @@
+# Routes over SQLite, MySQL and Parquet files
+
+DuckDB reads all three, so a route can too. Which way of reading is fast differs between them.
+
+## SQLite
+
+```sql
+INSTALL sqlite;
+LOAD sqlite;
+ATTACH 'shop.sqlite' AS shop (TYPE sqlite);
+
+CREATE ROUTE order_by_id GET '/orders/:id' ENVELOPE object EMPTY STATUS 404 AS
+  SELECT id::BIGINT AS id, customer, amount::DOUBLE AS amount
+  FROM sqlite_query('shop', 'SELECT id, customer, amount FROM orders WHERE id = ?1', params := row($id::BIGINT));
+```
+
+`sqlite_query` sends the statement to SQLite, which can use its indexes. `SELECT * FROM shop.orders WHERE id = $id` works as
+well, but the extension passes no `WHERE`, `ORDER BY` or `LIMIT` on, so SQLite reads the whole table for one row. That is fine for a report
+and slow for a lookup.
+
+Three rules for `sqlite_query`. The last two matter most, because breaking them gives a wrong result and no error:
+
+- Every column arrives as text. Cast the ones that are numbers.
+- Write parameters as `?1` and `?2`. SQLite takes `$2` for a name and numbers it by where it first stands, so
+  `SET quantity = $2 WHERE id = $1` swaps the two values.
+- Give an `INSERT`, `UPDATE` or `DELETE` with parameters a `RETURNING`. Without it, the extension for DuckDB 2.0.0 runs the statement
+  with NULL in place of every parameter and reports success.
+
+```sql
+CREATE ROUTE set_quantity PUT '/orders/:id' ENVELOPE object EMPTY STATUS 404
+  PARAM quantity INTEGER GE 0
+  AS SELECT id::BIGINT AS id, quantity::BIGINT AS quantity
+     FROM sqlite_query('shop', 'UPDATE orders SET quantity = ?2 WHERE id = ?1 RETURNING id, quantity',
+                       params := row($id::BIGINT, $quantity::BIGINT));
+```
+
+Attach the file once with `JOURNAL_MODE 'WAL'` so that readers and a writer do not block each other.
+
+## MySQL
+
+```sql
+INSTALL mysql;
+LOAD mysql;
+ATTACH 'host=127.0.0.1 user=shop database=shop' AS shop (TYPE mysql);
+
+CREATE ROUTE recent_orders GET '/orders'
+  PARAM after BIGINT DEFAULT 0
+  AS SELECT * FROM mysql_query('shop', 'SELECT id, customer, amount FROM orders WHERE id > ? ORDER BY id LIMIT 20',
+                               params := row($after::BIGINT));
+```
+
+`mysql_query` keeps the column types. The attached table works too: the extension passes `WHERE`, `ORDER BY` and `LIMIT` on to MySQL.
+
+## Parquet files
+
+```sql
+CREATE ROUTE events_after GET '/events'
+  PARAM after BIGINT DEFAULT 0
+  AS SELECT * FROM read_parquet('events/*.parquet') WHERE id > $after ORDER BY id LIMIT 20;
+```
+
+A request opens the files and reads the row groups that can hold a match. If the rows are stored in the order you search by, it skips the
+others. For many small lookups, copy the file into a DuckDB table with an index.
+
+[The testing rig](../../bench/rig/README.md) runs the same routes over all of these on quackapi and on FastAPI.
