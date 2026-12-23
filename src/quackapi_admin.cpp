@@ -10,6 +10,7 @@
 #include "httplib.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
+#include "quackapi_api_keys.hpp"
 #include "quackapi_auth.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_state.hpp"
@@ -106,17 +107,15 @@ static bool SplitClaim(const string &claim, string &name, string &value) {
 	return !name.empty() && !value.empty();
 }
 
-//! A token proves who somebody is, not that they run the server, so a token scheme needs a claim. Null when `auth` and
-//! `options` together say who an administrator is.
-static const char *AdminOptionsProblem(const QuackapiAuth &auth, const QuackapiAdminOptions &options) {
+//! A key or token proves who somebody is, not that they run the server: customers have keys too. So the options must
+//! say what makes an administrator. Null when they do.
+static const char *AdminClaimProblem(const string &claim) {
 	string name, value;
-	if (options.claim.empty()) {
-		return auth.kind == QuackapiAuthKind::API_KEY
-		           ? nullptr
-		           : "admin_auth names a JWT scheme, and everyone with a token would be an administrator. Say who is "
-		             "one with admin_claim, for example admin_claim := 'role=admin'";
+	if (claim.empty()) {
+		return "admin_auth needs admin_claim, because everyone with a key or token of the scheme would otherwise be an "
+		       "administrator. Say who is one, for example admin_claim := 'scope=admin'";
 	}
-	return SplitClaim(options.claim, name, value) ? nullptr : "admin_claim must look like 'role=admin'";
+	return SplitClaim(claim, name, value) ? nullptr : "admin_claim must look like 'scope=admin'";
 }
 
 void CheckQuackapiAdminOptions(DatabaseInstance &db, const QuackapiAdminOptions &options) {
@@ -132,7 +131,7 @@ void CheckQuackapiAdminOptions(DatabaseInstance &db, const QuackapiAdminOptions 
 		                            "Create it first with CREATE AUTH",
 		                            options.auth);
 	}
-	const auto problem = AdminOptionsProblem(auth, options);
+	const auto problem = AdminClaimProblem(options.claim);
 	if (problem) {
 		throw InvalidInputException("quackapi_serve: %s", problem);
 	}
@@ -160,7 +159,8 @@ static string QueryText(DatabaseInstance &db, const string &sql, vector<Value> v
 	return chunk->GetValue(0, 0).ToString();
 }
 
-//! True when the caller has the claim. A claim that is a JSON list, such as groups, has every value in it.
+//! True when the caller has the claim. A claim that is a JSON list, such as groups, has every value in it, and a claim
+//! that holds scopes has each of the scopes.
 static bool HasClaim(DatabaseInstance &db, const unordered_map<string, string> &claims, const string &claim) {
 	string name, value;
 	if (!SplitClaim(claim, name, value)) {
@@ -173,6 +173,9 @@ static bool HasClaim(DatabaseInstance &db, const unordered_map<string, string> &
 	if (entry->second == value) {
 		return true;
 	}
+	if ((name == "scope" || name == "scp") && QuackapiScopesInclude(entry->second, value)) {
+		return true;
+	}
 	return !entry->second.empty() && entry->second[0] == '[' &&
 	       QueryText(db, "SELECT list_contains(TRY_CAST(TRY_CAST($1 AS JSON) AS VARCHAR[]), $2)::VARCHAR",
 	                 {Value(entry->second), Value(value)}) == "true";
@@ -183,7 +186,7 @@ static bool HasClaim(DatabaseInstance &db, const unordered_map<string, string> &
 static bool LetIn(DatabaseInstance &db, const QuackapiAdminOptions &options, const quackapi_httplib::Request &req,
                   quackapi_httplib::Response &res) {
 	QuackapiAuth auth;
-	if (!QuackapiState::Get(db).GetAuth(options.auth, auth) || AdminOptionsProblem(auth, options)) {
+	if (!QuackapiState::Get(db).GetAuth(options.auth, auth) || AdminClaimProblem(options.claim)) {
 		AnswerDetail(res, 403, "The admin page has no usable sign-in. Start the server again with admin_auth");
 		return false;
 	}
@@ -199,7 +202,7 @@ static bool LetIn(DatabaseInstance &db, const QuackapiAdminOptions &options, con
 		Answer(res, caller.status, caller.body);
 		return false;
 	}
-	if (!options.claim.empty() && !HasClaim(db, caller.claims, options.claim)) {
+	if (!HasClaim(db, caller.claims, options.claim)) {
 		AnswerDetail(res, 403, "You are signed in, but not as an administrator");
 		return false;
 	}

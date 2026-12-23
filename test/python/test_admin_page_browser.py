@@ -78,11 +78,12 @@ def main():
     try:
         shell.query(f"LOAD '{extension}'")
         shell.query("CREATE AUTH admins AS API_KEY")
-        shell.query(f"FROM quackapi_add_api_key('admins', '{KEY}', 'alice')")
+        shell.query(f"FROM quackapi_add_api_key('admins', '{KEY}', 'alice', scopes := ['admin'])")
         shell.query(f"CREATE ROUTE slow GET '/slow' AS {SLOW}")
         shell.query(f"CREATE ROUTE markup GET '/markup/{MARKUP}' AS SELECT '</script>{MARKUP}' AS text")
         shell.query(
-            f"SELECT * FROM quackapi_serve({PORT}, access_log := false, worker_threads := 4, admin_auth := 'admins')"
+            f"SELECT * FROM quackapi_serve({PORT}, access_log := false, worker_threads := 4, admin_auth := 'admins', "
+            "admin_claim := 'scope=admin')"
         )
         check(shell.query(f"FROM quackapi_wait({PORT}, 10000)")[0]["ready"], "The server did not become ready")
         call("GET", HOSTILE, {"X-Request-ID": "<b>id</b>"})

@@ -4,31 +4,35 @@
 
 ![The admin page: busy workers, requests per second, running requests with a cancel button, and numbers per route](../images/admin-page.png)
 
-There is no page until you say who the administrators are. Give them their own API keys, and name that scheme when you
-start the server:
+There is no page until you say who the administrators are. Name a sign-in scheme, and what makes one of its callers an
+administrator:
 
 ```sql
-CREATE AUTH admins AS API_KEY;
-FROM quackapi_add_api_key('admins', 'a-long-random-key', 'alice');
+CREATE AUTH site AS API_KEY;
+FROM quackapi_create_api_key('site', 'alice', scopes := ['admin']);
 
-FROM quackapi_serve(8000, admin_auth := 'admins');
+FROM quackapi_serve(8000, admin_auth := 'site', admin_claim := 'scope=admin');
 ```
 
-Open `http://127.0.0.1:8000/quackapi/admin` and sign in with the key. The page keeps it in memory only, so a reload asks
-again. From other machines, use it over [HTTPS](https.md): the key is sent with every request.
+Open `http://127.0.0.1:8000/quackapi/admin` and sign in with the `api_key` that the second statement shows. The page keeps
+it in memory only, so a reload asks again. From other machines, use it over [HTTPS](https.md): the key is sent with every
+request.
 
-Don't name a scheme that your API's own callers use. Every key of `admins` opens the page.
+The page shows every caller's requests, so a key without that scope gets 403. Your customers can have keys of the same
+scheme: only you give out scopes.
 
-## Sign in with a token
+## Other ways to say who is an administrator
 
-A [JWT scheme](auth.md) proves who somebody is, not that they run the server, so it also needs `admin_claim`:
+`admin_claim` is `'name=value'`. It works with [API keys](api-keys.md) and with [tokens](auth.md):
 
-```sql
-FROM quackapi_serve(8000, admin_auth := 'staff', admin_claim := 'role=admin');
-```
+| `admin_claim` | Who gets in |
+|---|---|
+| `'scope=admin'` | Keys and tokens with that scope |
+| `'sub=alice'` | Every key or token of `alice` |
+| `'role=admin'` | Tokens with that claim |
+| `'groups=admins'` | Tokens whose `groups` list has that value |
 
-Only tokens with that claim and value get in. A claim that is a list, such as `groups`, needs the value in the list. With
-API keys, `admin_claim := 'sub=alice'` lets in only the keys added for `alice`.
+Choose a claim that callers cannot set for themselves.
 
 If the scheme reads a [cookie](auth.md), as it does with `CREATE LOGIN`, sign in to your app first. The page then opens
 without asking.
@@ -55,7 +59,7 @@ first one:
 
 ```sql
 FROM quackapi_serve(8000, host := '0.0.0.0');
-FROM quackapi_serve(9000, admin_auth := 'admins', worker_threads := 2);
+FROM quackapi_serve(9000, admin_auth := 'site', admin_claim := 'scope=admin', worker_threads := 2);
 ```
 
 The second one listens on `127.0.0.1` only, so the page is not on the network at all. It serves your routes too.

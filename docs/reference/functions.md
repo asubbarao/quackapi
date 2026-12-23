@@ -55,8 +55,8 @@ them, the client address comes from `X-Forwarded-For`; it is what `RATE LIMIT ..
 the access log use. See [HTTPS](../guide/https.md#what-trusted_proxies-accepts).
 
 **`admin_auth`, `admin_claim`:** without `admin_auth` there is no admin page. With the name of a `CREATE AUTH` scheme,
-`/quackapi/admin` lets in its credentials. `admin_claim := 'name=value'` also asks for that claim, and a JWT scheme needs
-it. See [the admin page](../guide/admin-page.md).
+`/quackapi/admin` lets in its keys or tokens that have the claim `admin_claim := 'name=value'`, such as `'scope=admin'`.
+Each option needs the other. See [the admin page](../guide/admin-page.md).
 
 **Memory limit precedence:** named param → `SET quackapi_memory_limit` → else DuckDB's `memory_limit` is left as it is. `preserve_insertion_order` is set only when the named parameter is given.
 

@@ -22,6 +22,9 @@ from test_live_requests import SLOW, Request, Shell, check
 PORT = 29371  # Request, from test_live_requests, calls this port.
 QUIET_PORT = 29374
 KEY = "admin-key-for-this-test"
+# Keys of the same scheme, without the scope: one has none, the other has only names that contain it.
+CUSTOMER_KEY = "customer-key-for-this-test"
+READER_KEY = "reader-key-for-this-test"
 SECRET = "secret-for-this-test"
 HOSTILE = "/%3Cimg%20src=x%20onerror=alert(1)%3E?q=%3C/script%3E"
 
@@ -102,6 +105,10 @@ def check_who_gets_in():
         status, answer, text = call("GET", "/quackapi/admin/data", headers)
         check(status == 401 and "servers" not in text, f"{headers} got {status}: {text}")
         check(answer["Access-Control-Allow-Origin"] is None, "Another site may read the refusal")
+    for key in [CUSTOMER_KEY, READER_KEY]:
+        status, _, text = call("GET", "/quackapi/admin/data", bearer(key))
+        check(status == 403 and "servers" not in text, f"A customer's key got {status}: {text}")
+        check(cancel("none", Authorization=f"Bearer {key}")[0] == 403, "A customer's key could cancel")
     other_site = {**bearer(KEY), "Origin": "https://app.example"}
     status, answer, _ = call("GET", "/quackapi/admin/data", other_site)
     check(answer["Access-Control-Allow-Origin"] is None, "cors_origins opened the admin page to another site")
@@ -199,6 +206,7 @@ def check_claims(shell):
     check(status({"groups": ["users"]}) == 403, "A list without the claim's value let its owner in")
     check(status({"groups": "administrators"}) == 403, "A longer value let its owner in")
     check(status({"groups": "[admins"}) == 403, "Broken JSON let its owner in")
+    check(status({"scope": "admins", "groups": "users"}) == 403, "A scope passed for a group")
     check(status({"sub": "admins"}) == 403, "Another claim let its owner in")
     check(status({"groups": "admins", "exp": now - 60}) == 401, "An expired token was accepted")
     ports = [server["port"] for server in snapshot(token({"groups": "admins"}), QUIET_PORT)["servers"]]
@@ -217,7 +225,11 @@ def main():
     try:
         shell.query(f"LOAD '{extension}'")
         shell.query("CREATE AUTH admins AS API_KEY")
-        shell.query(f"FROM quackapi_add_api_key('admins', '{KEY}', 'alice')")
+        shell.query(f"FROM quackapi_add_api_key('admins', '{KEY}', 'alice', scopes := ['orders:read', 'admin'])")
+        shell.query(f"FROM quackapi_add_api_key('admins', '{CUSTOMER_KEY}', 'bob')")
+        shell.query(
+            f"FROM quackapi_add_api_key('admins', '{READER_KEY}', 'admin', scopes := ['orders:admin', 'administer'])"
+        )
         shell.query("CREATE ROUTE hello GET '/hello/:id' AS SELECT $id::INTEGER AS id")
         shell.query("CREATE ROUTE broken GET '/broken' AS SELECT error('It broke') AS problem")
         shell.query("CREATE ROUTE unused GET '/unused' AS SELECT 1 AS n")
@@ -226,7 +238,7 @@ def main():
         shell.query("SELECT quackapi_enqueue('mail', '{}')")
         check_closed_without_auth(shell)
         shell.query(
-            f"SELECT * FROM quackapi_serve({PORT}, access_log := false, worker_threads := 4, admin_auth := 'admins', "
+            f"SELECT * FROM quackapi_serve({PORT}, access_log := false, worker_threads := 4, admin_auth := 'admins', admin_claim := 'scope=admin', "
             "cors_origins := 'https://app.example')"
         )
         check(shell.query(f"FROM quackapi_wait({PORT}, 10000)")[0]["ready"], "The server did not become ready")

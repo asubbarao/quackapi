@@ -32,7 +32,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   `quackapi_route_stats()` has speed and errors per route for the last minute, and `quackapi_servers()` now says how
   busy each server is ([#92]). See [the reference](docs/reference/functions.md#quackapi_active_requests).
 - [An admin page](docs/guide/admin-page.md) at `/quackapi/admin` shows the same in a browser, with a button to cancel a
-  request. It exists only with `admin_auth := 'a sign-in scheme'` on `quackapi_serve` ([#92]).
+  request. It exists only when `admin_auth` and `admin_claim` on `quackapi_serve` say who may see it ([#92]).
 - A handler decides its own answer: `quackapi_error(404, 'No such book')` ends the request with that status and
   message, and columns named `response_status` and `response_headers` set the rest. See
   [Errors](docs/guide/headers-cookies-redirects.md#errors-from-a-handler) ([#99]).

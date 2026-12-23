@@ -24,11 +24,18 @@ admin_claim needs admin_auth
 statement ok
 CREATE AUTH members AS JWT ( SECRET 'a-secret-for-this-test' );
 
-# Everyone who can sign in has a token.
+statement ok
+CREATE AUTH customers AS API_KEY;
+
+# Everyone who can sign in has a key or a token, so both kinds must say who is an administrator.
+foreach scheme members customers
+
 statement error
-SELECT * FROM quackapi_serve(29375, admin_auth := 'members');
+SELECT * FROM quackapi_serve(29375, admin_auth := '{scheme}');
 ----
-everyone with a token would be an administrator
+everyone with a key or token of the scheme would otherwise be an administrator
+
+endloop
 
 statement error
 SELECT * FROM quackapi_serve(29375, admin_auth := 'members', admin_claim := 'admin');

@@ -13,13 +13,13 @@ class DatabaseInstance;
 
 //===--------------------------------------------------------------------===//
 // The admin page: what the servers are doing, and a button to cancel a request.
-// It exists only on a server whose admin_auth names a CREATE AUTH scheme.
+// It exists only on a server whose admin_auth and admin_claim say who the administrators are.
 //===--------------------------------------------------------------------===//
 
 struct QuackapiAdminOptions {
 	//! CREATE AUTH scheme that lets an administrator in. Empty = no admin page.
 	string auth;
-	//! "claim=value" a signed-in caller must also have. Empty = every credential of the scheme is enough.
+	//! "claim=value" that makes a signed-in caller an administrator. Required with `auth`.
 	string claim;
 };
 
