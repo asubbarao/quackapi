@@ -36,6 +36,20 @@ inline string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &han
 	return RewriteHandlerWithPolicies(db, handler_sql, authenticated, deny_unauthenticated, policy_error);
 }
 
+//! The policies on one table, as SQL over its columns. $claims_* stay parameters for the claims binder.
+struct QuackapiTablePolicy {
+	bool bound = false;
+	//! True for the rows the caller may see. Empty when no row access policy is bound.
+	string row_filter;
+	//! (column, what the caller sees in its place)
+	vector<std::pair<string, string>> masks;
+};
+
+//! Look up the policies that RewriteHandlerWithPolicies would apply to a read of `table_name`, a bare table name.
+//! False when the request has to be refused.
+bool QuackapiGetTablePolicy(DatabaseInstance &db, const string &table_name, bool authenticated,
+                            QuackapiTablePolicy &policy);
+
 //! True when parsed handler SQL references a policy-bound table or an indirect
 //! source that must be rejected while policies are active.
 bool HandlerTouchesPoliciedTable(DatabaseInstance &db, const string &handler_sql);

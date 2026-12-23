@@ -142,15 +142,15 @@ CREATE ROUTE items_list GET '/items' GROUP v1 AS SELECT 1 AS id;
 
 ## 4. CREATE API FOR TABLE
 
-The generated list endpoint orders by the configured key and accepts `limit`
-(default 100, maximum 1000) and `offset` (default 0). Use a unique key for
-stable pagination. This bounds generated list responses; existing clients that
-need more than 100 rows must request subsequent pages.
-
 ```sql
 CREATE [OR REPLACE] API FOR TABLE <table>
   [AT '<base_path>']
-  [KEY '<column>'];
+  [KEY '<column>']
+  [WRITABLE [(CREATE | REPLACE | UPDATE | DELETE [, ...])]]
+  [REQUIRE <auth>]
+  [[IN] GROUP <group>];
+
+DROP API FOR TABLE <table>;
 ```
 
 | Clause | Default | Constraint |
@@ -158,19 +158,34 @@ CREATE [OR REPLACE] API FOR TABLE <table>
 | table | — | Bare id or `"quoted""ident"` |
 | `AT` | `'/<table>'` | Quoted path starting with `/` |
 | `KEY` | `'id'` | Bare identifier → path param |
+| `WRITABLE` | read-only | Needs a table, and a `KEY` that is the primary key or has its own unique index. Without a list, all four |
+| `REQUIRE` | the group's auth, or none | An existing `CREATE AUTH`; protects every generated route |
+| `GROUP` | none | An existing `CREATE GROUP`; adds its prefix, auth and tags |
 
-Expands to:
+The clauses after the table may come in any order.
 
-- `GET <base>` → `SELECT * FROM <table> ORDER BY <key> LIMIT $limit OFFSET $offset`
-- `GET <base>/:<key>` → `SELECT * FROM <table> WHERE <key> = $<key>`
+| Route | Name | Made when |
+|-------|------|-----------|
+| `GET <base>` | `<table>_list` | always |
+| `GET <base>/:<key>` | `<table>_get` | always |
+| `POST <base>` → 201 | `<table>_create` | `WRITABLE`, or `CREATE` listed |
+| `PUT <base>/:<key>` | `<table>_replace` | `WRITABLE`, or `REPLACE` listed |
+| `PATCH <base>/:<key>` | `<table>_update` | `WRITABLE`, or `UPDATE` listed |
+| `DELETE <base>/:<key>` → 204 | `<table>_delete` | `WRITABLE`, or `DELETE` listed |
 
-Read-only. Generated names: `<table>_list`, `<table>_get`.
+The list route takes `limit` (default 100, maximum 1000), `offset`, `after`,
+`sort` and a filter for each column. Any other query parameter answers 422.
+
+`OR REPLACE` also removes the generated routes that the new statement does not
+ask for. `DROP API FOR TABLE` removes them all.
 
 **Example:**
 
 ```sql
-CREATE API FOR TABLE documents AT '/api/documents' KEY 'doc_id';
+CREATE API FOR TABLE documents AT '/api/documents' KEY 'doc_id' WRITABLE REQUIRE keys;
 ```
+
+Filters, request bodies, errors and policies: [table API guide](../guide/table-api.md).
 
 ---
 

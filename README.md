@@ -491,13 +491,15 @@ nonempty values now fail explicitly. Attach the database with the PostgreSQL
 extension and use the attached catalog in route SQL. PostgreSQL-specific SQL can
 also use the extension's `postgres_query` and `postgres_execute` functions.
 
-### Table API (read-only scaffold)
+### Table API
 
 ```sql
-CREATE API FOR TABLE documents [AT '/docs'] [KEY 'id'];
--- GET /docs?limit=100&offset=0 (maximum limit 1000)
--- registers GET /docs and GET /docs/:id only (no write routes)
+CREATE API FOR TABLE documents [AT '/documents'] [KEY 'id'] [WRITABLE];
+-- GET /documents?status=open&sort=-created&limit=100 and GET /documents/:id
+-- WRITABLE adds POST, PUT, PATCH and DELETE
 ```
+
+Filters, sorting, paging, validation and policies: [guide](docs/guide/table-api.md).
 
 ### Durable job queue (broker-less)
 
@@ -830,7 +832,7 @@ C++17 by the repository CMake configuration.
   `memory_limit := '…'`, `SET quackapi_memory_limit`, or `SET memory_limit`.
 - **WebSockets are streams, not routes:** `CREATE STREAM … WS` pushes rows or
   answers each client message; there is no `REQUIRE` auth or middleware on them yet.
-- **`CREATE API FOR TABLE`** scaffolds **GET list + GET by key** only.
+- **`CREATE API FOR TABLE`** changes one row per request; there are no bulk writes.
 - **JWT:** HS256 only (`ALGORITHM HS256`); no RS256 / OIDC discovery yet.
 - **Not a general multi-tenant SaaS framework:** policies are claims-keyed
   helpers, not a full RBAC product.

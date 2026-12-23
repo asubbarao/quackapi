@@ -123,6 +123,13 @@ string DuckTypeToOas(const LogicalType &type) {
 	case LogicalTypeId::TIMESTAMP_MS:
 	case LogicalTypeId::TIMESTAMP_NS:
 		return "{\"type\":\"string\",\"format\":\"date-time\"}";
+	case LogicalTypeId::ENUM: {
+		string values;
+		for (idx_t i = 0; i < EnumType::GetSize(type); i++) {
+			values += (i > 0 ? "," : "") + JsonString(EnumType::GetString(type, i).GetString());
+		}
+		return "{\"type\":\"string\",\"enum\":[" + values + "]}";
+	}
 	case LogicalTypeId::LIST:
 		return "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ListType::GetChildType(type)) + "}";
 	case LogicalTypeId::STRUCT: {
@@ -165,6 +172,44 @@ string ParamTypeToOas(const LogicalType &type) {
 		return "{\"type\":\"string\"}";
 	}
 	return DuckTypeToOas(type);
+}
+
+//! {"type":"object","properties":{...}} for the columns or body fields of a table route.
+string TableFieldsToOas(const vector<QuackapiTableField> &fields, bool is_body) {
+	string properties, required;
+	for (auto &field : fields) {
+		auto schema = DuckTypeToOas(field.type);
+		if (is_body && field.type.IsJSONType()) {
+			schema = "{}";
+		} else if (is_body && field.type.id() == LogicalTypeId::ARRAY) {
+			schema = "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ArrayType::GetChildType(field.type)) + "}";
+		} else if (!is_body && (field.type.id() == LogicalTypeId::MAP || field.type.id() == LogicalTypeId::UNION ||
+		                        field.type.IsJSONType())) {
+			// The row writer answers with their text.
+			schema = "{\"type\":\"string\"}";
+		}
+		if (field.nullable && schema != "{}") {
+			// OpenAPI 3.1 uses JSON Schema null, not the 3.0 nullable keyword.
+			schema = "{\"anyOf\":[" + schema + ",{\"type\":\"null\"}]}";
+		}
+		if (!field.description.empty()) {
+			schema.pop_back();
+			schema += string(schema.size() > 1 ? "," : "") + "\"description\":" + JsonString(field.description) + "}";
+		}
+		properties += (properties.empty() ? "" : ",") + JsonString(field.name) + ":" + schema;
+		if (field.required) {
+			required += (required.empty() ? "" : ",") + JsonString(field.name);
+		}
+	}
+	return "{\"type\":\"object\",\"properties\":{" + properties + "}" +
+	       (required.empty() ? "" : ",\"required\":[" + required + "]") +
+	       (is_body ? ",\"additionalProperties\":false}" : "}");
+}
+
+string ErrorResponseOas(const char *status, const char *description) {
+	return string(",\"") + status + "\":{\"description\":" + JsonString(description) +
+	       ",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":"
+	       "\"string\"}}}}}}";
 }
 
 enum class ResponseMode { JSON, HTML, TEXT };
@@ -264,6 +309,14 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 	Connection con(db);
 
 	for (auto &route : routes) {
+		QuackapiTableDescription table;
+		if (route.table_api) {
+			try {
+				table = QuackapiDescribeTableRoute(con, *route.table_api);
+			} catch (std::exception &) {
+				// The table was dropped. Its routes answer with an error; the rest of the document stands.
+			}
+		}
 		vector<string> col_names;
 		vector<LogicalType> col_types;
 		case_insensitive_map_t<LogicalType> expected_types;
@@ -281,7 +334,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			}
 			expected_types = prepared->GetExpectedParameterTypes();
 			for (auto &entry : prepared->GetNamedParameterMap()) {
-				named_params.push_back(entry.first.GetIdentifierName());
+				auto &name = entry.first.GetIdentifierName();
+				// The parameters of a generated write are its body fields.
+				if (!route.table_api || route.table_api->operation == QuackapiTableOperation::LIST) {
+					named_params.push_back(name);
+				}
 			}
 		}
 
@@ -506,6 +563,12 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			    (input_description.empty() ? string() : ",\"description\":" + JsonString(input_description)) +
 			    ",\"schema\":" + ParamSchema(ptype, spec, true) + "}";
 		}
+		for (auto &field : table.query) {
+			params_json += string(first_param ? "" : ",") + "{\"name\":" + JsonString(field.name) +
+			               ",\"in\":\"query\",\"required\":false,\"description\":" + JsonString(field.description) +
+			               ",\"schema\":" + DuckTypeToOas(field.type) + "}";
+			first_param = false;
+		}
 		params_json += "]";
 
 		// BODY TYPE is DuckDB's native json_transform structure. Project its
@@ -596,12 +659,25 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			    ",\"content\":{\"application/json\":{\"schema\":" + body_schema + "}}},";
 		}
 
+		if (!table.body.empty()) {
+			request_body_json = "\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":" +
+			                    TableFieldsToOas(table.body, true) + "}}},";
+		}
+
 		// response schema (exclude location / set_cookie control columns)
 		string response_schema;
 		string content_type;
 		string response_desc;
 		auto response_format = StringUtil::Lower(route.response_format);
-		if (response_format == "binary") {
+		if (route.table_api) {
+			content_type = "application/json";
+			const bool object_envelope = route.response_envelope == "object";
+			response_desc = object_envelope ? "The row" : "The rows";
+			response_schema = TableFieldsToOas(table.columns, false);
+			if (!object_envelope) {
+				response_schema = "{\"type\":\"array\",\"items\":" + response_schema + "}";
+			}
+		} else if (response_format == "binary") {
 			content_type = "application/octet-stream";
 			response_desc = "Raw binary body; the handler may provide a different content_type";
 			response_schema = "{\"type\":\"string\",\"format\":\"binary\"}";
@@ -681,6 +757,17 @@ string BuildOpenApiDocument(DatabaseInstance &db, const string &server_url) {
 			             ","
 			             "\"content\":{\"application/json\":{\"schema\":" +
 			             empty_schema + "}}}";
+		}
+		if (route.table_api && route.status == 204) {
+			// No body, and nothing to validate but the path.
+			responses = "{\"204\":{\"description\":\"Deleted\"}," + responses.substr(responses.rfind("\"422\":"));
+		}
+		if (route.table_api && route.table_api->operation != QuackapiTableOperation::LIST &&
+		    route.table_api->operation != QuackapiTableOperation::GET) {
+			responses += ErrorResponseOas("403", "A row access or masking policy denies the write");
+			responses +=
+			    ErrorResponseOas("409", "Another row has the same unique value, another table refers to the row, "
+			                            "or other requests kept writing it");
 		}
 		responses += "}";
 

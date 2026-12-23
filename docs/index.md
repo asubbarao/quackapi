@@ -83,7 +83,7 @@ That is the whole product idea:
 | Path / query params | `$name::TYPE` or `PARAM name TYPE …` | 422 validation |
 | JSON / form / multipart bodies | same `$name` namespace | body binder |
 | Auth | `CREATE AUTH` + `REQUIRE` | API key + JWT HS256 |
-| Instant list/get CRUD | `CREATE API FOR TABLE` | expands to two GET routes |
+| A whole API from one table | `CREATE API FOR TABLE … WRITABLE` | list, filter, sort, get, create, replace, update, delete |
 | Versioned prefix + shared auth | `CREATE GROUP` | APIRouter-style |
 | Background jobs | `CREATE QUEUE` + enqueue/dequeue/ack | durable `quackapi_jobs` table |
 | Live push | `CREATE STREAM … GET` | Server-Sent Events |
@@ -171,7 +171,7 @@ Handler SQL is validated at `CREATE` time. Broken SQL fails at create — not on
 2. [Request bodies (JSON, form, multipart, BODY SCHEMA)](guide/request-bodies.md)  
 3. [Headers, cookies, redirects, status codes, content types](guide/headers-cookies-redirects.md)  
 4. [Auth (API key + JWT) and REQUIRE](guide/auth.md)  
-5. [CREATE API FOR TABLE (instant CRUD reads)](guide/table-api.md)  
+5. [CREATE API FOR TABLE (a whole API from one table)](guide/table-api.md)  
 6. [CREATE GROUP (prefix + shared auth = versioning)](guide/groups.md)  
 7. [CREATE QUEUE (background jobs + worker)](guide/queue.md)  
 8. [CREATE STREAM (SSE)](guide/stream.md)  
@@ -231,7 +231,7 @@ amd64. wasm, Windows MinGW/rtools, and Windows arm64 are excluded.
 
 - **Single-writer DuckDB** — fine for many concurrent readers and light writes; not a pooled OLTP app tier.
 - **JWT** — HS256 only today (no RS256 / OIDC browser flow yet).
-- **`CREATE API FOR TABLE`** — read routes only (list + get by key).
+- **`CREATE API FOR TABLE`** — changes one row per request; no bulk writes.
 - **WebSocket** — a stream, not a route: [`CREATE STREAM … WS`](guide/stream.md#websocket).
 - **Response gzip / zstd** — [compression guide](guide/compression.md).
 - Registry (routes, auth, groups, queues, streams) lives on the **database instance**. Re-run DDL after reopen. Queue **jobs** (`quackapi_jobs`) are normal tables and survive restart.

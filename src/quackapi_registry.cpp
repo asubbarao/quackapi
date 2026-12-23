@@ -46,8 +46,37 @@ void QuackapiState::AddRoute(const QuackapiRoute &route, bool or_replace) {
 
 void QuackapiState::AddRoutes(const vector<QuackapiRoute> &new_routes, bool or_replace) {
 	std::lock_guard<std::mutex> lock(routes_mutex);
-	// Validate and update a private copy. No route becomes visible on failure.
+	AddRoutesInternal(routes, new_routes, or_replace);
+}
+
+static bool IsTableApiRoute(const QuackapiRoute &route, const string &table) {
+	return route.table_api && StringUtil::CIEquals(route.table_api->table, table);
+}
+
+void QuackapiState::AddTableApi(const string &table, const vector<QuackapiRoute> &new_routes, bool or_replace) {
+	std::lock_guard<std::mutex> lock(routes_mutex);
 	auto proposed = routes;
+	if (or_replace) {
+		proposed.erase(std::remove_if(proposed.begin(), proposed.end(),
+		                              [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); }),
+		               proposed.end());
+	}
+	AddRoutesInternal(std::move(proposed), new_routes, or_replace);
+}
+
+idx_t QuackapiState::DropTableApi(const string &table) {
+	std::lock_guard<std::mutex> lock(routes_mutex);
+	const auto before = routes.size();
+	routes.erase(std::remove_if(routes.begin(), routes.end(),
+	                            [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); }),
+	             routes.end());
+	PublishRoutes();
+	return before - routes.size();
+}
+
+//! Called with routes_mutex held. No route becomes visible on failure.
+void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes,
+                                      bool or_replace) {
 	for (const auto &route : new_routes) {
 		auto existing = proposed.end();
 		for (auto it = proposed.begin(); it != proposed.end(); ++it) {

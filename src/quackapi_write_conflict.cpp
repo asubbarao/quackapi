@@ -30,9 +30,10 @@ constexpr int64_t QUACKAPI_WRITE_CONFLICT_RETRY_MS = 5000;
 constexpr int64_t QUACKAPI_WRITE_CONFLICT_MAX_WAIT_US = 16000;
 constexpr idx_t QUACKAPI_DUPLICATE_KEY_RUNS = 3;
 
-//! Volatile only because each call gives a new value. Running them again has no effect outside the statement.
+//! Volatile only because each call gives a new value, or fails. Running them again has no effect outside the statement.
 bool OnlyGeneratesValues(const string &function_name) {
-	static const char *const NAMES[] = {"random", "uuid", "gen_random_uuid", "uuidv4", "uuidv7", "nextval", "currval"};
+	static const char *const NAMES[] = {"random", "uuid",    "gen_random_uuid", "uuidv4",
+	                                    "uuidv7", "nextval", "currval",         "error"};
 	for (auto name : NAMES) {
 		if (StringUtil::CIEquals(function_name, name)) {
 			return true;

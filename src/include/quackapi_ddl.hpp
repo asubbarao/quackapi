@@ -5,6 +5,13 @@
 
 namespace duckdb {
 
+class QuackapiState;
+struct QuackapiRoute;
+
+//! Give a route its group's path prefix, and the group's auth and tags where it has none of its own.
+//! Throws when route.group_name is not a group.
+void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route);
+
 //! CREATE [OR REPLACE] ROUTE / DROP ROUTE syntax.
 class RouteDdlParserExtension : public ParserExtension {
 public:

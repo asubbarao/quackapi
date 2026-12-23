@@ -4616,8 +4616,10 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	bool authenticated = !match.route.require_auth.empty() && auth_result.ok;
 	bool deny_unauth = false;
 	string policy_error;
-	string handler_sql =
-	    RewriteHandlerWithPolicies(*db, match.route.handler_sql, authenticated, deny_unauth, policy_error);
+	// A table route applies them when it writes its SQL, below.
+	string handler_sql = match.route.table_api ? match.route.handler_sql
+	                                           : RewriteHandlerWithPolicies(*db, match.route.handler_sql, authenticated,
+	                                                                        deny_unauth, policy_error);
 	// Exec route (`AS $sql`): the bound parameter is the SQL to run. With row
 	// access or masking policies bound, the handler cannot be policy-rewritten,
 	// so the check above already fails closed (403) before any request SQL runs.
@@ -4694,6 +4696,24 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 					res.set_header(header.first, header.second);
 				}
 			};
+		}
+
+		string table_read_back;
+		if (match.route.table_api) {
+			const vector<std::pair<string, string>> query(req.params.begin(), req.params.end());
+			const auto body_media = ContentTypeMedia(headers);
+			auto plan = QuackapiPlanTableRequest(con, match.route, match.path_params,
+			                                     {query, req.body, body_media.empty() || IsJsonMediaType(body_media),
+			                                      authenticated, auth_result.claims});
+			if (plan.status != 0) {
+				SetJson(res, plan.status, std::move(plan.error_body));
+				finish();
+				return;
+			}
+			handler_sql = std::move(plan.sql);
+			table_read_back = std::move(plan.read_back_sql);
+			match.route.params.insert(match.route.params.end(), plan.params.begin(), plan.params.end());
+			match.path_params.insert(match.path_params.end(), plan.values.begin(), plan.values.end());
 		}
 
 		// Request params: path captures shadow query params of the same name.
@@ -5370,6 +5390,11 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				finish();
 				return;
 			}
+		} else if (!table_read_back.empty()) {
+			result = QuackapiRunTableUpdate(con, handler_sql, table_read_back, named_values, auth_result.claims,
+			                                stop_retrying);
+			sql_execute_ms =
+			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
 		} else if (signature) {
 			if (signature->direct) {
 				bool applicable = true;
@@ -5419,7 +5444,12 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			                 StringUtil::Contains(err_lower, "limit cannot be negative") ||
 			                 StringUtil::Contains(err_lower, "offset cannot be negative");
 
-			if (QuackapiIsWriteConflict(*result)) {
+			int table_status = 0;
+			string table_error;
+			if (match.route.table_api && !QuackapiIsWriteConflict(*result) &&
+			    QuackapiTableError(*result, table_status, table_error)) {
+				SetJson(res, table_status, std::move(table_error));
+			} else if (QuackapiIsWriteConflict(*result)) {
 				fprintf(stderr, "quackapi: write conflict → 409: %s\n", err.c_str());
 				SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(err) + "\"}");
 			} else if (limit_neg) {
@@ -5492,7 +5522,10 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		idx_t set_cookie_col = names.size();
 		for (idx_t c = 0; c < names.size(); c++) {
 			auto lower = StringUtil::Lower(names[c]);
-			if (lower == "location") {
+			if (match.route.table_api) {
+				// The columns of a table are data, whatever they are called.
+				data_cols.push_back(c);
+			} else if (lower == "location") {
 				is_special[c] = true;
 				location_col = c;
 			} else if (lower == "set_cookie" || lower == "set-cookie") {
@@ -5507,7 +5540,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		for (auto c : data_cols) {
 			data_names.push_back(names[c]);
 		}
-		auto mode = ResponseModeFor(data_names);
+		auto mode = match.route.table_api ? ResponseMode::JSON : ResponseModeFor(data_names);
 		const bool object_envelope =
 		    StringUtil::Lower(match.route.response_envelope.empty() ? "array" : match.route.response_envelope) ==
 		    "object";

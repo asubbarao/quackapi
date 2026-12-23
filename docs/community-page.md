@@ -278,7 +278,7 @@ related modules). Auto-detection on the community site will list overloads after
 
 | Name | Kind | Purpose |
 |------|------|---------|
-| `CREATE API FOR TABLE …` | DDL | Registers GET list + GET by key only |
+| `CREATE API FOR TABLE …` | DDL | List, filter, sort and get rows; `WRITABLE` adds create, replace, update and delete |
 
 ### Queue
 

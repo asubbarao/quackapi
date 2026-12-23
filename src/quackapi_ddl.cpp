@@ -223,6 +223,25 @@ string JoinGroupPrefix(const string &prefix, const string &path) {
 	return p + r;
 }
 
+} // namespace
+
+void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route) {
+	QuackapiGroup group;
+	if (!state.GetGroup(route.group_name, group)) {
+		throw InvalidInputException("Group \"%s\" does not exist", route.group_name);
+	}
+	route.pattern = JoinGroupPrefix(group.prefix, route.pattern);
+	if (route.require_auth.empty()) {
+		route.require_auth = group.require_auth;
+	}
+	if (route.tags.empty()) {
+		route.tags = group.tags;
+	}
+	// policy seam: group.policy reserved for future shared policy; unused in v1.
+}
+
+namespace {
+
 //! Parse route IO timeout seconds: 30 | '30' | '30s' | '5m' | '1h'. Max 24h.
 bool ParseRouteTimeoutSec(const string &raw, int32_t &out_sec, string &err) {
 	auto s = QuackapiTrim(raw);
@@ -1262,18 +1281,7 @@ void ApplyRouteExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 		// Expand GROUP prefix / default auth / tags before registry insert.
 		// Runtime MatchPattern stays absolute — no request-time rewrite.
 		if (!bind_data.route.group_name.empty()) {
-			QuackapiGroup group;
-			if (!state.GetGroup(bind_data.route.group_name, group)) {
-				throw InvalidInputException("Group \"%s\" does not exist", bind_data.route.group_name);
-			}
-			bind_data.route.pattern = JoinGroupPrefix(group.prefix, bind_data.route.pattern);
-			if (bind_data.route.require_auth.empty() && !group.require_auth.empty()) {
-				bind_data.route.require_auth = group.require_auth;
-			}
-			if (bind_data.route.tags.empty() && !group.tags.empty()) {
-				bind_data.route.tags = group.tags;
-			}
-			// policy seam: group.policy reserved for future shared policy; unused in v1.
+			QuackapiJoinGroup(state, bind_data.route);
 		} else if (bind_data.route.pattern.empty() || bind_data.route.pattern[0] != '/') {
 			throw InvalidInputException("Route pattern must start with '/'");
 		}
