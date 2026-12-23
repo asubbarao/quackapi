@@ -7,6 +7,8 @@ SELECT coalesce(nullif(getenv('RUN_ID'), ''), strftime(get_current_timestamp(), 
        getenv('SERVER_CPUS') AS server_cpus, getenv('LOAD_CPUS') AS load_cpus,
        coalesce(nullif(getenv('REPEATS'), ''), '5')::INTEGER AS repeats,
        coalesce(nullif(getenv('SECONDS'), ''), '5')::INTEGER AS seconds,
+       coalesce(nullif(getenv('WARMUP'), ''), '2s') AS warmup,
+       coalesce(nullif(getenv('BATCH'), ''), '1000')::INTEGER AS batch,         -- how many repeats to do before stopping; the next start does the next ones
        getenv('OHA_BIN') AS oha_bin, getenv('PYTHON_BIN') AS python_bin;              -- PG_DSN stays in the environment, so no password is logged
 
 -- One row per server. Every server has its own port, so any set of them can be compared.
@@ -16,11 +18,11 @@ SELECT coalesce(nullif(getenv('RUN_ID'), ''), strftime(get_current_timestamp(), 
 CREATE OR REPLACE VIEW servers AS
 WITH compared AS (
     SELECT UNNEST([
-        {server: 'quackapi', backend: 'duckdb', port: 8100, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_tables.sql']},
-        {server: 'quackapi candidate', backend: 'duckdb', port: 8101, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 8, route_files: ['quackapi_routes.sql', 'quackapi_tables.sql']},
+        {server: 'quackapi', backend: 'duckdb', port: 8100, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, route_files: ['generated_duckdb.sql']},
+        {server: 'quackapi candidate', backend: 'duckdb', port: 8101, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 8, route_files: ['generated_duckdb.sql']},
         {server: 'fastapi', backend: 'duckdb', port: 8102, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 2, threads: 8, route_files: []},
-        {server: 'quackapi', backend: 'postgres', port: 8300, against: 'fastapi async', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_pushdown.sql', 'quackapi_writes.sql']},
-        {server: 'quackapi candidate', backend: 'postgres', port: 8301, against: 'fastapi async', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_pushdown.sql', 'quackapi_writes.sql']},
+        {server: 'quackapi', backend: 'postgres', port: 8300, against: 'fastapi async', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, route_files: ['generated_postgres.sql']},
+        {server: 'quackapi candidate', backend: 'postgres', port: 8301, against: 'fastapi async', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 32, route_files: ['generated_postgres.sql']},
         {server: 'fastapi async', backend: 'postgres', port: 8302, against: 'fastapi async', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, route_files: []},
         {server: 'fastapi sync', backend: 'postgres', port: 8303, against: 'fastapi async', bin: getenv('PYTHON_BIN'), processes: 2, threads: 16, route_files: []}
     ], recursive := true)
@@ -56,39 +58,41 @@ SELECT * REPLACE (coalesce(environment, '') AS environment), concat(getenv('RIG_
 FROM declared;
 
 -- One row per test. `target` is a rand_regex pattern, so ids vary between requests; `sample` is the one request whose answer
--- is compared between servers. kind 'speed' is measured under load, 'long' is one long load that watches memory, and
+-- is compared between servers. kind 'speed' is measured under load, 'long' is one long load that watches memory, 'stress'
+-- can leave a server stuck for a while, so it runs apart from the others and at most 10 times, and
 -- 'answer' only compares the answer.
--- `area` groups tests. `rate` fixes the arrivals per second and counts waiting time; NULL means as fast as it goes.
+-- `area` groups tests. Tests that read no data run on the DuckDB servers only, because the store cannot matter to them; `json` checks that. `rate` fixes the arrivals per second and counts waiting time; NULL means as fast as it goes.
 -- `body_file` is a file that run.tera writes, sent as the body or, when `form` is set, as a form upload.
 -- `beside` is what other clients do during the load: 'idle' clients connect and stay silent, 'slow' ones never finish a request.
 -- `before_load` is a shell command run before the warmup.
 CREATE OR REPLACE VIEW tests AS
 WITH declared AS (
     SELECT UNNEST([
-        {test: 'plaintext', area: 'small answers', target: '/plaintext', sample: '/plaintext', method: NULL, before_load: NULL},
+        {test: 'plaintext', area: 'small answers', target: '/plaintext', sample: '/plaintext', method: NULL, before_load: NULL, backends: ['duckdb']},
         {test: 'json', area: 'small answers', target: '/json', sample: '/json', connections: [1, 32, 256, 1000]},
-        {test: 'api key', area: 'small answers', target: '/secure', sample: '/secure', key: 'bench-secret'},
-        {test: 'unknown path', area: 'errors', target: '/nope', sample: '/nope', expected: '404'},
-        {test: 'validated post', area: 'bodies', target: '/items', sample: '/items', body: '{"name":"widget","price":12.5,"quantity":3}', expected: '201'},
-        {test: 'rejected post', area: 'errors', target: '/items', sample: '/items', body: '{"name":"","price":-1,"quantity":3}', expected: '422'},
-        {test: 'body 1 KB', area: 'bodies', target: '/notes', sample: '/notes', body_file: 'body-1000.json', expected: '201'},
-        {test: 'body 100 KB', area: 'bodies', target: '/notes', sample: '/notes', body_file: 'body-100000.json', expected: '201'},
-        {test: 'body 1 MB', area: 'bodies', target: '/notes', sample: '/notes', body_file: 'body-1000000.json', expected: '201'},
-        {test: 'upload 1 MB', area: 'bodies', target: '/upload', sample: '/upload', body_file: 'blob.txt', form: true, expected: '201'},
+        {test: 'api key', area: 'small answers', target: '/secure', sample: '/secure', key: 'bench-secret', backends: ['duckdb']},
+        {test: 'unknown path', area: 'errors', target: '/nope', sample: '/nope', expected: '404', backends: ['duckdb']},
+        {test: 'validated post', area: 'bodies', target: '/items', sample: '/items', body: '{"name":"widget","price":12.5,"quantity":3}', expected: '201', backends: ['duckdb']},
+        {test: 'rejected post', area: 'errors', target: '/items', sample: '/items', body: '{"name":"","price":-1,"quantity":3}', expected: '422', backends: ['duckdb']},
+        {test: 'body 1 KB', area: 'bodies', target: '/notes', sample: '/notes', body_file: 'body-1000.json', expected: '201', backends: ['duckdb']},
+        {test: 'body 100 KB', area: 'bodies', target: '/notes', sample: '/notes', body_file: 'body-100000.json', expected: '201', backends: ['duckdb']},
+        {test: 'body 1 MB', area: 'bodies', target: '/notes', sample: '/notes', body_file: 'body-1000000.json', expected: '201', backends: ['duckdb']},
+        {test: 'upload 1 MB', area: 'bodies', target: '/upload', sample: '/upload', body_file: 'blob.txt', form: true, expected: '201', backends: ['duckdb']},
         {test: 'point lookup', area: 'data', target: '/world/[1-9][0-9]{0,3}', sample: '/world/9999', connections: [1, 32, 256]},
         {test: 'point lookup 2000/s', area: 'data', target: '/world/[1-9][0-9]{0,3}', sample: '/world/1', rate: 2000},
         {test: 'list 20', area: 'data', target: '/orders\?after=[1-8][0-9]{4}&n=20', sample: '/orders?after=5'},
         {test: 'list 1000', area: 'data', target: '/orders\?after=[1-8][0-9]{4}&n=1000', sample: '/orders?after=50000&n=1000'},
         {test: 'list 1000, gzip', area: 'large answers', target: '/gzip/orders\?after=[1-8][0-9]{4}&n=1000', sample: '/gzip/orders?after=50000&n=1000', accept: 'gzip'},
-        {test: 'static file 100 KB', area: 'large answers', target: '/static/page.txt', sample: '/static/page.txt'},
-        {test: 'event stream', area: 'large answers', target: '/events', sample: '/events', connections: [2]},
-        {test: 'aggregate 100k', area: 'data', target: '/stats\?min_quantity=[0-9]', sample: '/stats?min_quantity=3', connections: [32, 256]},
+        {test: 'static file 100 KB', area: 'large answers', target: '/static/page.txt', sample: '/static/page.txt', backends: ['duckdb']},
+        {test: 'event stream', area: 'large answers', target: '/events', sample: '/events', connections: [2], backends: ['duckdb']},
+        {test: 'aggregate 100k', area: 'data', target: '/stats\?min_quantity=[0-9]', sample: '/stats?min_quantity=3'},
+        {test: 'aggregate 100k, crowded', area: 'data', target: '/stats\?min_quantity=[0-9]', sample: '/stats?min_quantity=3', connections: [256], backends: ['duckdb']},
         {test: 'mixed reads', area: 'data', target: '/(json|world/[1-9][0-9]{0,3}|orders\?after=[1-8][0-9]{4}&n=20)', sample: '/orders?after=7&n=20'},
         {test: 'insert', area: 'data', target: '/writes', sample: '/writes', body: '{"id":1,"note":"bench"}', expected: '201',
          backends: ['postgres']},                       -- FastAPI's processes cannot share a DuckDB file they write
-        {test: 'new connections 1000/s', area: 'clients', target: '/json', sample: '/json', rate: 1000, reconnect: true},
-        {test: 'json beside 100 idle clients', area: 'clients', target: '/json', sample: '/json', rate: 1000, beside: 'idle', beside_clients: 100},
-        {test: 'json beside 100 slow clients', area: 'clients', target: '/json', sample: '/json', rate: 1000, beside: 'slow', beside_clients: 100},
+        {test: 'new connections 1000/s', area: 'clients', target: '/json', sample: '/json', rate: 1000, reconnect: true, backends: ['duckdb']},
+        {test: 'json beside 100 idle clients', area: 'clients', target: '/json', sample: '/json', rate: 1000, beside: 'idle', beside_clients: 100, backends: ['duckdb']},
+        {test: 'json beside 100 slow clients', area: 'clients', kind: 'stress', target: '/json', sample: '/json', rate: 1000, beside: 'slow', beside_clients: 100, backends: ['duckdb']},
         {test: 'mixed reads, 2 minutes', area: 'long runs', kind: 'long', target: '/(json|world/[1-9][0-9]{0,3}|orders\?after=[1-8][0-9]{4}&n=20)', sample: '/orders?after=7&n=20', load_seconds: 120},
         {test: 'no key', area: 'errors', kind: 'answer', sample: '/secure', expected: '401'},
         {test: 'wrong key', area: 'errors', kind: 'answer', sample: '/secure', key: 'wrong', expected: '401'},
@@ -129,10 +133,10 @@ WITH requests AS (
            rig_dir || '/' || CASE WHEN NOT form THEN body_file END AS raw_body
     FROM servers v CROSS JOIN settings s
     JOIN tests t ON list_contains(t.backends, v.backend)
-    CROSS JOIN UNNEST(range(1, CASE t.kind WHEN 'speed' THEN repeats ELSE 1 END + 1)) AS r(repeat_no)
+    CROSS JOIN UNNEST(range(1, CASE t.kind WHEN 'speed' THEN repeats WHEN 'stress' THEN least(repeats, 10) ELSE 1 END + 1)) AS r(repeat_no)
 )
 SELECT *, CASE kind WHEN 'answer' THEN 'true' ELSE concat_ws(' ', 'taskset -c', load_cpus, oha_bin,
-              '--no-tui --output-format json --disable-compression -w -t 60s --worker-threads', len(string_split(load_cpus, ',')), '-c', connections,
+              '--no-tui --output-format json --disable-compression -w -t', CASE kind WHEN 'stress' THEN '5s' ELSE '60s' END, '--worker-threads', len(string_split(load_cpus, ',')), '-c', connections,
               '-m', method, '--latency-correction -q ' || rate, CASE WHEN reconnect THEN '--disable-keepalive' END) END AS load,
        concat_ws(' ', headers, '-D ' || raw_body, concat('--rand-regex-url ''', url, target, '''')) AS request,
        concat_ws(' ', 'curl -sS -w ''\n%{http_code}'' -X', method, CASE WHEN accept IS NOT NULL THEN '--compressed' END, headers, '--data-binary @' || raw_body, concat('''', url, sample, '''')) AS sample_command,

@@ -54,30 +54,47 @@ SELECT run_id, backend, test, connections, server, repeat_no, against, started_a
        coalesce(started_at >= lag(finished_at) OVER (PARTITION BY run_id ORDER BY started_at), true) AS ran_alone, load_command
 FROM counted;
 
--- Each server beside the one it is compared with. A difference counts only when the slowest repeat of one side beats the fastest
--- repeat of the other, and only when every check holds.
+-- One row per repeat: the server and the one it is compared with, measured one right after the other, so noise on the machine hits both.
+-- `ratio` is above 1 when the server did better: in requests per second, or in 99th percentile latency where a test fixes the request rate.
+CREATE OR REPLACE VIEW pairs AS
+SELECT s.*, f.comparable_answer AS against_answer, s.all_correct AND s.ran_alone AS good, f.all_correct AND f.ran_alone AS against_good,
+       CASE WHEN contains(s.load_command, '--latency-correction') THEN 'p99 latency' ELSE 'requests per second' END AS judged_on,
+       CASE WHEN good AND against_good THEN CASE judged_on WHEN 'p99 latency' THEN f.p99_ms / s.p99_ms ELSE s.rps / f.rps END END AS ratio,
+       CASE WHEN good AND against_good THEN s.p99_ms / f.p99_ms END AS p99_ratio
+FROM measurements s
+LEFT JOIN measurements f ON f.run_id = s.run_id AND f.backend = s.backend AND f.test = s.test AND f.connections = s.connections AND f.repeat_no = s.repeat_no AND f.server = s.against;
+
+-- Each server beside the one it is compared with. `times_fastapi` is the median ratio of the pairs, and `ratio_low` to `ratio_high` its
+-- 95% range, read off the sorted ratios (a sign test), so it assumes nothing about how they are spread. The verdict is 'faster' or 'slower'
+-- only when that range leaves out 1. A failed repeat is left out and counted; more than 1 in 20 makes the result not valid.
 CREATE OR REPLACE VIEW comparison AS
 WITH per_server AS (
-    SELECT run_id, backend, test, connections, server, against, len(array_agg(repeat_no)) AS repeats,
-           median(rps) AS rps, min(rps) AS slowest, max(rps) AS fastest, median(p50_ms) AS p50_ms, median(p99_ms) AS p99_ms,
-           median(cpu_us_per_request) AS cpu_us, median(server_cores_used) AS server_cores, max(load_generator_busy) AS load_busy, max(stolen_cpu_s) AS stolen_cpu_s,
-           array_agg(DISTINCT comparable_answer) AS answers, bool_and(all_correct) AS all_correct, bool_and(ran_alone) AS ran_alone
-    FROM measurements GROUP BY ALL
+    SELECT run_id, backend, test, connections, server, against, judged_on, len(array_agg(repeat_no)) AS repeats, count(ratio) AS pairs,
+           count_if(good IS DISTINCT FROM true) AS failed_repeats, count_if(against_good IS DISTINCT FROM true) AS against_failed_repeats,
+           array_agg(ratio ORDER BY ratio) FILTER (ratio IS NOT NULL) AS ratios, greatest(1, floor(count(ratio) / 2 - 0.98 * sqrt(count(ratio))))::INTEGER AS low_rank,
+           median(ratio) AS ratio, median(p99_ratio) AS p99_ratio, count_if(ratio > 1) / nullif(count(ratio), 0) AS pairs_won,
+           median(rps) AS rps, min(rps) AS slowest, max(rps) AS fastest, quantile_cont(rps, 0.25) AS lower_quarter, quantile_cont(rps, 0.75) AS upper_quarter,
+           median(p50_ms) AS p50_ms, median(p99_ms) AS p99_ms, median(cpu_us_per_request) AS cpu_us, median(server_cores_used) AS server_cores,
+           median(load_generator_busy) AS load_busy, max(stolen_cpu_s) AS stolen_cpu_s,
+           array_agg(DISTINCT comparable_answer ORDER BY comparable_answer) AS answers, array_agg(DISTINCT against_answer ORDER BY against_answer) AS against_answers,
+           bool_and(all_correct) AS all_correct, bool_and(ran_alone) AS ran_alone
+    FROM pairs GROUP BY ALL
 )
-SELECT s.run_id, s.backend, s.test, s.connections, s.server, round(s.rps) AS requests_per_s, round(s.rps / f.rps, 2) AS times_fastapi,
-       CASE WHEN NOT (s.all_correct AND s.ran_alone AND f.all_correct AND s.answers = f.answers) THEN 'not valid'
-            WHEN s.server = s.against THEN 'baseline'
-            WHEN s.rps IS NULL THEN 'same answer'
-            WHEN s.repeats < 3 THEN 'too few repeats'
-            WHEN s.slowest > f.fastest THEN 'faster'
-            WHEN s.fastest < f.slowest THEN 'slower'
+SELECT run_id, backend, test, connections, server, round(rps) AS requests_per_s, round(ratio, 2) AS times_fastapi,
+       round(ratios[low_rank], 2) AS ratio_low, round(ratios[-low_rank], 2) AS ratio_high,
+       CASE WHEN answers IS DISTINCT FROM against_answers OR greatest(failed_repeats, against_failed_repeats) > repeats / 20 THEN 'not valid'
+            WHEN server = against THEN 'baseline'
+            WHEN rps IS NULL THEN 'same answer'
+            WHEN pairs < 6 THEN 'too few repeats'
+            WHEN ratios[low_rank] > 1 THEN 'faster'
+            WHEN ratios[-low_rank] < 1 THEN 'slower'
             ELSE 'too close to call' END AS verdict,
-       round(s.slowest) AS slowest_repeat, round(s.fastest) AS fastest_repeat, round(s.p50_ms, 2) AS p50_ms, round(s.p99_ms, 2) AS p99_ms,
-       round(s.p99_ms / f.p99_ms, 2) AS p99_times_fastapi, round(s.cpu_us) AS cpu_us_per_request, round(s.server_cores, 2) AS server_cores_used,
-       round(s.load_busy, 2) AS load_generator_busy, round(s.stolen_cpu_s, 2) AS stolen_cpu_s, s.repeats, s.all_correct, s.answers = f.answers AS same_answer, s.ran_alone
-FROM per_server s
-LEFT JOIN per_server f ON f.run_id = s.run_id AND f.backend = s.backend AND f.test = s.test AND f.connections = s.connections AND f.server = s.against
-ORDER BY s.run_id, s.backend, s.test, s.connections, s.server;
+       judged_on, round(pairs_won, 2) AS pairs_won, repeats, failed_repeats,
+       round(slowest) AS slowest_repeat, round(lower_quarter) AS lower_quarter, round(upper_quarter) AS upper_quarter, round(fastest) AS fastest_repeat,
+       round(p50_ms, 2) AS p50_ms, round(p99_ms, 2) AS p99_ms, round(p99_ratio, 2) AS p99_times_fastapi, round(cpu_us) AS cpu_us_per_request,
+       round(server_cores, 2) AS server_cores_used, round(load_busy, 2) AS load_generator_busy, round(stolen_cpu_s, 2) AS stolen_cpu_s,
+       all_correct, answers = against_answers AS same_answer, ran_alone
+FROM per_server ORDER BY run_id, backend, test, connections, server;
 
 -- Everything that went wrong, in the latest attempt at each run.
 CREATE OR REPLACE VIEW problems AS

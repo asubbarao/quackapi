@@ -12,7 +12,7 @@ FROM read_json($src$
     started=$(now)
     {{ before_load }}
     {{ beside_command }} > /dev/null 2>&1 & beside=$!
-    {{ load }} -z 2s {{ request }} > /dev/null
+    {{ load }} -z {{ warmup }} {{ request }} > /dev/null
     load_started=$(now); server_before=$(server); machine_before=$(machine)
     load=$({{ load }} -z {{ seconds }}s {{ request }})
     machine_after=$(machine); server_after=$(server)
