@@ -65,14 +65,21 @@ public:
 	void shutdown() override;
 
 private:
+	struct ReadyConnection {
+		QuackapiConnection *connection = nullptr;
+		//! The client closed its side, so no more bytes will come.
+		bool client_done = false;
+	};
+
 	void Work();
 	//! Collects up to `capacity` (at most 2) readable connections; 0 on timeout, wake-up or error.
-	int Wait(QuackapiConnection **ready, int capacity, int timeout_ms);
-	void Serve(QuackapiConnection &connection);
+	int Wait(ReadyConnection *ready, int capacity, int timeout_ms);
+	void Serve(QuackapiConnection &connection, bool client_done);
 	//! Watch for the next request. After this returns another worker may own the connection.
 	bool Arm(QuackapiConnection &connection, bool first);
 	//! Watch until `bytes` are waiting, so a request that trickles in holds no worker meanwhile.
-	bool Watch(QuackapiConnection &connection, bool first, size_t bytes);
+	//! `idle_since` is when the connection went idle.
+	bool Watch(QuackapiConnection &connection, bool first, size_t bytes, int64_t idle_since);
 	void Close(QuackapiConnection &connection);
 	void ExpireIdle();
 

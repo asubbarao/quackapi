@@ -131,11 +131,10 @@ bool QuackapiConnectionPool::Add(std::unique_ptr<QuackapiConnection> connection)
 }
 
 bool QuackapiConnectionPool::Arm(QuackapiConnection &connection, bool first) {
-	connection.idle_since.store(Now(), std::memory_order_release);
-	return Watch(connection, first, 1);
+	return Watch(connection, first, 1, Now());
 }
 
-bool QuackapiConnectionPool::Watch(QuackapiConnection &connection, bool first, size_t bytes) {
+bool QuackapiConnectionPool::Watch(QuackapiConnection &connection, bool first, size_t bytes, int64_t idle_since) {
 	const auto sock = connection.sock;
 	connection.stream.set_readable_hint();
 #ifdef __linux__
@@ -147,6 +146,8 @@ bool QuackapiConnectionPool::Watch(QuackapiConnection &connection, bool first, s
 		}
 		connection.low_water = bytes;
 	}
+	// Hands the connection over: Serve() reads this first, so it must follow every other change.
+	connection.idle_since.store(idle_since, std::memory_order_release);
 	epoll_event event {};
 	event.events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT;
 	event.data.ptr = &connection;
@@ -154,6 +155,7 @@ bool QuackapiConnectionPool::Watch(QuackapiConnection &connection, bool first, s
 #else
 	(void)first;
 	connection.low_water = bytes;
+	connection.idle_since.store(idle_since, std::memory_order_release);
 	struct kevent event;
 	EV_SET(&event, sock, EVFILT_READ, EV_ADD | EV_ONESHOT, bytes > 1 ? NOTE_LOWAT : 0, bytes > 1 ? bytes : 0,
 	       &connection);
@@ -161,14 +163,15 @@ bool QuackapiConnectionPool::Watch(QuackapiConnection &connection, bool first, s
 #endif
 }
 
-int QuackapiConnectionPool::Wait(QuackapiConnection **ready, int capacity, int timeout_ms) {
+int QuackapiConnectionPool::Wait(ReadyConnection *ready, int capacity, int timeout_ms) {
 	int count = 0;
 #ifdef __linux__
 	epoll_event events[2] {};
 	const int received = epoll_wait(poller, events, capacity, timeout_ms);
 	for (int i = 0; i < received; i++) {
 		if (events[i].data.ptr) {
-			ready[count++] = static_cast<QuackapiConnection *>(events[i].data.ptr);
+			ready[count].connection = static_cast<QuackapiConnection *>(events[i].data.ptr);
+			ready[count++].client_done = (events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0;
 		}
 	}
 #else
@@ -177,7 +180,8 @@ int QuackapiConnectionPool::Wait(QuackapiConnection **ready, int capacity, int t
 	const int received = kevent(poller, nullptr, 0, events, capacity, &timeout);
 	for (int i = 0; i < received; i++) {
 		if (events[i].udata) {
-			ready[count++] = static_cast<QuackapiConnection *>(events[i].udata);
+			ready[count].connection = static_cast<QuackapiConnection *>(events[i].udata);
+			ready[count++].client_done = (events[i].flags & (EV_EOF | EV_ERROR)) != 0;
 		}
 	}
 #endif
@@ -185,11 +189,11 @@ int QuackapiConnectionPool::Wait(QuackapiConnection **ready, int capacity, int t
 }
 
 void QuackapiConnectionPool::Work() {
-	QuackapiConnection *ready[2];
+	ReadyConnection ready[2];
 	while (!stopping.load(std::memory_order_acquire)) {
 		// One at a time: a second connection would wait behind this one's query.
 		if (Wait(ready, 1, EXPIRY_INTERVAL_MS) > 0) {
-			Serve(*ready[0]);
+			Serve(*ready[0].connection, ready[0].client_done);
 			// With more ready requests than cores, a worker that kept taking new ones would
 			// hold its core while others, preempted halfway through a query, wait for it.
 			std::this_thread::yield();
@@ -200,12 +204,12 @@ void QuackapiConnectionPool::Work() {
 	// Room for two, because the wake-up event stays ready next to them.
 	for (int count; (count = Wait(ready, 2, 0)) > 0;) {
 		for (int i = 0; i < count; i++) {
-			Serve(*ready[i]);
+			Serve(*ready[i].connection, ready[i].client_done);
 		}
 	}
 }
 
-void QuackapiConnectionPool::Serve(QuackapiConnection &connection) {
+void QuackapiConnectionPool::Serve(QuackapiConnection &connection, bool client_done) {
 	const auto idle_since = connection.idle_since.exchange(QuackapiConnection::ACTIVE, std::memory_order_acq_rel);
 	if (idle_since == QuackapiConnection::EXPIRED) {
 		Close(connection);
@@ -213,15 +217,14 @@ void QuackapiConnectionPool::Serve(QuackapiConnection &connection) {
 	}
 	size_t buffered;
 	connection.stream.buffered_data(buffered);
-	if (buffered == 0 && !stopping.load(std::memory_order_acquire)) {
+	if (buffered == 0 && !client_done && !stopping.load(std::memory_order_acquire)) {
 		// A worker that started reading now would wait on the client for the rest of the request,
 		// and a handful of slow clients would hold every worker. The connection goes back to the
 		// poller instead, and its idle clock keeps running, so a client that never finishes is closed.
+		// A client that has sent its last byte is served what it sent: the poller would report it again at once.
 		const auto awaited = BytesAwaited(connection.sock);
 		if (awaited > 0) {
-			auto active = QuackapiConnection::ACTIVE;
-			if (!connection.idle_since.compare_exchange_strong(active, idle_since, std::memory_order_acq_rel) ||
-			    !Watch(connection, false, awaited)) {
+			if (!Watch(connection, false, awaited, idle_since)) {
 				Close(connection);
 			}
 			return;

@@ -1,0 +1,8 @@
+GET /stream/ws/r1 HTTP/1.1
+Host: x
+Connection: Upgrade
+Upgrade: websocket
+Sec-WebSocket-Version: 13
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+
+…igohn‰q‚şˆ‚ê

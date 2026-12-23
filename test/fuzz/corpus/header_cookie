@@ -1,0 +1,6 @@
+GET /header HTTP/1.1
+Host: x
+X-Token: t
+User-Agent: fuzz
+Cookie: a=b; session="abc"; c
+

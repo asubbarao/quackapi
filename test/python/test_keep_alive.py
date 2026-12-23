@@ -137,6 +137,19 @@ def test_slow_requests_do_not_hold_workers():
     check(elapsed < 6, f"half-sent request stayed open for {elapsed:.1f}s, expected about 2")
 
 
+def test_truncated_request_ends_at_once():
+    # The poller reported such a client again and again, so a worker spun until the idle timeout.
+    for request in (b"GET /hello HTTP/1.1\r\nHost: loc", Client.encode("/hello") + b"GET /he"):
+        client = Client()
+        started = time.monotonic()
+        client.socket.sendall(request)
+        client.socket.shutdown(socket.SHUT_WR)
+        while client.socket.recv(65536):
+            pass
+        elapsed = time.monotonic() - started
+        check(elapsed < 1, f"a truncated request stayed open for {elapsed:.1f}s")
+
+
 def test_unparsable_request_closes():
     for request in (b"NONSENSE\r\n\r\n", b"GET / HTTP/1.1\r\nbad header\r\n\r\n"):
         client = Client()
@@ -276,6 +289,7 @@ SELECT * FROM quackapi_serve({DEFAULTS_PORT}, host := '127.0.0.1', access_log :=
             test_pipelined_requests,
             test_errors_keep_the_connection,
             test_slow_requests_do_not_hold_workers,
+            test_truncated_request_ends_at_once,
             test_unparsable_request_closes,
             test_max_count_and_idle_timeout,
             test_waiting_requests_outlive_the_idle_timeout,

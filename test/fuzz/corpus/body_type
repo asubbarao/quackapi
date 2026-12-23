@@ -1,0 +1,6 @@
+POST /body/type HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 78
+
+{"id":1,"price":2.50,"at":"2026-01-02 03:04:05","items":[{"sku":"a","qty":2}]}

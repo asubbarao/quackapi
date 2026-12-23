@@ -1,0 +1,4 @@
+GET /auth/key HTTP/1.1
+Host: x
+X-API-Key: fuzz-key
+

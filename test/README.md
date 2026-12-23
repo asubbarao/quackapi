@@ -38,6 +38,9 @@ available through `DUCKDB_TEST_ON_INIT`. Set `QUACKAPI_NETWORK_TESTS=1` for the
 cronjob integration and `QUACKAPI_TEST_PG_DSN` to a disposable PostgreSQL database
 for the PostgreSQL integration. Without these settings, those two suites skip.
 
+Sanitizer builds, the load test and the HTTP fuzzer are described in
+[`test/fuzz/README.md`](fuzz/README.md).
+
 ## Examples
 
 ```sql

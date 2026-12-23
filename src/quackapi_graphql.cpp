@@ -19,6 +19,7 @@
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_validation.hpp"
 
 namespace duckdb {
 
@@ -655,6 +656,10 @@ vector<vector<Value>> SnapshotGraphqlTableEntries(ClientContext &context, const 
 bool GraphqlExtractQuery(DatabaseInstance &db, const string &raw_body, string &query_out, string &error_json) {
 	if (raw_body.empty()) {
 		error_json = GraphqlError("request body is empty; expected JSON {\"query\":\"...\"}");
+		return false;
+	}
+	if (!QuackapiIsValidUtf8(raw_body)) {
+		error_json = GraphqlError("invalid JSON body");
 		return false;
 	}
 	Connection con(db);
