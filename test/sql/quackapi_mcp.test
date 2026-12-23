@@ -453,6 +453,9 @@ SELECT decode(body) FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'
 ----
 [{"server":"mine"}]
 
+statement ok
+DROP ROUTE own_mcp;
+
 # ---------------------------------------------------------------------------
 # With the rest of the route options
 # ---------------------------------------------------------------------------
@@ -467,14 +470,15 @@ CREATE ROUTE item_latest GET '/item/latest' AS SELECT 'private' AS id;
 statement ok
 CREATE STREAM item_feed GET '/item/feed' AS SELECT 1 AS n;
 
-foreach id latest feed
+query I
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('item', '{"id": "latest"}'));
+----
+These arguments address a different route: GET /item/latest
 
 query I
-SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('item', '{"id": "${id}"}'));
+SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('item', '{"id": "feed"}'));
 ----
-These arguments address a different route: GET /item/${id}
-
-endloop
+These arguments address a different route: GET /item/feed
 
 # The rest of a path may have slashes, but does not leave it.
 statement ok
@@ -497,11 +501,11 @@ CREATE ROUTE note_add POST '/notes' MCP TOOL 'Add a note' PARAM stars INTEGER DE
   AS SELECT $title AS title, $stars AS stars;
 
 query II
-SELECT t.tool -> '$.inputSchema.required', json_keys(t.tool, '$.inputSchema.properties')
+SELECT t.tool -> '$.inputSchema.required', list_sort(json_keys(t.tool, '$.inputSchema.properties'))
 FROM (SELECT unnest((decode(body)::JSON -> '$.result.tools')::JSON[]) AS tool
       FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'))) t WHERE tool ->> 'name' = 'note_add';
 ----
-["title"]	[title, stars]
+["title"]	[stars, title]
 
 query I
 SELECT answer(body) FROM quackapi_request('POST', '/mcp', call_tool('note_add', '{"title": "hello"}'));
