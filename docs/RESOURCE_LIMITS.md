@@ -78,9 +78,9 @@ run again.
 PostgreSQL access uses DuckDB's `postgres` extension and its connection and
 query controls. The former quackapi-specific `pg_dsn` execution path is removed.
 
-The HTTP worker pool rejects enqueue attempts when its bounded connection queue is
-full. Rejected connections are closed; the admission mechanism does not promise
-an HTTP 503 response. Active workers remain bounded by `worker_threads`.
+The HTTP server keeps at most `worker_threads + max_pending_requests` connections
+open. Connections past that are closed; the admission mechanism does not promise
+an HTTP 503 response. Active requests remain bounded by `worker_threads`.
 
 SSE applies a finite execution budget to each query/fetch operation and a
 cumulative output cap. Once headers have been sent, a limit closes the stream;

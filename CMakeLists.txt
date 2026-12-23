@@ -34,6 +34,7 @@ set(EXTENSION_SOURCES
     src/quackapi_extension.cpp
     src/quackapi_registry.cpp
     src/quackapi_server.cpp
+    src/quackapi_connection_pool.cpp
     src/quackapi_validation.cpp
     src/quackapi_batteries.cpp
     src/quackapi_direct_select.cpp
@@ -49,6 +50,7 @@ set(EXTENSION_SOURCES
     src/quackapi_mcp.cpp
     src/quackapi_queue.cpp
     src/quackapi_policy.cpp
+    src/quackapi_postgres_call.cpp
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp

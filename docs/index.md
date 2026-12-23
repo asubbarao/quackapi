@@ -183,6 +183,7 @@ Handler SQL is validated at `CREATE` time. Broken SQL fails at create — not on
 14. [Routes as tools for AI assistants (MCP)](guide/mcp-tools.md)  
 15. [Response compression](guide/compression.md)
 16. [SQL middleware](MIDDLEWARE.md)
+17. [Running the server fast (allocator setting)](guide/performance.md)
 
 ### Reference
 
