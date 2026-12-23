@@ -24,6 +24,9 @@ Speed is measured separately, in [`bench/`](../bench/README.md).
 | A path that climbs out with .. is refused before the handler sees it | yes | no |
 | A 64 MB body is refused without any setting | yes | no |
 | File upload | yes | yes |
+| Several files in one field | yes | yes |
+| A field that nobody asked for is refused, on routes that say so | yes | yes |
+| Several statements that all happen or none does | yes | yes |
 | **Answers** | | |
 | Create: 201 with the new row and its Location | yes | yes |
 | A duplicate is a 409 | yes | yes |
@@ -34,31 +37,40 @@ Speed is measured separately, in [`bench/`](../bench/README.md).
 | The same URL as CSV, by asking for text/csv | yes | no |
 | A CSV export arrives while the query still runs | yes | yes |
 | Server-sent events | yes | yes |
+| Server-sent events as the answer to a POST | yes | yes |
+| An error page of your own | yes | yes |
 | WebSocket | yes | yes |
 | 500 WebSockets open at once, and the server still answers others | yes | yes |
 | **Security** | | |
 | An API key guards a route | yes | yes |
 | Login against a salted password hash | yes | yes |
 | Cross-origin requests work for the listed site only | yes | yes |
+| Another list of sites for one route | yes | no |
+| User name and password in the browser's own window (HTTP Basic) | yes | yes |
+| The Authorize button of /docs signs in with a name and password | yes | yes |
+| A route where signing in is optional | yes | yes |
+| Only the listed host names are answered | yes | yes |
+| Headers against sniffing and framing, with one setting | yes | no |
 | **Docs** | | |
 | /docs, /redoc and an OpenAPI 3.1 document | yes | yes |
 | The document describes the body, its limits and its allowed values | yes | yes |
 | **Running it** | | |
 | Work after the answer (sign up now, send mail later) | yes | yes |
+| Part of the API can stay in another running server | yes | no |
 | Health check without writing one | yes | no |
 | 60 clients on a query that never ends do not stop the others | yes | no |
 | A query that never ends is stopped after 30 seconds without any setting | yes | no |
 
 | Measured | Quackapi | FastAPI |
 |---|---|---|
-| Start to first answer, median of 10 | 431 ms | 555 ms |
-| Memory when idle | 62 MB | 98 MB |
-| Memory after the first tenth of 5 minutes, 16 clients | 126 MB | 143 MB |
-| Memory in the last tenth | 147 MB | 161 MB |
-| Requests answered in that time | 319,313 | 118,419 |
+| Start to first answer, median of 10 | 413 ms | 606 ms |
+| Memory when idle | 60 MB | 100 MB |
+| Memory after the first tenth of 5 minutes, 16 clients | 129 MB | 145 MB |
+| Memory in the last tenth | 148 MB | 162 MB |
+| Requests answered in that time | 474,228 | 128,546 |
 | Wrong or missing answers | 0 | 0 |
 
-Lines of code: app.sql 64, app.py 183.
+Lines of code: app.sql 92, app.py 258.
 Run 2026-12-23: fastapi 0.168.4, uvicorn 0.58.0, pydantic 2.14.4, duckdb 2.0.1, Python 3.13.18.
 <!-- end -->
 
