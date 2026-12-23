@@ -5504,12 +5504,12 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				return;
 			}
 		} else if (signature) {
+			auto execute = [&]() {
+				QueryParameters parameters;
+				parameters.statement_args = named_values;
+				return con.context->Query(signature->statement->Copy(), parameters);
+			};
 			auto plan_and_run = [&]() {
-				auto execute = [&]() {
-					QueryParameters parameters;
-					parameters.statement_args = named_values;
-					return con.context->Query(signature->statement->Copy(), parameters);
-				};
 				result = QuackapiExecuteHandler(con, handler_sql, named_values, execute, stop_retrying);
 			};
 			if (signature->direct) {
@@ -5531,9 +5531,8 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			// The error says Postgres never got past BEGIN. DuckDB may have run other parts of the handler by then,
 			// so only repeat one that has no other parts, or a method HTTP lets anyone repeat.
 			const bool repeatable = signature->postgres_call || req.method == "GET" || req.method == "HEAD";
-			for (idx_t retry = 0;
-			     retry < MAX_LOST_CONNECTION_RETRIES && repeatable && result->HasError() && !deadline.Expired() &&
-			     !deadline.Disconnected() && LostIdlePostgresConnection(result->GetError());
+			for (idx_t retry = 0; retry < MAX_LOST_CONNECTION_RETRIES && repeatable && result->HasError() &&
+			                      !stop_retrying() && LostIdlePostgresConnection(result->GetError());
 			     retry++) {
 				plan_and_run();
 			}
