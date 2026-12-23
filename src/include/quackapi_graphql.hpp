@@ -6,6 +6,7 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parser_extension.hpp"
+#include "quackapi_limits.hpp"
 
 namespace duckdb {
 
@@ -33,6 +34,8 @@ struct GraphqlExecOptions {
 	//! Request-wide deadline and response cap propagated by the HTTP server.
 	int64_t query_timeout_ms = 30000;
 	idx_t max_response_bytes = 16 * 1024 * 1024;
+	//! In-process calls enclosing this request.
+	QuackapiNesting nesting;
 	//! Schema JSON "mode": "open" | "allowlist" | "route"
 	string mode;
 	//! Optional route name for schema note when mode is "route".

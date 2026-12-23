@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot stack A (quackapi). Each process is a full DuckDB: routes + DuckDB postgres extension.
 # WORKERS=1 (default) → one process on PORT.
-# WORKERS=N → N processes all bind PORT via SO_REUSEPORT (httplib default) —
+# WORKERS=N → N processes all bind PORT via SO_REUSEPORT (reuse_port := true) —
 #   kernel distributes accepts (same idea as uvicorn multi-worker, no proxy tax).
 set -euo pipefail
 
@@ -47,14 +47,18 @@ emit_sql() {
   local pool="$BENCH_PG_POOL_MAX"
   local duck_threads="$BENCH_DUCKDB_THREADS"
   local httpt="$BENCH_WORKER_THREADS"
+  local reuse_port=false
+  if [[ "$WORKERS" -gt 1 ]]; then
+    reuse_port=true
+  fi
     printf "LOAD '%s';\n" "$EXT_SQL"
     printf "INSTALL postgres;\nLOAD postgres;\n"
     printf "SET pg_use_ctid_scan = false;\nSET pg_pool_enable_thread_local_cache = true;\n"
     printf "SET pg_pool_max_connections = %s;\nSET pg_pool_acquire_mode = 'wait';\nSET threads = %s;\n" "$pool" "$duck_threads"
     printf "ATTACH '%s' AS pg (TYPE postgres);\n" "$PG_DSN_SQL"
     cat "$ROUTES"
-    printf "SELECT * FROM quackapi_serve(%s, host := '%s', access_log := false, enable_logging := false, worker_threads := %s);\n" \
-      "$port" "$HOST_SQL" "$httpt"
+    printf "SELECT * FROM quackapi_serve(%s, host := '%s', access_log := false, enable_logging := false, worker_threads := %s, reuse_port := %s);\n" \
+      "$port" "$HOST_SQL" "$httpt" "$reuse_port"
 }
 
 boot_one() {
