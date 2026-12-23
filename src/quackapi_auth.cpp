@@ -22,6 +22,7 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_statement.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -334,6 +335,17 @@ QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_n
 	ok.status = 200;
 	ok.claims = std::move(token.claims);
 	ok.expires_at = token.expires_at;
+	if (!auth.tenant_claim.empty()) {
+		auto claim = ok.claims.find(auth.tenant_claim);
+		ok.tenant_database = claim == ok.claims.end() ? string() : QuackapiFindTenantDatabase(db, claim->second);
+		if (ok.tenant_database.empty()) {
+			QuackapiAuthResult refused;
+			refused.status = 403;
+			refused.body = DetailJson("No database for this account");
+			refused.reason = "claim \"" + auth.tenant_claim + "\" does not name an attached tenant database";
+			return refused;
+		}
+	}
 	return ok;
 }
 
@@ -360,6 +372,25 @@ QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
 	auto result = VerifyAuthScheme(db, require_auth, auth_string);
 	result.from_cookie = from_cookie;
 	return result;
+}
+
+bool QuackapiAuthHasTenants(DatabaseInstance &db, const string &require_auth) {
+	QuackapiAuth auth;
+	return !require_auth.empty() && QuackapiState::Get(db).GetAuth(require_auth, auth) && !auth.tenant_claim.empty();
+}
+
+void QuackapiEnterExampleTenant(Connection &connection, const string &require_auth) {
+	auto &db = *connection.context->db;
+	if (!QuackapiAuthHasTenants(db, require_auth)) {
+		return;
+	}
+	auto example = QuackapiExampleTenantDatabase(db);
+	if (example.empty()) {
+		throw InvalidInputException("Auth \"%s\" has a TENANT_CLAIM, so the handler is checked against a tenant's "
+		                            "database, and none is attached: ATTACH '<file>' AS tenant_<claim value> first",
+		                            require_auth);
+	}
+	QuackapiEnterTenant(connection, example);
 }
 
 //===--------------------------------------------------------------------===//
@@ -559,9 +590,9 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 		return "JWT requires ( SECRET '<secret>' ) or ( JWKS '<address>', ... )";
 	}
 	unordered_map<string, string> options;
-	auto parse_error =
-	    QuackapiParseOptions(rest, "JWT", {"SECRET", "JWKS", "ISSUER", "AUDIENCE", "AUDIENCE_CLAIM", "COOKIE", "SCOPE"},
-	                         {"ALGORITHM", "LEEWAY", "REFRESH"}, options);
+	auto parse_error = QuackapiParseOptions(
+	    rest, "JWT", {"SECRET", "JWKS", "ISSUER", "AUDIENCE", "AUDIENCE_CLAIM", "COOKIE", "TENANT_CLAIM", "SCOPE"},
+	    {"ALGORITHM", "LEEWAY", "REFRESH"}, options);
 	if (!parse_error.empty()) {
 		return parse_error;
 	}
@@ -607,6 +638,7 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 		}
 		auth.audience_claim = options["AUDIENCE_CLAIM"];
 	}
+	auth.tenant_claim = options["TENANT_CLAIM"];
 	auth.cookie = options["COOKIE"];
 	for (unsigned char c : auth.cookie) {
 		if (c <= ' ' || c >= 0x7f || strchr("()<>@,;:\\\"/[]?={}", c)) {
@@ -638,6 +670,7 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 //!                                            AUDIENCE '<aud>' [, REFRESH <seconds> ] [, SCOPE '<scopes>' ] [, <check>
 //!                                            ...] );
 //!     <check>: ISSUER '<iss>' | AUDIENCE '<aud>' | AUDIENCE_CLAIM '<claim>' | COOKIE '<name>' | LEEWAY <seconds>
+//!              | TENANT_CLAIM '<claim>'
 //!   DROP AUTH <name>;
 ParserExtensionParseResult AuthDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -745,7 +778,8 @@ TableFunction GetQuackapiAuthsFunction() {
 	     {"audience", LogicalType::VARCHAR},
 	     {"jwks", LogicalType::VARCHAR},
 	     {"keys_loaded", LogicalType::BIGINT},
-	     {"keys_error", LogicalType::VARCHAR}},
+	     {"keys_error", LogicalType::VARCHAR},
+	     {"tenant_claim", LogicalType::VARCHAR}},
 	    [](ClientContext &context, const vector<Value> &) {
 		    vector<AuthListing> listing;
 		    for (auto &auth : QuackapiState::Get(*context.db).SnapshotAuths()) {
@@ -769,7 +803,8 @@ TableFunction GetQuackapiAuthsFunction() {
 		            text(auth.audience),
 		            text(auth.jwks_url),
 		            auth.jwks_url.empty() ? Value(LogicalType::BIGINT) : Value::BIGINT(entry.keys.keys),
-		            text(entry.keys.error)};
+		            text(entry.keys.error),
+		            text(auth.tenant_claim)};
 	    });
 }
 

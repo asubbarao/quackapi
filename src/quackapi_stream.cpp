@@ -8,6 +8,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 
+#include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
@@ -168,6 +169,7 @@ string StreamStatement::Apply(ClientContext &context) {
 		throw InvalidInputException("Stream path must start with '/'");
 	}
 	Connection con(*context.db);
+	QuackapiEnterExampleTenant(con, stream.require_auth);
 	auto prepared = con.Prepare(stream.handler_sql);
 	if (prepared->HasError()) {
 		throw InvalidInputException("Invalid handler SQL for stream \"%s\": %s", stream.name, prepared->GetError());

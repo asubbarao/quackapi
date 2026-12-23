@@ -13,8 +13,10 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 
+#include "quackapi_auth.hpp"
 #include "quackapi_row_writer.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
@@ -310,9 +312,13 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 	};
 	vector<OpEntry> ops;
 
-	Connection con(db);
+	Connection shared_con(db);
+	// Routes whose tables are in each tenant's database are described from one of those.
+	Connection tenant_con(db);
+	QuackapiEnterTenant(tenant_con, QuackapiExampleTenantDatabase(db));
 
 	for (auto &route : routes) {
+		auto &con = QuackapiAuthHasTenants(db, route.require_auth) ? tenant_con : shared_con;
 		QuackapiTableDescription table;
 		if (route.table_api) {
 			try {

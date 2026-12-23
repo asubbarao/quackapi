@@ -24,6 +24,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Tokens from Auth0, Okta, Google, Cognito and similar (RS256, ES256), with issuer and audience checks | [Auth](guide/auth.md#tokens-from-an-identity-provider) | `test/python/test_identity_provider.py`, `quackapi_jwt_provider.test` |
 | Browser sign-in through those providers (OpenID Connect) | [Auth](guide/auth.md#signing-in-from-a-browser) | `test/python/test_browser_login.py`, `quackapi_login.test` |
 | Browser sessions in a cookie, with an `Origin` check on writes | [Auth](guide/auth.md#your-own-sessions) | `test/python/test_identity_provider.py` |
+| One database per tenant, chosen by a claim in the token | [Auth](guide/auth.md#one-database-per-tenant) | `test/python/test_tenants.py` |
 | `REQUIRE`, groups and middleware on event streams and WebSockets | [Streams](guide/stream.md#who-may-open-a-stream) | `test/python/test_identity_provider.py` |
 | Row access and masking policies | [Policies](guide/policies.md) | `quackapi_policy.test` |
 | Route groups with a shared prefix and sign-in | [Groups](guide/groups.md) | `quackapi_group.test` |

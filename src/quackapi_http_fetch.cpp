@@ -5,6 +5,7 @@
 #include "quackapi_server.hpp"
 #include "quackapi_query_log.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_tenant.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -1234,6 +1235,8 @@ struct ExecCall {
 	int64_t serving_max_response_bytes = 0;
 	//! The caller's nesting; rows run one level deeper.
 	QuackapiNesting nesting;
+	//! The caller's own database, which its rows stay in too.
+	string tenant_database;
 	std::mutex mutex;
 	std::condition_variable finished;
 	unordered_set<Connection *> running;
@@ -1266,6 +1269,7 @@ std::shared_ptr<ExecCall> NewExecCall(ClientContext &context, idx_t count) {
 	call->deadline = std::min(QuackapiContextDeadline(context),
 	                          std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
 	call->nesting = QuackapiGetNesting(context);
+	call->tenant_database = QuackapiGetTenant(context);
 	return call;
 }
 
@@ -1327,6 +1331,7 @@ void RunExecRow(ExecCall &call, idx_t i, ClientContext *parent) {
 		}
 		Connection con(*call.db);
 		QuackapiSetNesting(con, call.nesting.Inner());
+		QuackapiEnterTenant(con, call.tenant_database);
 		if (call.serving_timeout_ms > 0) {
 			QuackapiSetServingBudget(con, call.serving_timeout_ms, call.serving_max_response_bytes);
 		}
@@ -1421,6 +1426,7 @@ public:
 			if (!connection) {
 				connection = make_uniq<Connection>(*call.db);
 				QuackapiSetNesting(*connection, call.nesting.Inner());
+				QuackapiEnterTenant(*connection, call.tenant_database);
 				QuackapiBeginSqlSubmission(*connection, "selfdispatch", call.parent_query_id,
 				                           call.parent_connection_id);
 				if (call.serving_timeout_ms > 0) {

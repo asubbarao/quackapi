@@ -118,7 +118,7 @@ has an owner and is being built on PR 101, which combines everything above; add 
 | N7 | Long requests as jobs. In progress. | `ASYNC` on a route: answer 202 with a job id at once, run the handler on the existing queue, and serve status and result at `/jobs/:id`. FastAPI needs Celery. | S to M | none |
 | N8 | Admin page. Done, PR 92. | A built-in page, behind auth, with routes, requests running now, rates and errors per route, the log, and queue depth. It reads the same table functions anyone can query. FastAPI has none. | M | 92 |
 | N9 | Per-route CORS, trusted hosts and security headers. In progress. | CORS is one setting for the whole server. Add it per route and group, a `Host` allowlist, and a preset for HSTS, `nosniff` and frame headers. FastAPI ships these as middleware. | S | 97 |
-| N10 | One database per tenant. In progress. | Each request already has its own connection. Pick the attached database from a JWT claim, so tenants are separate files. | M | F1 |
+| N10 | One database per tenant | Each request already has its own connection. Pick the attached database from a JWT claim, so tenants are separate files. Done, PR 110. Not included: attaching a tenant's file on its first request, and API keys. | M | F1 |
 | T6 | SQLite and MySQL tracks in the rig. In progress. | Both servers read the same SQLite file, quackapi through DuckDB's `sqlite` extension and FastAPI through `sqlite3`. Then the same for MySQL. With a guide page for each, like the Postgres one. | S to M each | 82 |
 
 ## Refactor, release and upstream

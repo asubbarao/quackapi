@@ -24,10 +24,12 @@
 #include "duckdb/storage/object_cache.hpp"
 #include "yyjson.hpp"
 
+#include "quackapi_auth.hpp"
 #include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -67,7 +69,7 @@ void Fields(V &v, SavedFormat &format) {
 
 template <class V>
 void Fields(V &v, QuackapiAuth &auth) {
-	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, leeway_seconds,
+	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, tenant_claim, leeway_seconds,
 	       refresh_seconds, scope] = auth;
 	v.Field("name", name);
 	v.Field("kind", kind);
@@ -78,6 +80,7 @@ void Fields(V &v, QuackapiAuth &auth) {
 	v.Field("audience", audience);
 	v.Field("audience_claim", audience_claim);
 	v.Field("cookie", cookie);
+	v.Field("tenant_claim", tenant_claim);
 	v.Field("leeway_seconds", leeway_seconds);
 	v.Field("refresh_seconds", refresh_seconds);
 	v.Field("scope", scope);
@@ -992,7 +995,16 @@ string AuthProblem(DatabaseInstance &db, const string &scheme) {
 	return "auth scheme \"" + scheme + "\" does not exist, so every request is refused";
 }
 
-string HandlerProblem(Connection &con, const string &sql) {
+string HandlerProblem(Connection &con, const string &sql, const string &require_auth = string()) {
+	if (QuackapiAuthHasTenants(*con.context->db, require_auth)) {
+		Connection tenant(*con.context->db);
+		try {
+			QuackapiEnterExampleTenant(tenant, require_auth);
+		} catch (std::exception &ex) {
+			return ErrorData(ex).RawMessage();
+		}
+		return HandlerProblem(tenant, sql);
+	}
 	string exec_param;
 	if (QuackapiExecRouteParam(sql, exec_param)) {
 		return string();
@@ -1022,7 +1034,7 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route
 		auto load = con.Query("LOAD json_schema");
 		problem = load->HasError() ? "BODY SCHEMA needs the json_schema extension: " + load->GetError() : string();
 	}
-	return problem.empty() ? HandlerProblem(con, route.handler_sql) : problem;
+	return problem.empty() ? HandlerProblem(con, route.handler_sql, route.require_auth) : problem;
 }
 string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &login) {
 	if (!login.secret_missing) {
@@ -1032,7 +1044,7 @@ string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &log
 }
 string Problem(DatabaseInstance &db, Connection &con, const QuackapiStream &stream) {
 	auto problem = AuthProblem(db, stream.require_auth);
-	return problem.empty() ? HandlerProblem(con, stream.handler_sql) : problem;
+	return problem.empty() ? HandlerProblem(con, stream.handler_sql, stream.require_auth) : problem;
 }
 string Problem(DatabaseInstance &, Connection &con, const QuackapiMiddleware &middleware) {
 	return HandlerProblem(con, middleware.handler_sql);
