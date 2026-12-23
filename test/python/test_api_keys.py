@@ -32,6 +32,8 @@ CREATE ROUTE new_key POST '/keys' REQUIRE admins PARAM subject VARCHAR PARAM sco
                                   quota := $quota, quota_per := CASE WHEN $quota IS NULL THEN NULL ELSE 'day' END);
 CREATE ROUTE rotate POST '/keys/:key_id/rotate' REQUIRE admins AS FROM quackapi_rotate_api_key($key_id);
 CREATE ROUTE revoke DELETE '/keys/:key_id' REQUIRE admins AS SELECT quackapi_revoke_api_key($key_id) AS revoked;
+CREATE TABLE stock AS SELECT 7 AS n;
+CREATE ROUTE cached GET '/cached' REQUIRE admins CACHE AS SELECT n FROM stock;
 CREATE ROUTE usage GET '/usage' REQUIRE admins
   AS SELECT route, sum(requests)::BIGINT AS requests, sum(refused)::BIGINT AS refused
      FROM quackapi_api_key_usage() WHERE key_id = $key_id GROUP BY route;
@@ -232,6 +234,10 @@ def main():
             admin.request("DELETE", f"/keys/{revoked_id}")
             # Usage is written every 5 seconds. A killed server loses no more than that.
             time.sleep(6)
+            # Those writes, to the same file, leave cached answers alone.
+            admin.get("/cached")
+            time.sleep(6)
+            assert admin.get("/cached")[2]["X-Cache"] == "HIT", "saving the usage dropped a cached answer"
             process.kill()
 
         for path in Path(directory).iterdir():

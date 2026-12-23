@@ -20,6 +20,8 @@ usable. It listens on `127.0.0.1` only. Routes you create, replace or drop take 
 | All of that in a browser | [the admin page](admin-page.md) |
 | Metrics, traces, and why a route is slow | [Monitoring](monitoring.md) |
 | To stop it | `FROM quackapi_stop(8000);` |
+| To stop within 8 seconds even if a request takes longer | `FROM quackapi_serve(8000, drain_timeout_sec := 8);` ([guide](hooks.md#how-long-a-stop-may-take)) |
+| SQL that runs when it starts or stops | `CREATE HOOK … ON START AS …` ([guide](hooks.md)) |
 | HTTPS | [a proxy in front](https.md) |
 | Other machines to reach it | `host := '0.0.0.0'`, after reading [Security](../../README.md#security) |
 
@@ -32,7 +34,7 @@ Every option and setting, with its default, is in the
 | Option | Default | What it limits |
 |---|---|---|
 | `worker_threads` | 32 | Requests being answered at the same time |
-| `max_streams` | 1,000 | Open event streams, WebSockets and [streamed answers](response-formats.md#large-csv-ndjson-and-arrow-answers-sent-as-they-are-made), which do not count as one of the above |
+| `max_streams` | 1,000 | Open event streams, WebSockets and [streamed answers](response-formats.md#large-answers-sent-as-they-are-made), which do not count as one of the above |
 | `max_pending_requests` | 10,000 | Other open connections: requests waiting for their turn, and idle ones |
 
 They hold for the whole server, not per route. When slow requests hold up the workers, more threads stand in for

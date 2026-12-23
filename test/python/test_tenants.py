@@ -53,6 +53,10 @@ CREATE ROUTE products GET '/products' REQUIRE staff AS SELECT name FROM shared.p
 CREATE ROUTE shared_orders GET '/shared-orders' REQUIRE staff AS SELECT item FROM memory.main.orders;
 CREATE ROUTE rooms GET '/rooms' REQUIRE staff AS SELECT * FROM rooms;
 CREATE ROUTE lines GET '/lines' REQUIRE staff FORMAT ndjson WITH (stream := true) AS SELECT item FROM orders ORDER BY id;
+CREATE ROUTE json_lines GET '/json-lines' REQUIRE staff WITH (stream := true) AS SELECT item FROM orders ORDER BY id;
+CREATE ROUTE pages GET '/pages' REQUIRE staff PAGINATE BY id LIMIT 5 AS SELECT id, item FROM orders;
+CREATE ROUTE cached GET '/cached' REQUIRE staff CACHE AS SELECT item FROM orders ORDER BY id;
+CREATE ROUTE cached_hour GET '/cached-hour' REQUIRE staff CACHE TTL '1h' AS SELECT item FROM orders ORDER BY id;
 CREATE ROUTE table_lines GET '/x/lines' REQUIRE staff FORMAT csv WITH (stream := true) AS SELECT * FROM query_table($name);
 CREATE ROUTE arrow GET '/arrow' REQUIRE staff FORMAT arrow AS SELECT item FROM orders ORDER BY id;
 CREATE ROUTE arrow_lines GET '/arrow/lines' REQUIRE staff FORMAT arrow WITH (stream := true) AS
@@ -166,9 +170,16 @@ def check_own_database():
     ):
         # Twice, so that the second answer comes from a remembered handler.
         for attempt in ("first", "second"):
-            for path in ("/orders", "/main-orders", "/team/orders", "/api/orders"):
+            for path in ("/orders", "/main-orders", "/team/orders", "/api/orders", "/json-lines", "/pages"):
                 got = items(path, token)
                 check(got == mine, f"{name}, {attempt} request: {path} has only its own rows ({got})")
+            for path in ("/cached", "/cached-hour"):
+                _, headers, body = bearer(path, token)
+                check(
+                    [row["item"] for row in json.loads(body)] == mine
+                    and headers["x-cache"] == ("MISS" if attempt == "first" else "HIT"),
+                    f"{name}, {attempt} request: {path} keeps its own answer ({headers.get('x-cache')} {body})",
+                )
             got = items("/orders/1", token) or answers("/orders/1", token)
             check(got == mine[:1], f"{name}, {attempt} request: one row by key ({got})")
             check(answers("/where", token)[1] == [{"db": f"tenant_{name}", "org": name}], f"{name}: current database")
@@ -323,10 +334,12 @@ def check_writes():
         rows = pa.table({"id": pa.array([5, 6], pa.int32()), "item": [f"{name}-5", f"{name}-6"]})
         status, body = arrow("/arrow/load", token, rows)
         check(status == 200, f"{name} loads rows from an Arrow body ({status} {body})")
-    got = items("/orders", ACME)
-    check(got == ["acme-1", "acme-2", "acme-4", "acme-5", "acme-6"], f"only acme has acme's rows ({got})")
-    got = items("/orders", GLOBEX)
-    check(got == ["globex-1", "globex-2", "globex-3", "globex-5", "globex-6"], f"only globex has globex's rows ({got})")
+    for path in ("/orders", "/cached"):
+        got = items(path, ACME)
+        check(got == ["acme-1", "acme-2", "acme-4", "acme-5", "acme-6"], f"{path}: only acme has acme's rows ({got})")
+        got = items(path, GLOBEX)
+        wanted = ["globex-1", "globex-2", "globex-3", "globex-5", "globex-6"]
+        check(got == wanted, f"{path}: only globex has globex's rows ({got})")
 
 
 def check_together():

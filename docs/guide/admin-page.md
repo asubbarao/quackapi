@@ -45,7 +45,8 @@ It refreshes every two seconds, and covers every server of the process:
 - requests per second and busy workers while the page has been open, up to five minutes
 - the requests running now, with their SQL. **Cancel** stops the SQL, and the caller gets 503
 - each route's requests, errors and speed in the last minute, sorted by the busiest, the slowest or the most errors
-- the latest requests, the latest errors, and the slowest ones the server still remembers (`request_ring`)
+- the latest requests, the latest errors and the slowest ones. Open one to see
+  [where its time went](monitoring.md#where-the-time-goes)
 - how much waits in each [queue](queue.md)
 
 The same numbers are in [SQL functions](../reference/functions.md#quackapi_active_requests), for your own dashboard.

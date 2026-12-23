@@ -1,0 +1,79 @@
+# name: test/sql/quackapi_problem.test
+# description: error_format := 'problem' answers errors as application/problem+json (RFC 9457)
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE ROUTE item GET '/items/:id' PARAM id INTEGER GE 1 AS
+  SELECT CASE WHEN $id > 5 THEN quackapi_error(404, 'No item ' || $id) ELSE $id END AS id;
+
+statement ok
+CREATE ROUTE structured GET '/structured' AS
+  SELECT quackapi_error(409, {'type': 'https://example.com/out-of-stock', 'title': 'Out of stock', 'left': 0}) AS x;
+
+statement ok
+CREATE MACRO ask(path) AS TABLE
+  SELECT status, content_type, decode(body)::JSON AS body FROM quackapi_request('GET', path, error_format := 'problem');
+
+query III
+SELECT * FROM ask('/items/1');
+----
+200	application/json	[{"id":1}]
+
+query IIIIII
+SELECT status, content_type, body->>'type', body->>'title', body->'status', body->>'detail' FROM ask('/items/9');
+----
+404	application/problem+json	about:blank	Not Found	404	No item 9
+
+query I
+SELECT body->>'instance' FROM ask('/items/9?key=secret');
+----
+/items/9
+
+# Validation keeps FastAPI's list, under a name of its own.
+query IIIII
+SELECT status, content_type, body->>'title', body->'errors'->0->'loc', body->'errors'->0->>'type' FROM ask('/items/0');
+----
+422	application/problem+json	Unprocessable Content	["path","id"]	greater_than_equal
+
+query II
+SELECT status, content_type FROM ask('/nosuch');
+----
+404	application/problem+json
+
+query II
+SELECT status, content_type FROM ask('/structured');
+----
+409	application/problem+json
+
+# FastAPI's shape stays the default, and the setting changes it for the session.
+query III
+SELECT status, content_type, decode(body) FROM quackapi_request('GET', '/items/9');
+----
+404	application/json	{"detail":"No item 9"}
+
+statement ok
+SET GLOBAL quackapi_error_format = 'problem';
+
+query I
+SELECT content_type FROM quackapi_request('GET', '/items/9');
+----
+application/problem+json
+
+query II
+SELECT content_type, decode(body) FROM quackapi_request('GET', '/items/9', error_format := 'detail');
+----
+application/json	{"detail":"No item 9"}
+
+query I
+SELECT contains(decode(body), 'application/problem+json') FROM quackapi_request('GET', '/openapi.json');
+----
+true
+
+statement error
+FROM quackapi_request('GET', '/items/9', error_format := 'xml');
+----
+error_format must be 'detail' or 'problem'

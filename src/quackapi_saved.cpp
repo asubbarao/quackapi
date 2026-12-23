@@ -208,11 +208,18 @@ void Fields(V &v, QuackapiTableApi &table_api) {
 }
 
 template <class V>
+void Fields(V &v, QuackapiPageKey &key) {
+	auto &[column, descending] = key;
+	v.Field("column", column);
+	v.Field("descending", descending);
+}
+
+template <class V>
 void Fields(V &v, QuackapiRoute &route) {
 	auto &[name, method, pattern, handler_sql, status, require_auth, require_scope, params, body_schema, body_type,
-	       body_blob, body_arrow, body_columns, group_name, docs, stream, max_request_bytes, rate_limit_n,
-	       rate_limit_per_sec, rate_limit_by, response_format, response_envelope, empty_status, empty_body, timeout_sec,
-	       schedule, table_api, mcp_description] = route;
+	       body_blob, body_arrow, body_columns, group_name, docs, stream, cache, cache_ttl_ms, page_keys,
+	       max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format, response_envelope,
+	       empty_status, empty_body, timeout_sec, schedule, table_api, mcp_description] = route;
 	auto &[summary, description, tags, deprecated] = docs;
 	v.Field("name", name);
 	v.Field("method", method);
@@ -245,6 +252,9 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("schedule", schedule);
 	v.Field("table_api", table_api);
 	v.Field("mcp_description", mcp_description);
+	v.Field("cache", cache);
+	v.Field("cache_ttl_ms", cache_ttl_ms);
+	v.Field("page_keys", page_keys);
 }
 
 template <class V>
@@ -260,6 +270,28 @@ void Fields(V &v, QuackapiStream &stream) {
 	v.Field("require_auth", require_auth);
 	v.Field("require_scope", require_scope);
 	v.Field("group_name", group_name);
+}
+
+template <class V>
+void Fields(V &v, QuackapiStaticFolder &folder) {
+	auto &[name, prefix, directory, require_auth, require_scope, group_name, fallback, download, max_age_sec] = folder;
+	v.Field("name", name);
+	v.Field("prefix", prefix);
+	v.Field("directory", directory);
+	v.Field("require_auth", require_auth);
+	v.Field("require_scope", require_scope);
+	v.Field("group_name", group_name);
+	v.Field("fallback", fallback);
+	v.Field("download", download);
+	v.Field("max_age_sec", max_age_sec);
+}
+
+template <class V>
+void Fields(V &v, QuackapiHook &hook) {
+	auto &[name, on_stop, sql] = hook;
+	v.Field("name", name);
+	v.Field("on_stop", on_stop);
+	v.Field("sql", sql);
 }
 
 template <class V>
@@ -428,6 +460,9 @@ private:
 	string Json(const QuackapiParamSpec &param) {
 		return Write(param, mode);
 	}
+	string Json(const QuackapiPageKey &key) {
+		return Write(key, mode);
+	}
 	string Json(const shared_ptr<const QuackapiTableApi> &table_api) {
 		return table_api ? Write(*table_api, mode) : "null";
 	}
@@ -565,6 +600,10 @@ private:
 		ReadObject(json, param);
 		return true;
 	}
+	static bool Parse(yyjson_val *json, QuackapiPageKey &key) {
+		ReadObject(json, key);
+		return true;
+	}
 	static bool Parse(yyjson_val *json, shared_ptr<const QuackapiTableApi> &value) {
 		QuackapiTableApi table_api;
 		ReadObject(json, table_api);
@@ -626,6 +665,8 @@ struct Definitions {
 	vector<QuackapiGraphqlRoute> graphql_routes;
 	vector<QuackapiLoginOptions> logins;
 	vector<QuackapiStream> streams;
+	vector<QuackapiStaticFolder> statics;
+	vector<QuackapiHook> hooks;
 	vector<QuackapiRoute> routes;
 };
 
@@ -634,7 +675,7 @@ struct Definitions {
 template <class F>
 void ForEachKind(Definitions &definitions, F f) {
 	auto &[auths, api_keys, row_access_policies, row_access_bindings, masking_policies, masking_bindings, middlewares,
-	       groups, queues, graphql_tables, graphql_routes, logins, streams, routes] = definitions;
+	       groups, queues, graphql_tables, graphql_routes, logins, streams, statics, hooks, routes] = definitions;
 	f("auth", auths);
 	f("api key", api_keys);
 	f("row access policy", row_access_policies);
@@ -648,6 +689,8 @@ void ForEachKind(Definitions &definitions, F f) {
 	f("graphql route", graphql_routes);
 	f("login", logins);
 	f("stream", streams);
+	f("static folder", statics);
+	f("hook", hooks);
 	f("route", routes);
 }
 
@@ -673,6 +716,8 @@ Definitions SnapshotDefinitions(DatabaseInstance &db) {
 	result.graphql_routes = state.SnapshotGraphqlRoutes();
 	result.logins = QuackapiSnapshotLogins(db);
 	result.streams = state.SnapshotStreams();
+	result.statics = *state.LiveStatics();
+	result.hooks = state.SnapshotHooks();
 	for (auto &route : state.SnapshotRoutes()) {
 		// quackapi_serve registers /health and /healthz itself.
 		if (!StringUtil::StartsWith(route.name, "__quackapi_")) {
@@ -722,9 +767,35 @@ void Register(DatabaseInstance &db, const QuackapiLoginOptions &login) {
 void Register(DatabaseInstance &db, const QuackapiStream &stream) {
 	QuackapiState::Get(db).AddStream(stream, false);
 }
+//! Why this session's own SQL may not read a directory, such as enable_external_access = false. Empty: it may.
+string MayRead(Connection &con, const string &directory) {
+	try {
+		con.context->RunFunctionInTransaction(
+		    [&]() { FileSystem::GetFileSystem(*con.context).DirectoryExists(directory); });
+	} catch (const std::exception &ex) {
+		return ErrorData(ex).RawMessage();
+	}
+	return string();
+}
+
+void Register(DatabaseInstance &db, const QuackapiStaticFolder &folder) {
+	auto &state = QuackapiState::Get(db);
+	state.AddStatic(folder, false);
+	Connection con(db);
+	if (!MayRead(con, folder.directory).empty()) {
+		// It stays among the definitions, so that saving again does not lose it.
+		state.CloseStatic(folder.name);
+	}
+}
+void Register(DatabaseInstance &db, const QuackapiHook &hook) {
+	QuackapiState::Get(db).AddHook(hook, false);
+}
 void Register(DatabaseInstance &db, QuackapiRoute route) {
 	Connection con(db);
 	con.context->RunFunctionInTransaction([&]() { QuackapiResolveParams(*con.context, route.params); });
+	if (route.cache) {
+		QuackapiState::Get(db).ResponseCache().WatchChanges(db);
+	}
 	QuackapiState::Get(db).AddRoute(route, false);
 }
 
@@ -748,6 +819,12 @@ void Unregister(DatabaseInstance &db) {
 	}
 	for (auto &stream : registered.streams) {
 		state.DropStream(stream.name);
+	}
+	for (auto &folder : registered.statics) {
+		state.DropStatic(folder.name);
+	}
+	for (auto &hook : registered.hooks) {
+		state.DropHook(hook.name);
 	}
 	for (auto &login : registered.logins) {
 		QuackapiForgetLogin(db, login.name);
@@ -968,6 +1045,10 @@ public:
 			                                        Value::BIGINT(row.requests), Value::BIGINT(row.refused),
 			                                        Value::TIMESTAMP(timestamp_t(row.last_used_at))}));
 		}
+		if (auto info = con.TableInfo(Identifier(database), Identifier(SAVED_SCHEMA), Identifier(USAGE_TABLE))) {
+			// Written every few seconds, which must not make cached answers from the same file stale.
+			QuackapiState::Get(*con.context->db).ResponseCache().WatchOneTable(con, info->qualified_name);
+		}
 		Run("BEGIN TRANSACTION");
 		try {
 			Run("CREATE SCHEMA IF NOT EXISTS " + schema_sql);
@@ -1159,6 +1240,18 @@ string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &log
 string Problem(DatabaseInstance &db, Connection &con, const QuackapiStream &stream) {
 	auto problem = AuthProblem(db, stream.require_auth);
 	return problem.empty() ? HandlerProblem(con, stream.handler_sql, stream.require_auth) : problem;
+}
+string Problem(DatabaseInstance &db, Connection &con, const QuackapiStaticFolder &folder) {
+	auto refused = MayRead(con, folder.directory);
+	if (!refused.empty()) {
+		return refused;
+	}
+	try {
+		QuackapiStaticDirectory(folder.directory);
+	} catch (const std::exception &ex) {
+		return ErrorData(ex).RawMessage();
+	}
+	return AuthProblem(db, folder.require_auth);
 }
 string Problem(DatabaseInstance &, Connection &con, const QuackapiMiddleware &middleware) {
 	return HandlerProblem(con, middleware.handler_sql);

@@ -67,8 +67,8 @@ def cancel(request_id, **changes):
     return status, json.loads(text)
 
 
-def snapshot(credential=KEY, port=PORT):
-    status, headers, text = call("GET", "/quackapi/admin/data", bearer(credential), port=port)
+def snapshot(credential=KEY, port=PORT, after=0):
+    status, headers, text = call("GET", f"/quackapi/admin/data?after={after}", bearer(credential), port=port)
     check(status == 200, f"The numbers were refused: {status} {text}")
     check("no-store" in headers["Cache-Control"], "The numbers may be kept by a cache")
     return json.loads(text)
@@ -137,6 +137,19 @@ def check_numbers(shell):
     check(failed["status"] == 500, f"The failed request is wrong: {failed}")
     check(data["queues"] == [{"name": "mail", "depth": 1, "in_flight": 0, "dead": 0}], f"Queues: {data['queues']}")
     check(KEY not in json.dumps(data), "The credential is shown")
+    done = next(request for request in data["requests"] if request["path"] == "/hello/2")
+    check(len(done["stages"]) == 9, f"Not every stage is there: {done}")
+    spent = sum(stage or 0 for stage in done["stages"])
+    check(abs(spent - done["duration_ms"]) < 0.01 + done["duration_ms"] * 0.01, f"The stages do not add up: {done}")
+
+    # From the last one it saw, the page gets only what is new, and always a later number than its own.
+    call("GET", "/hello/3")
+    news = snapshot(after=data["seq"])
+    check([request["path"] for request in news["requests"]] == ["/hello/3"], f"Not only the new one: {news}")
+    quiet = snapshot(after=news["seq"])
+    check(quiet["requests"] is None and quiet["seq"] > news["seq"], f"A quiet server answered {quiet['requests']}")
+    paths = {request["path"] for request in snapshot(after="x;y")["requests"]}
+    check({"/hello/1", "/hello/3"} <= paths, f"A broken number was not read as the start: {paths}")
 
 
 def check_cancel(shell):

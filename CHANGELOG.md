@@ -8,6 +8,15 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
+- [`CACHE`](docs/guide/cache.md) keeps a route's answer until its data changes, or for a time with `CACHE TTL '30s'`.
+  Answers have an `ETag`, and a client whose copy is current gets a 304 ([#112]).
+- [`PAGINATE BY id`](docs/guide/pagination.md) answers a list one page at a time, with a `Link` to the next ([#112]).
+- [`CREATE STATIC`](docs/guide/static-files.md) serves a folder under any path, with sign-in, ranges, downloads and
+  single-page apps ([#112]).
+- [`CREATE HOOK … ON START` and `ON STOP`](docs/guide/hooks.md) run SQL with the server, and `drain_timeout_sec` limits
+  how long a stop waits for requests ([#112]).
+- `WITH (stream := true)` also sends JSON lists of any size, and streamed answers are compressed ([#112]).
+- `error_format := 'problem'` answers errors as [RFC 9457 problem details](docs/guide/headers-cookies-redirects.md#errors-as-problemjson) ([#112]).
 - **Monitoring** ([guide](docs/guide/monitoring.md), [#107]):
   - `quackapi_requests()` splits each request's time into nine stages, and `after :=` returns only newer requests.
   - `quackapi_routes()` says how each handler runs and what keeps it from a faster path.
@@ -101,6 +110,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - Less work per request: handlers are planned once instead of twice, handlers that read no table skip planning, and
   rows and JSON bodies are converted without extra queries ([#74], [#77], [#81]). Lookups by an indexed column and
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
+- Routes that are one `mysql_query` or `sqlite_query` call skip most of DuckDB's planning too, and may name, cast and
+  rename columns instead of `SELECT *` ([#101]).
+- JSON bodies of 100 KB and more, and uploads, are read once and bound without another copy ([#101]).
 - On Linux and macOS, an open connection that sends nothing no longer holds one of the `worker_threads`. A connection
   can now carry 10,000 requests before it is closed, up from 128 ([#87]).
 - 10,000 connections can be open at once instead of 256, as far as the system lets the process open files ([#104],
@@ -216,6 +228,7 @@ DuckDB 1.5.4.
 [#97]: https://github.com/asubbarao/quackapi/pull/97
 [#92]: https://github.com/asubbarao/quackapi/pull/92
 [#100]: https://github.com/asubbarao/quackapi/pull/100
+[#112]: https://github.com/asubbarao/quackapi/pull/112
 [#99]: https://github.com/asubbarao/quackapi/pull/99
 [#107]: https://github.com/asubbarao/quackapi/pull/107
 [#98]: https://github.com/asubbarao/quackapi/pull/98

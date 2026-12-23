@@ -254,6 +254,25 @@ A write that breaks a table's own rules answers without any of this:
 | `NOT NULL` | **422** at `["body","<column>"]` |
 | `CHECK` | **422** at `["body"]` |
 
+### Errors as problem+json
+
+FastAPI's `{"detail": …}` is the default. For the standard form of [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457),
+which .NET, Spring and many API gateways use:
+
+```sql
+SET GLOBAL quackapi_error_format = 'problem';
+```
+
+```sh
+curl http://127.0.0.1:8000/withdraw/80
+# Content-Type: application/problem+json
+# {"type":"about:blank","title":"Conflict","status":409,"detail":"Only 50 left","instance":"/withdraw/80"}
+```
+
+A 422 lists its mistakes under `errors`, in the same form as FastAPI's `detail`. `quackapi_error` with a `STRUCT` can
+set `type`, `title` and fields of your own. The setting applies to servers that start after it;
+`error_format := 'problem'` in `quackapi_serve` does the same for one server. The API description changes with it.
+
 ---
 
 ## Content types via column names

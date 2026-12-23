@@ -240,6 +240,12 @@ static void BindResourceLimits(ClientContext &context, TableFunctionBindInput &i
 	    static_cast<int32_t>(read("max_pending_requests", QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS, 100000));
 	opts.max_streams = static_cast<int32_t>(read("max_streams", 1000, 100000));
 	opts.slow_request_ms = read("slow_request_ms", 1000, 86400000);
+	auto error_format = StringUtil::Lower(
+	    BindOptionValue<string>(context, input, "error_format", "quackapi_error_format", "detail", true));
+	if (error_format != "detail" && error_format != "problem") {
+		throw InvalidInputException("error_format must be 'detail' or 'problem'");
+	}
+	opts.api_info.problem_errors = error_format == "problem";
 }
 
 static void BindAccessLogPrivacy(ClientContext &context, TableFunctionBindInput &input, QuackapiServeOptions &opts) {
@@ -431,6 +437,13 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	if (proxies_entry != input.named_parameters.end()) {
 		bind_data->limits.trusted_proxies = ParseQuackapiTrustedProxies(proxies_entry->second);
 	}
+	auto drain_entry = input.named_parameters.find("drain_timeout_sec");
+	if (drain_entry != input.named_parameters.end()) {
+		if (drain_entry->second.IsNull() || drain_entry->second.GetValue<int32_t>() < 0) {
+			throw InvalidInputException("quackapi_serve: drain_timeout_sec must be >= 0");
+		}
+		bind_data->limits.drain_timeout_sec = drain_entry->second.GetValue<int32_t>();
+	}
 	const std::pair<const char *, string *> admin_options[] = {{"admin_auth", &bind_data->limits.admin.auth},
 	                                                           {"admin_claim", &bind_data->limits.admin.claim}};
 	for (auto &option : admin_options) {
@@ -552,7 +565,20 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		}
 	}
 	opts.compression_min_bytes = bind_data.compression_min_bytes;
-	QuackapiState::Get(*context.db).StartServer(*context.db, bind_data.host, bind_data.port, opts);
+	auto &state = QuackapiState::Get(*context.db);
+	// Before the hooks, whose stop half would otherwise undo what the running server needs.
+	string serving_host;
+	if (state.GetServerHost(bind_data.port, serving_host) && serving_host == bind_data.host) {
+		throw InvalidInputException("quackapi already serving on %s:%d", bind_data.host, bind_data.port);
+	}
+	QuackapiRunStartHooks(context, bind_data.host, bind_data.port);
+	try {
+		state.StartServer(*context.db, bind_data.host, bind_data.port, opts);
+	} catch (...) {
+		// What the start hooks set up is not needed after all.
+		QuackapiRunStopHooks(*context.db, bind_data.host, bind_data.port);
+		throw;
+	}
 	output.SetValue(0, 0, Value(StringUtil::Format("http://%s:%d", bind_data.host, bind_data.port)));
 	output.SetChildCardinality(1);
 	bind_data.started = true;
@@ -611,6 +637,12 @@ static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 		message = StringUtil::Format("Stopped quackapi server on port %d", bind_data.port);
 	} else {
 		message = StringUtil::Format("No quackapi server on port %d", bind_data.port);
+	}
+	// The caller may close the database next, and the stop hooks need it. A request cannot wait for its own server.
+	auto hooks = state.SnapshotHooks();
+	if (!InsideRequest(context) &&
+	    std::any_of(hooks.begin(), hooks.end(), [](const QuackapiHook &hook) { return hook.on_stop; })) {
+		state.WaitForStoppedServers(bind_data.port);
 	}
 	output.SetValue(0, 0, Value(message));
 	output.SetChildCardinality(1);
@@ -1064,6 +1096,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          Value::BIGINT(600000));
 	config.AddExtensionOption("quackapi_max_response_bytes", "Maximum uncompressed response bytes", LogicalType::BIGINT,
 	                          Value::BIGINT(16 * 1024 * 1024));
+	config.AddExtensionOption(
+	    "quackapi_error_format",
+	    "Body of error answers: 'detail' for {\"detail\": ...} as FastAPI writes it, or 'problem' "
+	    "for application/problem+json (RFC 9457). Overridden by error_format named parameter",
+	    LogicalType::VARCHAR, Value("detail"));
+	config.AddExtensionOption("quackapi_cache_max_bytes",
+	                          "Memory for the answers of routes with a CACHE clause; the longest unused go first. "
+	                          "0 turns the cache off",
+	                          LogicalType::BIGINT, Value::BIGINT(QuackapiResponseCache::DEFAULT_MAX_BYTES));
 	config.AddExtensionOption("quackapi_max_request_bytes", "Hard maximum HTTP request body bytes for quackapi_serve",
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_PAYLOAD_MAX_LENGTH));
 	config.AddExtensionOption("quackapi_max_pending_requests", "Maximum open HTTP connections beyond one per worker",
@@ -1089,6 +1130,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "host", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "static_dir", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "cors_origins", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "error_format", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "memory_limit", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "log_level", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "slow_request_ms", LogicalType::BIGINT);
@@ -1105,6 +1147,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "keep_alive_max_count", LogicalType::INTEGER);
 	AddNamedParameter(serve, "keep_alive_timeout_sec", LogicalType::INTEGER);
 	AddNamedParameter(serve, "read_timeout_sec", LogicalType::INTEGER);
+	AddNamedParameter(serve, "drain_timeout_sec", LogicalType::INTEGER);
 	AddNamedParameter(serve, "write_timeout_sec", LogicalType::INTEGER);
 	AddNamedParameter(serve, "compression", LogicalType::ANY);
 	AddNamedParameter(serve, "compression_min_bytes", LogicalType::BIGINT);
@@ -1164,6 +1207,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(request2, "pg_dsn", LogicalType::VARCHAR);
 	AddNamedParameter(request2, "query_timeout_ms", LogicalType::BIGINT);
 	AddNamedParameter(request2, "max_response_bytes", LogicalType::BIGINT);
+	AddNamedParameter(request2, "error_format", LogicalType::VARCHAR);
 	request_set.AddFunction(request2);
 	request_set.AddFunction(
 	    WithPositionalArguments(request2, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}));
@@ -1174,12 +1218,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	loader.RegisterFunction(RoutesFunction());
 	RegisterQuackapiLiveFunctions(loader);
+	RegisterQuackapiCacheFunctions(loader);
 	RegisterQuackapiTelemetryFunctions(loader);
 	RegisterQuackapiMetricsFunctions(loader);
 	RegisterQuackapiDependencyFunctions(loader);
 	RegisterQuackapiRecordingFunctions(loader);
 	RegisterQuackapiReplayFunction(loader);
 	loader.RegisterFunction(GetQuackapiGroupsFunction());
+	loader.RegisterFunction(GetQuackapiStaticsFunction());
+	loader.RegisterFunction(GetQuackapiHooksFunction());
 	// Definitions kept in the database file: quackapi_save / _restore / _saved / _forget.
 	RegisterQuackapiSavedFunctions(loader);
 
@@ -1222,6 +1269,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// GRAPHQL FOR TABLE / GRAPHQL ROUTE — all first-class nouns registered.
 	ExtensionCallbackManager::Get(db).Register(RouteDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(GroupDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(StaticDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(HookDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(AuthDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(LoginDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(TableApiDdlParserExtension());

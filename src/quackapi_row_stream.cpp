@@ -10,6 +10,14 @@ QuackapiRowStream::QuackapiRowStream(shared_ptr<Connection> connection_p, const 
       control(names) {
 }
 
+vector<string> QuackapiRowStream::DataNames() const {
+	vector<string> result;
+	for (auto col : control.DataColumns()) {
+		result.push_back(names[col]);
+	}
+	return result;
+}
+
 bool QuackapiRowStream::Next(string &out) {
 	while (true) {
 		auto chunk = rows.Fetch();
@@ -58,6 +66,40 @@ void QuackapiTextStream::Write(DataChunk &chunk, string &out) {
 	for (idx_t row = 0; row < chunk.size(); row++) {
 		writer.AppendRow(row, out);
 		out += '\n';
+	}
+}
+
+QuackapiJsonStream::QuackapiJsonStream(shared_ptr<Connection> connection, const string &sql,
+                                       identifier_map_t<BoundParameterData> &values)
+    : QuackapiRowStream(std::move(connection), sql, values), mode(ResponseModeFor(DataNames())),
+      writer(mode == ResponseMode::JSON ? QuackapiRowFormat::JSON_OBJECT : QuackapiRowFormat::TEXT, names,
+             rows.GetTypes(), Control().DataColumns()) {
+}
+
+const char *QuackapiJsonStream::ContentType() const {
+	return ResponseModeContentType(mode);
+}
+
+void QuackapiJsonStream::Begin(string &out) {
+	if (mode == ResponseMode::JSON) {
+		out += '[';
+	}
+}
+
+void QuackapiJsonStream::Write(DataChunk &chunk, string &out) {
+	writer.SetChunk(chunk);
+	for (idx_t row = 0; row < chunk.size(); row++) {
+		if (any && mode == ResponseMode::JSON) {
+			out += ',';
+		}
+		any = true;
+		writer.AppendRow(row, out);
+	}
+}
+
+void QuackapiJsonStream::End(string &out) {
+	if (mode == ResponseMode::JSON) {
+		out += ']';
 	}
 }
 

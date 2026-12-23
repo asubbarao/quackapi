@@ -181,6 +181,7 @@ void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vect
 	PublishRoutes();
 	for (const auto &route : new_routes) {
 		ClearRouteRateLimit(route.name);
+		response_cache.Clear(route.name);
 	}
 }
 
@@ -191,6 +192,7 @@ bool QuackapiState::DropRoute(const string &name) {
 	}
 	PublishRoutes();
 	ClearRouteRateLimit(name);
+	response_cache.Clear(name);
 	return true;
 }
 
@@ -244,6 +246,65 @@ shared_ptr<const vector<QuackapiStream>> QuackapiState::LiveStreams() {
 		PublishStreams();
 	}
 	return streams_live;
+}
+
+void QuackapiState::AddStatic(const QuackapiStaticFolder &folder, bool or_replace) {
+	if (!folder.require_scope.empty() && folder.require_auth.empty()) {
+		throw InvalidInputException("Static folder \"%s\": SCOPE needs REQUIRE <auth>", folder.name);
+	}
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	auto folders = *live_statics;
+	PutNamed(folders, folder, or_replace, "Static folder", "STATIC");
+	for (auto &other : folders) {
+		if (other.name != folder.name && other.prefix == folder.prefix) {
+			throw InvalidInputException("Static folder \"%s\" already serves %s", other.name, other.prefix);
+		}
+	}
+	std::sort(folders.begin(), folders.end(), [](const QuackapiStaticFolder &left, const QuackapiStaticFolder &right) {
+		return left.prefix.size() > right.prefix.size();
+	});
+	closed_statics.erase(folder.name);
+	live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(folders));
+}
+
+void QuackapiState::CloseStatic(const string &name) {
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	closed_statics.insert(name);
+}
+
+bool QuackapiState::StaticIsClosed(const string &name) {
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	return closed_statics.count(name) > 0;
+}
+
+bool QuackapiState::DropStatic(const string &name) {
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	auto folders = *live_statics;
+	if (!DropNamed(folders, name)) {
+		return false;
+	}
+	live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(folders));
+	return true;
+}
+
+shared_ptr<const vector<QuackapiStaticFolder>> QuackapiState::LiveStatics() {
+	std::lock_guard<std::mutex> lock(statics_mutex);
+	return live_statics;
+}
+
+void QuackapiState::AddHook(const QuackapiHook &hook, bool or_replace) {
+	std::lock_guard<std::mutex> lock(hooks_mutex);
+	PutNamed(hooks, hook, or_replace, "Hook", "HOOK");
+}
+
+bool QuackapiState::DropHook(const string &name) {
+	std::lock_guard<std::mutex> lock(hooks_mutex);
+	return DropNamed(hooks, name);
+}
+
+vector<QuackapiHook> QuackapiState::SnapshotHooks() {
+	std::lock_guard<std::mutex> lock(hooks_mutex);
+	return hooks;
 }
 
 void QuackapiState::AddGroup(const QuackapiGroup &group, bool or_replace) {
@@ -394,7 +455,18 @@ void QuackapiState::RetireServer(unique_ptr<QuackapiHttpServer> server) {
 	    [](unique_ptr<QuackapiHttpServer> srv, std::shared_ptr<std::promise<void>> completion) {
 		    // A route may stop its own listener before writing its response.
 		    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		    srv->Drain();
+		    const auto host = srv->Host();
+		    const auto port = srv->Port();
+		    auto weak_db = srv->Database();
 		    srv.reset();
+		    // Gone when the whole database is closing, which nothing could still run SQL in.
+		    auto db = weak_db.lock();
+		    if (db) {
+			    QuackapiRunStopHooks(*db, host, port);
+		    }
+		    // Whoever waits for this may close the database next, and expects to hold the last reference.
+		    db.reset();
 		    completion->set_value();
 	    },
 	    std::move(server), std::move(completed))

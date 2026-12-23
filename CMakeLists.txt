@@ -52,6 +52,7 @@ set(EXTENSION_SOURCES
     src/quackapi_login.cpp
     src/quackapi_tenant.cpp
     src/quackapi_clause.cpp
+    src/quackapi_hook.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_limits.cpp
     src/quackapi_live.cpp
@@ -72,12 +73,16 @@ set(EXTENSION_SOURCES
     src/quackapi_recording.cpp
     src/quackapi_replay.cpp
     src/quackapi_policy.cpp
+    src/quackapi_problem.cpp
     src/quackapi_postgres_call.cpp
+    src/quackapi_paginate.cpp
+    src/quackapi_static.cpp
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp
     src/quackapi_body_error.cpp
     src/quackapi_write_conflict.cpp
+    src/quackapi_response_cache.cpp
     src/quackapi_row_stream.cpp
     src/quackapi_row_writer.cpp
     src/quackapi_arrow.cpp

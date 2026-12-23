@@ -46,6 +46,7 @@ public:
 	}
 
 protected:
+	vector<string> DataNames() const;
 	//! What goes before the first row.
 	virtual void Begin(string &out) {
 	}
@@ -82,6 +83,24 @@ protected:
 private:
 	QuackapiRowFormat format;
 	QuackapiRowWriter writer;
+};
+
+//! One JSON array of objects, or the page itself for a handler whose one column is named html or text.
+class QuackapiJsonStream : public QuackapiRowStream {
+public:
+	QuackapiJsonStream(shared_ptr<Connection> connection, const string &sql,
+	                   identifier_map_t<BoundParameterData> &values);
+	const char *ContentType() const override;
+
+protected:
+	void Begin(string &out) override;
+	void Write(DataChunk &chunk, string &out) override;
+	void End(string &out) override;
+
+private:
+	ResponseMode mode;
+	QuackapiRowWriter writer;
+	bool any = false;
 };
 
 //! An Arrow IPC stream, one record batch per piece.
