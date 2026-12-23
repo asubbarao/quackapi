@@ -8,6 +8,7 @@
 #include "duckdb/parser/parser.hpp"
 
 #include <cstdio>
+#include "utf8proc_wrapper.hpp"
 
 namespace duckdb {
 
@@ -262,6 +263,17 @@ ParserExtensionParseResult QuackapiParseTokens(ParserExtensionInfo *info, const 
 		break;
 	}
 	return result;
+}
+
+bool QuackapiIsValidUtf8(const string &text) {
+	return Utf8Proc::IsValid(text.data(), text.size());
+}
+
+string QuackapiValidUtf8(string text) {
+	if (!QuackapiIsValidUtf8(text)) {
+		Utf8Proc::MakeValid(&text[0], text.size());
+	}
+	return text;
 }
 
 string QuackapiJsonEscape(const string &input) {

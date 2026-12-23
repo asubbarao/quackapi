@@ -402,7 +402,8 @@ string PairsToJsonObject(const PairRange &pairs) {
 			json += ",";
 		}
 		first = false;
-		json += "\"" + QuackapiJsonEscape(pair.first) + "\":\"" + QuackapiJsonEscape(pair.second) + "\"";
+		json += "\"" + QuackapiJsonEscape(QuackapiValidUtf8(pair.first)) + "\":\"" +
+		        QuackapiJsonEscape(QuackapiValidUtf8(pair.second)) + "\"";
 	}
 	return json + "}";
 }
@@ -946,12 +947,12 @@ const QuackapiParamSpec *FindParamSpec(const vector<QuackapiParamSpec> &specs, c
 	return nullptr;
 }
 
-//! True for text with the shape of one number: an optional sign, then digits, letters (hex, exponent),
+//! True for text with the shape of one number: an optional minus, then digits, letters (hex, exponent),
 //! '_' and '.', with a sign only after an exponent. Client text must pass this before it reaches the SQL
 //! parser, whose time grows with the square of nested parentheses and which no query deadline interrupts.
 bool LooksLikeNumericLiteral(string raw) {
 	StringUtil::Trim(raw);
-	idx_t i = !raw.empty() && (raw[0] == '-' || raw[0] == '+') ? 1 : 0;
+	idx_t i = !raw.empty() && raw[0] == '-' ? 1 : 0;
 	if (i >= raw.size() || !(StringUtil::CharacterIsDigit(raw[i]) || raw[i] == '.')) {
 		return false;
 	}
@@ -2974,14 +2975,17 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		}
 		auto &state = QuackapiState::Get(*db);
 		vector<std::pair<string, string>> captures;
-		for (const auto &route : *state.LiveRoutes()) {
+		// Held in a local: a range-for over a dereferenced temporary frees the snapshot before the first iteration.
+		const auto live_routes = state.LiveRoutes();
+		for (const auto &route : *live_routes) {
 			if ((route.method == req.method || (req.method == "HEAD" && route.method == "GET")) &&
 			    MatchPattern(route.pattern, req.path, captures)) {
 				HandleRequest(req, res);
 				return Response::Handled;
 			}
 		}
-		for (const auto &stream : *state.LiveStreams()) {
+		const auto live_streams = state.LiveStreams();
+		for (const auto &stream : *live_streams) {
 			if (stream.transport != QuackapiStreamTransport::WS &&
 			    (stream.method == req.method || (req.method == "HEAD" && stream.method == "GET")) &&
 			    MatchPattern(stream.pattern, req.path, captures)) {
@@ -3264,7 +3268,7 @@ static unordered_map<string, string> RedactedHeaders(const quackapi_httplib::Req
 			}
 		}
 		if (is_allowed && result.find(name) == result.end()) {
-			result.emplace(name, IsDeniedHeaderName(name) ? "[REDACTED]" : header.second);
+			result.emplace(name, IsDeniedHeaderName(name) ? "[REDACTED]" : QuackapiValidUtf8(header.second));
 		}
 	}
 	return result;
@@ -3327,7 +3331,7 @@ static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &
 	entry.request_id = request_id;
 	entry.received_at_micros = received_at_micros;
 	entry.method = req.method;
-	entry.path = req.path;
+	entry.path = QuackapiValidUtf8(req.path);
 	entry.route_name = route_name;
 	entry.route_path = route_path;
 	entry.status = res.status;
@@ -3338,7 +3342,7 @@ static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &
 	entry.bytes_in = static_cast<int64_t>(req.body.size());
 	entry.bytes_out = ResponseBytes(res);
 	entry.client_ip = req.remote_addr;
-	entry.user_agent = req.get_header_value("User-Agent").substr(0, 256);
+	entry.user_agent = QuackapiValidUtf8(req.get_header_value("User-Agent").substr(0, 256));
 	entry.http_version = req.version;
 	if (res.status >= 400) {
 		entry.error_type = ErrorTypeForStatus(res.status);
@@ -3356,7 +3360,7 @@ static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &
 	}
 	entry.query_logged = options.log_query;
 	if (entry.query_logged) {
-		entry.query = RedactRawQuery(req.target);
+		entry.query = QuackapiValidUtf8(RedactRawQuery(req.target));
 	}
 	return entry;
 }
@@ -3669,7 +3673,8 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 
 	vector<std::pair<string, string>> path_params;
 	bool matched = false;
-	for (auto &stream : *QuackapiState::Get(*db).LiveStreams()) {
+	const auto live_streams = QuackapiState::Get(*db).LiveStreams();
+	for (auto &stream : *live_streams) {
 		if (stream.transport == QuackapiStreamTransport::WS && MatchPattern(stream.pattern, req.path, path_params)) {
 			pending->stream = stream;
 			matched = true;
@@ -4676,8 +4681,15 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	}
 
 	const auto body_media = ContentTypeMedia(headers);
-	if ((body_media.empty() || IsJsonMediaType(body_media)) &&
-	    QuackapiJsonNestingExceeds(req.body, QUACKAPI_MAX_JSON_NESTING)) {
+	const bool json_body = !match.route.body_blob &&
+	                       (IsJsonMediaType(body_media) ||
+	                        (body_media.empty() && !req.body.empty() && (req.body[0] == '{' || req.body[0] == '[')));
+	if (json_body && !QuackapiIsValidUtf8(req.body)) {
+		SetJson(res, 422, ValidationErrorJsonBody("JSON must be UTF-8 text", "json_invalid"));
+		finish();
+		return;
+	}
+	if (json_body && QuackapiJsonNestingExceeds(req.body, QUACKAPI_MAX_JSON_NESTING)) {
 		SetJson(res, 422,
 		        ValidationErrorJsonBody("JSON is nested more than " + std::to_string(QUACKAPI_MAX_JSON_NESTING) +
 		                                    " levels deep",
@@ -4709,11 +4721,11 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		    !middleware_registry.Snapshot(QuackapiMiddlewarePhase::AFTER, match.route.group_name).empty()) {
 			auto context = std::make_shared<QuackapiMiddlewareContext>();
 			context->method = req.method;
-			context->path = req.path;
+			context->path = QuackapiValidUtf8(req.path);
 			context->route_name = match.route.name;
 			context->group_name = match.route.group_name;
 			context->request_id = request_id;
-			context->request_body = req.body;
+			context->request_body = match.route.body_blob ? req.body : QuackapiValidUtf8(req.body);
 			context->body_blob = match.route.body_blob;
 			context->client_ip = req.remote_addr;
 			auto subject = auth_result.claims.find("sub");

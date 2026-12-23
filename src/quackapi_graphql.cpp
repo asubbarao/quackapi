@@ -1047,6 +1047,10 @@ bool GraphqlExtractQuery(DatabaseInstance &db, const string &raw_body, string &q
 		error_json = GraphqlError("request body is empty; expected JSON {\"query\":\"...\"}");
 		return false;
 	}
+	if (!QuackapiIsValidUtf8(raw_body)) {
+		error_json = GraphqlError("invalid JSON body");
+		return false;
+	}
 	Connection con(db);
 	auto res = con.Query("SELECT CASE"
 	                     "  WHEN TRY_CAST(? AS JSON) IS NULL THEN NULL"

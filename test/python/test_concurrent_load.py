@@ -23,7 +23,7 @@ RESTARTS = 3
 # Run in turn on the server's own connection while the clients are busy.
 ADMIN_SQL = """
 CREATE OR REPLACE ROUTE changing GET '/changing' AS SELECT 1 AS n;
-SELECT count(*) FROM quackapi_requests();
+SELECT * FROM quackapi_requests();
 CREATE OR REPLACE TABLE items AS SELECT i AS id, 'item ' || i AS name FROM range(20) t(i);
 SELECT count(*) FROM quackapi_routes();
 CREATE OR REPLACE ROUTE changing GET '/changing' AS SELECT 'text' AS n, 2 AS m;

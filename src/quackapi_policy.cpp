@@ -1238,8 +1238,11 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 		}
 		Identifier alias = ref->alias.empty() ? base.Table() : ref->alias;
 		auto replacement = make_uniq<SubqueryRef>(std::move(secure_query), alias);
-		ref->CopyProperties(*replacement);
-		replacement->alias = alias;
+		// Not CopyProperties: DuckDB only allows it between references of the same type.
+		replacement->query_location = ref->query_location;
+		replacement->sample = ref->sample ? ref->sample->Copy() : nullptr;
+		replacement->external_dependency = ref->external_dependency;
+		replacement->column_name_alias = base.column_name_alias;
 		ref = std::move(replacement);
 		return true;
 	}

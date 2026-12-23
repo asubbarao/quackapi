@@ -22,6 +22,11 @@ string QuackapiTrim(const string &input);
 //! JSON string escape including control bytes as \u00XX (auth + OpenAPI + responses).
 string QuackapiJsonEscape(const string &input);
 
+//! Client bytes as text a Value can hold: each byte that is not part of valid UTF-8 becomes '?'. For copies
+//! that describe a request (access log, middleware); a value a handler asked for is rejected instead.
+string QuackapiValidUtf8(string text);
+bool QuackapiIsValidUtf8(const string &text);
+
 //! An exec route's handler is exactly one named parameter (`AS $sql`). The
 //! request binds that parameter and quackapi executes its text as SQL on the
 //! request connection instead of preparing the handler. Returns the parameter

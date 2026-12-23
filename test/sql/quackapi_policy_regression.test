@@ -106,3 +106,12 @@ query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/regression-cte-self-auth', headers := MAP {'X-API-Key': 'regression-secret'});
 ----
 200	[{"id":1}]
+
+# Column names given in the handler's FROM survive the rewrite.
+statement ok
+CREATE ROUTE regression_column_names GET '/regression-column-names' REQUIRE regression_key AS SELECT x, z FROM regression_rows AS r(x, y, z) ORDER BY x;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-column-names', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"x":1,"z":1}]

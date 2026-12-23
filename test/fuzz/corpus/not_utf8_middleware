@@ -1,0 +1,8 @@
+POST /mw/echo?q=1&%FF=%FE HTTP/1.1
+Host: x
+traceparent: 00-ÿ
+User-Agent: Ã
+Content-Type: application/json
+Content-Length: 7
+
+{"q":2}

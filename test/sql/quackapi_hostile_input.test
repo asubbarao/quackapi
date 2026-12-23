@@ -65,19 +65,19 @@ SELECT status FROM quackapi_request('GET', '/hostile/bound?v=' || repeat('(', 10
 ----
 422
 
-foreach v 11 %2B11 11.5 1.1e1 1.1E%2B1 1_000
+foreach v 11 11.5 1.1e1 1.1E%2B1 1_000
 
 query I
-SELECT status FROM quackapi_request('GET', '/hostile/bound?v=${v}');
+SELECT status FROM quackapi_request('GET', '/hostile/bound?v={v}');
 ----
 200
 
 endloop
 
-foreach v -11 9 .5 1-1 (11) - 1e 1.1.1
+foreach v %2B11 -11 9 .5 1-1 (11) - 1e 1.1.1
 
 query I
-SELECT status FROM quackapi_request('GET', '/hostile/bound?v=${v}');
+SELECT status FROM quackapi_request('GET', '/hostile/bound?v={v}');
 ----
 422
 
@@ -104,3 +104,19 @@ query II
 SELECT status, headers['Location'] FROM quackapi_request('GET', '/a/b/?r=x%20y');
 ----
 307	/a/b?r=x+y
+
+# ---------------------------------------------------------------------------
+# Bytes that are not UTF-8 are the client's mistake (4xx), and they never stop
+# middleware or the request log.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE hostile_list POST '/hostile/list' BODY TYPE '["INTEGER"]' AS SELECT array_length($body) AS n;
+
+statement ok
+CREATE MIDDLEWARE hostile_seen BEFORE AS
+  SELECT true AS allow WHERE $path IS NOT NULL AND $headers_json IS NOT NULL AND $query_json IS NOT NULL;
+
+query I
+SELECT status FROM quackapi_request('GET', '/hostile/bound?v=11&other=%FF');
+----
+200

@@ -28,6 +28,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 
 extern "C" size_t LLVMFuzzerMutate(uint8_t *data, size_t size, size_t max_size);
 
@@ -80,12 +81,15 @@ int FreePort() {
 }
 
 void StopServer() {
-	{
-		duckdb::Connection con(*database);
-		Run(con, "SELECT * FROM quackapi_stop(wait := true)");
-	}
-	delete database;
-	database = nullptr;
+	// This runs from exit(), when the main thread's thread-locals are gone, and DuckDB keeps settings in one.
+	std::thread([] {
+		{
+			duckdb::Connection con(*database);
+			Run(con, "SELECT * FROM quackapi_stop(wait := true)");
+		}
+		delete database;
+		database = nullptr;
+	}).join();
 }
 
 //! Send all of `request`, say there is no more, and read until the server closes.

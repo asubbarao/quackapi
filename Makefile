@@ -61,8 +61,9 @@ query_metrics_release:
 .PHONY: query_metrics_release
 
 # Sanitizer builds and fuzzing (test/fuzz/README.md). They need clang. Assertions are on in
-# both, and only the programs the tests run are built.
-SANITIZER_FLAGS = $(GENERATOR) $(BUILD_FLAGS) -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFORCE_ASSERT=1 \
+# both, and only the programs the tests run are built. jemalloc is off: the sanitizers cannot see
+# into it, so DuckDB's own buffers would go unchecked and live ones would be reported as leaks.
+SANITIZER_FLAGS = $(GENERATOR) $(BUILD_FLAGS) -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFORCE_ASSERT=1 -DENABLE_JEMALLOC=OFF \
 	-DCMAKE_C_COMPILER=$(or $(CLANG),clang) -DCMAKE_CXX_COMPILER=$(or $(CLANGXX),clang++) \
 	-DCMAKE_C_FLAGS_RELWITHDEBINFO="-O1 -g1" -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O1 -g1"
 
