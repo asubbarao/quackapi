@@ -1,0 +1,4 @@
+{# Says that a call is about to start, so that a run can be watched while it runs. Row: a row of planned_calls. #}
+INSERT OR REPLACE INTO call_starts BY NAME
+SELECT '{{ run_id }}' AS run_id, '{{ backend }}' AS backend, '{{ test }}' AS test, {{ connections }} AS connections, '{{ server }}' AS server,
+       {{ repeat_no }} AS repeat_no, current_timestamp AS started_at, {{ port }} AS port, {{ seconds }} AS seconds

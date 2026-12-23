@@ -143,7 +143,7 @@ Linux, DuckDB 2.0 with quackapi, tera, shellfs and postgres, [`oha`](https://git
 
 ```bash
 uv venv venv
-uv pip install --python venv/bin/python fastapi==0.168.4 'uvicorn[standard]==0.58.0' pydantic==2.14.4 \
+uv pip install --python venv/bin/python fastapi==0.168.4 'uvicorn[standard]==0.58.0' pydantic==2.14.4 python-multipart==0.0.37 \
   asyncpg==0.32.0 'psycopg[binary]==3.3.10' psycopg_pool duckdb==2.0.0
 "$RUNNER_BIN" "$BENCH_DB" -f seed.sql
 ```

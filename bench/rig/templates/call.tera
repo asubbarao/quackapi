@@ -1,5 +1,5 @@
 {# One call to one server, logged as one row of `calls`. It is the same text for every server; only the holes differ.
-   The shell part warms the server up, loads it with the CPU counters read before and after, and asks for one sample answer.
+   The shell part starts the other clients if the test has any, warms the server up, loads it with the CPU counters read before and after, and asks for one sample answer.
    Row: a row of planned_calls. #}
 INSERT OR REPLACE INTO calls BY NAME
 SELECT '{{ run_id }}' AS run_id, '{{ backend }}' AS backend, '{{ test }}' AS test, {{ connections }} AS connections, '{{ server }}' AS server,
@@ -10,10 +10,13 @@ FROM read_json($src$
     machine() { grep -E '^cpu[0-9]' /proc/stat; }
     now() { date -u +%FT%T.%3NZ; }
     started=$(now)
+    {{ before_load }}
+    {{ beside_command }} > /dev/null 2>&1 & beside=$!
     {{ load }} -z 2s {{ request }} > /dev/null
     load_started=$(now); server_before=$(server); machine_before=$(machine)
     load=$({{ load }} -z {{ seconds }}s {{ request }})
     machine_after=$(machine); server_after=$(server)
+    kill $beside 2> /dev/null
     {{ sample_command }} | jq -Rsc --arg started_at "$started" --arg load_started_at "$load_started" --arg finished_at "$(now)" --arg load_json "${load:-null}" \
         --arg server_before "$server_before" --arg server_after "$server_after" --arg machine_before "$machine_before" --arg machine_after "$machine_after" \
         --arg server_output "$(tail -c 500 {{ state_path }}.log)" '$ARGS.named + {answer: .}'

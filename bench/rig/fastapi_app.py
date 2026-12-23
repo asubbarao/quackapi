@@ -13,9 +13,11 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 import anyio.to_thread
-from fastapi import Depends, FastAPI, HTTPException, Query, status
-from fastapi.responses import PlainTextResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, UploadFile, status
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 BACKEND = os.environ["BACKEND"]
@@ -73,6 +75,24 @@ class WriteOut(BaseModel):
 
 class Secure(BaseModel):
     ok: bool
+
+
+class NoteIn(BaseModel):
+    note: str
+
+
+class NoteOut(BaseModel):
+    characters: int
+
+
+class UploadOut(BaseModel):
+    filename: str
+    bytes: int
+
+
+class Event(BaseModel):
+    id: int
+    message: str
 
 
 # One statement per route; $n placeholders work in DuckDB and asyncpg, psycopg gets %s.
@@ -159,6 +179,25 @@ async def secure() -> Secure:
     return Secure(ok=True)
 
 
+@app.post("/notes", status_code=201)
+async def create_note(note: NoteIn) -> NoteOut:
+    return NoteOut(characters=len(note.note))
+
+
+@app.post("/upload", status_code=201)
+async def upload(file: UploadFile) -> UploadOut:
+    return UploadOut(filename=file.filename, bytes=len(await file.read()))
+
+
+@app.get("/events")
+async def events() -> StreamingResponse:
+    async def rows():
+        for i in range(100):
+            yield f"id: {i}\ndata: {Event(id=i, message='tick').model_dump_json()}\n\n"
+
+    return StreamingResponse(rows(), media_type="text/event-stream")
+
+
 if BACKEND == "async":
 
     @app.get("/world/{id}")
@@ -202,3 +241,11 @@ else:
     @app.post("/writes", status_code=201)
     def write(body: WriteIn) -> WriteOut:
         return WriteOut(**fetch("write", body.id, body.note)[0])
+
+
+# The same list with compression, in an app of its own so the other routes do not pay for the middleware.
+compressed = FastAPI()
+compressed.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
+compressed.get("/orders")(orders)
+app.mount("/gzip", compressed)
+app.mount("/static", StaticFiles(directory=os.environ["STATIC_DIR"]))
