@@ -1,0 +1,27 @@
+{# One call to one server, saved as one Parquet row. It is the same text for every server; only the holes differ.
+   The shell part warms the server up, reads its CPU time, loads it, reads its CPU time again and asks for one sample answer.
+   Row: run_id, backend, test, connections, server, repeat_no, load, sample, state_path, expected, results. #}
+COPY (
+    SELECT started_at, "load".statusCodeDistribution['{{ expected }}'] AS requests,
+           requests / "load".summary.total AS rps,               -- correct answers only; oha's own figure also counts failures
+           "load".latencyPercentiles['p50'] * 1000 AS p50_ms, "load".latencyPercentiles['p99'] * 1000 AS p99_ms,
+           "load".summary.slowest * 1000 AS max_ms,
+           list_transform([cpu_before, cpu_after], lambda s: list_transform(string_split(s, ') ')[2:], lambda p: string_split(p, ' '))) AS stat,
+           list_transform(stat, lambda s: list_sum(list_transform(s, lambda f: f[12]::BIGINT + f[13]::BIGINT)) / 100) AS cpu_s,
+           (cpu_s[2] - cpu_s[1]) * 1e6 / requests AS cpu_us_per_request, (cpu_s[2] - cpu_s[1]) / "load".summary.total AS cores_used,
+           list_sum(list_transform(stat[2], lambda f: f[22]::BIGINT)) * 4096 / 1e6 AS memory_mb,
+           "load".statusCodeDistribution AS statuses, "load".errorDistribution AS errors,
+           answer, version, '{{ expected }}' AS expected, finished_at,
+           '{{ run_id }}' AS run_id, '{{ backend }}' AS backend, '{{ test }}' AS test, '{{ connections }}' AS connections,
+           '{{ server }}' AS server, '{{ repeat_no }}' AS repeat_no
+    FROM read_json($src$
+        cpu() { pgrep -s "$(cat {{ state_path }}.pid)" | xargs -I{} cat /proc/{}/stat; }
+        started=$(date -u +%FT%T.%3NZ)
+        {{ load }} -z 2s {{ request }} > /dev/null
+        before=$(cpu); load=$({{ load }} -z {{ seconds }}s {{ request }}); after=$(cpu)
+        {{ sample }} | jq -Rsc --argjson load "${load:-null}" --arg cpu_before "$before" --arg cpu_after "$after" \
+            --arg started_at "$started" --arg finished_at "$(date -u +%FT%T.%3NZ)" --arg version "$(cat {{ state_path }}.version)" \
+            '$ARGS.named + {answer: .}'
+    |$src$, columns := {started_at: 'TIMESTAMPTZ', finished_at: 'TIMESTAMPTZ', cpu_before: 'VARCHAR', cpu_after: 'VARCHAR', answer: 'VARCHAR', version: 'VARCHAR',
+        "load": 'STRUCT(summary STRUCT(total DOUBLE, slowest DOUBLE), "latencyPercentiles" MAP(VARCHAR, DOUBLE), "statusCodeDistribution" MAP(VARCHAR, BIGINT), "errorDistribution" MAP(VARCHAR, BIGINT))'})
+) TO '{{ results }}' (FORMAT parquet, PARTITION_BY (run_id, backend, test, connections, server, repeat_no), OVERWRITE_OR_IGNORE)

@@ -1,0 +1,204 @@
+"""FastAPI half of the comparison. The routes match quackapi_routes.sql one for one.
+
+Written the way the FastAPI docs recommend: typed Pydantic models, no custom response class.
+BACKEND picks the data path, so both ends of a track read the same store:
+  duckdb  sync handlers, one DuckDB cursor per thread over the same read-only file quackapi reads
+  sync    sync handlers, psycopg3 pool on Postgres
+  async   async handlers, asyncpg pool on Postgres
+"""
+
+import os
+import threading
+from contextlib import asynccontextmanager
+from typing import Annotated
+
+import anyio.to_thread
+from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi.responses import PlainTextResponse
+from fastapi.security import APIKeyHeader
+from pydantic import BaseModel, Field
+
+BACKEND = os.environ["BACKEND"]
+DSN = os.environ.get("PG_DSN", "")
+DUCKDB_FILE = os.environ.get("BENCH_DB", "")
+THREADS = int(os.environ["THREADS"])
+POOL = int(os.environ["POOL"])
+
+
+class Message(BaseModel):
+    message: str
+
+
+class World(BaseModel):
+    id: int
+    randomnumber: int
+
+
+class Order(BaseModel):
+    id: int
+    region: str
+    customer: str
+    amount: float
+    quantity: int
+    note: str
+
+
+class RegionStats(BaseModel):
+    region: str
+    orders: int
+    quantity: int
+    largest: float
+
+
+class ItemIn(BaseModel):
+    name: str = Field(min_length=1, max_length=32)
+    price: float = Field(ge=0, le=10000)
+    quantity: int = Field(ge=1, le=1000)
+
+
+class ItemOut(BaseModel):
+    name: str
+    price: float
+    quantity: int
+
+
+class WriteIn(BaseModel):
+    id: int
+    note: str = Field(min_length=1, max_length=64)
+
+
+class WriteOut(BaseModel):
+    id: int
+
+
+class Secure(BaseModel):
+    ok: bool
+
+
+# One statement per route; $n placeholders work in DuckDB and asyncpg, psycopg gets %s.
+SQL = {
+    "world": "SELECT id, randomnumber FROM world WHERE id = $1",
+    "orders": "SELECT id, region, customer, amount, quantity, note FROM orders WHERE id >= $1 ORDER BY id LIMIT $2",
+    "stats": "SELECT region, count(*) AS orders, sum(quantity)::BIGINT AS quantity, max(amount) AS largest "
+    "FROM orders WHERE quantity >= $1 GROUP BY region ORDER BY region",
+    "write": "INSERT INTO writes (id, note) VALUES ($1, $2) RETURNING id",
+}
+PSYCOPG_SQL = {name: sql.replace("$1", "%s").replace("$2", "%s") for name, sql in SQL.items()}
+
+pool = None
+duck = None
+local = threading.local()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global pool, duck
+    anyio.to_thread.current_default_thread_limiter().total_tokens = THREADS
+    if BACKEND == "async":
+        import asyncpg
+
+        pool = await asyncpg.create_pool(DSN, min_size=POOL, max_size=POOL)
+        yield
+        await pool.close()
+    elif BACKEND == "sync":
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+
+        with ConnectionPool(
+            DSN, min_size=POOL, max_size=POOL, kwargs={"row_factory": dict_row, "autocommit": True}
+        ) as pool:
+            yield
+    else:
+        import duckdb
+
+        duck = duckdb.connect(DUCKDB_FILE, read_only=True, config={"threads": os.environ["DUCKDB_THREADS"]})
+        yield
+        duck.close()
+
+
+app = FastAPI(lifespan=lifespan)
+api_key = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def require_key(key: Annotated[str | None, Depends(api_key)]) -> None:
+    if key is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
+    if key != "bench-secret":
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid authentication credentials")
+
+
+def fetch(name: str, *args):
+    if BACKEND == "sync":
+        with pool.connection() as con:
+            return con.execute(PSYCOPG_SQL[name], args, prepare=True).fetchall()
+    cursor = getattr(local, "cursor", None)
+    if cursor is None:
+        cursor = local.cursor = duck.cursor()
+    result = cursor.execute(SQL[name], args)
+    columns = [column[0] for column in result.description]
+    return [dict(zip(columns, row)) for row in result.fetchall()]
+
+
+@app.get("/plaintext", response_class=PlainTextResponse)
+async def plaintext() -> str:
+    return "Hello, World!"
+
+
+@app.get("/json")
+async def json_message() -> Message:
+    return Message(message="Hello, World!")
+
+
+@app.post("/items", status_code=201)
+async def create_item(item: ItemIn) -> ItemOut:
+    return ItemOut(name=item.name, price=item.price, quantity=item.quantity)
+
+
+@app.get("/secure", dependencies=[Depends(require_key)])
+async def secure() -> Secure:
+    return Secure(ok=True)
+
+
+if BACKEND == "async":
+
+    @app.get("/world/{id}")
+    async def world(id: int) -> World:
+        row = await pool.fetchrow(SQL["world"], id)
+        if row is None:
+            raise HTTPException(404, "Not Found")
+        return World(**row)
+
+    @app.get("/orders")
+    async def orders(
+        after: Annotated[int, Query(ge=0)], n: Annotated[int, Query(ge=1, le=5000)] = 20
+    ) -> list[Order]:
+        return [Order(**row) for row in await pool.fetch(SQL["orders"], after, n)]
+
+    @app.get("/stats")
+    async def stats(min_quantity: Annotated[int, Query(ge=0)] = 0) -> list[RegionStats]:
+        return [RegionStats(**row) for row in await pool.fetch(SQL["stats"], min_quantity)]
+
+    @app.post("/writes", status_code=201)
+    async def write(body: WriteIn) -> WriteOut:
+        return WriteOut(**await pool.fetchrow(SQL["write"], body.id, body.note))
+
+else:
+
+    @app.get("/world/{id}")
+    def world(id: int) -> World:
+        rows = fetch("world", id)
+        if not rows:
+            raise HTTPException(404, "Not Found")
+        return World(**rows[0])
+
+    @app.get("/orders")
+    def orders(after: Annotated[int, Query(ge=0)], n: Annotated[int, Query(ge=1, le=5000)] = 20) -> list[Order]:
+        return [Order(**row) for row in fetch("orders", after, n)]
+
+    @app.get("/stats")
+    def stats(min_quantity: Annotated[int, Query(ge=0)] = 0) -> list[RegionStats]:
+        return [RegionStats(**row) for row in fetch("stats", min_quantity)]
+
+    @app.post("/writes", status_code=201)
+    def write(body: WriteIn) -> WriteOut:
+        return WriteOut(**fetch("write", body.id, body.note)[0])
