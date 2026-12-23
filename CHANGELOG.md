@@ -8,14 +8,14 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
-- **Monitoring** ([guide](docs/guide/monitoring.md), [#NEW]):
+- **Monitoring** ([guide](docs/guide/monitoring.md), [#107]):
   - `quackapi_requests()` splits each request's time into nine stages, and `after :=` returns only newer requests.
   - `quackapi_routes()` says how each handler runs and what keeps it from a faster path.
   - `quackapi_metrics_text()` for a Prometheus `/metrics` route, and `quackapi_metrics()` as rows.
   - `otlp_endpoint` on `quackapi_serve` sends OpenTelemetry traces, and joins the caller's trace. `quackapi_spans()`
     shows them without a collector.
 - An event stream with an interval binds `$last_id` to the last event it sent, so it can send each row once
-  ([#NEW]).
+  ([#107]).
 - [`CREATE API FOR TABLE … WRITABLE`](docs/guide/table-api.md) also makes create, replace, update and delete routes.
   Every list route made from a table filters by any column, sorts, and pages by key. The statement takes `REQUIRE`
   and `GROUP`, and `DROP API FOR TABLE` removes its routes ([#98]).
@@ -187,6 +187,7 @@ DuckDB 1.5.4.
 [#92]: https://github.com/asubbarao/quackapi/pull/92
 [#100]: https://github.com/asubbarao/quackapi/pull/100
 [#99]: https://github.com/asubbarao/quackapi/pull/99
+[#107]: https://github.com/asubbarao/quackapi/pull/107
 [#98]: https://github.com/asubbarao/quackapi/pull/98
 [#94]: https://github.com/asubbarao/quackapi/pull/94
 [#93]: https://github.com/asubbarao/quackapi/pull/93
