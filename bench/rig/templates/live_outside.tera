@@ -1,0 +1,4 @@
+{# One reading of the kernel: the time, every server's session, every process and every connection to
+   a server (the rig's ports are 8100 to 8999). Kept as text, because turning it into rows costs more than taking it (live_fold.tera). One shell, for the same reason. Row: a row of settings. #}
+INSERT INTO live_raw BY NAME
+SELECT content FROM read_text($src$date +%s.%N; grep -H . {{ rig_dir }}/*.pid 2> /dev/null; ss -HtinO state established '( sport ge :8100 and sport le :8999 )'; cat /proc/[0-9]*/stat 2> /dev/null; true |$src$)
