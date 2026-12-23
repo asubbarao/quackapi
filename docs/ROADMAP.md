@@ -35,7 +35,7 @@ Sizes are estimates of one agent's time: S is under 2 hours, M is 2 to 6, L is m
 | Wave | When | Items | In parallel? |
 |------|------|-------|--------------|
 | 0 | Running now | S1, S2, S4, T1, T5, I1 to I3, D1 to D3, E1, P1, B1, R0 | Yes |
-| 1 | Now | F1, F2, F3, F4, F5 | Yes. None of them edits `HandleRequest`. F1, F2 and F4 add `CREATE` clauses in the files R0 rewrites, so whichever merges second resolves the conflict; they get easier after R0. |
+| 1 | Now | F1, F2, F3, F4, F5, F17 | Yes. None of them edits `HandleRequest`. F1, F2 and F4 add `CREATE` clauses in the files R0 rewrites, so whichever merges second resolves the conflict; they get easier after R0. |
 | 2 | When 87 and 92 are on main | R1 | No. It is the only change allowed in `src/quackapi_server.cpp` while it runs. |
 | 3 | When R1 is on main | F6, F7, F8, F9, F10, F11, F12, R2, R3, I4, I5 | Yes. After R1 each lands in its own stage. |
 | 4 | When their dependencies are on main | F13, F14, F15, F16 | Yes |
@@ -69,10 +69,11 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 
 | ID | Item | Value | Size | Touches |
 |----|------|-------|------|---------|
-| F1 | JWT with RS256 and ES256, keys from a JWKS URL. Also a SQL function that signs a token with a scheme's own secret (a login route needs it), and reading the token from a cookie with an `Origin` check on writes (browser sessions, and sign-in for EventSource and WebSocket clients) | Today only HS256 works, so tokens from Auth0, Okta, Google or Cognito cannot be verified. This blocks most real deployments. | M | `src/quackapi_auth.cpp`; mbedtls is already linked |
+| F1 | JWT with RS256 and ES256, keys from a JWKS URL. Also a SQL function that signs a token with a scheme's own secret (a login route needs it), and reading the token from a cookie with an `Origin` check on writes (browser sessions, and sign-in for EventSource and WebSocket clients) | Today only HS256 works, so tokens from Auth0, Okta, Google or Cognito cannot be verified. This blocks most real deployments. In progress, PR 96. | M | `src/quackapi_auth.cpp`; mbedtls is already linked |
 | F2 | `CREATE API FOR TABLE` with full CRUD | Today it makes GET list and GET by key. Add POST, PUT, PATCH, DELETE, filters, sort and keyset paging, all in OpenAPI. One statement for a whole API is the clearest thing FastAPI cannot do. | M | `src/quackapi_table_api.cpp` |
 | F3 | Routes survive a restart | Routes, auth schemes, groups and streams live in memory; the README says "Re-run DDL after reopen". Save them in the database file and restore them with `quackapi_serve(restore := true)` or `quackapi_restore()`. Not on `LOAD`: a database file can come from someone else, and its saved routes are SQL that would run on request. In progress, PR 94. | M | registry and DDL files |
-| F4 | Auth and middleware on streams and WebSockets | A stream has no `REQUIRE` today, so it is open to anyone who can reach the port. | S to M | `src/quackapi_stream.cpp`, `HandleWebSocket` |
+| F4 | Auth and middleware on streams and WebSockets | A stream has no `REQUIRE` today, so it is open to anyone who can reach the port. In progress, PR 96. | S to M | `src/quackapi_stream.cpp`, `HandleWebSocket` |
+| F17 | Write routes in a database that has a row policy | Reported while testing PR 96: once any row policy exists, every handler and middleware that is not a single `SELECT` is refused, even on tables with no policy. So one policy stops all write routes. Done when the refusal applies only to statements that touch a table with a policy, with a test. | M | `src/quackapi_policy.cpp` |
 | F5 | Docker image and one-command start | `docker run … app.sql` is how most people will try it. Built and published by CI on tags. | S | packaging only |
 
 ### Wave 3: after the split (R1)
