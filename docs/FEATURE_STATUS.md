@@ -18,7 +18,8 @@ Each row names the test that proves it. Test names without a folder are in `test
 | One object instead of a list, and a status for "no rows" | [Response formats](guide/response-formats.md) | `quackapi_envelope.test` |
 | Any DuckDB type as a parameter, patterns, repeated values, the rest of a path | [Routes](guide/routes-and-params.md) | `quackapi_param_types.test` |
 | Status, headers and errors decided by the handler; 409 and 422 for broken constraints | [Errors](guide/headers-cookies-redirects.md#errors-from-a-handler) | `quackapi_handler_answers.test` |
-| CSV and NDJSON of any size, sent while the query runs | [Response formats](guide/response-formats.md) | `test/python/test_stream_rows.py` |
+| CSV, NDJSON and Arrow of any size, sent while the query runs | [Response formats](guide/response-formats.md) | `test/python/test_stream_rows.py`, `test/python/test_arrow.py` |
+| Many rows in one request as Arrow, from pyarrow, pandas, Polars or JavaScript | [Request bodies](guide/request-bodies.md#arrow-many-rows-at-once) | `quackapi_arrow_body.test`, `test/python/test_arrow.py` |
 | Password hashing | [Auth](guide/auth.md#passwords) | `quackapi_passwords.test` |
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
 | Tokens from Auth0, Okta, Google, Cognito and similar (RS256, ES256), with issuer and audience checks | [Auth](guide/auth.md#tokens-from-an-identity-provider) | `test/python/test_identity_provider.py`, `quackapi_jwt_provider.test` |
@@ -67,7 +68,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Checking an answer against a declared schema | The `SELECT` list decides which fields are sent |
 | Hooks at server start and stop | Run SQL before `quackapi_serve` and after `quackapi_stop` |
 | RFC 9457 "problem details" errors | Errors use FastAPI's shape |
-| Sending a large JSON list, Parquet or Arrow answer piece by piece | Use CSV or NDJSON [`WITH (stream := true)`](guide/response-formats.md) |
+| Sending a large JSON list or Parquet file piece by piece | Use CSV, NDJSON or Arrow [`WITH (stream := true)`](guide/response-formats.md) |
 
 What is planned next, and what was considered and turned down, is decided in the [roadmap](ROADMAP.md). Older design
 notes for some of these are in the [archive](archive/README.md).

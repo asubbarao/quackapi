@@ -15,10 +15,11 @@
 | `location` | `Location` header (use with `STATUS 3xx` for redirects) |
 | `set_cookie` / `set-cookie` | `Set-Cookie` header (stripped from JSON body) |
 
-## Large CSV and NDJSON answers, sent as they are made
+## Large CSV, NDJSON and Arrow answers, sent as they are made
 
-An answer is built in memory first and may not pass `max_response_bytes` (16 MiB). `WITH (stream := true)` sends CSV
-or NDJSON while the query runs, so an answer can have any size and its first rows arrive at once:
+An answer is built in memory first and may not pass `max_response_bytes` (16 MiB). `WITH (stream := true)` sends
+`FORMAT csv`, `ndjson` or `arrow` while the query runs, so an answer can have any size and its first rows arrive at
+once:
 
 ```sql
 CREATE ROUTE export GET '/export.csv' FORMAT csv WITH (stream := true) AS
@@ -62,21 +63,28 @@ binary HTTP body directly; no curl pipe or JSON reparsing is needed.
 
 ## Arrow responses and binary data
 
-A route can return an Arrow IPC stream, including `BLOB` values as binary data:
+[Arrow](https://arrow.apache.org) keeps the types of the columns, and a client reads it without parsing text. Any
+JSON route answers in Arrow when the client sends `Accept: application/vnd.apache.arrow.stream`; `FORMAT arrow` always
+does.
 
 ```sql
-CREATE ROUTE image_rows GET '/images' FORMAT ARROW AS
-  SELECT image_bytes AS png FROM generated_images;
+CREATE ROUTE trades GET '/trades' FORMAT arrow WITH (stream := true) AS
+SELECT i AS id, 'AAPL' AS symbol, (i % 100)::DECIMAL(10, 2) AS price FROM range(1000000) t(i);
 ```
 
-Alternatively, send `Accept: application/vnd.apache.arrow.stream` to a JSON-format
-route. The response is an Arrow stream, not a raw PNG: an Arrow client must decode
-it to obtain the bytes. `FORMAT ARROW` passes native DuckDB result batches to the
-vendored nanoarrow encoder without rebuilding rows. The HTTP body is still
-buffered, and the response cap is checked after each encoded batch. JSON rows
-are encoded once while fetching results. Run [the large-response benchmark](../../bench/large_response.sql)
-with this checkout's CLI to measure both paths. See
-[reference/ddl.md](../reference/ddl.md) for negotiation and precedence.
+| Client | Reads it with |
+|--------|---------------|
+| pyarrow | `pyarrow.ipc.open_stream(response).read_all()`, or batch by batch: `for batch in pyarrow.ipc.open_stream(response)` |
+| pandas | `pyarrow.ipc.open_stream(response).read_pandas()` |
+| Polars | `polars.read_ipc_stream(response)` |
+| JavaScript (`apache-arrow`) | `await tableFromIPC(fetch(url))`, or batch by batch: `RecordBatchReader.from(await fetch(url))` |
+
+- Rows go out in batches of about 1 MiB.
+- `ENUM` and `UUID` arrive as text and `HUGEINT` as `DECIMAL(38, 0)`. `TIME WITH TIME ZONE` loses its offset.
+- The batches are not compressed. An answer without `stream` is compressed as a whole when the client accepts it.
+
+To send Arrow to a route, see [Arrow request bodies](request-bodies.md#arrow-many-rows-at-once). `BLOB` columns are
+binary data inside the Arrow answer, not a raw file. [reference/ddl.md](../reference/ddl.md) has the rules for `Accept`.
 For a direct PNG response, use `FORMAT binary` and return one row with a BLOB
 named `body` and an optional `content_type`. DuckDB 2.0's `read_blob` reads a
 file as a `BLOB`, including remote files supported by the active filesystem:

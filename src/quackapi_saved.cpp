@@ -24,6 +24,7 @@
 #include "duckdb/storage/object_cache.hpp"
 #include "yyjson.hpp"
 
+#include "quackapi_arrow.hpp"
 #include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
@@ -196,9 +197,9 @@ void Fields(V &v, QuackapiPageKey &key) {
 template <class V>
 void Fields(V &v, QuackapiRoute &route) {
 	auto &[name, method, pattern, handler_sql, status, require_auth, params, body_schema, body_type, body_blob,
-	       group_name, docs, stream, max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by,
-	       response_format, response_envelope, empty_status, empty_body, timeout_sec, schedule, table_api,
-	       mcp_description, cache, cache_ttl_ms, page_keys] = route;
+	       body_arrow, body_columns, group_name, docs, stream, max_request_bytes, rate_limit_n, rate_limit_per_sec,
+	       rate_limit_by, response_format, response_envelope, empty_status, empty_body, timeout_sec, schedule,
+	       table_api, mcp_description, cache, cache_ttl_ms, page_keys] = route;
 	auto &[summary, description, tags, deprecated] = docs;
 	v.Field("name", name);
 	v.Field("method", method);
@@ -210,6 +211,8 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("body_schema", body_schema);
 	v.Field("body_type", body_type);
 	v.Field("body_blob", body_blob);
+	v.Field("body_arrow", body_arrow);
+	v.Field("body_columns", body_columns);
 	v.Field("group_name", group_name);
 	v.Field("summary", summary);
 	v.Field("description", description);
@@ -1080,6 +1083,9 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route
 	if (problem.empty() && !route.body_schema.empty()) {
 		auto load = con.Query("LOAD json_schema");
 		problem = load->HasError() ? "BODY SCHEMA needs the json_schema extension: " + load->GetError() : string();
+	}
+	if (route.body_arrow) {
+		QuackapiSetRequestBody(con, route, nullptr);
 	}
 	return problem.empty() ? HandlerProblem(con, route.handler_sql) : problem;
 }

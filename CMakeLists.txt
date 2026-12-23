@@ -73,6 +73,8 @@ set(EXTENSION_SOURCES
     src/quackapi_response_cache.cpp
     src/quackapi_row_stream.cpp
     src/quackapi_row_writer.cpp
+    src/quackapi_arrow.cpp
+    src/quackapi_arrow_codecs.cpp
     ${NANOARROW_SOURCES}
     third_party/p256-m/p256-m.c)
 
@@ -108,13 +110,14 @@ target_compile_definitions(${EXTENSION_NAME}
 target_compile_definitions(${LOADABLE_EXTENSION_NAME}
                            PRIVATE NANOARROW_NAMESPACE=QuackapiNanoarrow)
 
-# nanoarrow 0.9.0's bundled flatcc pendian.h maps bswap32/64 to TinyCC's
+# nanoarrow's bundled flatcc pendian.h maps bswap32/64 to TinyCC's
 # tcc_bswap32/64 under GCC, which nothing defines; libduckdb.so then fails to
 # link on Linux. Its #ifndef guards take these compiler builtins instead.
 set_source_files_properties(
   ${NANOARROW_SOURCES}
-  PROPERTIES COMPILE_DEFINITIONS
-             "bswap32=__builtin_bswap32;bswap64=__builtin_bswap64")
+  PROPERTIES
+    COMPILE_DEFINITIONS
+    "bswap32=__builtin_bswap32;bswap64=__builtin_bswap64;QUACKAPI_ARROW_CODECS")
 
 # The vendored httplib default backlog is 5. That drops loopback connections
 # when the outbound pool fans out to its 32-client cap before the server can

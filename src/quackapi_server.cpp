@@ -12,7 +12,6 @@
 #include <thread>
 
 #include "duckdb/common/case_insensitive_map.hpp"
-#include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/file_open_flags.hpp"
@@ -45,13 +44,13 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
-#include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/literal.hpp"
 
 #include "quackapi_answer.hpp"
+#include "quackapi_arrow.hpp"
 #include "quackapi_auth.hpp"
 #include "quackapi_direct_select.hpp"
 #include "quackapi_graphql.hpp"
@@ -75,9 +74,6 @@
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 #include "quackapi_write_conflict.hpp"
-
-#include "nanoarrow/nanoarrow.h"
-#include "nanoarrow/nanoarrow_ipc.h"
 
 using namespace duckdb_yyjson; // NOLINT
 
@@ -456,6 +452,105 @@ bool CompressGzip(const string &input, string &output) {
 		return false;
 	}
 }
+
+//! Compresses an answer that is sent in pieces. What went in so far can be read as soon as a piece is out.
+class StreamCompressor {
+public:
+	explicit StreamCompressor(NegotiatedEncoding encoding) : gzip(encoding == NegotiatedEncoding::GZIP) {
+		if (gzip) {
+			memset(&deflate, 0, sizeof(deflate));
+			// Raw deflate: this class writes the gzip header and footer.
+			if (duckdb_miniz::mz_deflateInit2(&deflate, duckdb_miniz::MZ_DEFAULT_LEVEL, MZ_DEFLATED,
+			                                  -MZ_DEFAULT_WINDOW_BITS, 1, 0) != duckdb_miniz::MZ_OK) {
+				throw IOException("could not start gzip");
+			}
+		} else {
+			zstd = duckdb_zstd::ZSTD_createCCtx();
+			if (!zstd) {
+				throw IOException("could not start zstd");
+			}
+		}
+	}
+	~StreamCompressor() {
+		if (gzip) {
+			duckdb_miniz::mz_deflateEnd(&deflate);
+		}
+		duckdb_zstd::ZSTD_freeCCtx(zstd);
+	}
+	StreamCompressor(const StreamCompressor &) = delete;
+	StreamCompressor &operator=(const StreamCompressor &) = delete;
+
+	const char *Name() const {
+		return gzip ? "gzip" : "zstd";
+	}
+
+	string Add(const string &input, bool last) {
+		return gzip ? AddGzip(input, last) : AddZstd(input, last);
+	}
+
+private:
+	string AddZstd(const string &input, bool last) {
+		string output;
+		duckdb_zstd::ZSTD_inBuffer in {input.data(), input.size(), 0};
+		size_t left;
+		do {
+			const auto written = output.size();
+			output.resize(written + duckdb_zstd::ZSTD_compressBound(input.size() - in.pos) + 64);
+			duckdb_zstd::ZSTD_outBuffer out {&output[0], output.size(), written};
+			left = duckdb_zstd::ZSTD_compressStream2(zstd, &out, &in,
+			                                         last ? duckdb_zstd::ZSTD_e_end : duckdb_zstd::ZSTD_e_flush);
+			if (duckdb_zstd::ZSTD_isError(left)) {
+				throw IOException("zstd: %s", duckdb_zstd::ZSTD_getErrorName(left));
+			}
+			output.resize(out.pos);
+		} while (left != 0);
+		return output;
+	}
+
+	string AddGzip(const string &input, bool last) {
+		string output;
+		if (!started) {
+			started = true;
+			// Deflate, no flags, no time, unknown system.
+			output.assign("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff", 10);
+		}
+		checksum = duckdb_miniz::mz_crc32(checksum, const_data_ptr_cast(input.data()), input.size());
+		total += input.size();
+		deflate.next_in = const_data_ptr_cast(input.data());
+		deflate.avail_in = NumericCast<unsigned int>(input.size());
+		do {
+			const auto written = output.size();
+			output.resize(written + deflate.avail_in / 2 + 1024);
+			deflate.next_out = data_ptr_cast(&output[written]);
+			deflate.avail_out = NumericCast<unsigned int>(output.size() - written);
+			auto status =
+			    duckdb_miniz::mz_deflate(&deflate, last ? duckdb_miniz::MZ_FINISH : duckdb_miniz::MZ_SYNC_FLUSH);
+			if (status != duckdb_miniz::MZ_OK && status != duckdb_miniz::MZ_STREAM_END &&
+			    status != duckdb_miniz::MZ_BUF_ERROR) {
+				throw IOException("gzip failed");
+			}
+			output.resize(output.size() - deflate.avail_out);
+			if (status == duckdb_miniz::MZ_STREAM_END) {
+				break;
+			}
+		} while (deflate.avail_out == 0 || last);
+		if (last) {
+			for (auto number : {static_cast<uint32_t>(checksum), static_cast<uint32_t>(total)}) {
+				for (idx_t byte = 0; byte < 4; byte++) {
+					output += static_cast<char>((number >> (8 * byte)) & 0xff);
+				}
+			}
+		}
+		return output;
+	}
+
+	const bool gzip;
+	duckdb_zstd::ZSTD_CCtx *zstd = nullptr;
+	duckdb_miniz::mz_stream deflate;
+	bool started = false;
+	duckdb_miniz::mz_ulong checksum = MZ_CRC32_INIT;
+	uint64_t total = 0;
+};
 
 //! FastAPI-shaped validation error body (loc = [kind, name]).
 string ValidationErrorJson(const string &loc_kind, const string &param_name, const string &msg, const string &type) {
@@ -1780,25 +1875,6 @@ void SetJson(quackapi_httplib::Response &res, int status, string body) {
 	res.set_content(std::move(body), "application/json");
 }
 
-//! Response mode inferred from the single output column's name — the database
-//! names the payload. `html` -> text/html, `text` -> text/plain; anything else
-//! serializes as row data (json / ndjson / csv / parquet / arrow via FORMAT + Accept).
-enum class ResponseMode { JSON, HTML, TEXT };
-
-ResponseMode ResponseModeFor(const vector<string> &names) {
-	if (names.size() != 1) {
-		return ResponseMode::JSON;
-	}
-	auto lower = StringUtil::Lower(names[0]);
-	if (lower == "html") {
-		return ResponseMode::HTML;
-	}
-	if (lower == "text") {
-		return ResponseMode::TEXT;
-	}
-	return ResponseMode::JSON;
-}
-
 //! Wire format for multi-row data responses (not html/text column modes).
 enum class BodyFormat { JSON, NDJSON, CSV, PARQUET, ARROW, BINARY };
 
@@ -1839,9 +1915,7 @@ bool MediaTypeToBodyFormat(const string &media, BodyFormat &out) {
 		out = BodyFormat::PARQUET;
 		return true;
 	}
-	// Arrow IPC stream (what nanoarrow FORMAT ARROWS emits) or file.
-	if (m == "application/vnd.apache.arrow.stream" || m == "application/vnd.apache.arrow.file" ||
-	    m == "application/x-apache-arrow-stream" || m == "application/arrow") {
+	if (QuackapiIsArrowMediaType(m)) {
 		out = BodyFormat::ARROW;
 		return true;
 	}
@@ -1923,7 +1997,11 @@ BodyFormat ResolveBodyFormat(const QuackapiRoute &route, const quackapi_httplib:
 	auto format = NegotiateBodyFormat(route, req);
 	// Pages are cut while rows are written as text.
 	const bool columnar = format == BodyFormat::ARROW || format == BodyFormat::PARQUET;
-	return columnar && !route.page_keys.empty() ? BodyFormat::JSON : format;
+	if (columnar && !route.page_keys.empty()) {
+		return BodyFormat::JSON;
+	}
+	// A Parquet file can only be read once it is complete.
+	return format == BodyFormat::PARQUET && route.stream ? BodyFormat::JSON : format;
 }
 
 string EmptyResultBody(const QuackapiRoute &route) {
@@ -2107,122 +2185,28 @@ ParquetResponseData SerializeResultParquet(Connection &con, QueryResult &result,
 	}
 }
 
-//! Serialize result rows as Arrow IPC stream bytes using DuckDB's Arrow C data
-//! converter and the vendored nanoarrow IPC encoder. Magic is 0xFFFFFFFF
-//! stream continuation (not ARROW1 file). Content-Type:
-//! application/vnd.apache.arrow.stream.
+//! The whole Arrow answer. `visit` sees every chunk, for the columns that become headers.
 string SerializeResultArrow(Connection &con, QueryResult &result, const vector<string> &names,
-                            const vector<LogicalType> &types, const vector<idx_t> &data_cols, idx_t max_response_bytes,
-                            idx_t &row_count, const std::function<void(DataChunk &)> &visit) {
-	if (data_cols.empty()) {
-		throw InvalidInputException("arrow serialize: no data columns");
-	}
-	vector<string> arrow_names;
-	vector<LogicalType> arrow_types;
-	for (auto col : data_cols) {
-		arrow_names.push_back(names[col]);
-		arrow_types.push_back(types[col]);
-	}
-
-	ClientProperties properties = con.context->GetClientProperties();
-	auto extension_types = ArrowTypeExtensionData::GetExtensionTypes(*con.context, arrow_types);
-	ArrowSchema schema;
-	ArrowSchemaInit(&schema);
-	ArrowIpcEncoder encoder;
-	memset(&encoder, 0, sizeof(encoder));
-	ArrowBuffer output;
-	ArrowBuffer body;
-	ArrowBufferInit(&output);
-	ArrowBufferInit(&body);
-	ArrowError error;
-	ArrowErrorInit(&error);
-	bool encoder_initialized = false;
-
-	auto check_arrow = [&](ArrowErrorCode code, const char *operation) {
-		if (code != NANOARROW_OK) {
-			throw InvalidInputException("arrow serialize %s: %s", operation, ArrowErrorMessage(&error));
+                            const vector<idx_t> &data_cols, idx_t max_response_bytes, idx_t &row_count,
+                            const std::function<void(DataChunk &)> &visit) {
+	QuackapiArrowWriter writer(*con.context, names, result.GetTypes(), data_cols);
+	string body;
+	while (auto chunk = result.Fetch()) {
+		if (chunk->size() == 0) {
+			break;
 		}
-	};
-
-	try {
-		ArrowConverter::ToArrowSchema(&schema, arrow_types, arrow_names, properties);
-		check_arrow(ArrowIpcEncoderInit(&encoder), "encoder init");
-		encoder_initialized = true;
-
-		check_arrow(ArrowIpcEncoderEncodeSchema(&encoder, &schema, &error), "schema encode");
-		check_arrow(ArrowIpcEncoderFinalizeBuffer(&encoder, 1, &output), "schema finalize");
-
-		if (static_cast<idx_t>(output.size_bytes) + 8 > max_response_bytes) {
+		row_count += chunk->size();
+		visit(*chunk);
+		writer.Append(*chunk, body);
+		if (body.size() > max_response_bytes) {
 			throw ResponseTooLarge {};
 		}
-		while (auto chunk = result.Fetch()) {
-			if (chunk->size() == 0) {
-				break;
-			}
-			row_count += chunk->size();
-			visit(*chunk);
-			DataChunk input;
-			input.InitializeEmpty(arrow_types);
-			input.ReferenceColumns(*chunk, data_cols);
-
-			ArrowArray array;
-			array.Init();
-			ArrowArrayView view;
-			memset(&view, 0, sizeof(view));
-			bool view_initialized = false;
-			try {
-				ArrowConverter::ToArrowArray(input, &array, properties, extension_types);
-				check_arrow(ArrowArrayViewInitFromSchema(&view, &schema, &error), "array view init");
-				view_initialized = true;
-				check_arrow(ArrowArrayViewSetArray(&view, &array, &error), "array view set");
-				check_arrow(ArrowIpcEncoderEncodeSimpleRecordBatch(&encoder, &view, &body, &error),
-				            "record batch encode");
-				check_arrow(ArrowIpcEncoderFinalizeBuffer(&encoder, 1, &output), "record batch finalize");
-				if (static_cast<idx_t>(output.size_bytes + body.size_bytes) + 8 > max_response_bytes) {
-					throw ResponseTooLarge {};
-				}
-				check_arrow(ArrowBufferAppend(&output, body.data, body.size_bytes), "record batch append");
-			} catch (...) {
-				if (view_initialized) {
-					ArrowArrayViewReset(&view);
-				}
-				if (array.release) {
-					ArrowArrayRelease(&array);
-				}
-				throw;
-			}
-			if (view_initialized) {
-				ArrowArrayViewReset(&view);
-			}
-			if (array.release) {
-				ArrowArrayRelease(&array);
-			}
-			ArrowBufferReset(&body);
-		}
-
-		const uint8_t end_of_stream[] = {0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0};
-		check_arrow(ArrowBufferAppend(&output, end_of_stream, sizeof(end_of_stream)), "end-of-stream append");
-		string result(reinterpret_cast<const char *>(output.data), output.size_bytes);
-		if (encoder_initialized) {
-			ArrowIpcEncoderReset(&encoder);
-		}
-		ArrowBufferReset(&body);
-		ArrowBufferReset(&output);
-		if (schema.release) {
-			ArrowSchemaRelease(&schema);
-		}
-		return result;
-	} catch (...) {
-		if (encoder_initialized) {
-			ArrowIpcEncoderReset(&encoder);
-		}
-		ArrowBufferReset(&body);
-		ArrowBufferReset(&output);
-		if (schema.release) {
-			ArrowSchemaRelease(&schema);
-		}
-		throw;
 	}
+	writer.Finish(body);
+	if (body.size() > max_response_bytes) {
+		throw ResponseTooLarge {};
+	}
+	return body;
 }
 
 void SetInternalError(quackapi_httplib::Response &res, const string &server_side_detail) {
@@ -4330,6 +4314,51 @@ struct QuackapiCacheClaim {
 	void *next_argument = nullptr;
 };
 
+//! Decodes a BODY ARROW request body for quackapi_body(), or answers the request and returns false.
+static bool ReadArrowBody(Connection &con, const QuackapiRoute &route, const quackapi_httplib::Request &req,
+                          quackapi_httplib::Response &res, const string &media) {
+	if (!QuackapiIsArrowMediaType(media)) {
+		SetJson(res, 415,
+		        ValidationErrorJsonBody(string("BODY ARROW requires ") + QUACKAPI_ARROW_STREAM_TYPE,
+		                                "unsupported_media_type"));
+		return false;
+	}
+	shared_ptr<QuackapiArrowBody> body;
+	try {
+		body = make_shared_ptr<QuackapiArrowBody>(req.body, NumericCast<idx_t>(req.payload_max_length));
+	} catch (std::exception &ex) {
+		SetJson(res, 422,
+		        ValidationErrorJsonBody("Invalid Arrow data: " + ErrorData(ex).RawMessage(), "arrow_invalid"));
+		return false;
+	}
+	QuackapiSetRequestBody(con, route, body);
+	vector<QuackapiValidationIssue> missing;
+	for (auto &column : QuackapiGetBodyColumns(con)) {
+		if (!body->HasColumn(column.name)) {
+			missing.push_back({ValidationLocJson("body", column.name), "Field required", "missing"});
+		}
+	}
+	if (!missing.empty()) {
+		SetJson(res, 422, QuackapiValidationErrorsJson(missing));
+		return false;
+	}
+	return true;
+}
+
+//! True when the handler of a BODY ARROW route cannot be planned because of the columns the client sent, and not
+//! because the handler itself is broken.
+static bool ArrowBodyDoesNotFit(Connection &con, const QuackapiRoute &route, const string &handler_sql) {
+	if (!route.body_arrow) {
+		return false;
+	}
+	if (route.body_columns.empty()) {
+		// Nothing says which columns the handler expects.
+		return true;
+	}
+	QuackapiSetRequestBody(con, route, nullptr);
+	return !con.Prepare(handler_sql)->HasError();
+}
+
 //! What the stages of one request share. HandleRequest owns the values up to the request ID, and the
 //! stages see them by reference; MatchRoute fills in the route or stream.
 struct QuackapiRequestRun {
@@ -5411,7 +5440,7 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	}
 
 	const auto body_media = ContentTypeMedia(headers);
-	const bool json_body = !match.route.body_blob &&
+	const bool json_body = !match.route.body_blob && !match.route.body_arrow &&
 	                       (IsJsonMediaType(body_media) ||
 	                        (body_media.empty() && !req.body.empty() && (req.body[0] == '{' || req.body[0] == '[')));
 	if (json_body && !QuackapiIsValidUtf8(req.body)) {
@@ -5494,8 +5523,8 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 			context->route_name = match.route.name;
 			context->group_name = match.route.group_name;
 			context->request_id = request_id;
-			context->request_body = match.route.body_blob ? req.body : QuackapiValidUtf8(req.body);
-			context->body_blob = match.route.body_blob;
+			context->body_blob = match.route.body_blob || match.route.body_arrow;
+			context->request_body = context->body_blob ? req.body : QuackapiValidUtf8(req.body);
 			context->client_ip = req.remote_addr;
 			auto subject = auth_result.claims.find("sub");
 			if (subject != auth_result.claims.end()) {
@@ -5769,6 +5798,11 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 				finish();
 				return true;
 			}
+		} else if (match.route.body_arrow) {
+			if (!ReadArrowBody(con, match.route, req, res, media)) {
+				finish();
+				return true;
+			}
 		} else if (body_method) {
 			if (IsJsonMediaType(media) ||
 			    (media.empty() && !req.body.empty() && (req.body[0] == '{' || req.body[0] == '['))) {
@@ -5937,8 +5971,10 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		// (MIN_LENGTH, DEFAULT, HEADER, …) as any other route parameter.
 		// A handler already described under this catalog skips Prepare; its one plan
 		// is made at execute, with the request's values.
+		// What a BODY ARROW handler takes depends on the columns of each body.
+		const bool cacheable = options.handler_cache && !exec_route && !match.route.body_arrow;
 		shared_ptr<const QuackapiHandlerSignature> signature;
-		if (options.handler_cache && !exec_route) {
+		if (cacheable) {
 			signature = qa_state.HandlerCache().Find(handler_sql);
 			if (!catalog_stamp.valid) {
 				if (signature && signature->direct) {
@@ -5968,11 +6004,15 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prepare_started).count();
 		if (prepared) {
 			if (prepared->HasError()) {
-				SetInternalError(res, prepared->GetError());
+				if (ArrowBodyDoesNotFit(con, match.route, handler_sql)) {
+					SetJson(res, 422, ValidationErrorJsonBody(prepared->GetError(), "type_error"));
+				} else {
+					SetInternalError(res, prepared->GetError());
+				}
 				finish();
 				return true;
 			}
-			if (options.handler_cache && !exec_route) {
+			if (cacheable) {
 				qa_state.HandlerCache().Store(con, handler_sql, catalog_stamp, *prepared);
 			}
 		}
@@ -6747,6 +6787,12 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				SetJson(res, 200, "[]");
 			} else if (conversion) {
 				fprintf(stderr, "quackapi: param conversion at execute: %s\n", err.c_str());
+				if (match.route.body_arrow) {
+					// The parameters were converted before the handler ran, so this is a value in the body.
+					SetJson(res, 422, ValidationErrorJsonBody(err, "type_error"));
+					finish();
+					return true;
+				}
 				string loc_kind = "query";
 				string pname = "_";
 				// Recover param name: match raw bound value against the error text.
@@ -6810,20 +6856,8 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 //! Answers a WITH (stream := true) route while DuckDB is still producing its rows. Throws when the handler fails
 //! before the first of them.
 void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteRun &route) {
-	auto &req = run.req;
 	auto &res = run.res;
-	auto &after_middleware = run.after_middleware;
 	auto &match = run.match;
-	const auto t0 = run.t0;
-	const auto received_at_micros = run.received_at_micros;
-	const auto request_id = run.request_id;
-	const auto route_name = run.route_name;
-	const auto route_path = run.route_path;
-	const auto trace_id = run.trace_id;
-	const auto span_id = run.span_id;
-	const auto parent_span_id = run.parent_span_id;
-	const auto sampled = run.sampled;
-	const auto sql_prepare_ms = run.sql_prepare_ms;
 	auto finish = [&run]() {
 		run.finish_step(run.finish_argument);
 	};
@@ -6840,18 +6874,27 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	stream_con->context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
 	QuackapiSetServingBudget(*stream_con, options.query_timeout_ms, options.max_response_bytes);
 	QuackapiSetNesting(*stream_con, options.nesting);
-	const bool csv = *route.body_format == BodyFormat::CSV;
-	string text;
+	if (match.route.body_arrow) {
+		QuackapiCopyRequestBody(*route.con, *stream_con);
+	}
+	string first;
 	shared_ptr<QuackapiRowStream> rows;
 	bool more;
 	{
 		QuackapiQueryDeadline first_rows(*stream_con, options.query_timeout_ms);
 		run.live_request.Querying(first_rows);
-		rows = make_shared_ptr<QuackapiRowStream>(stream_con, *route.handler_sql, *route.named_values,
-		                                          csv ? QuackapiRowFormat::CSV : QuackapiRowFormat::JSON_OBJECT);
-		more = rows->Next(text);
+		if (*route.body_format == BodyFormat::ARROW) {
+			rows = make_shared_ptr<QuackapiArrowStream>(stream_con, *route.handler_sql, *route.named_values);
+		} else if (*route.body_format == BodyFormat::JSON) {
+			rows = make_shared_ptr<QuackapiJsonStream>(stream_con, *route.handler_sql, *route.named_values);
+		} else {
+			rows = make_shared_ptr<QuackapiTextStream>(
+			    stream_con, *route.handler_sql, *route.named_values,
+			    *route.body_format == BodyFormat::CSV ? QuackapiRowFormat::CSV : QuackapiRowFormat::JSON_OBJECT);
+		}
+		more = rows->Next(first);
 	}
-	if (!more && match.route.empty_status != 0) {
+	if (rows->RowCount() == 0 && match.route.empty_status != 0) {
 		SetJson(res, match.route.empty_status, EmptyResultBody(match.route));
 		finish();
 		return;
@@ -6860,57 +6903,98 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	for (auto &header : rows->Control().Headers()) {
 		res.set_header(header.first, header.second);
 	}
+	SendInPieces(run, std::move(rows), std::move(place), std::move(first), more);
+}
+
+//! Sends `first`, and then what `source` makes for as long as there is `more`, without holding the whole answer. The
+//! caller has set the status and headers and made the first piece, so that a failure up to there gets an answer of its
+//! own. `place` is let go once the answer has been sent or dropped.
+void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<QuackapiBodySource> source,
+                                      shared_ptr<void> place, string first, bool more) {
+	auto &req = run.req;
+	auto &res = run.res;
+	auto &after_middleware = run.after_middleware;
+	const auto t0 = run.t0;
+	const auto received_at_micros = run.received_at_micros;
+	const auto request_id = run.request_id;
+	const auto route_name = run.route_name;
+	const auto route_path = run.route_path;
+	const auto trace_id = run.trace_id;
+	const auto span_id = run.span_id;
+	const auto parent_span_id = run.parent_span_id;
+	const auto sampled = run.sampled;
+	const auto sql_prepare_ms = run.sql_prepare_ms;
 	if (after_middleware) {
 		// The last moment at which it can still add headers. It sees no body.
 		auto run_after = std::move(after_middleware);
 		after_middleware = nullptr;
 		run_after();
 		if (!res.body.empty()) {
-			finish();
+			run.finish_step(run.finish_argument);
 			return;
 		}
 	}
 	ApplyCorsHeaders(req, res);
 	res.set_header("X-Request-ID", request_id);
+	shared_ptr<StreamCompressor> compressor;
+	const string content_type = source->ContentType();
+	// Events are small and have to arrive at once, and some proxies hold back compressed ones.
+	if (compression != QuackapiCompressionMode::OFF && (more || first.size() >= compression_min_bytes) &&
+	    content_type != "text/event-stream" && !res.has_header("Content-Encoding")) {
+		res.set_header("Vary", "Accept-Encoding");
+		auto encoding = NegotiateContentEncoding(req, compression);
+		if (encoding != NegotiatedEncoding::IDENTITY) {
+			compressor = make_shared_ptr<StreamCompressor>(encoding);
+			res.set_header("Content-Encoding", compressor->Name());
+		}
+	}
 	StartStreaming(run.live_request);
 	auto sent_bytes = make_shared_ptr<idx_t>(0);
 	const auto status = res.status;
 	res.set_chunked_content_provider(
-	    csv ? "text/csv; charset=utf-8" : "application/x-ndjson",
-	    [this, rows, sent_bytes, place, text, more](size_t, quackapi_httplib::DataSink &sink) mutable -> bool {
+	    content_type,
+	    [this, source, compressor, sent_bytes, place, piece = std::move(first),
+	     more](size_t, quackapi_httplib::DataSink &sink) mutable -> bool {
 		    // Returning false drops the connection without the closing chunk, so that a client can tell a
 		    // failed answer from a complete one.
 		    if (!is_running.load() || QuackapiServingScope::Cancelled()) {
 			    return false;
 		    }
 		    try {
-			    if (text.empty() && more) {
-				    QuackapiQueryDeadline deadline(rows->GetConnection(), options.query_timeout_ms);
-				    more = rows->Next(text);
+			    if (piece.empty() && more) {
+				    unique_ptr<QuackapiQueryDeadline> deadline;
+				    if (auto connection = source->RunsOn()) {
+					    deadline = make_uniq<QuackapiQueryDeadline>(*connection, options.query_timeout_ms);
+				    }
+				    more = source->Next(piece);
+			    }
+			    if (compressor && (!piece.empty() || !more)) {
+				    piece = compressor->Add(piece, !more);
 			    }
 		    } catch (std::exception &ex) {
 			    fprintf(stderr, "quackapi: streamed answer failed: %s\n", ex.what());
 			    return false;
 		    }
-		    if (!text.empty() && !sink.write(text.data(), text.size())) {
+		    if (!piece.empty() && !sink.write(piece.data(), piece.size())) {
 			    return false;
 		    }
-		    *sent_bytes += text.size();
-		    text.clear();
+		    *sent_bytes += piece.size();
+		    piece.clear();
 		    if (!more) {
 			    sink.done();
 		    }
 		    return true;
 	    },
-	    [this, rows, sent_bytes, status, req, t0, received_at_micros, request_id, route_name, route_path, trace_id,
+	    [this, source, sent_bytes, status, req, t0, received_at_micros, request_id, route_name, route_path, trace_id,
 	     span_id, parent_span_id, sampled, sql_prepare_ms](bool) {
 		    quackapi_httplib::Response completed;
 		    completed.status = status;
 		    completed.set_header("Content-Length", std::to_string(*sent_bytes));
 		    auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-		    EmitAccessLog(MakeRequestRecord(
-		        req, completed, request_id, route_name, route_path, elapsed, received_at_micros, sql_prepare_ms,
-		        elapsed, NumericCast<int64_t>(rows->RowCount()), trace_id, span_id, parent_span_id, sampled, options));
+		    EmitAccessLog(MakeRequestRecord(req, completed, request_id, route_name, route_path, elapsed,
+		                                    received_at_micros, sql_prepare_ms, elapsed,
+		                                    NumericCast<int64_t>(source->RowCount()), trace_id, span_id, parent_span_id,
+		                                    sampled, options));
 	    });
 }
 
@@ -6964,8 +7048,8 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 			};
 			string body;
 			try {
-				body = SerializeResultArrow(con, *result, names, result->GetTypes(), data_cols,
-				                            options.max_response_bytes, row_count, visit);
+				body = SerializeResultArrow(con, *result, names, data_cols,
+				                            NumericCast<idx_t>(options.max_response_bytes), row_count, visit);
 			} catch (const ResponseTooLarge &) {
 				SetJson(res, 507, "{\"detail\":\"Response exceeds configured byte limit\"}");
 				finish();
@@ -7204,8 +7288,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		// Column-name modes win over FORMAT / Accept.
 		if (mode != ResponseMode::JSON) {
 			res.status = control.Status(match.route.status);
-			res.set_content(std::move(body),
-			                mode == ResponseMode::HTML ? "text/html; charset=utf-8" : "text/plain; charset=utf-8");
+			res.set_content(std::move(body), ResponseModeContentType(mode));
 			apply_control();
 			// Keep body so Content-Length is correct; httplib omits the body for HEAD.
 			finish();

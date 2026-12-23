@@ -30,7 +30,7 @@ Every option and setting, with its default, is in the
 | Option | Default | What it limits |
 |---|---|---|
 | `worker_threads` | 32 | Requests being answered at the same time |
-| `max_streams` | 1,000 | Open event streams, WebSockets and [streamed answers](response-formats.md#large-csv-and-ndjson-answers-sent-as-they-are-made), which do not count as one of the above |
+| `max_streams` | 1,000 | Open event streams, WebSockets and [streamed answers](response-formats.md#large-csv-ndjson-and-arrow-answers-sent-as-they-are-made), which do not count as one of the above |
 | `max_pending_requests` | 10,000 | Other open connections: requests waiting for their turn, and idle ones |
 
 They hold for the whole server, not per route. When slow requests hold up the workers, more threads stand in for

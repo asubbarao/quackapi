@@ -47,7 +47,7 @@ DROP ROUTE <name>;
 | **BODY TYPE** | Quoted DuckDB `json_transform` structure; native typed body validation; may appear before or after PARAM |
 | **PARAM** | Zero or more. Any DuckDB type, also `DECIMAL(10,2)`, an `ENUM` by name, `VARCHAR[]` (repeated query or form values) and `STRUCT(…)` (JSON bodies). `PATTERN` is an RE2 regular expression. JSON body VARIANT values preserve their JSON value kinds; text-wire values remain strings. Native default literal types are retained. Numeric/length constraints require matching value kinds. |
 | **SUMMARY**, **DESCRIPTION**, **TAGS**, **DEPRECATED** | Shown in [the API description](../guide/openapi.md#describe-a-route) |
-| **WITH (stream)** | `stream := true` sends `FORMAT csv` or `ndjson` [while the query runs](../guide/response-formats.md#large-csv-and-ndjson-answers-sent-as-they-are-made), at any size |
+| **WITH (stream)** | `stream := true` sends `FORMAT csv`, `ndjson` or `arrow` [while the query runs](../guide/response-formats.md#large-csv-ndjson-and-arrow-answers-sent-as-they-are-made), at any size |
 | **AS** | Any SQL returning a result; validated at CREATE time |
 
 **Example:**
@@ -463,3 +463,14 @@ FROM quackapi_request('PUT', '/raw/a90a10503fbfc95789ff38a1bb5039cb71869ab9c0eb1
 ```
 
 Middleware on a `BODY BLOB` route also sees `$body` as the exact BLOB.
+
+### Arrow request bodies
+
+`BODY ARROW [(<name> <type>, ...)]` declares an Arrow IPC stream or file as the input of a POST, PUT or PATCH route.
+Inside the handler, `quackapi_body()` is a table with its rows, which can be read more than once. The request must have
+one of the Arrow media types that `Accept` takes (415 otherwise). Data that is not valid Arrow answers 422, and so do
+declared columns that are missing and values that do not convert to the declared type. A file must start with its schema, as pyarrow, pandas and Polars
+write it; the JavaScript library puts it only at the end, so send a stream from there. A client's extension types count
+only where DuckDB can trust them (`arrow.uuid`, `arrow.bool8`, `geoarrow.wkb`, `HUGEINT` and `UHUGEINT`); others arrive
+as the type they are stored in. Middleware sees `$body` as the exact BLOB. See
+[the guide](../guide/request-bodies.md#arrow-many-rows-at-once) for an example with pyarrow.

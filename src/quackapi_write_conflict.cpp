@@ -20,6 +20,8 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/planner.hpp"
 
+#include "quackapi_arrow.hpp"
+
 namespace duckdb {
 
 namespace {
@@ -122,7 +124,8 @@ bool PlanCanRunAgain(LogicalOperator &op) {
 		break;
 	case LogicalOperatorType::LOGICAL_GET: {
 		auto &get = op.Cast<LogicalGet>();
-		if (!get.GetTable() && (!get.function.is_repeatable || !get.function.is_repeatable(get.bind_data.get()))) {
+		if (!get.GetTable() && (!get.function.is_repeatable || !get.function.is_repeatable(get.bind_data.get())) &&
+		    !(get.bind_data && QuackapiScansRequestBody(*get.bind_data))) {
 			return false;
 		}
 		break;

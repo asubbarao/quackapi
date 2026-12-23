@@ -32,7 +32,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   `docs` on `quackapi_serve`. The API description shows body fields as a body, with limits and allowed values
   ([#99]).
 - `quackapi_hash_password` and `quackapi_verify_password` ([#99]).
-- `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#99]).
+- `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#99]), and Arrow ([#ARROW]).
+- `BODY ARROW` takes many rows in one request from pyarrow, pandas, Polars or JavaScript, and `quackapi_body()` reads
+  them. See [Arrow request bodies](docs/guide/request-bodies.md#arrow-many-rows-at-once) ([#ARROW]).
 - `max_streams` (1,000) limits open event streams, WebSockets and streamed answers ([#99]).
 - A [Docker image](docs/guide/docker.md) that you build yourself, and that runs one SQL file as a server ([#93]).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
@@ -88,6 +90,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   so stopping can take as long as the slowest one ([#88]).
 - Hostile requests found by a fuzzer: deeply nested JSON could end the process, `GET //host/path/` could redirect to
   another site, and JSON that is not UTF-8 was a 500. It is now a 422, and bodies nest at most 256 levels ([#90]).
+- An Arrow answer with an `ENUM` column works; it answered 500. Rows go out in batches of about 1 MiB instead of 2,048
+  rows, which clients read faster ([#ARROW]).
 - A request that waited for a free worker longer than `keep_alive_timeout_sec` was dropped without an answer ([#104]).
 - "Try it out" in `/docs` did not work on a page loaded over HTTPS or from another machine: `/openapi.json` named the
   server's own address ([#97]).

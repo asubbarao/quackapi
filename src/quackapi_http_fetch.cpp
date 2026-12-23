@@ -167,6 +167,7 @@ QuackapiTypedResult TypedRowsFromArrowBody(ClientContext &context, DatabaseInsta
 	ArrowArrayStream stream {};
 	ArrowIpcArrayStreamReaderOptions options {};
 	options.field_index = -1;
+	options.validation_level = NANOARROW_VALIDATION_LEVEL_FULL;
 	options.use_shared_buffers = 0;
 	auto stream_error = ArrowIpcArrayStreamReaderInit(&stream, &input, &options);
 	if (stream_error != NANOARROW_OK) {

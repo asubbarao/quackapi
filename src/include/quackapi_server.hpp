@@ -382,6 +382,8 @@ private:
 	void ServeStaticFolder(struct QuackapiRequestRun &run);
 	bool ExecuteRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	void StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	void SendInPieces(struct QuackapiRequestRun &run, shared_ptr<class QuackapiBodySource> source,
+	                  shared_ptr<void> place, string first, bool more);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
 	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);

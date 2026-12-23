@@ -3,6 +3,8 @@
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
 
+#include "quackapi_arrow.hpp"
+
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/variant.hpp"
@@ -211,22 +213,6 @@ string ErrorResponseOas(const char *status, const char *description) {
 	       "\"string\"}}}}}}";
 }
 
-enum class ResponseMode { JSON, HTML, TEXT };
-
-ResponseMode ModeFor(const vector<string> &names) {
-	if (names.size() != 1) {
-		return ResponseMode::JSON;
-	}
-	auto lower = StringUtil::Lower(names[0]);
-	if (lower == "html") {
-		return ResponseMode::HTML;
-	}
-	if (lower == "text") {
-		return ResponseMode::TEXT;
-	}
-	return ResponseMode::JSON;
-}
-
 bool IsVariantParam(const QuackapiParamSpec &spec) {
 	return StringUtil::CIEquals(spec.type_name, "VARIANT");
 }
@@ -334,6 +320,9 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		// columns depend on the request, so it advertises none.
 		string exec_param;
 		const bool exec_route = QuackapiExecRouteParam(route.handler_sql, exec_param);
+		if (route.body_arrow) {
+			QuackapiSetRequestBody(con, route, nullptr);
+		}
 		auto prepared = con.Prepare(exec_route ? "SELECT $" + exec_param + "::VARCHAR" : route.handler_sql);
 		if (!prepared->HasError()) {
 			if (!exec_route) {
@@ -414,7 +403,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			}
 			data_col_names.push_back(n);
 		}
-		auto mode = ModeFor(data_col_names);
+		auto mode = ResponseModeFor(data_col_names);
 
 		// Build param-spec lookup for header/cookie sources.
 		auto FindSpec = [&](const string &n) -> const QuackapiParamSpec * {
@@ -651,10 +640,17 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			    "\"requestBody\":{\"required\":true,\"content\":{\"application/octet-stream\":{\"schema\":"
 			    "{\"type\":\"string\",\"format\":\"binary\"}}}},";
 		}
+		if (route.body_arrow) {
+			auto description = "The rows as an Arrow IPC stream or file" +
+			                   (route.body_columns.empty() ? string() : ", with the columns " + route.body_columns);
+			request_body_json = "\"requestBody\":{\"required\":true,\"description\":" + JsonString(description) +
+			                    ",\"content\":{" + JsonString(QUACKAPI_ARROW_STREAM_TYPE) +
+			                    ":{\"schema\":{\"type\":\"string\",\"format\":\"binary\"}}}},";
+		}
 		string variant_body_overlay;
 		vector<string> variant_body_required_props;
 		bool has_required_variant_input = false;
-		if (body_capable && !route.body_blob) {
+		if (body_capable && !route.body_blob && !route.body_arrow) {
 			string properties = "{";
 			bool first_property = true;
 			for (const auto &spec : route.params) {
