@@ -51,3 +51,14 @@ WebSockets as a first-class Starlette transport; QuackAPI serves them as
 `CREATE STREAM … WS`, tested in `test/cpp/quackapi_websocket_test.cpp`, not as
 JSON routes in this matrix.
 
+## What counts as a pass
+
+- A request that gets no answer is a failure, even when no status was expected.
+- A validation error must have a `detail` list with `loc`, `msg` and `type`. A plain 422 does not count.
+- A response test must show that fields nobody declared are absent. That is a security property.
+- quackapi's list around a single row is removed only where the case says `json_object`. Other differences in
+  shape are failures.
+- An extension built for another DuckDB version is `SKIP`, with the reason, and never a pass.
+- One known difference is written into the cases: a path integer that does not fit in 64 bits gets 422 from
+  quackapi and 404 from FastAPI, because Python integers have no limit.
+- Speed claims follow [the rules in `bench/`](../../bench/README.md#what-may-be-published).

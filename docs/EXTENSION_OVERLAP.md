@@ -12,7 +12,8 @@ other methods with concurrent requests within a chunk. It is distinct from
 the community `http_client` extension; the two expose overlapping SQL names.
 `httpfs` readers are suitable for remote files, but do not expose a general
 HTTP response with status and headers. `http_request` can provide those for a
-GET, returning the body as a BLOB. The removed `quackapi_fetch` returned a VARCHAR body and
+GET, returning the body as a BLOB, and so does quackapi's own `quackapi_get`, which shares
+`quackapi_post`'s connections and result columns. The removed `quackapi_fetch` returned a VARCHAR body and
 additional reason, error and connection-reuse fields. Its socket-stall test seam has also been removed from the production client. Migrating calls that only read
 data is straightforward; migrating the complete API changes these contracts.
 
@@ -65,8 +66,8 @@ The eight framework-specific importer names are replaced by
 The SQL text/path inspection helpers are no longer registered; their drift
 checks run in `test/test_from_x_sql_embed.py`.
 
-`quackapi_parallel_fetch` and the custom GET implementation are removed.
-Use native readers for files, or community `http_get` for status/headers.
+`quackapi_fetch` and `quackapi_parallel_fetch` are removed.
+Use native readers for files, or `quackapi_get` or community `http_get` for status/headers.
 Socket-write deadline tests use an external client rather than a public
 last-write-timeout function. `quackapi_http_util_name` is removed; the companion
 `curl_httpfs` extension exposes its own backend diagnostic, and quackapi's
