@@ -14,6 +14,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
+#include "quackapi_limits.hpp"
 #include "quackapi_util.hpp"
 
 namespace quackapi_httplib {
@@ -69,6 +70,8 @@ enum class QuackapiCompressionMode : uint8_t { OFF = 0, GZIP = 1, ZSTD = 2, AUTO
 //! then gzip). CORS stays off (browser cross-origin blocked) until the
 //! operator opts in with cors_origins.
 struct QuackapiServeOptions {
+	//! Set only for quackapi_request, whose handler runs inside the caller's query.
+	QuackapiNesting nesting;
 	string static_dir;
 	//! Empty = CORS disabled. "*" = reflect any Origin (or * when no Origin).
 	//! Otherwise a comma-separated allow-list of origins.

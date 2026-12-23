@@ -45,6 +45,17 @@ removed on success or failure. The staging data and file can grow before this
 final encoded-size check, so DuckDB memory and temporary-storage limits still
 matter.
 
+`quackapi_selfdispatch` and `quackapi_request` run SQL inside the caller's
+query, often on the caller's thread, so each call inside another uses more of
+one stack. Together they nest up to `quackapi_max_nesting_depth` levels (default
+32). Past it a dispatch returns a 422 receipt and a request returns status 508,
+without running anything, so a statement or route that calls itself ends instead
+of overflowing the stack. The outermost caller's value applies to the whole
+chain; nested SQL cannot raise it. A call sent through `quackapi_post` or
+`quackapi_get` starts a new chain on a server worker, where the worker count
+bounds it. The default fits a 512 KB thread stack, the smallest default among
+supported platforms; a higher limit needs more.
+
 `quackapi_selfdispatch` collects native `rows` and `columns` before JSON
 serialization. The serialized native result is checked incrementally against
 the response cap, including schema and row-list overhead. Typed
