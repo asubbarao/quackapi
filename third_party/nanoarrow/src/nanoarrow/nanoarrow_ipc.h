@@ -33,6 +33,20 @@
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcSerialDecompressor)
 #define ArrowIpcSerialDecompressorSetFunction \
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcSerialDecompressorSetFunction)
+#define ArrowIpcGetZstdCompressionFunction \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcGetZstdCompressionFunction)
+#define ArrowIpcGetLZ4CompressionFunction \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcGetLZ4CompressionFunction)
+#define ArrowIpcSerialCompressor \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcSerialCompressor)
+#define ArrowIpcSerialCompressorSetFunction \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcSerialCompressorSetFunction)
+#define ArrowIpcCompressionTypeToString \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcCompressionTypeToString)
+#define ArrowIpcCompressionTypeFromString \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcCompressionTypeFromString)
+#define ArrowIpcGetCompressionLevelRange \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcGetCompressionLevelRange)
 #define ArrowIpcDecoderInit NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcDecoderInit)
 #define ArrowIpcDecoderReset NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcDecoderReset)
 #define ArrowIpcDecoderSetDecompressor \
@@ -66,6 +80,10 @@
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcDecoderSetSchemaWithDictionaries)
 #define ArrowIpcDecoderSetEndianness \
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcDecoderSetEndianness)
+#define ArrowIpcDecoderGetMessageMetadata \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcDecoderGetMessageMetadata)
+#define ArrowIpcDecoderVisitMessageMetadata \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcDecoderVisitMessageMetadata)
 #define ArrowIpcDecoderPeekFooter \
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcDecoderPeekFooter)
 #define ArrowIpcDecoderVerifyFooter \
@@ -84,10 +102,20 @@
 #define ArrowIpcEncoderReset NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcEncoderReset)
 #define ArrowIpcEncoderFinalizeBuffer \
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcEncoderFinalizeBuffer)
+#define ArrowIpcEncoderSetMessageMetadata \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcEncoderSetMessageMetadata)
+#define ArrowIpcEncoderSetCompression \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcEncoderSetCompression)
+#define ArrowIpcEncoderSetCompressor \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcEncoderSetCompressor)
+#define ArrowIpcEncoderSetDictionaryReplacement \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcEncoderSetDictionaryReplacement)
 #define ArrowIpcEncoderEncodeSchema \
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcEncoderEncodeSchema)
 #define ArrowIpcEncoderEncodeSimpleRecordBatch \
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcEncoderEncodeSimpleRecordBatch)
+#define ArrowIpcEncoderEncodeSimpleDictionaryBatch \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcEncoderEncodeSimpleDictionaryBatch)
 #define ArrowIpcOutputStreamInitBuffer \
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcOutputStreamInitBuffer)
 #define ArrowIpcOutputStreamInitFile \
@@ -98,10 +126,18 @@
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcOutputStreamMove)
 #define ArrowIpcWriterInit NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcWriterInit)
 #define ArrowIpcWriterReset NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcWriterReset)
+#define ArrowIpcWriterSetCompression \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcWriterSetCompression)
+#define ArrowIpcWriterSetMessageMetadata \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcWriterSetMessageMetadata)
 #define ArrowIpcWriterWriteSchema \
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcWriterWriteSchema)
 #define ArrowIpcWriterWriteArrayView \
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcWriterWriteArrayView)
+#define ArrowIpcWriterWriteArrayViewWithDictionaries \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcWriterWriteArrayViewWithDictionaries)
+#define ArrowIpcWriterWriteDictionaryBatch \
+  NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcWriterWriteDictionaryBatch)
 #define ArrowIpcWriterWriteArrayStream \
   NANOARROW_SYMBOL(NANOARROW_NAMESPACE, ArrowIpcWriterWriteArrayStream)
 #define ArrowIpcWriterStartFile \
@@ -404,6 +440,127 @@ ArrowIpcSerialDecompressorSetFunction(struct ArrowIpcDecompressor* decompressor,
                                       enum ArrowIpcCompressionType compression_type,
                                       ArrowIpcDecompressFunction decompress_function);
 
+/// \brief Compression level that selects the codec's default level
+#define NANOARROW_IPC_COMPRESSION_LEVEL_DEFAULT 0
+
+/// \brief A user-extensible compressor
+///
+/// The ArrowIpcCompressor is the underlying object that enables buffer compression
+/// in the ArrowIpcEncoder. Its structure allows it to be backed by a multithreaded
+/// implementation; however, this is not required and the default implementation does
+/// not implement this. The encoder queues every buffer of a message with compress_add()
+/// and then calls compress_wait() before it assembles the message body.
+struct ArrowIpcCompressor {
+  /// \brief The codec this compressor applies
+  ///
+  /// The encoder declares this codec in the messages it encodes, so implementations
+  /// must compress with it. NANOARROW_IPC_COMPRESSION_TYPE_NONE disables compression.
+  /// Any other parameters (e.g., a compression level) are part of the implementation.
+  enum ArrowIpcCompressionType compression_type;
+
+  /// \brief Queue a buffer for compression
+  ///
+  /// Compresses src using compression_type and appends the compressed bytes to dst,
+  /// preserving any content already in dst. The caller must keep src and dst valid
+  /// and must not access them until the queued work has completed or been cancelled.
+  /// The content of dst is only valid after compress_wait() returns NANOARROW_OK.
+  ArrowErrorCode (*compress_add)(struct ArrowIpcCompressor* compressor,
+                                 struct ArrowBufferView src, struct ArrowBuffer* dst,
+                                 struct ArrowError* error);
+
+  /// \brief Wait for any unfinished calls to compress_add to complete
+  ///
+  /// Returns NANOARROW_OK if all pending calls completed successfully. Returns
+  /// ETIMEDOUT if not all remaining calls completed within timeout_ms. A negative
+  /// timeout waits indefinitely and must complete or cancel all queued work before
+  /// returning, including when returning an error.
+  ArrowErrorCode (*compress_wait)(struct ArrowIpcCompressor* compressor,
+                                  int64_t timeout_ms, struct ArrowError* error);
+
+  /// \brief Release the compressor and any resources it may be holding
+  ///
+  /// Implementations must wait for or cancel any queued work before returning.
+  /// Release callback implementations must set the release member to NULL.
+  /// Callers must check that the release callback is not NULL before calling
+  /// compress_add(), compress_wait(), or release().
+  void (*release)(struct ArrowIpcCompressor* compressor);
+
+  /// \brief Implementation-specific opaque data
+  void* private_data;
+};
+
+/// \brief A self-contained compression function
+///
+/// Compresses src at compression_level and appends the compressed bytes to dst. Because
+/// the compressed size is not known in advance, implementations are responsible for
+/// reserving sufficient space in dst (e.g., using the compression library's bound
+/// function) and must only append to dst.
+///
+/// The interpretation of compression_level is codec-specific:
+/// NANOARROW_IPC_COMPRESSION_LEVEL_DEFAULT selects the codec's default level and other
+/// values follow the underlying library's conventions (see
+/// ArrowIpcGetCompressionLevelRange()). ArrowIpcEncoderSetCompression() rejects levels
+/// outside that range; the built-in functions clamp them if called directly.
+typedef ArrowErrorCode (*ArrowIpcCompressFunction)(struct ArrowBufferView src,
+                                                   int compression_level,
+                                                   struct ArrowBuffer* dst,
+                                                   struct ArrowError* error);
+
+/// \brief Get the compression function for ZSTD
+///
+/// The result will be NULL if nanoarrow was not built with NANOARROW_IPC_WITH_ZSTD.
+NANOARROW_DLL ArrowIpcCompressFunction ArrowIpcGetZstdCompressionFunction(void);
+
+/// \brief Get the compression function for LZ4
+///
+/// The result will be NULL if nanoarrow was not built with NANOARROW_IPC_WITH_LZ4.
+NANOARROW_DLL ArrowIpcCompressFunction ArrowIpcGetLZ4CompressionFunction(void);
+
+/// \brief An ArrowIpcCompressor implementation that performs compression in serial
+///
+/// The compressor compresses with compression_type at compression_level (see
+/// ArrowIpcCompressFunction for the interpretation of the level). Returns EINVAL if
+/// compression_type is not a valid compression type; whether it is supported by this
+/// build of nanoarrow is not checked until a buffer is compressed.
+NANOARROW_DLL ArrowErrorCode ArrowIpcSerialCompressor(
+    struct ArrowIpcCompressor* compressor, enum ArrowIpcCompressionType compression_type,
+    int compression_level);
+
+/// \brief Override the ArrowIpcCompressFunction used for a specific compression type
+///
+/// This may be used to inject support for a particular type of compression if used
+/// with a version of nanoarrow with unknown or minimal capabilities.
+NANOARROW_DLL ArrowErrorCode ArrowIpcSerialCompressorSetFunction(
+    struct ArrowIpcCompressor* compressor, enum ArrowIpcCompressionType compression_type,
+    ArrowIpcCompressFunction compress_function);
+
+/// \brief Get the name of a compression type
+///
+/// Returns "none", "lz4", or "zstd", or "<unknown compression type>" for an unknown
+/// compression type (never NULL, so the result is safe to use in a format string).
+NANOARROW_DLL const char* ArrowIpcCompressionTypeToString(
+    enum ArrowIpcCompressionType compression_type);
+
+/// \brief Look up a compression type by name
+///
+/// Accepts exactly the names returned by ArrowIpcCompressionTypeToString(). Returns
+/// EINVAL (with an error message listing the accepted names) if name is not one of them.
+NANOARROW_DLL ArrowErrorCode ArrowIpcCompressionTypeFromString(
+    const char* name, enum ArrowIpcCompressionType* compression_type_out,
+    struct ArrowError* error);
+
+/// \brief Get the range of compression levels accepted by a codec
+///
+/// The range is inclusive and always contains NANOARROW_IPC_COMPRESSION_LEVEL_DEFAULT.
+/// For ZSTD it is ZSTD_minCLevel() to ZSTD_maxCLevel(), where negative levels favour
+/// speed; for LZ4 it is -65536 to LZ4F_compressionLevel_max(), where levels >= 3 use
+/// LZ4HC and negative levels select an acceleration of 1 - level. Returns ENOTSUP if
+/// the codec is not supported by this build of nanoarrow and EINVAL if compression_type
+/// is not a codec (including NANOARROW_IPC_COMPRESSION_TYPE_NONE).
+NANOARROW_DLL ArrowErrorCode
+ArrowIpcGetCompressionLevelRange(enum ArrowIpcCompressionType compression_type,
+                                 int* min_level_out, int* max_level_out);
+
 /// \brief Decoder for Arrow IPC messages
 ///
 /// This structure is intended to be allocated by the caller,
@@ -461,6 +618,19 @@ NANOARROW_DLL void ArrowIpcDecoderReset(struct ArrowIpcDecoder* decoder);
 NANOARROW_DLL ArrowErrorCode ArrowIpcDecoderSetDecompressor(
     struct ArrowIpcDecoder* decoder, struct ArrowIpcDecompressor* decompressor);
 
+/// \brief Callback invoked for each key/value pair by
+/// ArrowIpcDecoderVisitMessageMetadata()
+///
+/// Both key and value are borrowed and are passed with an explicit size because
+/// neither is required to be present nor free of embedded nulls: a key or value that
+/// the message omits is passed as an empty string view.
+///
+/// Returning any value other than NANOARROW_OK will stop the visit and cause that
+/// value to be returned by ArrowIpcDecoderVisitMessageMetadata().
+typedef ArrowErrorCode (*ArrowIpcMessageMetadataVisitFunction)(
+    struct ArrowStringView key, struct ArrowStringView value, void* private_data,
+    struct ArrowError* error);
+
 /// \brief Peek at a message header
 ///
 /// The first 8 bytes of an Arrow IPC message are 0xFFFFFFFF followed by the size
@@ -468,6 +638,7 @@ NANOARROW_DLL ArrowErrorCode ArrowIpcDecoderSetDecompressor(
 /// these bytes and returns ESPIPE if there are not enough remaining bytes in data to read
 /// the entire header message, EINVAL if the first 8 bytes are not valid, ENODATA if the
 /// Arrow end-of-stream indicator has been reached, or NANOARROW_OK otherwise.
+/// On platforms where ENODATA is not defined, ENOENT is returned for end of stream.
 ///
 /// Pre-1.0 messages were not prefixed with 0xFFFFFFFF. For these messages, a value
 /// of 4 will be placed into prefix_size_bytes; otherwise a value of 8 will be placed
@@ -509,6 +680,41 @@ NANOARROW_DLL ArrowErrorCode ArrowIpcDecoderVerifyHeader(struct ArrowIpcDecoder*
 NANOARROW_DLL ArrowErrorCode ArrowIpcDecoderDecodeHeader(struct ArrowIpcDecoder* decoder,
                                                          struct ArrowBufferView data,
                                                          struct ArrowError* error);
+
+/// \brief Get the custom metadata of the most recently decoded message
+///
+/// After a successful call to ArrowIpcDecoderVerifyHeader() or
+/// ArrowIpcDecoderDecodeHeader(), copy the message's custom_metadata into out using
+/// the same representation as ArrowSchema::metadata. Note that this is the metadata
+/// attached to the message itself and is distinct from the metadata of a Schema or
+/// Field that the message may contain.
+///
+/// out is initialized by this call (i.e., it must not contain data) and the caller
+/// is responsible for calling ArrowBufferReset(). If the message had no custom
+/// metadata, out will be empty (i.e., out->data will be NULL) such that
+/// (const char*)out->data can be passed to ArrowSchemaSetMetadata() or
+/// ArrowMetadataReaderInit().
+///
+/// To read a single key, pass (const char*)out->data to ArrowMetadataGetValue(); to
+/// read every pair without copying, use ArrowIpcDecoderVisitMessageMetadata().
+///
+/// Returns ENOMEM if allocation fails, EINVAL if the metadata cannot be decoded, or
+/// NANOARROW_OK otherwise.
+NANOARROW_DLL ArrowErrorCode ArrowIpcDecoderGetMessageMetadata(
+    struct ArrowIpcDecoder* decoder, struct ArrowBuffer* out, struct ArrowError* error);
+
+/// \brief Visit each key/value pair in the most recently decoded message's metadata
+///
+/// Unlike ArrowIpcDecoderGetMessageMetadata(), this does not copy: the keys and values
+/// passed to visit point into the message header passed to ArrowIpcDecoderVerifyHeader()
+/// or ArrowIpcDecoderDecodeHeader() and must not be retained beyond the lifetime of that
+/// data. private_data and error are passed to each invocation of visit.
+///
+/// Returns the first non-NANOARROW_OK value returned by visit, or NANOARROW_OK if all
+/// pairs were visited.
+NANOARROW_DLL ArrowErrorCode ArrowIpcDecoderVisitMessageMetadata(
+    struct ArrowIpcDecoder* decoder, ArrowIpcMessageMetadataVisitFunction visit,
+    void* private_data, struct ArrowError* error);
 
 /// \brief Decode an ArrowSchema
 ///
@@ -737,6 +943,14 @@ struct ArrowIpcArrayStreamReaderOptions {
   /// a single field there is probably no advantage to using shared buffers.
   /// Defaults to the value of ArrowSharedBufferIsThreadSafe().
   int use_shared_buffers;
+
+  /// \brief The level of validation to apply to each decoded array
+  ///
+  /// Defaults to NANOARROW_VALIDATION_LEVEL_FULL, which is appropriate for untrusted
+  /// input. Use a lower level (e.g., NANOARROW_VALIDATION_LEVEL_DEFAULT) to skip checks
+  /// that are O(n) in the length of the decoded buffers when the input comes from a
+  /// trusted producer.
+  enum ArrowValidationLevel validation_level;
 };
 
 /// \brief Initialize an ArrowArrayStream from an input stream of bytes
@@ -778,6 +992,73 @@ NANOARROW_DLL void ArrowIpcEncoderReset(struct ArrowIpcEncoder* encoder);
 NANOARROW_DLL ArrowErrorCode ArrowIpcEncoderFinalizeBuffer(
     struct ArrowIpcEncoder* encoder, char encapsulate, struct ArrowBuffer* out);
 
+/// \brief Set the custom metadata of the next encoded message
+///
+/// Attaches metadata to the next message encoded by ArrowIpcEncoderEncodeSchema(),
+/// ArrowIpcEncoderEncodeSimpleRecordBatch(), or
+/// ArrowIpcEncoderEncodeSimpleDictionaryBatch() (i.e., Message::custom_metadata, which
+/// is distinct from the metadata of the Schema or Field that the message may contain).
+/// The metadata applies to exactly one message: after a message is encoded the
+/// encoder's message metadata is cleared. Any metadata that was set but not yet
+/// encoded is replaced by this call; pass NULL to clear it.
+///
+/// metadata contains the same representation as ArrowSchema::metadata, as built by
+/// ArrowMetadataBuilderInit()/ArrowMetadataBuilderAppend(). The encoder takes ownership
+/// of it: unless metadata is NULL it is moved into the encoder and left empty. Metadata
+/// containing no keys is equivalent to no metadata at all and no custom_metadata is
+/// encoded for it.
+NANOARROW_DLL ArrowErrorCode
+ArrowIpcEncoderSetMessageMetadata(struct ArrowIpcEncoder* encoder,
+                                  struct ArrowBuffer* metadata, struct ArrowError* error);
+
+/// \brief Compress the bodies of subsequently encoded messages with a built-in codec
+///
+/// Installs an ArrowIpcSerialCompressor() configured with compression_type and
+/// compression_level, replacing any compressor previously set with this function or
+/// with ArrowIpcEncoderSetCompressor(). NANOARROW_IPC_COMPRESSION_TYPE_NONE removes the
+/// compressor. The setting persists until it is changed. Schema messages encoded while
+/// a compressor is set declare the COMPRESSED_BODY feature, so compression should be
+/// set before the schema is encoded. File footers also declare this feature if
+/// compression was declared or used since the most recent Schema message, even if the
+/// compressor has since been removed.
+///
+/// The body buffers of every RecordBatch or DictionaryBatch encoded while a compressor
+/// is set are compressed as described by the Arrow IPC format: each non-empty buffer
+/// is written as its uncompressed length (a little-endian int64) followed by the
+/// compressed bytes. Buffers that do not shrink when compressed are written
+/// uncompressed with a length prefix of -1, and empty buffers are written as-is.
+///
+/// compression_level is passed to the codec unchanged; see ArrowIpcCompressFunction
+/// for its interpretation and use NANOARROW_IPC_COMPRESSION_LEVEL_DEFAULT for the
+/// codec's default level.
+///
+/// Returns EINVAL for an unknown compression type or a compression_level outside the
+/// range reported by ArrowIpcGetCompressionLevelRange(), and ENOTSUP if the compression
+/// type is not supported by this build of nanoarrow (i.e., nanoarrow was not built with
+/// NANOARROW_IPC_WITH_LZ4 or NANOARROW_IPC_WITH_ZSTD).
+NANOARROW_DLL ArrowErrorCode ArrowIpcEncoderSetCompression(
+    struct ArrowIpcEncoder* encoder, enum ArrowIpcCompressionType compression_type,
+    int compression_level, struct ArrowError* error);
+
+/// \brief Compress the bodies of subsequently encoded messages with a custom compressor
+///
+/// The encoder takes ownership of compressor and replaces any compressor previously
+/// set. The compressor's compression_type member selects the codec (any level is
+/// part of the compressor's own configuration, like the one given to
+/// ArrowIpcSerialCompressor()), and its support is not checked until a message is
+/// encoded.
+NANOARROW_DLL ArrowErrorCode ArrowIpcEncoderSetCompressor(
+    struct ArrowIpcEncoder* encoder, struct ArrowIpcCompressor* compressor);
+
+/// \brief Declare dictionary replacement support in subsequently encoded schemas
+///
+/// Enable this before encoding the schema of a stream that may contain more than one
+/// non-delta DictionaryBatch with the same dictionary ID. The
+/// DICTIONARY_REPLACEMENT feature is only written if the schema contains at least one
+/// dictionary-encoded field. This option is disabled by default.
+NANOARROW_DLL void ArrowIpcEncoderSetDictionaryReplacement(
+    struct ArrowIpcEncoder* encoder, char enabled);
+
 /// \brief Encode an ArrowSchema
 ///
 /// Returns ENOMEM if allocation fails, NANOARROW_OK otherwise.
@@ -794,6 +1075,20 @@ NANOARROW_DLL ArrowErrorCode ArrowIpcEncoderEncodeSchema(struct ArrowIpcEncoder*
 NANOARROW_DLL ArrowErrorCode ArrowIpcEncoderEncodeSimpleRecordBatch(
     struct ArrowIpcEncoder* encoder, const struct ArrowArrayView* array_view,
     struct ArrowBuffer* body_buffer, struct ArrowError* error);
+
+/// \brief Encode an ArrayView as a DictionaryBatch flatbuffer, embedded in a Message.
+///
+/// dictionary_id must match the id assigned to the dictionary-encoded field in the
+/// schema. is_delta selects DictionaryBatch.isDelta. values_view must not itself be
+/// dictionary-encoded. Body buffers are concatenated into a contiguous, padded
+/// body_buffer.
+///
+/// Returns ENOMEM if allocation fails, EINVAL if values_view is dictionary-encoded,
+/// NANOARROW_OK otherwise.
+NANOARROW_DLL ArrowErrorCode ArrowIpcEncoderEncodeSimpleDictionaryBatch(
+    struct ArrowIpcEncoder* encoder, int64_t dictionary_id, char is_delta,
+    const struct ArrowArrayView* values_view, struct ArrowBuffer* body_buffer,
+    struct ArrowError* error);
 
 /// \brief An user-extensible output data sink
 struct ArrowIpcOutputStream {
@@ -861,6 +1156,36 @@ NANOARROW_DLL ArrowErrorCode ArrowIpcWriterInit(
 /// \brief Release all resources attached to a writer
 NANOARROW_DLL void ArrowIpcWriterReset(struct ArrowIpcWriter* writer);
 
+/// \brief Compress the bodies of subsequently written batches with a built-in codec
+///
+/// See ArrowIpcEncoderSetCompression(). Compression applies to record batches and
+/// dictionary batches written after this call (in both stream and file mode) and may
+/// be changed between batches. Set it before writing the schema so that the Schema
+/// message declares the COMPRESSED_BODY feature (a file footer declares it whenever
+/// compression was declared or used). Use NANOARROW_IPC_COMPRESSION_LEVEL_DEFAULT for
+/// the codec's default level.
+///
+/// Returns EINVAL for an unknown compression type or an out-of-range compression_level,
+/// and ENOTSUP if the compression type is not supported by this build of nanoarrow.
+NANOARROW_DLL ArrowErrorCode ArrowIpcWriterSetCompression(
+    struct ArrowIpcWriter* writer, enum ArrowIpcCompressionType compression_type,
+    int compression_level, struct ArrowError* error);
+
+/// \brief Set the custom metadata of the next RecordBatch message
+///
+/// The metadata (Message::custom_metadata, in the representation built by
+/// ArrowMetadataBuilderInit()/ArrowMetadataBuilderAppend()) is held by the writer and
+/// attached to the next RecordBatch message written by ArrowIpcWriterWriteArrayView()
+/// or ArrowIpcWriterWriteArrayStream(). It is not attached to any DictionaryBatch
+/// message written before that RecordBatch, so it can be set ahead of a call that
+/// writes dictionaries and a batch together. The writer takes ownership of metadata
+/// (it is moved and left empty); pass NULL to clear metadata that has been set but not
+/// yet written. If a write returns an error, metadata that was set may still be held
+/// for a later RecordBatch; pass NULL to clear it if that matters.
+NANOARROW_DLL ArrowErrorCode
+ArrowIpcWriterSetMessageMetadata(struct ArrowIpcWriter* writer,
+                                 struct ArrowBuffer* metadata, struct ArrowError* error);
+
 /// \brief Write a schema to the output byte stream
 ///
 /// Errors are propagated from the underlying encoder and output byte stream.
@@ -878,7 +1203,54 @@ NANOARROW_DLL ArrowErrorCode ArrowIpcWriterWriteArrayView(struct ArrowIpcWriter*
                                                           const struct ArrowArrayView* in,
                                                           struct ArrowError* error);
 
+/// \brief Write an array view and the dictionaries it references
+///
+/// Writes a DictionaryBatch message for each dictionary-encoded field of in, followed
+/// by the RecordBatch itself, as ArrowIpcWriterWriteArrayStream() does for each array
+/// of a stream. This lets a caller that produces batches one at a time (rather than
+/// from an ArrowArrayStream) write dictionary-encoded data. Dictionary IDs are
+/// assigned in the same order as when the schema was written, and nested dictionaries
+/// are written before the dictionaries that refer to them.
+///
+/// Because in is borrowed, its dictionaries are not compared with those of earlier
+/// batches (as ArrowIpcWriterWriteArrayStream() does to skip unchanged ones): each
+/// dictionary is written in full before every RecordBatch, replacing the previous
+/// one. In file mode, where a dictionary ID may only be written once, this means only
+/// one batch with dictionaries can be written this way. in must not be NULL; use
+/// ArrowIpcWriterWriteArrayView() to write EOS.
+///
+/// Errors are propagated from the underlying encoder and output byte stream.
+NANOARROW_DLL ArrowErrorCode ArrowIpcWriterWriteArrayViewWithDictionaries(
+    struct ArrowIpcWriter* writer, const struct ArrowArrayView* in,
+    struct ArrowError* error);
+
+/// \brief Write a DictionaryBatch message to the output byte stream
+///
+/// dictionary_id must match the id assigned to the dictionary-encoded field in the
+/// schema. is_delta selects DictionaryBatch.isDelta. values_view must not itself be
+/// dictionary-encoded. The writer does not check that a schema was already written.
+/// values_view is always written: the writer only sees a borrowed view and cannot
+/// check whether it is identical to a dictionary that was already written. When
+/// writing a file, returns ENOTSUP for a delta or for a dictionary_id that was already
+/// written (IPC files do not support dictionary replacement).
+///
+/// Errors are propagated from the underlying encoder and output byte stream.
+NANOARROW_DLL ArrowErrorCode ArrowIpcWriterWriteDictionaryBatch(
+    struct ArrowIpcWriter* writer, int64_t dictionary_id, char is_delta,
+    const struct ArrowArrayView* values_view, struct ArrowError* error);
+
 /// \brief Write an entire stream (including EOS) to the output byte stream
+///
+/// Dictionaries are written before the first array that references them. For
+/// subsequent arrays, a dictionary is written again (as a replacement) unless it has
+/// the same length, offset, and null count and points to the same buffers as the
+/// corresponding dictionary of the previous array (e.g., because the producer shares
+/// one dictionary among all arrays of the stream). The variadic buffer sizes of a
+/// BinaryView or StringView array are not compared, since producers may generate them
+/// on each export. To ensure that buffer addresses
+/// are not reused for different values, the previous array is kept alive until the
+/// next array is written. Buffers must not be modified while they are referenced by
+/// an exported array. When writing a file, a changed dictionary returns ENOTSUP.
 ///
 /// Errors are propagated from the underlying encoder, array stream, and output byte
 /// stream.

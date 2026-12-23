@@ -359,10 +359,10 @@ string RouteClauses::Empty() {
 	if (route.empty_status < 100 || route.empty_status > 599) {
 		return "EMPTY STATUS must be a valid HTTP status code";
 	}
-	// BODY BLOB and BODY TYPE are clauses of the route, not of EMPTY STATUS.
+	// BODY BLOB, BODY ARROW and BODY TYPE are clauses of the route, not of EMPTY STATUS.
 	auto body = rest;
 	if (!QuackapiConsumeKeyword(body, "BODY") || body.empty() || QuackapiStartsWithKeyword(body, "BLOB") ||
-	    QuackapiStartsWithKeyword(body, "TYPE")) {
+	    QuackapiStartsWithKeyword(body, "TYPE") || StringUtil::StartsWith(StringUtil::Upper(body), "ARROW")) {
 		return string();
 	}
 	if (QuackapiStartsWithKeyword(body, "SCHEMA")) {

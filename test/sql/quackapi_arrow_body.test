@@ -1,0 +1,162 @@
+# name: test/sql/quackapi_arrow_body.test
+# description: BODY ARROW: the clause, quackapi_body(), and the answers for bodies that do not fit
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR);
+
+# An Arrow answer is the body that the routes below get.
+statement ok
+CREATE ROUTE source GET '/source' FORMAT arrow AS
+SELECT i::BIGINT AS id, 'item ' || i AS name, i * 2 AS extra FROM range($n::BIGINT) t(i);
+
+statement ok
+CREATE ROUTE load POST '/load' STATUS 201 BODY ARROW (id INTEGER, name VARCHAR) AS
+INSERT INTO items SELECT * FROM quackapi_body() RETURNING id;
+
+statement ok
+SET VARIABLE three = (SELECT body FROM quackapi_request('GET', '/source?n=3'));
+
+statement ok
+SET VARIABLE five = (SELECT body FROM quackapi_request('GET', '/source?n=5'));
+
+statement ok
+SET VARIABLE one = (SELECT body FROM quackapi_request('GET', '/source?n=1'));
+
+statement ok
+SET VARIABLE none = (SELECT body FROM quackapi_request('GET', '/source?n=0'));
+
+statement ok
+CREATE MACRO send(path, rows, type := 'application/vnd.apache.arrow.stream') AS TABLE
+SELECT status, decode(body) AS body
+FROM quackapi_request('POST', path, getvariable(rows), headers := MAP {'Content-Type': type});
+
+query II
+FROM send('/load', 'three');
+----
+201	[{"id":0},{"id":1},{"id":2}]
+
+query II
+FROM items ORDER BY id;
+----
+0	item 0
+1	item 1
+2	item 2
+
+# A duplicate key answers as it does for any other insert, and adds nothing.
+query II
+SELECT status, (SELECT count(*) FROM items) FROM send('/load', 'five');
+----
+409	3
+
+query II
+FROM send('/load', 'one', type := 'application/json');
+----
+415	{"detail":[{"loc":["body"],"msg":"BODY ARROW requires application/vnd.apache.arrow.stream","type":"unsupported_media_type"}]}
+
+# All missing columns at once.
+statement ok
+CREATE ROUTE strict POST '/strict' BODY ARROW(id INTEGER, colour VARCHAR, size INTEGER) AS SELECT * FROM quackapi_body();
+
+query II
+FROM send('/strict', 'one');
+----
+422	{"detail":[{"loc":["body","colour"],"msg":"Field required","type":"missing"},{"loc":["body","size"],"msg":"Field required","type":"missing"}]}
+
+# A value that does not convert is the client's mistake.
+statement ok
+CREATE ROUTE numbers POST '/numbers' BODY ARROW (name INTEGER) AS SELECT * FROM quackapi_body();
+
+query I
+SELECT status FROM send('/numbers', 'one');
+----
+422
+
+# Without a column list the columns are the client's.
+statement ok
+CREATE ROUTE anything POST '/anything' BODY ARROW AS SELECT extra + $more::INTEGER AS extra FROM quackapi_body();
+
+query II
+FROM send('/anything?more=1', 'three');
+----
+200	[{"extra":1},{"extra":3},{"extra":5}]
+
+query I
+SELECT status FROM send('/anything', 'three');
+----
+422
+
+query II
+SELECT status, decode(body) LIKE '%arrow_invalid%' FROM quackapi_request('POST', '/anything?more=1', 'nonsense',
+  headers := MAP {'Content-Type': 'application/vnd.apache.arrow.stream'});
+----
+422	true
+
+# A streamed answer reads the same body.
+statement ok
+CREATE ROUTE streamed POST '/streamed' FORMAT ndjson BODY ARROW WITH (stream := true) AS SELECT name FROM quackapi_body();
+
+query I
+SELECT status FROM send('/streamed', 'three');
+----
+200
+
+# After EMPTY STATUS, BODY can be the start of either clause.
+statement ok
+CREATE ROUTE none POST '/none' EMPTY STATUS 404 BODY ARROW AS SELECT * FROM quackapi_body();
+
+query I
+SELECT status FROM send('/none', 'none');
+----
+404
+
+# The limits of the clause.
+statement error
+CREATE ROUTE bad GET '/bad' BODY ARROW AS SELECT 1;
+----
+BODY ARROW requires POST, PUT or PATCH
+
+statement error
+CREATE ROUTE bad POST '/bad' BODY ARROW BODY BLOB AS SELECT 1;
+----
+cannot be combined
+
+statement error
+CREATE ROUTE bad POST '/bad' BODY ARROW BODY SCHEMA '{}' AS SELECT 1;
+----
+BODY ARROW cannot be combined with BODY TYPE or BODY SCHEMA
+
+statement error
+CREATE ROUTE bad POST '/bad' BODY ARROW (id INTEGER PRIMARY KEY) AS SELECT 1;
+----
+a column takes a name and a type only
+
+statement error
+CREATE ROUTE bad POST '/bad' BODY ARROW (id NOSUCHTYPE) AS SELECT * FROM quackapi_body();
+----
+NOSUCHTYPE
+
+statement error
+CREATE ROUTE bad POST '/bad' BODY ARROW (id INTEGER) AS SELECT nosuch FROM quackapi_body();
+----
+nosuch
+
+statement error
+FROM quackapi_body();
+----
+works only in the SQL of a route with BODY ARROW
+
+statement error
+CREATE ROUTE bad GET '/bad' FORMAT parquet WITH (stream := true) AS SELECT 1;
+----
+stream := true needs FORMAT csv, FORMAT ndjson or FORMAT arrow
+
+# The API description says what to send.
+query II
+SELECT contains(body, '"application/vnd.apache.arrow.stream":{"schema":{"type":"string","format":"binary"}}'),
+       contains(body, 'with the columns id INTEGER, name VARCHAR')
+FROM (SELECT decode(body) AS body FROM quackapi_request('GET', '/openapi.json'));
+----
+true	true

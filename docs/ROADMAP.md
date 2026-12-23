@@ -175,7 +175,7 @@ Where FastAPI has no equivalent, record that as a row. Do not drop the test.
 | F14: TLS in the server | DuckDB's bundled mbedtls is cryptography only, with no TLS code, so httplib cannot use it. A private copy adds 0.6 MB (mbedtls) or 5.1 MB (OpenSSL), and every security fix in it would need a quackapi release; mbedtls 3.6 support ends in March 2027. HTTPS comes from a proxy: `docs/guide/https.md` has tested Caddy and nginx configurations (F18). |
 | HTTP/2 | The vendored httplib server has none, and uvicorn has none either, so it is not a reason to pick FastAPI. A proxy gives it to both. |
 | Running Python validators from imported Pydantic models | It needs a Python runtime in the server. `quack_from_fastapi` reports them as unsupported; keep that boundary explicit. |
-| An Arrow Flight server | The available extensions are clients. Arrow IPC over HTTP is already served. |
+| An Arrow Flight server | It needs gRPC, a second server and port in the process, and its own way to log in, while auth, row policies, rate limits and proxies all work on HTTP here. Routes stream and accept Arrow IPC over HTTP, which the same clients read. DuckDB extensions for Flight exist, but they are clients. |
 | Many concurrent writers to one DuckDB file | DuckDB has one writer per file. Say so plainly in the docs and measure write routes against Postgres. |
 | WebAssembly, Windows arm64 | No server sockets on wasm; no CI builder for the other. |
 | Speed tests on shared CI runners | Timing there is noise. Only answer tests go in CI (T3). |

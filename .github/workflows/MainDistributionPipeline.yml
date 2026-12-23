@@ -164,6 +164,11 @@ jobs:
       - name: Set up uv for HTTP pool shutdown
         uses: astral-sh/setup-uv@v6
 
+      - name: Verify Arrow with pyarrow, pandas, Polars and JavaScript
+        run: |
+          npm install --prefix "$RUNNER_TEMP/arrow" apache-arrow@21.1.0
+          uv run --no-project --with pyarrow==27.0.0 --with pandas --with polars python test/python/test_arrow.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension "$RUNNER_TEMP/arrow"
+
       # Core httpfs: the community repository has no v2.0.0 httpfs build, and
       # the SQLLogic steps above already autoinstall core httpfs into ~/.duckdb.
       - name: Run HTTP pool shutdown regression

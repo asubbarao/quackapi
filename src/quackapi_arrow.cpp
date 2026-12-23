@@ -28,7 +28,6 @@
 #include "quackapi_arrow_codecs.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_state.hpp"
-#include "utf8proc_wrapper.hpp"
 
 namespace duckdb {
 
@@ -196,7 +195,7 @@ namespace {
 //! arrive as their storage type, and a declared column or a cast in the handler converts them with DuckDB's checks.
 bool KeepsExtension(const ArrowSchema &schema) {
 	ArrowSchemaMetadata metadata(schema.metadata);
-	auto name = metadata.GetExtensionName();
+	auto name = metadata.GetOption(ArrowSchemaMetadata::ARROW_EXTENSION_NAME);
 	if (name == "arrow.uuid" || name == "arrow.bool8" || name == "geoarrow.wkb") {
 		return true;
 	}
@@ -230,36 +229,25 @@ int64_t LargestTime(const ArrowSchema &schema) {
 	                         : 0;
 }
 
-//! What DuckDB takes on trust and nanoarrow does not check. Stored, text that is not UTF-8 and times outside a day
-//! would break every later query that reads them.
-void CheckValues(const ArrowArrayView &view, const ArrowSchema &schema, const string &column) {
-	const auto largest_time = LargestTime(schema);
-	const bool text = view.storage_type == NANOARROW_TYPE_STRING || view.storage_type == NANOARROW_TYPE_LARGE_STRING ||
-	                  view.storage_type == NANOARROW_TYPE_STRING_VIEW;
-	// With a dictionary the values are indexes into it.
-	if (!schema.dictionary && (text || largest_time)) {
-		for (int64_t row = 0; row < view.length; row++) {
-			if (ArrowArrayViewIsNull(&view, row)) {
-				continue;
-			}
-			if (text) {
-				auto value = ArrowArrayViewGetStringUnsafe(&view, row);
-				if (!Utf8Proc::IsValid(value.data, NumericCast<size_t>(value.size_bytes))) {
-					throw InvalidInputException("column \"%s\" holds text that is not valid UTF-8", column);
-				}
-			} else {
-				auto value = ArrowArrayViewGetIntUnsafe(&view, row);
-				if (value < 0 || value > largest_time) {
-					throw InvalidInputException("column \"%s\" holds a time outside of a day", column);
-				}
-			}
+//! nanoarrow checks the structure and that text is UTF-8, but not the range of times, which DuckDB takes on trust: one
+//! outside a day, once stored, breaks every later query that prints it.
+void CheckTimes(const ArrowArrayView &view, const ArrowSchema &schema, const string &column) {
+	const auto largest = LargestTime(schema);
+	// With a dictionary the values here are indexes into it.
+	for (int64_t row = 0; largest && !schema.dictionary && row < view.length; row++) {
+		if (ArrowArrayViewIsNull(&view, row)) {
+			continue;
+		}
+		auto value = ArrowArrayViewGetIntUnsafe(&view, row);
+		if (value < 0 || value > largest) {
+			throw InvalidInputException("column \"%s\" holds a time outside of a day", column);
 		}
 	}
 	for (int64_t child = 0; child < view.n_children; child++) {
-		CheckValues(*view.children[child], *schema.children[child], column);
+		CheckTimes(*view.children[child], *schema.children[child], column);
 	}
 	if (view.dictionary && schema.dictionary) {
-		CheckValues(*view.dictionary, *schema.dictionary, column);
+		CheckTimes(*view.dictionary, *schema.dictionary, column);
 	}
 }
 
@@ -307,6 +295,7 @@ QuackapiArrowBody::QuackapiArrowBody(const string &body, idx_t max_bytes) {
 	StreamHolder reader;
 	ArrowIpcArrayStreamReaderOptions options;
 	options.field_index = -1;
+	options.validation_level = NANOARROW_VALIDATION_LEVEL_FULL;
 	options.use_shared_buffers = ArrowSharedBufferIsThreadSafe();
 	if (ArrowIpcArrayStreamReaderInit(&reader.stream, &source, &options) != NANOARROW_OK) {
 		source.release(&source);
@@ -343,7 +332,7 @@ QuackapiArrowBody::QuackapiArrowBody(const string &body, idx_t max_bytes) {
 			CheckArrow(ArrowArrayViewSetArray(&rows.view, &batch->arrow_array, &error), error, "check");
 			for (int64_t column = 0; column < rows.view.n_children; column++) {
 				auto name = schema.children[column]->name;
-				CheckValues(*rows.view.children[column], *schema.children[column], name ? name : "");
+				CheckTimes(*rows.view.children[column], *schema.children[column], name ? name : "");
 			}
 			batches.push_back(std::move(batch));
 		}

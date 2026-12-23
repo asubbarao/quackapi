@@ -355,6 +355,18 @@ Scalar. `true` when the password made the hash. A hash that is NULL or malformed
 
 ---
 
+## Request body
+
+### `quackapi_body()`
+
+The rows of an Arrow request body, inside the handler of a [`BODY ARROW`](ddl.md#arrow-request-bodies) route. Its columns
+are the ones the route declares, or the client's when it declares none. It is an error anywhere else.
+
+```sql
+CREATE ROUTE add_items POST '/items' BODY ARROW (id INTEGER, name VARCHAR) AS
+INSERT INTO items SELECT * FROM quackapi_body();
+```
+
 ## Errors
 
 ### `quackapi_error(status, detail [, headers])`

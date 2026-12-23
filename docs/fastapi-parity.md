@@ -101,7 +101,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `Query(pattern=…)`, `list[str] = Query()`, `date`, `Decimal`, `Enum` | `PATTERN '…'`, `PARAM tag VARCHAR[]`, any DuckDB type |
 | `{name:path}` | `{name:path}` |
 | `Response(status_code=…, headers=…)` | columns `response_status` and `response_headers` |
-| `StreamingResponse` for an export | [`WITH (stream := true)`](guide/response-formats.md#large-csv-and-ndjson-answers-sent-as-they-are-made) |
+| `StreamingResponse` for an export | [`WITH (stream := true)`](guide/response-formats.md#large-csv-ndjson-and-arrow-answers-sent-as-they-are-made) |
 | `summary=`, `description=`, `tags=`, `deprecated=` | `SUMMARY`, `DESCRIPTION`, `TAGS`, `DEPRECATED` |
 | passlib or pwdlib | [`quackapi_hash_password`, `quackapi_verify_password`](guide/auth.md#passwords) |
 | Returning one object | `ENVELOPE object` |

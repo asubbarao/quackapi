@@ -28,7 +28,7 @@
 // ENODATA is an XSI extension and is not defined by all libcs (e.g., older
 // Windows/MinGW toolchains used by R 3.6, FreeBSD, and OpenBSD).
 #if !defined(ENODATA)
-#define ENODATA 120
+#define ENODATA ENOENT
 #endif
 
 #define NANOARROW_IPC_MAGIC "ARROW1"
@@ -47,8 +47,12 @@ struct ArrowIpcField {
   // array is scratch space for any intermediary allocations (i.e., it is never moved
   // to the user).
   struct ArrowArray* array;
-  // The cumulative number of buffers preceding this node.
+  // The cumulative number of buffers preceding this node, not counting the variadic
+  // buffers of any BinaryView or StringView nodes (which vary between messages).
   int64_t buffer_offset;
+  // The cumulative number of BinaryView or StringView nodes preceding this node (i.e.,
+  // the number of RecordBatch.variadicBufferCounts entries that precede its own).
+  int64_t variadic_buffer_count_offset;
   // Dictionary identifier (or NANOARROW_IPC_NO_DICTIONARY_ID if this is not a
   // dictionary-encoded field)
   int64_t dictionary_id;
@@ -75,12 +79,19 @@ struct ArrowIpcDecoderPrivate {
   // the ArrowArrayView/ArrowArray where the depth-first buffer/field walk should start.
   struct ArrowIpcField* fields;
   // The number of buffers that future RecordBatch messages must have to match the schema
-  // that has been set.
+  // that has been set (plus the number of variadic buffers in each message).
   int64_t n_buffers;
   // The number of union fields in the Schema.
   int64_t n_union_fields;
+  // The number of BinaryView and StringView fields in the Schema (i.e., the number of
+  // variadicBufferCounts entries that future RecordBatch messages must have).
+  int64_t n_variadic_buffer_counts;
   // A pointer to the last flatbuffers message.
   const void* last_message;
+  // The custom_metadata of the last flatbuffers Message (i.e., Message.custom_metadata,
+  // which is distinct from the metadata of the Schema or Field it may contain). This is
+  // NULL if the last message had no custom_metadata.
+  ns(KeyValue_vec_t) last_message_metadata;
   // Storage for a DictionaryBatch
   struct ArrowIpcDictionaryBatch dictionary;
   // Storage for a Footer
@@ -333,16 +344,82 @@ static ArrowErrorCode ArrowIpcDictionaryReplace(struct ArrowIpcDictionary* dicti
   return NANOARROW_OK;
 }
 
-static ArrowErrorCode ArrowIpcDictionaryAppend(struct ArrowIpcDictionary* dictionary,
-                                               struct ArrowArray* value,
-                                               struct ArrowError* error) {
-  if (dictionary->current_value.release != NULL &&
-      dictionary->current_value.length != 0) {
-    ArrowErrorSet(error, "Dictionary concatenation is not yet supported");
-    return ENOTSUP;
+// Point dictionaries of dst (and its children) at those of src, which reflect
+// the most recent value of any nested dictionaries.
+static ArrowErrorCode ArrowIpcArraySetDictionaries(struct ArrowArray* dst,
+                                                   const struct ArrowArray* src) {
+  if (src->dictionary != NULL) {
+    NANOARROW_DCHECK(dst->dictionary != NULL);
+    if (dst->dictionary->release != NULL) {
+      ArrowArrayRelease(dst->dictionary);
+    }
+    NANOARROW_RETURN_NOT_OK(ArrowArrayCloneShared(src->dictionary, dst->dictionary));
   }
 
-  NANOARROW_RETURN_NOT_OK(ArrowIpcDictionaryReplace(dictionary, value, error));
+  for (int64_t i = 0; i < src->n_children; i++) {
+    NANOARROW_RETURN_NOT_OK(
+        ArrowIpcArraySetDictionaries(dst->children[i], src->children[i]));
+  }
+
+  return NANOARROW_OK;
+}
+
+// Append the values of current and then value into combined, which must have been
+// initialized from array_view. array_view is used as scratch space to view current
+// and value.
+static ArrowErrorCode ArrowIpcDictionaryConcatenate(struct ArrowArray* combined,
+                                                    const struct ArrowArray* current,
+                                                    const struct ArrowArray* value,
+                                                    struct ArrowArrayView* array_view,
+                                                    struct ArrowError* error) {
+  if (current->length > INT64_MAX - value->length) {
+    ArrowErrorSet(error,
+                  "Expected dictionary length plus delta length to fit in int64 "
+                  "but found %" PRId64 " and %" PRId64,
+                  current->length, value->length);
+    return EOVERFLOW;
+  }
+
+  NANOARROW_RETURN_NOT_OK_WITH_ERROR(ArrowArrayStartAppending(combined), error);
+  NANOARROW_RETURN_NOT_OK_WITH_ERROR(
+      ArrowArrayReserve(combined, current->length + value->length), error);
+
+  NANOARROW_RETURN_NOT_OK(ArrowArrayViewSetArray(array_view, current, error));
+  NANOARROW_RETURN_NOT_OK(
+      ArrowArrayAppendStorageFromArrayView(combined, array_view, error));
+  NANOARROW_RETURN_NOT_OK(ArrowArrayViewSetArray(array_view, value, error));
+  NANOARROW_RETURN_NOT_OK(
+      ArrowArrayAppendStorageFromArrayView(combined, array_view, error));
+
+  NANOARROW_RETURN_NOT_OK_WITH_ERROR(ArrowIpcArraySetDictionaries(combined, value),
+                                     error);
+  return ArrowArrayFinishBuildingDefault(combined, error);
+}
+
+// On success, value is released and the dictionary's current value is replaced
+// with the concatenation of its previous value and value. Previously exported
+// clones of the dictionary keep referencing the previous value.
+static ArrowErrorCode ArrowIpcDictionaryAppend(struct ArrowIpcDictionary* dictionary,
+                                               struct ArrowArray* value,
+                                               struct ArrowArrayView* array_view,
+                                               struct ArrowError* error) {
+  if (dictionary->current_value.release == NULL ||
+      dictionary->current_value.length == 0) {
+    return ArrowIpcDictionaryReplace(dictionary, value, error);
+  }
+
+  struct ArrowArray combined;
+  NANOARROW_RETURN_NOT_OK(ArrowArrayInitFromArrayView(&combined, array_view, error));
+  int result = ArrowIpcDictionaryConcatenate(&combined, &dictionary->current_value, value,
+                                             array_view, error);
+  if (result != NANOARROW_OK) {
+    ArrowArrayRelease(&combined);
+    return result;
+  }
+
+  // On failure, ArrowIpcDictionaryReplace() releases combined
+  NANOARROW_RETURN_NOT_OK(ArrowIpcDictionaryReplace(dictionary, &combined, error));
+  ArrowArrayRelease(value);
   return NANOARROW_OK;
 }
 
@@ -640,50 +717,85 @@ static inline int32_t ArrowIpcReadInt32LE(struct ArrowBufferView* data, int swap
   return value;
 }
 
-static int ArrowIpcDecoderSetMetadata(struct ArrowSchema* schema,
-                                      ns(KeyValue_vec_t) kv_vec,
-                                      struct ArrowError* error) {
+// Visits each key/value pair in a flatbuffers vector of KeyValue.
+//
+// Keys and values point into the message and are passed with an explicit size because
+// both are optional fields whose content may contain embedded nulls; a KeyValue with no
+// key or no value is visited with an empty string view.
+static ArrowErrorCode ArrowIpcDecoderVisitMetadata(
+    ns(KeyValue_vec_t) kv_vec, ArrowIpcMessageMetadataVisitFunction visit,
+    void* private_data, struct ArrowError* error) {
   int64_t n_pairs = ns(KeyValue_vec_len(kv_vec));
-  if (n_pairs == 0) {
-    return NANOARROW_OK;
+
+  for (int64_t i = 0; i < n_pairs; i++) {
+    ns(KeyValue_table_t) kv = ns(KeyValue_vec_at(kv_vec, _ArrowInt64ToSizeT(i)));
+    flatbuffers_string_t key = ns(KeyValue_key(kv));
+    flatbuffers_string_t value = ns(KeyValue_value(kv));
+
+    struct ArrowStringView key_view = {key ? key : "",
+                                       (int64_t)flatbuffers_string_len(key)};
+    struct ArrowStringView value_view = {value ? value : "",
+                                         (int64_t)flatbuffers_string_len(value)};
+    NANOARROW_RETURN_NOT_OK(visit(key_view, value_view, private_data, error));
   }
 
+  return NANOARROW_OK;
+}
+
+static ArrowErrorCode ArrowIpcDecoderAppendMetadata(struct ArrowStringView key,
+                                                    struct ArrowStringView value,
+                                                    void* private_data,
+                                                    struct ArrowError* error) {
+  int result = ArrowMetadataBuilderAppend((struct ArrowBuffer*)private_data, key, value);
+  if (result != NANOARROW_OK) {
+    ArrowErrorSet(error, "ArrowMetadataBuilderAppend() failed");
+  }
+
+  return result;
+}
+
+// Packs a flatbuffers vector of KeyValue into nanoarrow's metadata representation.
+// out is initialized by this function and will be empty if kv_vec contains no pairs.
+static int ArrowIpcDecoderBuildMetadata(ns(KeyValue_vec_t) kv_vec,
+                                        struct ArrowBuffer* out,
+                                        struct ArrowError* error) {
+  int result = ArrowMetadataBuilderInit(out, NULL);
+  if (result != NANOARROW_OK) {
+    ArrowBufferReset(out);
+    ArrowErrorSet(error, "ArrowMetadataBuilderInit() failed");
+    return result;
+  }
+
+  int64_t n_pairs = ns(KeyValue_vec_len(kv_vec));
   if (n_pairs > 2147483647) {
+    ArrowBufferReset(out);
     ArrowErrorSet(error,
                   "Expected between 0 and 2147483647 key/value pairs but found %" PRId64,
                   n_pairs);
     return EINVAL;
   }
 
-  struct ArrowBuffer buf;
-  struct ArrowStringView key;
-  struct ArrowStringView value;
-  ns(KeyValue_table_t) kv;
-
-  int result = ArrowMetadataBuilderInit(&buf, NULL);
+  result =
+      ArrowIpcDecoderVisitMetadata(kv_vec, &ArrowIpcDecoderAppendMetadata, out, error);
   if (result != NANOARROW_OK) {
-    ArrowBufferReset(&buf);
-    ArrowErrorSet(error, "ArrowMetadataBuilderInit() failed");
+    ArrowBufferReset(out);
     return result;
   }
 
-  for (int64_t i = 0; i < n_pairs; i++) {
-    kv = ns(KeyValue_vec_at(kv_vec, i));
+  return NANOARROW_OK;
+}
 
-    key.data = ns(KeyValue_key(kv));
-    key.size_bytes = strlen(key.data);
-    value.data = ns(KeyValue_value(kv));
-    value.size_bytes = strlen(value.data);
-
-    result = ArrowMetadataBuilderAppend(&buf, key, value);
-    if (result != NANOARROW_OK) {
-      ArrowBufferReset(&buf);
-      ArrowErrorSet(error, "ArrowMetadataBuilderAppend() failed");
-      return result;
-    }
+static int ArrowIpcDecoderSetMetadata(struct ArrowSchema* schema,
+                                      ns(KeyValue_vec_t) kv_vec,
+                                      struct ArrowError* error) {
+  if (ns(KeyValue_vec_len(kv_vec)) == 0) {
+    return NANOARROW_OK;
   }
 
-  result = ArrowSchemaSetMetadata(schema, (const char*)buf.data);
+  struct ArrowBuffer buf;
+  NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderBuildMetadata(kv_vec, &buf, error));
+
+  int result = ArrowSchemaSetMetadata(schema, (const char*)buf.data);
   ArrowBufferReset(&buf);
   if (result != NANOARROW_OK) {
     ArrowErrorSet(error, "ArrowSchemaSetMetadata() failed");
@@ -1063,7 +1175,7 @@ static int ArrowIpcDecoderSetTypeUnion(struct ArrowSchema* schema,
 
       for (int64_t i = 1; i < n_type_ids; i++) {
         n_chars = snprintf(format_cursor, format_out_size, ",%" PRId32,
-                           flatbuffers_int32_vec_at(type_ids, i));
+                           flatbuffers_int32_vec_at(type_ids, _ArrowInt64ToSizeT(i)));
         format_cursor += n_chars;
         format_out_size -= n_chars;
 
@@ -1098,48 +1210,66 @@ static int ArrowIpcDecoderSetTypeUnion(struct ArrowSchema* schema,
   return ArrowIpcDecoderSetTypeSimpleNested(schema, union_types_str, error);
 }
 
+static int ArrowIpcDecoderSetTypeRunEndEncoded(struct ArrowSchema* schema,
+                                               int64_t n_children,
+                                               struct ArrowError* error) {
+  // The RunEndEncoded type table has no parameters: the run ends and values
+  // types are carried by its two children (run_ends, then values)
+  if (n_children != 2) {
+    ArrowErrorSet(error,
+                  "Expected RunEndEncoded field to have exactly two children but found "
+                  "%" PRId64,
+                  n_children);
+    return EINVAL;
+  }
+
+  return ArrowIpcDecoderSetTypeSimpleNested(schema, "+r", error);
+}
+
 static int ArrowIpcDecoderSetType(struct ArrowSchema* schema, ns(Field_table_t) field,
                                   int64_t n_children, struct ArrowError* error) {
-  int type_type = ns(Field_type_type(field));
+  ns(Type_union_type_t) type_type = ns(Field_type_type(field));
+  flatbuffers_generic_t type = ns(Field_type_get(field));
+  if (type == NULL) {
+    ArrowErrorSet(error, "Field type '%s' has no value", ns(Type_type_name(type_type)));
+    return EINVAL;
+  }
+
   switch (type_type) {
     case ns(Type_Null):
       return ArrowIpcDecoderSetTypeSimple(schema, NANOARROW_TYPE_NA, error);
     case ns(Type_Bool):
       return ArrowIpcDecoderSetTypeSimple(schema, NANOARROW_TYPE_BOOL, error);
     case ns(Type_Int):
-      return ArrowIpcDecoderSetTypeInt(schema, ns(Field_type_get(field)), error);
+      return ArrowIpcDecoderSetTypeInt(schema, type, error);
     case ns(Type_FloatingPoint):
-      return ArrowIpcDecoderSetTypeFloatingPoint(schema, ns(Field_type_get(field)),
-                                                 error);
+      return ArrowIpcDecoderSetTypeFloatingPoint(schema, type, error);
     case ns(Type_Decimal):
-      return ArrowIpcDecoderSetTypeDecimal(schema, ns(Field_type_get(field)), error);
+      return ArrowIpcDecoderSetTypeDecimal(schema, type, error);
     case ns(Type_Binary):
       return ArrowIpcDecoderSetTypeSimple(schema, NANOARROW_TYPE_BINARY, error);
     case ns(Type_LargeBinary):
       return ArrowIpcDecoderSetTypeSimple(schema, NANOARROW_TYPE_LARGE_BINARY, error);
     case ns(Type_FixedSizeBinary):
-      return ArrowIpcDecoderSetTypeFixedSizeBinary(schema, ns(Field_type_get(field)),
-                                                   error);
+      return ArrowIpcDecoderSetTypeFixedSizeBinary(schema, type, error);
     case ns(Type_BinaryView):
-      ArrowErrorSet(error, "BinaryView not yet supported in IPC reader");
-      return ENOTSUP;
+      return ArrowIpcDecoderSetTypeSimple(schema, NANOARROW_TYPE_BINARY_VIEW, error);
     case ns(Type_Utf8):
       return ArrowIpcDecoderSetTypeSimple(schema, NANOARROW_TYPE_STRING, error);
     case ns(Type_LargeUtf8):
       return ArrowIpcDecoderSetTypeSimple(schema, NANOARROW_TYPE_LARGE_STRING, error);
     case ns(Type_Utf8View):
-      ArrowErrorSet(error, "Utf8View not yet supported in IPC reader");
-      return ENOTSUP;
+      return ArrowIpcDecoderSetTypeSimple(schema, NANOARROW_TYPE_STRING_VIEW, error);
     case ns(Type_Date):
-      return ArrowIpcDecoderSetTypeDate(schema, ns(Field_type_get(field)), error);
+      return ArrowIpcDecoderSetTypeDate(schema, type, error);
     case ns(Type_Time):
-      return ArrowIpcDecoderSetTypeTime(schema, ns(Field_type_get(field)), error);
+      return ArrowIpcDecoderSetTypeTime(schema, type, error);
     case ns(Type_Timestamp):
-      return ArrowIpcDecoderSetTypeTimestamp(schema, ns(Field_type_get(field)), error);
+      return ArrowIpcDecoderSetTypeTimestamp(schema, type, error);
     case ns(Type_Duration):
-      return ArrowIpcDecoderSetTypeDuration(schema, ns(Field_type_get(field)), error);
+      return ArrowIpcDecoderSetTypeDuration(schema, type, error);
     case ns(Type_Interval):
-      return ArrowIpcDecoderSetTypeInterval(schema, ns(Field_type_get(field)), error);
+      return ArrowIpcDecoderSetTypeInterval(schema, type, error);
     case ns(Type_Struct_):
       return ArrowIpcDecoderSetTypeSimpleNested(schema, "+s", error);
     case ns(Type_List):
@@ -1147,20 +1277,17 @@ static int ArrowIpcDecoderSetType(struct ArrowSchema* schema, ns(Field_table_t) 
     case ns(Type_LargeList):
       return ArrowIpcDecoderSetTypeSimpleNested(schema, "+L", error);
     case ns(Type_FixedSizeList):
-      return ArrowIpcDecoderSetTypeFixedSizeList(schema, ns(Field_type_get(field)),
-                                                 error);
+      return ArrowIpcDecoderSetTypeFixedSizeList(schema, type, error);
     case ns(Type_ListView):
     case ns(Type_LargeListView):
       ArrowErrorSet(error, "ListView/LargeListView not yet supported in IPC reader");
       return ENOTSUP;
     case ns(Type_Map):
-      return ArrowIpcDecoderSetTypeMap(schema, ns(Field_type_get(field)), error);
+      return ArrowIpcDecoderSetTypeMap(schema, type, error);
     case ns(Type_Union):
-      return ArrowIpcDecoderSetTypeUnion(schema, ns(Field_type_get(field)), n_children,
-                                         error);
+      return ArrowIpcDecoderSetTypeUnion(schema, type, n_children, error);
     case ns(Type_RunEndEncoded):
-      ArrowErrorSet(error, "RunEndEncoded not yet supported in IPC reader");
-      return ENOTSUP;
+      return ArrowIpcDecoderSetTypeRunEndEncoded(schema, n_children, error);
     default:
       ArrowErrorSet(error, "Unrecognized Field type with value %d", type_type);
       return EINVAL;
@@ -1190,6 +1317,9 @@ static int ArrowIpcSetDictionaryEncoding(
       return EINVAL;
   }
 
+  int64_t field_flags = schema->flags;
+  schema->flags |= ARROW_FLAG_NULLABLE;
+
   struct ArrowSchema tmp;
   ArrowSchemaMove(schema, &tmp);
 
@@ -1207,11 +1337,21 @@ static int ArrowIpcSetDictionaryEncoding(
                                      error);
   NANOARROW_RETURN_NOT_OK_WITH_ERROR(ArrowSchemaSetName(schema->dictionary, ""), error);
 
-  NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderSetTypeInt(
-      schema, ns(DictionaryEncoding_indexType_get(dictionary_encoding)), error));
+  // Schema.fbs: "If this field is null, the indices must be signed int32."
+  if (ns(DictionaryEncoding_indexType_is_present(dictionary_encoding))) {
+    NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderSetTypeInt(
+        schema, ns(DictionaryEncoding_indexType_get(dictionary_encoding)), error));
+  } else {
+    NANOARROW_RETURN_NOT_OK(
+        ArrowIpcDecoderSetTypeSimple(schema, NANOARROW_TYPE_INT32, error));
+  }
 
   if (ns(DictionaryEncoding_isOrdered_get(dictionary_encoding))) {
     schema->flags |= ARROW_FLAG_DICTIONARY_ORDERED;
+  }
+
+  if (!(field_flags & ARROW_FLAG_NULLABLE)) {
+    schema->flags &= ~ARROW_FLAG_NULLABLE;
   }
 
   // Sort out field metadata between the schema and the dictionary member
@@ -1297,7 +1437,7 @@ static int ArrowIpcDecoderSetChildren(struct ArrowSchema* schema, ns(Field_vec_t
   int64_t n_fields = ns(Schema_vec_len(fields));
 
   for (int64_t i = 0; i < n_fields; i++) {
-    ns(Field_table_t) field = ns(Field_vec_at(fields, i));
+    ns(Field_table_t) field = ns(Field_vec_at(fields, _ArrowInt64ToSizeT(i)));
     NANOARROW_RETURN_NOT_OK(
         ArrowIpcDecoderSetField(schema->children[i], field, dictionaries, error));
   }
@@ -1329,7 +1469,7 @@ static int ArrowIpcDecoderDecodeSchemaHeader(struct ArrowIpcDecoder* decoder,
   decoder->feature_flags = 0;
 
   for (int64_t i = 0; i < n_features; i++) {
-    ns(Feature_enum_t) feature = ns(Feature_vec_at(features, i));
+    ns(Feature_enum_t) feature = ns(Feature_vec_at(features, _ArrowInt64ToSizeT(i)));
     switch (feature) {
       case ns(Feature_COMPRESSED_BODY):
         decoder->feature_flags |= NANOARROW_IPC_FEATURE_COMPRESSED_BODY;
@@ -1346,14 +1486,50 @@ static int ArrowIpcDecoderDecodeSchemaHeader(struct ArrowIpcDecoder* decoder,
   return NANOARROW_OK;
 }
 
+// Decode the BodyCompression of a RecordBatch (which is also nested in every
+// DictionaryBatch) into codec_out
+static ArrowErrorCode ArrowIpcDecoderDecodeBodyCompression(
+    ns(RecordBatch_table_t) batch, enum ArrowIpcCompressionType* codec_out,
+    struct ArrowError* error) {
+  if (batch == NULL || !ns(RecordBatch_compression_is_present(batch))) {
+    *codec_out = NANOARROW_IPC_COMPRESSION_TYPE_NONE;
+    return NANOARROW_OK;
+  }
+
+  ns(BodyCompression_table_t) compression = ns(RecordBatch_compression(batch));
+  ns(CompressionType_enum_t) codec = ns(BodyCompression_codec(compression));
+  switch (codec) {
+    case ns(CompressionType_LZ4_FRAME):
+      *codec_out = NANOARROW_IPC_COMPRESSION_TYPE_LZ4_FRAME;
+      return NANOARROW_OK;
+    case ns(CompressionType_ZSTD):
+      *codec_out = NANOARROW_IPC_COMPRESSION_TYPE_ZSTD;
+      return NANOARROW_OK;
+    default:
+      ArrowErrorSet(error, "Unrecognized RecordBatch BodyCompression codec value: %d",
+                    (int)codec);
+      return EINVAL;
+  }
+}
+
 static int ArrowIpcDecoderDecodeDictionaryBatchHeader(
-    struct ArrowIpcDecoder* decoder, flatbuffers_generic_t message_header) {
+    struct ArrowIpcDecoder* decoder, flatbuffers_generic_t message_header,
+    struct ArrowError* error) {
   struct ArrowIpcDecoderPrivate* private_data =
       (struct ArrowIpcDecoderPrivate*)decoder->private_data;
 
   ns(DictionaryBatch_table_t) dictionary = (ns(DictionaryBatch_table_t))message_header;
+  if (!ns(DictionaryBatch_data_is_present(dictionary))) {
+    ArrowErrorSet(error, "DictionaryBatch has no data");
+    return EINVAL;
+  }
+
   private_data->dictionary.id = ns(DictionaryBatch_id(dictionary));
   private_data->dictionary.is_delta = ns(DictionaryBatch_isDelta(dictionary));
+
+  // The dictionary values are a RecordBatch with its own compression setting
+  NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderDecodeBodyCompression(
+      ns(DictionaryBatch_data(dictionary)), &decoder->codec, error));
 
   decoder->dictionary = &private_data->dictionary;
   return NANOARROW_OK;
@@ -1387,30 +1563,40 @@ static int ArrowIpcDecoderDecodeRecordBatchHeader(struct ArrowIpcDecoder* decode
     n_expected_buffers += private_data->n_union_fields;
   }
 
+  // Each BinaryView or StringView field has a number of variadic buffers that is given
+  // by its entry in variadicBufferCounts
+  flatbuffers_int64_vec_t variadic_buffer_counts =
+      ns(RecordBatch_variadicBufferCounts(batch));
+  int64_t n_variadic_buffer_counts = flatbuffers_int64_vec_len(variadic_buffer_counts);
+  if (n_variadic_buffer_counts != private_data->n_variadic_buffer_counts) {
+    ArrowErrorSet(error,
+                  "Expected %" PRId64
+                  " variadic buffer counts in message but found %" PRId64,
+                  private_data->n_variadic_buffer_counts, n_variadic_buffer_counts);
+    return EINVAL;
+  }
+
+  for (int64_t i = 0; i < n_variadic_buffer_counts; i++) {
+    int64_t count = flatbuffers_int64_vec_at(variadic_buffer_counts, (size_t)i);
+    if (count < 0 || count > n_buffers) {
+      ArrowErrorSet(error,
+                    "Expected variadic buffer count between 0 and %" PRId64
+                    " but found %" PRId64,
+                    n_buffers, count);
+      return EINVAL;
+    }
+
+    n_expected_buffers += count;
+  }
+
   if ((n_buffers + 1) != n_expected_buffers) {
     ArrowErrorSet(error, "Expected %" PRId64 " buffers in message but found %" PRId64,
                   n_expected_buffers - 1, n_buffers);
     return EINVAL;
   }
 
-  if (ns(RecordBatch_compression_is_present(batch))) {
-    ns(BodyCompression_table_t) compression = ns(RecordBatch_compression(batch));
-    ns(CompressionType_enum_t) codec = ns(BodyCompression_codec(compression));
-    switch (codec) {
-      case ns(CompressionType_LZ4_FRAME):
-        decoder->codec = NANOARROW_IPC_COMPRESSION_TYPE_LZ4_FRAME;
-        break;
-      case ns(CompressionType_ZSTD):
-        decoder->codec = NANOARROW_IPC_COMPRESSION_TYPE_ZSTD;
-        break;
-      default:
-        ArrowErrorSet(error, "Unrecognized RecordBatch BodyCompression codec value: %d",
-                      (int)codec);
-        return EINVAL;
-    }
-  } else {
-    decoder->codec = NANOARROW_IPC_COMPRESSION_TYPE_NONE;
-  }
+  NANOARROW_RETURN_NOT_OK(
+      ArrowIpcDecoderDecodeBodyCompression(batch, &decoder->codec, error));
 
   // Copying field node and buffer information is separate so as only to pay for the
   // nodes that are actually accessed.
@@ -1434,6 +1620,7 @@ static inline void ArrowIpcDecoderResetHeaderInfo(struct ArrowIpcDecoder* decode
   decoder->footer = NULL;
   ArrowIpcFooterReset(&private_data->footer);
   private_data->last_message = NULL;
+  private_data->last_message_metadata = NULL;
 }
 
 // Returns NANOARROW_OK if data is large enough to read the first 8 bytes
@@ -1465,20 +1652,31 @@ static inline int ArrowIpcDecoderReadHeaderPrefix(struct ArrowIpcDecoder* decode
       return EINVAL;
     }
     // Tolerate pre-0.15 encapsulated messages which only had the length prefix
+    if (continuation > 0 && continuation < 4) {
+      ArrowErrorSet(error, "Expected at least 4 bytes of legacy message metadata");
+      return EINVAL;
+    }
     length = continuation;
     *prefix_size_bytes = sizeof(length);
   } else {
     length = ArrowIpcReadInt32LE(data_mut, swap_endian);
     *prefix_size_bytes = sizeof(continuation) + sizeof(length);
   }
-  decoder->header_size_bytes = *prefix_size_bytes + length;
-
   if (length < 0) {
     ArrowErrorSet(error,
                   "Expected message size > 0 but found message size of %" PRId32 " bytes",
                   length);
     return EINVAL;
   }
+
+  // The prefix and the message size must together fit in header_size_bytes
+  if (length > INT32_MAX - *prefix_size_bytes) {
+    ArrowErrorSet(error, "Expected message size <= %" PRId32 " but found %" PRId32,
+                  INT32_MAX - *prefix_size_bytes, length);
+    return EINVAL;
+  }
+
+  decoder->header_size_bytes = *prefix_size_bytes + length;
 
   if (length == 0) {
     ArrowErrorSet(error, "End of Arrow stream");
@@ -1495,6 +1693,22 @@ ArrowErrorCode ArrowIpcDecoderPeekHeader(struct ArrowIpcDecoder* decoder,
   ArrowIpcDecoderResetHeaderInfo(decoder);
   NANOARROW_RETURN_NOT_OK(
       ArrowIpcDecoderReadHeaderPrefix(decoder, &data, prefix_size_bytes, error));
+  return NANOARROW_OK;
+}
+
+static ArrowErrorCode ArrowIpcDecoderReadMessageFields(struct ArrowIpcDecoder* decoder,
+                                                       ns(Message_table_t) message,
+                                                       struct ArrowError* error) {
+  int64_t body_size_bytes = ns(Message_bodyLength(message));
+  if (body_size_bytes < 0) {
+    ArrowErrorSet(error, "Expected nonnegative message body length but found %" PRId64,
+                  body_size_bytes);
+    return EINVAL;
+  }
+
+  decoder->body_size_bytes = body_size_bytes;
+  decoder->metadata_version = ns(Message_version(message));
+  decoder->message_type = ns(Message_header_type(message));
   return NANOARROW_OK;
 }
 
@@ -1531,11 +1745,10 @@ ArrowErrorCode ArrowIpcDecoderVerifyHeader(struct ArrowIpcDecoder* decoder,
 
   // Read some basic information from the message
   ns(Message_table_t) message = ns(Message_as_root(data.data.as_uint8));
-  decoder->metadata_version = ns(Message_version(message));
-  decoder->message_type = ns(Message_header_type(message));
-  decoder->body_size_bytes = ns(Message_bodyLength(message));
+  NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderReadMessageFields(decoder, message, error));
 
   private_data->last_message = ns(Message_header_get(message));
+  private_data->last_message_metadata = ns(Message_custom_metadata(message));
   return NANOARROW_OK;
 }
 
@@ -1559,7 +1772,13 @@ ArrowErrorCode ArrowIpcDecoderPeekFooter(struct ArrowIpcDecoder* decoder,
   const char* footer_size_data = magic - sizeof(int32_t);
 
   if (memcmp(magic, NANOARROW_IPC_MAGIC, strlen(NANOARROW_IPC_MAGIC)) != 0) {
-    ArrowErrorSet(error, "Expected file to end with ARROW1 but got %s", data_end);
+    // Print the compared bytes as hex because they may not be printable characters.
+    const uint8_t* magic_bytes = (const uint8_t*)magic;
+    ArrowErrorSet(
+        error, "Expected file to end with ARROW1 but got %02x %02x %02x %02x %02x %02x",
+        (unsigned int)magic_bytes[0], (unsigned int)magic_bytes[1],
+        (unsigned int)magic_bytes[2], (unsigned int)magic_bytes[3],
+        (unsigned int)magic_bytes[4], (unsigned int)magic_bytes[5]);
     return EINVAL;
   }
 
@@ -1586,11 +1805,12 @@ ArrowErrorCode ArrowIpcDecoderVerifyFooter(struct ArrowIpcDecoder* decoder,
 
   // Check that data contains at least the entire footer (return ESPIPE to signal
   // that reading more data may help).
-  int32_t footer_and_size_and_magic_size =
-      decoder->header_size_bytes + sizeof(int32_t) + (int)strlen(NANOARROW_IPC_MAGIC);
+  int64_t footer_and_size_and_magic_size = (int64_t)decoder->header_size_bytes +
+                                           (int64_t)sizeof(int32_t) +
+                                           (int64_t)strlen(NANOARROW_IPC_MAGIC);
   if (data.size_bytes < footer_and_size_and_magic_size) {
     ArrowErrorSet(error,
-                  "Expected >= %d bytes of data but only %" PRId64
+                  "Expected >= %" PRId64 " bytes of data but only %" PRId64
                   " bytes are in the buffer",
                   footer_and_size_and_magic_size, data.size_bytes);
     return ESPIPE;
@@ -1647,9 +1867,8 @@ ArrowErrorCode ArrowIpcDecoderDecodeHeader(struct ArrowIpcDecoder* decoder,
   }
 
   // Read some basic information from the message
-  decoder->metadata_version = ns(Message_version(message));
-  decoder->message_type = ns(Message_header_type(message));
-  decoder->body_size_bytes = ns(Message_bodyLength(message));
+  NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderReadMessageFields(decoder, message, error));
+  ns(MessageHeader_union_type_t) message_type = ns(Message_header_type(message));
 
   switch (decoder->metadata_version) {
     case ns(MetadataVersion_V4):
@@ -1668,14 +1887,20 @@ ArrowErrorCode ArrowIpcDecoderDecodeHeader(struct ArrowIpcDecoder* decoder,
   }
 
   flatbuffers_generic_t message_header = ns(Message_header_get(message));
-  switch (decoder->message_type) {
+  if (message_header == NULL) {
+    ArrowErrorSet(error, "Message header '%s' has no value",
+                  ns(MessageHeader_type_name(message_type)));
+    return EINVAL;
+  }
+
+  switch (message_type) {
     case ns(MessageHeader_Schema):
       NANOARROW_RETURN_NOT_OK(
           ArrowIpcDecoderDecodeSchemaHeader(decoder, message_header, error));
       break;
     case ns(MessageHeader_DictionaryBatch):
       NANOARROW_RETURN_NOT_OK(
-          ArrowIpcDecoderDecodeDictionaryBatchHeader(decoder, message_header));
+          ArrowIpcDecoderDecodeDictionaryBatchHeader(decoder, message_header, error));
       break;
     case ns(MessageHeader_RecordBatch):
       NANOARROW_RETURN_NOT_OK(
@@ -1692,7 +1917,29 @@ ArrowErrorCode ArrowIpcDecoderDecodeHeader(struct ArrowIpcDecoder* decoder,
   }
 
   private_data->last_message = message_header;
+  private_data->last_message_metadata = ns(Message_custom_metadata(message));
   return NANOARROW_OK;
+}
+
+ArrowErrorCode ArrowIpcDecoderGetMessageMetadata(struct ArrowIpcDecoder* decoder,
+                                                 struct ArrowBuffer* out,
+                                                 struct ArrowError* error) {
+  NANOARROW_DCHECK(decoder != NULL && decoder->private_data != NULL && out != NULL);
+  struct ArrowIpcDecoderPrivate* private_data =
+      (struct ArrowIpcDecoderPrivate*)decoder->private_data;
+
+  return ArrowIpcDecoderBuildMetadata(private_data->last_message_metadata, out, error);
+}
+
+ArrowErrorCode ArrowIpcDecoderVisitMessageMetadata(
+    struct ArrowIpcDecoder* decoder, ArrowIpcMessageMetadataVisitFunction visit,
+    void* private_data, struct ArrowError* error) {
+  NANOARROW_DCHECK(decoder != NULL && decoder->private_data != NULL && visit != NULL);
+  struct ArrowIpcDecoderPrivate* decoder_private =
+      (struct ArrowIpcDecoderPrivate*)decoder->private_data;
+
+  return ArrowIpcDecoderVisitMetadata(decoder_private->last_message_metadata, visit,
+                                      private_data, error);
 }
 
 static ArrowErrorCode ArrowIpcDecoderDecodeSchemaImpl(
@@ -1767,11 +2014,26 @@ ArrowErrorCode ArrowIpcDecoderDecodeFooter(struct ArrowIpcDecoder* decoder,
   struct ArrowIpcDecoderPrivate* private_data =
       (struct ArrowIpcDecoderPrivate*)decoder->private_data;
 
-  int32_t footer_and_size_and_magic_size =
-      decoder->header_size_bytes + sizeof(int32_t) + (int)strlen(NANOARROW_IPC_MAGIC);
+  // Check that data contains at least the entire footer (return ESPIPE to signal
+  // that reading more data may help).
+  int64_t footer_and_size_and_magic_size = (int64_t)decoder->header_size_bytes +
+                                           (int64_t)sizeof(int32_t) +
+                                           (int64_t)strlen(NANOARROW_IPC_MAGIC);
+  if (data.size_bytes < footer_and_size_and_magic_size) {
+    ArrowErrorSet(error,
+                  "Expected >= %" PRId64 " bytes of data but only %" PRId64
+                  " bytes are in the buffer",
+                  footer_and_size_and_magic_size, data.size_bytes);
+    return ESPIPE;
+  }
+
   const uint8_t* footer_data =
       data.data.as_uint8 + data.size_bytes - footer_and_size_and_magic_size;
   ns(Footer_table_t) footer = ns(Footer_as_root(footer_data));
+  if (ns(Footer_schema(footer)) == NULL) {
+    ArrowErrorSet(error, "Footer has no schema");
+    return EINVAL;
+  }
 
   NANOARROW_RETURN_NOT_OK(
       ArrowIpcDecoderDecodeSchemaHeader(decoder, ns(Footer_schema(footer)), error));
@@ -1822,11 +2084,13 @@ static ArrowErrorCode ArrowIpcDecoderInitFields(
     struct ArrowIpcField* fields, const struct ArrowSchema* schema,
     const struct ArrowIpcDictionaryEncodings* dictionary_encodings,
     struct ArrowArrayView* array_view, struct ArrowArray* array, int64_t* n_fields,
-    int64_t* n_buffers, int64_t* n_union_fields, struct ArrowError* error) {
+    int64_t* n_buffers, int64_t* n_union_fields, int64_t* n_variadic_buffer_counts,
+    struct ArrowError* error) {
   struct ArrowIpcField* field = fields + (*n_fields);
   field->array_view = array_view;
   field->array = array;
   field->buffer_offset = *n_buffers;
+  field->variadic_buffer_count_offset = *n_variadic_buffer_counts;
   field->dictionary_id = NANOARROW_IPC_NO_DICTIONARY_ID;
 
   if (schema->dictionary != NULL) {
@@ -1863,13 +2127,16 @@ static ArrowErrorCode ArrowIpcDecoderInitFields(
   }
   *n_union_fields += array_view->storage_type == NANOARROW_TYPE_SPARSE_UNION ||
                      array_view->storage_type == NANOARROW_TYPE_DENSE_UNION;
+  *n_variadic_buffer_counts += array_view->storage_type == NANOARROW_TYPE_BINARY_VIEW ||
+                               array_view->storage_type == NANOARROW_TYPE_STRING_VIEW;
 
   *n_fields += 1;
 
   for (int64_t i = 0; i < array_view->n_children; i++) {
     NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderInitFields(
         fields, schema->children[i], dictionary_encodings, array_view->children[i],
-        array->children[i], n_fields, n_buffers, n_union_fields, error));
+        array->children[i], n_fields, n_buffers, n_union_fields, n_variadic_buffer_counts,
+        error));
   }
 
   return NANOARROW_OK;
@@ -1886,6 +2153,7 @@ ArrowErrorCode ArrowIpcDecoderSetSchemaWithDictionaries(
   private_data->n_buffers = 0;
   private_data->n_fields = 0;
   private_data->n_union_fields = 0;
+  private_data->n_variadic_buffer_counts = 0;
   ArrowArrayViewReset(&private_data->array_view);
   if (private_data->array.release != NULL) {
     ArrowArrayRelease(&private_data->array);
@@ -1915,14 +2183,15 @@ ArrowErrorCode ArrowIpcDecoderSetSchemaWithDictionaries(
     ArrowErrorSet(error, "Failed to allocate decoder->fields");
     return ENOMEM;
   }
-  memset(private_data->fields, 0, private_data->n_fields * sizeof(struct ArrowIpcField));
+  memset(private_data->fields, 0,
+         _ArrowInt64ToSizeT(private_data->n_fields) * sizeof(struct ArrowIpcField));
 
   // Init field information and calculate starting buffer offset for each
   int64_t field_i = 0;
   NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderInitFields(
       private_data->fields, schema, dictionary_encodings, &private_data->array_view,
       &private_data->array, &field_i, &private_data->n_buffers,
-      &private_data->n_union_fields, error));
+      &private_data->n_union_fields, &private_data->n_variadic_buffer_counts, error));
 
   return NANOARROW_OK;
 }
@@ -2183,6 +2452,23 @@ static int ArrowIpcDecoderSwapEndian(struct ArrowIpcBufferSource* src,
   }
 
   switch (src->data_type) {
+    case NANOARROW_TYPE_BINARY_VIEW:
+    case NANOARROW_TYPE_STRING_VIEW: {
+      const uint8_t* ptr_src = out_view->data.as_uint8;
+      uint8_t* ptr_dst = dst->data;
+      union ArrowBinaryView item;
+      for (int64_t i = 0; i < dst->size_bytes / (int64_t)sizeof(item); i++) {
+        memcpy(&item, ptr_src + i * sizeof(item), sizeof(item));
+        item.inlined.size = (int32_t)bswap32((uint32_t)item.inlined.size);
+        // Inline data and the prefix are bytes; only references need further swapping.
+        if (item.inlined.size > NANOARROW_BINARY_VIEW_INLINE_SIZE) {
+          item.ref.buffer_index = (int32_t)bswap32((uint32_t)item.ref.buffer_index);
+          item.ref.offset = (int32_t)bswap32((uint32_t)item.ref.offset);
+        }
+        memcpy(ptr_dst + i * sizeof(item), &item, sizeof(item));
+      }
+      break;
+    }
     case NANOARROW_TYPE_DECIMAL32: {
       uint32_t* ptr = (uint32_t*)dst->data;
       for (int64_t i = 0; i < (dst->size_bytes / 4); i++) {
@@ -2273,6 +2559,8 @@ struct ArrowIpcArraySetter {
   int64_t field_i;
   ns(Buffer_vec_t) buffers;
   int64_t buffer_i;
+  flatbuffers_int64_vec_t variadic_buffer_counts;
+  int64_t variadic_buffer_count_i;
   struct ArrowIpcBufferSource src;
   struct ArrowIpcBufferFactory factory;
   enum ArrowIpcMetadataVersion version;
@@ -2285,19 +2573,17 @@ static int ArrowIpcDecoderMakeBuffer(struct ArrowIpcArraySetter* setter, int64_t
   out_view->data.data = NULL;
   out_view->size_bytes = 0;
 
-  if (length == 0) {
-    return NANOARROW_OK;
+  int64_t body_size = setter->factory.buffer_length;
+  if (!_ArrowBufferRangeIsValid(body_size, offset, length)) {
+    ArrowErrorSet(error,
+                  "Buffer offset %" PRId64 " and length %" PRId64
+                  " exceed body bounds (size %" PRId64 ")",
+                  offset, length, body_size);
+    return EINVAL;
   }
 
-  // Check that this buffer fits within the body
-  int64_t buffer_start = offset;
-  int64_t buffer_end = buffer_start + length;
-  if (buffer_start < 0 || buffer_end > setter->factory.buffer_length) {
-    ArrowErrorSet(error,
-                  "Buffer requires body offsets [%" PRId64 "..%" PRId64
-                  ") but body has size %" PRId64,
-                  buffer_start, buffer_end, setter->factory.buffer_length);
-    return EINVAL;
+  if (length == 0) {
+    return NANOARROW_OK;
   }
 
   setter->src.body_offset_bytes = offset;
@@ -2313,28 +2599,122 @@ static int ArrowIpcDecoderMakeBuffer(struct ArrowIpcArraySetter* setter, int64_t
   return NANOARROW_OK;
 }
 
+// Make the next buffer in the message, using out if any allocation has to occur
+static int ArrowIpcDecoderMakeNextBuffer(struct ArrowIpcArraySetter* setter,
+                                         struct ArrowBufferView* out_view,
+                                         struct ArrowBuffer* out,
+                                         struct ArrowError* error) {
+  ns(Buffer_struct_t) buffer =
+      ns(Buffer_vec_at(setter->buffers, (size_t)setter->buffer_i));
+  int64_t buffer_offset = ns(Buffer_offset(buffer));
+  int64_t buffer_length = ns(Buffer_length(buffer));
+  setter->buffer_i += 1;
+
+  // Attempt to reuse any previous allocation unless this buffer is
+  // wrapping a custom allocator.
+  if (out->allocator.private_data != NULL) {
+    ArrowBufferReset(out);
+  } else {
+    out->size_bytes = 0;
+  }
+
+  return ArrowIpcDecoderMakeBuffer(setter, buffer_offset, buffer_length, out_view, out,
+                                   error);
+}
+
+// The variadic buffers of a BinaryView or StringView array follow its validity and views
+// buffers in the message. The scratch array provides an ArrowBuffer for each of them that
+// is used if any allocation has to occur, and storage for the buffer pointers and sizes
+// that the array view refers to (as they would be for an ArrowArray).
+static int ArrowIpcDecoderWalkSetVariadicBuffers(struct ArrowIpcArraySetter* setter,
+                                                 struct ArrowArrayView* array_view,
+                                                 struct ArrowArray* array,
+                                                 struct ArrowError* error) {
+  // The count was checked against the number of buffers in the message when the
+  // header was decoded
+  int64_t n_variadic_buffers = flatbuffers_int64_vec_at(
+      setter->variadic_buffer_counts, (size_t)setter->variadic_buffer_count_i);
+  setter->variadic_buffer_count_i += 1;
+
+  int32_t n_scratch_buffers = ArrowArrayVariadicBufferCount(array);
+  if (n_variadic_buffers > n_scratch_buffers) {
+    NANOARROW_RETURN_NOT_OK_WITH_ERROR(
+        ArrowArrayAddVariadicBuffers(array,
+                                     (int32_t)(n_variadic_buffers - n_scratch_buffers)),
+        error);
+  }
+
+  struct ArrowBuffer* sizes = ArrowArrayBuffer(array, array->n_buffers - 1);
+  NANOARROW_RETURN_NOT_OK_WITH_ERROR(
+      ArrowBufferResize(sizes, n_variadic_buffers * (int64_t)sizeof(int64_t), 0), error);
+
+  // Variadic buffers contain bytes, which never need endian swapping
+  setter->src.data_type = NANOARROW_TYPE_BINARY;
+  setter->src.element_size_bits = 8;
+
+  for (int64_t i = 0; i < n_variadic_buffers; i++) {
+    int64_t buffer_i = NANOARROW_BINARY_VIEW_FIXED_BUFFERS + i;
+    struct ArrowBufferView view;
+    NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderMakeNextBuffer(
+        setter, &view, ArrowArrayBuffer(array, buffer_i), error));
+    array->buffers[buffer_i] = view.data.data;
+    ((int64_t*)sizes->data)[i] = view.size_bytes;
+  }
+
+  array_view->n_variadic_buffers = (int32_t)n_variadic_buffers;
+  array_view->variadic_buffers = array->buffers + NANOARROW_BINARY_VIEW_FIXED_BUFFERS;
+  array_view->variadic_buffer_sizes = (int64_t*)sizes->data;
+  return NANOARROW_OK;
+}
+
+// If the scratch buffer was used, move it to the final array. Otherwise, copy the view.
+static int ArrowIpcDecoderGetBuffer(struct ArrowBufferView view,
+                                    struct ArrowBuffer* scratch_buffer,
+                                    struct ArrowBuffer* buffer_out,
+                                    struct ArrowError* error) {
+  if (scratch_buffer->size_bytes == 0) {
+    NANOARROW_RETURN_NOT_OK(ArrowBufferAppendBufferView(buffer_out, view));
+  } else if (scratch_buffer->data == view.data.as_uint8) {
+    ArrowBufferMove(scratch_buffer, buffer_out);
+  } else {
+    ArrowErrorSet(
+        error,
+        "Internal: scratch buffer was used but doesn't point to the same data as view");
+    return EINVAL;
+  }
+
+  return NANOARROW_OK;
+}
+
 static int ArrowIpcDecoderWalkGetArray(struct ArrowArrayView* array_view,
                                        struct ArrowArray* array, struct ArrowArray* out,
                                        struct ArrowError* error) {
   out->length = array_view->length;
   out->null_count = array_view->null_count;
 
-  for (int64_t i = 0; i < array->n_buffers; i++) {
-    struct ArrowBufferView view = array_view->buffer_views[i];
-    struct ArrowBuffer* scratch_buffer = ArrowArrayBuffer(array, i);
-    struct ArrowBuffer* buffer_out = ArrowArrayBuffer(out, i);
+  int is_view = array_view->storage_type == NANOARROW_TYPE_BINARY_VIEW ||
+                array_view->storage_type == NANOARROW_TYPE_STRING_VIEW;
 
-    // If the scratch buffer was used, move it to the final array. Otherwise,
-    // copy the view.
-    if (scratch_buffer->size_bytes == 0) {
-      NANOARROW_RETURN_NOT_OK(ArrowBufferAppendBufferView(buffer_out, view));
-    } else if (scratch_buffer->data == view.data.as_uint8) {
-      ArrowBufferMove(scratch_buffer, buffer_out);
-    } else {
-      ArrowErrorSet(
-          error,
-          "Internal: scratch buffer was used but doesn't point to the same data as view");
-      return EINVAL;
+  // The variadic buffers of a BinaryView or StringView array are handled below (the
+  // final buffer with their sizes is populated when the array is finished)
+  int64_t n_buffers = is_view ? NANOARROW_BINARY_VIEW_FIXED_BUFFERS : array->n_buffers;
+  for (int64_t i = 0; i < n_buffers; i++) {
+    NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderGetBuffer(array_view->buffer_views[i],
+                                                     ArrowArrayBuffer(array, i),
+                                                     ArrowArrayBuffer(out, i), error));
+  }
+
+  if (is_view && array_view->n_variadic_buffers > 0) {
+    NANOARROW_RETURN_NOT_OK_WITH_ERROR(
+        ArrowArrayAddVariadicBuffers(out, array_view->n_variadic_buffers), error);
+    for (int32_t i = 0; i < array_view->n_variadic_buffers; i++) {
+      struct ArrowBufferView view;
+      view.data.data = array_view->variadic_buffers[i];
+      view.size_bytes = array_view->variadic_buffer_sizes[i];
+      int64_t buffer_i = NANOARROW_BINARY_VIEW_FIXED_BUFFERS + i;
+      NANOARROW_RETURN_NOT_OK(
+          ArrowIpcDecoderGetBuffer(view, ArrowArrayBuffer(array, buffer_i),
+                                   ArrowArrayBuffer(out, buffer_i), error));
     }
   }
 
@@ -2432,29 +2812,17 @@ static int ArrowIpcDecoderWalkSetArrayView(struct ArrowIpcDecoder* decoder,
       break;
     }
 
-    ns(Buffer_struct_t) buffer =
-        ns(Buffer_vec_at(setter->buffers, (size_t)setter->buffer_i));
-    int64_t buffer_offset = ns(Buffer_offset(buffer));
-    int64_t buffer_length = ns(Buffer_length(buffer));
-    setter->buffer_i += 1;
-
-    // Provide a buffer that will be used if any allocation has to occur
-    struct ArrowBuffer* buffer_dst = ArrowArrayBuffer(array, i);
-
-    // Attempt to re-use any previous allocation unless this buffer is
-    // wrapping a custom allocator.
-    if (buffer_dst->allocator.private_data != NULL) {
-      ArrowBufferReset(buffer_dst);
-    } else {
-      buffer_dst->size_bytes = 0;
-    }
-
     setter->src.data_type = array_view->layout.buffer_data_type[i];
     setter->src.element_size_bits = array_view->layout.element_size_bits[i];
 
+    NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderMakeNextBuffer(
+        setter, &array_view->buffer_views[i], ArrowArrayBuffer(array, i), error));
+  }
+
+  if (array_view->storage_type == NANOARROW_TYPE_BINARY_VIEW ||
+      array_view->storage_type == NANOARROW_TYPE_STRING_VIEW) {
     NANOARROW_RETURN_NOT_OK(
-        ArrowIpcDecoderMakeBuffer(setter, buffer_offset, buffer_length,
-                                  &array_view->buffer_views[i], buffer_dst, error));
+        ArrowIpcDecoderWalkSetVariadicBuffers(setter, array_view, array, error));
   }
 
   for (int64_t i = 0; i < array_view->n_children; i++) {
@@ -2506,10 +2874,13 @@ static ArrowErrorCode ArrowIpcDecoderDecodeArrayInternal(
   return NANOARROW_OK;
 }
 
+// If decompressor is NULL, the decoder's own decompressor is used (initializing the
+// default decompressor if one has not been set).
 static ArrowErrorCode ArrowIpcDecoderDecodeArrayViewInternal(
     struct ArrowIpcDecoder* decoder, struct ArrowIpcBufferFactory factory,
     int64_t field_i, struct ArrowIpcDictionaries* dictionaries,
-    struct ArrowArrayView** out_view, struct ArrowError* error) {
+    struct ArrowIpcDecompressor* decompressor, struct ArrowArrayView** out_view,
+    struct ArrowError* error) {
   struct ArrowIpcDecoderPrivate* private_data =
       (struct ArrowIpcDecoderPrivate*)decoder->private_data;
 
@@ -2530,17 +2901,28 @@ static ArrowErrorCode ArrowIpcDecoderDecodeArrayViewInternal(
   setter.field_i = field_i;
   setter.buffers = ns(RecordBatch_buffers(batch));
   setter.buffer_i = root->buffer_offset - 1;
+  setter.variadic_buffer_counts = ns(RecordBatch_variadicBufferCounts(batch));
+  setter.variadic_buffer_count_i = root->variadic_buffer_count_offset;
   setter.factory = factory;
   setter.src.codec = decoder->codec;
   setter.src.swap_endian = ArrowIpcDecoderNeedsSwapEndian(decoder);
   setter.version = decoder->metadata_version;
   setter.dictionaries = dictionaries;
 
+  // The variadic buffers of any BinaryView or StringView fields before this one also
+  // precede its buffers
+  for (int64_t i = 0; i < root->variadic_buffer_count_offset; i++) {
+    setter.buffer_i += flatbuffers_int64_vec_at(setter.variadic_buffer_counts, (size_t)i);
+  }
+
   // If we are going to need a decompressor here, ensure the default one is
   // initialized.
   if (setter.src.codec != NANOARROW_IPC_COMPRESSION_TYPE_NONE) {
-    NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderInitDecompressor(private_data));
-    setter.factory.decompressor = &private_data->decompressor;
+    if (decompressor == NULL) {
+      NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderInitDecompressor(private_data));
+      decompressor = &private_data->decompressor;
+    }
+    setter.factory.decompressor = decompressor;
   }
 
   // The flatbuffers FieldNode doesn't count the root struct so we have to loop over the
@@ -2585,7 +2967,7 @@ NANOARROW_DLL ArrowErrorCode ArrowIpcDecoderDecodeArrayViewWithDictionaries(
   }
 
   return ArrowIpcDecoderDecodeArrayViewInternal(
-      decoder, ArrowIpcBufferFactoryFromView(&body), i, dictionaries, out, error);
+      decoder, ArrowIpcBufferFactoryFromView(&body), i, dictionaries, NULL, out, error);
 }
 
 ArrowErrorCode ArrowIpcDecoderDecodeArrayView(struct ArrowIpcDecoder* decoder,
@@ -2610,7 +2992,7 @@ NANOARROW_DLL ArrowErrorCode ArrowIpcDecoderDecodeArrayWithDictionaries(
 
   struct ArrowArrayView* array_view;
   NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderDecodeArrayViewInternal(
-      decoder, ArrowIpcBufferFactoryFromView(&body), i, dictionaries, &array_view,
+      decoder, ArrowIpcBufferFactoryFromView(&body), i, dictionaries, NULL, &array_view,
       error));
 
   NANOARROW_RETURN_NOT_OK(ArrowArrayViewValidate(array_view, validation_level, error));
@@ -2644,7 +3026,7 @@ ArrowErrorCode ArrowIpcDecoderDecodeArrayFromSharedWithDictionaries(
     enum ArrowValidationLevel validation_level, struct ArrowError* error) {
   struct ArrowArrayView* array_view;
   NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderDecodeArrayViewInternal(
-      decoder, ArrowIpcBufferFactoryFromShared(body), i, dictionaries, &array_view,
+      decoder, ArrowIpcBufferFactoryFromShared(body), i, dictionaries, NULL, &array_view,
       error));
 
   NANOARROW_RETURN_NOT_OK(ArrowArrayViewValidate(array_view, validation_level, error));
@@ -2702,13 +3084,26 @@ static ArrowErrorCode ArrowIpcDecoderDecodeDictionaryInternal(
   struct ArrowIpcDecoderPrivate* dictionary_decoder_private_data =
       (struct ArrowIpcDecoderPrivate*)dictionary->decoder.private_data;
   dictionary->decoder.message_type = NANOARROW_IPC_MESSAGE_TYPE_RECORD_BATCH;
-  dictionary_decoder_private_data->last_message = record_batch;
-  // Transfer the endianness setting so that buffers are byte-swapped if needed
+  dictionary->decoder.metadata_version = decoder->metadata_version;
+  // Transfer the endianness so that buffers are byte-swapped if needed
   dictionary_decoder_private_data->endianness = private_data->endianness;
+  // Validate the nested batch's node and buffer counts before accessing its vectors.
+  NANOARROW_RETURN_NOT_OK(
+      ArrowIpcDecoderDecodeRecordBatchHeader(&dictionary->decoder, record_batch, error));
+  dictionary_decoder_private_data->last_message = record_batch;
+
+  // Decompress the dictionary values with this decoder's decompressor (which may have
+  // been set by the caller with ArrowIpcDecoderSetDecompressor()) rather than with the
+  // nested decoder's default decompressor.
+  struct ArrowIpcDecompressor* decompressor = NULL;
+  if (dictionary->decoder.codec != NANOARROW_IPC_COMPRESSION_TYPE_NONE) {
+    NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderInitDecompressor(private_data));
+    decompressor = &private_data->decompressor;
+  }
 
   struct ArrowArrayView* array_view;
   NANOARROW_RETURN_NOT_OK(ArrowIpcDecoderDecodeArrayViewInternal(
-      &dictionary->decoder, factory, 0, dictionaries, &array_view, error));
+      &dictionary->decoder, factory, 0, dictionaries, decompressor, &array_view, error));
 
   NANOARROW_RETURN_NOT_OK(ArrowArrayViewValidate(array_view, validation_level, error));
 
@@ -2724,13 +3119,15 @@ static ArrowErrorCode ArrowIpcDecoderDecodeDictionaryInternal(
   }
 
   if (decoder->dictionary->is_delta) {
-    result = ArrowIpcDictionaryAppend(dictionary, &tmp, error);
+    result = ArrowIpcDictionaryAppend(dictionary, &tmp, array_view, error);
   } else {
     result = ArrowIpcDictionaryReplace(dictionary, &tmp, error);
   }
 
   if (result != NANOARROW_OK) {
-    ArrowArrayRelease(&tmp);
+    if (tmp.release != NULL) {
+      ArrowArrayRelease(&tmp);
+    }
     return result;
   }
 
