@@ -65,6 +65,6 @@ iv	"1 day"
 nums	[1,2]
 price	1.5
 ratio	NULL
-ts	"2026-01-02 03:04:05"
+ts	"2026-01-02T03:04:05"
 u	"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
 words	["a","b"]

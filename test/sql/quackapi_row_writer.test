@@ -47,9 +47,9 @@ FROM range(3) r(i) ORDER BY i;
 
 query II
 SELECT status, decode(body) = concat(
-    '[{"l":[0,null],"ll":[[0],[],null],"s":{"k\"y":{"d":[0.0]}},"const":{"z":[1]},"v":{"v":1},"m":"{a=0}"},',
-    '{"l":null,"ll":[[1],[],null],"s":{"k\"y":{"d":[1.0]}},"const":{"z":[1]},"v":{"v":1},"m":"{a=1}"},',
-    '{"l":[2,null],"ll":[[2],[],null],"s":null,"const":{"z":[1]},"v":{"v":1},"m":"{a=2}"}]')
+    '[{"l":[0,null],"ll":[[0],[],null],"s":{"k\"y":{"d":[0.0]}},"const":{"z":[1]},"v":{"v":1},"m":{"a":0}},',
+    '{"l":null,"ll":[[1],[],null],"s":{"k\"y":{"d":[1.0]}},"const":{"z":[1]},"v":{"v":1},"m":{"a":1}},',
+    '{"l":[2,null],"ll":[[2],[],null],"s":null,"const":{"z":[1]},"v":{"v":1},"m":{"a":2}}]')
 FROM quackapi_request('GET', '/nested');
 ----
 200	true
@@ -65,6 +65,7 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/decimals');
 ----
 200	[{"a":0.50,"b":-0.05,"c":-0.25000000000000000000000000000000000000,"d":[0.500000000],"e":-99999999999999.9999,"f":7,"g":0.50}]
 
+# RFC 3339 has no BC, five-digit years or infinity, so those keep DuckDB's text.
 statement ok
 CREATE TABLE stamps AS SELECT unnest([
     TIMESTAMP '2026-01-02 03:04:05', TIMESTAMP '2026-12-31 23:59:59.120', TIMESTAMP '1969-12-31 23:59:59.000001',
@@ -74,11 +75,73 @@ CREATE TABLE stamps AS SELECT unnest([
 statement ok
 CREATE ROUTE stamps GET '/stamps' AS SELECT ts FROM stamps;
 
-query II
-SELECT status, decode(body) = (SELECT '[' || string_agg('{"ts":' || coalesce('"' || ts::VARCHAR || '"', 'null') || '}', ',') || ']' FROM stamps)
-FROM quackapi_request('GET', '/stamps');
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/stamps');
 ----
-200	true
+[{"ts":"2026-01-02T03:04:05"},{"ts":"2026-12-31T23:59:59.120000"},{"ts":"1969-12-31T23:59:59.000001"},{"ts":"0044-03-15T01:00:00"},{"ts":"0044-03-15 (BC) 01:00:00"},{"ts":"12026-01-01 00:00:00"},{"ts":"infinity"},{"ts":"-infinity"},{"ts":null}]
+
+# Types whose DuckDB text isn't their JSON form. The column writer writes these;
+# the route after it checks that the Value path agrees.
+statement ok
+CREATE TABLE typed AS
+SELECT i,
+       MAP {'k"': i, 'z': NULL} AS m,
+       MAP {i: [i]} AS int_keys,
+       MAP {TIMESTAMP '2026-01-02 03:04:05': true} AS ts_keys,
+       MAP {'nan'::DOUBLE: 1, 'inf'::DOUBLE: 2} AS nan_keys,
+       concat('{"z": ', i, ',', chr(10), ' "s": "a b\"", "n": 0.12345678901234567890}')::JSON AS j,
+       '[NaN, 1,]'::JSON AS loose,
+       CASE i WHEN 0 THEN 'null' WHEN 1 THEN NULL ELSE '"text"' END::JSON AS scalar,
+       TIMESTAMP '2026-02-28 21:59:59' + to_milliseconds(i * 500) AS ts,
+       concat(TIMESTAMP '2026-02-28 21:59:59.5' + to_seconds(i), '+00')::TIMESTAMPTZ AS tstz,
+       TIMESTAMP_NS '2026-02-28 21:59:59.123456789' AS ns,
+       TIME '01:02:03' + to_milliseconds(i * 250) AS t,
+       '01:02:03.5+05:30'::TIMETZ AS ttz,
+       '01:02:03+00'::TIMETZ AS tz_utc,
+       '01:02:03-08'::TIMETZ AS tz_hour,
+       340282366920938463463374607431768211455::UHUGEINT AS uhuge,
+       [i, NULL, 3]::INTEGER[3] AS arr,
+       union_value(num := i) AS u
+FROM range(3) r(i);
+
+statement ok
+CREATE ROUTE typed GET '/typed' AS SELECT * FROM typed ORDER BY i;
+
+query I
+SELECT decode(body) = concat('[',
+    '{"i":0,"m":{"k\"":0,"z":null},"int_keys":{"0":[0]},"ts_keys":{"2026-01-02T03:04:05":true},"nan_keys":{"nan":1,"inf":2},"j":{"z":0,"s":"a b\"","n":0.12345678901234567890},"loose":[null,1],"scalar":null,"ts":"2026-02-28T21:59:59","tstz":"2026-02-28T21:59:59.500000Z","ns":"2026-02-28T21:59:59.123456789","t":"01:02:03","ttz":"01:02:03.500000+05:30","tz_utc":"01:02:03Z","tz_hour":"01:02:03-08:00","uhuge":340282366920938463463374607431768211455,"arr":[0,null,3],"u":0},',
+    '{"i":1,"m":{"k\"":1,"z":null},"int_keys":{"1":[1]},"ts_keys":{"2026-01-02T03:04:05":true},"nan_keys":{"nan":1,"inf":2},"j":{"z":1,"s":"a b\"","n":0.12345678901234567890},"loose":[null,1],"scalar":null,"ts":"2026-02-28T21:59:59.500000","tstz":"2026-02-28T22:00:00.500000Z","ns":"2026-02-28T21:59:59.123456789","t":"01:02:03.250000","ttz":"01:02:03.500000+05:30","tz_utc":"01:02:03Z","tz_hour":"01:02:03-08:00","uhuge":340282366920938463463374607431768211455,"arr":[1,null,3],"u":1},',
+    '{"i":2,"m":{"k\"":2,"z":null},"int_keys":{"2":[2]},"ts_keys":{"2026-01-02T03:04:05":true},"nan_keys":{"nan":1,"inf":2},"j":{"z":2,"s":"a b\"","n":0.12345678901234567890},"loose":[null,1],"scalar":"text","ts":"2026-02-28T22:00:00","tstz":"2026-02-28T22:00:01.500000Z","ns":"2026-02-28T21:59:59.123456789","t":"01:02:03.500000","ttz":"01:02:03.500000+05:30","tz_utc":"01:02:03Z","tz_hour":"01:02:03-08:00","uhuge":340282366920938463463374607431768211455,"arr":[2,null,3],"u":2}]')
+FROM quackapi_request('GET', '/typed');
+----
+true
+
+# The same values inside a STRUCT and a LIST; a UNION sends its value through the Value path.
+# DuckDB's own JSON reader rounds the long number.
+statement ok
+CREATE ROUTE typed_nested GET '/typed-nested' AS
+SELECT [{'m': m, 'j': j, 'ts': ts, 'tstz': tstz, 't': t, 'uhuge': uhuge, 'arr': arr}] AS by_column,
+       union_value(v := by_column) AS by_value
+FROM typed ORDER BY i;
+
+query III
+WITH answer AS (SELECT decode(body)::JSON AS body FROM quackapi_request('GET', '/typed-nested')),
+     answers AS (SELECT unnest(json_extract(body, '$[*]')) AS r FROM answer)
+SELECT count(*), bool_and((r -> 'by_column')::VARCHAR = (r -> 'by_value')::VARCHAR), min((r -> 'by_column')::VARCHAR) FROM answers;
+----
+3	true	[{"m":{"k\"":0,"z":null},"j":{"z":0,"s":"a b\"","n":0.12345678901234568},"ts":"2026-02-28T21:59:59","tstz":"2026-02-28T21:59:59.500000Z","t":"01:02:03","uhuge":340282366920938463463374607431768211455,"arr":[0,null,3]}]
+
+# A filter that keeps few rows leaves most array and map children unused.
+statement ok
+CREATE TABLE sparse_typed AS SELECT i, [i, i + 1]::BIGINT[2] AS a, MAP {i: i::VARCHAR} AS m FROM range(5000) r(i);
+
+statement ok
+CREATE ROUTE sparse_typed GET '/sparse-typed' AS SELECT * FROM sparse_typed WHERE i IN (7, 2048, 4999) ORDER BY i;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/sparse-typed');
+----
+[{"i":7,"a":[7,8],"m":{"7":"7"}},{"i":2048,"a":[2048,2049],"m":{"2048":"2048"}},{"i":4999,"a":[4999,5000],"m":{"4999":"4999"}}]
 
 # A filter that keeps few rows of a chunk leaves most list children unused.
 statement ok
