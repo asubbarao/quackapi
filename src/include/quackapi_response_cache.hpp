@@ -13,6 +13,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 
@@ -100,7 +101,7 @@ public:
 	//! From now on, tell the clock about every commit in this database instance.
 	void WatchChanges(DatabaseInstance &db);
 	//! Commits of this connection only ever write to `table`, so other tables' answers survive them.
-	void WatchOneTable(Connection &con, const string &catalog, const string &schema, const string &table_name);
+	void WatchOneTable(Connection &con, const QualifiedName &table_name);
 
 	//! The stored answer, or null with `claimed` set: the caller computes it and then calls Publish or Abandon.
 	//! While another request computes the same answer this waits for it, until `stop` says so; then null, not claimed.

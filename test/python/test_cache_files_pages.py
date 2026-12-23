@@ -50,7 +50,7 @@ FROM quackapi_add_api_key('keys', 'alice-key', 'alice');
 CREATE ROUTE counter GET '/counter' CACHE AS SELECT n FROM counter;
 CREATE ROUTE bump POST '/bump' AS UPDATE counter SET n = n + 1 RETURNING n;
 CREATE ROUTE slow GET '/slow' CACHE TTL '1h' AS SELECT count(*) AS n, now()::VARCHAR AS at, $k AS k FROM range(3000000000);
-CREATE ROUTE sleepy GET '/sleepy' AS SELECT count(*) AS n FROM range(6000000000);
+CREATE ROUTE sleepy GET '/sleepy' AS SELECT count(*) AS n FROM range(200000000000);
 CREATE ROUTE big GET '/big' WITH (stream := true) AS SELECT i, 'name ' || i AS name FROM range($n::BIGINT) t(i);
 CREATE ROUTE page GET '/page' WITH (stream := true) AS SELECT '<p>' || i || '</p>' AS html FROM range(3) t(i);
 CREATE ROUTE paged GET '/paged' PAGINATE BY id LIMIT 7 AS SELECT i AS id FROM range(50) t(i) WHERE i % 2 = $odd::INTEGER;

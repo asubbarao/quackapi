@@ -197,9 +197,9 @@ void Fields(V &v, QuackapiPageKey &key) {
 template <class V>
 void Fields(V &v, QuackapiRoute &route) {
 	auto &[name, method, pattern, handler_sql, status, require_auth, params, body_schema, body_type, body_blob,
-	       body_arrow, body_columns, group_name, docs, stream, max_request_bytes, rate_limit_n, rate_limit_per_sec,
-	       rate_limit_by, response_format, response_envelope, empty_status, empty_body, timeout_sec, schedule,
-	       table_api, mcp_description, cache, cache_ttl_ms, page_keys] = route;
+	       body_arrow, body_columns, group_name, docs, stream, cache, cache_ttl_ms, page_keys, max_request_bytes,
+	       rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format, response_envelope, empty_status,
+	       empty_body, timeout_sec, schedule, table_api, mcp_description] = route;
 	auto &[summary, description, tags, deprecated] = docs;
 	v.Field("name", name);
 	v.Field("method", method);

@@ -1,0 +1,108 @@
+# name: test/sql/quackapi_saved_features.test
+# description: caches, pages, static folders and hooks come back after a restart
+# group: [sql]
+
+require quackapi
+
+load __TEST_DIR__/saved_features.db
+
+statement ok
+CREATE TABLE items AS SELECT i AS id FROM range(1, 6) t(i);
+
+statement ok
+CREATE ROUTE cached GET '/cached' CACHE TTL '90s' AS SELECT count(*) AS n FROM items;
+
+statement ok
+CREATE ROUTE fresh GET '/fresh' CACHE AS SELECT count(*) AS n FROM items;
+
+statement ok
+CREATE ROUTE paged GET '/paged' PAGINATE BY id DESC LIMIT 2 AS SELECT id FROM items;
+
+statement ok
+CREATE STATIC site '/site' FROM 'test/fixtures/static_site' WITH (fallback = true, download = true, max_age = 60);
+
+statement ok
+CREATE HOOK up ON START AS INSERT INTO items VALUES (100);
+
+statement ok
+CREATE HOOK down ON STOP AS SELECT 1;
+
+statement ok
+FROM quackapi_save();
+
+query II
+SELECT kind, name FROM quackapi_saved() ORDER BY ALL;
+----
+hook	down
+hook	up
+route	cached
+route	fresh
+route	paged
+static folder	site
+
+query I
+SELECT definition FROM quackapi_saved() WHERE name = 'cached';
+----
+{"name":"cached","method":"GET","pattern":"/cached","handler_sql":"SELECT count (*) AS n FROM items","cache":true,"cache_ttl_ms":90000}
+
+statement ok
+CREATE TABLE before_restart AS SELECT kind, name, definition FROM quackapi_saved();
+
+restart
+
+query I
+SELECT count(*) FROM quackapi_restore() WHERE problem IS NOT NULL;
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT kind, name, definition FROM quackapi_saved() EXCEPT FROM before_restart);
+----
+0
+
+query II
+SELECT decode(body), headers['Link'] FROM quackapi_request('GET', '/paged?after=MTo0');
+----
+[{"id":3},{"id":2}]	<?after=MToy>; rel="next"
+
+# The restored route notices changes again.
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/fresh');
+----
+[{"n":5}]
+
+statement ok
+INSERT INTO items VALUES (6);
+
+query II
+SELECT decode(body), headers['X-Cache'] FROM quackapi_request('GET', '/fresh');
+----
+[{"n":6}]	MISS
+
+query II
+SELECT decode(body), headers['X-Cache'] FROM quackapi_request('GET', '/fresh');
+----
+[{"n":6}]	HIT
+
+query II
+SELECT status, headers['Cache-Control'] FROM quackapi_request('GET', '/site/digits.txt');
+----
+200	public, max-age=60
+
+query II
+SELECT name, event FROM quackapi_hooks();
+----
+up	start
+down	stop
+
+# Dropping one drops it from the file.
+statement ok
+DROP STATIC site;
+
+statement ok
+DROP HOOK up;
+
+query I
+SELECT name FROM quackapi_saved() WHERE kind IN ('hook', 'static folder');
+----
+down

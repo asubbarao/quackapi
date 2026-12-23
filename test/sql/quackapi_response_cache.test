@@ -435,6 +435,28 @@ BYPASS
 statement ok
 DROP MIDDLEWARE audit;
 
+# Neither does the access log, although it is a table of the same database.
+statement ok
+CREATE TABLE log(path VARCHAR, status INTEGER);
+
+statement ok
+SELECT * FROM ask('/items?low=1');
+
+loop i 0 3
+
+query II
+SELECT headers['X-Cache'], headers['ETag'] IS NOT NULL
+FROM quackapi_request('GET', '/items?low=1', access_log := 'log');
+----
+HIT	true
+
+endloop
+
+query I
+SELECT count(*) FROM log;
+----
+3
+
 # What is kept, and how to drop it.
 statement ok
 FROM quackapi_clear_cache();

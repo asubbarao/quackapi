@@ -205,8 +205,7 @@ void QuackapiResponseCache::WatchChanges(DatabaseInstance &db) {
 	watching = true;
 }
 
-void QuackapiResponseCache::WatchOneTable(Connection &con, const string &catalog, const string &schema,
-                                          const string &table_name) {
+void QuackapiResponseCache::WatchOneTable(Connection &con, const QualifiedName &table_name) {
 	{
 		std::lock_guard<std::mutex> guard(watch_mutex);
 		if (!watching) {
@@ -215,8 +214,7 @@ void QuackapiResponseCache::WatchOneTable(Connection &con, const string &catalog
 	}
 	auto watcher = make_shared_ptr<ChangeWatcher>(clock);
 	con.context->RunFunctionInTransaction([&]() {
-		QualifiedName name {Identifier(catalog), Identifier(schema), Identifier(table_name)};
-		auto &table = Catalog::GetEntry<TableCatalogEntry>(*con.context, name);
+		auto &table = Catalog::GetEntry<TableCatalogEntry>(*con.context, table_name);
 		watcher->table = {table.ParentCatalog().GetOid(), table.oid};
 		watcher->one_table = true;
 	});

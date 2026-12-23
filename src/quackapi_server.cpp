@@ -2886,7 +2886,7 @@ private:
 			throw CatalogException("access_log table \"%s\" does not exist", table);
 		}
 		// Log rows must not make every cached answer from the same database stale.
-		QuackapiState::Get(*db).ResponseCache().WatchOneTable(con, table_parts[0], table_parts[1], table_parts[2]);
+		QuackapiState::Get(*db).ResponseCache().WatchOneTable(con, info->qualified_name);
 		auto appender = AccessLogAppender(con, table_parts);
 		appender->ClearColumns();
 
