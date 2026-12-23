@@ -5,11 +5,15 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
+#include "quackapi_postgres_call.hpp"
+
 #include <atomic>
+#include <chrono>
 #include <mutex>
 
 namespace duckdb {
 class Connection;
+class Expression;
 class PreparedStatement;
 
 //! The catalogs a handler was described against. DDL, ATTACH or DETACH changes it.
@@ -33,6 +37,11 @@ struct QuackapiHandlerSignature {
 	identifier_map_t<idx_t> named_parameters;
 	case_insensitive_map_t<LogicalType> expected_types;
 	QuackapiCatalogStamp stamp;
+	//! When the handler must be described again even though the stamp still matches. Only a handler that reads an
+	//! attached Postgres database expires: that catalog has no version to compare.
+	std::chrono::steady_clock::time_point expires = std::chrono::steady_clock::time_point::max();
+	//! Set when the handler is a single postgres_query call, which needs no plan at all.
+	shared_ptr<const QuackapiPostgresCall> postgres_call;
 	//! Whether QuackapiDirectSelect may run the statement. Cleared once binding rules it out.
 	mutable std::atomic<bool> direct {false};
 };
@@ -45,6 +54,10 @@ struct QuackapiHandlerSignature {
 class QuackapiHandlerCache {
 public:
 	static constexpr idx_t MAX_ENTRIES = 1024;
+	//! How long the parameter types of a handler over Postgres tables are trusted. A column whose type changed in
+	//! that time still gets the right comparison: the request's SQL is planned against the current table, which
+	//! casts the value once more.
+	static constexpr std::chrono::seconds POSTGRES_LIFETIME = std::chrono::seconds(1);
 
 	static QuackapiCatalogStamp Stamp(Connection &con);
 
@@ -53,9 +66,17 @@ public:
 	void Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
 	           const PreparedStatement &prepared);
 
+	//! json_transform_strict bound to a BODY TYPE, with the request body as its one input column.
+	//! Binding parses every type name in the declaration with DuckDB's SQL parser, so it is done
+	//! once per declaration, not per request. Throws what binding throws.
+	shared_ptr<const Expression> BodyTransform(Connection &con, const string &body_type,
+	                                           const QuackapiCatalogStamp &stamp);
+
 private:
 	std::mutex mutex;
 	unordered_map<string, shared_ptr<const QuackapiHandlerSignature>> entries;
+	//! A BODY TYPE may name a user-defined type, so these depend on the catalog too.
+	unordered_map<string, std::pair<QuackapiCatalogStamp, shared_ptr<const Expression>>> body_transforms;
 };
 
 } // namespace duckdb

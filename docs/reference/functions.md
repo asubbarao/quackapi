@@ -1,6 +1,6 @@
 # Function reference — every `quackapi_*`
 
-Authoritative list from [FEATURE_STATUS §1.4](../FEATURE_STATUS.md) (live registry). Signatures from `src/` and versioned tests. One-line examples were run against `build/release/duckdb -unsigned`.
+Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ---
 
@@ -17,7 +17,7 @@ attached catalog instead.
 |--|--|
 | **Kind** | Table function |
 | **Args** | `port INTEGER` optional (default in implementation if omitted — prefer passing explicitly, e.g. `8000`) |
-| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`), `keep_alive_max_count INTEGER` (default `128`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `256`), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
+| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `256`), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
 | **Returns** | `listen_url VARCHAR` |
 
 ```sql
@@ -34,7 +34,7 @@ SELECT * FROM quackapi_serve(
 );
 
 -- Supervised process (launchd / KeepAlive): hold until quackapi_stop or SIGINT/SIGTERM.
--- listen_url is still emitted first; the query stays open afterward.
+-- The shell prints listen_url only when the server stops, so print the address yourself if people need it.
 SELECT * FROM quackapi_serve(8000, block := true);
 ```
 
@@ -442,7 +442,7 @@ back. Policy-bound databases fail closed with 403. Caller deadlines and response
 budgets propagate into nested execution; NULL scalar input produces NULL.
 
 This runs with the SQL caller's privileges and does not apply route auth,
-middleware, rate limits, or access logging. See the [README](../../README.md#quackapi_selfdispatchsql-the-exec-route-without-http)
+middleware, rate limits, or access logging. See the [guide](../guide/sql-over-http.md)
 for execution scheduling, visibility and error details.
 
 ---

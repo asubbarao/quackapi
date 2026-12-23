@@ -3,7 +3,7 @@
 What we are doing to quackapi, in what order, what we decided not to do, and what is done.
 The goal: the DuckDB community extension listing, with a rigorous FastAPI comparison as its evidence.
 
-Reviewed at main `e363a3b` on 2026-12-23. Features and build order added the same day.
+Reviewed at main `e363a3b` on 2026-12-23. Statuses last updated at main `0e14bdd`.
 
 ## How to keep this file current
 
@@ -20,8 +20,8 @@ Reviewed at main `e363a3b` on 2026-12-23. Features and build order added the sam
 
 1. The speed work was many small pull requests because each fixed one cost in the same place:
    `QuackapiHttpServer::HandleRequest` is one function of about 1,980 lines in a 5,860-line file
-   (`src/quackapi_server.cpp:3821`). Every speed and bug fix edits it, so they conflict. They are now one pull
-   request (87). The larger refactor is to split that function into stages (R1), straight after 87 merges.
+   (`src/quackapi_server.cpp:3821`). Every speed and bug fix edits it, so they conflict. They became one pull
+   request (87, merged). The larger refactor splits that function into stages (R1, PR 102).
 2. The evidence is being made publishable: 100 paired repeats per test, a richer data set, wider HTTP coverage.
 3. Features come in two groups. Those that stay out of `HandleRequest` can be built now, in parallel (wave 1).
    Those that add a step to request handling wait for the split, then run in parallel, one per stage (wave 3).
@@ -34,9 +34,9 @@ Sizes are estimates of one agent's time: S is under 2 hours, M is 2 to 6, L is m
 
 | Wave | When | Items | In parallel? |
 |------|------|-------|--------------|
-| 0 | Running now | S1, S2, S4, T1, T5, I1 to I3, D1 to D3, E1, P1, B1, R0 | Yes |
-| 1 | Now | F1, F2, F3, F4, F5, F17 | Yes. None of them edits `HandleRequest`. F1, F2 and F4 add `CREATE` clauses in the files R0 rewrites, so whichever merges second resolves the conflict; they get easier after R0. |
-| 2 | When 87 and 92 are on main | R1 | No. It is the only change allowed in `src/quackapi_server.cpp` while it runs. |
+| 0 | Running now | S2, T1, T5, I1 to I3, B1, R0; open PRs 75 and 88 from S1 | Yes |
+| 1 | Built, in review | F1, F2, F3, F4, F5, F17 | Yes. None of them edits `HandleRequest`. F1, F2 and F4 add `CREATE` clauses in the files R0 rewrites, so whichever merges second resolves the conflict; they get easier after R0. |
+| 2 | In review, PR 102 | R1 | No. It is the only change allowed in `src/quackapi_server.cpp` while it runs. |
 | 3 | When R1 is on main | F6, F7, F8, F9, F10, F11, F12, R2, R3, I4, I5 | Yes. After R1 each lands in its own stage. |
 | 4 | When their dependencies are on main | F13, F15, F16, F18 | Yes |
 | 5 | Last | T4, the final 100-repeat run on the final build, P1 release, P2 | In that order |
@@ -50,16 +50,15 @@ Judge the result against the "done when" column; do not start a second copy.
 
 | ID | Item | PRs | Done when |
 |----|------|-----|-----------|
-| S1 | One combined speed change | 87 (replaces 79, 80, 83, 84), 75, 88 | All SQL and socket tests pass, and the rig shows each route against FastAPI before and after |
+| S1 | One combined speed change | 87 (merged; replaces 79, 80, 83, 84). Still open: 75, 88, and 103 on top of R1 | All SQL and socket tests pass, and the rig shows each route against FastAPI before and after |
 | S2 | Testing rig, wider HTTP coverage, 100 paired repeats | 82 (85 merged into it) | The rig is on main, covers [HTTP coverage](#http-coverage), and one full run is saved as Parquet with median, spread and a 95% range per test |
-| S4 | Open bugs | 78 (merged), 86 | Every fix has a test that failed before it |
+| S4 | Open bugs | 78 and 86, both merged; done | Every fix has a test that failed before it |
 | S5 | Benchmark dashboard | in 82 | It reads the rig's Parquet and nothing else, and marks partial runs as partial |
 | T1 | A richer data set | in PR 82; T1n to T1p are left | See [The data set](#the-data-set) |
 | T5 | Sanitizer builds and an HTTP fuzzer | 90 | A nightly job runs the tests under ASan and TSan, and fuzz targets cover the JSON body, route matching and query string parsers |
 | I1 to I3 | Requests running now, cancel by ID, rolling numbers per route, saturation | 92 | `quackapi_active_requests()`, per-route rate, errors, p50 and p99 kept as counters, and busy workers, waiting and rejected requests in `quackapi_servers()` |
-| D1 to D3, E1, P1 | README rewrite, old claims and stale docs removed, example app, changelog | 91 | Install, two routes and `curl` come first; each fact has one home; the example is the application the rig measures |
-| B1 | Compare with FastAPI beyond speed, and close the gaps | none yet | All of: a handler picks its status and detail at run time, and constraint failures answer 409 or 422, not 500; status and headers from columns; `PARAM` of any DuckDB type, `PATTERN`, and repeated query values as a list; OpenAPI summary, description, tags, deprecated, and body fields documented as a body; password hashing functions; CSV and NDJSON sent in pieces past the 16 MiB cap; catch-all path captures; one tested comparison page with start-up, memory and long-run numbers |
-| R0 | Make the code smaller, with no behaviour change | none yet | One PR: the nine DDL nouns stop copying their fields by hand four times (`CREATE ROUTE` has 23 numbered slots, and a missed edit is silent); one helper for the dozen inspection functions; one quoted-string reader, one duration parser and one `WITH (key = value)` loop where there are eight, three and three; `quackapi_post` and `quackapi_get` no longer duplicated in scalar and table form; one find, replace and drop in the registry; dead declarations removed |
+| B1 | Compare with FastAPI beyond speed, and close the gaps | 99 | All of: a handler picks its status and detail at run time, and constraint failures answer 409 or 422, not 500; status and headers from columns; `PARAM` of any DuckDB type, `PATTERN`, and repeated query values as a list; OpenAPI summary, description, tags, deprecated, and body fields documented as a body; password hashing functions; CSV and NDJSON sent in pieces past the 16 MiB cap; catch-all path captures; one tested comparison page with start-up, memory and long-run numbers |
+| R0 | Make the code smaller, with no behaviour change | 101 | One PR: the nine DDL nouns stop copying their fields by hand four times (`CREATE ROUTE` has 23 numbered slots, and a missed edit is silent); one helper for the dozen inspection functions; one quoted-string reader, one duration parser and one `WITH (key = value)` loop where there are eight, three and three; `quackapi_post` and `quackapi_get` no longer duplicated in scalar and table form; one find, replace and drop in the registry; dead declarations removed |
 
 ## Features
 
@@ -70,11 +69,11 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 | ID | Item | Value | Size | Touches |
 |----|------|-------|------|---------|
 | F1 | JWT with RS256 and ES256, keys from a JWKS URL. Also a SQL function that signs a token with a scheme's own secret (a login route needs it), and reading the token from a cookie with an `Origin` check on writes (browser sessions, and sign-in for EventSource and WebSocket clients) | Today only HS256 works, so tokens from Auth0, Okta, Google or Cognito cannot be verified. This blocks most real deployments. In progress, PR 96. | M | `src/quackapi_auth.cpp`; mbedtls is already linked |
-| F2 | `CREATE API FOR TABLE` with full CRUD | Today it makes GET list and GET by key. Add POST, PUT, PATCH, DELETE, filters, sort and keyset paging, all in OpenAPI. One statement for a whole API is the clearest thing FastAPI cannot do. | M | `src/quackapi_table_api.cpp` |
+| F2 | `CREATE API FOR TABLE` with full CRUD | Today it makes GET list and GET by key. Add POST, PUT, PATCH, DELETE, filters, sort and keyset paging, all in OpenAPI. One statement for a whole API is the clearest thing FastAPI cannot do. In progress, PR 98. | M | `src/quackapi_table_api.cpp` |
 | F3 | Routes survive a restart | Routes, auth schemes, groups and streams live in memory; the README says "Re-run DDL after reopen". Save them in the database file and restore them with `quackapi_serve(restore := true)` or `quackapi_restore()`. Not on `LOAD`: a database file can come from someone else, and its saved routes are SQL that would run on request. In progress, PR 94. | M | registry and DDL files |
 | F4 | Auth and middleware on streams and WebSockets | A stream has no `REQUIRE` today, so it is open to anyone who can reach the port. In progress, PR 96. | S to M | `src/quackapi_stream.cpp`, `HandleWebSocket` |
-| F17 | Write routes in a database that has a row policy | Reported while testing PR 96: once any row policy exists, every handler and middleware that is not a single `SELECT` is refused, even on tables with no policy. So one policy stops all write routes. Done when the refusal applies only to statements that touch a table with a policy, with a test. | M | `src/quackapi_policy.cpp` |
-| F5 | Docker image and one-command start | `docker run … app.sql` is how most people will try it. Built and published by CI on tags. | S | packaging only |
+| F17 | Write routes in a database that has a row policy | Reported while testing PR 96: once any row policy exists, every handler and middleware that is not a single `SELECT` is refused, even on tables with no policy. So one policy stops all write routes. Done when the refusal applies only to statements that touch a table with a policy, with a test. In progress, PR 100, which also closes six ways past a policy. | M | `src/quackapi_policy.cpp` |
+| F5 | Docker image and one-command start | `docker run … app.sql` is how most people will try it. Built and published by CI on tags. In progress, PR 93. | S | packaging only |
 
 ### Wave 3: after the split (R1)
 
@@ -104,12 +103,12 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 
 | ID | Item | Status | Why, and done when |
 |----|------|--------|--------------------|
-| R1 | Split `HandleRequest` into stages | blocked on 87 and 92 | One function does CORS, health, static files, route matching, auth, policy, body parsing, binding, execution, encoding, compression and logging. Done when each is a function taking one request context, no behaviour changes, every test passes unchanged, and the rig shows no route slower. Size L. |
+| R1 | Split `HandleRequest` into stages | in progress, PR 102 | One function does CORS, health, static files, route matching, auth, policy, body parsing, binding, execution, encoding, compression and logging. Done when each is a function taking one request context, no behaviour changes, every test passes unchanged, and the rig shows no route slower. Size L. |
 | R3 | Per-request waste and duplication around request handling | blocked on R1 | API-key auth copies every key of a scheme on each request, looks the scheme up twice and scans linearly; middleware definitions are copied under a lock per request; `SplitPath` and the response-mode rule exist in both server and OpenAPI code; the GraphQL mount repeats auth and error handling four times. Done when each exists once and the rig shows the API-key route no slower. Size M. |
 | T3 | Run the rig's answer tests in CI | blocked on 82 | They compare quackapi's responses with FastAPI's and need no stable timing. Size S. |
 | D4 | Retire the old harness | blocked on 82 | `bench/run.sh`, the k6 scenarios and `bench/fastapi_app.py` are a second harness with different routes. Move the fan-out and LLM gateway scenarios into the rig, then delete the rest. Size S. |
 | T4 | A machine fit for published numbers | needs alok | Four-core results are preliminary. Published numbers need at least 8 dedicated cores, so server, load generator, runner and Postgres each have their own. |
-| P1 | Release | blocked on waves 1 to 3 | `description.yml` pins `d5c0e67` (2026-10-27), 56 commits behind main. Raise the version and pin a commit that has the speed work and the features. |
+| P1 | Release | changelog done (PR 91); version and pin blocked on waves 1 to 3 | `description.yml` pins `d5c0e67` (2026-10-27), 56 commits behind main. Raise the version and pin a commit that has the speed work and the features. |
 | P2 | Submit the new pin to duckdb/community-extensions | needs alok | A pull request in another organisation's repository. |
 | U1 | DuckDB's `postgres` extension sends Parse, Describe and Execute as three round trips, then `DISCARD ALL` | needs alok | What is left of the Postgres gap. The fix belongs in duckdb-postgres. |
 | U2 | Report the DuckDB lost-update bug | needs alok | A reproduction exists. It is a report to another project. |
@@ -194,3 +193,6 @@ Where FastAPI has no equivalent, record that as a row. Do not drop the test.
 | Profiling mode for the rig: flame graphs and CPU per request by layer | 85 |
 | Invalid OpenAPI defaults, silent port sharing, 500s on write conflicts | 78 |
 | HTTP conformance suite, 93 cases against real sockets, in CI | earlier |
+| One combined speed change: each kind of request takes a path that does only its own work | 87 |
+| An interrupted self-dispatch no longer aborts the process at close | 86 |
+| D1 to D3, E1: README rewritten, unreproducible claims and stale docs removed, an example app, a changelog | 91 |

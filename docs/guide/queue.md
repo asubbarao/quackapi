@@ -113,30 +113,49 @@ SELECT quackapi_enqueue('default', '{"z":1}', 1);
 
 ---
 
-## Semantics
+## What each call does
 
-| Op | Behavior |
+| Call | Effect |
 |----|----------|
-| enqueue | `pending`, visible now |
-| dequeue | Exclusive claim → `running` + lease |
-| redelivery | `running` rows with expired lease are claimable again |
-| ack | `done` |
-| nack (requeue) | `pending` + backoff, or `dead` at max_attempts |
-| nack (no requeue) | `dead` immediately |
+| `quackapi_enqueue` | Adds a `pending` job, visible now |
+| `quackapi_dequeue` | Claims jobs: `running`, `attempts` and `delivery_generation` go up by one, and the lease starts |
+| `quackapi_ack` | Marks the job `done`. `false` means that the lease ran out, or the job was already finished or given to another worker |
+| `quackapi_nack` | Back to `pending` after a delay, or `dead` at `max_attempts`. `stale` means that this worker no longer holds the job |
+| `quackapi_nack` with `requeue` false | `dead` immediately |
+| `quackapi_renew` | Starts the lease again. `false` once it has run out |
 
-**Lifecycle note:** queue *options* live on the database instance (re-run `CREATE QUEUE` after reopen). Job *rows* in `quackapi_jobs` are durable in your `.db` file.
+A job whose lease runs out can be claimed again, or becomes `dead` if that was its last attempt.
 
-Concurrency: DuckDB is single-writer per file. Claims serialize on the write lock — correct for one process. For multi-node workers, use an external broker.
+**Why `delivery_generation`:** each claim of a job gets a new number. A worker passes back the number it was given,
+so a worker that was too slow cannot finish or retry a job that another worker has since claimed.
+
+**What survives a restart:** jobs do, because `quackapi_jobs` is an ordinary table in your `.db` file. The queue's
+options do not, so run `CREATE QUEUE` again at each start.
+
+DuckDB lets one process write to a file, so all workers must run in that process. To spread work over several
+machines, use a broker such as Redis or NATS.
 
 ---
 
 ## Worker options
 
-1. **HTTP drain route** (above) — cron or a second process POSTs `/drain`.  
-2. **Scheduled SQL** — community `cronjob` extension (or any external scheduler) running the same `SELECT … FROM quackapi_dequeue … ack`.  
-3. **Interactive shell** — run dequeue/ack by hand while developing.
+quackapi has no worker of its own: something has to claim the jobs.
 
-There is no built-in C++ thread pool. The queue is storage + claim primitives; **you** schedule the worker.
+1. **An endpoint**, as `/drain` above, called by cron or another process.
+2. **A schedule inside DuckDB**, with the `cronjob` extension from
+   [Query.Farm's repository](install.md#extensions-that-quackapi-can-use):
+
+   ```sql
+   INSTALL cronjob FROM query_farm;
+   LOAD cronjob FROM query_farm;
+
+   SELECT cron($$
+     SELECT quackapi_ack('default', id, delivery_generation)
+     FROM quackapi_dequeue('default', 1)
+   $$, '*/1 * * * * *');
+   ```
+
+3. **By hand** in the DuckDB shell while you develop.
 
 ---
 
@@ -148,11 +167,6 @@ DROP QUEUE default;
 ```
 
 ---
-
-## Next
-
-- [CREATE STREAM](stream.md) — push events while jobs run  
-- Deeper notes: [QUEUE.md](../QUEUE.md)
 
 ## Enqueue in the caller's transaction
 
@@ -176,3 +190,10 @@ Use the queue's configured `max_attempts` for the inserted row. A rollback
 removes both rows, though sequence IDs may have gaps. The queue must already
 exist and the caller must use the durable job schema shown above; unlike
 `quackapi_enqueue`, this direct insert does not validate the queue name.
+
+---
+
+## Next
+
+- [CREATE STREAM](stream.md) — push events while jobs run
+- [Upgrading to 0.2.0](../MIGRATION.md) — `quackapi_ack` and `quackapi_nack` now need the delivery generation
