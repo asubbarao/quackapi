@@ -7,6 +7,8 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/type_visitor.hpp"
+#include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
@@ -229,25 +231,73 @@ int64_t LargestTime(const ArrowSchema &schema) {
 	                         : 0;
 }
 
-//! nanoarrow checks the structure and that text is UTF-8, but not the range of times, which DuckDB takes on trust: one
-//! outside a day, once stored, breaks every later query that prints it.
-void CheckTimes(const ArrowArrayView &view, const ArrowSchema &schema, const string &column) {
-	const auto largest = LargestTime(schema);
-	// With a dictionary the values here are indexes into it.
-	for (int64_t row = 0; largest && !schema.dictionary && row < view.length; row++) {
-		if (ArrowArrayViewIsNull(&view, row)) {
-			continue;
+//! What a value may not go beyond, on either side of zero, for the types whose storage holds more than they allow.
+struct ValueRange {
+	explicit ValueRange(const ArrowSchema &schema) {
+		largest = LargestTime(schema);
+		if (largest != 0) {
+			reason = "a time outside of a day";
+			return;
 		}
-		auto value = ArrowArrayViewGetIntUnsafe(&view, row);
-		if (value < 0 || value > largest) {
-			throw InvalidInputException("column \"%s\" holds a time outside of a day", column);
+		ArrowSchemaView view;
+		ArrowError error;
+		ArrowErrorInit(&error);
+		CheckArrow(ArrowSchemaViewInit(&view, &schema, &error), error, "check");
+		if (view.type != NANOARROW_TYPE_DECIMAL32 && view.type != NANOARROW_TYPE_DECIMAL64 &&
+		    view.type != NANOARROW_TYPE_DECIMAL128) {
+			return;
+		}
+		if (view.decimal_precision < 1 || view.decimal_precision > Decimal::MAX_WIDTH_DECIMAL) {
+			throw InvalidInputException("a decimal may have 1 to 38 digits");
+		}
+		largest = Hugeint::POWERS_OF_TEN[view.decimal_precision] - hugeint_t(1);
+		smallest = -largest;
+		reason = "a decimal with more digits than its type";
+	}
+
+	static hugeint_t Read(const ArrowArrayView &view, int64_t row) {
+		if (view.storage_type == NANOARROW_TYPE_DECIMAL128) {
+			hugeint_t value;
+			memcpy(&value, view.buffer_views[1].data.as_uint8 + (view.offset + row) * int64_t(sizeof(value)),
+			       sizeof(value));
+			return value;
+		}
+		if (view.storage_type == NANOARROW_TYPE_DECIMAL64) {
+			return view.buffer_views[1].data.as_int64[view.offset + row];
+		}
+		if (view.storage_type == NANOARROW_TYPE_DECIMAL32) {
+			return view.buffer_views[1].data.as_int32[view.offset + row];
+		}
+		return ArrowArrayViewGetIntUnsafe(&view, row);
+	}
+
+	hugeint_t smallest = 0;
+	hugeint_t largest = 0;
+	const char *reason = nullptr;
+};
+
+//! nanoarrow checks the structure and that text is UTF-8, but not the range of times and decimals, which DuckDB takes
+//! on trust: a time outside a day, once stored, breaks every later query that prints it, and a decimal that is too
+//! large turns into another number.
+void CheckRanges(const ArrowArrayView &view, const ArrowSchema &schema, const string &column) {
+	// With a dictionary the values here are indexes into it.
+	if (!schema.dictionary) {
+		const ValueRange range(schema);
+		for (int64_t row = 0; range.reason && row < view.length; row++) {
+			if (ArrowArrayViewIsNull(&view, row)) {
+				continue;
+			}
+			auto value = ValueRange::Read(view, row);
+			if (value < range.smallest || value > range.largest) {
+				throw InvalidInputException("column \"%s\" holds %s", column, range.reason);
+			}
 		}
 	}
 	for (int64_t child = 0; child < view.n_children; child++) {
-		CheckTimes(*view.children[child], *schema.children[child], column);
+		CheckRanges(*view.children[child], *schema.children[child], column);
 	}
 	if (view.dictionary && schema.dictionary) {
-		CheckTimes(*view.dictionary, *schema.dictionary, column);
+		CheckRanges(*view.dictionary, *schema.dictionary, column);
 	}
 }
 
@@ -332,7 +382,7 @@ QuackapiArrowBody::QuackapiArrowBody(const string &body, idx_t max_bytes) {
 			CheckArrow(ArrowArrayViewSetArray(&rows.view, &batch->arrow_array, &error), error, "check");
 			for (int64_t column = 0; column < rows.view.n_children; column++) {
 				auto name = schema.children[column]->name;
-				CheckTimes(*rows.view.children[column], *schema.children[column], name ? name : "");
+				CheckRanges(*rows.view.children[column], *schema.children[column], name ? name : "");
 			}
 			batches.push_back(std::move(batch));
 		}
@@ -479,6 +529,21 @@ void QuackapiSetRequestBody(Connection &connection, const QuackapiRoute &route, 
 	state->columns =
 	    route.body_columns.empty() ? vector<QuackapiBodyColumn>() : QuackapiParseBodyColumns(route.body_columns);
 	state->body = std::move(body);
+}
+
+QuackapiPlannedBody::QuackapiPlannedBody(ClientContext &context_p, const string &columns)
+    : context(context_p), previous(context.registered_state->Get<QuackapiBodyState>(QuackapiBodyState::KEY)) {
+	auto state = make_shared_ptr<QuackapiBodyState>();
+	state->columns = QuackapiParseBodyColumns(columns);
+	context.registered_state->Remove(QuackapiBodyState::KEY);
+	context.registered_state->Insert(QuackapiBodyState::KEY, std::move(state));
+}
+
+QuackapiPlannedBody::~QuackapiPlannedBody() {
+	context.registered_state->Remove(QuackapiBodyState::KEY);
+	if (previous) {
+		context.registered_state->Insert(QuackapiBodyState::KEY, std::move(previous));
+	}
 }
 
 void QuackapiCopyRequestBody(Connection &from, Connection &to) {

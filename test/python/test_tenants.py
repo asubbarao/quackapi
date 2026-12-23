@@ -3,7 +3,7 @@
 Every way a request reaches a database is tried with two tenants whose tables have the same names and other contents:
 routes, streams, WebSockets, GraphQL, table APIs, nested queries, row policies and remembered handlers.
 
-Usage: uv run --with cryptography python test/python/test_tenants.py DUCKDB_BINARY QUACKAPI_EXTENSION
+Usage: uv run --with cryptography --with pyarrow python test/python/test_tenants.py DUCKDB_BINARY QUACKAPI_EXTENSION
 """
 
 import json
@@ -16,6 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pyarrow as pa
 import test_identity_provider as idp
 from test_identity_provider import SECRET, WebSocket, bearer, check, claims, failures, hs256, request
 
@@ -57,6 +58,19 @@ CREATE ROUTE pages GET '/pages' REQUIRE staff PAGINATE BY id LIMIT 5 AS SELECT i
 CREATE ROUTE cached GET '/cached' REQUIRE staff CACHE AS SELECT item FROM orders ORDER BY id;
 CREATE ROUTE cached_hour GET '/cached-hour' REQUIRE staff CACHE TTL '1h' AS SELECT item FROM orders ORDER BY id;
 CREATE ROUTE table_lines GET '/x/lines' REQUIRE staff FORMAT csv WITH (stream := true) AS SELECT * FROM query_table($name);
+CREATE ROUTE arrow GET '/arrow' REQUIRE staff FORMAT arrow AS SELECT item FROM orders ORDER BY id;
+CREATE ROUTE arrow_lines GET '/arrow/lines' REQUIRE staff FORMAT arrow WITH (stream := true) AS
+SELECT item FROM orders ORDER BY id;
+CREATE ROUTE arrow_match POST '/arrow/match' REQUIRE staff FORMAT arrow BODY ARROW (id INTEGER) WITH (stream := true) AS
+SELECT item FROM orders JOIN quackapi_body() USING (id) ORDER BY id;
+CREATE ROUTE arrow_any POST '/arrow/any' REQUIRE staff BODY ARROW AS
+SELECT item FROM orders JOIN quackapi_body() USING (id) ORDER BY id;
+CREATE ROUTE arrow_load POST '/arrow/load' REQUIRE staff BODY ARROW (id INTEGER, item VARCHAR) AS
+INSERT INTO orders (id, item) SELECT id, item FROM quackapi_body();
+CREATE ROUTE arrow_named POST '/x/arrow' REQUIRE staff BODY ARROW (id INTEGER) AS
+SELECT item FROM tenant_globex.orders JOIN quackapi_body() USING (id);
+CREATE ROUTE arrow_named_any POST '/x/arrow-any' REQUIRE staff BODY ARROW AS
+INSERT INTO tenant_globex.orders (id, item) SELECT id, 'stolen' FROM quackapi_body();
 CREATE ROUTE tool GET '/tool' MCP TOOL 'The names of the rooms' REQUIRE staff AS SELECT item FROM orders ORDER BY id;
 CREATE ROUTE qty_typed POST '/typed' REQUIRE staff BODY TYPE '{"item":"VARCHAR"}' AS
 SELECT ($body).item AS said, (SELECT min(item) FROM orders) AS item;
@@ -125,6 +139,29 @@ def post(path, token, body):
     return request(path, "POST", json.dumps(body), Authorization=f"Bearer {token}", Content_Type="application/json")
 
 
+ARROW = "application/vnd.apache.arrow.stream"
+
+
+def arrow(path, token, table=None):
+    """Send a table, or nothing, and read an Arrow or JSON answer. Returns the status and the items or the body."""
+    headers = {"Authorization": f"Bearer {token}"}
+    body = None
+    if table is not None:
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table)
+        body = sink.getvalue().to_pybytes()
+        headers["Content-Type"] = ARROW
+    connection = idp.http.client.HTTPConnection("127.0.0.1", PORT, timeout=20)
+    connection.request("GET" if table is None else "POST", path, body, headers)
+    response = connection.getresponse()
+    body = response.read()
+    connection.close()
+    if response.getheader("Content-Type") == ARROW:
+        return response.status, pa.ipc.open_stream(body).read_all()["item"].to_pylist()
+    return response.status, body.decode()
+
+
 def check_own_database():
     for name, token, mine in (
         ("acme", ACME, ["acme-1", "acme-2"]),
@@ -160,6 +197,16 @@ def check_own_database():
             check(
                 [json.loads(line)["item"] for line in body.splitlines()] == mine,
                 f"{name}: a streamed answer ({body!r})",
+            )
+            for path in ("/arrow", "/arrow/lines"):
+                got = arrow(path, token)
+                check(got == (200, mine), f"{name}: Arrow from {path} ({got})")
+            wanted = pa.table({"id": pa.array([1, 2, 3], pa.int32())})
+            got = arrow("/arrow/match", token, wanted)
+            check(got == (200, mine), f"{name}: an Arrow body joined and streamed back ({got})")
+            status, body = arrow("/arrow/any", token, wanted)
+            check(
+                status == 200 and [row["item"] for row in json.loads(body)] == mine, f"{name}: an Arrow body ({body})"
             )
             call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tool", "arguments": {}}}
             body = post("/mcp", token, call)[2]
@@ -258,6 +305,9 @@ def check_naming():
         for path in ("insert", "update", "delete"):
             status, _, body = post(f"/x/{path}", ACME, {})
             check(status >= 400, f"{attempt}: {path} into globex ({status} {body[:90]!r})")
+        for path in ("arrow", "arrow-any"):
+            status, body = arrow(f"/x/{path}", ACME, pa.table({"id": pa.array([1], pa.int32())}))
+            check(status >= 400 and "globex-" not in body, f"{attempt}: {path} names globex ({status} {body[:90]!r})")
         client = WebSocket("/x/ws", Authorization=f"Bearer {ACME}")
         check(client.status >= 400, f"{attempt}: a WebSocket that names globex ({client.status})")
         client.close()
@@ -280,10 +330,16 @@ def check_writes():
     check(status == 200, f"globex adds a row ({status} {body})")
     status, _, body = post("/api/orders", ACME, {"id": 4, "item": "acme-4", "qty": 1})
     check(status == 201, f"acme adds a row through the table API ({status} {body})")
-    check(items("/orders", ACME) == ["acme-1", "acme-2", "acme-4"], "only acme has acme's row")
-    check(items("/cached", ACME) == ["acme-1", "acme-2", "acme-4"], "acme's cached answer has it too")
-    check(items("/cached", GLOBEX) == ["globex-1", "globex-2", "globex-3"], "and globex's cached answer globex's row")
-    check(items("/orders", GLOBEX) == ["globex-1", "globex-2", "globex-3"], "only globex has globex's row")
+    for name, token in (("acme", ACME), ("globex", GLOBEX)):
+        rows = pa.table({"id": pa.array([5, 6], pa.int32()), "item": [f"{name}-5", f"{name}-6"]})
+        status, body = arrow("/arrow/load", token, rows)
+        check(status == 200, f"{name} loads rows from an Arrow body ({status} {body})")
+    for path in ("/orders", "/cached"):
+        got = items(path, ACME)
+        check(got == ["acme-1", "acme-2", "acme-4", "acme-5", "acme-6"], f"{path}: only acme has acme's rows ({got})")
+        got = items(path, GLOBEX)
+        wanted = ["globex-1", "globex-2", "globex-3", "globex-5", "globex-6"]
+        check(got == wanted, f"{path}: only globex has globex's rows ({got})")
 
 
 def check_together():

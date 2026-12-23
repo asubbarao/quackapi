@@ -296,6 +296,39 @@ DROP ROUTE run_sql;
 statement ok
 DROP ROUTE untyped;
 
+# Arrow bodies: planned with the columns they declare.
+statement ok
+CREATE TABLE loads (id INTEGER, name VARCHAR);
+
+statement ok
+CREATE ROUTE load POST '/load' BODY ARROW (id INTEGER) AS INSERT INTO loads (id) SELECT id FROM quackapi_body();
+
+statement ok
+CREATE ROUTE load_any POST '/load-any' BODY ARROW AS INSERT INTO loads FROM quackapi_body();
+
+query III
+SELECT name, status, detail FROM quackapi_check() WHERE name IN ('load', 'load_any') ORDER BY name;
+----
+load	ok	NULL
+load_any	unknown	reads the columns that each request sends: declare them with BODY ARROW (<name> <type>, ...)
+
+query IIII
+SELECT name, object_name, column_name, access FROM quackapi_route_dependencies() WHERE name IN ('load', 'load_any');
+----
+load	loads	id	write
+
+# The listings leave quackapi_body() as it was.
+statement error
+FROM quackapi_body();
+----
+works only in the SQL of a route with BODY ARROW
+
+statement ok
+DROP ROUTE load;
+
+statement ok
+DROP ROUTE load_any;
+
 # Streams, middleware and GraphQL mounts.
 statement ok
 CREATE STREAM ticks GET '/ticks' AS SELECT qty FROM stock;

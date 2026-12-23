@@ -54,6 +54,12 @@ CREATE ROUTE l_join GET '/l' AS SELECT a.id FROM items a JOIN items b USING (id)
 statement ok
 CREATE ROUTE m_body POST '/m' BODY TYPE '{"n":"INTEGER"}' AS SELECT $body.n + 1 AS n;
 
+statement ok
+CREATE ROUTE n_arrow POST '/n' BODY ARROW (id INTEGER, name VARCHAR) AS INSERT INTO items FROM quackapi_body();
+
+statement ok
+CREATE ROUTE o_arrow_any POST '/o' BODY ARROW AS FROM quackapi_body();
+
 query TT
 SELECT name, execution_path FROM quackapi_routes() ORDER BY name;
 ----
@@ -70,6 +76,8 @@ j_arrow	planned
 k_view	planned
 l_join	planned
 m_body	direct
+n_arrow	planned
+o_arrow_any	replanned
 
 query TT
 SELECT name, execution_path_reason FROM quackapi_routes() ORDER BY name;
@@ -87,6 +95,8 @@ j_arrow	DuckDB plans it once per request, because FORMAT arrow needs a whole que
 k_view	DuckDB plans it once per request, because DuckDB plans it as more than one filtered table.
 l_join	DuckDB plans it once per request, because it reads something other than one table, such as a join, subquery or table function.
 m_body	Reads no table, so it is computed without running a query.
+n_arrow	DuckDB plans it once per request, because it is not a SELECT.
+o_arrow_any	DuckDB plans it twice per request, because its columns are those of the request body.
 
 # Listing them ran none of them.
 query I
@@ -156,7 +166,7 @@ NULL	true
 query I
 SELECT count(*) FROM quackapi_routes();
 ----
-13
+15
 
 # A row access policy turns a lookup into a query over a filtered table, and denies a route without REQUIRE.
 statement ok

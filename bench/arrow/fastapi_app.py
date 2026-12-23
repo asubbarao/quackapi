@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 STREAM = "application/vnd.apache.arrow.stream"
 database = duckdb.connect()
-QUERY = "SELECT id, name, price, at FROM trades WHERE id < $n"
+QUERY = "SELECT id, name, price, sold_at FROM trades WHERE id < $n"
 
 
 @asynccontextmanager
@@ -29,13 +29,13 @@ class Trade(BaseModel):
     id: int
     name: str
     price: float
-    at: datetime.datetime
+    sold_at: datetime.datetime
 
 
 @app.get("/json")
 def as_json(n: int) -> list[Trade]:
     result = database.cursor().execute(QUERY, {"n": n})
-    return [Trade(id=row[0], name=row[1], price=row[2], at=row[3]) for row in result.fetchall()]
+    return [Trade(id=row[0], name=row[1], price=row[2], sold_at=row[3]) for row in result.fetchall()]
 
 
 @app.get("/arrow")
@@ -77,10 +77,10 @@ class Continue:
 def insert_json(trades: list[Trade]):
     cursor = database.cursor()
     rows = pa.Table.from_pylist([trade.model_dump() for trade in trades])
-    return {"n": cursor.execute("INSERT INTO inbox SELECT id, name, price, at FROM rows").fetchone()[0]}
+    return {"n": cursor.execute("INSERT INTO inbox SELECT id, name, price, sold_at FROM rows").fetchone()[0]}
 
 
 @app.post("/insert-arrow", status_code=201)
 async def insert_arrow(request: Request):
     rows = pa.ipc.open_stream(await request.body()).read_all()
-    return {"n": database.cursor().execute("INSERT INTO inbox SELECT id, name, price, at FROM rows").fetchone()[0]}
+    return {"n": database.cursor().execute("INSERT INTO inbox SELECT id, name, price, sold_at FROM rows").fetchone()[0]}

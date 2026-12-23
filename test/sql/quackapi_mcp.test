@@ -435,6 +435,11 @@ CREATE ROUTE bad PUT '/bad' MCP TOOL 'x' BODY BLOB AS SELECT octet_length($body)
 ----
 BODY BLOB takes raw bytes
 
+statement error
+CREATE ROUTE bad POST '/bad' MCP TOOL 'x' BODY ARROW AS SELECT * FROM quackapi_body();
+----
+BODY ARROW takes Arrow data
+
 # Replacing a route without the clause withdraws the tool
 statement ok
 CREATE OR REPLACE ROUTE page GET '/:slug' AS SELECT $slug AS slug;

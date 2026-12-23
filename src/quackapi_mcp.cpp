@@ -191,7 +191,7 @@ McpTool BuildTool(DatabaseInstance &db, const QuackapiRoute &route) {
 		                          body_field ? ArgumentPlace::BODY_FIELD : ArgumentPlace::QUERY,
 		                          !(spec && spec->has_default), WriteJson(body_field && in_body ? in_body : schema)});
 	}
-	if (!whole_body) {
+	if (!whole_body && body_properties) {
 		auto required = yyjson_obj_get(body_schema, "required");
 		yyjson_val *key, *schema;
 		yyjson_obj_foreach(body_properties, index, count, key, schema) {
@@ -272,31 +272,33 @@ bool BuildToolRequest(const McpTool &tool, yyjson_val *arguments, quackapi_httpl
 	string body_fields;
 	size_t index, count;
 	yyjson_val *key, *value;
-	yyjson_obj_foreach(arguments, index, count, key, value) {
-		const auto name = StringOf(key);
-		auto argument = tool.Find(name);
-		if (!argument) {
-			error = "Unknown argument \"" + name + "\". This tool takes: " + tool.ArgumentNames();
-			return false;
-		}
-		switch (argument->place) {
-		case ArgumentPlace::PATH: {
-			const auto text = yyjson_is_ctn(value) || yyjson_is_null(value) ? string() : WireText(value);
-			path_values[argument->wire_name] = text;
-			break;
-		}
-		case ArgumentPlace::QUERY:
-			// A query string has no null; leaving the parameter out means the same.
-			if (!yyjson_is_null(value)) {
-				call.params.emplace(argument->wire_name, WireText(value));
+	if (arguments) {
+		yyjson_obj_foreach(arguments, index, count, key, value) {
+			const auto name = StringOf(key);
+			auto argument = tool.Find(name);
+			if (!argument) {
+				error = "Unknown argument \"" + name + "\". This tool takes: " + tool.ArgumentNames();
+				return false;
 			}
-			break;
-		case ArgumentPlace::BODY_FIELD:
-			body_fields += (body_fields.empty() ? "" : ",") + Quote(argument->wire_name) + ":" + WriteJson(value);
-			break;
-		case ArgumentPlace::WHOLE_BODY:
-			call.body = WriteJson(value);
-			break;
+			switch (argument->place) {
+			case ArgumentPlace::PATH: {
+				const auto text = yyjson_is_ctn(value) || yyjson_is_null(value) ? string() : WireText(value);
+				path_values[argument->wire_name] = text;
+				break;
+			}
+			case ArgumentPlace::QUERY:
+				// A query string has no null; leaving the parameter out means the same.
+				if (!yyjson_is_null(value)) {
+					call.params.emplace(argument->wire_name, WireText(value));
+				}
+				break;
+			case ArgumentPlace::BODY_FIELD:
+				body_fields += (body_fields.empty() ? "" : ",") + Quote(argument->wire_name) + ":" + WriteJson(value);
+				break;
+			case ArgumentPlace::WHOLE_BODY:
+				call.body = WriteJson(value);
+				break;
+			}
 		}
 	}
 	if (IsBodyMethod(tool.route.method)) {
@@ -573,6 +575,9 @@ string QuackapiMcpToolError(const QuackapiRoute &route) {
 	}
 	if (route.body_blob) {
 		return "BODY BLOB takes raw bytes, and tool arguments are JSON";
+	}
+	if (route.body_arrow) {
+		return "BODY ARROW takes Arrow data, and tool arguments are JSON";
 	}
 	if (route.response_format == "parquet" || route.response_format == "arrow" || route.response_format == "binary") {
 		return "FORMAT " + route.response_format + " answers with bytes, and a tool result is text";

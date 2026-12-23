@@ -70,6 +70,12 @@ CREATE ROUTE twice POST '/twice' BODY ARROW (i INTEGER) AS
 CREATE ROUTE count_up POST '/count-up' BODY ARROW (id INTEGER, step BIGINT) AS
   UPDATE counters SET n = n + b.step FROM quackapi_body() b WHERE counters.id = b.id RETURNING n;
 
+CREATE ROUTE set_steps POST '/set-steps' BODY ARROW (id INTEGER, step BIGINT) AS $$
+  LET sent AS SELECT * FROM quackapi_body();
+  UPDATE counters SET n = step FROM sent WHERE counters.id = sent.id;
+  SELECT count(*) AS sent, sum(n)::BIGINT AS total FROM sent JOIN counters USING (id);
+$$;
+
 CREATE AUTH keys AS API_KEY;
 SELECT * FROM quackapi_add_api_key('keys', 'key-ann', 'ann');
 SELECT * FROM quackapi_add_api_key('keys', 'key-bob', 'bob');
@@ -301,6 +307,15 @@ def refusals():
     refused("/anything", stream_bytes(pa.table({"i": pa.ListArray.from_arrays([0, 1], wrong_text)})), 422, "UTF-8")
     late = pa.array([90_000_000_000], pa.int64()).view(pa.time64("us"))
     refused("/anything", stream_bytes(pa.table({"i": late})), 422, "time outside of a day")
+    huge = pa.array([decimal.Decimal(10**30)], pa.decimal128(38, 0)).buffers()
+    huge = pa.Array.from_buffers(pa.decimal128(9, 0), 1, huge)
+    refused("/anything", stream_bytes(pa.table({"i": huge})), 422, "more digits than its type")
+    # A message that claims to be longer than what was sent must not have that much memory set aside.
+    messages = pa.ipc.MessageReader.open_stream(good)
+    messages.read_next_message()
+    claimed = messages.read_next_message().body.size.to_bytes(8, "little")
+    check(good.count(claimed) == 1, good.count(claimed))
+    refused("/anything", good.replace(claimed, (1 << 40).to_bytes(8, "little")), 422, "bytes are left")
     # The limit counts what the data takes once it is unpacked.
     zeros = pa.table({"i": pa.array([0] * 4_000_000, pa.int64())})
     for compression in ("zstd", "lz4"):
@@ -344,6 +359,10 @@ def writers_at_once():
         thread.join()
     check(statuses == [200] * 100, statuses)
     check(post("/count-up", body)[1] == [{"n": 101}])
+    # Several statements read the same body, on a repeated request too.
+    for step in (7, 8):
+        answer = post("/set-steps", pa.table({"id": pa.array([1], pa.int32()), "step": [step]}))[1]
+        check(answer == [{"sent": 1, "total": step}], answer)
 
 
 def broken_bytes():

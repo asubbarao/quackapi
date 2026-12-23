@@ -37,7 +37,7 @@ def trades(n):
             "id": i,
             "name": f"name {i % 5000}",
             "price": (i % 9973) / 100,
-            "at": (start + datetime.timedelta(seconds=i)).isoformat(),
+            "sold_at": (start + datetime.timedelta(seconds=i)).isoformat(),
         }
         for i in range(n)
     ]
@@ -45,8 +45,8 @@ def trades(n):
 
 def to_table(rows):
     table = pa.Table.from_pylist(rows)
-    at = pa.compute.strptime(table["at"], "%Y-%m-%dT%H:%M:%S", "us")
-    return table.set_column(3, "at", at)
+    at = pa.compute.strptime(table["sold_at"], "%Y-%m-%dT%H:%M:%S", "us")
+    return table.set_column(3, "sold_at", at)
 
 
 def bodies(n):
