@@ -74,18 +74,18 @@ Every request in `quackapi_requests()` has a `seq`, which only goes up. `after :
 later. With [`$last_id`](stream.md#send-only-what-is-new) that makes an event stream which sends each request once:
 
 ```sql
-CREATE STREAM request_tail GET '/admin/requests' WITH (interval='250ms') AS
+CREATE STREAM request_tail GET '/admin/requests' REQUIRE scraper WITH (interval='250ms') AS
 SELECT seq AS id, received_at, method, path, status, duration_ms, execution_path
 FROM quackapi_requests(after := $last_id);
 ```
 
 ```sh
-curl -N http://127.0.0.1:8000/admin/requests
+curl -N -H 'X-API-Key: choose-a-long-key' http://127.0.0.1:8000/admin/requests
 ```
 
 It starts with the requests still in memory (the last 10,000, or `request_ring`) and then follows. Add a `WHERE` to see
-only errors or one route. A stream over other people's requests should not be public: add `REQUIRE <scheme>`
-([sign-in](auth.md)).
+only errors or one route. A stream over other people's requests should not be public, so this one takes the API key
+made [below](#prometheus) ([sign-in](auth.md)).
 
 ## Prometheus
 
