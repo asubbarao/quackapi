@@ -4,7 +4,9 @@
 // SocketStream::set_write_timeout
 // for per-route IO deadlines, the file request handler running for HEAD and
 // 304s, 0.56's server WebSocket read timeout (ws::Timeout), and closing the
-// connection after an unparsable request or a "Connection: close" response.
+// connection after an unparsable request or a "Connection: close" response,
+// keep-alive after a handler's 4xx/5xx, sending before polling for writability,
+// and matching ".*" without a regex.
 
 //
 //  httplib.h
@@ -2105,6 +2107,19 @@ public:
 
 private:
   Regex regex_;
+};
+
+/**
+ * quackapi: matches every request (the pattern ".*")
+ */
+class AnyMatcher final : public MatcherBase {
+public:
+  AnyMatcher() : MatcherBase(".*") {}
+
+  bool match(Request &request) const override {
+    request.path_params.clear();
+    return true;
+  }
 };
 
 int close_socket(socket_t sock) noexcept;
@@ -11610,6 +11625,11 @@ inline ssize_t SocketStream::read(char *ptr, size_t size) {
 }
 
 inline ssize_t SocketStream::write(const char *ptr, size_t size) {
+#ifndef _WIN32
+  // quackapi: the send buffer nearly always has room, so only poll when it has not.
+  auto sent = send_socket(sock_, ptr, size, CPPHTTPLIB_SEND_FLAGS | MSG_DONTWAIT);
+  if (sent >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) { return sent; }
+#endif
   if (!wait_writable()) { return -1; }
 
 #if defined(_WIN32) && !defined(_WIN64)
@@ -12211,6 +12231,9 @@ Server::make_matcher(const std::string &pattern) {
     return detail::make_unique<detail::PathParamsMatcher>(pattern);
   }
 
+  // quackapi: ".*" matches every path; running the regex costs time per character.
+  if (pattern == ".*") { return detail::make_unique<detail::AnyMatcher>(); }
+
   // A pattern with no regex metacharacter only has to be compared literally,
   // which is what PathParamsMatcher already does when it captures no
   // parameter, so Regex is only worth building for the patterns that
@@ -12616,6 +12639,7 @@ inline bool Server::write_response_core(Stream &strm, bool close_connection,
                                         const Request &req, Response &res,
                                         bool need_apply_ranges) {
   assert(res.status != -1);
+  const auto handled = need_apply_ranges;
 
   if (400 <= res.status && error_handler_ &&
       error_handler_(req, res) == HandlerResponse::Handled) {
@@ -12627,8 +12651,10 @@ inline bool Server::write_response_core(Stream &strm, bool close_connection,
   if (need_apply_ranges) { apply_ranges(req, res, content_type, boundary); }
 
   // Prepare additional headers
+  // quackapi: only close after errors raised outside a handler, where the request
+  // may not have been read completely. A 404 or 422 answer keeps the connection.
   if (close_connection || req.get_header_value("Connection") == "close" ||
-      400 <= res.status) { // Don't leave connections open after errors
+      (400 <= res.status && !handled)) {
     res.set_header("Connection", "close");
   } else {
     std::string s = "timeout=";

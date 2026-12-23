@@ -223,12 +223,13 @@ public:
 	explicit QuackapiRequestRing(size_t capacity) : records(capacity) {
 	}
 
-	void Push(const QuackapiRequestRecord &record) {
+	//! Swaps the record in, so the lock covers no allocation; `record` leaves with the evicted one.
+	void Push(QuackapiRequestRecord &record) {
 		std::lock_guard<std::mutex> lock(mutex);
 		if (records.empty()) {
 			return;
 		}
-		records[head] = record;
+		std::swap(records[head], record);
 		head = (head + 1) % records.size();
 		if (count < records.size()) {
 			count++;
@@ -332,7 +333,9 @@ private:
 	bool OriginAllowed(const quackapi_httplib::Request &req) const;
 	void ApplyCorsHeaders(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	string NextRequestId(DatabaseInstance &db);
-	void EmitAccessLog(const QuackapiRequestRecord &entry);
+	//! Hand one finished request to the log sinks and the request ring.
+	void EmitAccessLog(QuackapiRequestRecord entry);
+	void ExportAccessLog(const QuackapiRequestRecord &entry);
 	void MaybeCompressResponse(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	//! Choose a route-specific payload ceiling after headers arrive and before httplib reads the body.
 	void SetRequestPayloadLimit(quackapi_httplib::Request &req) const;

@@ -25,6 +25,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/value_operations/value_operations.hpp"
 #include "duckdb/common/types/uuid.hpp"
+#include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
@@ -1429,27 +1430,45 @@ string StripTrailingSlash(const string &path) {
 //! Trailing-slash is significant (Starlette parity): `/users` ≠ `/users/`.
 bool MatchPattern(const string &pattern, const string &path, vector<std::pair<string, string>> &captures) {
 	// Exact trailing-slash policy: patterns without trailing slash do not match
-	// paths with one (and vice versa). SplitPath collapses empty segments, so
+	// paths with one (and vice versa). Empty segments are skipped below, so
 	// enforce slash equality explicitly.
 	if (HasTrailingSlash(pattern) != HasTrailingSlash(path)) {
 		return false;
 	}
-	auto pattern_segments = SplitPath(pattern);
-	auto path_segments = SplitPath(path);
-	if (pattern_segments.size() != path_segments.size()) {
-		return false;
-	}
-	for (idx_t i = 0; i < pattern_segments.size(); i++) {
-		auto &ps = pattern_segments[i];
-		if (!ps.empty() && ps[0] == ':') {
-			captures.emplace_back(ps.substr(1), path_segments[i]);
-		} else if (ps.size() >= 2 && ps.front() == '{' && ps.back() == '}') {
-			captures.emplace_back(ps.substr(1, ps.size() - 2), path_segments[i]);
-		} else if (ps != path_segments[i]) {
+	// Runs for every registered route on every request: compare in place and
+	// build strings only for the captures.
+	auto next_segment = [](const string &text, idx_t &start, idx_t &end) {
+		start = end;
+		while (start < text.size() && text[start] == '/') {
+			start++;
+		}
+		end = start;
+		while (end < text.size() && text[end] != '/') {
+			end++;
+		}
+		return start < end;
+	};
+	idx_t pattern_start, pattern_end = 0, path_start, path_end = 0;
+	while (true) {
+		const bool has_pattern = next_segment(pattern, pattern_start, pattern_end);
+		const bool has_path = next_segment(path, path_start, path_end);
+		if (has_pattern != has_path) {
+			return false;
+		}
+		if (!has_pattern) {
+			return true;
+		}
+		const auto size = pattern_end - pattern_start;
+		if (pattern[pattern_start] == ':') {
+			captures.emplace_back(pattern.substr(pattern_start + 1, size - 1),
+			                      path.substr(path_start, path_end - path_start));
+		} else if (size >= 2 && pattern[pattern_start] == '{' && pattern[pattern_end - 1] == '}') {
+			captures.emplace_back(pattern.substr(pattern_start + 1, size - 2),
+			                      path.substr(path_start, path_end - path_start));
+		} else if (path.compare(path_start, path_end - path_start, pattern, pattern_start, size) != 0) {
 			return false;
 		}
 	}
-	return true;
 }
 
 //! Rebuild query string from httplib params (order not guaranteed; fine for redirects).
@@ -2932,7 +2951,8 @@ void QuackapiHttpServer::SetRequestPayloadLimit(quackapi_httplib::Request &req) 
 	const int64_t hard_limit = std::max<int64_t>(1, options.max_request_bytes);
 	const int64_t default_route_limit = std::min<int64_t>(QUACKAPI_PAYLOAD_MAX_LENGTH, hard_limit);
 	int64_t route_limit = default_route_limit;
-	auto db = db_ptr.lock();
+	// Without a body there is nothing to limit, so skip matching the route twice.
+	auto db = quackapi_httplib::detail::expect_content(req) ? db_ptr.lock() : nullptr;
 	if (db) {
 		const auto routes = QuackapiState::Get(*db).LiveRoutes();
 		for (const auto &route : *routes) {
@@ -3251,11 +3271,17 @@ void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const 
 	}
 }
 
+//! UUIDv7 from this thread's generator: a fresh one asks the kernel for a seed every time.
+static hugeint_t NextUuid() {
+	thread_local RandomEngine engine;
+	return UUIDv7::GenerateRandomUUID(engine);
+}
+
 string QuackapiHttpServer::NextRequestId(DatabaseInstance &db) {
 	// Always C++ uuidv7 — never SELECT per request (tsid() was a multi-ms tax
 	// on every route including /hello). request_id_source is informational.
 	(void)db;
-	return UUID::ToString(UUIDv7::GenerateRandomUUID());
+	return UUID::ToString(NextUuid());
 }
 
 //! Client-supplied X-Request-ID: strip controls / non-printable, cap at 128 chars.
@@ -3293,7 +3319,7 @@ static bool IsAllZero(const string &value) {
 }
 
 static string RandomTraceHex(idx_t length) {
-	auto raw = StringUtil::Replace(UUID::ToString(UUIDv7::GenerateRandomUUID()), "-", "");
+	auto raw = StringUtil::Replace(UUID::ToString(NextUuid()), "-", "");
 	return length == 16 ? raw.substr(16, length) : raw.substr(0, length);
 }
 
@@ -3482,10 +3508,14 @@ static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &
 	return entry;
 }
 
-void QuackapiHttpServer::EmitAccessLog(const QuackapiRequestRecord &entry) {
+void QuackapiHttpServer::EmitAccessLog(QuackapiRequestRecord entry) {
+	ExportAccessLog(entry);
 	if (request_ring) {
 		request_ring->Push(entry);
 	}
+}
+
+void QuackapiHttpServer::ExportAccessLog(const QuackapiRequestRecord &entry) {
 	if (!options.access_log) {
 		return;
 	}
