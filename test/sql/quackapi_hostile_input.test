@@ -53,6 +53,13 @@ SELECT status FROM quackapi_request('POST', '/hostile/variant', '{"value":"\"' |
 ----
 200
 
+# A long string of escapes is read once, not once for each escape. That would take seconds here.
+query II
+SELECT status, get_current_timestamp() - now() < INTERVAL 1 SECOND
+FROM quackapi_request('POST', '/hostile/variant', '{"value":"' || repeat('[', 1000) || repeat('\n', 400000) || '"}');
+----
+200	true
+
 # ---------------------------------------------------------------------------
 # A numeric bound on text went through the SQL parser, whose time grows with the
 # square of nested parentheses: 3,000 of them held a worker for 9 seconds.
