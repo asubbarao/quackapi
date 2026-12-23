@@ -48,13 +48,14 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 
 ## Coming from FastAPI
 
-- [FastAPI features and their equivalents](fastapi-parity.md)
+- [Compared with FastAPI: both run, side by side, and each feature's equivalent](fastapi-parity.md)
 - [Reading routes and models out of existing code](from-fastapi.md)
 - [Validation compared with Pydantic](PYDANTIC_PARITY.md)
 
 ## About the project
 
 - [What is built and what is not](FEATURE_STATUS.md)
+- [Roadmap](ROADMAP.md)
 - [Changelog](../CHANGELOG.md) and [upgrading to 0.2.0](MIGRATION.md)
 - [Benchmarks](../bench/README.md)
 - [Why some functions are built in when another extension has them](EXTENSION_OVERLAP.md)

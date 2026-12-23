@@ -9,7 +9,7 @@ SELECT * FROM quackapi_serve(
   8000, host := '127.0.0.1',
   query_timeout_ms := 30000,
   max_response_bytes := 16777216,
-  max_pending_requests := 256
+  max_pending_requests := 1000
 );
 
 SELECT status, body FROM quackapi_request(
@@ -17,12 +17,12 @@ SELECT status, body FROM quackapi_request(
 );
 ```
 
-The defaults are a 30-second execution budget, a 16 MiB response cap, and 256
-pending HTTP worker tasks (accepted connections). Configure the defaults with
-`quackapi_query_timeout_ms`, `quackapi_max_response_bytes`, and
-`quackapi_max_pending_requests`, or pass the named server options. In-process
+The defaults are a 30-second execution budget, a 16 MiB response cap, 1,000
+pending connections and 1,000 open streams. Configure the defaults with
+`quackapi_query_timeout_ms`, `quackapi_max_response_bytes`,
+`quackapi_max_pending_requests` and `quackapi_max_streams`, or pass the named server options. In-process
 requests accept the execution and response options too. All limits must be
-positive; their maximum values are one day, 1 GiB, and 100,000 pending requests.
+positive; their maximum values are one day, 1 GiB, and 100,000 pending requests or streams.
 
 A shared watchdog interrupts an active DuckDB connection when its budget
 expires. Middleware and GraphQL inherit the request budget; outbound HTTP
@@ -79,13 +79,15 @@ PostgreSQL access uses DuckDB's `postgres` extension and its connection and
 query controls. The former quackapi-specific `pg_dsn` execution path is removed.
 
 The HTTP server keeps at most `worker_threads + max_pending_requests` connections
-open. Connections past that are closed; the admission mechanism does not promise
-an HTTP 503 response. Active requests remain bounded by `worker_threads`.
+open, and up to `max_streams` streams besides. Connections past that are closed; the admission mechanism does not
+promise an HTTP 503 response. A stream past `max_streams` gets one. What happens when slow requests hold up the
+workers is in [Running a server](guide/running-a-server.md#how-many-requests-at-once).
 
 SSE applies a finite execution budget to each query/fetch operation and a
 cumulative output cap. Once headers have been sent, a limit closes the stream;
 it cannot change its HTTP status. The initial result is retained for streaming,
-so starting a stream executes its query once. Long-lived idle streams are not
+so starting a stream executes its query once. An answer from a route `WITH (stream := true)` has the execution
+budget for each piece and no output cap. Long-lived idle streams are not
 terminated merely because the ordinary request budget elapsed.
 
 Cancellation is cooperative. DuckDB operators must observe interruption, and

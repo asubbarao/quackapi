@@ -14,11 +14,32 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   TypeScript code ([#64]).
 - Logging of the SQL that DuckDB runs, with times and errors, and `quackapi_stop(wait := true)` ([#62]). See
   [SQL execution logging](QUERY_LOGGING.md).
+- A handler decides its own answer: `quackapi_error(404, 'No such book')` ends the request with that status and
+  message, and columns named `response_status` and `response_headers` set the rest. See
+  [Errors](docs/guide/headers-cookies-redirects.md#errors-from-a-handler) ([#PRNUM]).
+- `PARAM` takes any DuckDB type, such as `DATE`, `DECIMAL(10, 2)`, an `ENUM` or `VARCHAR[]` for a repeated query
+  value, and `PATTERN`. `/files/{name:path}` takes the rest of a path ([#PRNUM]).
+- `SUMMARY`, `DESCRIPTION`, `TAGS` and `DEPRECATED` on a route, and `api_title`, `api_version`, `api_description` and
+  `docs` on `quackapi_serve`. The API description shows body fields as a body, with limits and allowed values
+  ([#PRNUM]).
+- `quackapi_hash_password` and `quackapi_verify_password` ([#PRNUM]).
+- `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#PRNUM]).
+- `max_streams` (1,000) limits open event streams, WebSockets and streamed answers ([#PRNUM]).
+- See and cancel running requests, and count requests per route ([#92]).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
   process ([#76]).
 
 ### Changed
 
+- **A write that breaks a table's own rules no longer answers 500.** A duplicate or a missing referenced row is a 409;
+  a broken `NOT NULL` or `CHECK` is a 422 ([#PRNUM]).
+- **The most specific route wins**, not the one created first: `/users/me` before `/users/:id` ([#PRNUM]).
+- Open streams and slow requests no longer use up the workers. Before, half of `worker_threads` (16) was the most
+  streams that could be open, and 32 slow queries stopped every other request. `worker_threads` that you set yourself
+  stays exact ([#PRNUM]).
+- `max_pending_requests` is 1,000 by default; it was 256 ([#PRNUM]).
+- Mistakes inside a nested JSON body are all reported, each at its own place, such as `["body","items",2,"qty"]`
+  ([#PRNUM]).
 - **Starting a second server on a port in use is now an error.** Before, both started and shared the requests. To
   run several processes on one port, pass `reuse_port := true` to each ([#78]).
 - **Writes that collide on one row are tried again** when that is safe, and answer 409 when it is not. They used to

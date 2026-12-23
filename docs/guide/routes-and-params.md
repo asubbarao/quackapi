@@ -62,6 +62,17 @@ curl http://127.0.0.1:8000/items/abc
 # HTTP 422
 ```
 
+`{name:path}` at the end of a pattern takes the rest of the path, slashes included. A path that contains `..`
+is refused with 404 before the handler sees it.
+
+```sql
+CREATE ROUTE files GET '/files/{name:path}' AS SELECT $name AS name;
+-- GET /files/2026/report.pdf → [{"name":"2026/report.pdf"}]
+```
+
+When more than one pattern fits, the one that says more about the path wins, whichever was created first:
+`/users/me` before `/users/:id`, and `/users/:id` before `/{rest:path}`.
+
 Nested paths work the same way:
 
 ```sql
@@ -139,10 +150,30 @@ PARAM <name> [<type>] [HEADER|COOKIE|QUERY [wire-name]]
       [DEFAULT <literal>]
       [GE|GT|LE|LT <n>]
       [MIN_LENGTH|MAX_LENGTH <n>]
+      [PATTERN '<regular expression>']
 ```
 
-Types accepted (aliases in parentheses):  
-`INTEGER` (`INT`), `BIGINT`, `VARCHAR` (`TEXT`, `STRING`), `BOOLEAN` (`BOOL`), `DOUBLE`, `FLOAT` (`REAL`), `HUGEINT`, `UBIGINT`, `UINTEGER`.
+The type is any DuckDB type: `INTEGER`, `DATE`, `TIMESTAMPTZ`, `UUID`, `DECIMAL(10, 2)`, an `ENUM` you created,
+a list such as `VARCHAR[]`, or a `STRUCT`.
+
+```sql
+CREATE TYPE genre AS ENUM ('fiction', 'science', 'poetry');
+
+CREATE ROUTE find_books GET '/books'
+  PARAM genre genre[] DEFAULT NULL
+  PARAM since DATE DEFAULT NULL
+  PARAM isbn VARCHAR DEFAULT NULL PATTERN '^[0-9]{13}$'
+AS SELECT $genre AS genre, $since AS since, $isbn AS isbn;
+```
+
+| Request | Result |
+|---|---|
+| `?genre=fiction&genre=science` | **200**: a repeated value fills a list |
+| `?genre=prose` | **422** at `["query","genre",0]`: Input should be 'fiction', 'science' or 'poetry' |
+| `?since=2026-02-31` | **422**: there is no such date |
+| `?isbn=12` | **422** `string_pattern_mismatch` |
+
+All mistakes in a request come back in one answer, in the order the parameters are declared.
 
 Constraints:
 
@@ -153,6 +184,7 @@ Constraints:
 | `LE n` | ≤ n → `less_than_equal` |
 | `LT n` | < n → `less_than` |
 | `MIN_LENGTH n` / `MAX_LENGTH n` | string length |
+| `PATTERN 'regex'` | the text matches → `string_pattern_mismatch`. RE2 syntax; write `^…$` to match all of it |
 
 Header/cookie sources are covered in [headers & cookies](headers-cookies-redirects.md).
 
@@ -197,6 +229,11 @@ curl http://127.0.0.1:8000/users/1.5
 ```
 
 Leading zeros are fine (`/users/01` → id `1`).
+
+---
+
+Errors that the handler decides on are in
+[Errors from a handler](headers-cookies-redirects.md#errors-from-a-handler).
 
 ---
 

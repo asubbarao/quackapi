@@ -15,6 +15,22 @@
 | `location` | `Location` header (use with `STATUS 3xx` for redirects) |
 | `set_cookie` / `set-cookie` | `Set-Cookie` header (stripped from JSON body) |
 
+## Large CSV and NDJSON answers, sent as they are made
+
+An answer is built in memory first and may not pass `max_response_bytes` (16 MiB). `WITH (stream := true)` sends CSV
+or NDJSON while the query runs, so an answer can have any size and its first rows arrive at once:
+
+```sql
+CREATE ROUTE export GET '/export.csv' FORMAT csv WITH (stream := true) AS
+SELECT i AS id, 'Book ' || i AS title FROM range(10000000) t(i);
+```
+
+- An error before the first row still answers with its own status. After that the connection breaks off without
+  the closing chunk, so a client sees an incomplete answer, not a short one.
+- `query_timeout_ms` limits the wait for each piece, not the whole answer.
+- The answer is not compressed, and `AFTER` middleware can add headers but does not see the body.
+- Each one counts toward [`max_streams`](running-a-server.md#how-many-requests-at-once).
+
 ## Parquet file responses
 
 `FORMAT PARQUET` returns a complete Parquet file body with content type
