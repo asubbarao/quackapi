@@ -5,11 +5,11 @@ the routes themselves.
 
 ## Give the memory allocator a bigger per-thread cache
 
-Start the server with this environment variable:
+Start the server with this environment variable, here for the [orders example](../../examples/orders/README.md):
 
 ```sh
 GLIBC_TUNABLES=glibc.malloc.tcache_count=65535 \
-  duckdb app.duckdb -c "FROM quackapi_serve(8000, block := true)"
+  duckdb orders.duckdb -f examples/orders/app.sql
 ```
 
 In a systemd unit that is `Environment=GLIBC_TUNABLES=glibc.malloc.tcache_count=65535`,
@@ -63,7 +63,7 @@ Preloading jemalloc gives the same gain or slightly more:
 
 ```sh
 LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
-  duckdb app.duckdb -c "FROM quackapi_serve(8000, block := true)"
+  duckdb orders.duckdb -f examples/orders/app.sql
 ```
 
 Use whichever is easier to deploy. The environment variable needs no extra
