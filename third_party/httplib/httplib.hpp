@@ -5852,10 +5852,12 @@ inline bool parse_trailers(stream_line_reader &line_reader, Headers &dest,
 
 inline std::pair<size_t, size_t> trim(const char *b, const char *e, size_t left,
                                       size_t right) {
-  while (b + left < e && is_space_or_tab(b[left])) {
+  // quackapi: stay between left and right. Running on to either end of the text made split() quadratic, so one request
+  // line of spaces held a worker.
+  while (left < right && b + left < e && is_space_or_tab(b[left])) {
     left++;
   }
-  while (right > 0 && is_space_or_tab(b[right - 1])) {
+  while (right > left && is_space_or_tab(b[right - 1])) {
     right--;
   }
   return std::make_pair(left, right);
