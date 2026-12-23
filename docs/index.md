@@ -38,14 +38,15 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 20. [Install](guide/install.md)
 21. [Running a server](guide/running-a-server.md)
 22. [The admin page](guide/admin-page.md)
-23. [Docker](guide/docker.md)
-24. [HTTPS](guide/https.md)
-25. [Keeping your API after a restart](guide/after-a-restart.md)
-26. [Running the server fast](guide/performance.md)
-27. [Limits on time, size and memory](RESOURCE_LIMITS.md)
-28. [Compression](guide/compression.md)
-29. [Static files](guide/static-files.md)
-30. [Logging the SQL that runs](../QUERY_LOGGING.md)
+23. [Monitoring: slow requests, metrics and traces](guide/monitoring.md)
+24. [Docker](guide/docker.md)
+25. [HTTPS](guide/https.md)
+26. [Keeping your API after a restart](guide/after-a-restart.md)
+27. [Running the server fast](guide/performance.md)
+28. [Limits on time, size and memory](RESOURCE_LIMITS.md)
+29. [Compression](guide/compression.md)
+30. [Static files](guide/static-files.md)
+31. [Logging the SQL that runs](../QUERY_LOGGING.md)
 
 ## Reference
 

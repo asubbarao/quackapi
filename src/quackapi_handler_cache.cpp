@@ -81,14 +81,14 @@ static CatalogTracking Tracking(Connection &con, const StatementProperties &prop
 	return unversioned.empty() ? CatalogTracking::VERSIONED : CatalogTracking::TIMED;
 }
 
-void QuackapiHandlerCache::Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
-                                 const PreparedStatement &prepared) {
+const char *QuackapiHandlerCache::Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
+                                        const PreparedStatement &prepared) {
 	if (!stamp.valid) {
-		return;
+		return "the default database does not say when its tables change";
 	}
 	const auto tracking = Tracking(con, prepared.GetStatementProperties());
 	if (tracking == CatalogTracking::NONE) {
-		return;
+		return "it uses an attached database that does not say when its tables change";
 	}
 	switch (prepared.GetStatementType()) {
 	case StatementType::SELECT_STATEMENT:
@@ -98,12 +98,12 @@ void QuackapiHandlerCache::Store(Connection &con, const string &sql, const Quack
 	case StatementType::MERGE_INTO_STATEMENT:
 		break;
 	default:
-		return;
+		return "only SELECT, INSERT, UPDATE, DELETE and MERGE are remembered";
 	}
 	auto statements = con.ExtractStatements(sql);
 	// A PRAGMA expands into other statements each time it runs, so its text does not describe it.
 	if (statements.size() != 1 || statements[0]->type != prepared.GetStatementType()) {
-		return;
+		return "it is several statements, or a PRAGMA, which expands into others each time it runs";
 	}
 	auto signature = make_shared_ptr<QuackapiHandlerSignature>();
 	signature->statement = std::move(statements[0]);
@@ -114,13 +114,14 @@ void QuackapiHandlerCache::Store(Connection &con, const string &sql, const Quack
 		signature->expires = std::chrono::steady_clock::now() + POSTGRES_LIFETIME;
 	}
 	signature->postgres_call = QuackapiPostgresCall::TryCreate(con, *signature->statement);
-	signature->direct = QuackapiDirectSelect::IsCandidate(*signature->statement);
+	signature->direct = !QuackapiDirectSelect::Obstacle(*signature->statement);
 
 	std::lock_guard<std::mutex> guard(mutex);
 	if (entries.size() >= MAX_ENTRIES && entries.find(sql) == entries.end()) {
 		entries.clear();
 	}
 	entries[sql] = std::move(signature);
+	return nullptr;
 }
 
 shared_ptr<const Expression> QuackapiHandlerCache::BodyTransform(Connection &con, const string &body_type,

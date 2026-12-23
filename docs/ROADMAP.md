@@ -37,7 +37,7 @@ Sizes are estimates of one agent's time: S is under 2 hours, M is 2 to 6, L is m
 | 0 | S2, T1 and PR 75 are running, the rest is done | S2, T1, T5, I1 to I3, B1, R0; PRs 75 and 88 from S1 | Yes |
 | 1 | Done | F1, F2, F3, F4, F5, F17 | Yes. None of them edits `HandleRequest`. F1, F2 and F4 add `CREATE` clauses in the files R0 rewrites, so whichever merges second resolves the conflict; they get easier after R0. |
 | 2 | Done, PR 102 | R1 | No. It is the only change allowed in `src/quackapi_server.cpp` while it runs. |
-| 3 | Now | F6, F7, F8, F9, F10, F11, F12, R2, R3, I4, I5 | Yes. After R1 each lands in its own stage. |
+| 3 | Now. F8, R2, I4 and I5 are done | F6, F7, F8, F9, F10, F11, F12, R2, R3, I4, I5 | Yes. After R1 each lands in its own stage. |
 | 4 | When their dependencies are on main | F13, F15, F16, F18 | Yes |
 | 5 | Last | T4, the final 100-repeat run on the final build, P1 release, P2 | In that order |
 
@@ -82,14 +82,14 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 |----|------|-------|------|------------|
 | F6 | Response cache: `CACHE TTL`, `ETag`, `If-None-Match` and 304 | A cached aggregate costs no query. FastAPI has none built in. The cache is a table, so it can be read and cleared with SQL. | M | R1 |
 | F7 | Stream large JSON results | A JSON response is built whole in memory, capped at 16 MiB by default. B1 does this for CSV and NDJSON; this extends it to the default JSON array, which is what most routes return. | S to M | B1's streaming, R1 |
-| F8 | Show which path each route runs on | Routes now take one of several paths (no planner, index lookup, Postgres direct, general), each with rules. `quackapi_routes()` should say which one a route gets and why it missed a faster one. Otherwise a small edit to a handler silently costs 5x. | S to M | S1, R1 |
+| F8 | Show which path each route runs on | Routes now take one of several paths (no planner, index lookup, Postgres direct, general), each with rules. `quackapi_routes()` should say which one a route gets and why it missed a faster one. Otherwise a small edit to a handler silently costs 5x. Done, PR 107: columns `execution_path` and `execution_path_reason`. | S to M | S1, R1 |
 | F9 | Errors as RFC 9457 `application/problem+json`, as an option | FastAPI's 422 shape stays the default. | S | R1 |
 | F10 | Static files under a URL prefix, with ranges and download names | Today only one `static_dir` at the root. | S | R1 |
 | F11 | Start and stop hooks, and a drain time on stop | FastAPI's lifespan. PR 88 already finishes running requests. | S | 88 |
 | F12 | Paging in the DDL: `PAGINATE` with keyset and a `Link` header | Today it is a recipe to copy. | S | R1 |
-| R2 | Time per stage in `quackapi_requests()` | Only SQL prepare and execute are timed today. | S | R1 |
-| I4 | Live tail of finished requests over server-sent events | | S | I1 |
-| I5 | `/metrics` in Prometheus text format | The counters from I2 and I3 in the format operators ask for first. | S | 92 |
+| R2 | Time per stage in `quackapi_requests()` | Only SQL prepare and execute were timed. Done, PR 107: nine stages that add up to the request. | S | R1 |
+| I4 | Live tail of finished requests over server-sent events | See requests as they finish. Done, PR 107: `quackapi_requests(after := $last_id)` in an ordinary `CREATE STREAM`. | S | I1 |
+| I5 | `/metrics` in Prometheus text format | The counters from I2 and I3 in the format operators ask for first. Done, PR 107: `quackapi_metrics_text()` in an ordinary route, so it takes `REQUIRE`. | S | 92 |
 
 ### Wave 4
 
@@ -97,7 +97,7 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 |----|------|-------|------|------------|
 | F13 | Browser login with an identity provider: OIDC code flow | F1 already gives cookie sessions and the `Origin` check; this adds the redirect, callback and token exchange. Done, PR 96. Not included: SAML, and OAuth2 providers without OpenID Connect, such as GitHub login. | M | F1 |
 | F18 | HTTPS through a proxy | `trusted_proxies` gives rate limits and logs the visitor's address, and `/openapi.json` uses a relative URL so `/docs` works over https. Replaces F14. Done, PR 97, which makes small edits in `src/quackapi_server.cpp` on top of 87; R1 should expect them. | S | 87 |
-| F15 | Export traces as OpenTelemetry | Trace and span IDs are already recorded per request. | M | I1 |
+| F15 | Export traces as OpenTelemetry | Trace and span IDs are already recorded per request. Done, PR 107: `otlp_endpoint` on `quackapi_serve`, and `quackapi_spans()`. Left out: gRPC and protobuf, and spans for calls a handler makes. | M | I1 |
 | F16 | Serve routes as MCP tools | The OpenAPI description already has what a tool needs. `duckdb_mcp` does not cover it: by its docs it runs a separate server with one shared token, so quackapi's auth and row policies never apply. Done, PR 95. Includes OAuth sign-in for hosted assistants. Left out: resources and prompts. | M | none |
 
 ### Net new: each row is one pull request

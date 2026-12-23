@@ -53,9 +53,13 @@ set(EXTENSION_SOURCES
     src/quackapi_limits.cpp
     src/quackapi_live.cpp
     src/quackapi_live_functions.cpp
+    src/quackapi_metrics.cpp
+    src/quackapi_telemetry_functions.cpp
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
     src/quackapi_table_routes.cpp
+    src/quackapi_telemetry.cpp
+    src/quackapi_trace.cpp
     src/quackapi_openapi.cpp
     src/quackapi_param.cpp
     src/quackapi_password.cpp
