@@ -132,6 +132,12 @@ jobs:
       - name: Verify request body limits
         run: python3 test/python/test_payload_limits.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify uploads, CORS, trusted hosts and event streams over HTTP
+        run: python3 test/python/test_web_edge.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify requests sent on to another server
+        run: python3 test/python/test_mount.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Run keep-alive connection regression
         run: python3 test/python/test_keep_alive.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
@@ -181,6 +187,12 @@ jobs:
         run: >
           uv run --with-requirements test/side_by_side/requirements.txt python test/side_by_side/compare.py
           build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify the FastAPI route and TypeScript client that quack_to_fastapi writes
+        working-directory: bridges/to_fastapi/example
+        run: |
+          uv run --no-project --with fastapi --with httpx --with duckdb --with pytest pytest -q test_app.py
+          npx -y -p typescript@5 tsc --noEmit --strict --target es2022 --lib es2022,dom app/ExampleOrdersApi.ts
 
       - name: Verify identity provider tokens and stream auth
         run: uv run --with cryptography python test/python/test_identity_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension --https

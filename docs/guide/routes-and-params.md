@@ -150,7 +150,8 @@ PARAM <name> [<type>] [HEADER|COOKIE|QUERY [wire-name]]
       [DEFAULT <literal>]
       [GE|GT|LE|LT <n>]
       [MIN_LENGTH|MAX_LENGTH <n>]
-      [PATTERN '<regular expression>']
+      [PATTERN '<regular expression>'] [MULTIPLE_OF <n>] [MIN_ITEMS|MAX_ITEMS <n>]
+      [DESCRIPTION '<text>'] [EXAMPLE '<value>'] [DEPRECATED] [HIDDEN]
 ```
 
 The type is any DuckDB type: `INTEGER`, `DATE`, `TIMESTAMPTZ`, `UUID`, `DECIMAL(10, 2)`, an `ENUM` you created,
@@ -184,9 +185,55 @@ Constraints:
 | `LE n` | ≤ n → `less_than_equal` |
 | `LT n` | < n → `less_than` |
 | `MIN_LENGTH n` / `MAX_LENGTH n` | string length |
+| `MULTIPLE_OF n` | `multiple_of` |
+| `MIN_ITEMS n` / `MAX_ITEMS n` | number of values in a list → `too_short`, `too_long` |
 | `PATTERN 'regex'` | the text matches → `string_pattern_mismatch`. RE2 syntax; write `^…$` to match all of it |
 
+`WITH (extra := 'forbid')` on the route refuses every query value or body field that the route does not use, with
+`extra_forbidden`. Without it they are ignored.
+
 Header/cookie sources are covered in [headers & cookies](headers-cookies-redirects.md).
+
+---
+
+## Several statements in one route
+
+Write the handler between `$$` and `$$` to run several statements. They share one transaction: either all of them
+happen or none does.
+
+```sql
+CREATE SEQUENCE order_ids;
+CREATE TABLE stock (item VARCHAR PRIMARY KEY, in_stock INTEGER CHECK (in_stock >= 0));
+CREATE TABLE orders (id INTEGER PRIMARY KEY DEFAULT nextval('order_ids'), customer VARCHAR NOT NULL);
+CREATE TABLE order_lines (order_id INTEGER, item VARCHAR, qty INTEGER);
+INSERT INTO stock VALUES ('pen', 5), ('ink', 1);
+
+CREATE ROUTE place_order POST '/orders' STATUS 201 ENVELOPE object
+  PARAM customer VARCHAR MIN_LENGTH 1
+  PARAM lines STRUCT(item VARCHAR, qty INTEGER)[] MIN_ITEMS 1
+AS $$
+  LET new_order AS INSERT INTO orders (customer) VALUES ($customer) RETURNING id;
+  LET wanted AS SELECT unnest($lines, recursive := true);
+  INSERT INTO order_lines SELECT id, item, qty FROM new_order, wanted;
+  UPDATE stock SET in_stock = in_stock - qty FROM wanted WHERE stock.item = wanted.item;
+  SELECT id, (SELECT count(*) FROM wanted) AS lines FROM new_order;
+$$;
+```
+
+```sh
+curl -X POST http://127.0.0.1:8000/orders -H 'Content-Type: application/json' \
+  -d '{"customer":"ada","lines":[{"item":"pen","qty":2}]}'
+# {"id":1,"lines":1}
+
+curl -X POST http://127.0.0.1:8000/orders -H 'Content-Type: application/json' \
+  -d '{"customer":"bob","lines":[{"item":"pen","qty":1},{"item":"ink","qty":2}]}'
+# HTTP 422: there is one ink. The order, its lines and the pen are all taken back.
+```
+
+- `LET name AS <statement>;` keeps the rows of a statement for the ones after it.
+- The answer is the result of the last statement.
+- `quackapi_error` in any statement ends the request and takes back what the earlier ones did.
+- `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` work. `BEGIN`, `COMMIT` and `CREATE` do not.
 
 ---
 

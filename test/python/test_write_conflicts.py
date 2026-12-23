@@ -23,6 +23,12 @@ INSERT INTO counter VALUES ($id::INTEGER, 1) ON CONFLICT (id) DO UPDATE SET n = 
 CREATE ROUTE plain_insert POST '/insert/:id' AS INSERT INTO counter VALUES ($id::INTEGER, 1) RETURNING n;
 CREATE ROUTE calls_out POST '/calls-out' AS
 UPDATE counter SET n = n + quackapi_selfdispatch('INSERT INTO calls VALUES (1)').status * 0 WHERE id = 1 RETURNING n;
+CREATE TABLE history (n INTEGER);
+CREATE ROUTE several POST '/several/:id' AS $$
+  LET changed AS UPDATE counter SET n = n + 1 WHERE id = $id::INTEGER RETURNING n;
+  INSERT INTO history SELECT n FROM changed;
+  SELECT n FROM changed;
+$$;
 CREATE TABLE cells (id INTEGER PRIMARY KEY, owner VARCHAR, c0 INTEGER, c1 INTEGER, c2 INTEGER, c3 INTEGER, c4 INTEGER,
   c5 INTEGER, c6 INTEGER, c7 INTEGER);
 INSERT INTO cells (id, owner) VALUES (1, 'ann');
@@ -131,6 +137,12 @@ def check(binary, extension, handler_cache):
                 # Each request saw its own increment, so none was lost or applied twice.
                 assert sorted(body[0]["n"] for _, body in answers) == list(range(1, 401))
                 assert shell.run(f"SELECT n FROM counter WHERE id = {row};") == ["400"]
+
+            # Several statements are run again together: one line of history for each increment.
+            answers = list(pool.map(lambda _: post(port, "/several/1"), range(400)))
+            assert {status for status, _ in answers} == {200}, [a for a in answers if a[0] != 200][:3]
+            assert sorted(body[0]["n"] for _, body in answers) == list(range(401, 801))
+            assert shell.run("SELECT count(*), count(DISTINCT n), min(n), max(n) FROM history;") == ["400,400,401,800"]
 
             # The first upserts of a key race to insert it.
             for key in range(100, 130):

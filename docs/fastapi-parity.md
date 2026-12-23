@@ -72,7 +72,8 @@ These come from what quackapi is, and are not going to be closed:
 
 - **Your handler needs Python.** A quackapi handler is a SQL query. It can call other services
   ([`quackapi_get`, `quackapi_post`](curl_httpfs.md)) and any DuckDB extension, but not a Python library, a model in
-  memory or an SDK. If most of your routes are Python code, use FastAPI.
+  memory or an SDK. If most of your routes are Python code, use FastAPI. If a few are, keep those in FastAPI
+  [behind quackapi](guide/from-fastapi.md).
 - **Validators and dependencies written in Python.** Here a rule is a constraint on a `PARAM`, a JSON Schema, or a
   line of SQL that calls `quackapi_error`, and shared steps are [middleware](MIDDLEWARE.md) or a [group](guide/groups.md).
 - **The ecosystem.** FastAPI has years of answers, plugins and people who know it.
@@ -94,7 +95,9 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `Header()`, `Cookie()` | `PARAM x HEADER`, `PARAM s COOKIE` |
 | Pydantic body model | `$field` for each field, or [`BODY TYPE` or `BODY SCHEMA`](guide/request-bodies.md) for the whole body |
 | `Form()` | the same `$field` |
-| `File()`, `UploadFile` | `$file`, `$filename` |
+| `File()`, `UploadFile`, `list[UploadFile]` | `$file`, `$filename`, or [`PARAM photos UPLOAD[]`](guide/request-bodies.md#several-files-their-names-and-types) |
+| `ConfigDict(extra="forbid")` | `WITH (extra := 'forbid')` |
+| A session with several statements and one commit | [`AS $$ …; …; $$`](guide/routes-and-params.md#several-statements-in-one-route) |
 | `status_code=201` | `STATUS 201` |
 | `HTTPException(409, "…")` | [`quackapi_error(409, '…')`](guide/headers-cookies-redirects.md#errors-from-a-handler) |
 | `HTTPException(404)` for a missing row | `EMPTY STATUS 404` |
@@ -108,14 +111,24 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `RedirectResponse` | `STATUS 307 AS SELECT '/new' AS location` |
 | `Response.set_cookie` | a column named `set_cookie` |
 | `HTMLResponse`, `PlainTextResponse` | a column named `html` or `text` |
-| `response_model` | the columns in your `SELECT` |
-| `Depends(api_key)`, `HTTPBearer` | `CREATE AUTH …` and `REQUIRE …` |
+| `response_model` | the columns in your `SELECT`, and [`RETURNS (…)`](guide/response-formats.md#promise-the-columns-of-an-answer) to promise them |
+| `@app.exception_handler(404)` | [`CREATE ERROR HANDLER FOR 404`](guide/headers-cookies-redirects.md#your-own-error-pages) |
+| `Depends(api_key)`, `HTTPBearer` | [`CREATE AUTH …`](guide/auth.md) and `REQUIRE …` |
+| `APIKeyQuery`, `APIKeyCookie` | `AS API_KEY (QUERY 'key', COOKIE 'key')` |
+| `HTTPBasic` | [`AS BASIC (SELECT …)`](guide/auth.md#user-name-and-password-http-basic) |
+| `OAuth2PasswordBearer(tokenUrl=…)` | [`TOKEN_URL '/token'`](guide/auth.md#the-authorize-button-of-docs) |
+| `auto_error=False` | `REQUIRE … OPTIONAL` |
 | `APIRouter(prefix=…, dependencies=…)` | `CREATE GROUP v1 WITH (prefix=…, auth=…)` |
 | `@app.middleware("http")` | [`CREATE MIDDLEWARE`](MIDDLEWARE.md) |
-| `CORSMiddleware` | `cors_origins := '…'` in `quackapi_serve` |
+| `CORSMiddleware` | `cors_origins := '…'` in `quackapi_serve`, and `CORS '…'` on one route |
+| `TrustedHostMiddleware`, `HTTPSRedirectMiddleware` | [`trusted_hosts`, `https_redirect`](guide/running-a-server.md#which-sites-and-hosts-may-use-it) |
 | `GZipMiddleware` | built in, see [compression](guide/compression.md) |
 | `BackgroundTasks`, Celery | [`CREATE QUEUE`](guide/queue.md) |
 | Server-sent events, `WebSocket` | [`CREATE STREAM … GET` and `CREATE STREAM … WS`](guide/stream.md) |
+| `EventSourceResponse` from any route | [`FORMAT sse`](guide/stream.md#events-from-a-route) |
+| `app.mount("/v1", other_app)` | [`CREATE MOUNT v1 AT '/v1' TO 'http://…'`](guide/from-fastapi.md), for an app that runs on its own |
+| `openapi_extra`, `include_in_schema=False` | `OPENAPI '{…}'`, `HIDDEN` |
+| `docs_url`, `redoc_url`, `swagger_ui_parameters` | [the same names](guide/openapi.md#move-or-change-the-pages) |
 | `StaticFiles` | `static_dir := '…'` in `quackapi_serve` |
 | `TestClient` | `quackapi_request('GET', '/x')`, called from SQL |
 | `/openapi.json`, `/docs`, `/redoc` | the same addresses |
@@ -123,6 +136,24 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 
 What has no equivalent, such as HTTPS, is under
 [not built](FEATURE_STATUS.md#not-built).
+
+### What people add to FastAPI
+
+| Often added | For | quackapi |
+|---|---|---|
+| python-multipart | Forms and uploads | built in |
+| pwdlib or passlib, PyJWT | Passwords and tokens | [built in](guide/auth.md#passwords) |
+| Authlib | Sign-in through Google, Okta and others | [`CREATE LOGIN`](guide/auth.md#signing-in-from-a-browser) |
+| slowapi | Rate limits | [`RATE LIMIT`](reference/ddl.md) |
+| sse-starlette | Server-sent events | [built in](guide/stream.md) |
+| secure | Security headers | [`security_headers := true`](guide/running-a-server.md#which-sites-and-hosts-may-use-it) |
+| Celery, arq | Work in the background | [`CREATE QUEUE`](guide/queue.md) |
+| APScheduler, fastapi-utils | Work on a timer | [`SCHEDULE`](guide/scheduled-routes.md) |
+| fastapi-crudrouter | A whole API from a table | [`CREATE API FOR TABLE`](guide/table-api.md) |
+| fastapi-mcp | Routes as tools for AI assistants | [`MCP TOOL`](guide/mcp-tools.md) |
+| strawberry-graphql | GraphQL | [read-only](guide/graphql-v0.md) |
+| SQLAlchemy, SQLModel | Talking to the database | not needed: a handler is the query |
+| Alembic | Changing tables over time | nothing; run your migrations as SQL files |
 
 ## What behaves differently
 
@@ -132,6 +163,7 @@ What has no equivalent, such as HTTPS, is under
 | A whole number too large for 64 bits | 422 | accepted, because Python integers have no limit |
 | Which fields are sent | exactly the columns of the `SELECT` | the whole object, unless there is a `response_model` |
 | A missing value that is not a path value | reported in `query`, or in `body` when the request has a JSON body | reported where it was declared |
+| A 500 | says what went wrong in the SQL, unless you set `hide_errors := true` | says `Internal Server Error` |
 | Custom validators in Python | not run; write the check in SQL or JSON Schema | run |
 
 [Validation compared with Pydantic](PYDANTIC_PARITY.md) goes further into body checks.

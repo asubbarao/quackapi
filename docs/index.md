@@ -54,6 +54,7 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 ## Coming from FastAPI
 
 - [Compared with FastAPI: both run, side by side, and each feature's equivalent](fastapi-parity.md)
+- [Moving over one route at a time, with the old app still running](guide/from-fastapi.md)
 - [Reading routes and models out of existing code](from-fastapi.md)
 - [Validation compared with Pydantic](PYDANTIC_PARITY.md)
 

@@ -44,6 +44,41 @@ SELECT 2 AS id, 'b' AS msg;
 
 ---
 
+## Name the event, set its id
+
+Columns that start with `sse_` become the fields of the event. The others are its JSON data.
+
+| Column | Becomes |
+|---|---|
+| `sse_event` | `event:`, the name that `addEventListener` waits for |
+| `sse_id`, or `id` | `id:` |
+| `sse_retry` | `retry:`, in milliseconds |
+| `sse_comment` | a comment line, which clients ignore; useful to keep a connection open |
+| `sse_data` | `data:` as it is, instead of the JSON of the other columns |
+
+## Events from a route
+
+`FORMAT sse` on an ordinary route sends its rows as events while the query runs. It works with `POST` and a body, as
+chat interfaces use it, and with everything else a route has:
+
+```sql
+CREATE ROUTE count POST '/count' FORMAT sse PARAM upto INTEGER LE 1000 AS
+SELECT 'tick' AS sse_event, i AS n FROM range($upto) t(i);
+```
+
+```sh
+curl -N -X POST http://127.0.0.1:8000/count -H 'Content-Type: application/json' -d '{"upto":2}'
+# event: tick
+# data: {"n":0}
+#
+# event: tick
+# data: {"n":1}
+```
+
+The connection ends with the last row. For rows that keep coming, use `CREATE STREAM` with an interval.
+
+---
+
 ## Polling interval
 
 For long-lived “keep selecting” streams, set an interval:

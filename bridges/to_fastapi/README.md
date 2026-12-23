@@ -51,4 +51,5 @@ npx -p typescript tsc --noEmit --strict --target es2022 --lib es2022,dom app/Exa
   when it is never null.
 - Source columns are matched by name and type in the tables the handler names, not by lineage.
 - Structs are described three levels deep.
+- The handler is one statement. Handlers of several statements and `PARAM … UPLOAD` are not written out.
 - Every route must be named in `wanted_route`; the files take one route per run.
