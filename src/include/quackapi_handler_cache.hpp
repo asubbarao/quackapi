@@ -13,6 +13,7 @@
 
 namespace duckdb {
 class Connection;
+class Expression;
 class PreparedStatement;
 
 //! The catalogs a handler was described against. DDL, ATTACH or DETACH changes it.
@@ -65,9 +66,17 @@ public:
 	void Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
 	           const PreparedStatement &prepared);
 
+	//! json_transform_strict bound to a BODY TYPE, with the request body as its one input column.
+	//! Binding parses every type name in the declaration with DuckDB's SQL parser, so it is done
+	//! once per declaration, not per request. Throws what binding throws.
+	shared_ptr<const Expression> BodyTransform(Connection &con, const string &body_type,
+	                                           const QuackapiCatalogStamp &stamp);
+
 private:
 	std::mutex mutex;
 	unordered_map<string, shared_ptr<const QuackapiHandlerSignature>> entries;
+	//! A BODY TYPE may name a user-defined type, so these depend on the catalog too.
+	unordered_map<string, std::pair<QuackapiCatalogStamp, shared_ptr<const Expression>>> body_transforms;
 };
 
 } // namespace duckdb

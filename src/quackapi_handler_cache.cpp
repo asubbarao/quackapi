@@ -2,11 +2,14 @@
 #include "quackapi_direct_select.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include <algorithm>
 
@@ -120,6 +123,34 @@ void QuackapiHandlerCache::Store(Connection &con, const string &sql, const Quack
 		entries.clear();
 	}
 	entries[sql] = std::move(signature);
+}
+
+shared_ptr<const Expression> QuackapiHandlerCache::BodyTransform(Connection &con, const string &body_type,
+                                                                 const QuackapiCatalogStamp &stamp) {
+	if (stamp.valid) {
+		std::lock_guard<std::mutex> guard(mutex);
+		auto entry = body_transforms.find(body_type);
+		if (entry != body_transforms.end() && entry->second.first == stamp) {
+			return entry->second.second;
+		}
+	}
+	shared_ptr<const Expression> transform;
+	con.context->RunFunctionInTransaction([&]() {
+		vector<unique_ptr<Expression>> arguments;
+		arguments.push_back(make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0U));
+		arguments.push_back(make_uniq<BoundConstantExpression>(Value(body_type)));
+		FunctionBinder binder(*con.context);
+		transform = shared_ptr<const Expression>(
+		    binder.BindScalarFunction(DEFAULT_SCHEMA, "json_transform_strict", std::move(arguments)));
+	});
+	if (stamp.valid) {
+		std::lock_guard<std::mutex> guard(mutex);
+		if (body_transforms.size() >= MAX_ENTRIES && body_transforms.find(body_type) == body_transforms.end()) {
+			body_transforms.clear();
+		}
+		body_transforms[body_type] = {stamp, transform};
+	}
+	return transform;
 }
 
 } // namespace duckdb

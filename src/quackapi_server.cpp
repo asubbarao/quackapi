@@ -824,12 +824,38 @@ bool ValidateBodySchema(Connection &con, const string &schema, const string &raw
 	return false;
 }
 
+//! Run the bound transform on one body. False on any failure or NULL, as TryCallJsonFunction.
+bool TryTransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const QuackapiCatalogStamp &stamp,
+                           const string &body_type, const string &raw_body, Value &out) {
+	try {
+		auto transform = cache.BodyTransform(con, body_type, stamp);
+		Value result;
+		con.context->RunFunctionInTransaction([&]() {
+			DataChunk input;
+			input.Initialize(*con.context, {LogicalType::VARCHAR}, 1);
+			input.SetValue(0, 0, Value(raw_body));
+			input.SetCardinality(1);
+			Vector output(transform->GetReturnType(), 1);
+			ExpressionExecutor executor(*con.context, *transform);
+			executor.ExecuteExpression(input, output);
+			result = output.GetValue(0);
+		});
+		if (result.IsNull()) {
+			return false;
+		}
+		out = std::move(result);
+		return true;
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
 //! Run DuckDB's native JSON transform in strict mode. This is deliberately
 //! independent of the optional json_schema extension: a BODY TYPE declaration
 //! is a DuckDB type structure and validates/coerces through the engine itself.
-bool TransformTypedBody(Connection &con, const string &body_type, const string &raw_body, Value &out,
-                        string &err_json) {
-	if (TryCallJsonFunction(con, "json_transform_strict", raw_body, body_type, out)) {
+bool TransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const QuackapiCatalogStamp &stamp,
+                        const string &body_type, const string &raw_body, Value &out, string &err_json) {
+	if (TryTransformTypedBody(con, cache, stamp, body_type, raw_body, out)) {
 		return true;
 	}
 	auto result = con.Query("SELECT try(json_transform_strict(?::JSON, ?::JSON))", Value(raw_body), Value(body_type));
@@ -4854,6 +4880,11 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		bool body_method = IsBodyMethod(req.method);
 		const bool body_type_has_variant =
 		    !match.route.body_type.empty() && QuackapiDuckdbTransformHasVariant(match.route.body_type);
+		// What this request may reuse from earlier ones: only what was described under this catalog.
+		QuackapiCatalogStamp catalog_stamp;
+		if (options.handler_cache && !match.route.body_type.empty()) {
+			catalog_stamp = QuackapiHandlerCache::Stamp(con);
+		}
 		bool has_body_named = false;
 		bool needs_json_field_extraction = false;
 		bool needs_body_fields = !match.route.body_schema.empty() || !match.route.body_type.empty();
@@ -4944,11 +4975,12 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 						}
 					}
 					if (!match.route.body_type.empty()) {
-						bool transformed = body_type_has_variant
-						                       ? TransformVariantTypedBody(con, match.route.body_type, req.body,
-						                                                   validated_typed_body, err_json)
-						                       : TransformTypedBody(con, match.route.body_type, req.body,
-						                                            validated_typed_body, err_json);
+						bool transformed =
+						    body_type_has_variant
+						        ? TransformVariantTypedBody(con, match.route.body_type, req.body, validated_typed_body,
+						                                    err_json)
+						        : TransformTypedBody(con, qa_state.HandlerCache(), catalog_stamp, match.route.body_type,
+						                             req.body, validated_typed_body, err_json);
 						if (!transformed) {
 							SetJson(res, 422, err_json);
 							finish();
@@ -5050,10 +5082,11 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		// (MIN_LENGTH, DEFAULT, HEADER, …) as any other route parameter.
 		// A handler already described under this catalog skips Prepare; its one plan
 		// is made at execute, with the request's values.
-		QuackapiCatalogStamp catalog_stamp;
 		shared_ptr<const QuackapiHandlerSignature> signature;
 		if (options.handler_cache && !exec_route) {
-			catalog_stamp = QuackapiHandlerCache::Stamp(con);
+			if (!catalog_stamp.valid) {
+				catalog_stamp = QuackapiHandlerCache::Stamp(con);
+			}
 			signature = qa_state.HandlerCache().Find(handler_sql, catalog_stamp);
 		}
 		unique_ptr<PreparedStatement> prepared;
@@ -5302,7 +5335,8 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 					bool transformed =
 					    body_type_has_variant
 					        ? TransformVariantTypedBody(con, match.route.body_type, raw, typed_body, err_json)
-					        : TransformTypedBody(con, match.route.body_type, raw, typed_body, err_json);
+					        : TransformTypedBody(con, qa_state.HandlerCache(), catalog_stamp, match.route.body_type,
+					                             raw, typed_body, err_json);
 					if (!transformed) {
 						SetJson(res, 422, err_json);
 						finish();
