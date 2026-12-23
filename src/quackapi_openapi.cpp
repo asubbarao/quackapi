@@ -10,7 +10,7 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 
-#include "quackapi_server.hpp"
+#include "quackapi_row_writer.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"

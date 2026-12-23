@@ -396,9 +396,6 @@ QuackapiExecResponse QuackapiExecPolicyDeniedResponse();
 QuackapiExecResponse QuackapiExecResult(QueryResult &result, idx_t max_response_bytes, bool collect_typed_rows = false);
 QuackapiExecResponse QuackapiExecErrorResponse(const string &error);
 
-//! A DuckDB value as JSON, the way a response row renders it.
-string QuackapiValueToJson(const Value &value);
-
 //! Apply batteries-included DuckDB SETs / logging at quackapi_serve() time.
 //! Overridable via QuackapiServeOptions; never disables safety features.
 //! Returns a human-readable summary of what was applied (for docs / debugging).
