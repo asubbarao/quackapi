@@ -41,6 +41,17 @@ struct QuackapiConnection {
 	static constexpr int64_t EXPIRED = -2;
 };
 
+//! The open connections. Shared, so a server can count them while its pool starts or stops.
+struct QuackapiConnectionTable {
+	std::mutex mutex;
+	std::unordered_map<QuackapiConnection *, std::unique_ptr<QuackapiConnection>> connections;
+	//! Connections closed unanswered because the pool was full.
+	size_t rejected = 0;
+
+	//! Connections whose next request has arrived and that no worker has taken yet.
+	size_t CountWaiting();
+};
+
 //! Fixed worker threads that wait for *requests*, not for connections. An idle
 //! keep-alive connection sits in epoll/kqueue and costs no thread; when bytes arrive,
 //! exactly one worker takes the connection, answers, and hands it back.
@@ -54,7 +65,7 @@ public:
 
 	//! At most `workers + max_pending` connections stay open, fewer if the process may not open that many files.
 	QuackapiConnectionPool(size_t workers, size_t max_pending, size_t max_requests, time_t idle_timeout_sec,
-	                       ServeRequest serve);
+	                       ServeRequest serve, std::shared_ptr<QuackapiConnectionTable> table);
 	~QuackapiConnectionPool() override;
 
 	//! Takes ownership of the socket. False when the pool is full; the socket is closed.
@@ -92,8 +103,7 @@ private:
 	int wake_fd = -1;
 	std::atomic<bool> stopping {false};
 	std::atomic<int64_t> next_expiry {0};
-	std::mutex mutex;
-	std::unordered_map<QuackapiConnection *, std::unique_ptr<QuackapiConnection>> connections;
+	const std::shared_ptr<QuackapiConnectionTable> table;
 	std::vector<std::thread> threads;
 };
 

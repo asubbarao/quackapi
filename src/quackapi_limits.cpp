@@ -213,6 +213,16 @@ void QuackapiQueryDeadline::WatchDisconnect(std::function<bool()> probe) {
 bool QuackapiQueryDeadline::Disconnected() const {
 	return state->disconnected;
 }
+bool QuackapiCancelQuery(QuackapiDeadlineState &state) {
+	std::lock_guard<std::mutex> guard(state.mutex);
+	if (!state.connection) {
+		return false;
+	}
+	// The watchdog repeats the interrupt, so it also stops a statement that has not started yet.
+	state.disconnected = true;
+	state.connection->Interrupt();
+	return true;
+}
 QuackapiClock::time_point QuackapiCurrentDeadline() {
 	return current_deadline;
 }

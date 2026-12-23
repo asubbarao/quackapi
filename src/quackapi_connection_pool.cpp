@@ -67,10 +67,33 @@ static size_t ConnectionLimit(size_t wanted) {
 	return std::min(wanted, allowed > 2 * RESERVED_FILES ? allowed - RESERVED_FILES : allowed / 2);
 }
 
+//! True when the poller has reported the connection, or is about to: its client is waiting for a
+//! busy worker and is not idle, however long that takes.
+static bool HasRequest(const QuackapiConnection &connection) {
+	int waiting = 0;
+	return ioctl(connection.sock, FIONREAD, &waiting) == 0 && waiting > 0 &&
+	       static_cast<size_t>(waiting) >= connection.low_water.load(std::memory_order_relaxed);
+}
+
+size_t QuackapiConnectionTable::CountWaiting() {
+	std::lock_guard<std::mutex> guard(mutex);
+	size_t waiting = 0;
+	for (auto &entry : connections) {
+		// Idle for the pool, but with enough bytes in the socket for a worker to take it: a request that is
+		// still arriving waits for its client, not for a worker. A socket in this table is still open.
+		if (entry.second->idle_since.load(std::memory_order_acquire) >= 0 && HasRequest(*entry.second)) {
+			waiting++;
+		}
+	}
+	return waiting;
+}
+
 QuackapiConnectionPool::QuackapiConnectionPool(size_t workers, size_t max_pending, size_t max_requests,
-                                               time_t idle_timeout_sec, ServeRequest serve_p)
+                                               time_t idle_timeout_sec, ServeRequest serve_p,
+                                               std::shared_ptr<QuackapiConnectionTable> table_p)
     : max_connections(ConnectionLimit(workers + max_pending)), max_requests(max_requests),
-      idle_timeout(Ticks(std::chrono::seconds(idle_timeout_sec))), serve(std::move(serve_p)) {
+      idle_timeout(Ticks(std::chrono::seconds(idle_timeout_sec))), serve(std::move(serve_p)),
+      table(std::move(table_p)) {
 	bool ready;
 #ifdef __linux__
 	poller = epoll_create1(EPOLL_CLOEXEC);
@@ -112,10 +135,12 @@ bool QuackapiConnectionPool::Add(std::unique_ptr<QuackapiConnection> connection)
 	auto &ref = *connection;
 	bool full;
 	{
-		std::lock_guard<std::mutex> guard(mutex);
-		full = connections.size() >= max_connections;
-		if (!full) {
-			connections.emplace(&ref, std::move(connection));
+		std::lock_guard<std::mutex> guard(table->mutex);
+		full = table->connections.size() >= max_connections;
+		if (full) {
+			table->rejected++;
+		} else {
+			table->connections.emplace(&ref, std::move(connection));
 		}
 	}
 	if (full) {
@@ -262,21 +287,13 @@ void QuackapiConnectionPool::Serve(QuackapiConnection &connection, bool client_d
 void QuackapiConnectionPool::Close(QuackapiConnection &connection) {
 	std::unique_ptr<QuackapiConnection> owned;
 	{
-		std::lock_guard<std::mutex> guard(mutex);
-		auto entry = connections.find(&connection);
+		std::lock_guard<std::mutex> guard(table->mutex);
+		auto entry = table->connections.find(&connection);
 		owned = std::move(entry->second);
-		connections.erase(entry);
+		table->connections.erase(entry);
 	}
 	quackapi_httplib::detail::shutdown_socket(owned->sock);
 	quackapi_httplib::detail::close_socket(owned->sock);
-}
-
-//! True when the poller has reported the connection, or is about to: its client is waiting for a
-//! busy worker and is not idle, however long that takes.
-static bool HasRequest(const QuackapiConnection &connection) {
-	int waiting = 0;
-	return ioctl(connection.sock, FIONREAD, &waiting) == 0 && waiting > 0 &&
-	       static_cast<size_t>(waiting) >= connection.low_water.load(std::memory_order_relaxed);
 }
 
 void QuackapiConnectionPool::ExpireIdle() {
@@ -286,8 +303,8 @@ void QuackapiConnectionPool::ExpireIdle() {
 	                     due, now + Ticks(std::chrono::milliseconds(EXPIRY_INTERVAL_MS)), std::memory_order_relaxed)) {
 		return;
 	}
-	std::lock_guard<std::mutex> guard(mutex);
-	for (auto &entry : connections) {
+	std::lock_guard<std::mutex> guard(table->mutex);
+	for (auto &entry : table->connections) {
 		auto &connection = *entry.second;
 		auto since = connection.idle_since.load(std::memory_order_acquire);
 		// Shutting the socket down makes it readable, so a worker claims it and closes it.
@@ -320,8 +337,8 @@ void QuackapiConnectionPool::shutdown() {
 		thread.join();
 	}
 	threads.clear();
-	while (!connections.empty()) {
-		Close(*connections.begin()->first);
+	while (!table->connections.empty()) {
+		Close(*table->connections.begin()->first);
 	}
 	for (auto fd : {&wake_fd, &poller}) {
 		if (*fd >= 0) {

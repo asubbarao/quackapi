@@ -771,28 +771,8 @@ static TableFunction RoutesFunction() {
 	    });
 }
 
-//===--------------------------------------------------------------------===//
-// quackapi_servers() — list running servers
-//===--------------------------------------------------------------------===//
-
-using QuackapiServerEntry = std::tuple<string, int, string, string>;
-
-static TableFunction ServersFunction() {
-	return QuackapiListing<QuackapiServerEntry>::Function(
-	    "quackapi_servers", {},
-	    {{"host", LogicalType::VARCHAR},
-	     {"port", LogicalType::INTEGER},
-	     {"listen_url", LogicalType::VARCHAR},
-	     {"http_client", LogicalType::VARCHAR},
-	     {"http_client_reason", LogicalType::VARCHAR}},
-	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).ListServers(); },
-	    [](const QuackapiServerEntry &server) -> vector<Value> {
-		    const auto &host = std::get<0>(server);
-		    const auto port = std::get<1>(server);
-		    return {Value(host), Value::INTEGER(port), Value(StringUtil::Format("http://%s:%d", host, port)),
-		            Value(std::get<2>(server)), Value(std::get<3>(server))};
-	    });
-}
+//! Defined in quackapi_live_functions.cpp: servers, active requests, route stats, cancel.
+void RegisterQuackapiLiveFunctions(ExtensionLoader &loader);
 
 //! The optional port argument of an inspection function. 0 means the only running server.
 static int32_t OptionalPort(const vector<Value> &arguments, const char *function) {
@@ -1196,7 +1176,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(request_set);
 
 	loader.RegisterFunction(RoutesFunction());
-	loader.RegisterFunction(ServersFunction());
+	RegisterQuackapiLiveFunctions(loader);
 	RegisterWithOptionalPort(loader, RequestsFunction());
 	RegisterWithOptionalPort(loader, TelemetryStatusFunction());
 	RegisterWithOptionalPort(loader, TableFunction("quackapi_telemetry_flush", {LogicalType::INTEGER},

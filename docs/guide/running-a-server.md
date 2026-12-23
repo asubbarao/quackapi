@@ -11,7 +11,10 @@ usable. It listens on `127.0.0.1` only. Routes you create, replace or drop take 
 |---|---|
 | A process that stays up until it is stopped (systemd, Docker, a script) | `FROM quackapi_serve(8000, block := true);` |
 | To wait until the server answers | `FROM quackapi_wait(8000, 5000);` |
-| To see what is running | `FROM quackapi_servers();` |
+| To see the servers and how busy they are | `FROM quackapi_servers();` |
+| To see the requests running now | `FROM quackapi_active_requests();` |
+| To stop one of them | `SELECT quackapi_cancel_request('its request_id');` |
+| To see speed and errors per route, last minute | `FROM quackapi_route_stats();` |
 | To see recent requests | `FROM quackapi_requests();` |
 | To stop it | `FROM quackapi_stop(8000);` |
 | HTTPS | [a proxy in front](https.md) |
