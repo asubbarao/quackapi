@@ -1296,6 +1296,28 @@ bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_s
 	return true;
 }
 
+bool QuackapiGetTableReadPolicy(DatabaseInstance &db, const string &table_name, bool authenticated,
+                                const string &tenant_database, QuackapiTablePolicy &policy) {
+	auto &state = QuackapiState::Get(db);
+	auto rap_bindings = state.SnapshotRowAccessBindings();
+	auto mask_bindings = state.SnapshotMaskingBindings();
+	if (rap_bindings.empty() && mask_bindings.empty()) {
+		return true;
+	}
+	PolicyRewriteContext ctx(db, rap_bindings, mask_bindings, authenticated, tenant_database);
+	auto parser = Parser::GetBuiltinParser();
+	parser.ParseQuery("SELECT * FROM " + QuackapiQuoteIdentifier(table_name));
+	bool allowed = false;
+	ctx.con.context->RunFunctionInTransaction([&]() {
+		allowed = RewritePolicyStatement(*parser.statements[0], ctx) && ctx.error.empty() && !ctx.deny_unauthenticated;
+		auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table_name)));
+		if (allowed && entry && entry->type == CatalogType::TABLE_ENTRY) {
+			allowed = FindTablePolicy(ctx, PolicyRewriteContext::IdentityOf(*entry), policy);
+		}
+	});
+	return allowed;
+}
+
 bool QuackapiGetTableWritePolicy(DatabaseInstance &db, const string &table_name, TriggerEventType event,
                                  bool authenticated, const string &tenant_database, QuackapiTablePolicy &policy) {
 	auto &state = QuackapiState::Get(db);

@@ -104,3 +104,29 @@ query II
 SELECT name, detail LIKE '%"item"%' FROM quackapi_check() WHERE status = 'broken';
 ----
 add_order	true
+
+statement ok
+ALTER TABLE tenant_acme.orders RENAME COLUMN product TO item;
+
+# GraphQL offers a script as a mutation, typed by RETURNS, and runs it in the caller's database.
+statement ok
+SET VARIABLE globex_json = map_concat(getvariable('globex'), MAP {'Content-Type': 'application/json'});
+
+statement ok
+CREATE GRAPHQL FOR ROUTE add_order;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', encode('{"query":"mutation { add_order(id: 5, item: \"milk\") { item orders } }"}'), headers := getvariable('globex_json'));
+----
+{"data":{"add_order":[{"item":"milk","orders":3}]}}
+
+query I
+SELECT count(*) FROM tenant_acme.orders;
+----
+0
+
+# Its refusals keep their message, whatever error handlers there are for people.
+query I
+SELECT decode(body).json_extract_string('$.errors[0].message') FROM quackapi_request('POST', '/graphql', encode('{"query":"mutation { add_order(id: 5, item: \"milk\") { item } }"}'), headers := MAP {'Content-Type': 'application/json'});
+----
+Not authenticated

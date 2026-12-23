@@ -8,6 +8,10 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
+- [GraphQL](docs/guide/graphql.md) reads related rows, filters, sorts, pages, counts and groups, and writes to tables that
+  are `WRITABLE`. Each query is one SQL statement. Row and masking policies apply at every level, and queries are limited
+  in depth and rows. GraphiQL and other tools work, because the schema can be asked for.
+  `CREATE GRAPHQL FOR ROUTE` makes a route a field.
 - [`CACHE`](docs/guide/cache.md) keeps a route's answer until its data changes, or for a time with `CACHE TTL '30s'`.
   Answers have an `ETag`, and a client whose copy is current gets a 304 ([#112]).
 - [`PAGINATE BY id`](docs/guide/pagination.md) answers a list one page at a time, with a `Link` to the next ([#112]).
@@ -118,6 +122,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   ([#99]).
 - **List routes made by `CREATE API FOR TABLE` answer 422 to a query parameter they do not know.** They used to
   ignore it ([#98]).
+- A GraphQL query with an unknown field, argument or type is refused as a whole, as the specification says, and errors
+  have a place and a code. `POST` needs `Content-Type: application/json`.
 - **`$claims_…` in a stream comes only from the checked credential.** It used to be filled from the query string
   ([#96]).
 - **Starting a second server on a port in use is now an error.** Before, both started and shared the requests. To

@@ -215,6 +215,7 @@ bool IsHarmlessOfOurs(const string &function) {
 	                  "quackapi_hooks",
 	                  "quackapi_servers",
 	                  "quackapi_saved",
+	                  "quackapi_graphql_relations",
 	                  "quackapi_graphql_routes",
 	                  "quackapi_graphql_tables",
 	                  "quackapi_requests",
@@ -640,7 +641,13 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 		// A query picks its columns, so the mount depends on all of them: one STRUCT per table.
 		vector<string> tables;
 		for (auto &table : mount.tables) {
-			tables.push_back(SQLQuotedIdentifier::ToString(table));
+			// A route is a handler of its own.
+			if (!table.is_route) {
+				tables.push_back(SQLQuotedIdentifier::ToString(table.name));
+			}
+		}
+		if (tables.empty()) {
+			continue;
 		}
 		auto list = StringUtil::Join(tables, ", ");
 		handler.sql = "SELECT " + list + " FROM " + list;

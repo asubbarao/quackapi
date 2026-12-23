@@ -218,8 +218,27 @@ void Fields(V &v, QuackapiGroup &group) {
 }
 
 template <class V>
+void Fields(V &v, QuackapiGraphqlTable &table) {
+	auto &[name, writes, is_route] = table;
+	v.Field("name", name);
+	v.Field("writes", writes);
+	v.Field("is_route", is_route);
+}
+
+template <class V>
+void Fields(V &v, QuackapiGraphqlRelation &relation) {
+	auto &[name, table, columns, target, target_columns, inverse] = relation;
+	v.Field("name", name);
+	v.Field("table", table);
+	v.Field("columns", columns);
+	v.Field("target", target);
+	v.Field("target_columns", target_columns);
+	v.Field("inverse", inverse);
+}
+
+template <class V>
 void Fields(V &v, QuackapiGraphqlRoute &route) {
-	auto &[name, method, path, tables, require_auth, require_scope, limit] = route;
+	auto &[name, method, path, tables, require_auth, require_scope, limit, max_depth, max_rows, introspection] = route;
 	v.Field("name", name);
 	v.Field("method", method);
 	v.Field("path", path);
@@ -227,17 +246,16 @@ void Fields(V &v, QuackapiGraphqlRoute &route) {
 	v.Field("require_auth", require_auth);
 	v.Field("require_scope", require_scope);
 	v.Field("limit", limit);
-}
-
-//! A table on the allowlist of the built-in POST /graphql.
-template <class V>
-void Fields(V &v, string &graphql_table) {
-	v.Field("name", graphql_table);
+	v.Field("max_depth", max_depth);
+	v.Field("max_rows", max_rows);
+	v.Field("introspection", introspection);
 }
 
 template <class V>
 void Fields(V &v, QuackapiTableApi &table_api) {
-	auto &[table, key, operation] = table_api;
+	// Only a GraphQL mutation has a key_parameter, and nothing keeps its route.
+	auto &[table, key, key_parameter, operation] = table_api;
+	(void)key_parameter;
 	v.Field("table", table);
 	v.Field("key", key);
 	v.Field("operation", operation);
@@ -397,8 +415,8 @@ template <class T>
 const string &DisplayName(const T &definition) {
 	return definition.name;
 }
-const string &DisplayName(const string &graphql_table) {
-	return graphql_table;
+string DisplayName(const QuackapiGraphqlRelation &relation) {
+	return relation.table + "." + relation.name;
 }
 const string &DisplayName(const QuackapiApiKeyEntry &key) {
 	return key.subject;
@@ -516,6 +534,9 @@ private:
 	}
 	string Json(const QuackapiReturnColumn &column) {
 		return Write(column, mode);
+	}
+	string Json(const QuackapiGraphqlTable &table) {
+		return Write(table, mode);
 	}
 	string Json(const QuackapiPageKey &key) {
 		return Write(key, mode);
@@ -661,6 +682,13 @@ private:
 		ReadObject(json, column);
 		return true;
 	}
+	static bool Parse(yyjson_val *json, QuackapiGraphqlTable &table) {
+		// Files saved before tables could be writable hold the bare name.
+		if (!Parse(json, table.name)) {
+			ReadObject(json, table);
+		}
+		return true;
+	}
 	static bool Parse(yyjson_val *json, QuackapiPageKey &key) {
 		ReadObject(json, key);
 		return true;
@@ -724,7 +752,8 @@ struct Definitions {
 	vector<QuackapiMount> mounts;
 	vector<QuackapiGroup> groups;
 	vector<QuackapiQueue> queues;
-	vector<string> graphql_tables;
+	vector<QuackapiGraphqlTable> graphql_tables;
+	vector<QuackapiGraphqlRelation> graphql_relations;
 	vector<QuackapiGraphqlRoute> graphql_routes;
 	vector<QuackapiLoginOptions> logins;
 	vector<QuackapiStream> streams;
@@ -738,8 +767,8 @@ struct Definitions {
 template <class F>
 void ForEachKind(Definitions &definitions, F f) {
 	auto &[auths, api_keys, row_access_policies, row_access_bindings, masking_policies, masking_bindings, middlewares,
-	       error_handlers, mounts, groups, queues, graphql_tables, graphql_routes, logins, streams, statics, hooks,
-	       routes] = definitions;
+	       error_handlers, mounts, groups, queues, graphql_tables, graphql_relations, graphql_routes, logins, streams,
+	       statics, hooks, routes] = definitions;
 	f("auth", auths);
 	f("api key", api_keys);
 	f("row access policy", row_access_policies);
@@ -752,6 +781,7 @@ void ForEachKind(Definitions &definitions, F f) {
 	f("group", groups);
 	f("queue", queues);
 	f("graphql table", graphql_tables);
+	f("graphql relation", graphql_relations);
 	f("graphql route", graphql_routes);
 	f("login", logins);
 	f("stream", streams);
@@ -781,6 +811,7 @@ Definitions SnapshotDefinitions(DatabaseInstance &db) {
 	result.groups = state.SnapshotGroups();
 	result.queues = state.SnapshotQueues();
 	result.graphql_tables = state.SnapshotGraphqlTables();
+	result.graphql_relations = state.SnapshotGraphqlRelations();
 	result.graphql_routes = state.SnapshotGraphqlRoutes();
 	result.logins = QuackapiSnapshotLogins(db);
 	result.streams = state.SnapshotStreams();
@@ -829,8 +860,11 @@ void Register(DatabaseInstance &db, const QuackapiGroup &group) {
 void Register(DatabaseInstance &db, const QuackapiQueue &queue) {
 	QuackapiState::Get(db).AddQueue(queue, false);
 }
-void Register(DatabaseInstance &db, const string &graphql_table) {
-	QuackapiState::Get(db).AddGraphqlTable(graphql_table, false);
+void Register(DatabaseInstance &db, const QuackapiGraphqlTable &table) {
+	QuackapiState::Get(db).AddGraphqlTable(table, false);
+}
+void Register(DatabaseInstance &db, const QuackapiGraphqlRelation &relation) {
+	QuackapiState::Get(db).AddGraphqlRelation(relation, false);
 }
 void Register(DatabaseInstance &db, const QuackapiGraphqlRoute &route) {
 	QuackapiState::Get(db).AddGraphqlRoute(route, false);
@@ -910,6 +944,9 @@ void Unregister(DatabaseInstance &db) {
 		state.DropGraphqlRoute(route.name);
 	}
 	state.ClearGraphqlTables();
+	for (auto &relation : registered.graphql_relations) {
+		state.DropGraphqlRelation(relation.table, relation.name);
+	}
 	for (auto &queue : registered.queues) {
 		state.DropQueue(queue.name);
 	}

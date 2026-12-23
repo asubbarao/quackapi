@@ -64,6 +64,7 @@ set(EXTENSION_SOURCES
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
     src/quackapi_table_routes.cpp
+    src/quackapi_table_shape.cpp
     src/quackapi_telemetry.cpp
     src/quackapi_trace.cpp
     src/quackapi_openapi.cpp
@@ -73,11 +74,18 @@ set(EXTENSION_SOURCES
     src/quackapi_graphql.cpp
     src/quackapi_error_handler.cpp
     src/quackapi_json.cpp
+    src/quackapi_graphql_execute.cpp
+    src/quackapi_graphql_http.cpp
+    src/quackapi_graphql_introspection.cpp
+    src/quackapi_graphql_language.cpp
+    src/quackapi_graphql_operation.cpp
+    src/quackapi_graphql_schema.cpp
     src/quackapi_mcp.cpp
     src/quackapi_mount.cpp
     src/quackapi_queue.cpp
     src/quackapi_recording.cpp
     src/quackapi_replay.cpp
+    src/quackapi_route_call.cpp
     src/quackapi_policy.cpp
     src/quackapi_problem.cpp
     src/quackapi_postgres_call.cpp

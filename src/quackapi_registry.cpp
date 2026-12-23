@@ -798,27 +798,27 @@ vector<QuackapiMaskingBinding> QuackapiState::SnapshotMaskingBindings() {
 	return masking_bindings;
 }
 
-void QuackapiState::AddGraphqlTable(const string &table_name, bool or_replace) {
-	if (table_name.empty()) {
-		throw InvalidInputException("CREATE GRAPHQL FOR TABLE expects a non-empty table name");
-	}
+void QuackapiState::AddGraphqlTable(const QuackapiGraphqlTable &table, bool or_replace) {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
-	for (auto &t : graphql_tables) {
-		if (t == table_name) {
+	for (auto &existing : graphql_tables) {
+		if (existing.name == table.name && existing.is_route == table.is_route) {
 			if (!or_replace) {
+				const string kind = table.is_route ? "route" : "table";
 				throw InvalidInputException(
-				    "GraphQL table \"%s\" already registered — use CREATE OR REPLACE GRAPHQL FOR TABLE", table_name);
+				    "GraphQL %s \"%s\" already registered — use CREATE OR REPLACE GRAPHQL FOR %s", kind, table.name,
+				    StringUtil::Upper(kind));
 			}
+			existing = table;
 			return;
 		}
 	}
-	graphql_tables.push_back(table_name);
+	graphql_tables.push_back(table);
 }
 
-bool QuackapiState::DropGraphqlTable(const string &table_name) {
+bool QuackapiState::DropGraphqlTable(const string &name, bool is_route) {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
 	for (auto it = graphql_tables.begin(); it != graphql_tables.end(); ++it) {
-		if (*it == table_name) {
+		if (it->name == name && it->is_route == is_route) {
 			graphql_tables.erase(it);
 			return true;
 		}
@@ -831,11 +831,44 @@ void QuackapiState::ClearGraphqlTables() {
 	graphql_tables.clear();
 }
 
-vector<string> QuackapiState::SnapshotGraphqlTables() {
+vector<QuackapiGraphqlTable> QuackapiState::SnapshotGraphqlTables() {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
 	auto out = graphql_tables;
-	std::sort(out.begin(), out.end());
+	std::sort(out.begin(), out.end(),
+	          [](const QuackapiGraphqlTable &a, const QuackapiGraphqlTable &b) { return a.name < b.name; });
 	return out;
+}
+
+void QuackapiState::AddGraphqlRelation(const QuackapiGraphqlRelation &relation, bool or_replace) {
+	std::lock_guard<std::mutex> lock(graphql_mutex);
+	for (auto &existing : graphql_relations) {
+		if (StringUtil::CIEquals(existing.table, relation.table) && existing.name == relation.name) {
+			if (!or_replace) {
+				throw InvalidInputException(
+				    "GraphQL relation \"%s\" on \"%s\" already exists — use CREATE OR REPLACE GRAPHQL RELATION",
+				    relation.name, relation.table);
+			}
+			existing = relation;
+			return;
+		}
+	}
+	graphql_relations.push_back(relation);
+}
+
+bool QuackapiState::DropGraphqlRelation(const string &table, const string &name) {
+	std::lock_guard<std::mutex> lock(graphql_mutex);
+	for (auto it = graphql_relations.begin(); it != graphql_relations.end(); ++it) {
+		if (StringUtil::CIEquals(it->table, table) && it->name == name) {
+			graphql_relations.erase(it);
+			return true;
+		}
+	}
+	return false;
+}
+
+vector<QuackapiGraphqlRelation> QuackapiState::SnapshotGraphqlRelations() {
+	std::lock_guard<std::mutex> lock(graphql_mutex);
+	return graphql_relations;
 }
 
 namespace {
@@ -849,7 +882,7 @@ string NormalizeGraphqlMountPath(const string &path) {
 }
 
 bool IsReservedGraphqlPath(const string &path) {
-	return path == "/graphql" || path == "/graphql/schema";
+	return path == "/graphql" || path == "/graphql/schema" || path == "/graphql/schema.graphql";
 }
 
 } // namespace
@@ -868,16 +901,11 @@ void QuackapiState::AddGraphqlRoute(const QuackapiGraphqlRoute &route_in, bool o
 	route.path = NormalizeGraphqlMountPath(route.path);
 	route.method = StringUtil::Upper(route.method);
 	if (route.method != "POST") {
-		throw InvalidInputException("CREATE GRAPHQL ROUTE only supports POST in v0 (got %s)", route.method);
+		throw InvalidInputException("CREATE GRAPHQL ROUTE only supports POST (got %s)", route.method);
 	}
 	if (IsReservedGraphqlPath(route.path)) {
 		throw InvalidInputException("CREATE GRAPHQL ROUTE path \"%s\" is reserved for the built-in GraphQL endpoint",
 		                            route.path);
-	}
-	// Schema sibling must not collide with another mount or reserved paths.
-	string schema_path = route.path + "/schema";
-	if (IsReservedGraphqlPath(schema_path)) {
-		throw InvalidInputException("CREATE GRAPHQL ROUTE path \"%s\" collides with built-in schema URL", route.path);
 	}
 
 	std::lock_guard<std::mutex> lock(graphql_mutex);
@@ -889,7 +917,10 @@ void QuackapiState::AddGraphqlRoute(const QuackapiGraphqlRoute &route_in, bool o
 			throw InvalidInputException("GraphQL route path \"%s\" already used by route \"%s\"", route.path,
 			                            existing.name);
 		}
-		if (existing.path + "/schema" == route.path || existing.path == schema_path) {
+		auto collide = [](const string &schema_owner, const string &path) {
+			return path == schema_owner + "/schema" || path == schema_owner + "/schema.graphql";
+		};
+		if (collide(existing.path, route.path) || collide(route.path, existing.path)) {
 			throw InvalidInputException("GraphQL route path \"%s\" collides with schema URL of route \"%s\"",
 			                            route.path, existing.name);
 		}
@@ -902,29 +933,34 @@ bool QuackapiState::DropGraphqlRoute(const string &name) {
 	return DropNamed(graphql_routes, name);
 }
 
-bool QuackapiState::GetGraphqlRouteByPath(const string &path, const string &method, QuackapiGraphqlRoute &out) {
-	string norm = NormalizeGraphqlMountPath(path);
-	string meth = StringUtil::Upper(method);
+bool QuackapiState::GetGraphqlRoute(const string &path, QuackapiGraphqlRoute &out) {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
-	for (auto &r : graphql_routes) {
-		if (r.path == norm && r.method == meth) {
-			out = r;
+	for (auto &route : graphql_routes) {
+		if (route.path == path) {
+			out = route;
 			return true;
 		}
 	}
 	return false;
 }
 
-bool QuackapiState::GetGraphqlRouteBySchemaPath(const string &path, QuackapiGraphqlRoute &out) {
-	string norm = NormalizeGraphqlMountPath(path);
+shared_ptr<const GraphqlSchema> QuackapiState::FindGraphqlSchema(const string &key, const QuackapiCatalogStamp &stamp) {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
-	for (auto &r : graphql_routes) {
-		if (norm == r.path + "/schema") {
-			out = r;
-			return true;
-		}
+	auto found = graphql_schemas.find(key);
+	return found != graphql_schemas.end() && found->second.first == stamp ? found->second.second : nullptr;
+}
+
+void QuackapiState::KeepGraphqlSchema(const string &key, const QuackapiCatalogStamp &stamp,
+                                      shared_ptr<const GraphqlSchema> schema) {
+	constexpr idx_t MAX_SCHEMAS = 256;
+	if (!stamp.valid) {
+		return;
 	}
-	return false;
+	std::lock_guard<std::mutex> lock(graphql_mutex);
+	if (graphql_schemas.size() >= MAX_SCHEMAS) {
+		graphql_schemas.clear();
+	}
+	graphql_schemas[key] = {stamp, std::move(schema)};
 }
 
 vector<QuackapiGraphqlRoute> QuackapiState::SnapshotGraphqlRoutes() {

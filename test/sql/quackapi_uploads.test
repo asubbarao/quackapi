@@ -63,7 +63,7 @@ UPLOAD reads a multipart form, which BODY cannot describe
 statement error
 CREATE ROUTE bad POST '/bad' MCP TOOL 'Upload' PARAM f UPLOAD AS SELECT $f.size AS n;
 ----
-PARAM UPLOAD takes a file, and tool arguments are JSON
+PARAM UPLOAD takes a file, and arguments are JSON
 
 # ---------------------------------------------------------------------------
 # Fields of a BODY TYPE have its types under their own names too

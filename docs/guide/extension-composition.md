@@ -7,7 +7,7 @@ No C++ rewrite per companion. No second process for “the PDF service.” Same 
 same address space, same type system.
 
 ```text
-browser  ──►  quackapi (SQL handlers + thin GraphQL)
+browser  ──►  quackapi (SQL handlers + GraphQL)
                     │
                     ├── local tables / views
                     ├── CREATE ROUTE / API FOR TABLE   (REST → your SQL)
@@ -19,7 +19,7 @@ browser  ──►  quackapi (SQL handlers + thin GraphQL)
                     └── pdf / tera / …        (community companions)
 ```
 
-**Dual surface:** GraphQL + ordinary HTTP on the same session — both resolve to SQL ([graphql-v0.md](graphql-v0.md)). Companions run *inside* handlers; they are not a second API product.
+**Dual surface:** GraphQL + ordinary HTTP on the same session — both resolve to SQL ([GraphQL](graphql.md)). Companions run *inside* handlers; they are not a second API product.
 
 Every statement and function is in the [DDL reference](../reference/ddl.md) and
 [function reference](../reference/functions.md). This page is **recipes only**.
@@ -323,7 +323,6 @@ These are **out of scope** for quackapi composition stories and this guide:
 
 | Non-goal | Why |
 |----------|-----|
-| GraphQL beyond read-only queries | The built-in endpoint reads tables; write with REST routes ([guide](graphql-v0.md)) |
 | Asio / custom async server rewrite | Inbound remains httplib |
 | `WITH HISTORY` / time-travel as a product feature | Ordinary DuckDB time-travel if *you* enable it; not a quackapi API |
 

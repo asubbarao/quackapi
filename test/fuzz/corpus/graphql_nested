@@ -1,0 +1,6 @@
+POST /graphql HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 366
+
+{"query": "query Q($n: String, $w: notes_filter = {id: {lt: 9}}) { items(where: {OR: [{name: {contains: $n}}, {NOT: {notes: {id: {in: [1, 2]}}}}]}, order_by: [{id: desc}], limit: 3) { ...F @include(if: true) } } fragment F on items { id a: notes(where: $w, offset: 1) { body extra subject { name } } notes_aggregate { count max { day } } }", "variables": {"n": "i"}}

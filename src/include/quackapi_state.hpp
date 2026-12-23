@@ -221,22 +221,50 @@ struct QuackapiGroup {
 	string cors;
 };
 
+class GraphqlSchema;
+
+//! A table, view or route that a GraphQL endpoint shows.
+struct QuackapiGraphqlTable {
+	//! As the catalog spells it.
+	string name;
+	//! The mutations it has: any of CREATE, UPDATE and REMOVE. Empty = read-only.
+	vector<QuackapiTableOperation> writes;
+	//! The name is a CREATE ROUTE's instead.
+	bool is_route = false;
+};
+
+//! CREATE GRAPHQL RELATION: how the rows of two tables belong together where no foreign key says so.
+struct QuackapiGraphqlRelation {
+	//! The field on `table`, answering with the one row of `target` whose target_columns equal its columns.
+	string name;
+	string table;
+	vector<string> columns;
+	string target;
+	vector<string> target_columns;
+	//! The field on `target` with all rows of `table` that belong to it. Empty = no such field.
+	string inverse;
+};
+
 //! Named GraphQL-over-HTTP mount (CREATE GRAPHQL ROUTE). Independent of the
 //! built-in POST /graphql global allowlist.
 struct QuackapiGraphqlRoute {
 	string name;
-	//! Upper-case HTTP method; v0 only POST for the query mount.
+	//! Upper-case HTTP method; only POST. GET serves queries as well.
 	string method = "POST";
 	//! Absolute path, trailing slash stripped (except "/"). Schema is GET path+"/schema".
 	string path;
 	//! Per-route table allowlist (required, ≥1). Does not mutate global graphql_tables.
-	vector<string> tables;
+	vector<QuackapiGraphqlTable> tables;
 	//! Empty = public. Non-empty = CREATE AUTH scheme name.
 	string require_auth;
 	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
 	string require_scope;
-	//! Row cap for each root field SELECT; 0 means default at execute time.
+	//! Rows of a list whose query gives no `limit`.
 	idx_t limit = 100;
+	//! WITH (max_depth, max_rows, introspection). 0 and an empty text stand for the global setting.
+	idx_t max_depth = 0;
+	idx_t max_rows = 0;
+	string introspection;
 };
 
 //! One registered route. Immutable once snapshotted; the registry replaces
@@ -560,26 +588,31 @@ public:
 	bool UnbindMaskingPolicy(const string &table_name, const string &column_name);
 	vector<QuackapiMaskingBinding> SnapshotMaskingBindings();
 
-	// --- Thin GraphQL v0 table allowlist (built-in POST /graphql) ---
-	// Empty allowlist = open mode (all main-schema tables, v0 default).
-	// Non-empty = only registered tables appear in /graphql and /graphql/schema.
+	// --- Tables of the built-in POST /graphql; none are shown until registered ---
 	//! Register a main-schema table/view for GraphQL. Throws on duplicate unless or_replace.
-	void AddGraphqlTable(const string &table_name, bool or_replace);
-	//! Remove one table from the allowlist. Returns false if not registered.
-	bool DropGraphqlTable(const string &table_name);
-	//! Clear allowlist → open catalog mode.
+	void AddGraphqlTable(const QuackapiGraphqlTable &table, bool or_replace);
+	//! Returns false if not registered.
+	bool DropGraphqlTable(const string &name, bool is_route);
 	void ClearGraphqlTables();
-	//! Sorted snapshot of registered table names (empty in open mode).
-	vector<string> SnapshotGraphqlTables();
+	//! Sorted by name.
+	vector<QuackapiGraphqlTable> SnapshotGraphqlTables();
+
+	// --- CREATE GRAPHQL RELATION, for every GraphQL endpoint that shows both tables ---
+	void AddGraphqlRelation(const QuackapiGraphqlRelation &relation, bool or_replace);
+	bool DropGraphqlRelation(const string &table, const string &name);
+	vector<QuackapiGraphqlRelation> SnapshotGraphqlRelations();
 
 	// --- Named GraphQL mounts (CREATE GRAPHQL ROUTE) ---
 	void AddGraphqlRoute(const QuackapiGraphqlRoute &route, bool or_replace);
 	bool DropGraphqlRoute(const string &name);
-	//! Exact path match (normalized). method upper-case.
-	bool GetGraphqlRouteByPath(const string &path, const string &method, QuackapiGraphqlRoute &out);
-	//! True when path is a registered route's schema URL (GET path+"/schema").
-	bool GetGraphqlRouteBySchemaPath(const string &path, QuackapiGraphqlRoute &out);
+	//! `path` without a trailing slash.
+	bool GetGraphqlRoute(const string &path, QuackapiGraphqlRoute &out);
 	vector<QuackapiGraphqlRoute> SnapshotGraphqlRoutes();
+
+	//! The schema last made for `key`, unless the catalogs have changed since. Null when there is none.
+	shared_ptr<const GraphqlSchema> FindGraphqlSchema(const string &key, const QuackapiCatalogStamp &stamp);
+	void KeepGraphqlSchema(const string &key, const QuackapiCatalogStamp &stamp,
+	                       shared_ptr<const GraphqlSchema> schema);
 
 private:
 	void AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes, bool or_replace);
@@ -639,11 +672,13 @@ private:
 	vector<QuackapiRowAccessBinding> row_access_bindings;
 	vector<QuackapiMaskingBinding> masking_bindings;
 
-	//! GraphQL allowlist (case-sensitive catalog names, like duckdb_tables).
+	//! Guards the three GraphQL registries and the schemas made from them.
 	std::mutex graphql_mutex;
-	vector<string> graphql_tables;
+	vector<QuackapiGraphqlTable> graphql_tables;
+	vector<QuackapiGraphqlRelation> graphql_relations;
 	//! Named GraphQL path mounts (independent of graphql_tables).
 	vector<QuackapiGraphqlRoute> graphql_routes;
+	unordered_map<string, std::pair<QuackapiCatalogStamp, shared_ptr<const GraphqlSchema>>> graphql_schemas;
 
 	std::mutex servers_mutex;
 	unordered_map<string, unique_ptr<QuackapiHttpServer>> servers;

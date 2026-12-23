@@ -15,7 +15,7 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 6. [Groups: a shared prefix and sign-in](guide/groups.md)
 7. [Long lists, one page at a time](guide/pagination.md)
 8. [OpenAPI and the `/docs` page](guide/openapi.md)
-9. [GraphQL over chosen tables](guide/graphql-v0.md)
+9. [GraphQL over chosen tables](guide/graphql.md)
 
 **Control who sees what**
 

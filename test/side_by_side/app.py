@@ -43,6 +43,7 @@ from fastapi.security import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from shop_graphql import graphql_router
 
 
 class Genre(str, Enum):
@@ -111,6 +112,7 @@ async def lifespan(app: FastAPI):
         CREATE TABLE loan_books (loan INTEGER, book INTEGER REFERENCES books (id));
         """
     )
+    app.include_router(graphql_router(database))
     yield
 
 

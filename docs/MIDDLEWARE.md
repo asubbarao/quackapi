@@ -45,9 +45,9 @@ middleware applies only to member routes. Within a scope, creation order is
 stable and `CREATE OR REPLACE` preserves a definition's position. The full
 order is global then group for `BEFORE`, and group then global for `AFTER`.
 Middleware wraps ordinary `CREATE ROUTE` handlers and their in-process
-`quackapi_request` calls. Built-in health endpoints, named GraphQL routes, and
-the built-in GraphQL endpoint keep their dedicated execution paths and do not
-run SQL middleware yet.
+`quackapi_request` calls. Built-in health endpoints and GraphQL requests do not
+run SQL middleware, but a [route used as a GraphQL field](guide/graphql.md#routes-as-fields)
+runs its own.
 
 Streams run it too, once per session. `BEFORE` runs before the stream opens and
 can refuse it or add headers (a WebSocket's handshake answer carries none).

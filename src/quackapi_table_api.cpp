@@ -66,25 +66,6 @@ struct TableApiStatement {
 	string Apply(ClientContext &context);
 };
 
-//! WRITABLE, or WRITABLE (CREATE, REPLACE, UPDATE, DELETE) with any of the four. `rest` starts after the keyword.
-bool ParseWrites(string &rest, vector<QuackapiTableOperation> &writes) {
-	string list = "CREATE,REPLACE,UPDATE,DELETE";
-	if (!rest.empty() && rest[0] == '(' && !QuackapiConsumeParens(rest, list)) {
-		return false;
-	}
-	case_insensitive_set_t names;
-	for (auto &item : StringUtil::Split(list, ',')) {
-		names.insert(QuackapiTrim(item));
-	}
-	writes.clear();
-	for (auto &write : WRITE_OPERATIONS) {
-		if (names.erase(write.name) > 0) {
-			writes.push_back(write.operation);
-		}
-	}
-	return names.empty() && !writes.empty();
-}
-
 //! Grammar:
 //!   CREATE [OR REPLACE] API FOR TABLE <table> [AT '<base>'] [KEY '<column>']
 //!     [WRITABLE [(CREATE, REPLACE, UPDATE, DELETE)]] [REQUIRE <auth>]
@@ -126,7 +107,7 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 				return ParserExtensionParseResult("CREATE API FOR TABLE: KEY expects a quoted 'column'");
 			}
 		} else if (QuackapiConsumeKeyword(rest, "WRITABLE")) {
-			if (!ParseWrites(rest, statement.writes)) {
+			if (!QuackapiParseTableWrites(rest, statement.writes)) {
 				return ParserExtensionParseResult(
 				    "CREATE API FOR TABLE: WRITABLE expects nothing, or any of (CREATE, REPLACE, UPDATE, DELETE)");
 			}
@@ -195,6 +176,11 @@ string TableApiStatement::Apply(ClientContext &context) {
 		scheme = group.require_auth;
 	}
 	Connection con(*context.db);
+	if (StringUtil::StartsWith(StringUtil::Lower(key), "claims_")) {
+		// The path parameter would have the name under which a policy reads the caller's claims.
+		throw InvalidInputException(
+		    "CREATE API FOR TABLE: \"%s\" cannot be the key, because $%s is a claim of the caller", key, key);
+	}
 	QuackapiEnterExampleTenant(con, scheme);
 	auto routes = QuackapiMakeTableRoutes(con, table, base == "/" ? string() : base, key, writes);
 	string message;
@@ -215,6 +201,24 @@ string TableApiStatement::Apply(ClientContext &context) {
 }
 
 } // namespace
+
+bool QuackapiParseTableWrites(string &rest, vector<QuackapiTableOperation> &writes) {
+	string list = "CREATE,REPLACE,UPDATE,DELETE";
+	if (!rest.empty() && rest[0] == '(' && !QuackapiConsumeParens(rest, list)) {
+		return false;
+	}
+	case_insensitive_set_t names;
+	for (auto &item : StringUtil::Split(list, ',')) {
+		names.insert(QuackapiTrim(item));
+	}
+	writes.clear();
+	for (auto &write : WRITE_OPERATIONS) {
+		if (names.erase(write.name) > 0) {
+			writes.push_back(write.operation);
+		}
+	}
+	return names.empty() && !writes.empty();
+}
 
 ParserExtension TableApiDdlParserExtension() {
 	return QuackapiStatement<TableApiStatement>::Extension<TableApiParse>();

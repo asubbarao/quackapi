@@ -337,7 +337,7 @@ statement ok
 CREATE MIDDLEWARE log_it AFTER AS INSERT INTO audit (what) VALUES ($path);
 
 statement ok
-CREATE GRAPHQL ROUTE shop POST '/shop/graphql' FROM stock;
+CREATE GRAPHQL ROUTE shop POST '/shop/graphql' FROM stock, ROUTE item_stock;
 
 query IIIII
 SELECT DISTINCT kind, name, object_name, column_name, access FROM quackapi_route_dependencies()

@@ -109,7 +109,7 @@ has an owner and is being built on PR 101, which combines everything above; add 
 |----|------|-------|------|------------|
 | A1 | Arrow both ways: streamed answers, and `BODY ARROW` with `quackapi_body()` | `INSERT INTO t SELECT * FROM quackapi_body()` loads an upload in one statement. Done, PR 109. | M | F7's streaming |
 | A2 | Parquet, CSV and NDJSON request bodies through `quackapi_body()` | The same for people who have files. DuckDB's readers want a file, so the body needs an in-memory one that only its own request can open. | M | A1 |
-| G1 | GraphQL: mutations, nested relations from foreign keys, `__schema` introspection, variables. In progress. | Today it is read-only, flat, and has no introspection, so GraphiQL and client generators cannot use it. Introspection first: it is what makes tools work. | L | none |
+| G1 | GraphQL over tables and routes. Done. | Related rows, filters, paging, totals, groups, writes and introspection, read by one SQL statement per query. [Guide](guide/graphql.md). What was left out is [below](#left-out-of-graphql). | L | none |
 | N1 | Handlers with several statements in one transaction. Built (99): [`AS $$ …; … $$`](guide/routes-and-params.md#several-statements-in-one-route). | A handler is one statement, and DuckDB has no data-modifying CTEs, so "insert an order and its lines" cannot be one route. In FastAPI that is ordinary code. Check first what an exec route already does with several statements. | M | R1 |
 | N2 | API key lifecycle and usage. Done, PR 111. | Keys can only be added. Add expiry, scopes, revoke, rotate and a listing; quotas per key per day or month; and a usage table per key and route. FastAPI needs three add-ons for this. Here usage is a table anyone can query. | M | none |
 | N3 | Idempotency keys and signed webhooks. In progress. | `IDEMPOTENT` on a route: a repeated `Idempotency-Key` gets the stored answer, not a second insert. `CREATE AUTH … HMAC` checks Stripe- and GitHub-style signatures on incoming webhooks. Outgoing webhooks are signed and retried through the existing queue. | M | none |
@@ -121,6 +121,18 @@ has an owner and is being built on PR 101, which combines everything above; add 
 | N9 | Per-route CORS, trusted hosts and security headers. Built (99): [which sites and hosts](guide/running-a-server.md#which-sites-and-hosts-may-use-it). | CORS is one setting for the whole server. Add it per route and group, a `Host` allowlist, and a preset for HSTS, `nosniff` and frame headers. FastAPI ships these as middleware. | S | 97 |
 | N10 | One database per tenant | Each request already has its own connection. Pick the attached database from a JWT claim, so tenants are separate files. Done, PR 110. Not included: attaching a tenant's file on its first request, and API keys. | M | F1 |
 | T6 | SQLite, MySQL and Parquet files in the rig | In PR 106: the same routes and data behind both servers, answers checked, with a guide page. quackapi against FastAPI, 6 short repeats: a one-row lookup is 1.24 times as fast on Parquet, 0.25 on SQLite and 0.14 on MySQL; a list of 1,000 rows is 2.05, 2.23 and 0.57. Small SQLite and MySQL pages lose because DuckDB plans every request again and its extensions reopen the SQLite file, or send MySQL seven statements for one. | S to M each | 82 |
+
+### Left out of GraphQL
+
+| Not built | Why |
+|-----------|-----|
+| Subscriptions | DuckDB does not say when a row changes, so each one would be a query run on a timer. [`CREATE STREAM`](guide/stream.md) does that openly, with event streams and WebSockets. Strawberry has them. |
+| Relay connections (`edges`, `node`, `cursor`) | They wrap every row in two more objects, for clients that use Relay. `limit` and `after` page by key without them. |
+| Stored queries, and batches in one request | They save bytes on the wire. A query you want to fix in advance is a [route](guide/graphql.md#routes-as-fields), and that can be a field. |
+| Writing related rows inside one `input` | Several mutations in one request already share a transaction. |
+| Types for `STRUCT`, `LIST` and `MAP` columns | They are `JSON`. Types for them would need names that nobody chose. |
+| Tables outside the schema `main` | A view in `main` does it. |
+| Federation | It joins the schemas of several services behind a gateway. Nobody has asked. |
 
 ## Refactor, release and upstream
 

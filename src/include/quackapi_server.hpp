@@ -41,6 +41,7 @@ class QueryResult;
 class ClientContext;
 class Connection;
 class DatabaseInstance;
+struct QuackapiRouteCaller;
 class QuackapiQueryDeadline;
 struct QuackapiReplayedRequest;
 class Value;
@@ -397,9 +398,12 @@ public:
 
 private:
 	static void ListenThread(QuackapiHttpServer *server);
-	void HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! `keep_refusals` is for callers that read an error's own "detail": below 500, no error handler replaces it.
+	void HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
+	                   bool keep_refusals = false);
 	//! The stages of HandleRequest, in order. The request state they share is defined in quackapi_server.cpp.
 	bool ServeBuiltInRoute(struct QuackapiRequestRun &run);
+	bool ServeGraphql(struct QuackapiRequestRun &run);
 	bool MatchRoute(struct QuackapiRequestRun &run);
 	bool ServeStream(struct QuackapiRequestRun &run);
 	void ServeRoute(struct QuackapiRequestRun &run);
@@ -415,6 +419,9 @@ private:
 	void SendInPieces(struct QuackapiRequestRun &run, shared_ptr<class QuackapiBodySource> source,
 	                  shared_ptr<void> place, string first, bool more);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	//! Runs a registered route for the protocols that offer routes under another shape.
+	QuackapiRouteCaller RouteCaller(DatabaseInstance &db, bool keep_refusals = false);
+
 	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
 	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	//! Before a WebSocket upgrade: match a WS stream, check policy/Origin and bind

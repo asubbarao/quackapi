@@ -2,7 +2,9 @@
 
 Both were run, not read about. `test/side_by_side/` holds one shop built twice, with FastAPI in
 [`app.py`](../test/side_by_side/app.py) and with quackapi in [`app.sql`](../test/side_by_side/app.sql), over the same
-DuckDB engine. [`compare.py`](../test/side_by_side/compare.py) starts both, asks them the same questions over HTTP and
+DuckDB engine. The GraphQL half of the FastAPI shop is
+[`shop_graphql.py`](../test/side_by_side/shop_graphql.py), written with [Strawberry](https://strawberry.rocks) and its
+data loaders. [`compare.py`](../test/side_by_side/compare.py) starts both, asks them the same questions over HTTP and
 writes the table below. CI repeats the questions on every change and fails if quackapi gets one wrong.
 
 "no" means that the server does not do it as installed. For FastAPI most of these can be added with code or another
@@ -41,6 +43,14 @@ Speed is measured separately, in [`bench/`](../bench/README.md).
 | An error page of your own | yes | yes |
 | WebSocket | yes | yes |
 | 500 WebSockets open at once, and the server still answers others | yes | yes |
+| **GraphQL** | | |
+| Rows inside rows: essays, their authors, and those authors' essays | yes | yes |
+| A mutation answers with the new row and what belongs to it | yes | yes |
+| One part that fails is null with an error, and the others are answered | yes | yes |
+| Tools can read the schema, and a page at /graphql tries queries | yes | yes |
+| Any list can be filtered, sorted, paged and counted without code for it | yes | no |
+| Two writes in one mutation are undone together when the second fails | yes | no |
+| A query for more than 100,000 nested rows is refused without any setting | yes | no |
 | **Security** | | |
 | An API key guards a route | yes | yes |
 | Login against a salted password hash | yes | yes |
@@ -69,6 +79,8 @@ Speed is measured separately, in [`bench/`](../bench/README.md).
 | Memory in the last tenth | 148 MB | 162 MB |
 | Requests answered in that time | 474,228 | 128,546 |
 | Wrong or missing answers | 0 | 0 |
+| A GraphQL query for 20 authors with 400 essays, 8 clients, median | 24.7 ms | 257.8 ms |
+| Such queries a second | 307 | 30 |
 
 Lines of code: app.sql 92, app.py 258.
 Run 2026-12-23: fastapi 0.168.4, uvicorn 0.58.0, pydantic 2.14.4, duckdb 2.0.1, Python 3.13.18.
@@ -77,6 +89,9 @@ Run 2026-12-23: fastapi 0.168.4, uvicorn 0.58.0, pydantic 2.14.4, duckdb 2.0.1, 
 The last table comes from one shared 4-core machine, with the load on the same cores and one FastAPI process, as
 `uvicorn app:app` starts it. Read it for steadiness, not for speed. Both servers keep the books that the clients add,
 which is most of the growth in memory.
+
+The GraphQL query reads the same rows from the same DuckDB engine on both sides. Strawberry turns each row into Python
+objects and runs one data loader per relation, and Quackapi builds the answer inside one SQL statement.
 
 ## Reasons to choose FastAPI
 
@@ -91,6 +106,8 @@ These come from what quackapi is, and are not going to be closed:
 - **The ecosystem.** FastAPI has years of answers, plugins and people who know it.
 - **Many writers.** One process writes to a DuckDB file. For a busy checkout keep the data in
   [Postgres](guide/postgres.md), which works from both.
+- **A GraphQL schema written by hand.** Strawberry has [more of GraphQL](#graphql) than Quackapi, and its fields can be
+  any Python function.
 - **HTTPS inside the server.** uvicorn can do it. quackapi needs a proxy, as most uvicorn deployments have anyway.
 
 What is planned is in the [roadmap](ROADMAP.md), and what is missing today is under
@@ -138,6 +155,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `TrustedHostMiddleware`, `HTTPSRedirectMiddleware` | [`trusted_hosts`, `https_redirect`](guide/running-a-server.md#which-sites-and-hosts-may-use-it) |
 | `GZipMiddleware` | built in, see [compression](guide/compression.md) |
 | `BackgroundTasks`, Celery | [`CREATE QUEUE`](guide/queue.md) |
+| Strawberry types, resolvers and data loaders | [`CREATE GRAPHQL FOR TABLE`](guide/graphql.md), and `CREATE GRAPHQL FOR ROUTE` for a query of your own |
 | Server-sent events, `WebSocket` | [`CREATE STREAM … GET` and `CREATE STREAM … WS`](guide/stream.md) |
 | `EventSourceResponse` from any route | [`FORMAT sse`](guide/stream.md#events-from-a-route) |
 | `app.mount("/v1", other_app)` | [`CREATE MOUNT v1 AT '/v1' TO 'http://…'`](guide/from-fastapi.md), for an app that runs on its own |
@@ -171,9 +189,24 @@ What has no equivalent, such as HTTPS, is under
 | prometheus-fastapi-instrumentator, OpenTelemetry | Metrics and traces | [built in](guide/monitoring.md) |
 | sqladmin | An admin page | [one for the server](guide/admin-page.md), not for editing tables |
 | fastapi-mcp | Routes as tools for AI assistants | [`MCP TOOL`](guide/mcp-tools.md) |
-| strawberry-graphql | GraphQL | [read-only](guide/graphql-v0.md) |
+| strawberry-graphql | GraphQL | [`CREATE GRAPHQL`](guide/graphql.md), see [below](#graphql) |
 | SQLAlchemy, SQLModel | Talking to the database | not needed: a handler is the query |
 | Alembic | Changing tables over time | nothing; run your migrations as SQL files |
+
+## GraphQL
+
+FastAPI's documentation recommends Strawberry for GraphQL. You write a type for each table, a resolver for each list and
+relation, and a data loader for each relation so that a list does not run one query per row. Filters, order, paging and
+limits on a query are yours to write as well. In Quackapi the tables decide all of that, and related rows are joined in
+the database.
+
+Strawberry has these and Quackapi does not:
+
+- subscriptions,
+- Relay connections and federation,
+- fields computed in Python, and types that differ from the tables. Here a view or a
+  [route](guide/graphql.md#routes-as-fields) does part of that,
+- several operations sent in one request.
 
 ## What behaves differently
 

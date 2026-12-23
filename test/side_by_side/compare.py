@@ -330,6 +330,77 @@ def many_websockets(server):
     return asyncio.run(talk())
 
 
+def graphql(server, query, variables=None):
+    return server.ask("POST", "/graphql", json.dumps({"query": query, "variables": variables}), JSON).json()
+
+
+@check("GraphQL", "Rows inside rows: essays, their authors, and those authors' essays")
+def nested(server):
+    query = "query ($n: Int!) { essays(limit: $n) { title author { name essays(limit: 100) { id } } } }"
+    essays = graphql(server, query, {"n": 3})["data"]["essays"]
+    return (essays[0]["title"], essays[0]["author"]["name"], len(essays[0]["author"]["essays"])) == (
+        "Essay 1",
+        "Author 2",
+        20,
+    )
+
+
+@check("GraphQL", "A mutation answers with the new row and what belongs to it")
+def mutation(server):
+    query = "mutation ($i: NEW!) { create_essays(input: $i) { id author { name } } }"
+    query = query.replace("NEW", "essays_create_input" if server.name == "Quackapi" else "NewEssay")
+    values = {"id": 9001, "author_id": 7, "title": "New", "words": 10}
+    return graphql(server, query, {"i": values}) == {
+        "data": {"create_essays": {"id": 9001, "author": {"name": "Author 7"}}}
+    }
+
+
+@check("GraphQL", "One part that fails is null with an error, and the others are answered")
+def partial(server):
+    selection = " { title }" if server.name == "Quackapi" else ""
+    answer = graphql(server, "{ get_book(id: 999)" + selection + " authors(limit: 1) { id } }")
+    error = answer["errors"][0]
+    return answer["data"] == {"get_book": None, "authors": [{"id": 1}]} and error["message"] == "No book 999"
+
+
+@check("GraphQL", "Tools can read the schema, and a page at /graphql tries queries")
+def introspection(server):
+    types = graphql(server, "{ __schema { types { name fields { name type { kind ofType { name } } } } } }")
+    page = server.ask("GET", "/graphql", headers={"Accept": "text/html"})
+    return len(types["data"]["__schema"]["types"]) > 10 and b"graphiql" in page.body.lower()
+
+
+@check("GraphQL", "Any list can be filtered, sorted, paged and counted without code for it")
+def filters(server):
+    query = """{
+      essays(where: {words: {gt: 200}, author: {name: {eq: "Author 2"}}}, order_by: [{words: desc}], limit: 2, offset: 1) { id }
+      essays_aggregate(where: {id: {lte: 2000}}) { count avg { words } }
+    }"""
+    data = graphql(server, query)["data"]
+    return data == {
+        "essays": [{"id": 1801}, {"id": 1701}],
+        "essays_aggregate": {"count": 2000, "avg": {"words": 1100.5}},
+    }
+
+
+@check("GraphQL", "Two writes in one mutation are undone together when the second fails")
+def together(server):
+    write = 'create_essays(input: {{id: {}, author_id: 1, title: "x", words: {}}}) {{ id }}'
+    refused = graphql(server, "mutation { a: " + write.format(9100, 1) + " b: " + write.format(9101, -1) + " }")
+    # The key is free again when the first write was undone.
+    again = graphql(server, "mutation { " + write.format(9100, 1) + " }")
+    return "errors" in refused and "errors" not in again
+
+
+@check("GraphQL", "A query for more than 100,000 nested rows is refused without any setting")
+def expensive(server):
+    query = "{ authors { essays { author { essays { author { essays { id } } } } } } }"
+    try:
+        return "errors" in json.loads(server.ask("POST", "/graphql", json.dumps({"query": query}), JSON, 60).body)
+    except OSError:
+        return False
+
+
 @check("Security", "An API key guards a route")
 def api_key(server):
     refused = (
@@ -491,6 +562,30 @@ def resident_mib(server):
     return int(re.search(r"VmRSS:\s+(\d+)", status)[1]) / 1024
 
 
+def graphql_speed(server, seconds=20):
+    """Nested queries from 8 clients: median milliseconds, and queries a second."""
+    query = "{ authors(limit: 20) { name essays(limit: 100) { id title words published author { name } } } }"
+    body = json.dumps({"query": query})
+    times = []
+    end = time.monotonic() + seconds
+
+    def client():
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=30)
+        while time.monotonic() < end:
+            started = time.monotonic()
+            connection.request("POST", "/graphql", body, JSON)
+            answer = json.loads(connection.getresponse().read())
+            assert len(answer["data"]["authors"][0]["essays"]) == 20
+            times.append((time.monotonic() - started) * 1000)
+
+    threads = [threading.Thread(target=client) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return statistics.median(times), len(times) / seconds
+
+
 def soak(server, minutes):
     """Mixed requests from 16 clients. Returns requests, wrong answers, and memory at the first and last tenth."""
     end = time.monotonic() + minutes * 60
@@ -586,12 +681,23 @@ def main():
                 server.stop()
             server = start(arguments)
             idle = resident_mib(server)
+            nested_ms, nested_rate = graphql_speed(server)
             requests, wrong, first, last = soak(server, arguments.minutes)
             stopping = time.monotonic()
             server.process.send_signal(signal.SIGTERM)
             server.process.wait()
             measured.append(
-                (statistics.median(startups), idle, requests, wrong, first, last, time.monotonic() - stopping)
+                (
+                    statistics.median(startups),
+                    idle,
+                    requests,
+                    wrong,
+                    first,
+                    last,
+                    time.monotonic() - stopping,
+                    nested_ms,
+                    nested_rate,
+                )
             )
         rows = list(zip(*measured))
         lines += ["", "| Measured | Quackapi | FastAPI |", "|---|---|---|"]
@@ -604,10 +710,21 @@ def main():
         lines.append("| Memory in the last tenth | {:.0f} MB | {:.0f} MB |".format(*rows[5]))
         lines.append("| Requests answered in that time | {:,} | {:,} |".format(*rows[2]))
         lines.append("| Wrong or missing answers | {} | {} |".format(*(sum(w.values()) for w in rows[3])))
+        lines.append(
+            "| A GraphQL query for 20 authors with 400 essays, 8 clients, median | {:.1f} ms | {:.1f} ms |".format(
+                *rows[7]
+            )
+        )
+        lines.append("| Such queries a second | {:,.0f} | {:,.0f} |".format(*rows[8]))
         print("Wrong answers:", *rows[3])
     lines.append("")
-    lines.append(f"Lines of code: app.sql {lines_of_code('app.sql', '--')}, app.py {lines_of_code('app.py', '#')}.")
-    versions = ", ".join(f"{name} {version(name)}" for name in ("fastapi", "uvicorn", "pydantic", "duckdb"))
+    lines.append(
+        f"Lines of code: app.sql {lines_of_code('app.sql', '--')}, app.py {lines_of_code('app.py', '#')}, "
+        f"shop_graphql.py {lines_of_code('shop_graphql.py', '#')}."
+    )
+    versions = ", ".join(
+        f"{name} {version(name)}" for name in ("fastapi", "strawberry-graphql", "uvicorn", "pydantic", "duckdb")
+    )
     lines.append(f"Run {datetime.now(timezone.utc):%Y-%m-%d}: {versions}, Python {sys.version.split()[0]}.")
     report = "\n".join(lines)
     print(report)

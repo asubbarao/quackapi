@@ -110,8 +110,8 @@ string DuckTypeToOas(const LogicalType &type) {
 	case LogicalTypeId::INTEGER:
 	case LogicalTypeId::UTINYINT:
 	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
 		return "{\"type\":\"integer\"}";
+	case LogicalTypeId::UINTEGER:
 	case LogicalTypeId::BIGINT:
 	case LogicalTypeId::UBIGINT:
 	case LogicalTypeId::HUGEINT:

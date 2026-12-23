@@ -107,7 +107,7 @@ CREATE STREAM ticks GET '/ticks' REQUIRE staff WITH (interval='300ms') AS SELECT
 CREATE STREAM events_named GET '/x/events' REQUIRE staff AS SELECT item FROM tenant_globex.orders;
 CREATE STREAM ws WS '/ws' REQUIRE staff AS SELECT item FROM orders WHERE id::VARCHAR = $message;
 CREATE STREAM ws_named WS '/x/ws' REQUIRE staff AS SELECT item FROM tenant_globex.orders;
-CREATE GRAPHQL ROUTE gql POST '/gql' FROM orders REQUIRE staff;
+CREATE GRAPHQL ROUTE gql POST '/gql' FROM orders WRITABLE, ROUTE one REQUIRE staff;
 CREATE API FOR TABLE orders AT '/api/orders' WRITABLE REQUIRE staff;
 CREATE API FOR TABLE notes AT '/notes' KEY 'note' GROUP team;
 
@@ -229,6 +229,40 @@ def check_own_database():
     )
     got = request("/orders", Cookie=f"sid={GLOBEX}")[2]
     check("globex-1" in got and "acme" not in got, "a session cookie works in its own tenant")
+
+
+def graphql(token, query):
+    return json.loads(post("/gql", token, {"query": query})[2])
+
+
+def check_graphql():
+    """Each tenant has a schema of its own, also right after another tenant's was made."""
+    kind = '{ __type(name: "orders") { fields { name type { name } } } }'
+    for _ in range(2):
+        for name, token, scalar, seven in (("acme", ACME, "Int", 7), ("globex", GLOBEX, "String", "seven")):
+            fields = graphql(token, kind)["data"]["__type"]["fields"]
+            types = {field["name"]: field["type"]["name"] for field in fields}
+            check(types["qty"] == scalar, f"{name}: GraphQL has its column types ({types})")
+            sdl = bearer("/gql/schema.graphql", token)[2]
+            check(f"  qty: {scalar}\n" in sdl, f"{name}: the schema as text has them too")
+            got = graphql(token, f"{{ orders(where: {{qty: {{eq: {json.dumps(seven)}}}}}) {{ item qty }} }}")
+            check(got == {"data": {"orders": [{"item": f"{name}-1", "qty": seven}]}}, f"{name}: a filter ({got})")
+            got = graphql(token, "{ one(id: 1) { item } }")
+            check(got == {"data": {"one": [{"item": f"{name}-1"}]}}, f"{name}: a route as a field ({got})")
+    got = graphql(ACME, "{ orders(where: {qty: {eq: \"seven\"}}) { item } }")
+    check("errors" in got, f"globex's schema is not used for acme ({got})")
+    got = graphql(ACME, 'mutation { create_orders(input: {id: 50, item: "from-graphql"}) { item } }')
+    check(got == {"data": {"create_orders": {"item": "from-graphql"}}}, f"acme: a mutation ({got})")
+    seen = "{ orders_by_id(id: 50) { item } }"
+    check(graphql(GLOBEX, seen) == {"data": {"orders_by_id": None}}, "acme's mutation is not in globex")
+    for query in (
+        "mutation { update_orders(id: 50, input: {item: \"x\"}) { id } }",
+        "mutation { delete_orders(id: 50) { id } }",
+    ):
+        got = graphql(GLOBEX, query)
+        check(list(got["data"].values()) == [None], f"globex cannot change acme's row ({got})")
+    got = graphql(ACME, "mutation { delete_orders(id: 50) { item } }")
+    check(got == {"data": {"delete_orders": {"item": "from-graphql"}}}, f"acme: its row is still there ({got})")
 
 
 def check_no_fallback():
@@ -490,6 +524,7 @@ CREATE MACRO shared.globex_macro() AS TABLE SELECT item FROM tenant_globex.order
             f"listing ({rows})",
         )
         check_own_database()
+        check_graphql()
         check_no_fallback()
         check_refusals()
         check_naming()

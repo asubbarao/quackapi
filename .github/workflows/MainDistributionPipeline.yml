@@ -238,6 +238,11 @@ jobs:
           uv run --no-project --with fastapi --with httpx --with duckdb --with pytest pytest -q test_app.py
           npx -y -p typescript@5 tsc --noEmit --strict --target es2022 --lib es2022,dom app/ExampleOrdersApi.ts
 
+      - name: Compare GraphQL answers with the reference library
+        run: >
+          uv run --with graphql-core==3.2.6 python test/python/test_graphql_spec.py
+          build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension 1 1000
+
       - name: Verify identity provider tokens and stream auth
         run: uv run --with cryptography python test/python/test_identity_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension --https
 

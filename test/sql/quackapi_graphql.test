@@ -1,5 +1,5 @@
 # name: test/sql/quackapi_graphql.test
-# description: Thin GraphQL v0 + closed built-in allowlist + named routes
+# description: Which tables GraphQL shows: the allowlist of /graphql and named GraphQL routes
 # group: [sql]
 
 require quackapi
@@ -29,12 +29,12 @@ SELECT status, decode(body) FROM quackapi_request(
   '{"query":"{ users { id name } posts { id title } }"}'
 );
 ----
-200	{"errors":[{"message":"table 'users' is not registered for GraphQL — CREATE GRAPHQL FOR TABLE users"}]}
+200	{"errors":[{"message":"This GraphQL API has no tables yet. Add one with CREATE GRAPHQL FOR TABLE <table>.","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/graphql/schema');
 ----
-200	{"mode":"disabled","tables":{},"note":"GraphQL v0 catalog-only schema. Full __schema introspection not implemented. CREATE GRAPHQL FOR TABLE registers an allowlist for POST /graphql; empty = closed. SET GLOBAL quackapi_graphql_allow_all = true restores legacy open catalog mode. CREATE GRAPHQL ROUTE mounts named paths with per-route tables."}
+200	{"mode":"disabled","tables":{}}
 
 # Legacy open-catalog behavior needs an explicit database-wide migration opt-in.
 statement ok
@@ -64,7 +64,7 @@ CREATE GRAPHQL FOR TABLE users, posts;
 ----
 GraphQL registered: users, posts (allowlist mode on POST /graphql)
 
-query TT
+query II
 SELECT mode, table_name FROM quackapi_graphql_tables() ORDER BY table_name;
 ----
 allowlist	posts
@@ -85,13 +85,13 @@ SELECT status, decode(body) FROM quackapi_request(
   '{"query":"{ secrets { id payload } }"}'
 );
 ----
-200	{"errors":[{"message":"table 'secrets' is not registered for GraphQL — CREATE GRAPHQL FOR TABLE secrets"}]}
+200	{"errors":[{"message":"Cannot query field \"secrets\" on type \"Query\".","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
 # schema only lists allowlisted tables that exist
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/graphql/schema');
 ----
-200	{"mode":"allowlist","tables":{"posts":["id","title"],"users":["id","name"]},"note":"GraphQL v0 catalog-only schema. Full __schema introspection not implemented. CREATE GRAPHQL FOR TABLE registers an allowlist for POST /graphql; empty = closed. SET GLOBAL quackapi_graphql_allow_all = true restores legacy open catalog mode. CREATE GRAPHQL ROUTE mounts named paths with per-route tables."}
+200	{"mode":"allowlist","tables":{"posts":["id","title"],"users":["id","name"]}}
 
 # Duplicate without OR REPLACE fails
 statement error
@@ -117,7 +117,7 @@ DROP GRAPHQL FOR TABLE posts;
 ----
 GraphQL unregistered: posts
 
-query TT
+query II
 SELECT mode, table_name FROM quackapi_graphql_tables();
 ----
 allowlist	users
@@ -140,7 +140,7 @@ SELECT status, decode(body) FROM quackapi_request(
   '{"query":"{ secrets { id } }"}'
 );
 ----
-200	{"errors":[{"message":"table 'secrets' is not registered for GraphQL — CREATE GRAPHQL FOR TABLE secrets"}]}
+200	{"errors":[{"message":"This GraphQL API has no tables yet. Add one with CREATE GRAPHQL FOR TABLE <table>.","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
 # DROP GRAPHQL ALL clears even a multi-table allowlist
 query I
@@ -196,7 +196,7 @@ SELECT status, decode(body) FROM quackapi_request(
   '{"query":"{ secrets { id } }"}'
 );
 ----
-200	{"errors":[{"message":"table 'secrets' is not on this GraphQL route — CREATE GRAPHQL ROUTE … FROM secrets"}]}
+200	{"errors":[{"message":"Cannot query field \"secrets\" on type \"Query\".","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request(
@@ -204,7 +204,7 @@ SELECT status, decode(body) FROM quackapi_request(
   '{"query":"{ secrets { id } }"}'
 );
 ----
-200	{"errors":[{"message":"table 'secrets' is not registered for GraphQL — CREATE GRAPHQL FOR TABLE secrets"}]}
+200	{"errors":[{"message":"This GraphQL API has no tables yet. Add one with CREATE GRAPHQL FOR TABLE <table>.","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
 # Global allowlist does not shrink the route's FROM set
 query I
@@ -229,7 +229,7 @@ GraphQL allowlist cleared (catalog closed)
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/api/gql/schema');
 ----
-200	{"mode":"route","route":"public_api","tables":{"posts":["id","title"],"users":["id","name"]},"note":"GraphQL v0 catalog-only schema. Full __schema introspection not implemented. CREATE GRAPHQL FOR TABLE registers an allowlist for POST /graphql; empty = closed. SET GLOBAL quackapi_graphql_allow_all = true restores legacy open catalog mode. CREATE GRAPHQL ROUTE mounts named paths with per-route tables."}
+200	{"mode":"route","route":"public_api","tables":{"users":["id","name"],"posts":["id","title"]}}
 
 # LIMIT honored on multi-row table (route with LIMIT 1)
 query I
@@ -304,7 +304,7 @@ SELECT status, decode(body) FROM quackapi_request(
   '{"query":"{ users { id } }"}'
 );
 ----
-200	{"errors":[{"message":"table 'users' is not registered for GraphQL — CREATE GRAPHQL FOR TABLE users"}]}
+200	{"errors":[{"message":"This GraphQL API has no tables yet. Add one with CREATE GRAPHQL FOR TABLE <table>.","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
 query I
 CREATE GRAPHQL FOR TABLE users;

@@ -1208,8 +1208,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "How many quackapi_selfdispatch and quackapi_request calls may nest inside one another; "
 	                          "a deeper dispatch returns a 422 receipt and a deeper request a 508 response",
 	                          LogicalType::BIGINT, Value::BIGINT(32));
-	config.AddExtensionOption("quackapi_graphql_allow_all", "Explicit legacy opt-in to public GraphQL catalog exposure",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	// quackapi_serve() / quackapi_serve(port) with batteries-included options.
 	// All logging / health / server SETs ON by default; every knob overridable.
 	// Also carries compression + compression_min_bytes + http_client.
@@ -1351,8 +1349,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// that turn a real web-app source tree into route/model IR rows.
 	RegisterQuackapiFromXFunctions(loader);
 
-	// Thin GraphQL allowlist + named route inspection (CREATE GRAPHQL … DDL).
-	RegisterQuackapiGraphqlFunctions(loader);
+	// Listings and settings of CREATE GRAPHQL ….
+	RegisterQuackapiGraphql(loader);
 
 	// CREATE ROUTE / GROUP / AUTH / QUEUE / POLICY / STREAM / API FOR TABLE /
 	// GRAPHQL FOR TABLE / GRAPHQL ROUTE — all first-class nouns registered.
@@ -1371,7 +1369,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ExtensionCallbackManager::Get(db).Register(PolicyDdlParserExtension());
 	// CREATE STREAM (SSE)
 	ExtensionCallbackManager::Get(db).Register(StreamDdlParserExtension());
-	// CREATE / DROP GRAPHQL FOR TABLE (+ DROP GRAPHQL ALL) + GRAPHQL ROUTE
+	// CREATE / DROP GRAPHQL FOR TABLE (+ DROP GRAPHQL ALL), GRAPHQL ROUTE, GRAPHQL RELATION
 	ExtensionCallbackManager::Get(db).Register(GraphqlDdlParserExtension());
 }
 
