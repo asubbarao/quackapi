@@ -1,0 +1,14 @@
+{# Logs the run itself: settings, machine and tool versions. Empties the table that inserts go to and writes the files that tests send. Row: a row of settings. #}
+INSERT OR REPLACE INTO runs BY NAME
+SELECT '{{ run_id }}' AS run_id, current_timestamp AS started_at,
+       {server_cpus: '{{ server_cpus }}', load_cpus: '{{ load_cpus }}', repeats: {{ repeats }}, seconds: {{ seconds }}} AS settings, version() AS runner, *
+FROM read_json($src$
+    mkdir -p {{ rig_dir }}/calls; psql "$PG_DSN" -qc 'TRUNCATE writes'
+    mkdir -p {{ rig_dir }}/public/static; words() { seq 300000 | tr '\n' ' ' | head -c "$1"; }
+    for size in 1000 100000 1000000; do { printf '{"note":"'; words $size; printf '"}'; } > {{ rig_dir }}/body-$size.json; done
+    words 1000000 > {{ rig_dir }}/blob.txt; words 100000 > {{ rig_dir }}/public/static/page.txt
+    jq -nc --arg rig_commit "$(git describe --always --dirty --abbrev=10)" \
+        --arg machine "$(lscpu | grep -E '^(Model name|CPU\(s\)|Hypervisor)'; uname -r; grep MemTotal /proc/meminfo)" \
+        --arg versions "$({{ oha_bin }} --version; psql "$PG_DSN" -Atc 'SELECT version()'; {{ python_bin }} -c 'import sys, importlib.metadata as m; print("python", sys.version.split()[0]); [print(p, m.version(p)) for p in ("fastapi", "uvicorn", "uvloop", "httptools", "pydantic", "asyncpg", "psycopg", "duckdb")]')" \
+        '$ARGS.named'
+|$src$, hive_partitioning := false, columns := {rig_commit: 'VARCHAR', machine: 'VARCHAR', versions: 'VARCHAR'})

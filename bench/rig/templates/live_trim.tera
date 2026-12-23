@@ -1,0 +1,2 @@
+{# Deletes the raw readings that live_samples already has. Row: a row of settings. #}
+DELETE FROM live_raw USING (SELECT max(sampled_at) AS folded FROM live_samples) s WHERE read_at < s.folded

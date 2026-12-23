@@ -23,7 +23,7 @@ report() {
   echo "  $FUZZER FILE" >&2
   grep -av '^quackapi' "$SERVER_LOG" | tail -n 150 >&2
   local input
-  input="$(ls -S "$WORK"/{crash,leak,timeout,oom}-* 2>/dev/null | tail -n 1)"
+  input="$(ls -S "$WORK"/{crash,leak,timeout,oom}-* 2>/dev/null | tail -n 1 || true)"
   if [[ -n "$input" ]]; then
     echo "The smallest one, to paste into: base64 -d | gunzip > FILE" >&2
     gzip -9c "$input" | base64 -w 0 | head -c 60000 >&2
