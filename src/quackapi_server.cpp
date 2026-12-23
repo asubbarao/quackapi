@@ -860,6 +860,10 @@ bool TransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const Quac
 	if (TryTransformTypedBody(con, cache, stamp, body_type, raw_body, out)) {
 		return true;
 	}
+	// The failure may have aborted the request's shared transaction. Explain it in a fresh one.
+	if (con.HasActiveTransaction()) {
+		con.context->transaction.Rollback(nullptr);
+	}
 	auto result = con.Query("SELECT try(json_transform_strict(?::JSON, ?::JSON))", Value(raw_body), Value(body_type));
 	// json_transform is supplied by DuckDB's bundled json extension. Test and
 	// embedded deployments may turn automatic extension loading off, so load it
@@ -3990,12 +3994,15 @@ struct QuackapiRouteRun {
 	bool *body_method = nullptr;
 	const bool *body_type_has_variant = nullptr;
 	QuackapiCatalogStamp *catalog_stamp = nullptr;
+	QuackapiRequestTransaction *transaction = nullptr;
 	shared_ptr<const QuackapiHandlerSignature> *signature = nullptr;
 	unique_ptr<PreparedStatement> *prepared = nullptr;
 	const BodyFormat *body_format = nullptr;
 	identifier_map_t<BoundParameterData> *named_values = nullptr;
 	case_insensitive_map_t<std::pair<string, string>> *bound_raw = nullptr;
+	//! Exactly one of the two answers the request.
 	unique_ptr<QueryResult> *result = nullptr;
+	unique_ptr<QuackapiDirectResult> *direct = nullptr;
 };
 
 void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
@@ -5106,7 +5113,10 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 		    !match.route.body_type.empty() && QuackapiDuckdbTransformHasVariant(match.route.body_type);
 		// What this request may reuse from earlier ones: only what was described under this catalog.
 		QuackapiCatalogStamp catalog_stamp;
+		// Shared by the stamp, the body and a handler that runs directly. Any other handler gets its own.
+		QuackapiRequestTransaction transaction;
 		if (options.handler_cache && !match.route.body_type.empty()) {
+			transaction.Begin(con);
 			catalog_stamp = QuackapiHandlerCache::Stamp(con);
 		}
 		bool has_body_named = false;
@@ -5312,6 +5322,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 		route.body_method = &body_method;
 		route.body_type_has_variant = &body_type_has_variant;
 		route.catalog_stamp = &catalog_stamp;
+		route.transaction = &transaction;
 		return PrepareRouteHandler(run, route);
 	}
 }
@@ -5333,6 +5344,7 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 	auto &con = *route.con;
 	auto &deadline = *route.deadline;
 	auto &catalog_stamp = *route.catalog_stamp;
+	auto &transaction = *route.transaction;
 	{
 		auto prepare_started = std::chrono::steady_clock::now();
 		// An exec route prepares a stand-in that names its one parameter, so the
@@ -5342,10 +5354,20 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		// is made at execute, with the request's values.
 		shared_ptr<const QuackapiHandlerSignature> signature;
 		if (options.handler_cache && !exec_route) {
+			signature = qa_state.HandlerCache().Find(handler_sql);
 			if (!catalog_stamp.valid) {
+				if (signature && signature->direct) {
+					transaction.Rollback();
+					transaction.Begin(con);
+				}
 				catalog_stamp = QuackapiHandlerCache::Stamp(con);
 			}
-			signature = qa_state.HandlerCache().Find(handler_sql, catalog_stamp);
+			if (signature && !(signature->stamp == catalog_stamp)) {
+				signature.reset();
+			}
+		}
+		if (!signature || !signature->direct) {
+			transaction.Rollback();
 		}
 		unique_ptr<PreparedStatement> prepared;
 		if (!signature) {
@@ -5775,12 +5797,14 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 	auto &body_format = *route.body_format;
 	auto &named_values = *route.named_values;
 	auto &bound_raw = *route.bound_raw;
+	auto &transaction = *route.transaction;
 	{
 		auto execute_started = std::chrono::steady_clock::now();
 		auto stop_retrying = [&]() {
 			return deadline.Expired() || deadline.Disconnected() || (server && !is_running.load());
 		};
 		unique_ptr<QueryResult> result;
+		unique_ptr<QuackapiDirectResult> direct;
 		if (exec_route) {
 			// The request's SQL is client input: any statement failure is a 422
 			// on the parameter that carried it, and later statements never run.
@@ -5829,12 +5853,22 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			auto plan_and_run = [&]() {
 				result = QuackapiExecuteHandler(con, handler_sql, named_values, execute, stop_retrying);
 			};
-			if (signature->direct) {
+			// The columnar formats serialize a whole query result.
+			if (signature->direct && body_format != BodyFormat::ARROW && body_format != BodyFormat::PARQUET) {
 				bool applicable = true;
-				result = QuackapiDirectSelect::TryRun(con, *signature->statement, named_values, applicable);
+				direct = QuackapiDirectSelect::TryRun(con, *signature->statement, named_values, applicable);
 				if (!applicable) {
 					signature->direct = false;
 				}
+				if (direct && direct->error.HasError()) {
+					result = make_uniq<QueryResult>(std::move(direct->error));
+					direct.reset();
+				}
+			}
+			if (direct) {
+				transaction.Commit();
+			} else {
+				transaction.Rollback();
 			}
 			if (signature->postgres_call) {
 				result = signature->postgres_call->TryExecute(con, named_values);
@@ -5842,12 +5876,13 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 					result = make_uniq<QueryResult>(ErrorData(InterruptException()));
 				}
 			}
-			if (!result) {
+			if (!result && !direct) {
 				plan_and_run();
 			}
 			// The error says Postgres never got past BEGIN. DuckDB may have run other parts of the handler by then,
 			// so only repeat one that has no other parts, or a method HTTP lets anyone repeat.
-			const bool repeatable = signature->postgres_call || req.method == "GET" || req.method == "HEAD";
+			const bool repeatable =
+			    !direct && (signature->postgres_call || req.method == "GET" || req.method == "HEAD");
 			for (idx_t retry = 0; retry < MAX_LOST_CONNECTION_RETRIES && repeatable && result->HasError() &&
 			                      !stop_retrying() && LostIdlePostgresConnection(result->GetError());
 			     retry++) {
@@ -5855,7 +5890,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			}
 			sql_execute_ms =
 			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
-			if (result->HasError() && !deadline.Expired() && !deadline.Disconnected()) {
+			if (result && result->HasError() && !deadline.Expired() && !deadline.Disconnected()) {
 				// Planning and execution now fail in one place. A handler that cannot be
 				// planned without values either is broken, whatever the client sent.
 				auto recheck = con.Prepare(handler_sql);
@@ -5871,7 +5906,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			sql_execute_ms =
 			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
 		}
-		if (result->HasError()) {
+		if (result && result->HasError()) {
 			// Preserve the status mapping while returning DuckDB's diagnostic so clients can fix bad input.
 			// - Conversion errors → 422 with recovered param name (not "_")
 			// - LIMIT/OFFSET negative → empty 200 [] (FastAPI unconstrained int)
@@ -5950,6 +5985,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		}
 
 		route.result = &result;
+		route.direct = &direct;
 		return WriteRouteResponse(run, route);
 	}
 }
@@ -5968,8 +6004,10 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 	auto &cookies = *route.cookies;
 	auto &body_format = *route.body_format;
 	auto &result = *route.result;
+	auto &direct = *route.direct;
 	{
-		auto names = QuackapiNames(result->GetNames());
+		auto names = QuackapiNames(direct ? direct->names : result->GetNames());
+		const auto &types = direct ? direct->types : result->GetTypes();
 		// Identify special response columns (FastAPI RedirectResponse / response cookies).
 		// `location` → Location header; `set_cookie` / `set-cookie` → Set-Cookie.
 		// These are stripped from the JSON/HTML/TEXT body.
@@ -6097,7 +6135,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		}
 		const bool line_per_row =
 		    mode == ResponseMode::JSON && (body_format == BodyFormat::CSV || body_format == BodyFormat::NDJSON);
-		QuackapiRowWriter writer(row_format, names, result->GetTypes(), data_cols);
+		QuackapiRowWriter writer(row_format, names, types, data_cols);
 		vector<vector<Value>> rows;
 		string body;
 		if (json_array) {
@@ -6111,7 +6149,14 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		idx_t row_count = 0;
 		idx_t binary_bytes = 0;
 		while (true) {
-			auto chunk = result->Fetch();
+			unique_ptr<DataChunk> fetched;
+			optional_ptr<DataChunk> chunk;
+			if (direct) {
+				chunk = direct->Next();
+			} else {
+				fetched = result->Fetch();
+				chunk = fetched.get();
+			}
 			if (!chunk || chunk->size() == 0) {
 				break;
 			}
@@ -6202,8 +6247,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 					type_col = col;
 			}
 			if (rows.size() != 1 || body_col == names.size() || rows[0][body_col].IsNull() ||
-			    result->GetTypes()[body_col].id() != LogicalTypeId::BLOB ||
-			    data_cols.size() != (type_col == names.size() ? 1 : 2)) {
+			    types[body_col].id() != LogicalTypeId::BLOB || data_cols.size() != (type_col == names.size() ? 1 : 2)) {
 				SetJson(res, 500,
 				        "{\"detail\":\"FORMAT binary requires one row with a BLOB body and optional content_type\"}");
 				finish();

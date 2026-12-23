@@ -48,12 +48,10 @@ QuackapiCatalogStamp QuackapiHandlerCache::Stamp(Connection &con) {
 	return stamp;
 }
 
-shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(const string &sql,
-                                                                      const QuackapiCatalogStamp &stamp) {
+shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(const string &sql) {
 	std::lock_guard<std::mutex> guard(mutex);
 	auto entry = entries.find(sql);
-	if (entry == entries.end() || !(entry->second->stamp == stamp) ||
-	    std::chrono::steady_clock::now() >= entry->second->expires) {
+	if (entry == entries.end() || std::chrono::steady_clock::now() >= entry->second->expires) {
 		return nullptr;
 	}
 	return entry->second;
