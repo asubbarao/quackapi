@@ -5,6 +5,7 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 
+#include <cstdio>
 #include <iostream>
 
 using namespace duckdb;
@@ -34,6 +35,19 @@ unique_ptr<QueryResult> Native(Connection &con, const string &sql, Parameters pa
 	return con.context->Query(std::move(con.ExtractStatements(sql)[0]), query_parameters);
 }
 
+string Rows(QueryResult &result) {
+	string rows;
+	while (auto chunk = result.Fetch()) {
+		for (idx_t row = 0; row < chunk->size(); row++) {
+			for (idx_t col = 0; col < chunk->ColumnCount(); col++) {
+				rows += chunk->GetValue(col, row).ToSQLString() + "|";
+			}
+			rows += "\n";
+		}
+	}
+	return rows;
+}
+
 void Same(Connection &con, const string &sql, const Parameters &parameters = Parameters()) {
 	bool applicable;
 	auto direct = Direct(con, sql, parameters, applicable);
@@ -45,14 +59,9 @@ void Same(Connection &con, const string &sql, const Parameters &parameters = Par
 	}
 	Check(direct->GetNames() == native->GetNames(), sql, "names differ");
 	Check(direct->GetTypes() == native->GetTypes(), sql, "types differ");
-	auto got = direct->Fetch();
-	auto want = native->Fetch();
-	Check(got && want && got->size() == 1 && want->size() == 1, sql, "not one row");
-	for (idx_t col = 0; got && want && col < want->ColumnCount(); col++) {
-		Check(got->GetValue(col, 0).ToSQLString() == want->GetValue(col, 0).ToSQLString(), sql,
-		      got->GetValue(col, 0).ToSQLString() + " instead of " + want->GetValue(col, 0).ToSQLString());
-	}
-	Check(!direct->Fetch(), sql, "more than one chunk");
+	auto got = Rows(*direct);
+	auto want = Rows(*native);
+	Check(got == want, sql, "\n" + got + "instead of\n" + want);
 }
 
 //! `for_good`: the statement can never run directly, as opposed to this one request.
@@ -60,6 +69,135 @@ void StepsAside(Connection &con, const string &sql, bool for_good, const Paramet
 	bool applicable;
 	Check(!Direct(con, sql, parameters, applicable), sql, "ran directly");
 	Check(applicable != for_good, sql, "wrong lasting verdict");
+}
+
+Parameters Id(Value value) {
+	Parameters parameters;
+	parameters[Identifier("id")] = BoundParameterData(std::move(value));
+	return parameters;
+}
+
+void Run(Connection &con, const string &sql) {
+	auto result = con.Query(sql);
+	Check(!result->HasError(), sql, result->HasError() ? result->GetError() : "");
+}
+
+//! Lookups through an index: the rows, their order and their visibility are DuckDB's.
+void TestLookups() {
+	DuckDB db(nullptr);
+	Connection con(db);
+	Run(con, "CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR, owner BIGINT, price DECIMAL(9, 2), "
+	         "tags VARCHAR[], twice INTEGER GENERATED ALWAYS AS (id * 2), code VARCHAR)");
+	Run(con, "INSERT INTO items SELECT i, 'item number ' || i, i % 1000, i / 7, ['a', NULL, i::VARCHAR], "
+	         "CASE WHEN i % 10 = 0 THEN NULL ELSE 'c' || (i % 5000) END FROM range(20000) r(i)");
+	Run(con, "CREATE INDEX items_owner ON items (owner)");
+	Run(con, "CREATE INDEX items_code ON items (code)");
+	Run(con, "CREATE VIEW items_view AS SELECT * FROM items");
+	Run(con, "CREATE TABLE plain AS FROM items");
+
+	const vector<string> lookups = {
+	    "SELECT * FROM items WHERE id = $id",
+	    "FROM items WHERE $id = id",
+	    "SELECT i.name, upper(i.name) AS big, i.price * 2, i.tags[3], i.twice FROM items AS i WHERE i.id = $id",
+	    "SELECT 1 AS one FROM items WHERE id = $id",
+	    "SELECT id FROM items WHERE id = $id AND name LIKE 'item%' AND price > 1",
+	    "SELECT id FROM items WHERE id = $id AND name = 'another'",
+	    "SELECT id FROM items WHERE id = $id AND owner = 5",
+	    "SELECT id FROM items WHERE owner = 5 AND id = $id",
+	    "SELECT id FROM items WHERE owner = $id",
+	    "SELECT id, owner FROM items WHERE owner = $id AND id > 7000 LIMIT 3",
+	    "SELECT id FROM items WHERE owner = $id LIMIT 0",
+	    "SELECT id FROM items WHERE id = $id + 1",
+	    "SELECT CASE WHEN price > 1 THEN name END AS n, {'id': id, 'tags': tags} AS o FROM items WHERE id = $id",
+	};
+	auto same_lookups = [&](Connection &reader) {
+		for (auto &sql : lookups) {
+			for (int32_t id : {5, 0, 19999, 20001, -1}) {
+				Same(reader, sql, Id(Value::INTEGER(id)));
+				Same(reader, sql, Id(Value::BIGINT(id)));
+			}
+			Same(reader, sql, Id(Value::UTINYINT(5)));
+		}
+		Same(reader, "SELECT id FROM items WHERE code = $id", Id(Value("c42")));
+		Same(reader, "SELECT id FROM items WHERE code = $id", Id(Value("")));
+		Same(reader, "SELECT id FROM items WHERE id = $id::INTEGER", Id(Value("42")));
+	};
+	same_lookups(con);
+
+	// Deleted, updated and moved rows, the transaction's own, and what others must not see yet.
+	Connection writer(db);
+	Run(writer, "BEGIN");
+	for (auto sql :
+	     {"DELETE FROM items WHERE id = 5", "UPDATE items SET name = 'changed' WHERE id = 1005",
+	      "UPDATE items SET owner = 5, id = 30000 WHERE id = 6", "UPDATE items SET code = 'c42' WHERE id = 7",
+	      "INSERT INTO items VALUES (20001, 'new', 5, 1, NULL, 'c42'), (5, 'again', 5, 1, NULL, 'c42')"}) {
+		Run(writer, sql);
+	}
+	same_lookups(writer);
+	same_lookups(con);
+	Run(con, "BEGIN");
+	Same(con, "SELECT * FROM items WHERE id = 5");
+	Run(writer, "COMMIT");
+	same_lookups(con);
+	Run(con, "COMMIT");
+	same_lookups(con);
+	Run(con, "CHECKPOINT");
+	same_lookups(con);
+
+	// More matches than the index is worth, or a value that no index holds: this request goes to DuckDB.
+	Run(con, "CREATE TABLE skewed AS SELECT 1 AS k, i FROM range(50000) r(i) UNION ALL SELECT 2, 1");
+	Run(con, "CREATE INDEX skewed_k ON skewed (k)");
+	StepsAside(con, "SELECT i FROM skewed WHERE k = $id", false, Id(Value::INTEGER(1)));
+	Same(con, "SELECT i FROM skewed WHERE k = $id", Id(Value::INTEGER(2)));
+	StepsAside(con, "SELECT id FROM items WHERE id = $id", false, Id(Value(LogicalType::INTEGER)));
+	StepsAside(con, "SELECT id FROM items WHERE id = $id", false, Id(Value::BIGINT(5000000000)));
+	StepsAside(con, "SELECT id FROM items WHERE id = $id::INTEGER", false, Id(Value("x")));
+	StepsAside(con, "SELECT 1 // (id - 5), name::INTEGER FROM items WHERE id = 7", false);
+
+	for (auto sql : {"SELECT id FROM plain WHERE id = 5",
+	                 "SELECT id FROM items",
+	                 "SELECT id FROM items WHERE id > 5",
+	                 "SELECT id FROM items WHERE name = 'x'",
+	                 "SELECT id FROM items WHERE id = owner",
+	                 "SELECT id FROM items WHERE id = 5 OR owner = 5",
+	                 "SELECT count(*) FROM items WHERE id = 5",
+	                 "SELECT id FROM items WHERE id = 5 ORDER BY id",
+	                 "SELECT id FROM items WHERE id = 5 LIMIT 1 OFFSET 1",
+	                 "SELECT id FROM items WHERE id = 5 LIMIT 50%",
+	                 "SELECT DISTINCT id FROM items WHERE id = 5",
+	                 "SELECT id FROM items WHERE owner = 5 GROUP BY id",
+	                 "SELECT id FROM items WHERE id = (SELECT 5)",
+	                 "SELECT id, (SELECT max(k) FROM skewed) FROM items WHERE id = 5",
+	                 "SELECT rowid FROM items WHERE id = 5",
+	                 "SELECT id FROM items_view WHERE id = 5",
+	                 "SELECT id FROM items TABLESAMPLE 10% WHERE id = 5",
+	                 "SELECT current_query() FROM items WHERE id = 5",
+	                 "SELECT id FROM items WHERE id = 5 AND current_query() <> ''",
+	                 "SELECT id FROM items WHERE id = random()",
+	                 "SELECT unnest(tags) FROM items WHERE id = 5",
+	                 "SELECT a.id FROM items a, items b WHERE a.id = 5",
+	                 "SELECT * FROM range(5) t(id) WHERE id = 3",
+	                 "SELECT max(id) OVER () FROM items WHERE id = 5"}) {
+		StepsAside(con, sql, true);
+	}
+}
+
+//! A database opened from disk binds its indexes on first use.
+void TestReopened() {
+	const string path = "quackapi_direct_select_test.db";
+	std::remove(path.c_str());
+	{
+		DuckDB db(path);
+		Connection con(db);
+		Run(con, "CREATE TABLE items AS SELECT i::INTEGER AS id, 'n' || i AS name FROM range(5000) r(i)");
+		Run(con, "CREATE UNIQUE INDEX items_id ON items (id)");
+	}
+	{
+		DuckDB db(path);
+		Connection con(db);
+		Same(con, "SELECT * FROM items WHERE id = 4321");
+	}
+	std::remove(path.c_str());
 }
 
 } // namespace
@@ -180,6 +318,9 @@ int main() {
 	PlannerExtension::Register(config, planner);
 	Connection with_planner(extended);
 	StepsAside(with_planner, "SELECT 'world' AS msg", false);
+
+	TestLookups();
+	TestReopened();
 
 	if (failures == 0) {
 		std::cout << "direct select matches DuckDB\n";
