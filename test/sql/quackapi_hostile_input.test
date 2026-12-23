@@ -1,0 +1,106 @@
+# name: test/sql/quackapi_hostile_input.test
+# description: Requests built to crash or stall the server, found by test/fuzz
+# group: [sql]
+
+require quackapi
+
+require json
+
+# ---------------------------------------------------------------------------
+# DuckDB converts JSON to VARIANT by recursion: a deep body overflowed the stack
+# and ended the process. Bodies nest at most 256 levels.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE hostile_variant POST '/hostile/variant' PARAM value VARIANT AS SELECT typeof($value) AS kind;
+
+statement ok
+CREATE ROUTE hostile_typed POST '/hostile/typed' BODY TYPE '{"value":"VARIANT"}' AS SELECT typeof($body.value) AS kind;
+
+query II
+SELECT status, decode(body)
+FROM quackapi_request('POST', '/hostile/variant', '{"value":' || repeat('[', 100000) || repeat(']', 100000) || '}');
+----
+422	{"detail":[{"loc":["body"],"msg":"JSON is nested more than 256 levels deep","type":"json_invalid"}]}
+
+query I
+SELECT status
+FROM quackapi_request('POST', '/hostile/typed', '{"value":' || repeat('{"a":', 100000) || '1' || repeat('}', 100000) || '}');
+----
+422
+
+# A body with no closing brackets is measured the same way.
+query I
+SELECT status FROM quackapi_request('POST', '/hostile/variant', repeat('[', 100000));
+----
+422
+
+# The object around the value is one level, so 255 more fit.
+query I
+SELECT status
+FROM quackapi_request('POST', '/hostile/variant', '{"value":' || repeat('[', 255) || repeat(']', 255) || '}');
+----
+200
+
+query I
+SELECT status
+FROM quackapi_request('POST', '/hostile/variant', '{"value":' || repeat('[', 256) || repeat(']', 256) || '}');
+----
+422
+
+# Brackets inside a string, after an escaped quote too, are text.
+query I
+SELECT status FROM quackapi_request('POST', '/hostile/variant', '{"value":"\"' || repeat('[', 1000) || '"}');
+----
+200
+
+# ---------------------------------------------------------------------------
+# A numeric bound on text went through the SQL parser, whose time grows with the
+# square of nested parentheses: 3,000 of them held a worker for 9 seconds.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE hostile_bound GET '/hostile/bound' PARAM v VARCHAR GE 10 AS SELECT $v AS v;
+
+query I
+SELECT status FROM quackapi_request('GET', '/hostile/bound?v=' || repeat('(', 100000) || '11', query_timeout_ms := 5000);
+----
+422
+
+foreach v 11 %2B11 11.5 1.1e1 1.1E%2B1 1_000
+
+query I
+SELECT status FROM quackapi_request('GET', '/hostile/bound?v=${v}');
+----
+200
+
+endloop
+
+foreach v -11 9 .5 1-1 (11) - 1e 1.1.1
+
+query I
+SELECT status FROM quackapi_request('GET', '/hostile/bound?v=${v}');
+----
+422
+
+endloop
+
+# ---------------------------------------------------------------------------
+# The redirect that adds or removes a trailing slash stays on this server. A
+# Location that starts with two slashes names another host.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE hostile_redirect GET '/:first/:second' AS SELECT 1 AS n;
+
+query II
+SELECT status, headers['Location'] FROM quackapi_request('GET', '//evil.example/x/');
+----
+307	/evil.example/x
+
+query II
+SELECT status, headers['Location'] FROM quackapi_request('GET', '/\evil.example/x/');
+----
+307	/%5Cevil.example/x
+
+query II
+SELECT status, headers['Location'] FROM quackapi_request('GET', '/a/b/?r=x%20y');
+----
+307	/a/b?r=x+y

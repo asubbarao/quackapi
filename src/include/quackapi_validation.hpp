@@ -22,6 +22,15 @@ string QuackapiValidationErrorsJson(const vector<QuackapiValidationIssue> &issue
 //! an array index.
 string QuackapiValidationBodyPointerLoc(const string &pointer, const string &json_body);
 
+//! Deepest JSON request body a handler sees. DuckDB converts JSON to VARIANT by recursion, about 550 bytes of stack a
+//! level in a release build, so an unbounded body overflows the stack and ends the process. This fits the 512 KB
+//! thread stack of macOS with room to spare.
+constexpr idx_t QUACKAPI_MAX_JSON_NESTING = 256;
+
+//! True when objects and arrays in json are nested deeper than max_depth. Text that is not JSON is measured the same
+//! way.
+bool QuackapiJsonNestingExceeds(const string &json, idx_t max_depth);
+
 //! Convert DuckDB's json_transform structure syntax into the compatible
 //! OpenAPI schema fragment. The declaration remains the runtime source of
 //! truth; this only projects its native STRUCT/LIST/scalar shape for clients.

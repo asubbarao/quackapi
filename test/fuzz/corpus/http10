@@ -1,0 +1,2 @@
+GET /items/1 HTTP/1.0
+

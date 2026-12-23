@@ -1,0 +1,6 @@
+POST /body/any HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 32
+
+{"value":{"k":[1,2.5,"x",null]}}

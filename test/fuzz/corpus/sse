@@ -1,0 +1,4 @@
+GET /stream/sse HTTP/1.1
+Host: x
+Last-Event-ID: 17
+

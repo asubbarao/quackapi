@@ -554,6 +554,33 @@ bool QuackapiDuckdbTransformRestoreVariantLeaves(const LogicalType &intermediate
 	return true;
 }
 
+bool QuackapiJsonNestingExceeds(const string &json, idx_t max_depth) {
+	if (json.size() <= max_depth) {
+		return false;
+	}
+	idx_t depth = 0;
+	bool in_string = false;
+	for (idx_t i = 0; i < json.size(); i++) {
+		const char c = json[i];
+		if (in_string) {
+			if (c == '\\') {
+				i++;
+			} else if (c == '"') {
+				in_string = false;
+			}
+		} else if (c == '"') {
+			in_string = true;
+		} else if (c == '{' || c == '[') {
+			if (++depth > max_depth) {
+				return true;
+			}
+		} else if ((c == '}' || c == ']') && depth > 0) {
+			depth--;
+		}
+	}
+	return false;
+}
+
 string QuackapiValidationErrorsJson(const vector<QuackapiValidationIssue> &issues) {
 	string result = "{\"detail\":[";
 	for (idx_t i = 0; i < issues.size(); i++) {

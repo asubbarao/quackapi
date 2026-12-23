@@ -946,6 +946,25 @@ const QuackapiParamSpec *FindParamSpec(const vector<QuackapiParamSpec> &specs, c
 	return nullptr;
 }
 
+//! True for text with the shape of one number: an optional sign, then digits, letters (hex, exponent),
+//! '_' and '.', with a sign only after an exponent. Client text must pass this before it reaches the SQL
+//! parser, whose time grows with the square of nested parentheses and which no query deadline interrupts.
+bool LooksLikeNumericLiteral(string raw) {
+	StringUtil::Trim(raw);
+	idx_t i = !raw.empty() && (raw[0] == '-' || raw[0] == '+') ? 1 : 0;
+	if (i >= raw.size() || !(StringUtil::CharacterIsDigit(raw[i]) || raw[i] == '.')) {
+		return false;
+	}
+	for (; i < raw.size(); i++) {
+		const char c = raw[i];
+		const bool exponent_sign = (c == '-' || c == '+') && (raw[i - 1] == 'e' || raw[i - 1] == 'E');
+		if (!StringUtil::CharacterIsAlphaNumeric(c) && c != '_' && c != '.' && !exponent_sign) {
+			return false;
+		}
+	}
+	return true;
+}
+
 //! Apply FastAPI-style numeric/string constraints. Returns false and fills
 //! msg/type when violated.
 bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, const Value &bound, string &msg,
@@ -992,6 +1011,9 @@ bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, con
 		return false;
 	} else if (!IsNumericType(bound.type())) {
 		try {
+			if (!LooksLikeNumericLiteral(raw)) {
+				throw InvalidInputException("Expected a numeric literal");
+			}
 			auto parser = Parser::GetBuiltinParser();
 			auto expression = parser.ParseSingleExpression(raw);
 			if (expression->HasAlias() || expression->GetExpressionClass() != ExpressionClass::CONSTANT) {
@@ -1340,6 +1362,30 @@ string StripTrailingSlash(const string &path) {
 		return path.substr(0, path.size() - 1);
 	}
 	return path;
+}
+
+//! A decoded request path as the path of a Location header. One slash between segments: a path
+//! that starts with two is another host to a browser. Bytes with a meaning in a URL are encoded.
+string EncodeLocationPath(const string &path) {
+	static const char *const HEX = "0123456789ABCDEF";
+	static const string PLAIN = "-._~!$&'()*+,;=:@";
+	string out;
+	for (auto &segment : SplitPath(path)) {
+		out += '/';
+		for (unsigned char ch : segment) {
+			if (StringUtil::CharacterIsAlphaNumeric(static_cast<char>(ch)) || PLAIN.find(ch) != string::npos) {
+				out += static_cast<char>(ch);
+			} else {
+				out += '%';
+				out += HEX[ch >> 4];
+				out += HEX[ch & 0xF];
+			}
+		}
+	}
+	if (HasTrailingSlash(path)) {
+		out += '/';
+	}
+	return out;
 }
 
 //! Match a request path against a route pattern. ':name' and '{name}' segments
@@ -4325,7 +4371,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				}
 			}
 			if (alt_matches) {
-				string location = alt_path;
+				string location = EncodeLocationPath(alt_path);
 				string qs = BuildQueryString(req);
 				if (!qs.empty()) {
 					location += "?" + qs;
@@ -4625,6 +4671,17 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	const bool exec_route = QuackapiExecRouteParam(match.route.handler_sql, exec_param);
 	if (deny_unauth || !policy_error.empty()) {
 		SetJson(res, 403, "{\"detail\":\"Policy denies unauthenticated access\"}");
+		finish();
+		return;
+	}
+
+	const auto body_media = ContentTypeMedia(headers);
+	if ((body_media.empty() || IsJsonMediaType(body_media)) &&
+	    QuackapiJsonNestingExceeds(req.body, QUACKAPI_MAX_JSON_NESTING)) {
+		SetJson(res, 422,
+		        ValidationErrorJsonBody("JSON is nested more than " + std::to_string(QUACKAPI_MAX_JSON_NESTING) +
+		                                    " levels deep",
+		                                "json_invalid"));
 		finish();
 		return;
 	}

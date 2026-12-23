@@ -124,6 +124,10 @@ the smaller of the route limit and server ceiling. Routes with no override keep
 this for Content-Length and chunked transfers; supported request decompression
 is also bounded. Unsupported request content encodings return 415.
 
+A JSON request body may nest objects and arrays 256 levels deep; a deeper one is
+a 422. DuckDB converts JSON to `VARIANT` by recursion, so without a limit one
+request could overflow the stack and end the process.
+
 `cancel_on_disconnect := true` on `quackapi_serve` enables ordinary-route
 cancellation on downstream socket EOF. The default is false to preserve clients
 that intentionally half-close writes before reading their response. A shared

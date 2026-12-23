@@ -59,3 +59,25 @@ query_metrics_release:
 	./build/release/extension/quackapi/quackapi_metrics_test ./build/release/extension/quackapi/quackapi.duckdb_extension
 	./build/release/extension/quackapi/quackapi_shutdown_test ./build/release/extension/quackapi/quackapi.duckdb_extension
 .PHONY: query_metrics_release
+
+# Sanitizer builds and fuzzing (test/fuzz/README.md). They need clang. Assertions are on in
+# both, and only the programs the tests run are built.
+SANITIZER_FLAGS = $(GENERATOR) $(BUILD_FLAGS) -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFORCE_ASSERT=1 \
+	-DCMAKE_C_COMPILER=$(or $(CLANG),clang) -DCMAKE_CXX_COMPILER=$(or $(CLANGXX),clang++) \
+	-DCMAKE_C_FLAGS_RELWITHDEBINFO="-O1 -g1" -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O1 -g1"
+
+address_sanitizer:
+	cmake $(SANITIZER_FLAGS) -DCMAKE_C_FLAGS=-fsanitize=address -DQUACKAPI_FUZZ=ON -S $(DUCKDB_SRCDIR) -B build/address
+	cmake --build build/address --target shell unittest quackapi_http_fuzzer
+
+thread_sanitizer:
+	cmake $(SANITIZER_FLAGS) -DCMAKE_C_FLAGS=-fsanitize=thread -DENABLE_THREAD_SANITIZER=1 -S $(DUCKDB_SRCDIR) -B build/thread
+	cmake --build build/thread --target shell unittest
+
+# FUZZ_SECONDS=0 only replays the corpus. New inputs go to build/fuzz/corpus, a failing one to build/fuzz.
+FUZZ_SECONDS ?= 60
+FUZZ_JOBS ?= $(shell nproc)
+fuzz:
+	bash test/fuzz/run.sh $(FUZZ_SECONDS) $(FUZZ_JOBS)
+
+.PHONY: address_sanitizer thread_sanitizer fuzz

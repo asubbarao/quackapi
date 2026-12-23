@@ -1,2 +1,5 @@
 # Mark all PDF files as binary to prevent CRLF mangling on Windows checkout
 *.pdf binary
+
+# Raw request bytes: line endings are part of the input
+test/fuzz/corpus/** -text
