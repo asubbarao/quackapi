@@ -375,10 +375,6 @@ public:
 	bool DropGraphqlTable(const string &table_name);
 	//! Clear allowlist → open catalog mode.
 	void ClearGraphqlTables();
-	//! True when at least one table is registered (allowlist mode).
-	bool GraphqlAllowlistActive();
-	//! True when open mode OR table is on the allowlist.
-	bool IsGraphqlTableAllowed(const string &table_name);
 	//! Sorted snapshot of registered table names (empty in open mode).
 	vector<string> SnapshotGraphqlTables();
 

@@ -61,8 +61,6 @@ private:
 	idx_t row_payload_bytes = 0;
 };
 
-QuackapiTypedResult QuackapiTypedRowsFromResult(QueryResult &result, idx_t max_bytes);
-
 //===--------------------------------------------------------------------===//
 // DDL from the 2.0 token view
 //

@@ -306,9 +306,6 @@ public:
 	int Port() const {
 		return port;
 	}
-	const string &CorsOrigins() const {
-		return cors_origins;
-	}
 	const QuackapiServeOptions &Options() const {
 		return options;
 	}
@@ -320,14 +317,6 @@ public:
 	void FlushTelemetryPending();
 	//! Compatibility counter used by /healthz.
 	idx_t AccessLogOverflowCount() const;
-	//! True while the TCP listener thread is alive (false after StopAccepting).
-	bool IsRunning() const {
-		return is_running.load();
-	}
-	//! Monotonic serve start (for /healthz uptime_sec).
-	std::chrono::steady_clock::time_point StartedAt() const {
-		return started_at;
-	}
 
 private:
 	static void ListenThread(QuackapiHttpServer *server);
