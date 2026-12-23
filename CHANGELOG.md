@@ -34,6 +34,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `quackapi_hash_password` and `quackapi_verify_password` ([#99]).
 - `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#99]).
 - `max_streams` (1,000) limits open event streams, WebSockets and streamed answers ([#99]).
+- A [Docker image](docs/guide/docker.md) that you build yourself, and that runs one SQL file as a server ([#93]).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
   process ([#76]).
 - Tokens from Auth0, Okta, Google, Amazon Cognito and similar: `CREATE AUTH … AS JWT` takes a `JWKS` address, RS256 or
@@ -175,3 +176,4 @@ DuckDB 1.5.4.
 [#99]: https://github.com/asubbarao/quackapi/pull/99
 [#98]: https://github.com/asubbarao/quackapi/pull/98
 [#94]: https://github.com/asubbarao/quackapi/pull/94
+[#93]: https://github.com/asubbarao/quackapi/pull/93
