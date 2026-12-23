@@ -1417,8 +1417,15 @@ public:
 	}
 	~ExecOperation() {
 		if (connection) {
-			std::lock_guard<std::mutex> guard(call.mutex);
-			call.running.erase(connection.get());
+			{
+				std::lock_guard<std::mutex> guard(call.mutex);
+				call.running.erase(connection.get());
+			}
+			if (!finished) {
+				// Closing the result waits for its tasks on other threads. The call's own
+				// interrupt may have landed before the statement started, which clears it.
+				connection->Interrupt();
+			}
 		}
 	}
 	bool Step() {
@@ -1449,6 +1456,9 @@ public:
 				{
 					std::lock_guard<std::mutex> guard(call.mutex);
 					call.running.insert(connection.get());
+				}
+				if (call.cancelled) {
+					return Finish(QuackapiExecTimeoutResponse());
 				}
 				if (call.sqls[row].find('\0') != string::npos) {
 					return Finish(QuackapiExecErrorResponse("SQL text must not contain null bytes"));
@@ -1532,25 +1542,43 @@ public:
 	    : BaseExecutorTask(executor), native_ownership(std::move(ownership)), call(std::move(call)) {
 	}
 	~ExecExecutorTask() override {
-		Settle();
+		Release();
 	}
 	TaskExecutionResult ExecuteTaskStep() override {
+		try {
+			if (RunStep()) {
+				return TaskExecutionResult::TASK_NOT_FINISHED;
+			}
+		} catch (...) {
+			Release();
+			throw;
+		}
+		Release();
+		return TaskExecutionResult::TASK_FINISHED;
+	}
+	void Cancel() override {
+		Release();
+	}
+	string TaskType() const override {
+		return "QuackapiExec";
+	}
+
+private:
+	//! False once no row is left for this task.
+	bool RunStep() {
 		if (!began) {
 			began = true;
 			call->tasks_started++;
 		}
 		if (call->cancelled) {
-			operation.reset();
-			Settle();
-			return TaskExecutionResult::TASK_FINISHED;
+			return false;
 		}
 		if (!operation) {
 			idx_t i;
 			do {
 				i = call->cursor.fetch_add(1);
 				if (i >= call->sqls.size()) {
-					Settle();
-					return TaskExecutionResult::TASK_FINISHED;
+					return false;
 				}
 			} while (call->skip[i]);
 			operation = make_uniq<ExecOperation>(*call, i);
@@ -1558,30 +1586,29 @@ public:
 		if (operation->Step()) {
 			operation.reset();
 		}
-		return TaskExecutionResult::TASK_NOT_FINISHED;
+		return true;
 	}
-	void Cancel() override {
-		Settle();
-	}
-	string TaskType() const override {
-		return "QuackapiExec";
-	}
-
-private:
-	void Settle() {
-		if (settled) {
+	//! Drop every reference to the call and its database before the executor counts this
+	//! task as finished. From then on a drain may return and the database close, while a
+	//! scheduler thread still holds the task: the last reference dropped there would destroy
+	//! the database from one of its own threads, which cannot join itself.
+	void Release() {
+		if (!call) {
 			return;
 		}
-		settled = true;
+		operation.reset();
+		native_ownership.reset();
 		exec_tasks_running--;
-		std::lock_guard<std::mutex> guard(call->mutex);
-		call->tasks_done++;
-		call->finished.notify_one();
+		{
+			std::lock_guard<std::mutex> guard(call->mutex);
+			call->tasks_done++;
+			call->finished.notify_one();
+		}
+		call.reset();
 	}
 	std::shared_ptr<NativeSqlCallLease> native_ownership;
 	std::shared_ptr<ExecCall> call;
 	unique_ptr<ExecOperation> operation;
-	bool settled = false;
 	bool began = false;
 };
 
@@ -1676,6 +1703,8 @@ void ExecScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 			throw InterruptException();
 		}
 	} else {
+		// This thread cannot watch for an interrupt while it participates below.
+		QuackapiCancellationGuard interrupted(context, abandon);
 		std::unique_lock<std::mutex> guard(call->mutex);
 		while (call->tasks_done < started) {
 			if (context.IsInterrupted()) {
