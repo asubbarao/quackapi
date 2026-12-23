@@ -7,19 +7,24 @@
 //   - bytes that are not a well-formed HTTP response
 //   - a 500: no route in routes.sql can fail, so client input got through as a server error
 //   - an application/json body that is not JSON (which includes text that is not UTF-8)
+//   - another response after one that said Connection: close
 //   - a redirect to another host that the client's path chose
 
 #include "duckdb.hpp"
 #include "yyjson.hpp"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +35,7 @@
 #include <string>
 #include <thread>
 
+extern "C" void __sanitizer_print_stack_trace();
 extern "C" size_t LLVMFuzzerMutate(uint8_t *data, size_t size, size_t max_size);
 
 namespace {
@@ -39,6 +45,34 @@ constexpr int STREAM_PAUSE_MS = 50;
 
 duckdb::DuckDB *database = nullptr;
 sockaddr_in server_address;
+
+std::atomic<bool> stack_printed(false);
+
+void PrintStack(int) {
+	__sanitizer_print_stack_trace();
+	stack_printed = true;
+}
+
+//! Print where each thread is, so a server that hangs on one machine only can be understood from the log.
+//! Printing from a signal handler can deadlock in turn, so each thread gets a second and the process ends after this.
+void PrintAllStacks() {
+	struct sigaction action {};
+	action.sa_handler = PrintStack;
+	sigaction(SIGUSR2, &action, nullptr);
+	auto threads = opendir("/proc/self/task");
+	while (auto entry = threads ? readdir(threads) : nullptr) {
+		const auto thread = atoi(entry->d_name);
+		if (thread <= 0 || thread == syscall(SYS_gettid)) {
+			continue;
+		}
+		fprintf(stderr, "--- thread %d ---\n", thread);
+		stack_printed = false;
+		syscall(SYS_tgkill, getpid(), thread, SIGUSR2);
+		for (int i = 0; i < 100 && !stack_printed; i++) {
+			usleep(10000);
+		}
+	}
+}
 
 [[noreturn]] void Fail(const std::string &reason, const std::string &answer = std::string()) {
 	fprintf(stderr, "\n==FUZZ FAILURE== %s\n", reason.c_str());
@@ -111,6 +145,7 @@ std::string Exchange(const uint8_t *request, size_t size) {
 		auto count = send(sock, request + sent, size - sent, MSG_NOSIGNAL);
 		if (count <= 0) {
 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				PrintAllStacks();
 				Fail("the server stopped reading");
 			}
 			break; // It answered and closed before reading everything, which it may.
@@ -138,6 +173,7 @@ std::string Exchange(const uint8_t *request, size_t size) {
 			continue;
 		}
 		if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			PrintAllStacks();
 			Fail("the server neither answered nor closed the connection", answer);
 		}
 		break;
@@ -152,6 +188,7 @@ struct ResponseHead {
 	std::string location;
 	bool chunked = false;
 	bool encoded = false;
+	bool last = false;
 	size_t content_length = 0;
 };
 
@@ -189,6 +226,8 @@ ResponseHead ParseHead(const std::string &head, const std::string &answer) {
 			result.location = value;
 		} else if (name == "transfer-encoding") {
 			result.chunked = Lower(value) == "chunked";
+		} else if (name == "connection") {
+			result.last = Lower(value) == "close";
 		} else if (name == "content-encoding") {
 			result.encoded = true;
 		} else if (name == "content-length") {
@@ -246,6 +285,9 @@ void CheckAnswer(const std::string &request, const std::string &answer) {
 		}
 		CheckBody(head, answer.substr(position, head.content_length), answer);
 		position += head.content_length;
+		if (head.last && position < answer.size()) {
+			Fail("more after a response that said Connection: close", answer);
+		}
 	}
 }
 

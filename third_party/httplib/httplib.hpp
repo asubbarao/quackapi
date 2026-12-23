@@ -13520,6 +13520,12 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   res.version = "HTTP/1.1";
   res.headers = default_headers_;
 
+  // quackapi: a response that says "Connection: close" is the last one, whichever path wrote it. Errors all say so
+  // (write_response_core). Reading on would take the rest of a malformed request for a new one.
+  auto close_after_last_response = detail::scope_exit([&]() {
+    if (res.get_header_value("Connection") == "close") { connection_closed = true; }
+  });
+
   // Request line and headers
   if (!parse_request_line(line_reader.ptr(), req)) {
     res.status = StatusCode::BadRequest_400;
@@ -13649,7 +13655,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     if (pre_routing_handler_ &&
         pre_routing_handler_(req, res) == HandlerResponse::Handled) {
       if (res.status == -1) { res.status = StatusCode::OK_200; }
-      return write_response(strm, close_connection, req, res);
+      // quackapi: with_content adds Content-Length; without it a client waits for the close to end the answer.
+      return write_response_with_content(strm, close_connection, req, res);
     }
     // Find matching WebSocket handler
     for (const auto &entry : websocket_handlers_) {
