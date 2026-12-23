@@ -4,6 +4,7 @@
 #include <random>
 #include <thread>
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/window_function.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -177,6 +178,14 @@ bool IsDuplicateKey(QueryResult &result) {
 	       StringUtil::Contains(result.GetError(), "Duplicate key");
 }
 
+//! An attached SQLite file has one writer. DuckDB reads the schema before it writes, and SQLite refuses to turn a
+//! reader into the writer, without waiting, while another transaction writes or once one has committed. DuckDB passes
+//! SQLite's message on in errors of these two types; a handler's own error() has another.
+bool IsSqliteLock(const ErrorData &error) {
+	return (error.Type() == ExceptionType::INVALID || error.Type() == ExceptionType::TRANSACTION) &&
+	       StringUtil::Contains(error.Message(), "database is locked");
+}
+
 //! Planned again from the text, and only after a conflict, because the prepared statement keeps no logical plan.
 //! Planning expands views and macros, so a call hidden in one is seen.
 bool HandlerCanRunAgain(Connection &con, const string &sql, const identifier_map_t<BoundParameterData> &values,
@@ -202,14 +211,20 @@ bool HandlerCanRunAgain(Connection &con, const string &sql, const identifier_map
 
 } // namespace
 
-bool QuackapiIsWriteConflict(QueryResult &result) {
-	if (!result.HasError() || result.GetErrorType() != ExceptionType::TRANSACTION) {
+bool QuackapiIsWriteConflict(const ErrorData &error_data) {
+	if (!error_data.HasError()) {
+		return false;
+	}
+	if (IsSqliteLock(error_data)) {
+		return true;
+	}
+	if (error_data.Type() != ExceptionType::TRANSACTION) {
 		return false;
 	}
 	// The words of DuckDB's own messages: "Conflict on tuple deletion!", "Conflict on update!", "Transaction conflict:
 	// …", "Catalog write-write conflict …", and at commit "… another transaction has altered this table" and
 	// "PRIMARY KEY or UNIQUE constraint violation". Other transaction errors are not cured by another run.
-	auto error = StringUtil::Lower(result.GetError());
+	auto error = StringUtil::Lower(error_data.Message());
 	return StringUtil::Contains(error, "conflict") || StringUtil::Contains(error, "another transaction has") ||
 	       StringUtil::Contains(error, "constraint violation");
 }
@@ -219,7 +234,7 @@ unique_ptr<QueryResult> QuackapiExecuteHandler(Connection &con, const string &sq
                                                const std::function<unique_ptr<QueryResult>()> &execute,
                                                const std::function<bool()> &stop) {
 	auto result = execute();
-	if (!QuackapiIsWriteConflict(*result) && !IsDuplicateKey(*result)) {
+	if (!QuackapiIsWriteConflict(result->GetErrorObject()) && !IsDuplicateKey(*result)) {
 		return result;
 	}
 	bool handles_duplicate_keys = false;
@@ -229,7 +244,8 @@ unique_ptr<QueryResult> QuackapiExecuteHandler(Connection &con, const string &sq
 	// A key that is still a duplicate in later snapshots violates a constraint the upsert does not cover.
 	idx_t duplicate_key_runs = handles_duplicate_keys ? QUACKAPI_DUPLICATE_KEY_RUNS : 0;
 	auto lost_a_race = [&]() {
-		return QuackapiIsWriteConflict(*result) || (IsDuplicateKey(*result) && duplicate_key_runs-- > 0);
+		return QuackapiIsWriteConflict(result->GetErrorObject()) ||
+		       (IsDuplicateKey(*result) && duplicate_key_runs-- > 0);
 	};
 	const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(QUACKAPI_WRITE_CONFLICT_RETRY_MS);
 	std::minstd_rand random(std::random_device {}());

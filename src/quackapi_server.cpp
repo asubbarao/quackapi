@@ -72,6 +72,7 @@
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 #include "quackapi_write_conflict.hpp"
+#include "quackapi_body_error.hpp"
 
 #include "nanoarrow/nanoarrow.h"
 #include "nanoarrow/nanoarrow_ipc.h"
@@ -889,6 +890,17 @@ bool TryTransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const Q
 	}
 }
 
+//! The 422 for a body that doesn't fit `type`, naming the part that is wrong. Without such a part (the body does
+//! convert after all, or `type` is unknown) it is `message` about the whole body.
+string TypedBodyErrorJson(const QuackapiJsonConvert &convert, const string &raw_body, const LogicalType &type,
+                          const string &message) {
+	QuackapiValidationIssue error;
+	if (type.id() != LogicalTypeId::INVALID && QuackapiFindBodyError(convert, raw_body, type, error)) {
+		return QuackapiValidationErrorsJson({error});
+	}
+	return ValidationErrorJsonBody(message, "type_error");
+}
+
 //! Run DuckDB's native JSON transform in strict mode. This is deliberately
 //! independent of the optional json_schema extension: a BODY TYPE declaration
 //! is a DuckDB type structure and validates/coerces through the engine itself.
@@ -947,7 +959,18 @@ bool TransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const Quac
 			}
 		}
 	}
-	err_json = ValidationErrorJsonBody(msg, "type_error");
+	LogicalType type;
+	auto typed_null = con.Query("SELECT json_transform('null'::JSON, ?::JSON)", Value(body_type));
+	if (!typed_null->HasError()) {
+		type = typed_null->GetTypes()[0];
+	}
+	auto convert = [&](const string &json, const LogicalType &part_type) {
+		// A type's name in quotes is a structure too.
+		const string structure = "\"" + QuackapiJsonEscape(part_type.ToString()) + "\"";
+		auto part = con.Query("SELECT json_transform_strict(?::JSON, ?::JSON)", Value(json), Value(structure));
+		return part->HasError() ? part->GetErrorObject().RawMessage() : string();
+	};
+	err_json = TypedBodyErrorJson(convert, raw_body, type, msg);
 	return false;
 }
 
@@ -1002,7 +1025,15 @@ bool TransformVariantTypedBody(Connection &con, const string &body_type, const s
 		out = QuackapiCastJson(*con.context, intermediate_value, target_type, true);
 		return true;
 	} catch (std::exception &ex) {
-		err_json = ValidationErrorJsonBody(ex.what(), "type_error");
+		auto convert = [&](const string &json, const LogicalType &part_type) {
+			try {
+				Value(json).CastAs(*con.context, LogicalType::JSON()).CastAs(*con.context, part_type, true);
+				return string();
+			} catch (std::exception &part_ex) {
+				return ErrorData(part_ex).RawMessage();
+			}
+		};
+		err_json = TypedBodyErrorJson(convert, raw_body, intermediate_type, ErrorData(ex).RawMessage());
 		return false;
 	}
 }
@@ -2232,6 +2263,11 @@ bool SetHandlerError(quackapi_httplib::Response &res, const ErrorData &error) {
 	}
 	SetJson(res, answer.status, std::move(answer.body));
 	return true;
+}
+
+void SetWriteConflict(quackapi_httplib::Response &res, const string &error) {
+	fprintf(stderr, "quackapi: write conflict → 409: %s\n", error.c_str());
+	SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(error) + "\"}");
 }
 
 //! Collect request headers into a case-insensitive map (first value wins).
@@ -5908,7 +5944,12 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prepare_started).count();
 		if (prepared) {
 			if (prepared->HasError()) {
-				SetInternalError(res, prepared->GetError());
+				// Preparing reads the schema of an attached SQLite file, which another transaction can hold.
+				if (QuackapiIsWriteConflict(prepared->GetErrorObject())) {
+					SetWriteConflict(res, prepared->GetError());
+				} else {
+					SetInternalError(res, prepared->GetError());
+				}
 				finish();
 				return true;
 			}
@@ -6460,7 +6501,8 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			}
 			sql_execute_ms =
 			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
-			if (result && result->HasError() && !deadline.Expired() && !deadline.Disconnected()) {
+			if (result && result->HasError() && !QuackapiIsWriteConflict(result->GetErrorObject()) &&
+			    !deadline.Expired() && !deadline.Disconnected()) {
 				// Planning and execution now fail in one place. A handler that cannot be
 				// planned without values either is broken, whatever the client sent.
 				auto recheck = con.Prepare(handler_sql);
@@ -6493,12 +6535,11 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 
 			int table_status = 0;
 			string table_error;
-			if (match.route.table_api && !QuackapiIsWriteConflict(*result) &&
-			    QuackapiTableError(*result, table_status, table_error)) {
+			const bool write_conflict = QuackapiIsWriteConflict(result->GetErrorObject());
+			if (match.route.table_api && !write_conflict && QuackapiTableError(*result, table_status, table_error)) {
 				SetJson(res, table_status, std::move(table_error));
-			} else if (QuackapiIsWriteConflict(*result)) {
-				fprintf(stderr, "quackapi: write conflict → 409: %s\n", err.c_str());
-				SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(err) + "\"}");
+			} else if (write_conflict) {
+				SetWriteConflict(res, err);
 			} else if (SetHandlerError(res, result->GetErrorObject())) {
 				// Nothing left to do.
 			} else if (limit_neg) {
