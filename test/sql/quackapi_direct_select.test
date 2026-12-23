@@ -1,5 +1,5 @@
 # name: test/sql/quackapi_direct_select.test
-# description: Handlers that read nothing skip DuckDB's planner without changing what they answer
+# description: Handlers that read nothing, or look rows up through an index, skip DuckDB's planner without changing what they answer
 # group: [sql]
 
 require quackapi
@@ -109,3 +109,78 @@ query I
 SELECT decode(body) FROM quackapi_request('GET', '/direct/macro')
 ----
 [{"v":"three"}]
+
+# A lookup follows the table: its rows, its indexes and its columns.
+statement ok
+CREATE TABLE direct_items AS SELECT i AS id, 'item ' || i AS name FROM range(5000) r(i)
+
+statement ok
+CREATE ROUTE direct_item GET '/direct/items/:id' AS SELECT id, name FROM direct_items WHERE id = $id::BIGINT
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/7')
+----
+200	[{"id":7,"name":"item 7"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/5001')
+----
+200	[]
+
+endloop
+
+statement ok
+CREATE UNIQUE INDEX direct_items_id ON direct_items (id)
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/7')
+----
+200	[{"id":7,"name":"item 7"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/5001')
+----
+200	[]
+
+endloop
+
+statement ok
+UPDATE direct_items SET name = 'renamed' WHERE id = 7
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/7')
+----
+200	[{"id":7,"name":"renamed"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/5001')
+----
+200	[]
+
+endloop
+
+statement ok
+DROP INDEX direct_items_id
+
+statement ok
+ALTER TABLE direct_items ALTER name TYPE VARCHAR[] USING [name]
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/7')
+----
+200	[{"id":7,"name":["renamed"]}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/5001')
+----
+200	[]
+
+endloop
