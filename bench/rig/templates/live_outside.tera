@@ -1,30 +1,4 @@
-{# One sample of every server of the latest run, read from the kernel: its processes (found by the session in its pid file),
-   its threads and its sockets. Row: a row of settings. #}
-INSERT INTO live_samples BY NAME
-WITH watched AS (
-    SELECT l.run_id, l.backend, l.server, l.port, trim(p.content, chr(10)) AS session
-    FROM server_log l SEMI JOIN (SELECT max_by(run_id, started_at) AS run_id FROM runs) USING (run_id)
-    JOIN read_text('{{ rig_dir }}/*.pid') p ON p.filename = concat('{{ rig_dir }}/', l.backend, '-', replace(l.server, ' ', '-'), '.pid')
-), stats AS (
-    SELECT unnest(string_split(content, chr(10))) AS line, string_split(regexp_extract(line, '^.*\) (.*)$', 1), ' ') AS f FROM read_text($src$cat /proc/[0-9]*/stat 2> /dev/null; true |$src$)
-), processes AS (
-    SELECT f[4] AS session, sum(f[12]::BIGINT + f[13]::BIGINT) AS cpu_ticks, sum(f[22]::BIGINT) * 4096 AS memory_bytes, sum(f[18]::INTEGER) AS threads
-    FROM stats WHERE len(f) > 22 GROUP BY ALL
-), tasks AS (
-    SELECT unnest(string_split(content, chr(10))) AS line, string_split(regexp_extract(line, '^.*\) (.*)$', 1), ' ') AS f FROM read_text($src$cat /proc/[0-9]*/task/*/stat 2> /dev/null; true |$src$)
-), running AS (
-    SELECT f[4] AS session, count(line) AS running_threads FROM tasks WHERE f[1] = 'R' GROUP BY ALL
-), sockets AS (
-    SELECT unnest(string_split(content, chr(10))) AS line, regexp_extract(line, '^(\d+) +\d+ +\S+:(\d+) ', ['unread', 'port']) AS s
-    FROM read_text($src$date +%s.%N; ss -HtinO state established |$src$)
-), clock AS (
-    SELECT to_timestamp(line::DOUBLE) AS sampled_at FROM sockets WHERE regexp_full_match(line, '\d+\.\d+')
-), ports AS (
-    SELECT s.port::INTEGER AS port, count(line) AS connections, count(line) FILTER (s.unread::BIGINT > 0) AS waiting,
-           sum(regexp_extract(line, ' data_segs_in:(\d+)', 1)::BIGINT) FILTER (contains(line, ' data_segs_in:')) AS segments_in,
-           sum(regexp_extract(line, ' bytes_sent:(\d+)', 1)::BIGINT) FILTER (contains(line, ' bytes_sent:')) AS bytes_out
-    FROM sockets WHERE s.port <> '' GROUP BY ALL
-)
-SELECT run_id, backend, server, sampled_at, coalesce(connections, 0) AS connections, coalesce(waiting, 0) AS waiting, coalesce(segments_in, 0) AS segments_in,
-       coalesce(bytes_out, 0) AS bytes_out, cpu_ticks, memory_bytes, threads, coalesce(running_threads, 0) AS running_threads
-FROM clock CROSS JOIN watched JOIN processes USING (session) LEFT JOIN running USING (session) LEFT JOIN ports USING (port)
+{# One reading of the kernel: the time, every server's session, every process and every connection to
+   a server (the rig's ports are 8100 to 8999). Kept as text, because turning it into rows costs more than taking it (live_fold.tera). One shell, for the same reason. Row: a row of settings. #}
+INSERT INTO live_raw BY NAME
+SELECT content FROM read_text($src$date +%s.%N; grep -H . {{ rig_dir }}/*.pid 2> /dev/null; ss -HtinO state established '( sport ge :8100 and sport le :8999 )'; cat /proc/[0-9]*/stat 2> /dev/null; true |$src$)

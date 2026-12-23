@@ -1,5 +1,5 @@
 -- Watch a run while it happens, at http://127.0.0.1:8200/live. Load before rig.sql, in the same runner, then serve.sql.
--- The runner samples every server twice a second into live_samples (and live_inside) and draws the page from those tables.
+-- The runner reads the kernel once a second into live_raw, turns that into live_samples, and draws the page from there.
 -- What the page shows, for the newest run. Lines are cut where a server was idle, so a pause is a gap and not a slope.
 CREATE OR REPLACE VIEW live_recent AS
 SELECT r.*, epoch(r.sampled_at - max(r.sampled_at) OVER ()) AS seconds_ago,
@@ -32,7 +32,7 @@ WITH latest AS (
     SELECT max_by(run_id, started_at) AS run_id FROM runs
 ), servers_now AS (
     SELECT array_agg({server: server, backend: backend, color: color, state: CASE WHEN under_load THEN 'under load' ELSE 'idle' END, rps: coalesce(format('{:,.0f}', rps), '–'), mean_ms: coalesce(format('{:.2f}', mean_ms), '–'),
-                      connections: connections, waiting: waiting, cores: format('{:.2f}', cores_used), memory: format('{:,.0f}', memory_mb), threads: concat(running_threads, ' of ', threads)} ORDER BY backend, server) AS servers,
+                      connections: connections, waiting: waiting, cores: format('{:.2f}', cores_used), memory: format('{:,.0f}', memory_mb), threads: threads} ORDER BY backend, server) AS servers,
            strftime(timezone('UTC', max(sampled_at)), '%H:%M:%S') AS sampled
     FROM (FROM live_recent QUALIFY row_number() OVER (PARTITION BY backend, server ORDER BY sampled_at DESC) = 1)
 ), charts AS (
@@ -57,18 +57,36 @@ SELECT tera_render('live_now.tera', {run_id: run_id, sampled: coalesce(sampled, 
                                      inside: coalesce(inside, []), problems: coalesce(problems, [])}::JSON, template_path := 'templates/*.tera') AS html
 FROM latest CROSS JOIN servers_now CROSS JOIN charts CROSS JOIN finished CROSS JOIN running CROSS JOIN inside CROSS JOIN wrong;
 
--- The statements of one sample: one for every server from outside, then one for each Quackapi under load when LIVE=inside.
-CREATE OR REPLACE VIEW live_statements AS
-SELECT 1 AS place, tera_render('live_outside.tera', s::JSON, autoescape := false, template_path := 'templates/*.tera') AS executable_sql FROM settings s
-UNION ALL BY NAME
-SELECT 2 AS place, tera_render('live_inside.tera', l::JSON, autoescape := false, template_path := 'templates/*.tera') AS executable_sql
-FROM server_log l SEMI JOIN (FROM live_recent QUALIFY row_number() OVER (PARTITION BY backend, server ORDER BY sampled_at DESC) = 1 AND under_load) r USING (run_id, backend, server)
-WHERE getenv('LIVE') = 'inside' AND starts_with(l.server, 'quackapi');
+-- What the runner does for the live view, and how often. Rendered once, because these statements never change during a run.
+CREATE OR REPLACE TABLE live_work AS
+SELECT work.*, tera_render(work.template, s::JSON, autoescape := false, template_path := 'templates/*.tera') AS executable_sql
+FROM settings s CROSS JOIN UNNEST([
+    {place: 1, template: 'live_outside.tera', every_s: 1},
+    {place: 2, template: 'live_fold.tera', every_s: 30},             -- sooner while somebody looks at the page: live_events
+    {place: 3, template: 'live_trim.tera', every_s: 30}]) AS u(work);
 
-CREATE OR REPLACE STREAM live_sampler GET '/live/sampler' WITH (interval = '500ms') AS
-SELECT receipt.status, receipt.error FROM (SELECT array_agg(quackapi_selfdispatch(executable_sql) ORDER BY place) AS receipts FROM live_statements) CROSS JOIN UNNEST(receipts) AS u(receipt);
+CREATE OR REPLACE STREAM live_sampler GET '/live/sampler' WITH (interval = '1s') AS
+SELECT receipt.status, receipt.error FROM (SELECT array_agg(quackapi_selfdispatch(executable_sql) ORDER BY place) AS receipts FROM live_work WHERE epoch(current_timestamp)::BIGINT % every_s = 0) CROSS JOIN UNNEST(receipts) AS u(receipt);
 
-CREATE OR REPLACE STREAM live_events GET '/live/events' WITH (interval = '1s') AS SELECT html FROM live_page;
+-- With LIVE=inside: the readings as rows, then a question to each Quackapi that is under load.
+CREATE OR REPLACE STREAM live_asker GET '/live/asker' WITH (interval = '1s') AS
+WITH folded AS MATERIALIZED (
+    SELECT array_agg(quackapi_selfdispatch(executable_sql)) AS folds FROM live_work WHERE template = 'live_fold.tera'
+), questions AS (
+    SELECT tera_render('live_inside.tera', l::JSON, autoescape := false, template_path := 'templates/*.tera') AS executable_sql
+    FROM folded CROSS JOIN server_log l SEMI JOIN (FROM live_recent QUALIFY row_number() OVER (PARTITION BY backend, server ORDER BY sampled_at DESC) = 1 AND under_load) r USING (run_id, backend, server)
+    WHERE starts_with(l.server, 'quackapi') AND len(folds) = 1
+)
+SELECT receipt.status, receipt.error FROM (SELECT array_agg(quackapi_selfdispatch(executable_sql)) AS receipts FROM questions) CROSS JOIN UNNEST(receipts) AS u(receipt);
+
+-- The page is a dispatch of its own, after the fold, so that it sees the rows the fold has just added.
+CREATE OR REPLACE STREAM live_events GET '/live/events' WITH (interval = '2s') AS
+WITH folded AS MATERIALIZED (
+    SELECT array_agg(quackapi_selfdispatch(executable_sql)) AS folds FROM live_work WHERE template = 'live_fold.tera'
+), drawn AS MATERIALIZED (
+    SELECT array_agg(quackapi_selfdispatch(executable_sql)) AS receipts FROM (SELECT CASE WHEN len(folds) = 1 THEN 'SELECT html FROM live_page' END AS executable_sql FROM folded)
+)
+SELECT r::JSON->>'html' AS html FROM drawn CROSS JOIN UNNEST(receipts) AS u(receipt) CROSS JOIN UNNEST(receipt.rows) AS w(r);
 
 CREATE OR REPLACE ROUTE live_page GET '/live' AS
 SELECT tera_render('page.tera', {title: 'Quackapi benchmark, live', nav: '<a href="/">Results</a><a href="/live" aria-current="page">Live</a>', body: tera_render('live_page.tera', '{}'::JSON, autoescape := false, template_path := 'templates/*.tera')}::JSON,

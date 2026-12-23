@@ -6,8 +6,11 @@ FastAPI app with the same routes, and logs every call in DuckDB tables. `rig.sql
 ```bash
 set -a; . ./env; set +a
 taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" \
-  -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" -f runner.sql -f setup_data.sql -f setup.sql -f log.sql -f rig.sql
+  -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" -cmd "LOAD $LOAD_KUVA" -cmd "LOAD $LOAD_QUICKJS" \
+  -f runner.sql -f setup_data.sql -f setup.sql -f log.sql -f profile_log.sql -f live_log.sql -f dashboard.sql -f live.sql -f serve.sql -f rig.sql
 ```
+
+While it runs, http://127.0.0.1:8200/live shows what every server is doing, and http://127.0.0.1:8200/ the results so far.
 
 ## Pick what runs
 
@@ -131,20 +134,20 @@ python3 "$HOME/quackapi/extension-ci-tools/scripts/append_extension_metadata.py"
 
 ## Watch a run live
 
-Add the results pages, the live page and `serve.sql` to the usual command, then open http://127.0.0.1:8200/live while it runs.
-The results are at `/` on the same server.
+It is on by default: open http://127.0.0.1:8200/live during a run. `LIVE` in `env` is the only setting:
 
-```bash
-taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" \
-  -cmd "LOAD $LOAD_KUVA" -cmd "LOAD $LOAD_QUICKJS" -f runner.sql -f setup_data.sql -f setup.sql -f log.sql -f profile_log.sql -f live_log.sql \
-  -f dashboard.sql -f live.sql -f serve.sql -f rig.sql
-```
+| `LIVE` | What it does |
+|---|---|
+| empty | Samples every server from outside |
+| `inside` | Also asks each quackapi about its running requests. For finding causes, not for numbers you publish |
+| `off` | No samples |
 
-To open both pages after a run has ended, use the same command without `-f serve.sql -f rig.sql`, and end it with
+To open both pages after a run has ended, use the usual command without `-f serve.sql -f rig.sql`, and end it with
 `-c "FROM quackapi_serve(8200, block := true)"`. `/live` then lists the last run's finished calls, and its charts are empty.
 
-Twice a second the runner adds a row per server to `live_samples`, and the page is drawn from that table once a second. Rows stay
-with the run, so any load can be looked at again later. `live_rates` turns the counters into rates.
+Once a second the runner stores what the kernel says, as text, in `live_raw`. Every 30 seconds, or every 2 while somebody has the
+page open, that becomes a row per server in `live_samples`. Rows stay with the run, so any load can be looked at again later.
+`live_rates` turns the counters into rates.
 
 | On the page | Where it comes from |
 |---|---|
@@ -160,12 +163,17 @@ request, because closed connections take their counters with them. It needs `ss`
 stage, busy workers, latency per route, and DuckDB's memory. It needs a quackapi with `quackapi_active_requests()`.
 FastAPI has no counterpart.
 
-What watching costs, on the `json` test with 32 connections, 8 pairs of 2-second loads with the page open and without, on 4 cores:
+What watching costs, as requests per second watched / not watched, in pairs of 2-second loads with 32 connections on 4 cores:
 
-| | Requests per second, watched / not watched | Use it for |
+| | quackapi | FastAPI |
 |---|---|---|
-| Default | quackapi 1.04 ± 0.03, FastAPI 1.02 ± 0.03: nothing measurable | Any run |
-| `LIVE=inside` | quackapi 0.96 ± 0.02: about 4% slower | Finding causes, not for numbers you publish |
+| `json` on DuckDB, page open, 8 pairs (mean) | 1.04 ± 0.03 | 1.02 ± 0.03 |
+| `point lookup` on Postgres, page closed, 28 pairs (median) | 0.98 | 0.98 |
+| `json` on DuckDB, `LIVE=inside`, page open, 8 pairs (mean) | 0.96 ± 0.02 | not asked |
+
+Both `json` rows were measured before sampling became about three times cheaper. The Postgres row is within the noise of a busy
+machine (one mean was 1.11 ± 0.10, the other 0.97 ± 0.03). Postgres shares the runner's core, and an open page costs that core
+about 5% of its time, so close the page during Postgres runs that you publish.
 
 The runner needs a core of its own (`RUNNER_CPUS`), or watching takes time from the servers or the load generator.
 
@@ -181,8 +189,8 @@ otherwise build it like `quack_flamegraph` above, with nothing to change in `Car
 how each build changed it. A test opens to its latency, errors, every repeat and where the CPU time went. It needs
 [`quickjs`](https://github.com/Query-farm/quickjs), which draws the charts, beside tera.
 
-In the runner, load it after `log.sql` and `profile_log.sql`, then `FROM quackapi_serve(8200)`. The page is at `/`, and
-`/?run=<RUN_ID>` shows an older run. Every request reads the tables again, so a new run needs nothing more.
+The usual command serves it at `/`, and `/?run=<RUN_ID>` shows an older run. Every request reads the tables again, so a new run
+needs nothing more.
 
 Only one process can open `rig.duckdb`. To serve the page without the runner, read the Parquet copies:
 

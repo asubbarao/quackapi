@@ -3,7 +3,7 @@
 <h1>Run {{ run_id }}</h1>
 <p><span id="state">Sampled at {{ sampled }} UTC.</span> <span class="quiet">{{ calls_done }} calls finished.</span>{% for r in running %} Now: {{ r.test }}, {{ r.backend }}, {{ r.connections }} connections, {{ r.server }}, repeat {{ r.repeat_no }}.{% endfor %}</p>
 <div class="scroll"><table>
-<tr><th>Server</th><th>State</th><th>Requests/s</th><th>Mean latency, ms</th><th>Connections</th><th>Waiting</th><th>CPU cores</th><th>Memory, MB</th><th>Threads running</th></tr>
+<tr><th>Server</th><th>State</th><th>Requests/s</th><th>Mean latency, ms</th><th>Connections</th><th>Waiting</th><th>CPU cores</th><th>Memory, MB</th><th>Threads</th></tr>
 {% for s in servers %}<tr><td><span class="dot" style="background: {{ s.color }}"></span>{{ s.server }}, {{ s.backend }}</td><td>{{ s.state }}</td><td>{{ s.rps }}</td><td>{{ s.mean_ms }}</td><td>{{ s.connections }}</td><td>{{ s.waiting }}</td><td>{{ s.cores }}</td><td>{{ s.memory }}</td><td>{{ s.threads }}</td></tr>
 {% endfor %}</table></div>
 <p class="quiet small">Read from the kernel, the same way for every server. Waiting: connections whose request the server has not read yet.</p>

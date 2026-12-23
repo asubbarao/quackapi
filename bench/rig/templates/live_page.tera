@@ -1,4 +1,4 @@
-{# The live page: an empty body that the server fills once a second. No row. #}
+{# The live page: an empty body that the server fills every 2 seconds. No row. #}
 <style>
 .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px }
 .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 24px 32px }

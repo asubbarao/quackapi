@@ -1,10 +1,14 @@
--- The live view's tables: what each server is doing during a run, twice a second. Kept with the run, like `calls`.
+-- The live view's tables: what each server is doing during a run, once a second. Kept with the run, like `calls`.
 -- live_samples is read from outside, from the kernel, the same way for every server and at no cost to it.
 CREATE TABLE IF NOT EXISTS live_samples (
     run_id VARCHAR, backend VARCHAR, server VARCHAR, sampled_at TIMESTAMPTZ,
     connections INTEGER, waiting INTEGER,                  -- open connections, and those with a request the server has not read yet
     segments_in BIGINT, bytes_out BIGINT,                  -- counters of the open connections; a request of the rig is one segment
-    cpu_ticks BIGINT, memory_bytes BIGINT, threads INTEGER, running_threads INTEGER);
+    cpu_ticks BIGINT, memory_bytes BIGINT, threads INTEGER,
+    PRIMARY KEY (run_id, backend, server, sampled_at));
+-- What the kernel said, as text, until it is turned into rows of live_samples.
+CREATE SEQUENCE IF NOT EXISTS live_readings;
+CREATE TABLE IF NOT EXISTS live_raw (reading BIGINT DEFAULT nextval('live_readings'), read_at TIMESTAMPTZ DEFAULT current_timestamp, content VARCHAR);
 -- live_inside is what a Quackapi says about itself, asked over HTTP. Only with LIVE=inside, because answering costs it some CPU.
 CREATE TABLE IF NOT EXISTS live_inside (
     run_id VARCHAR, backend VARCHAR, server VARCHAR, sampled_at TIMESTAMPTZ, status INTEGER, error VARCHAR, answer VARCHAR);
@@ -19,7 +23,7 @@ WITH paired AS (
 SELECT run_id, backend, server, sampled_at, connections, waiting, CASE WHEN segments >= 0 THEN segments / seconds END AS rps,
        CASE WHEN bytes >= 0 THEN bytes / 1e6 / seconds END AS mb_per_s, ticks / 100 / seconds AS cores_used, cores_used > 0.1 AS under_load,
        CASE WHEN under_load THEN connections * 1000 / nullif(rps, 0) END AS mean_ms,     -- every connection always has one request open
-       memory_bytes / 1e6 AS memory_mb, threads, running_threads
+       memory_bytes / 1e6 AS memory_mb, threads
 FROM paired;
 
 -- What a Quackapi said last, as columns.

@@ -21,7 +21,7 @@ that helps with metrics, tracing, query introspection, system statistics, load g
 | `otlp` | read, out | A telemetry receiver that commits about every 5 seconds. The rig already has its rows in tables |
 | `lttb` | does not compile on 2.0.0 | Thins long series for charts. Two minutes of samples need no thinning |
 | `anofox_visualization` | read, out | SVG charts too, under the BSL licence |
-| `cronjob` | read, out | Schedules by the second at best. An interval stream samples twice a second |
+| `cronjob` | read, out | Schedules by the second at best. An interval stream does the same without another extension |
 | `cpt` | read, a candidate | Finds the point where a series shifts, for long runs |
 | `http_stats`, `observefs` | read, out | Watch DuckDB's own outgoing HTTP and file reads |
 | `dash`, `duckdbi`, `sqlnb` | read, out | Interactive tools for a person at the keyboard, not pages the runner can serve by itself |
