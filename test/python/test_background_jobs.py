@@ -120,13 +120,6 @@ CREATE AUTH api AS API_KEY;
 FROM quackapi_add_api_key('api', 'ann-key', 'ann');
 FROM quackapi_add_api_key('api', 'ann-second-key', 'ann');
 FROM quackapi_add_api_key('api', 'bob-key', 'bob');
-CREATE TABLE batches (id INTEGER, rows BIGINT);
-CREATE ROUTE batch POST '/batch' ASYNC PARAM id INTEGER AS $$
-  LET made AS INSERT INTO batches SELECT $id, count(*) FROM range($rows::BIGINT) RETURNING *;
-  UPDATE batches SET rows = rows + 1 WHERE id = $id;
-  SELECT made.rows AS before, batches.rows AS after FROM made JOIN batches USING (id);
-$$;
-CREATE ROUTE measure POST '/measure' ASYNC PARAM file UPLOAD AS SELECT octet_length($file) AS bytes, $file_filename AS name;
 CREATE AUTH other AS API_KEY;
 FROM quackapi_add_api_key('other', 'ann-key', 'ann');
 """
@@ -308,6 +301,13 @@ CREATE ROUTE typed POST '/typed' ASYNC
   AS SELECT typeof($body) AS t, $body.items[1].id AS id, $body.items[1].due::VARCHAR AS due, $body.price::VARCHAR AS price,
             $body.blank AS blank;
 CREATE ROUTE raw POST '/raw' ASYNC BODY BLOB AS SELECT hex($body) AS h;
+CREATE TABLE batches (id INTEGER, rows BIGINT);
+CREATE ROUTE batch POST '/batch' ASYNC PARAM id INTEGER AS $$
+  LET made AS INSERT INTO batches SELECT $id, count(*) FROM range($rows::BIGINT) RETURNING *;
+  UPDATE batches SET rows = rows + 1 WHERE id = $id;
+  SELECT made.rows AS before, batches.rows AS after FROM made JOIN batches USING (id);
+$$;
+CREATE ROUTE measure POST '/measure' ASYNC PARAM file UPLOAD AS SELECT octet_length($file.content) AS bytes, $file.filename AS name;
 CREATE ROUTE fails POST '/fails/:code' ASYNC AS SELECT quackapi_error($code::INTEGER, 'try later') AS e;
 CREATE ROUTE slow_limited POST '/slow/limited' ASYNC (timeout = '1s') AS SELECT {SLOW.format(n=1000000)} AS n;
 CREATE ROUTE slow_unlimited POST '/slow/unlimited' ASYNC (timeout = '1h') AS SELECT {SLOW.format(n=1000000)} AS n;

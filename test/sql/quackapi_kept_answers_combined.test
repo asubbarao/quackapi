@@ -195,7 +195,7 @@ statement ok
 SELECT status FROM quackapi_request('GET', getvariable('address'), headers := getvariable('full_key'));
 
 statement ok
-SELECT status FROM quackapi_request('POST', '/load', getvariable('two'), headers := getvariable('upload'));
+SELECT status FROM quackapi_request('POST', '/sell', '{"id":1,"customer":"ann","item":"tea"}', headers := MAP {'Idempotency-Key': 's1'});
 
 statement ok
 FROM quackapi_record_stop();
@@ -208,8 +208,8 @@ SELECT count(*) FROM quackapi_jobs;
 query III
 SELECT route, outcome, detail FROM quackapi_replay(writes := true) ORDER BY route;
 ----
-load	skipped	IDEMPOTENT: it would answer from, or add to, the answers kept for clients
 report	skipped	ASYNC: it would queue the job again
+sell	skipped	IDEMPOTENT: it would answer from, or add to, the answers kept for clients
 
 query I
 SELECT count(*) FROM quackapi_jobs;
