@@ -1110,11 +1110,6 @@ void ValidateKeptAnswers(const QuackapiRoute &route) {
 			}
 		}
 	}
-	if (!route.mcp_description.empty() && (!route.async_queue.empty() || route.idempotency_required)) {
-		throw InvalidInputException("MCP TOOL cannot be combined with %s: an assistant can only call the tool, not %s",
-		                            route.async_queue.empty() ? "IDEMPOTENT (required = true)" : "ASYNC",
-		                            route.async_queue.empty() ? "send a header" : "ask for the job's result");
-	}
 	if (route.idempotency_header.empty()) {
 		return;
 	}

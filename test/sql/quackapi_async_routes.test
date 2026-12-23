@@ -43,12 +43,12 @@ ASYNC cannot be used on a route that runs the request's SQL
 statement error
 CREATE ROUTE bad POST '/bad' ASYNC MCP TOOL 'A report' AS SELECT 1;
 ----
-MCP TOOL cannot be combined with ASYNC
+cannot be an MCP TOOL: ASYNC answers with a job
 
 statement error
 CREATE ROUTE bad POST '/bad' REQUIRE keys IDEMPOTENT (required = true) MCP TOOL 'Add' AS SELECT 1;
 ----
-MCP TOOL cannot be combined with IDEMPOTENT (required = true)
+cannot be an MCP TOOL: IDEMPOTENT (required = true) needs a header
 
 statement error
 CREATE ROUTE bad GET '/bad' REQUIRE keys IDEMPOTENT AS SELECT 1;
