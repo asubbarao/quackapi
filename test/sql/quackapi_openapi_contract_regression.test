@@ -18,3 +18,53 @@ query III
 SELECT json_extract(decode(body), '$.paths."/openapi-contract".get.parameters[0].schema.minimum'), json_extract(decode(body), '$.paths."/openapi-contract".get.parameters[0].schema.maximum'), json_extract(decode(body), '$.paths."/openapi-contract".get.parameters[0].schema.default') FROM quackapi_request('GET', '/openapi.json');
 ----
 1	100	10
+
+# A default of any type leaves the document valid JSON.
+statement ok
+CREATE TYPE openapi_mood AS ENUM ('ok', 'it''s "fine"');
+
+statement ok
+CREATE ROUTE openapi_enum GET '/openapi-enum' PARAM mood DEFAULT 'it''s "fine"' AS SELECT $mood::openapi_mood AS mood;
+
+query II
+SELECT status, json_extract_string(decode(body), '$[0].mood') FROM quackapi_request('GET', '/openapi-enum');
+----
+200	it's "fine"
+
+query II
+SELECT json_valid(decode(body)), json_extract_string(decode(body), '$.paths."/openapi-enum".get.parameters[0].schema.default') FROM quackapi_request('GET', '/openapi.json');
+----
+true	it's "fine"
+
+statement ok
+CREATE ROUTE openapi_defaults GET '/openapi-defaults'
+PARAM d DEFAULT '2026-01-02'
+PARAM ts DEFAULT '2026-01-02 03:04:05'
+PARAM u DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+PARAM iv DEFAULT '1 day'
+PARAM words DEFAULT '[a, b]'
+PARAM nums DEFAULT '[1, 2]'
+PARAM flag DEFAULT 'true'
+PARAM price DEFAULT '1.50'
+PARAM ratio DEFAULT 'nan'
+AS SELECT $d::DATE AS d, $ts::TIMESTAMP AS ts, $u::UUID AS u, $iv::INTERVAL AS iv, $words::VARCHAR[] AS words, $nums::INTEGER[] AS nums, $flag::BOOLEAN AS flag, $price::DECIMAL(5, 2) AS price, $ratio::DOUBLE AS ratio;
+
+query I
+SELECT json_valid(decode(body)) FROM quackapi_request('GET', '/openapi.json');
+----
+true
+
+query II
+SELECT p ->> 'name' AS name, p -> 'schema' -> 'default' AS default_json
+FROM (SELECT unnest(json_extract(decode(body), '$.paths."/openapi-defaults".get.parameters[*]')) AS p FROM quackapi_request('GET', '/openapi.json'))
+ORDER BY name;
+----
+d	"2026-01-02"
+flag	true
+iv	"1 day"
+nums	[1,2]
+price	1.5
+ratio	NULL
+ts	"2026-01-02 03:04:05"
+u	"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+words	["a","b"]

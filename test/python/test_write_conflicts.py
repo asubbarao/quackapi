@@ -1,0 +1,141 @@
+"""Requests that write the same row at the same time all take effect, or answer 409.
+
+Usage: python test/python/test_write_conflicts.py DUCKDB_BINARY QUACKAPI_EXTENSION
+"""
+
+import json
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROUTES = """
+CREATE TABLE counter (id INTEGER PRIMARY KEY, n INTEGER);
+CREATE TABLE calls (n INTEGER);
+INSERT INTO counter VALUES (1, 0);
+CREATE ROUTE increment POST '/increment/:id' AS UPDATE counter SET n = n + 1 WHERE id = $id::INTEGER RETURNING n;
+CREATE ROUTE upsert POST '/upsert/:id' AS
+INSERT INTO counter VALUES ($id::INTEGER, 1) ON CONFLICT (id) DO UPDATE SET n = counter.n + 1 RETURNING n;
+CREATE ROUTE plain_insert POST '/insert/:id' AS INSERT INTO counter VALUES ($id::INTEGER, 1) RETURNING n;
+CREATE ROUTE calls_out POST '/calls-out' AS
+UPDATE counter SET n = n + quackapi_selfdispatch('INSERT INTO calls VALUES (1)').status * 0 WHERE id = 1 RETURNING n;
+"""
+
+
+class Shell:
+    """A DuckDB shell that serves the routes and can hold a transaction of its own open."""
+
+    def __init__(self, binary, setup):
+        self.process = subprocess.Popen(
+            [binary, "-unsigned", "-csv", "-noheader"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        self.run(setup)
+
+    def run(self, sql):
+        """Run the statements and return the lines they printed."""
+        self.process.stdin.write(sql + "\n.print --done--\n")
+        self.process.stdin.flush()
+        lines = []
+        while True:
+            line = self.process.stdout.readline()
+            if not line:
+                raise RuntimeError("The DuckDB shell ended early")
+            if line.strip() == "--done--":
+                return lines
+            lines.append(line.strip())
+
+    def close(self):
+        self.process.stdin.close()
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+
+def post(port, path):
+    # No proxy: the server is on this machine.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=b"", method="POST")
+    try:
+        with opener.open(request, timeout=30) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+def check(binary, extension, handler_cache):
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    shell = Shell(
+        binary,
+        f"LOAD '{extension}';{ROUTES}"
+        f"FROM quackapi_serve({port}, access_log := false, http_client := 'httplib', handler_cache := {handler_cache});"
+        f"FROM quackapi_wait({port}, 10000);",
+    )
+    try:
+        with ThreadPoolExecutor(16) as pool:
+            for path, row in (("/increment/1", 1), ("/upsert/2", 2)):
+                answers = list(pool.map(lambda _: post(port, path), range(400)))
+                assert {status for status, _ in answers} == {200}, [a for a in answers if a[0] != 200][:3]
+                # Each request saw its own increment, so none was lost or applied twice.
+                assert sorted(body[0]["n"] for _, body in answers) == list(range(1, 401))
+                assert shell.run(f"SELECT n FROM counter WHERE id = {row};") == ["400"]
+
+            # The first upserts of a key race to insert it.
+            for key in range(100, 130):
+                answers = list(pool.map(lambda _: post(port, f"/upsert/{key}"), range(16)))
+                assert {status for status, _ in answers} == {200}, [a for a in answers if a[0] != 200][:3]
+
+            # A plain duplicate is still the handler's own error.
+            assert post(port, "/insert/1")[0] == 500
+
+            # RETURNING on the held update makes DuckDB rewrite the row, as the routes' own updates do. DuckDB does not
+            # see a conflict between a rewrite and an in-place update of a table with a primary key.
+            # A request waits for a transaction that holds its row, and then applies to what that one wrote.
+            shell.run("BEGIN; UPDATE counter SET n = 1000 WHERE id = 1 RETURNING n;")
+            waiting = pool.submit(post, port, "/increment/1")
+            time.sleep(0.5)
+            assert not waiting.done(), waiting.result()
+            shell.run("COMMIT;")
+            assert waiting.result() == (200, [{"n": 1001}])
+
+            # It does not wait forever.
+            shell.run("BEGIN; UPDATE counter SET n = 0 WHERE id = 1 RETURNING n;")
+            started = time.monotonic()
+            status, body = post(port, "/increment/1")
+            assert status == 409 and "onflict" in body["detail"], (status, body)
+            assert 4 < time.monotonic() - started < 15
+
+            # A handler that calls out is not run a second time: the rollback cannot undo the call.
+            status, body = post(port, "/calls-out")
+            assert status == 409 and "onflict" in body["detail"], (status, body)
+            shell.run("ROLLBACK;")
+            assert shell.run("SELECT sum(n) FROM calls;") == ["1"]
+            assert post(port, "/calls-out") == (200, [{"n": 1001}])
+        print(
+            f"Write conflicts, handler_cache {handler_cache}: concurrent updates and upserts all applied; a held row and a calling handler gave 409"
+        )
+    finally:
+        shell.close()
+
+
+def main():
+    binary, extension = sys.argv[1:]
+    extension = str(Path(extension).resolve()).replace("'", "''")
+    # The handler cache runs a repeat request's statement on a path of its own.
+    for handler_cache in ("true", "false"):
+        check(binary, extension, handler_cache)
+
+
+if __name__ == "__main__":
+    main()

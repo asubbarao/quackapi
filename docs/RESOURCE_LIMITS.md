@@ -66,6 +66,15 @@ retains the original HTTP status and bytes, records `error`, and leaves typed
 fields NULL. The enclosing request's deadline and response cap take precedence
 over session defaults.
 
+DuckDB does not wait for a row that another transaction is writing; it fails the
+later statement. A route handler that fails this way is run again until it
+succeeds, for up to 5 seconds within the request's time budget, and answers
+**409** if the row is still held. A handler whose work a rollback cannot undo
+runs once and answers 409 at once: one that calls `quackapi_post`,
+`quackapi_selfdispatch`, another volatile function, or a table function other
+than `range`. SQL sent to an exec route or to `quackapi_selfdispatch` is never
+run again.
+
 PostgreSQL access uses DuckDB's `postgres` extension and its connection and
 query controls. The former quackapi-specific `pg_dsn` execution path is removed.
 
