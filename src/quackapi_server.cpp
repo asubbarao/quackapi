@@ -2058,6 +2058,11 @@ void SetInternalError(quackapi_httplib::Response &res, const string &server_side
 	SetJson(res, 500, "{\"detail\":\"" + QuackapiJsonEscape(server_side_detail) + "\"}");
 }
 
+void SetWriteConflict(quackapi_httplib::Response &res, const string &error) {
+	fprintf(stderr, "quackapi: write conflict → 409: %s\n", error.c_str());
+	SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(error) + "\"}");
+}
+
 //! Collect request headers into a case-insensitive map (first value wins).
 case_insensitive_map_t<string> CollectHeaders(const quackapi_httplib::Request &req) {
 	case_insensitive_map_t<string> headers;
@@ -5137,7 +5142,12 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prepare_started).count();
 		if (prepared) {
 			if (prepared->HasError()) {
-				SetInternalError(res, prepared->GetError());
+				// Preparing reads the schema of an attached SQLite file, which another transaction can hold.
+				if (QuackapiIsWriteConflict(prepared->GetErrorObject())) {
+					SetWriteConflict(res, prepared->GetError());
+				} else {
+					SetInternalError(res, prepared->GetError());
+				}
 				finish();
 				return;
 			}
@@ -5570,7 +5580,8 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			}
 			sql_execute_ms =
 			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started).count();
-			if (result->HasError() && !deadline.Expired() && !deadline.Disconnected()) {
+			if (result->HasError() && !QuackapiIsWriteConflict(result->GetErrorObject()) && !deadline.Expired() &&
+			    !deadline.Disconnected()) {
 				// Planning and execution now fail in one place. A handler that cannot be
 				// planned without values either is broken, whatever the client sent.
 				auto recheck = con.Prepare(handler_sql);
@@ -5601,9 +5612,8 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			                 StringUtil::Contains(err_lower, "limit cannot be negative") ||
 			                 StringUtil::Contains(err_lower, "offset cannot be negative");
 
-			if (QuackapiIsWriteConflict(*result)) {
-				fprintf(stderr, "quackapi: write conflict → 409: %s\n", err.c_str());
-				SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(err) + "\"}");
+			if (QuackapiIsWriteConflict(result->GetErrorObject())) {
+				SetWriteConflict(res, err);
 			} else if (limit_neg) {
 				// FastAPI returns [] for limit=-1 without ge constraint; never 500.
 				fprintf(stderr, "quackapi: client limit/offset negative → []: %s\n", err.c_str());

@@ -72,10 +72,14 @@ def post(port, path):
         return error.code, json.loads(error.read())
 
 
-def check(binary, extension, handler_cache):
+def free_port():
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
+        return reservation.getsockname()[1]
+
+
+def check(binary, extension, handler_cache):
+    port = free_port()
     shell = Shell(
         binary,
         f"LOAD '{extension}';{ROUTES}"
