@@ -35,6 +35,12 @@ statement ok
 CREATE ROUTE rows GET '/rows' FORMAT csv WITH (stream := true) AS SELECT 1 AS n;
 
 statement ok
+CREATE ROUTE sizes POST '/sizes' BODY ARROW (id INTEGER, size size) AS SELECT * FROM quackapi_body();
+
+statement ok
+CREATE ROUTE any_rows POST '/any-rows' BODY ARROW AS SELECT * FROM quackapi_body();
+
+statement ok
 CREATE AUTH provider AS JWT (JWKS 'https://login.example/keys', ALGORITHM RS256, ISSUER 'https://login.example',
   AUDIENCE 'api', LEEWAY 5);
 
@@ -71,7 +77,8 @@ CREATE TABLE before_restart AS SELECT position, kind, name, definition FROM _qua
 restart
 
 query II
-SELECT kind, name FROM quackapi_restore() WHERE problem LIKE '%secret is not saved%' ORDER BY ALL;
+SELECT kind, name FROM quackapi_restore()
+WHERE problem LIKE '%secret is not saved%' OR (problem IS NOT NULL AND name IN ('sizes', 'any_rows')) ORDER BY ALL;
 ----
 auth	session
 login	site

@@ -61,8 +61,8 @@ QuackapiCatalogStamp QuackapiHandlerCache::Stamp(Connection &con) {
 	return stamp;
 }
 
-shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(Connection &con, const string &sql) {
-	const auto key = CacheKey(con, sql);
+shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(Connection &con, const string &handler) {
+	const auto key = CacheKey(con, handler);
 	std::lock_guard<std::mutex> guard(mutex);
 	auto entry = entries.find(key);
 	if (entry == entries.end() || std::chrono::steady_clock::now() >= entry->second->expires) {
@@ -95,8 +95,8 @@ static CatalogTracking Tracking(Connection &con, const StatementProperties &prop
 	return unversioned.empty() ? CatalogTracking::VERSIONED : CatalogTracking::TIMED;
 }
 
-const char *QuackapiHandlerCache::Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
-                                        const PreparedStatement &prepared) {
+const char *QuackapiHandlerCache::Store(Connection &con, const string &handler, const string &sql,
+                                        const QuackapiCatalogStamp &stamp, const PreparedStatement &prepared) {
 	if (!stamp.valid) {
 		return "the default database does not say when its tables change";
 	}
@@ -130,7 +130,7 @@ const char *QuackapiHandlerCache::Store(Connection &con, const string &sql, cons
 	signature->postgres_call = QuackapiPostgresCall::TryCreate(con, *signature->statement);
 	signature->direct = !QuackapiDirectSelect::Obstacle(*signature->statement);
 
-	const auto key = CacheKey(con, sql);
+	const auto key = CacheKey(con, handler);
 	std::lock_guard<std::mutex> guard(mutex);
 	if (entries.size() >= MAX_ENTRIES && entries.find(key) == entries.end()) {
 		entries.clear();

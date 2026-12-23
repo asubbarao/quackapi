@@ -31,6 +31,8 @@ struct QuackapiHandler {
 	vector<QuackapiParamSpec> params;
 	string body_type;
 	bool body_blob = false;
+	bool body_arrow = false;
+	string body_columns;
 };
 
 //! Every registered handler, in the order of the listing functions.

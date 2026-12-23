@@ -26,8 +26,8 @@
 #include "duckdb/storage/object_cache.hpp"
 #include "yyjson.hpp"
 
-#include "quackapi_arrow.hpp"
 #include "quackapi_api_keys.hpp"
+#include "quackapi_arrow.hpp"
 #include "quackapi_auth.hpp"
 #include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
@@ -1220,7 +1220,8 @@ string AuthProblem(DatabaseInstance &db, const string &scheme) {
 	return "auth scheme \"" + scheme + "\" does not exist, so every request is refused";
 }
 
-string HandlerProblem(Connection &con, const string &sql, const string &require_auth = string()) {
+string HandlerProblem(Connection &con, const string &sql, const string &require_auth = string(),
+                      const string &body_columns = string()) {
 	if (QuackapiAuthHasTenants(*con.context->db, require_auth)) {
 		Connection tenant(*con.context->db);
 		try {
@@ -1228,11 +1229,15 @@ string HandlerProblem(Connection &con, const string &sql, const string &require_
 		} catch (std::exception &ex) {
 			return ErrorData(ex).RawMessage();
 		}
-		return HandlerProblem(tenant, sql);
+		return HandlerProblem(tenant, sql, string(), body_columns);
 	}
 	string exec_param;
 	if (QuackapiExecRouteParam(sql, exec_param)) {
 		return string();
+	}
+	unique_ptr<QuackapiPlannedBody> body;
+	if (!body_columns.empty()) {
+		body = make_uniq<QuackapiPlannedBody>(*con.context, body_columns);
 	}
 	auto prepared = con.Prepare(sql);
 	return prepared->HasError() ? prepared->GetError() : string();
@@ -1259,10 +1264,10 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route
 		auto load = con.Query("LOAD json_schema");
 		problem = load->HasError() ? "BODY SCHEMA needs the json_schema extension: " + load->GetError() : string();
 	}
-	if (route.body_arrow) {
-		QuackapiSetRequestBody(con, route, nullptr);
+	if (route.body_arrow && route.body_columns.empty()) {
+		return problem; // its columns are the client's
 	}
-	return problem.empty() ? HandlerProblem(con, route.handler_sql, route.require_auth) : problem;
+	return problem.empty() ? HandlerProblem(con, route.handler_sql, route.require_auth, route.body_columns) : problem;
 }
 string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &login) {
 	if (!login.secret_missing) {

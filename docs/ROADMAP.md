@@ -107,7 +107,8 @@ has an owner and is being built on PR 101, which combines everything above; add 
 
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
-| A1 | Arrow both ways, and a request body as a table. In progress. | Arrow answers exist (`FORMAT ARROW`, `Accept`). Missing: Arrow sent in pieces for large results, and Arrow, Parquet, CSV and NDJSON request bodies read as a table, so `INSERT INTO t SELECT * FROM body` loads an upload in one statement. FastAPI needs pandas for that. | M | F7's streaming |
+| A1 | Arrow both ways: streamed answers, and `BODY ARROW` with `quackapi_body()` | `INSERT INTO t SELECT * FROM quackapi_body()` loads an upload in one statement. Done, PR 109. | M | F7's streaming |
+| A2 | Parquet, CSV and NDJSON request bodies through `quackapi_body()` | The same for people who have files. DuckDB's readers want a file, so the body needs an in-memory one that only its own request can open. | M | A1 |
 | G1 | GraphQL over tables and routes. Done. | Related rows, filters, paging, totals, groups, writes and introspection, read by one SQL statement per query. [Guide](guide/graphql.md). What was left out is [below](#left-out-of-graphql). | L | none |
 | N1 | Handlers with several statements in one transaction. In progress. | A handler is one statement, and DuckDB has no data-modifying CTEs, so "insert an order and its lines" cannot be one route. In FastAPI that is ordinary code. Check first what an exec route already does with several statements. | M | R1 |
 | N2 | API key lifecycle and usage. Done, PR 111. | Keys can only be added. Add expiry, scopes, revoke, rotate and a listing; quotas per key per day or month; and a usage table per key and route. FastAPI needs three add-ons for this. Here usage is a table anyone can query. | M | none |

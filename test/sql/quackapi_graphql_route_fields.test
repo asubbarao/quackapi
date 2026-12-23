@@ -46,6 +46,14 @@ CREATE GRAPHQL FOR ROUTE bytes;
 ----
 answers with bytes
 
+statement ok
+CREATE ROUTE load_arrow POST '/load-arrow' BODY ARROW AS SELECT count(*) AS rows FROM quackapi_body();
+
+statement error
+CREATE GRAPHQL FOR ROUTE load_arrow;
+----
+BODY ARROW takes Arrow data
+
 query I
 CREATE GRAPHQL FOR ROUTE report, one, mine, hello, raise;
 ----

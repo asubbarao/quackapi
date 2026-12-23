@@ -124,10 +124,10 @@ curl -X POST http://127.0.0.1:8000/echo-body \
 the quick way to insert many rows, because nothing is turned into text and back.
 
 ```sql
-CREATE TABLE readings (sensor INTEGER, at TIMESTAMP, value DOUBLE);
+CREATE TABLE readings (sensor INTEGER, measured_at TIMESTAMP, value DOUBLE);
 
 CREATE ROUTE add_readings POST '/readings' STATUS 201
-  BODY ARROW (sensor INTEGER, at TIMESTAMP, value DOUBLE)
+  BODY ARROW (sensor INTEGER, measured_at TIMESTAMP, value DOUBLE)
   WITH (max_request_bytes := 104857600) AS
 INSERT INTO readings SELECT * FROM quackapi_body();
 ```

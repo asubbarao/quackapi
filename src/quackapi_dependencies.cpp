@@ -27,6 +27,7 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/planner.hpp"
 
+#include "quackapi_arrow.hpp"
 #include "quackapi_auth.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_middleware.hpp"
@@ -192,6 +193,7 @@ bool ChangesSomething(const string &function) {
 //! registered, or use queues and logins.
 bool IsHarmlessOfOurs(const string &function) {
 	for (auto name : {"quackapi_error",
+	                  "quackapi_body",
 	                  "quackapi_hash_password",
 	                  "quackapi_verify_password",
 	                  "quackapi_verify_auth",
@@ -429,9 +431,16 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 	if (handler.has_tenants && handler.tenant_database.empty()) {
 		return Unknown("works in the database of a tenant, and none is attached");
 	}
+	if (handler.body_arrow && handler.body_columns.empty()) {
+		return Unknown("reads the columns that each request sends: declare them with BODY ARROW (<name> <type>, ...)");
+	}
 	bool typed_parameters = false;
 	try {
 		FreshSearchPath search_path(context, handler.tenant_database);
+		unique_ptr<QuackapiPlannedBody> body;
+		if (handler.body_arrow) {
+			body = make_uniq<QuackapiPlannedBody>(context, handler.body_columns);
+		}
 		auto parser = Parser::GetBuiltinParser();
 		try {
 			parser.ParseQuery(sql);
@@ -484,6 +493,8 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 		handler.params = route.params;
 		handler.body_type = route.body_type;
 		handler.body_blob = route.body_blob;
+		handler.body_arrow = route.body_arrow;
+		handler.body_columns = route.body_columns;
 		handlers.push_back(std::move(handler));
 	}
 	for (auto &stream : state.SnapshotStreams()) {

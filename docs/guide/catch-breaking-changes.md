@@ -45,7 +45,7 @@ ROLLBACK;
 | `ok` | DuckDB can plan it, and it takes and answers the same columns as before the transaction |
 | `changed` | It works, but a column or parameter has another name or type, or is new or gone |
 | `broken` | Every request to it would fail. `detail` says why |
-| `unknown` | It depends on the request, for example a route that runs the SQL it is sent |
+| `unknown` | It depends on the request, for example a route that runs the SQL it is sent, or `BODY ARROW` without declared columns |
 
 Outside a transaction there is no "before", so only `ok`, `broken` and `unknown` appear. The check covers event streams, WebSockets, middleware and GraphQL tables too. It applies row policies the way a request does.
 

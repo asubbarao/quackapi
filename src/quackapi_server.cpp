@@ -1140,7 +1140,7 @@ bool TransformVariantTypedBody(Connection &con, const string &body_type, const s
 	} catch (std::exception &ex) {
 		auto convert = [&](const string &json, const LogicalType &part_type) {
 			try {
-				Value(json).CastAs(*con.context, LogicalType::JSON()).CastAs(*con.context, part_type, true);
+				QuackapiCastJson(*con.context, Value(json).CastAs(*con.context, LogicalType::JSON()), part_type, true);
 				return string();
 			} catch (std::exception &part_ex) {
 				return ErrorData(part_ex).RawMessage();
@@ -3963,6 +3963,11 @@ static bool ReadArrowBody(Connection &con, const QuackapiRoute &route, const qua
 	return true;
 }
 
+//! What a handler is remembered under when its description depends on declared body columns. Empty when it does not.
+static string ArrowHandlerKey(const QuackapiRoute &route, const string &handler_sql) {
+	return route.body_columns.empty() ? string() : route.body_columns + ")" + handler_sql;
+}
+
 //! True when the handler of a BODY ARROW route cannot be planned because of the columns the client sent, and not
 //! because the handler itself is broken.
 static bool ArrowBodyDoesNotFit(Connection &con, const QuackapiRoute &route, const string &handler_sql) {
@@ -5644,11 +5649,14 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		// (MIN_LENGTH, DEFAULT, HEADER, …) as any other route parameter.
 		// A handler already described under this catalog skips Prepare; its one plan
 		// is made at execute, with the request's values.
-		// What a BODY ARROW handler takes depends on the columns of each body.
-		const bool cacheable = options.handler_cache && !exec_route && !match.route.body_arrow;
+		// Without declared columns, what a BODY ARROW handler takes depends on the columns of each body.
+		const bool cacheable =
+		    options.handler_cache && !exec_route && (!match.route.body_arrow || !match.route.body_columns.empty());
+		const string arrow_key = ArrowHandlerKey(match.route, handler_sql);
+		const string &cache_key = arrow_key.empty() ? handler_sql : arrow_key;
 		shared_ptr<const QuackapiHandlerSignature> signature;
 		if (cacheable) {
-			signature = qa_state.HandlerCache().Find(con, handler_sql);
+			signature = qa_state.HandlerCache().Find(con, cache_key);
 			if (!catalog_stamp.valid) {
 				if (signature && signature->direct) {
 					transaction.Rollback();
@@ -5675,11 +5683,11 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		}
 		if (prepared) {
 			if (prepared->HasError()) {
-				if (ArrowBodyDoesNotFit(con, match.route, handler_sql)) {
-					SetJson(res, 422, ValidationErrorJsonBody(prepared->GetError(), "type_error"));
+				if (QuackapiIsWriteConflict(prepared->GetErrorObject())) {
 					// Preparing reads the schema of an attached SQLite file, which another transaction can hold.
-				} else if (QuackapiIsWriteConflict(prepared->GetErrorObject())) {
 					SetWriteConflict(res, prepared->GetError());
+				} else if (ArrowBodyDoesNotFit(con, match.route, handler_sql)) {
+					SetJson(res, 422, ValidationErrorJsonBody(prepared->GetError(), "type_error"));
 				} else {
 					SetInternalError(res, prepared->GetError());
 				}
@@ -5687,7 +5695,7 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				return true;
 			}
 			if (cacheable) {
-				qa_state.HandlerCache().Store(con, handler_sql, catalog_stamp, *prepared);
+				qa_state.HandlerCache().Store(con, cache_key, handler_sql, catalog_stamp, *prepared);
 			}
 		}
 		const BodyFormat body_format = ResolveBodyFormat(match.route, req);
@@ -6022,9 +6030,9 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				auto json_it = json_body_values.find(param_name);
 				if (json_it != json_body_values.end()) {
 					try {
-						from_json = Value(json_it->second)
-						                .CastAs(*con.context, LogicalType::JSON())
-						                .CastAs(*con.context, expected);
+						from_json = QuackapiCastJson(*con.context,
+						                             Value(json_it->second).CastAs(*con.context, LogicalType::JSON()),
+						                             expected, false);
 					} catch (std::exception &) {
 						// The plain cast below reports it.
 					}
@@ -6438,7 +6446,11 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				// planned without values either is broken, whatever the client sent.
 				auto recheck = con.Prepare(handler_sql);
 				if (recheck->HasError()) {
-					SetInternalError(res, recheck->GetError());
+					if (ArrowBodyDoesNotFit(con, match.route, handler_sql)) {
+						SetJson(res, 422, ValidationErrorJsonBody(recheck->GetError(), "type_error"));
+					} else {
+						SetInternalError(res, recheck->GetError());
+					}
 					finish();
 					return true;
 				}
@@ -7100,10 +7112,17 @@ QuackapiHandlerPath QuackapiDescribeHandler(DatabaseInstance &db, const Quackapi
 	    route.table_api->operation != QuackapiTableOperation::GET) {
 		return {Path::PLANNED, "DuckDB plans it once per request, because it changes data."};
 	}
+	if (route.body_arrow && route.body_columns.empty()) {
+		return {Path::REPLANNED,
+		        "DuckDB plans it twice per request, because its columns are those of the request body."};
+	}
 	string error;
 	try {
 		Connection con(db);
 		QuackapiEnterExampleTenant(con, route.require_auth);
+		if (route.body_arrow) {
+			QuackapiSetRequestBody(con, route, nullptr);
+		}
 		bool denied = false;
 		auto sql = RewriteHandlerWithPolicies(db, route.handler_sql, !route.require_auth.empty(), denied, error,
 		                                      QuackapiGetTenant(*con.context));
@@ -7122,17 +7141,19 @@ QuackapiHandlerPath QuackapiDescribeHandler(DatabaseInstance &db, const Quackapi
 		}
 		auto &cache = QuackapiState::Get(db).HandlerCache();
 		const auto stamp = QuackapiHandlerCache::Stamp(con);
-		auto signature = cache.Find(con, sql);
+		const auto arrow_key = ArrowHandlerKey(route, sql);
+		const auto &key = arrow_key.empty() ? sql : arrow_key;
+		auto signature = cache.Find(con, key);
 		if (!signature || !(signature->stamp == stamp)) {
 			auto prepared = con.Prepare(sql);
 			if (prepared->HasError()) {
 				return {Path::NONE, "Answers 500: " + prepared->GetError()};
 			}
-			auto obstacle = cache.Store(con, sql, stamp, *prepared);
+			auto obstacle = cache.Store(con, key, sql, stamp, *prepared);
 			if (obstacle) {
 				return {Path::REPLANNED, string("DuckDB plans it twice per request, because ") + obstacle + "."};
 			}
-			signature = cache.Find(con, sql);
+			signature = cache.Find(con, key);
 		}
 		if (route.stream) {
 			return {Path::PLANNED, "DuckDB plans it once per request, because it streams its rows."};
