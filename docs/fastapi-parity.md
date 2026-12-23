@@ -51,16 +51,20 @@ Speed is measured separately, in [`bench/`](../bench/README.md).
 
 | Measured | Quackapi | FastAPI |
 |---|---|---|
-| Start to first answer, median of 10 | 4839 ms | 603 ms |
-| Memory when idle | 61 MB | 98 MB |
-| Memory after the first tenth of 5 minutes, 16 clients | 124 MB | 142 MB |
-| Memory in the last tenth | 141 MB | 157 MB |
-| Requests answered in that time | 257,163 | 108,569 |
+| Start to first answer, median of 10 | 431 ms | 555 ms |
+| Memory when idle | 62 MB | 98 MB |
+| Memory after the first tenth of 5 minutes, 16 clients | 126 MB | 143 MB |
+| Memory in the last tenth | 147 MB | 161 MB |
+| Requests answered in that time | 319,313 | 118,419 |
 | Wrong or missing answers | 0 | 0 |
 
 Lines of code: app.sql 64, app.py 183.
 Run 2026-12-23: fastapi 0.168.4, uvicorn 0.58.0, pydantic 2.14.4, duckdb 2.0.1, Python 3.13.18.
 <!-- end -->
+
+The last table comes from one shared 4-core machine, with the load on the same cores and one FastAPI process, as
+`uvicorn app:app` starts it. Read it for steadiness, not for speed. Both servers keep the books that the clients add,
+which is most of the growth in memory.
 
 ## Reasons to choose FastAPI
 
