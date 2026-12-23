@@ -26,6 +26,8 @@ static constexpr int EXPIRY_INTERVAL_MS = 1000;
 
 //! A worker that has been on one request for longer than this is held up, and another thread stands in.
 static constexpr int HELD_UP_MS = 250;
+//! How long a worker that is no longer needed stays, in case the next stream needs it. It takes no requests then.
+static constexpr int REST_MS = 250;
 //! How often to look for workers that are held up.
 static constexpr int STAFF_INTERVAL_MS = 50;
 //! Files that the process needs besides its connections: databases, temporary files, outgoing requests.
@@ -164,6 +166,13 @@ void QuackapiConnectionPool::Staff() {
 		gone.swap(left);
 		if (!stopping.load(std::memory_order_acquire)) {
 			for (auto wanted = Wanted(); staff.size() < wanted;) {
+				if (!resting.empty()) {
+					// A worker that has just stepped aside is still there: it comes back.
+					resting.front().recalled = true;
+					staff.splice(staff.end(), resting, resting.begin());
+					recall.notify_all();
+					continue;
+				}
 				staff.emplace_back();
 				auto &worker = staff.back();
 				try {
@@ -174,6 +183,7 @@ void QuackapiConnectionPool::Staff() {
 				}
 			}
 			extra.store(staff.size() > limits.workers, std::memory_order_release);
+			staffed.store(staff.size(), std::memory_order_release);
 		}
 	}
 	for (auto &worker : gone) {
@@ -192,11 +202,33 @@ bool QuackapiConnectionPool::Leave(Worker &self) {
 	}
 	for (auto entry = staff.begin(); entry != staff.end(); ++entry) {
 		if (&*entry == &self) {
-			left.splice(left.end(), staff, entry);
+			self.recalled = false;
+			resting.splice(resting.end(), staff, entry);
+			staffed.store(staff.size(), std::memory_order_release);
 			break;
 		}
 	}
 	return true;
+}
+
+bool QuackapiConnectionPool::Rest(Worker &self) {
+	std::unique_lock<std::mutex> guard(staff_mutex);
+	recall.wait_for(guard, std::chrono::milliseconds(REST_MS),
+	                [&]() { return self.recalled || stopping.load(std::memory_order_acquire); });
+	if (self.recalled) {
+		return true;
+	}
+	if (stopping.load(std::memory_order_acquire)) {
+		// shutdown() joins the threads that are still in `resting`.
+		return false;
+	}
+	for (auto entry = resting.begin(); entry != resting.end(); ++entry) {
+		if (&*entry == &self) {
+			left.splice(left.end(), resting, entry);
+			break;
+		}
+	}
+	return false;
 }
 
 void QuackapiConnectionPool::CurrentRequestStreams() {
@@ -298,6 +330,12 @@ void QuackapiConnectionPool::Work(Worker &self) {
 			return;
 		}
 		streams.fetch_add(1);
+		if (busy.load(std::memory_order_acquire) < staffed.load(std::memory_order_acquire)) {
+			// Another worker is free to take the next request. The manager starts a thread to stand in at its
+			// next look, if the stream is still open then: most streams send what a query returns and end
+			// sooner, and a thread for each would cost more than it gives.
+			return;
+		}
 		try {
 			Staff();
 		} catch (...) {
@@ -306,11 +344,13 @@ void QuackapiConnectionPool::Work(Worker &self) {
 	};
 	start_stream = &become_stream;
 	ReadyConnection ready[2];
-	while (!stopping.load(std::memory_order_acquire) && !Leave(self)) {
+	while (!stopping.load(std::memory_order_acquire) && (!Leave(self) || Rest(self))) {
 		// One at a time: a second connection would wait behind this one's query.
 		if (Wait(ready, 1, EXPIRY_INTERVAL_MS) > 0) {
 			self.busy_since.store(Now(), std::memory_order_relaxed);
+			busy.fetch_add(1, std::memory_order_acq_rel);
 			Serve(*ready[0].connection, ready[0].client_done);
+			busy.fetch_sub(1, std::memory_order_acq_rel);
 			self.busy_since.store(0, std::memory_order_relaxed);
 			if (self.streaming.exchange(false)) {
 				streams.fetch_sub(1);
@@ -418,6 +458,7 @@ void QuackapiConnectionPool::shutdown() {
 		std::lock_guard<std::mutex> guard(staff_mutex);
 		stopping.store(true, std::memory_order_release);
 	}
+	recall.notify_all();
 #ifdef __linux__
 	if (wake_fd >= 0) {
 		// Stays readable: every sleeping worker wakes.
@@ -436,7 +477,7 @@ void QuackapiConnectionPool::shutdown() {
 		manager.join();
 	}
 	// Nobody starts or leaves any more.
-	for (auto workers : {&staff, &left}) {
+	for (auto workers : {&staff, &left, &resting}) {
 		for (auto &worker : *workers) {
 			worker.thread.join();
 		}
