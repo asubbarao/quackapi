@@ -31,6 +31,7 @@
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/main/settings.hpp"
 
+#include "quackapi_api_keys.hpp"
 #include "quackapi_auth.hpp"
 #include "quackapi_ddl.hpp"
 #include "quackapi_from_x.hpp"
@@ -1205,7 +1206,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// Auth inspection + API key management (secrets/hashes never exposed).
 	loader.RegisterFunction(GetQuackapiAuthsFunction());
-	loader.RegisterFunction(GetQuackapiAddApiKeyFunction());
+	RegisterQuackapiApiKeyFunctions(loader);
 
 	// Row-access + masking policy inspection (claims-keyed, not DB roles).
 	loader.RegisterFunction(GetQuackapiPoliciesFunction());

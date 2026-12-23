@@ -465,25 +465,15 @@ QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_n
 		if (auth_string.empty()) {
 			return Fail401("Not authenticated", "ApiKey");
 		}
-		string hash = QuackapiSha256(auth_string);
-		auto keys = QuackapiState::Get(db).SnapshotApiKeys(auth.name);
-		string subject;
-		bool matched = false;
-		for (auto &entry : keys) {
-			if (QuackapiConstantTimeEquals(hash, entry.key_hash)) {
-				if (!matched) {
-					subject = entry.subject;
-					matched = true;
-				}
-			}
-		}
-		if (!matched) {
+		auto match =
+		    QuackapiState::Get(db).ApiKeys().Find(auth.name, QuackapiSha256(auth_string), Timestamp::GetCurrentTimestamp().value);
+		if (match.status != QuackapiApiKeyMatch::Status::VALID) {
 			return Fail401("Invalid authentication credentials");
 		}
 		QuackapiAuthResult ok;
 		ok.ok = true;
 		ok.status = 200;
-		ok.claims["sub"] = subject;
+		ok.claims["sub"] = match.subject;
 		return ok;
 	}
 
@@ -708,39 +698,6 @@ string AuthStatement::Apply(ClientContext &context) {
 	return StringUtil::Format("Auth %s: %s", auth.name, AuthKindName(auth.kind));
 }
 
-//===--------------------------------------------------------------------===//
-// quackapi_add_api_key(auth_name, raw_key, subject) → subject
-//===--------------------------------------------------------------------===//
-
-struct AddApiKeyBindData : public TableFunctionData {
-	string auth_name;
-	string raw_key;
-	string subject;
-	bool finished = false;
-};
-
-unique_ptr<FunctionData> AddApiKeyBind(ClientContext &, TableFunctionBindInput &input,
-                                       vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto bind_data = make_uniq<AddApiKeyBindData>();
-	bind_data->auth_name = input.inputs[0].GetValue<string>();
-	bind_data->raw_key = input.inputs[1].GetValue<string>();
-	bind_data->subject = input.inputs[2].GetValue<string>();
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("subject");
-	return std::move(bind_data);
-}
-
-void AddApiKeyExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<AddApiKeyBindData>();
-	if (bind_data.finished) {
-		return;
-	}
-	auto subject = QuackapiState::Get(*context.db).AddApiKey(bind_data.auth_name, bind_data.raw_key, bind_data.subject);
-	output.SetValue(0, 0, Value(subject));
-	output.SetChildCardinality(1);
-	bind_data.finished = true;
-}
-
 } // namespace
 
 ParserExtension AuthDdlParserExtension() {
@@ -758,11 +715,6 @@ TableFunction GetQuackapiAuthsFunction() {
 		    return {Value(auth.name), Value(AuthKindName(auth.kind)),
 		            Value(auth.kind == QuackapiAuthKind::JWT_HS256 ? "Authorization" : auth.header)};
 	    });
-}
-
-TableFunction GetQuackapiAddApiKeyFunction() {
-	return TableFunction("quackapi_add_api_key", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                     AddApiKeyExec, AddApiKeyBind);
 }
 
 } // namespace duckdb

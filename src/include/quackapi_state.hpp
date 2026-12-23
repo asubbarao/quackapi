@@ -15,6 +15,7 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
+#include "quackapi_api_keys.hpp"
 #include "quackapi_handler_cache.hpp"
 #include "quackapi_server.hpp"
 
@@ -37,13 +38,6 @@ struct QuackapiAuth {
 	string header = "X-API-Key";
 	//! For JWT_HS256: HMAC secret. Empty for API_KEY.
 	string secret;
-};
-
-//! One stored API key (raw key is never retained — only SHA-256 hash).
-struct QuackapiApiKeyEntry {
-	string auth_name;
-	string key_hash; // 32 raw SHA-256 bytes
-	string subject;
 };
 
 //! Where a route param is bound from (FastAPI Query / Header / Cookie).
@@ -299,11 +293,11 @@ public:
 	bool GetAuth(const string &name, QuackapiAuth &out);
 	vector<QuackapiAuth> SnapshotAuths();
 
-	//! Store a hashed API key for an API_KEY auth. Throws if auth missing / wrong kind.
-	//! Returns the subject on success.
-	string AddApiKey(const string &auth_name, const string &raw_key, const string &subject);
-	//! Snapshot of stored keys for an auth (hashes only — never raw keys).
-	vector<QuackapiApiKeyEntry> SnapshotApiKeys(const string &auth_name);
+	//! Store an issued key. Throws if its scheme is missing or not API_KEY. Fills in what the caller left out.
+	void AddApiKey(QuackapiApiKeyEntry &entry);
+	QuackapiApiKeys &ApiKeys() {
+		return api_keys;
+	}
 
 	//! CREATE [OR REPLACE] QUEUE. Throws on duplicate name unless or_replace.
 	void AddQueue(const QuackapiQueue &queue, bool or_replace);
@@ -416,7 +410,7 @@ private:
 
 	std::mutex auths_mutex;
 	vector<QuackapiAuth> auths;
-	vector<QuackapiApiKeyEntry> api_keys;
+	QuackapiApiKeys api_keys;
 
 	std::mutex queues_mutex;
 	vector<QuackapiQueue> queues;

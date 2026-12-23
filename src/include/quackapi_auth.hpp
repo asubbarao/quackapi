@@ -78,7 +78,6 @@ ParserExtension AuthDdlParserExtension();
 //===--------------------------------------------------------------------===//
 
 TableFunction GetQuackapiAuthsFunction();
-TableFunction GetQuackapiAddApiKeyFunction();
 
 //! Register the SQL auth verifier used by REST route authentication.
 void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader);
