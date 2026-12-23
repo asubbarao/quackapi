@@ -2,8 +2,6 @@
 name: Architecture benchmark
 on:
   workflow_dispatch:
-  push:
-    branches: [claude/project-thread-vr2u1x]
 permissions:
   contents: read
 jobs:
@@ -13,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        only: [compose]
+        only: [compose, throughput, isolation crash, writes memory, idle_connections deploy shell]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -28,7 +26,7 @@ jobs:
           python3 bench/architecture/run.py --duckdb "$RUNNER_TEMP/v/bin/duckdb" --python "$RUNNER_TEMP/v/bin/python" \
             --quackapi quackapi --quack quack --shellfs shellfs --out results.jsonl --only ${{ matrix.only }}
       - name: The same program on Postgres and ClickHouse
-        if: always()
+        if: matrix.only == 'compose' && always()
         run: |
           pkill -f mock_api.py || true
           python3 bench/architecture/compose/mock_api.py 8650 & sleep 1

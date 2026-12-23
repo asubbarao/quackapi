@@ -1,14 +1,88 @@
 # Quack API as a data platform
 
-2026-12-22. Reviewed as a platform architect would, deciding whether to build on it. Tested on DuckDB 2.0.1.
+2026-12-23. Reviewed as a platform architect would, deciding whether to build on it. Tested on DuckDB 2.0.1.
 
 ## Verdict
 
-Build on Quack API when one DuckDB can own the data and most requests are reads: internal analytics, data products, dashboards, agent tools and local-first apps. Do not yet make it the public front door of a system with many writers, untrusted callers or several server replicas.
+Quack API is worth building on, and the reason is not the HTTP server. It is `quackapi_selfdispatch(sql)`: a function that takes SQL as a value, runs it on its own connection and returns the result as rows. Inside one SELECT you can generate statements from data, run them in parallel, and feed each answer to the next step. Those statements can be queries, DDL, transactions, shell commands, network calls or file changes.
 
-It removes a layer that causes real work: the types, the validation, the documentation and the query live in one statement, and the database refuses that statement if it cannot run. On the same DuckDB file it is not generally faster than FastAPI. Its measured gains are less code, no reads lost during a deploy, and steadier small reads while big scans run.
+I ran one statement that read the catalog, called ten APIs, built and updated ten tables in ten transactions, wrote ten files, changed their permissions, had Python read them, and joined the results. It took about 0.4 seconds, and each API call alone took 0.3.
 
-The largest fault I found is small to describe and urgent to fix: 32 clients that hold a connection open and say nothing stop the server for 10 seconds, health check included. More `worker_threads`, a shorter keep-alive or a proxy in front reduces it. The README itself still calls the extension experimental and says not to expose it with production data.
+None of the systems I compared ships this. Postgres can do the same list after a superuser writes three small Python functions, but it ran the steps one at a time and took 3.4 seconds.
+
+Use it when one DuckDB can own the data: internal platforms, data products, agent tools, automation. The same power is the main risk, so keep it away from untrusted input. The README still calls the extension experimental.
+
+## What one statement can do
+
+Each step below reads the receipt of the step before it, so the order is guaranteed:
+
+```sql
+WITH made AS MATERIALIZED (
+  SELECT quackapi_selfdispatch('CREATE TABLE st AS SELECT range AS a FROM range(100000)').status AS s
+), altered AS MATERIALIZED (
+  SELECT quackapi_selfdispatch(CASE WHEN s = 200
+    THEN 'ALTER TABLE st ADD COLUMN b INTEGER DEFAULT 7' END).status AS s FROM made
+), asked AS MATERIALIZED (
+  SELECT quackapi_selfdispatch(CASE WHEN s = 200
+    THEN 'SELECT count(*) AS n, sum(b)::BIGINT AS total FROM st' END).rows[1] AS answer FROM altered
+), dropped AS MATERIALIZED (
+  SELECT answer, quackapi_selfdispatch(CASE WHEN answer IS NOT NULL
+    THEN 'DROP TABLE st' END).status AS s FROM asked
+)
+SELECT answer.n::BIGINT AS n, answer.total::BIGINT AS total, s AS dropped FROM dropped;
+```
+
+DuckDB 2.0.1 cannot do this alone. It accepts INSERT, UPDATE, DELETE and COPY inside a CTE, but refuses CREATE, ALTER and DROP.
+
+| Test, each a single SQL statement | Result |
+| --- | --- |
+| The full program described above | 0.40 to 0.47 s in six runs |
+| 10 calls to an API that takes 0.3 s | 0.30 s. 100 calls took 2.0 s with 4 threads and 1.3 s with 16 |
+| 10 dispatched statements that each call that API | 1.7 s with 4 threads, 0.35 s with 16 |
+| 10,000 small dispatched statements | 1.3 s with 4 threads, 0.8 s with 16 |
+| 100 other routes, run in process | 0.06 s |
+| A dispatched transaction whose second insert fails | Rolled back, no rows left |
+| Three dispatched statements, the second one broken | 200, 422, 200. The failure is a row, and the others finish |
+| 16,230 files, with the reader chosen by a CASE on file type | 5.5 s with 16 threads, 9 files unreadable. An earlier run with 4 threads hit the 30 s query limit |
+
+The file test used DuckDB's `glob`, because `hostfs` had no build for DuckDB 2.0.1 in either repository I tried.
+
+### Getting the order right
+
+`array_agg(quackapi_selfdispatch(sql) ORDER BY step)` sorts the receipts, not the execution. The rows run in parallel. A five-step program of create, insert, alter, query and drop returned 200, 422, 422, 422, 200 on 4 threads, because the later steps started before the table existed. `unnest ... WITH ORDINALITY` had the same problem. Two forms were correct every time I ran them:
+
+- Join the steps into one dispatch: `quackapi_selfdispatch(string_agg(sql, '; ' ORDER BY step))`.
+- Chain CTEs so that each step needs the receipt before it, as above.
+
+So the rule is simple: rows run in parallel, statements inside one dispatch run in order.
+
+## Can anything else do this?
+
+The test is one composable statement, with each result usable as rows by the next step.
+
+| System | Shell, network, files | DDL and transactions inside a SELECT | Verdict |
+| --- | --- | --- | --- |
+| **Quack API with shellfs** | Yes. Ran in parallel | Yes, each dispatch has its own transaction | **All of it, from published extensions** |
+| Postgres 16 (run) | Not built in. `COPY ... PROGRAM` runs shell but is a separate statement | Refuses CREATE in a CTE | **Closest.** Three superuser functions in Python matched the list in 3.4 s against 0.4 s. They ran one at a time, and one failure undid everything |
+| Omnigres (docs) | HTTP server and client, file reads and writes, Python inside Postgres. No chmod function found | As Postgres | The nearest product. Should match with the same kind of custom function. Not run |
+| ClickHouse 27.1 (run) | Reads files only in its own folder, and refused `chmod` because it runs only scripts installed on the server | Refuses CREATE in a CTE | Not as shipped. With an installed script that runs whatever it is sent, shell and DDL both worked |
+| SQL Server (docs) | `xp_cmdshell` returns text rows and is off by default. REST calls are a stored procedure | Functions cannot change data or use dynamic SQL | Has the pieces, but as separate procedure calls. Not run |
+| Datasette (docs) | Not built in | Saved queries over SQLite | No |
+| Bash | Yes | Through a database client | Runs every step, but passes text. There are no typed rows, joins, transactions or planner across the steps |
+
+So the claim that holds: **no system I checked ships one composable SQL statement that covers shell, parallel network calls, DDL, DML, introspection and file changes. Quack API with shellfs does.** "Nothing else could ever do it" goes too far, because Postgres can be extended to.
+
+HTTP endpoints defined in SQL are older: SQL Server had them in 2005, Oracle has ORDS, Omnigres serves HTTP from inside Postgres, and ClickHouse added `CREATE HANDLER` in August 2026. None of them pairs that with self-dispatch. PostgREST and Hasura generate an API from outside the database.
+
+## What new things a route makes possible
+
+- **Programs as data.** Store steps in a table, generate more from the catalog, and run them with one query. Every receipt stays a row you can filter, join and save.
+- **A route made of routes.** One statement ran 100 other routes in process, with no HTTP and no worker threads used.
+- **Fan-out and fan-in.** Call many APIs at once, then join the answers with your tables before replying.
+- **A reader per file.** Walk a folder and let a CASE pick `read_csv`, `read_json` or `read_text` for each path, with different options for each.
+- **Save and enqueue together.** `quackapi_enqueue` commits separately. A dispatch that wraps the insert and an insert into `quackapi_jobs` in BEGIN and COMMIT kept both or neither.
+- **A service that changes itself.** An agent can propose a route, have the database check it, and replace it without a restart.
+- **Work on a schedule.** `SCHEDULE` on a route plus the cronjob extension runs any of this on a timer.
 
 ## The problems HTTP servers have most often
 
@@ -18,7 +92,7 @@ I read GitHub's monthly availability reports for July to October 2026 as one pub
 | --- | --- | --- |
 | The shared database or its connections are overloaded | 7 of 22 incidents | **Partly.** For data DuckDB owns there is no network hop and no pool to exhaust. The limit moves to 32 server threads. An attached Postgres still has a pool. |
 | A deploy, setting or schema change breaks the service | 7 of 22 | **Partly.** A route that cannot run is refused with a 422 and the old one keeps serving. Renaming a column under a live route is still allowed, and the route then answers 500. |
-| Retries and reconnects keep an overload going | 5 of 22. A study of 21 such failures found retries sustaining more than half | **Partly.** A route can have a rate limit per caller that answers 429 with a retry time. When the whole server is full it closes connections instead of answering 503, and idle connections hold threads. |
+| Retries and reconnects keep an overload going | 5 of 22. A study of 21 such failures found retries sustaining more than half | **Partly.** A route can have a rate limit per caller that answers 429 with a retry time. Idle connections are a setting: see the measurements. When the whole server is full it closes connections instead of answering 503. |
 | A provider you call goes down | 4 of 22 | **Mostly no.** Outbound calls hold a thread while they wait. The built-in durable queue lets a route answer first and do the work later. |
 | An expired or wrong credential | 2 of 22 | **No.** |
 | API docs are incomplete or out of date | Top blocker for 49.7% of 8,953 people in Postman's 2026 survey | **Yes, with a bug.** Response columns come from the prepared query, so they cannot drift. POST body fields are currently documented as query parameters. |
@@ -30,25 +104,6 @@ I read GitHub's monthly availability reports for July to October 2026 as one pub
 It is a strong check on the handler and a partial check on the request. When the route is created, DuckDB proves that the tables, columns and types exist. When a request arrives, wrong types, missing fields, enums and ranges give a proper 422 that lists every error.
 
 It does not prove three things: that the caller may see the row, that the query is affordable, or that the data obeys your constraints. A CHECK, foreign key or primary key violation currently returns 500 and shows the constraint text. PostgREST returns 409 for the last two. The check at creation also goes stale when a table changes later.
-
-## Is it the first server where HTTP and the database are the same?
-
-No, not as stated. SQL-defined endpoints have been built before:
-
-| System | What it did | How Quack API differs |
-| --- | --- | --- |
-| SQL Server 2005 to 2008 | `CREATE ENDPOINT` served SOAP from the database. Deprecated in 2008 in favour of an application layer | JSON, typed parameters, OpenAPI, embedded engine |
-| Omnigres [omni_httpd](https://docs.omnigres.org/omni_httpd/intro/) | An HTTP server inside Postgres. The closest older relative | An analytical engine that runs from one file, with request types and OpenAPI declared on the route |
-| Oracle REST Data Services | Handlers defined in SQL, PL/SQL or JavaScript | ORDS runs as a separate server |
-| ClickHouse 26.8, August 2026 | `CREATE HANDLER` with typed parameters, replicated across a cluster | ClickHouse does not check the query at creation. Quack API's repository history starts in July 2026 |
-| PostgREST, Hasura | An API generated from the schema | Separate process. Quack API routes are written, not generated |
-| Datasette | Saved queries over SQLite as JSON | Parameters are untyped strings |
-| DuckDB httpserver extension | Accepts SQL over HTTP | No named routes, validation or OpenAPI |
-| DuckFlight extension | Users, TLS, sign-in and several protocols inside DuckDB | A database server for SQL clients, not an application framework |
-
-A claim that holds up, as far as I could find: **Quack API is the first to put a FastAPI-class framework inside an embedded analytical database.** Typed parameters, 422 errors, OpenAPI, auth, row policies, queues and streams are all SQL statements, checked when created. A handler can call anything DuckDB can: a Parquet file, a Postgres table, another DuckDB or a shell command.
-
-SQL Server's history is the warning. It lost to application servers because teams needed logic, identity and scaling outside the database. The same pressure will come here.
 
 ## Architectures that work
 
@@ -107,7 +162,8 @@ One Quack API process does about the work of four FastAPI processes on real quer
 | Inserts, one row each | 1,020 a second from 1 client, 2,436 from 8, 2,256 from 32. FastAPI: 981, 1,857, 1,695 |
 | Eight clients updating the same row | 77% of requests returned 500. FastAPI on DuckDB: 76%. This is DuckDB's write conflict, but nothing in Quack API retries it |
 | 100 route replacements under load | 9,606 requests, none failed |
-| 31 idle connections, then 32 | Next request took 0.9 ms, then 9,982 ms |
+| Idle connections, default settings | 31 idle: next request took 0.9 ms. 32 idle: 10 s, because each connection holds one of 32 workers |
+| Idle connections, `worker_threads := 1024, keep_alive_timeout_sec := 2` | 1,000 idle: next request took 1.5 ms. Throughput did not drop |
 | Route that starts a shell command | 420 a second from 1 client, 976 from 32 |
 | Route that starts Python | 36 a second from 1 client, 88 from 32 |
 
@@ -115,26 +171,15 @@ One Quack API process does about the work of four FastAPI processes on real quer
 
 **Not measured:** a worker on a second machine, Airport, an attached Postgres, long-lived streams, and memory over days.
 
-## What new things a route makes possible
-
-Because a handler is any query DuckDB can run, a route can be:
-
-- **A join across systems.** One statement reads Postgres, a Parquet file and a web page, and returns typed JSON.
-- **A command-line tool with an API.** `read_csv('python3 score.py |')` becomes a documented, typed endpoint. Suited to internal use.
-- **A route made by a route.** Deploying is a SQL statement, so an agent can propose an endpoint, have the database check it, and replace it without a restart.
-- **A queryable service.** Routes, jobs and logs are tables, so "which routes read this column?" can be a query.
-- **An API that ships in a file.** A test or a customer can run the whole service on a laptop with its data.
-- **Work accepted now and done later.** The route puts a job in a durable queue in the same database, with no Redis or broker to run. `quackapi_enqueue` commits separately from the route's own write, so the two are not yet all-or-nothing.
-
 ## What you lose
 
 You do lose things. Worst first:
 
 1. **Isolation between traffic and data.** One process holds the HTTP server, the database, every extension and any shell command. A crash or a memory spike takes all of them down.
 2. **Replicas and rolling restarts.** One process can write a DuckDB file. Availability depends on how fast you can restart.
-3. **Protection against slow clients.** Each connection holds one of 32 threads by default, even while silent.
-4. **Safe defaults around shell routes.** A value pasted into a command ran a second command as the server's user in my test. Shell routes belong in another process, with only fixed commands. With `enable_external_access` off, DuckDB refused to run commands and the other routes kept working.
-5. **Tenant isolation.** Policies protect routes, not the database. Raw SQL and shell routes run with the full rights of the process. For customers who must not see each other's data, use a file and a process per customer.
+3. **A single transaction.** Each dispatch commits on its own. If the outer statement fails later, the earlier steps stay done, and a dispatch cannot see the caller's uncommitted rows.
+4. **Safety against injected input.** Self-dispatch runs text as SQL with the full rights of the process, so quote every value. It also skips a route's sign-in rule and rate limit. A value pasted into a command ran a second command as the server's user in my test. Shell routes belong in another process, with only fixed commands. With `enable_external_access` off, DuckDB refused to run commands and the other routes kept working.
+5. **Tenant isolation.** Policies protect routes, not the database. While any row policy is active, self-dispatch answers 403, so today you choose between the two. For customers who must not see each other's data, use a file and a process per customer.
 6. **Hard limits.** `memory_limit` covers DuckDB's own buffers and not the whole process, so cap the container too. The query timeout asks a query to stop, and some calls ran past it.
 7. **Easy upgrades.** Each build works with exactly one DuckDB version, and every other extension must match. During this work, shellfs turned out to have left the community repository for DuckDB 2.0: the usual install succeeds and loading it fails.
 8. **The usual tools.** No ecosystem of ready-made middleware, few people who know it, weaker debuggers and tests for SQL than for Python, and no TLS or OpenID Connect built in.
@@ -143,15 +188,15 @@ One downside is smaller than it looks. The repository has a bridge that writes t
 
 ## What to fix first
 
-1. Stop an idle connection from holding a thread, and keep one thread free for the health check. When full, answer 503 with a retry time.
+1. Raise the default `worker_threads` and shorten the default keep-alive. The settings exist and work, but 32 silent clients is a low default. When full, answer 503 with a retry time.
 2. Return 409 or 400 for constraint violations and write conflicts, and keep engine text out of replies.
 3. Check every route again after a schema change, and refuse or report the ones that broke.
 4. Document POST bodies as bodies in OpenAPI.
 5. Give shell and other slow routes their own small limit, so they cannot use every thread.
-6. Let `quackapi_enqueue` join the route's transaction.
+6. Document that rows dispatch in parallel, and add an ordered form so nobody has to discover it.
 7. Publish which DuckDB and extension versions were tested together, and test the next DuckDB release before it ships.
 
-Keep one benchmark in CI: small reads arriving on a fixed clock while scans run. Tests where each client waits for its answer hide the delays users feel. That test is now in [bench/architecture](../../bench/architecture/README.md), with the raw results.
+Keep one benchmark in CI: small reads arriving on a fixed clock while scans run. Tests where each client waits for its answer hide the delays users feel. That test, the one-statement program and its Postgres and ClickHouse versions are in [bench/architecture](../../bench/architecture/README.md), with the raw results.
 
 ## Sources
 
@@ -159,6 +204,8 @@ Keep one benchmark in CI: small reads arriving on a fixed clock while scans run.
 - [Metastable failures in the wild](https://www.usenix.org/publications/loginonline/metastable-failures-wild), USENIX
 - [2026 State of the API](https://blog.postman.com/the-2026-state-of-the-api-report-agents-are-in-production-and-most-apis-arent-ready.md), Postman
 - [Most common API vulnerabilities in 2026](https://nordicapis.com/the-5-most-common-api-vulnerabilities-in-2026/), Nordic APIs, citing 42Crunch
+- [Postgres COPY](https://www.postgresql.org/docs/current/sql-copy.html), [ClickHouse executable](https://clickhouse.com/docs/engines/table-functions/executable), [SQL Server xp_cmdshell](https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/xp-cmdshell-transact-sql?view=sql-server-ver17), [limits of SQL Server functions](https://learn.microsoft.com/en-us/sql/relational-databases/user-defined-functions/create-user-defined-functions-database-engine)
+- Omnigres: [HTTP server](https://docs.omnigres.org/omni_httpd/intro/), [HTTP client](https://docs.omnigres.org/omni_httpc/reference/), [files](https://docs.omnigres.org/omni_vfs/reference/), [Python](https://docs.omnigres.org/omni_python/intro/)
 - [ClickHouse CREATE HANDLER](https://clickhouse.com/docs/reference/statements/create/handler.md)
 - [SQL Server native XML web services](https://learn.microsoft.com/hu-hu/previous-versions/sql/sql-server-2008-r2/cc280436(v=sql.105)), deprecation notice
 - [Oracle REST Data Services](https://docs.oracle.com/en/database/oracle/oracle-rest-data-services/25.2/orddg/ORDS-reference.html), [PostgREST errors](https://docs.postgrest.org/en/v14/references/errors.html), [Hasura DuckDB connector](https://hasura.io/docs/3.0/reference/connectors/duckdb/), [Datasette queries](https://docs.datasette.io/en/latest/sql_queries.html)

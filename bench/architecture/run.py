@@ -216,8 +216,13 @@ def exp_memory():
 
 def exp_idle_connections():
     """Clients that hold a keep-alive connection and say nothing."""
-    s = quackapi(DB)
-    for held in (0, 16, 31, 32, 64):
+    for settings, counts in (("", (0, 31, 32, 64)), (", worker_threads := 1024, keep_alive_timeout_sec := 2", (64, 256, 1000))):
+        idle_connections(settings, counts)
+
+
+def idle_connections(settings, counts):
+    s = quackapi(DB, serve=settings)
+    for held in counts:
         conns = []
         for _ in range(held):
             c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=2)
@@ -232,7 +237,7 @@ def exp_idle_connections():
             status = get(PORT, "/hello", timeout=30)[0]
         except OSError as e:
             status = type(e).__name__
-        note("idle connections", f"{held} idle", status=status, ms=round((time.time() - t) * 1000, 1))
+        note("idle connections", f"{held} idle{settings}", status=status, ms=round((time.time() - t) * 1000, 1))
         for c in conns:
             c.close()
         time.sleep(0.5)

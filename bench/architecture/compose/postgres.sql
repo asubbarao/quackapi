@@ -8,9 +8,9 @@ CREATE FUNCTION post(url text, body text) RETURNS text LANGUAGE plpython3u VOLAT
 import urllib.request
 return urllib.request.urlopen(urllib.request.Request(url, body.encode())).read().decode() $$;
 CREATE FUNCTION dispatch(sql text) RETURNS SETOF jsonb LANGUAGE plpython3u VOLATILE AS $$
-import json
+import json  # status 5 is a SELECT
 r = plpy.execute(sql)
-return [json.dumps(dict(x)) for x in r] if r.nrows() and r.colnames() else [] $$;
+return [json.dumps(dict(x), default=str) for x in r] if r.status() == 5 else [] $$;
 CREATE TABLE items AS SELECT i AS id, 'item-' || i AS name, 1.5::numeric(10,2) AS price FROM generate_series(0, 999999) i;
 \timing on
 WITH source AS MATERIALIZED (
@@ -27,9 +27,9 @@ WITH source AS MATERIALIZED (
     SELECT i, (SELECT x ->> 'n' FROM dispatch(format('SELECT count(*) AS n FROM part_%s', i)) x)::bigint AS n
     FROM (SELECT unnest(array_agg(i)) AS i FROM made) m
 ), written AS MATERIALIZED (
-    SELECT i, n, (SELECT count(*) FROM dispatch(format($q$COPY part_%s TO '/tmp/program_pg/%s.csv' CSV$q$, i, i))) AS w,
+    SELECT i, n, (SELECT count(*) FROM dispatch(format($q$COPY part_%s TO '/tmp/program_pg/%s.csv' CSV$q$, i, i))) AS copied,
            sh(format('chmod 640 /tmp/program_pg/%s.csv && stat -c %%a /tmp/program_pg/%s.csv', i, i)) AS mode
     FROM counted
 )
 SELECT i, n, trim(mode, E'\n') AS mode, sh(format('wc -l < /tmp/program_pg/%s.csv', i))::int AS lines
-FROM (SELECT (unnest(array_agg(w))).* FROM written w) w ORDER BY i;
+FROM written ORDER BY i;

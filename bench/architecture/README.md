@@ -24,6 +24,7 @@ those parts are skipped.
 | writes | Inserts, and many clients updating one row |
 | deploy | Replacing routes under load, broken handlers, changed schemas |
 | crash | The worker is killed and comes back |
+| compose | One SQL statement that calls APIs, runs shell and Python, creates tables and changes files. `compose/postgres.sql` and `compose/clickhouse.sh` try the same elsewhere |
 | shell | Cost and dangers of routes that start commands |
 
 `shell.sql` contains one route that is unsafe on purpose. Do not copy it.

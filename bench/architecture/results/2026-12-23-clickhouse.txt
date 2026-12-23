@@ -1,0 +1,9 @@
+version: 27.1.1.1748
+read a file: 1	a
+read a file outside user_files: Code: 291. DB::Exception: File `/etc/hostname` is not inside `/tmp/tmp.3Y1BT7QCtX/user_files`. (DATABASE_ACCESS_DENIED) (version 27.1.1.1748 (official build))
+any shell command: Code: 1. DB::Exception: Executable file chmod does not exist inside user scripts folder /tmp/tmp.3Y1BT7QCtX/user_scripts/. (UNSUPPORTED_METHOD) (version 27.1.1.1748 (official build))
+DDL inside a SELECT: Code: 62. DB::Exception: Syntax error: failed at position 12 (CREATE): CREATE TABLE t (a Int32) ENGINE = Memory) SELECT * FROM x. Expected one of: element of expression with optional alias, SELECT query, possibly with UNION, list of union elements, SELECT quer
+POST and read the answer in a SELECT: Code: 86. DB::Exception: Received error from remote server http://127.0.0.1:8650/price/1. HTTP status code: 501 'Unsupported method ('GET')', body length: 356 bytes, body: '<!DOCTYPE HTML> <html lang="en">     <head>         <meta charset="utf-8">         <tit
+shell through an installed script: 600
+DDL through that script: done
+table now exists: 1
