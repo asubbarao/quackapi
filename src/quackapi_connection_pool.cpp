@@ -115,11 +115,10 @@ bool QuackapiConnectionPool::Add(std::unique_ptr<QuackapiConnection> connection)
 }
 
 bool QuackapiConnectionPool::Arm(QuackapiConnection &connection, bool first) {
-	connection.idle_since.store(Now(), std::memory_order_release);
-	return Watch(connection, first, 1);
+	return Watch(connection, first, 1, Now());
 }
 
-bool QuackapiConnectionPool::Watch(QuackapiConnection &connection, bool first, size_t bytes) {
+bool QuackapiConnectionPool::Watch(QuackapiConnection &connection, bool first, size_t bytes, int64_t idle_since) {
 	const auto sock = connection.sock;
 	connection.stream.set_readable_hint();
 #ifdef __linux__
@@ -131,6 +130,8 @@ bool QuackapiConnectionPool::Watch(QuackapiConnection &connection, bool first, s
 		}
 		connection.low_water = bytes;
 	}
+	// Hands the connection over: Serve() reads this first, so it must follow every other change.
+	connection.idle_since.store(idle_since, std::memory_order_release);
 	epoll_event event {};
 	event.events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT;
 	event.data.ptr = &connection;
@@ -138,6 +139,7 @@ bool QuackapiConnectionPool::Watch(QuackapiConnection &connection, bool first, s
 #else
 	(void)first;
 	connection.low_water = bytes;
+	connection.idle_since.store(idle_since, std::memory_order_release);
 	struct kevent event;
 	EV_SET(&event, sock, EVFILT_READ, EV_ADD | EV_ONESHOT, bytes > 1 ? NOTE_LOWAT : 0, bytes > 1 ? bytes : 0,
 	       &connection);
@@ -203,9 +205,7 @@ void QuackapiConnectionPool::Serve(QuackapiConnection &connection) {
 		// poller instead, and its idle clock keeps running, so a client that never finishes is closed.
 		const auto awaited = BytesAwaited(connection.sock);
 		if (awaited > 0) {
-			auto active = QuackapiConnection::ACTIVE;
-			if (!connection.idle_since.compare_exchange_strong(active, idle_since, std::memory_order_acq_rel) ||
-			    !Watch(connection, false, awaited)) {
+			if (!Watch(connection, false, awaited, idle_since)) {
 				Close(connection);
 			}
 			return;

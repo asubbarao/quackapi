@@ -72,7 +72,8 @@ private:
 	//! Watch for the next request. After this returns another worker may own the connection.
 	bool Arm(QuackapiConnection &connection, bool first);
 	//! Watch until `bytes` are waiting, so a request that trickles in holds no worker meanwhile.
-	bool Watch(QuackapiConnection &connection, bool first, size_t bytes);
+	//! `idle_since` is when the connection went idle.
+	bool Watch(QuackapiConnection &connection, bool first, size_t bytes, int64_t idle_since);
 	void Close(QuackapiConnection &connection);
 	void ExpireIdle();
 
