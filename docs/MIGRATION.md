@@ -7,7 +7,7 @@ to the community CDN.
 
 | Previous surface | Replacement |
 |------------------|-------------|
-| `quackapi_fetch`, `quackapi_parallel_fetch` | Native `read_text`, `read_blob`, CSV/JSON/Parquet readers for remote files; community `http_request` for arbitrary GET status and headers |
+| `quackapi_fetch`, `quackapi_parallel_fetch` | Native `read_text`, `read_blob`, CSV/JSON/Parquet readers for remote files; `quackapi_get` (after 0.2.0, see the [changelog](../CHANGELOG.md)) or community `http_request` for GET status and headers |
 | Eight framework-specific route/model functions | `quack_from_routes(framework, path)` and `quack_from_models(framework, path)`; frameworks: `fastapi`, `rails`, `express`, `gin` |
 | Public importer SQL inspection helpers | Maintained extraction SQL in `src/sql/`; the two import functions return metadata rows |
 | `quackapi_serve(..., pg_dsn := ...)`, `quackapi_pg_dsn` | `INSTALL postgres; LOAD postgres; ATTACH '…' AS pg (TYPE postgres)` and ordinary SQL against `pg`; nonempty legacy DSNs fail explicitly |
