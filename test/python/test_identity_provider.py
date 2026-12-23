@@ -373,10 +373,11 @@ def check_session(key):
     check(request("/session", Cookie=session)[0] == 200, "cookie on a read")
     check(request("/session", Cookie=f"a=b; {session}")[0] == 200, "cookie among others")
     check(request("/session", Cookie=f"SID={value}")[0] == 401, "cookie names are exact")
-    check(request("/session", Cookie=f"sid={hs256('wrong')}")[0] == 401, "forged cookie")
-    check(
-        bearer("/session", hs256("wrong"), Cookie=session)[0] == 401, "a wrong bearer token is not rescued by a cookie"
-    )
+    # The session's own claims, so that the signature alone decides.
+    check(request("/session", Cookie=f"sid={hs256(SECRET, payload)}")[0] == 200, "cookie signed with the secret")
+    forged = hs256("wrong", payload)
+    check(request("/session", Cookie=f"sid={forged}")[0] == 401, "forged cookie")
+    check(bearer("/session", forged, Cookie=session)[0] == 401, "a wrong bearer token is not rescued by a cookie")
     check(request("/session", Authorization="Basic eDp5", Cookie=session)[0] == 200, "Basic is not a bearer token")
     for method in ("POST", "PUT", "PATCH", "DELETE"):
         check(request("/write", method, Cookie=session, Origin=same)[0] == 200, f"{method} from our own page")
@@ -425,9 +426,6 @@ def check_streams(key, stranger):
     check(client.status == 101 and client.frame() == (1, '{"id":1,"who":"alice"}'), "WebSocket: valid token")
     client.close()
 
-    # Policies see the claims of a stream's token.
-    check('"id":1' in bearer("/mine", good)[2] and '"id":2' not in bearer("/mine", good)[2], "row policy on a stream")
-
     # A stream ends when the token that opened it does.
     short = token(key, claims(exp=int(time.time()) + 3))
     start = time.monotonic()
@@ -462,6 +460,28 @@ def check_https(key, trusted_port):
     status = bearer("/me/tls", token(key))[0]
     error = [row["keys_error"] for row in rows("/auths") if row["name"] == "tls"][0]
     check(status == 503 and Provider.hits.get("/tls") is None, f"unsigned certificate is refused ({status} {error})")
+
+
+POLICY = """
+DROP MIDDLEWARE log_after;
+DROP MIDDLEWARE log_before;
+CREATE TABLE notes AS SELECT * FROM (VALUES (1, 'alice'), (2, 'bob')) t(id, owner);
+CREATE ROW ACCESS POLICY own_notes AS (owner VARCHAR) RETURNS BOOLEAN
+  USING (owner = $claims_sub);
+ALTER TABLE notes ADD ROW ACCESS POLICY own_notes ON (owner);
+CREATE STREAM mine GET '/mine' REQUIRE rs AS SELECT id FROM notes;
+"""
+
+
+def check_policy(key, process):
+    """Policies see the claims of a stream's token. Runs last: other checks use SQL that a policy rules out."""
+    process.stdin.write(POLICY)
+    process.stdin.flush()
+    deadline = time.monotonic() + 10
+    while bearer("/mine", token(key))[0] == 404 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    body = bearer("/mine", token(key))[2]
+    check('"id":1' in body and '"id":2' not in body, f"row policy on a stream ({body})")
 
 
 def main():
@@ -529,9 +549,11 @@ CREATE STREAM ws_session WS '/ws/session' REQUIRE session AS SELECT 1 AS id;
 CREATE TABLE log (phase VARCHAR, route VARCHAR, who VARCHAR, status INTEGER);
 CREATE ROUTE log GET '/log' AS SELECT * FROM log;
 CREATE MIDDLEWARE log_after AFTER AS
-INSERT INTO log SELECT 'after', $route, $auth_subject, $status WHERE $route IN ('events', 'ws_events', 'ws_missing');
+INSERT INTO log SELECT 'after', $route, $auth_subject, $status WHERE $route IN ('events', 'ws_events', 'ws_missing')
+RETURNING true AS allow;
 CREATE MIDDLEWARE log_before BEFORE AS
-INSERT INTO log SELECT 'before', $route, $auth_subject, NULL WHERE $route IN ('events', 'ws_events');
+INSERT INTO log SELECT 'before', $route, $auth_subject, NULL WHERE $route IN ('events', 'ws_events')
+RETURNING true AS allow;
 CREATE MIDDLEWARE header BEFORE AS SELECT true AS allow, 'X-Seen' AS header_name, 'before' AS header_value;
 CREATE MIDDLEWARE gate BEFORE GROUP teapot AS
 SELECT false AS allow, 418 AS status, '{{"detail":"no"}}' AS body;
@@ -549,11 +571,6 @@ CREATE STREAM ws_echo WS '/ws/echo' REQUIRE rs AS SELECT $message AS said;
 CREATE STREAM blocked GET 'blocked' IN GROUP teapot AS SELECT 1 AS id;
 CREATE STREAM ws_blocked WS 'ws/blocked' IN GROUP teapot AS SELECT 1 AS id;
 
-CREATE TABLE notes AS SELECT * FROM (VALUES (1, 'alice'), (2, 'bob')) t(id, owner);
-CREATE ROW ACCESS POLICY own_notes AS (owner VARCHAR) RETURNS BOOLEAN
-  USING (owner = $claims_sub);
-ALTER TABLE notes ADD ROW ACCESS POLICY own_notes ON (owner);
-CREATE STREAM mine GET '/mine' REQUIRE rs AS SELECT id FROM notes;
 SELECT * FROM quackapi_serve({PORT}, host := '127.0.0.1', access_log := false, http_client := 'httplib',
 	cors_origins := 'https://app.example');
 """
@@ -585,6 +602,7 @@ SELECT * FROM quackapi_serve({PORT}, host := '127.0.0.1', access_log := false, h
             check_https(rs, port)
         check_rotation(rs, rs_other)
         check_key_server(rs, es)
+        check_policy(rs, process)
         process.stdin.write(".exit\n")
         process.stdin.flush()
         check(process.wait(timeout=20) == 0, "clean exit")
