@@ -311,6 +311,9 @@ int main() {
 	OptimizerExtension::Register(config, optimizer);
 	Connection with_optimizer(extended);
 	Same(with_optimizer, "SELECT 'world' AS msg, 1 + 1 AS two");
+	Run(with_optimizer, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+	Run(with_optimizer, "INSERT INTO t VALUES (1), (2)");
+	Same(with_optimizer, "SELECT id FROM t WHERE id = 2");
 	PlannerExtension planner;
 	planner.post_bind_function = [](PlannerExtensionInput &, BoundStatement &) {
 		throw PermissionException("not allowed");

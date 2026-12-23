@@ -117,8 +117,9 @@ static bool IsPureExpression(const Expression &expression) {
 }
 
 //! Logs and profiles record queries, so a query must exist when any is active. Optimizer extensions
-//! are not asked: they may only change how a plan runs, and here there is no plan to run. Attaching a
-//! Postgres database registers one, to push work into scans. Planner extensions do run, in TryRun.
+//! are not asked: they may only change how a plan runs, not what it returns, and what runs here is
+//! constants or one DuckDB index scan. Attaching a Postgres database registers one, to push work into scans. Planner
+//! extensions do run, in TryRun.
 static bool IsObserved(ClientContext &context) {
 	auto &logger = context.GetLogger();
 	return QueryProfiler::Get(context).IsEnabled() || logger.ShouldLog(QueryLogType::NAME, QueryLogType::LEVEL) ||
