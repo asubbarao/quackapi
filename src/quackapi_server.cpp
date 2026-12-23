@@ -68,6 +68,7 @@
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 #include "quackapi_write_conflict.hpp"
+#include "quackapi_body_error.hpp"
 
 #include "nanoarrow/nanoarrow.h"
 #include "nanoarrow/nanoarrow_ipc.h"
@@ -852,6 +853,17 @@ bool TryTransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const Q
 	}
 }
 
+//! The 422 for a body that doesn't fit `type`, naming the part that is wrong. Without such a part (the body does
+//! convert after all, or `type` is unknown) it is `message` about the whole body.
+string TypedBodyErrorJson(const QuackapiJsonConvert &convert, const string &raw_body, const LogicalType &type,
+                          const string &message) {
+	QuackapiValidationIssue error;
+	if (type.id() != LogicalTypeId::INVALID && QuackapiFindBodyError(convert, raw_body, type, error)) {
+		return QuackapiValidationErrorsJson({error});
+	}
+	return ValidationErrorJsonBody(message, "type_error");
+}
+
 //! Run DuckDB's native JSON transform in strict mode. This is deliberately
 //! independent of the optional json_schema extension: a BODY TYPE declaration
 //! is a DuckDB type structure and validates/coerces through the engine itself.
@@ -891,7 +903,18 @@ bool TransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const Quac
 			}
 		}
 	}
-	err_json = ValidationErrorJsonBody(msg, "type_error");
+	LogicalType type;
+	auto typed_null = con.Query("SELECT json_transform('null'::JSON, ?::JSON)", Value(body_type));
+	if (!typed_null->HasError()) {
+		type = typed_null->GetTypes()[0];
+	}
+	auto convert = [&](const string &json, const LogicalType &part_type) {
+		// A type's name in quotes is a structure too.
+		const string structure = "\"" + QuackapiJsonEscape(part_type.ToString()) + "\"";
+		auto part = con.Query("SELECT json_transform_strict(?::JSON, ?::JSON)", Value(json), Value(structure));
+		return part->HasError() ? part->GetErrorObject().RawMessage() : string();
+	};
+	err_json = TypedBodyErrorJson(convert, raw_body, type, msg);
 	return false;
 }
 
@@ -946,7 +969,15 @@ bool TransformVariantTypedBody(Connection &con, const string &body_type, const s
 		out = intermediate_value.CastAs(*con.context, target_type, true);
 		return true;
 	} catch (std::exception &ex) {
-		err_json = ValidationErrorJsonBody(ex.what(), "type_error");
+		auto convert = [&](const string &json, const LogicalType &part_type) {
+			try {
+				Value(json).CastAs(*con.context, LogicalType::JSON()).CastAs(*con.context, part_type, true);
+				return string();
+			} catch (std::exception &part_ex) {
+				return ErrorData(part_ex).RawMessage();
+			}
+		};
+		err_json = TypedBodyErrorJson(convert, raw_body, intermediate_type, ErrorData(ex).RawMessage());
 		return false;
 	}
 }

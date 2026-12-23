@@ -53,6 +53,7 @@ set(EXTENSION_SOURCES
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp
+    src/quackapi_body_error.cpp
     src/quackapi_write_conflict.cpp
     src/quackapi_row_writer.cpp
     ${NANOARROW_SOURCES})
