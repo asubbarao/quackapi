@@ -3,14 +3,8 @@
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/vector.hpp"
 
-#include <functional>
-
+#include "quackapi_route_call.hpp"
 #include "quackapi_state.hpp"
-
-namespace quackapi_httplib {
-struct Request;
-struct Response;
-} // namespace quackapi_httplib
 
 namespace duckdb {
 
@@ -34,10 +28,7 @@ struct QuackapiMcpServer {
 	int64_t max_request_bytes;
 	//! This server's own address, for a request whose Host header is missing or malformed.
 	string listen_address;
-	//! Would this method and decoded path be answered by exactly this route?
-	std::function<bool(const string &method, const string &path, const string &route_name)> reaches_route;
-	//! The ordinary request path: auth, rate limit, middleware, policies, validation, handler, access log.
-	std::function<void(const quackapi_httplib::Request &, quackapi_httplib::Response &)> handle_request;
+	QuackapiRouteCaller routes;
 
 	//! Answer one request to /mcp. Returns true when it ran a route, which then logged the request itself.
 	bool Handle(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);

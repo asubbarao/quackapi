@@ -13,11 +13,12 @@ class Connection;
 class DatabaseInstance;
 class ExtensionLoader;
 
-//! SQL that quackapi runs for requests: a route, a stream, a middleware or a GraphQL mount.
+//! SQL that quackapi runs for requests: a route, a stream, a middleware, an error handler, the user query of a
+//! BASIC scheme or a GraphQL mount.
 struct QuackapiHandler {
 	string kind;
 	string name;
-	//! Empty for middleware.
+	//! Empty for what is not on a path of its own.
 	string method;
 	string path;
 	string sql;
@@ -33,6 +34,8 @@ struct QuackapiHandler {
 	bool body_blob = false;
 	bool body_arrow = false;
 	string body_columns;
+	//! The columns that RETURNS declares.
+	vector<QuackapiReturnColumn> returns;
 };
 
 //! Every registered handler, in the order of the listing functions.

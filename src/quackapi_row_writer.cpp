@@ -304,10 +304,43 @@ struct QuackapiColumnWriter {
 		MAP,
 		STRUCT,
 		//! VARIANT and UNION: every row can have its own type, so go through Value
-		VALUE
+		VALUE,
+		RAW_JSON
 	};
 
+	explicit QuackapiColumnWriter(const LogicalType &type, const QuackapiJsonShape &shape) : kind(KindOf(type)) {
+		null_text = shape.null_text;
+		if (shape.kind == QuackapiJsonShape::Kind::RAW_JSON && kind != Kind::ALWAYS_NULL) {
+			kind = Kind::RAW_JSON;
+		} else if (shape.kind == QuackapiJsonShape::Kind::OBJECT && kind == Kind::LIST) {
+			auto item = shape;
+			item.null_text = "null";
+			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type), item));
+		} else if (shape.kind == QuackapiJsonShape::Kind::OBJECT && kind == Kind::STRUCT) {
+			auto &types = StructType::GetChildTypes(type);
+			for (idx_t i = 0; i < shape.fields.size(); i++) {
+				AddField(shape.fields[i].first,
+				         make_uniq<QuackapiColumnWriter>(types[i].second, shape.fields[i].second));
+			}
+		} else {
+			AddChildren(type);
+		}
+		needs_text = NeedsText(type);
+	}
+
 	explicit QuackapiColumnWriter(const LogicalType &type) : kind(KindOf(type)) {
+		AddChildren(type);
+		needs_text = NeedsText(type);
+	}
+
+	void AddField(const string &name, unique_ptr<QuackapiColumnWriter> writer) {
+		string prefix = children.empty() ? "{" : ",";
+		AppendJsonString(name.data(), name.size(), prefix);
+		child_prefixes.push_back(prefix + ":");
+		children.push_back(std::move(writer));
+	}
+
+	void AddChildren(const LogicalType &type) {
 		if (kind == Kind::LIST) {
 			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
 		} else if (kind == Kind::ARRAY) {
@@ -318,16 +351,14 @@ struct QuackapiColumnWriter {
 			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
 		} else if (kind == Kind::STRUCT) {
 			for (auto &child : StructType::GetChildTypes(type)) {
-				auto name = child.first.GetIdentifierName();
-				string prefix = children.empty() ? "{" : ",";
-				AppendJsonString(name.data(), name.size(), prefix);
-				child_prefixes.push_back(prefix + ":");
-				children.push_back(make_uniq<QuackapiColumnWriter>(child.second));
+				AddField(child.first.GetIdentifierName(), make_uniq<QuackapiColumnWriter>(child.second));
 			}
 		}
-		needs_text = kind == Kind::FLOAT || kind == Kind::DOUBLE || kind == Kind::NUMBER_TEXT ||
-		             kind == Kind::TIMESTAMP || kind == Kind::TIME ||
-		             (kind == Kind::STRING && type.id() != LogicalTypeId::VARCHAR);
+	}
+
+	bool NeedsText(const LogicalType &type) const {
+		return kind == Kind::FLOAT || kind == Kind::DOUBLE || kind == Kind::NUMBER_TEXT || kind == Kind::TIMESTAMP ||
+		       kind == Kind::TIME || (kind == Kind::STRING && type.id() != LogicalTypeId::VARCHAR);
 	}
 
 	//! Text() returns the value's own text, whatever its type.
@@ -481,11 +512,14 @@ struct QuackapiColumnWriter {
 			return;
 		}
 		if (IsNull(row)) {
-			out += "null";
+			out += null_text;
 			return;
 		}
 		auto index = format.sel->get_index(row);
 		switch (kind) {
+		case Kind::RAW_JSON:
+			out.append(Text(row).GetData(), Text(row).GetSize());
+			break;
 		case Kind::BOOLEAN:
 			out += UnifiedVectorFormat::GetData<bool>(format)[index] ? "true" : "false";
 			break;
@@ -609,6 +643,7 @@ struct QuackapiColumnWriter {
 	}
 
 	Kind kind;
+	string null_text = "null";
 	bool needs_text = false;
 	bool plain_text = false;
 	bool is_constant = false;
@@ -637,6 +672,21 @@ bool IsCsvJsonCell(const LogicalType &type) {
 QuackapiRowWriter::QuackapiRowWriter(QuackapiRowFormat format_p, const vector<string> &names,
                                      const vector<LogicalType> &types, const vector<idx_t> &columns_p)
     : format(format_p), columns(columns_p) {
+	if (format == QuackapiRowFormat::EVENT) {
+		vector<idx_t> data_columns;
+		for (auto column : columns) {
+			const auto name = StringUtil::Lower(names[column]);
+			const bool field = name == "sse_event" || name == "sse_id" || name == "sse_retry" ||
+			                   name == "sse_comment" || name == "sse_data";
+			if (field || name == "id") {
+				AddEventField(name, column, types[column]);
+			}
+			if (!field) {
+				data_columns.push_back(column);
+			}
+		}
+		columns = std::move(data_columns);
+	}
 	for (auto column : columns) {
 		auto &name = names[column];
 		string prefix = json_prefixes.empty() ? "{" : ",";
@@ -653,12 +703,90 @@ QuackapiRowWriter::QuackapiRowWriter(QuackapiRowFormat format_p, const vector<st
 	}
 }
 
+void QuackapiAppendJson(const Vector &input, idx_t count, idx_t row, const QuackapiJsonShape &shape, string &out) {
+	QuackapiColumnWriter writer(input.GetType(), shape);
+	writer.SetVector(input, count);
+	writer.AppendJson(row, out);
+}
+
 QuackapiRowWriter::~QuackapiRowWriter() {
 }
 
 void QuackapiRowWriter::SetChunk(DataChunk &chunk) {
 	for (idx_t i = 0; i < columns.size(); i++) {
 		writers[i]->SetVector(chunk.data[columns[i]], chunk.size());
+	}
+	for (auto &field : event_fields) {
+		field.second.writer->SetVector(chunk.data[field.second.column], chunk.size());
+	}
+}
+
+void QuackapiRowWriter::AddEventField(const string &name, idx_t column, const LogicalType &type) {
+	EventField field {column, make_uniq<QuackapiColumnWriter>(type), IsCsvJsonCell(type)};
+	if (!field.json) {
+		field.writer->UsePlainText(type);
+	}
+	event_fields.emplace(name, std::move(field));
+}
+
+optional_ptr<const string> QuackapiRowWriter::EventText(const char *name, idx_t row) {
+	auto field = event_fields.find(name);
+	if (field == event_fields.end() || field->second.writer->IsNull(row)) {
+		return nullptr;
+	}
+	scratch.clear();
+	if (field->second.json) {
+		field->second.writer->AppendJson(row, scratch);
+	} else {
+		auto &text = field->second.writer->Text(row);
+		scratch.assign(text.GetData(), text.GetSize());
+	}
+	return scratch;
+}
+
+//! Appends `text` as one field per line, since a line break ends a field.
+static void AppendEventLines(const char *field, const string &text, string &out) {
+	idx_t start = 0;
+	while (true) {
+		const auto end = MinValue<idx_t>(text.find_first_of("\r\n", start), text.size());
+		out += field;
+		out.append(text, start, end - start);
+		out += '\n';
+		if (end == text.size()) {
+			return;
+		}
+		start = end + (text[end] == '\r' && end + 1 < text.size() && text[end + 1] == '\n' ? 2 : 1);
+	}
+}
+
+void QuackapiRowWriter::AppendEvent(idx_t row, string &out) {
+	if (auto comment = EventText("sse_comment", row)) {
+		AppendEventLines(": ", *comment, out);
+	}
+	auto one_line = [&](const char *field, optional_ptr<const string> text) {
+		if (!text) {
+			return;
+		}
+		out += field;
+		for (auto c : *text) {
+			out += c == '\r' || c == '\n' || c == '\0' ? ' ' : c;
+		}
+		out += '\n';
+	};
+	one_line("event: ", EventText("sse_event", row));
+	one_line("id: ", EventText(event_fields.count("sse_id") ? "sse_id" : "id", row));
+	one_line("retry: ", EventText("sse_retry", row));
+	if (event_fields.count("sse_data")) {
+		if (auto data = EventText("sse_data", row)) {
+			AppendEventLines("data: ", *data, out);
+		}
+	} else if (!writers.empty()) {
+		out += "data: ";
+		for (idx_t i = 0; i < writers.size(); i++) {
+			out += json_prefixes[i];
+			writers[i]->AppendJson(row, out);
+		}
+		out += "}\n";
 	}
 }
 
@@ -667,6 +795,10 @@ void QuackapiRowWriter::AppendCsvHeader(string &out) const {
 }
 
 void QuackapiRowWriter::AppendRow(idx_t row, string &out) {
+	if (format == QuackapiRowFormat::EVENT) {
+		AppendEvent(row, out);
+		return;
+	}
 	for (idx_t i = 0; i < writers.size(); i++) {
 		auto &writer = *writers[i];
 		if (format == QuackapiRowFormat::JSON_OBJECT) {

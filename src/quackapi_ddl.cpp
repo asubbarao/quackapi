@@ -14,8 +14,13 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_idempotency.hpp"
+#include "quackapi_jobs.hpp"
 #include "quackapi_mcp.hpp"
+#include "quackapi_edge.hpp"
 #include "quackapi_param.hpp"
+#include "quackapi_returns.hpp"
+#include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
@@ -140,6 +145,9 @@ void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route) {
 	if (route.docs.tags.empty()) {
 		route.docs.tags = group.tags;
 	}
+	if (route.cors.empty()) {
+		route.cors = group.cors;
+	}
 	// policy seam: group.policy reserved for future shared policy; unused in v1.
 }
 
@@ -213,12 +221,18 @@ private:
 	string Timeout();
 	string Group();
 	string Schedule();
+	string Async();
+	string Idempotent();
 	string Summary();
 	string Description();
 	string Tags();
 	string Deprecated();
 	string Cache();
 	string McpTool();
+	string Returns();
+	string Cors();
+	string Hidden();
+	string OpenApi();
 	string Paginate();
 	string Body();
 	string Param();
@@ -315,9 +329,10 @@ string RouteClauses::RateLimit() {
 	return string();
 }
 
-//! REQUIRE <auth>
+//! REQUIRE <auth> [OPTIONAL]
 string RouteClauses::Require() {
 	route.require_auth = QuackapiConsumeToken(rest);
+	route.auth_optional = QuackapiConsumeKeyword(rest, "OPTIONAL");
 	return route.require_auth.empty() ? "Expected AS <select> after REQUIRE <auth>" : string();
 }
 
@@ -326,21 +341,23 @@ string RouteClauses::Scope() {
 	return QuackapiConsumeScopes(rest, route.require_scope);
 }
 
-//! FORMAT json|ndjson|csv|parquet|arrow|binary
+//! FORMAT json|ndjson|csv|parquet|arrow|binary|sse
 string RouteClauses::Format() {
 	auto format = StringUtil::Lower(QuackapiConsumeToken(rest));
 	if (format.empty()) {
-		return "FORMAT expects json, ndjson, csv, parquet, arrow, or binary";
+		return "FORMAT expects json, ndjson, csv, sse, parquet, arrow, or binary";
 	}
 	// "arrows" is a friendly alias of the nanoarrow COPY format name.
 	if (format == "arrows") {
 		format = "arrow";
 	}
 	if (format != "json" && format != "ndjson" && format != "csv" && format != "parquet" && format != "arrow" &&
-	    format != "binary") {
-		return "FORMAT must be json, ndjson, csv, parquet, arrow, or binary";
+	    format != "binary" && format != "sse") {
+		return "FORMAT must be json, ndjson, csv, sse, parquet, arrow, or binary";
 	}
 	route.response_format = format;
+	// An event is worth sending when it happens.
+	route.stream = route.stream || format == "sse";
 	return string();
 }
 
@@ -478,6 +495,31 @@ string RouteClauses::Deprecated() {
 	return string();
 }
 
+//! RETURNS [TABLE] (id INTEGER, name VARCHAR)
+string RouteClauses::Returns() {
+	return QuackapiParseReturns(rest, route.returns);
+}
+
+//! CORS '<origins>' | 'none'
+string RouteClauses::Cors() {
+	return QuackapiParseCors(rest, route.cors);
+}
+
+//! HIDDEN
+string RouteClauses::Hidden() {
+	route.docs.hidden = true;
+	return string();
+}
+
+//! OPENAPI '<json>'
+string RouteClauses::OpenApi() {
+	const string expected = "OPENAPI expects a quoted JSON object to merge into the route's API description";
+	if (!QuackapiConsumeQuoted(rest, route.docs.openapi) || !QuackapiIsJsonObject(route.docs.openapi)) {
+		return expected;
+	}
+	return string();
+}
+
 //! CACHE [TTL '<duration>']
 string RouteClauses::Cache() {
 	if (route.cache) {
@@ -588,13 +630,22 @@ string RouteClauses::Param() {
 		} else if (QuackapiConsumeKeyword(rest, "PATTERN")) {
 			error =
 			    QuackapiConsumeQuoted(rest, spec.pattern) ? "" : "PARAM PATTERN expects a quoted regular expression";
+		} else if (QuackapiConsumeKeyword(rest, "DESCRIPTION")) {
+			error = QuackapiConsumeQuoted(rest, spec.description) ? "" : "PARAM DESCRIPTION expects a quoted string";
+		} else if (QuackapiConsumeKeyword(rest, "EXAMPLE")) {
+			error = QuackapiConsumeQuoted(rest, spec.example) ? "" : "PARAM EXAMPLE expects a quoted value";
+		} else if (QuackapiConsumeKeyword(rest, "DEPRECATED")) {
+			spec.deprecated = true;
+		} else if (QuackapiConsumeKeyword(rest, "HIDDEN")) {
+			spec.hidden = true;
 		} else if (key == "GE" || key == "GT" || key == "LE" || key == "LT" || key == "MIN_LENGTH" ||
-		           key == "MAX_LENGTH") {
+		           key == "MAX_LENGTH" || key == "MULTIPLE_OF" || key == "MIN_ITEMS" || key == "MAX_ITEMS") {
 			QuackapiConsumeToken(rest);
 			error = ParamBound(key, spec);
 		} else {
 			error = "Unknown PARAM option \"" + key +
-			        "\" — expected HEADER, COOKIE, DEFAULT, GE, GT, LE, LT, MIN_LENGTH, MAX_LENGTH, PATTERN";
+			        "\" — expected HEADER, COOKIE, DEFAULT, GE, GT, LE, LT, MIN_LENGTH, MAX_LENGTH, "
+			        "PATTERN, MULTIPLE_OF, MIN_ITEMS, MAX_ITEMS, DESCRIPTION, EXAMPLE, DEPRECATED, HIDDEN";
 		}
 		if (!error.empty()) {
 			return error;
@@ -679,6 +730,18 @@ string RouteClauses::ParamBound(const string &key, QuackapiParamSpec &spec) {
 	} else if (key == "LT") {
 		spec.has_lt = true;
 		spec.lt = ParseNumericParamBound(number);
+	} else if (key == "MULTIPLE_OF") {
+		spec.has_multiple_of = true;
+		spec.multiple_of = ParseNumericParamBound(number);
+		if (!(spec.multiple_of > Value::INTEGER(0))) {
+			return "PARAM MULTIPLE_OF expects a number above 0";
+		}
+	} else if (key == "MIN_ITEMS") {
+		spec.has_min_items = true;
+		spec.min_items = ParseLengthParamBound(number);
+	} else if (key == "MAX_ITEMS") {
+		spec.has_max_items = true;
+		spec.max_items = ParseLengthParamBound(number);
 	} else if (key == "MIN_LENGTH") {
 		spec.has_min_length = true;
 		spec.min_length = ParseLengthParamBound(number);
@@ -723,20 +786,114 @@ string RouteClauses::With() {
 				return "stream := true cannot be used with ENVELOPE object";
 			}
 			if (route.stream && (route.response_format == "parquet" || route.response_format == "binary")) {
-				return "stream := true needs FORMAT json, csv, ndjson or arrow";
+				return "stream := true needs FORMAT json, csv, ndjson, sse or arrow";
 			}
+		} else if (key == "extra") {
+			auto extra = StringUtil::Lower(value);
+			if (extra != "forbid" && extra != "ignore") {
+				return "extra must be 'forbid' or 'ignore'";
+			}
+			route.forbid_extra = extra == "forbid";
 		} else {
-			return "Unknown WITH option \"" + key + "\" — expected timeout_sec, max_request_bytes or stream";
+			return "Unknown WITH option \"" + key + "\" — expected timeout_sec, max_request_bytes, stream or extra";
 		}
 		return string();
 	});
 	if (error.empty() && !any) {
-		return "WITH (...) is empty — expected timeout_sec, max_request_bytes or stream";
+		return "WITH (...) is empty — expected timeout_sec, max_request_bytes, stream or extra";
 	}
 	return error;
 }
 
+//! `value` as a whole number of seconds from 1 to `max_sec`.
+string ParseOptionSeconds(const string &key, const string &value, int64_t max_sec, int64_t &seconds) {
+	static const QuackapiDurationRule RULE {"duration", "duration must be positive", false, 366 * 86400};
+	int64_t milliseconds = 0;
+	string error;
+	if (!QuackapiParseDuration(value, RULE, milliseconds, error)) {
+		return key + ": " + error;
+	}
+	seconds = milliseconds / 1000;
+	return seconds < 1 || seconds > max_sec
+	           ? key + " must be between 1 second and " + std::to_string(max_sec / 3600) + " hours"
+	           : string();
+}
+
+string ParseOptionFlag(const string &key, const string &value, bool &flag) {
+	flag = StringUtil::CIEquals(value, "true");
+	return flag || StringUtil::CIEquals(value, "false") ? string() : key + " must be true or false";
+}
+
+constexpr int64_t MAX_KEEP_SEC = 366 * 86400;
+
+//! ASYNC [(queue = <name>, timeout = '1h', keep = '24h')]
+string RouteClauses::Async() {
+	if (!route.async_queue.empty()) {
+		return "ASYNC specified more than once";
+	}
+	route.async_queue = "async";
+	if (rest.empty() || rest[0] != '(') {
+		return string();
+	}
+	return QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
+		if (key == "queue") {
+			route.async_queue = value;
+			return QuackapiIsDashedName(value) ? string() : "queue must be a queue name ([A-Za-z0-9_-]+)";
+		}
+		if (key == "timeout") {
+			return ParseOptionSeconds(key, value, 7 * 86400, route.async_timeout_sec);
+		}
+		if (key == "keep") {
+			return ParseOptionSeconds(key, value, MAX_KEEP_SEC, route.async_keep_sec);
+		}
+		return "Unknown ASYNC option \"" + key + "\" — expected queue, timeout or keep";
+	});
+}
+
+//! IDEMPOTENT [(header = 'Idempotency-Key', required = true, keep = '24h', shared_keys = true)]
+string RouteClauses::Idempotent() {
+	if (!route.idempotency_header.empty()) {
+		return "IDEMPOTENT specified more than once";
+	}
+	route.idempotency_header = "Idempotency-Key";
+	if (rest.empty() || rest[0] != '(') {
+		return string();
+	}
+	return QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
+		if (key == "header") {
+			route.idempotency_header = value;
+			return QuackapiIsDashedName(value) ? string() : "header must be the name of a request header";
+		}
+		if (key == "required") {
+			return ParseOptionFlag(key, value, route.idempotency_required);
+		}
+		if (key == "shared_keys") {
+			return ParseOptionFlag(key, value, route.idempotency_shared);
+		}
+		if (key == "keep") {
+			return ParseOptionSeconds(key, value, MAX_KEEP_SEC, route.idempotency_keep_sec);
+		}
+		return "Unknown IDEMPOTENT option \"" + key + "\" — expected header, required, keep or shared_keys";
+	});
+}
+
 string RouteClauses::CheckRawBody() const {
+	for (auto &param : route.params) {
+		if (!QuackapiIsUpload(param)) {
+			continue;
+		}
+		if (!route.body_schema.empty() || !route.body_type.empty() || route.body_blob || route.body_arrow) {
+			return "PARAM " + param.name + " UPLOAD reads a multipart form, which BODY cannot describe";
+		}
+		if (route.method != "POST" && route.method != "PUT" && route.method != "PATCH") {
+			return "PARAM UPLOAD requires POST, PUT or PATCH";
+		}
+		if (param.source == QuackapiParamSource::HEADER || param.source == QuackapiParamSource::COOKIE ||
+		    (param.has_default && !param.default_is_null)) {
+			return "PARAM " + param.name +
+			       " UPLOAD takes only DEFAULT NULL, MIN_ITEMS, MAX_ITEMS and notes for the docs";
+		}
+	}
 	if (!route.body_blob && !route.body_arrow) {
 		return string();
 	}
@@ -777,10 +934,14 @@ string RouteClauses::Parse() {
 	        Consume("FORMAT", &RouteClauses::Format, error) || Consume("ENVELOPE", &RouteClauses::Envelope, error) ||
 	        Consume("EMPTY", &RouteClauses::Empty, error) || Consume("TIMEOUT", &RouteClauses::Timeout, error) ||
 	        Consume("GROUP", &RouteClauses::Group, error) || Consume("IN GROUP", &RouteClauses::Group, error) ||
-	        Consume("SCHEDULE", &RouteClauses::Schedule, error) || Consume("SUMMARY", &RouteClauses::Summary, error) ||
+	        Consume("SCHEDULE", &RouteClauses::Schedule, error) || Consume("ASYNC", &RouteClauses::Async, error) ||
+	        Consume("IDEMPOTENT", &RouteClauses::Idempotent, error) ||
+	        Consume("SUMMARY", &RouteClauses::Summary, error) ||
 	        Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
 	        Consume("DEPRECATED", &RouteClauses::Deprecated, error) || Consume("CACHE", &RouteClauses::Cache, error) ||
-	        Consume("PAGINATE", &RouteClauses::Paginate, error) || Consume("MCP", &RouteClauses::McpTool, error))) {
+	        Consume("PAGINATE", &RouteClauses::Paginate, error) || Consume("MCP", &RouteClauses::McpTool, error) ||
+	        Consume("RETURNS", &RouteClauses::Returns, error) || Consume("CORS", &RouteClauses::Cors, error) ||
+	        Consume("HIDDEN", &RouteClauses::Hidden, error) || Consume("OPENAPI", &RouteClauses::OpenApi, error))) {
 	}
 	if (!error.empty()) {
 		return error;
@@ -830,18 +991,25 @@ string RouteClauses::Parse() {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
-//!     [STATUS <n>] [REQUIRE <auth>] [SCOPE '<scopes>'] [FORMAT json|ndjson|csv|parquet|arrow|binary]
+//!     [STATUS <n>] [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scopes>'] [FORMAT json|ndjson|csv|sse|parquet|arrow|binary]
 //!     [ENVELOPE array|object] [EMPTY STATUS <n> [BODY '<json>']]
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
 //!     [GROUP <name> | IN GROUP <name>] [CACHE [TTL '30s'|'5m']]
 //!     [PAGINATE BY <column> [ASC|DESC] [, ...] [LIMIT <n> [MAX <n>]]]
+//!     [GROUP <name> | IN GROUP <name>]
+//!     [ASYNC [(queue = <name>, timeout = '1h', keep = '24h')]]
+//!     [IDEMPOTENT [(header = '<name>', required = true, keep = '24h', shared_keys = true)]]
 //!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED] [MCP TOOL '<description>']
+//!     [RETURNS (<column> <type>, ...)] [CORS '<origins>'|'none'] [HIDDEN] [OPENAPI '<json>']
 //!     [BODY SCHEMA '<json-schema>'] [BODY TYPE '<duckdb-json-structure>'] | BODY BLOB
 //!     | BODY ARROW [(<name> <type>, ...)]
 //!     [PARAM <name> [<type>] [HEADER|COOKIE [wire-name]]
-//!              [DEFAULT <lit>] [GE/GT/LE/LT/MIN_LENGTH/MAX_LENGTH <n>] [PATTERN '<regex>'] ... ]
-//!     [WITH (timeout_sec [=|:=] <n>|'30s', max_request_bytes [=|:=] <bytes>, stream [=|:=] true)]
-//!     AS <select>
+//!              [DEFAULT <lit>] [GE/GT/LE/LT/MIN_LENGTH/MAX_LENGTH <n>] [PATTERN '<regex>']
+//!              [MULTIPLE_OF <n>] [MIN_ITEMS/MAX_ITEMS <n>] [DESCRIPTION '<text>'] [EXAMPLE '<value>'] [DEPRECATED]
+//!              [HIDDEN] ... ]
+//!     [WITH (timeout_sec [=|:=] <n>|'30s', max_request_bytes [=|:=] <bytes>, stream [=|:=] true,
+//!            extra [=|:=] 'forbid')]
+//!     AS <select> | AS $$ [LET <name> AS] <statement>; ...; <statement> $$
 //!   DROP ROUTE <name>
 //!
 //! HEADER binds from a request header (FastAPI Header). Default wire name is
@@ -935,9 +1103,6 @@ void ValidateHandler(Connection &con, const QuackapiRoute &route) {
 		}
 	}
 	string exec_param;
-	if (route.body_blob && QuackapiExecRouteParam(route.handler_sql, exec_param)) {
-		throw InvalidInputException("BODY BLOB cannot supply executable SQL");
-	}
 	if (QuackapiAuthHasTenants(*con.context->db, route.require_auth) &&
 	    QuackapiExecRouteParam(route.handler_sql, exec_param)) {
 		throw InvalidInputException("Route \"%s\" runs its caller's SQL, which auth \"%s\" cannot keep to one tenant's "
@@ -945,6 +1110,30 @@ void ValidateHandler(Connection &con, const QuackapiRoute &route) {
 		                            route.name, route.require_auth);
 	}
 	QuackapiEnterExampleTenant(con, route.require_auth);
+	if (QuackapiScript::Is(route.handler_sql)) {
+		if (route.stream) {
+			throw InvalidInputException("A streamed answer needs a handler of one statement");
+		}
+		if (route.body_arrow && route.body_columns.empty()) {
+			throw InvalidInputException("A handler of several statements is checked when it is created, so BODY ARROW "
+			                            "has to name the columns: BODY ARROW (id INTEGER, name VARCHAR)");
+		}
+		if (route.body_arrow) {
+			QuackapiSetRequestBody(con, route, nullptr);
+		}
+		try {
+			auto description = QuackapiDescribeScript(con, QuackapiScript::Parse(route.handler_sql),
+			                                          QuackapiDeclaredParams(con, route));
+			QuackapiCheckReturns(route, {description.names, description.types});
+		} catch (std::exception &ex) {
+			throw InvalidInputException("Invalid handler SQL for route \"%s\": %s", route.name,
+			                            ErrorData(ex).RawMessage());
+		}
+		return;
+	}
+	if (route.body_blob && QuackapiExecRouteParam(route.handler_sql, exec_param)) {
+		throw InvalidInputException("BODY BLOB cannot supply executable SQL");
+	}
 	if (route.body_arrow) {
 		if (QuackapiExecRouteParam(route.handler_sql, exec_param)) {
 			throw InvalidInputException("BODY ARROW cannot supply executable SQL");
@@ -965,6 +1154,9 @@ void ValidateHandler(Connection &con, const QuackapiRoute &route) {
 	if (prepared && prepared->HasError()) {
 		throw InvalidInputException("Invalid handler SQL for route \"%s\": %s", route.name, prepared->GetError());
 	}
+	if (prepared && !route.returns.empty()) {
+		QuackapiCheckReturns(route, QuackapiDescribeAnswer(con, route, *prepared));
+	}
 }
 
 //! Refuses a CACHE that could give a wrong answer, and starts watching for changes.
@@ -973,7 +1165,8 @@ void PrepareCache(ClientContext &context, Connection &con, const QuackapiRoute &
 		throw InvalidInputException("CACHE is for GET routes; \"%s\" is a %s route", route.name, route.method);
 	}
 	if (route.stream) {
-		throw InvalidInputException("CACHE keeps whole answers in memory, so it cannot be used with stream := true");
+		throw InvalidInputException("CACHE keeps whole answers in memory, so it cannot be used with stream := true or "
+		                            "FORMAT sse");
 	}
 	string exec_param;
 	if (QuackapiExecRouteParam(route.handler_sql, exec_param)) {
@@ -1006,6 +1199,43 @@ void PrepareCache(ClientContext &context, Connection &con, const QuackapiRoute &
 	QuackapiState::Get(*context.db).ResponseCache().WatchChanges(*context.db);
 }
 
+//! What ASYNC and IDEMPOTENT cannot be combined with. After the group, which may bring the REQUIRE.
+void ValidateKeptAnswers(const QuackapiRoute &route) {
+	string exec_param;
+	const bool exec_route = QuackapiExecRouteParam(route.handler_sql, exec_param);
+	for (auto &clause : {std::make_pair("ASYNC", !route.async_queue.empty()),
+	                     std::make_pair("IDEMPOTENT", !route.idempotency_header.empty())}) {
+		if (clause.second && exec_route) {
+			throw InvalidInputException("%s cannot be used on a route that runs the request's SQL", clause.first);
+		}
+		if (clause.second && route.stream) {
+			throw InvalidInputException("%s keeps the answer, so it cannot be combined with stream := true",
+			                            clause.first);
+		}
+	}
+	if (!route.async_queue.empty()) {
+		// A job keeps the request's values, and runs without the request.
+		for (auto &clause : {std::make_pair("CACHE", route.cache), std::make_pair("BODY ARROW", route.body_arrow),
+		                     std::make_pair("PAGINATE", !route.page_keys.empty())}) {
+			if (clause.second) {
+				throw InvalidInputException("ASYNC cannot be combined with %s", clause.first);
+			}
+		}
+	}
+	if (route.idempotency_header.empty()) {
+		return;
+	}
+	if (route.method == "GET" || route.method == "HEAD") {
+		throw InvalidInputException("IDEMPOTENT is for POST, PUT, PATCH and DELETE; repeating a %s is harmless",
+		                            route.method);
+	}
+	if ((route.require_auth.empty() || route.auth_optional) && !route.idempotency_shared) {
+		throw InvalidInputException("IDEMPOTENT needs REQUIRE, because a key belongs to one caller and a public route "
+		                            "cannot tell callers apart. IDEMPOTENT (shared_keys = true) lets anyone who knows "
+		                            "a key and its request read the answer");
+	}
+}
+
 string RouteStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
 	if (drop) {
@@ -1032,14 +1262,24 @@ string RouteStatement::Apply(ClientContext &context) {
 		QuackapiPaginateHandler(con, route);
 	}
 	QuackapiResolveParams(context, route.params);
+	QuackapiResolveReturns(context, route.returns);
 	if (!route.body_schema.empty()) {
 		ValidateBodySchema(con, route);
 	}
 	ValidateHandler(con, route);
+	ValidateKeptAnswers(route);
 	if (route.cache) {
 		PrepareCache(context, con, route);
 	}
+	if (!route.async_queue.empty()) {
+		QuackapiPrepareAsyncRoute(*context.db, route);
+	}
+	if (!route.idempotency_header.empty()) {
+		QuackapiPrepareIdempotentRoute(*context.db);
+	}
 	state.AddRoute(route, or_replace);
+	// Jobs may have been waiting for this route.
+	state.JobSignal()->Notify();
 	return StringUtil::Format("Route %s: %s %s", route.name, route.method, route.pattern);
 }
 

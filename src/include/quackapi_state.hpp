@@ -18,6 +18,7 @@
 
 #include "quackapi_api_keys.hpp"
 #include "quackapi_handler_cache.hpp"
+#include "quackapi_password.hpp"
 #include "quackapi_hook.hpp"
 #include "quackapi_paginate.hpp"
 #include "quackapi_response_cache.hpp"
@@ -41,22 +42,29 @@ enum class QuackapiAuthKind : uint8_t {
 	//! Signed by an identity provider; verified with the public keys at a JWKS address.
 	JWT_RS256 = 2,
 	JWT_ES256 = 3,
+	//! The sender signs the request body with a shared secret, as webhooks do.
+	HMAC = 4,
+	//! A user name and password in every request, checked against a hash a query returns.
+	BASIC = 5,
 };
 
 inline bool QuackapiAuthIsJwt(QuackapiAuthKind kind) {
-	return kind != QuackapiAuthKind::API_KEY;
+	return kind != QuackapiAuthKind::API_KEY && kind != QuackapiAuthKind::HMAC && kind != QuackapiAuthKind::BASIC;
 }
-//! "API_KEY", "JWT_HS256", "JWT_RS256" or "JWT_ES256".
+//! "API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256", "HMAC" or "BASIC".
 const char *QuackapiAuthKindName(QuackapiAuthKind kind);
+
+//! What an HMAC scheme signs, and where the signature is.
+enum class QuackapiSignatureStyle : uint8_t { STANDARD = 0, STRIPE = 1, GITHUB = 2, SLACK = 3 };
 
 //! One registered auth scheme. Secret is never exposed via table functions.
 struct QuackapiAuth {
 	string name;
 	QuackapiAuthKind kind = QuackapiAuthKind::API_KEY;
-	//! For API_KEY: header to read (default "X-API-Key"). Authorization: Bearer
-	//! is always accepted as a fallback for API_KEY.
+	//! For API_KEY: header to read (default "X-API-Key"; empty when only query_param or cookie is named).
+	//! Authorization: Bearer is always accepted as a fallback for API_KEY.
 	string header = "X-API-Key";
-	//! For JWT_HS256: HMAC secret. Empty for the other kinds.
+	//! For JWT_HS256 and HMAC: the shared secret. Empty for the other kinds.
 	string secret;
 	//! For JWT_RS256 / JWT_ES256: address of the provider's JSON Web Key Set.
 	string jwks_url;
@@ -64,7 +72,7 @@ struct QuackapiAuth {
 	string issuer;
 	string audience;
 	string audience_claim = "aud";
-	//! JWT: cookie to read the token from when there is no Authorization header. Empty = none.
+	//! JWT and API_KEY: cookie to read the credential from when no header carries one. Empty = none.
 	string cookie;
 	//! JWT: claim that names the caller's tenant, whose own database the request then uses. Empty = no tenants.
 	string tenant_claim;
@@ -74,11 +82,23 @@ struct QuackapiAuth {
 	int64_t refresh_seconds = 600;
 	//! JWKS: scopes an AI assistant asks the provider for when it signs its user in. Not checked on tokens.
 	string scope;
+	//! HMAC: also accepted, while a sender changes to a new secret.
+	string previous_secret;
+	QuackapiSignatureStyle signature_style = QuackapiSignatureStyle::STANDARD;
+	//! HMAC: how far the signed time may be from now, in either direction.
+	int64_t tolerance_sec = 300;
+	//! API_KEY: query parameter that may carry the key. Empty = none.
+	string query_param;
+	//! JWT: route that answers a user name and password with a token. Only described, for the Authorize button of
+	//! /docs.
+	string token_url;
+	//! BASIC: SELECT with $username. Its first column is the password hash; the others become claims.
+	string users_sql;
 
-	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every token must be
+	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every request must be
 	//! refused: anyone can sign with an empty key.
 	bool NeedsSecret() const {
-		return kind == QuackapiAuthKind::JWT_HS256 && secret.empty();
+		return (kind == QuackapiAuthKind::JWT_HS256 || kind == QuackapiAuthKind::HMAC) && secret.empty();
 	}
 };
 
@@ -119,6 +139,18 @@ struct QuackapiParamSpec {
 	idx_t max_length = 0;
 	//! PATTERN: a regular expression the text must match somewhere, like Pydantic's.
 	string pattern;
+	bool has_multiple_of = false;
+	Value multiple_of;
+	//! MIN_ITEMS, MAX_ITEMS: how many values a list may have. The other limits hold for each value.
+	bool has_min_items = false;
+	idx_t min_items = 0;
+	bool has_max_items = false;
+	idx_t max_items = 0;
+	//! Only for the API docs.
+	string description;
+	string example;
+	bool deprecated = false;
+	bool hidden = false;
 	//! Set from type_name and pattern when the route is created.
 	LogicalType type;
 	shared_ptr<duckdb_re2::Regex> regex;
@@ -131,6 +163,18 @@ struct QuackapiRouteDocs {
 	//! Comma-separated.
 	string tags;
 	bool deprecated = false;
+	//! HIDDEN: the route works but is not in the API description.
+	bool hidden = false;
+	//! OPENAPI '<json>': merged into what the API description says about the route.
+	string openapi;
+};
+
+//! One column that RETURNS declares.
+struct QuackapiReturnColumn {
+	string name;
+	string type_name;
+	//! Set from type_name when the route is created.
+	LogicalType type;
 };
 
 //! One durable job queue registered via CREATE QUEUE.
@@ -147,6 +191,28 @@ struct QuackapiQueue {
 	int32_t backoff_base_sec = 2;
 };
 
+//! CREATE MOUNT: a path below which another server answers what no route here does.
+struct QuackapiMount {
+	string name;
+	//! '/legacy', or '/' for everything.
+	string path;
+	//! 'http://host:port', with a path that takes the place of `path` when there is one.
+	string target;
+	string require_auth;
+	bool auth_optional = false;
+	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
+	string require_scope;
+	//! As on a route.
+	string cors;
+};
+
+//! CREATE ERROR HANDLER: what answers a request that failed.
+struct QuackapiErrorHandler {
+	//! "404", "4XX", "5XX" or "ANY".
+	string name;
+	string handler_sql;
+};
+
 //! One registered route group (FastAPI APIRouter-style prefix + default auth).
 //! Expanded into routes at CREATE ROUTE time — runtime registry stays flat.
 struct QuackapiGroup {
@@ -161,24 +227,54 @@ struct QuackapiGroup {
 	string tags;
 	//! Seam for future shared policy / middleware name. Unused in v1 — do not depend.
 	string policy;
+	//! CORS list for the routes and streams that name none themselves. Empty = the server's.
+	string cors;
+};
+
+class GraphqlSchema;
+
+//! A table, view or route that a GraphQL endpoint shows.
+struct QuackapiGraphqlTable {
+	//! As the catalog spells it.
+	string name;
+	//! The mutations it has: any of CREATE, UPDATE and REMOVE. Empty = read-only.
+	vector<QuackapiTableOperation> writes;
+	//! The name is a CREATE ROUTE's instead.
+	bool is_route = false;
+};
+
+//! CREATE GRAPHQL RELATION: how the rows of two tables belong together where no foreign key says so.
+struct QuackapiGraphqlRelation {
+	//! The field on `table`, answering with the one row of `target` whose target_columns equal its columns.
+	string name;
+	string table;
+	vector<string> columns;
+	string target;
+	vector<string> target_columns;
+	//! The field on `target` with all rows of `table` that belong to it. Empty = no such field.
+	string inverse;
 };
 
 //! Named GraphQL-over-HTTP mount (CREATE GRAPHQL ROUTE). Independent of the
 //! built-in POST /graphql global allowlist.
 struct QuackapiGraphqlRoute {
 	string name;
-	//! Upper-case HTTP method; v0 only POST for the query mount.
+	//! Upper-case HTTP method; only POST. GET serves queries as well.
 	string method = "POST";
 	//! Absolute path, trailing slash stripped (except "/"). Schema is GET path+"/schema".
 	string path;
 	//! Per-route table allowlist (required, ≥1). Does not mutate global graphql_tables.
-	vector<string> tables;
+	vector<QuackapiGraphqlTable> tables;
 	//! Empty = public. Non-empty = CREATE AUTH scheme name.
 	string require_auth;
 	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
 	string require_scope;
-	//! Row cap for each root field SELECT; 0 means default at execute time.
+	//! Rows of a list whose query gives no `limit`.
 	idx_t limit = 100;
+	//! WITH (max_depth, max_rows, introspection). 0 and an empty text stand for the global setting.
+	idx_t max_depth = 0;
+	idx_t max_rows = 0;
+	string introspection;
 };
 
 //! One registered route. Immutable once snapshotted; the registry replaces
@@ -191,6 +287,8 @@ struct QuackapiRoute {
 	int status = 200;   // success status code
 	//! Empty = public. Non-empty = name of a CREATE AUTH scheme required to call.
 	string require_auth;
+	//! REQUIRE ... OPTIONAL: a request without a credential is served too, with every claim NULL.
+	bool auth_optional = false;
 	//! Scopes that the caller's key or token needs, all of them, separated by spaces.
 	string require_scope;
 	//! PARAM specs: optional defaults + FastAPI-style numeric/string constraints.
@@ -252,6 +350,59 @@ struct QuackapiRoute {
 	shared_ptr<const QuackapiTableApi> table_api;
 	//! MCP TOOL '<description>': offer this route to AI assistants at /mcp. Empty means it is not offered.
 	string mcp_description;
+	//! ASYNC: answer 202 and run the handler as a job of this queue. Empty = the client waits for the answer.
+	string async_queue;
+	//! How long the job may run, and how long it and its answer are kept once it has ended.
+	int64_t async_timeout_sec = 3600;
+	int64_t async_keep_sec = 86400;
+	//! IDEMPOTENT: the request header with the key. Empty = the route runs every request.
+	string idempotency_header;
+	//! A request without a key gets 400 instead of running unprotected.
+	bool idempotency_required = false;
+	//! Allows a public route, where all clients share one set of keys.
+	bool idempotency_shared = false;
+	int64_t idempotency_keep_sec = 86400;
+	//! RETURNS (...): the columns of the answer, checked when the route is created and on every request.
+	vector<QuackapiReturnColumn> returns;
+	//! CORS '<origins>': who may call this route from a web page. Empty = the server's cors_origins, "none" = nobody.
+	string cors;
+	//! WITH (extra := 'forbid'): refuse query parameters and body fields that the handler does not read.
+	bool forbid_extra = false;
+};
+
+//! CREATE WEBHOOK: where messages go and how they are signed. The secret is never shown.
+struct QuackapiWebhook {
+	string name;
+	//! Empty = every message names its own address, and each address has its own secret derived from `secret`.
+	string url;
+	//! "whsec_" and the key in base64, as Standard Webhooks writes it.
+	string secret;
+	string queue = "webhooks";
+	//! For one attempt, from connecting to the end of the answer.
+	int64_t timeout_sec = 10;
+	bool allow_http = false;
+	bool allow_private = false;
+};
+
+//! Wakes the background workers when there may be a job. Shared, so a worker can wait without holding the database.
+struct QuackapiJobSignal {
+	std::mutex mutex;
+	std::condition_variable changed;
+	uint64_t count = 0;
+
+	void Notify() {
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			count++;
+		}
+		changed.notify_all();
+	}
+};
+
+//! The idempotency keys whose request is running now, each with the fingerprint of that request.
+struct QuackapiRunningKeys {
+	std::mutex mutex;
+	unordered_map<string, string> fingerprints;
 };
 
 //! Row-access policy: predicate over table columns + $claims_* (JWT/auth claims).
@@ -309,10 +460,14 @@ struct QuackapiStream {
 	QuackapiStreamTransport transport = QuackapiStreamTransport::SSE;
 	//! Auth scheme checked before the stream opens (REQUIRE, or the group's). Empty = public.
 	string require_auth;
+	//! REQUIRE ... OPTIONAL, as on a route.
+	bool auth_optional = false;
 	//! Scopes the credential must all have (SCOPE), separated by spaces. Empty = none.
 	string require_scope;
 	//! Group whose prefix and auth this stream took; its middleware runs too.
 	string group_name;
+	//! As for a route.
+	string cors;
 };
 
 //! Per-database quackapi state: the route registry, auth registry, and running servers.
@@ -320,6 +475,9 @@ struct QuackapiStream {
 //! touches the user's catalog and state dies with the database.
 class QuackapiState : public ObjectCacheEntry {
 public:
+	//! Passwords of BASIC schemes.
+	QuackapiPasswordChecker passwords;
+
 	static constexpr const char *CACHE_KEY = "quackapi_state";
 
 	~QuackapiState() override;
@@ -389,6 +547,18 @@ public:
 	vector<QuackapiHook> SnapshotHooks();
 
 	//! CREATE [OR REPLACE] GROUP. Throws on duplicate name unless or_replace.
+	void AddMount(const QuackapiMount &mount, bool or_replace);
+	bool DropMount(const string &name);
+	//! The mount with the longest path that covers this one.
+	bool FindMount(const string &path, QuackapiMount &out);
+	vector<QuackapiMount> SnapshotMounts();
+
+	void AddErrorHandler(const QuackapiErrorHandler &handler, bool or_replace);
+	bool DropErrorHandler(const string &name);
+	//! The handler for exactly this status, else for its class, else for any.
+	bool FindErrorHandler(int status, QuackapiErrorHandler &out);
+	vector<QuackapiErrorHandler> SnapshotErrorHandlers();
+
 	void AddGroup(const QuackapiGroup &group, bool or_replace);
 	//! DROP GROUP. Does NOT cascade-drop member routes. Returns false if missing.
 	bool DropGroup(const string &name);
@@ -417,6 +587,20 @@ public:
 	//! Lookup by name. Returns false if not registered.
 	bool GetQueue(const string &name, QuackapiQueue &out);
 	vector<QuackapiQueue> SnapshotQueues();
+
+	//! CREATE [OR REPLACE] WEBHOOK. Throws on duplicate name unless or_replace.
+	void AddWebhook(const QuackapiWebhook &webhook, bool or_replace);
+	bool DropWebhook(const string &name);
+	bool GetWebhook(const string &name, QuackapiWebhook &out);
+	vector<QuackapiWebhook> SnapshotWebhooks();
+
+	const std::shared_ptr<QuackapiJobSignal> &JobSignal() const {
+		return job_signal;
+	}
+	QuackapiRunningKeys &RunningKeys() {
+		return running_keys;
+	}
+
 	//! Shared queue delivery fence for this database. It serializes dequeue,
 	//! expiry recovery, acknowledgement, retry, and lease renewal across static
 	//! and loadable copies of the extension.
@@ -475,26 +659,31 @@ public:
 	bool UnbindMaskingPolicy(const string &table_name, const string &column_name);
 	vector<QuackapiMaskingBinding> SnapshotMaskingBindings();
 
-	// --- Thin GraphQL v0 table allowlist (built-in POST /graphql) ---
-	// Empty allowlist = open mode (all main-schema tables, v0 default).
-	// Non-empty = only registered tables appear in /graphql and /graphql/schema.
+	// --- Tables of the built-in POST /graphql; none are shown until registered ---
 	//! Register a main-schema table/view for GraphQL. Throws on duplicate unless or_replace.
-	void AddGraphqlTable(const string &table_name, bool or_replace);
-	//! Remove one table from the allowlist. Returns false if not registered.
-	bool DropGraphqlTable(const string &table_name);
-	//! Clear allowlist → open catalog mode.
+	void AddGraphqlTable(const QuackapiGraphqlTable &table, bool or_replace);
+	//! Returns false if not registered.
+	bool DropGraphqlTable(const string &name, bool is_route);
 	void ClearGraphqlTables();
-	//! Sorted snapshot of registered table names (empty in open mode).
-	vector<string> SnapshotGraphqlTables();
+	//! Sorted by name.
+	vector<QuackapiGraphqlTable> SnapshotGraphqlTables();
+
+	// --- CREATE GRAPHQL RELATION, for every GraphQL endpoint that shows both tables ---
+	void AddGraphqlRelation(const QuackapiGraphqlRelation &relation, bool or_replace);
+	bool DropGraphqlRelation(const string &table, const string &name);
+	vector<QuackapiGraphqlRelation> SnapshotGraphqlRelations();
 
 	// --- Named GraphQL mounts (CREATE GRAPHQL ROUTE) ---
 	void AddGraphqlRoute(const QuackapiGraphqlRoute &route, bool or_replace);
 	bool DropGraphqlRoute(const string &name);
-	//! Exact path match (normalized). method upper-case.
-	bool GetGraphqlRouteByPath(const string &path, const string &method, QuackapiGraphqlRoute &out);
-	//! True when path is a registered route's schema URL (GET path+"/schema").
-	bool GetGraphqlRouteBySchemaPath(const string &path, QuackapiGraphqlRoute &out);
+	//! `path` without a trailing slash.
+	bool GetGraphqlRoute(const string &path, QuackapiGraphqlRoute &out);
 	vector<QuackapiGraphqlRoute> SnapshotGraphqlRoutes();
+
+	//! The schema last made for `key`, unless the catalogs have changed since. Null when there is none.
+	shared_ptr<const GraphqlSchema> FindGraphqlSchema(const string &key, const QuackapiCatalogStamp &stamp);
+	void KeepGraphqlSchema(const string &key, const QuackapiCatalogStamp &stamp,
+	                       shared_ptr<const GraphqlSchema> schema);
 
 private:
 	void AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes, bool or_replace);
@@ -531,6 +720,12 @@ private:
 	std::mutex groups_mutex;
 	vector<QuackapiGroup> groups;
 
+	std::mutex mounts_mutex;
+	vector<QuackapiMount> mounts;
+
+	std::mutex error_handlers_mutex;
+	vector<QuackapiErrorHandler> error_handlers;
+
 	std::mutex auths_mutex;
 	vector<QuackapiAuth> auths;
 	QuackapiApiKeys api_keys;
@@ -542,17 +737,24 @@ private:
 	//! independent mutex, allowing concurrent HTTP workers to bypass the fence.
 	std::mutex dequeue_claim_mutex;
 
+	std::mutex webhooks_mutex;
+	vector<QuackapiWebhook> webhooks;
+	const std::shared_ptr<QuackapiJobSignal> job_signal = std::make_shared<QuackapiJobSignal>();
+	QuackapiRunningKeys running_keys;
+
 	std::mutex policies_mutex;
 	vector<QuackapiRowAccessPolicy> row_access_policies;
 	vector<QuackapiMaskingPolicy> masking_policies;
 	vector<QuackapiRowAccessBinding> row_access_bindings;
 	vector<QuackapiMaskingBinding> masking_bindings;
 
-	//! GraphQL allowlist (case-sensitive catalog names, like duckdb_tables).
+	//! Guards the three GraphQL registries and the schemas made from them.
 	std::mutex graphql_mutex;
-	vector<string> graphql_tables;
+	vector<QuackapiGraphqlTable> graphql_tables;
+	vector<QuackapiGraphqlRelation> graphql_relations;
 	//! Named GraphQL path mounts (independent of graphql_tables).
 	vector<QuackapiGraphqlRoute> graphql_routes;
+	unordered_map<string, std::pair<QuackapiCatalogStamp, shared_ptr<const GraphqlSchema>>> graphql_schemas;
 
 	std::mutex servers_mutex;
 	unordered_map<string, unique_ptr<QuackapiHttpServer>> servers;

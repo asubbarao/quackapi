@@ -5,6 +5,8 @@
 #include "quackapi_arrow.hpp"
 #include "quackapi_query_log.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_error_handler.hpp"
+#include "quackapi_mount.hpp"
 #include "quackapi_password.hpp"
 
 #include <atomic>
@@ -56,6 +58,7 @@
 #include "quackapi_table_api.hpp"
 #include "quackapi_trace.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_webhook.hpp"
 
 namespace duckdb {
 
@@ -224,6 +227,94 @@ static T BindOptionValue(ClientContext &context, TableFunctionBindInput &input, 
 	return value;
 }
 
+//! Options about origins, hosts, HTTPS and what answers give away. quackapi_request takes them too, for tests.
+static void AddEdgeParameters(TableFunction &function) {
+	for (auto name : {"cors_methods", "cors_headers", "cors_expose_headers", "trusted_hosts"}) {
+		AddNamedParameter(function, name, LogicalType::VARCHAR);
+	}
+	for (auto name : {"cors_credentials", "https_redirect", "security_headers", "hide_errors", "strict_content_type"}) {
+		AddNamedParameter(function, name, LogicalType::BOOLEAN);
+	}
+	AddNamedParameter(function, "cors_origins", LogicalType::VARCHAR);
+	AddNamedParameter(function, "cors_max_age", LogicalType::BIGINT);
+}
+
+static void BindEdgeOptions(TableFunctionBindInput &input, const string &cors_origins, QuackapiEdgeOptions &edge) {
+	auto read = [&](const char *name, auto &target) {
+		auto entry = input.named_parameters.find(name);
+		if (entry == input.named_parameters.end()) {
+			return;
+		}
+		if (entry->second.IsNull()) {
+			throw InvalidInputException("%s must not be NULL", name);
+		}
+		target = entry->second.GetValue<typename std::decay<decltype(target)>::type>();
+	};
+	read("cors_methods", edge.cors_methods);
+	read("cors_headers", edge.cors_headers);
+	read("cors_expose_headers", edge.cors_expose_headers);
+	read("cors_credentials", edge.cors_credentials);
+	read("cors_max_age", edge.cors_max_age_sec);
+	read("trusted_hosts", edge.trusted_hosts);
+	read("https_redirect", edge.https_redirect);
+	read("security_headers", edge.security_headers);
+	read("hide_errors", edge.hide_errors);
+	read("strict_content_type", edge.strict_content_type);
+	QuackapiCheckEdgeOptions(edge, cors_origins);
+}
+
+static void AddDocsParameters(TableFunction &function) {
+	AddNamedParameter(function, "docs", LogicalType::BOOLEAN);
+	for (auto name : {"api_title", "api_version", "api_description", "openapi", "docs_url", "redoc_url", "openapi_url",
+	                  "docs_assets", "swagger_ui_parameters"}) {
+		AddNamedParameter(function, name, LogicalType::VARCHAR);
+	}
+}
+
+static void BindDocsOptions(TableFunctionBindInput &input, QuackapiServeOptions &options) {
+	auto docs = input.named_parameters.find("docs");
+	if (docs != input.named_parameters.end() && !docs->second.IsNull()) {
+		options.docs = docs->second.GetValue<bool>();
+	}
+	auto &info = options.api_info;
+	auto read = [&](const string &name, string &target) {
+		auto entry = input.named_parameters.find(Identifier(name));
+		if (entry != input.named_parameters.end() && !entry->second.IsNull()) {
+			target = entry->second.GetValue<string>();
+		}
+	};
+	read("api_title", info.title);
+	read("api_version", info.version);
+	read("api_description", info.description);
+	read("openapi", info.openapi);
+	read("swagger_ui_parameters", info.swagger_ui_parameters);
+	for (auto json : {&info.openapi, &info.swagger_ui_parameters}) {
+		if (!json->empty() && !QuackapiIsJsonObject(*json)) {
+			throw InvalidInputException("%s must be a JSON object",
+			                            json == &info.openapi ? "openapi" : "swagger_ui_parameters");
+		}
+	}
+	read("docs_assets", info.docs_assets);
+	StringUtil::RTrim(info.docs_assets, "/");
+	read("docs_url", info.docs_url);
+	read("redoc_url", info.redoc_url);
+	read("openapi_url", info.openapi_url);
+	for (auto url : {&info.docs_url, &info.redoc_url, &info.openapi_url}) {
+		if (url->empty()) {
+			continue;
+		}
+		if ((*url)[0] != '/' || url->size() < 2 || url->back() == '/') {
+			throw InvalidInputException(
+			    "docs_url, redoc_url and openapi_url are paths such as '/docs', or '' for none");
+		}
+	}
+	if (info.openapi_url.empty()) {
+		// Both pages read the document.
+		info.docs_url.clear();
+		info.redoc_url.clear();
+	}
+}
+
 static void BindResourceLimits(ClientContext &context, TableFunctionBindInput &input, QuackapiServeOptions &opts) {
 	auto read = [&](const string &name, int64_t fallback, int64_t maximum) {
 		int64_t value = BindOptionValue<int64_t>(context, input, name, "quackapi_" + name, fallback);
@@ -239,6 +330,10 @@ static void BindResourceLimits(ClientContext &context, TableFunctionBindInput &i
 	opts.max_pending_requests =
 	    static_cast<int32_t>(read("max_pending_requests", QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS, 100000));
 	opts.max_streams = static_cast<int32_t>(read("max_streams", 1000, 100000));
+	opts.job_workers = BindOptionValue<int32_t>(context, input, "job_workers", "quackapi_job_workers", 2);
+	if (opts.job_workers < 0 || opts.job_workers > 64) {
+		throw InvalidInputException("job_workers must be between 0 and 64");
+	}
 	opts.slow_request_ms = read("slow_request_ms", 1000, 86400000);
 	auto error_format = StringUtil::Lower(
 	    BindOptionValue<string>(context, input, "error_format", "quackapi_error_format", "detail", true));
@@ -308,6 +403,7 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		bind_data->static_dir = static_entry->second.GetValue<string>();
 	}
 	bind_data->cors_origins = BindOptionValue<string>(context, input, "cors_origins", "quackapi_cors_origins", "");
+	BindEdgeOptions(input, bind_data->cors_origins, bind_data->limits.edge);
 	// memory_limit named param wins; else fall back to SET quackapi_memory_limit.
 	// Empty means "not provided" — ApplyQuackapiServerDefaults leaves memory_limit alone.
 	bind_data->memory_limit = BindOptionValue<string>(context, input, "memory_limit", "quackapi_memory_limit", "");
@@ -457,18 +553,7 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 			                            option.first);
 		}
 	}
-	auto docs_entry = input.named_parameters.find("docs");
-	if (docs_entry != input.named_parameters.end() && !docs_entry->second.IsNull()) {
-		bind_data->limits.docs = docs_entry->second.GetValue<bool>();
-	}
-	for (auto &field : {std::make_pair("api_title", &bind_data->limits.api_info.title),
-	                    std::make_pair("api_version", &bind_data->limits.api_info.version),
-	                    std::make_pair("api_description", &bind_data->limits.api_info.description)}) {
-		auto entry = input.named_parameters.find(field.first);
-		if (entry != input.named_parameters.end() && !entry->second.IsNull()) {
-			*field.second = entry->second.GetValue<string>();
-		}
-	}
+	BindDocsOptions(input, bind_data->limits);
 	auto cache_entry = input.named_parameters.find("handler_cache");
 	if (cache_entry != input.named_parameters.end()) {
 		if (cache_entry->second.IsNull()) {
@@ -769,6 +854,12 @@ static unique_ptr<FunctionData> RequestBind(ClientContext &context, TableFunctio
 	auto bind_data = make_uniq<RequestBindData>();
 	BindResourceLimits(context, input, bind_data->limits);
 	BindAccessLogPrivacy(context, input, bind_data->limits);
+	auto cors = input.named_parameters.find("cors_origins");
+	if (cors != input.named_parameters.end() && !cors->second.IsNull()) {
+		bind_data->limits.cors_origins = cors->second.GetValue<string>();
+	}
+	BindEdgeOptions(input, bind_data->limits.cors_origins, bind_data->limits.edge);
+	BindDocsOptions(input, bind_data->limits);
 	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
 		throw InvalidInputException("quackapi_request: method and path must be non-NULL");
 	}
@@ -907,7 +998,8 @@ static TableFunction RoutesFunction() {
 	     {"mcp_tool", LogicalType::VARCHAR},
 	     {"require_scope", LogicalType::VARCHAR},
 	     {"execution_path", LogicalType::VARCHAR},
-	     {"execution_path_reason", LogicalType::VARCHAR}},
+	     {"execution_path_reason", LogicalType::VARCHAR},
+	     {"auth_optional", LogicalType::BOOLEAN}},
 	    ListRoutes, [](const ListedRoute &entry) -> vector<Value> {
 		    auto &route = entry.route;
 		    auto path = QuackapiExecutionPathName(entry.handler.path);
@@ -928,7 +1020,8 @@ static TableFunction RoutesFunction() {
 		            route.mcp_description.empty() ? Value() : Value(route.mcp_description),
 		            Value(route.require_scope),
 		            path ? Value(path) : Value(),
-		            Value(entry.handler.reason)};
+		            Value(entry.handler.reason),
+		            Value::BOOLEAN(route.auth_optional)};
 	    });
 }
 
@@ -1116,6 +1209,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS));
 	config.AddExtensionOption("quackapi_max_streams", "Maximum open SSE streams, WebSockets and streamed answers",
 	                          LogicalType::BIGINT, Value::BIGINT(1000));
+	config.AddExtensionOption("quackapi_job_workers",
+	                          "Jobs of ASYNC routes that run at once (0: no background work in this server)",
+	                          LogicalType::INTEGER, Value::INTEGER(2));
 	config.AddExtensionOption(
 	    "quackapi_selfdispatch_max_threads",
 	    "quackapi_selfdispatch tasks admitted to DuckDB's native scheduler at once; past it, rows run "
@@ -1125,8 +1221,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "How many quackapi_selfdispatch and quackapi_request calls may nest inside one another; "
 	                          "a deeper dispatch returns a 422 receipt and a deeper request a 508 response",
 	                          LogicalType::BIGINT, Value::BIGINT(32));
-	config.AddExtensionOption("quackapi_graphql_allow_all", "Explicit legacy opt-in to public GraphQL catalog exposure",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	// quackapi_serve() / quackapi_serve(port) with batteries-included options.
 	// All logging / health / server SETs ON by default; every knob overridable.
 	// Also carries compression + compression_min_bytes + http_client.
@@ -1134,7 +1228,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	TableFunction serve("quackapi_serve", {LogicalType::INTEGER}, ServeExec, ServeBind);
 	AddNamedParameter(serve, "host", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "static_dir", LogicalType::VARCHAR);
-	AddNamedParameter(serve, "cors_origins", LogicalType::VARCHAR);
+	AddEdgeParameters(serve);
 	AddNamedParameter(serve, "error_format", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "memory_limit", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "log_level", LogicalType::VARCHAR);
@@ -1166,10 +1260,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "admin_claim", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "cancel_on_disconnect", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "handler_cache", LogicalType::BOOLEAN);
-	AddNamedParameter(serve, "docs", LogicalType::BOOLEAN);
-	AddNamedParameter(serve, "api_title", LogicalType::VARCHAR);
-	AddNamedParameter(serve, "api_version", LogicalType::VARCHAR);
-	AddNamedParameter(serve, "api_description", LogicalType::VARCHAR);
+	AddDocsParameters(serve);
 	AddNamedParameter(serve, "query_timeout_ms", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_response_bytes", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_request_bytes", LogicalType::BIGINT);
@@ -1179,6 +1270,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "otlp_headers", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
 	AddNamedParameter(serve, "trace_sample", LogicalType::DOUBLE);
 	AddNamedParameter(serve, "service_name", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "job_workers", LogicalType::INTEGER);
 	serve_set.AddFunction(serve);
 	serve_set.AddFunction(WithoutPositionalArguments(serve));
 	loader.RegisterFunction(serve_set);
@@ -1205,6 +1297,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	TableFunction request2("quackapi_request", {LogicalType::VARCHAR, LogicalType::VARCHAR}, RequestExec, RequestBind);
 	AddNamedParameter(request2, "headers", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
 	AddNamedParameter(request2, "access_log", LogicalType::ANY);
+	AddEdgeParameters(request2);
+	AddDocsParameters(request2);
 	AddNamedParameter(request2, "log_level", LogicalType::VARCHAR);
 	AddNamedParameter(request2, "slow_request_ms", LogicalType::BIGINT);
 	AddNamedParameter(request2, "log_headers", LogicalType::VARCHAR);
@@ -1230,6 +1324,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterQuackapiRecordingFunctions(loader);
 	RegisterQuackapiReplayFunction(loader);
 	loader.RegisterFunction(GetQuackapiGroupsFunction());
+	RegisterQuackapiErrorHandlerFunctions(loader);
+	RegisterQuackapiMountFunctions(loader);
 	loader.RegisterFunction(GetQuackapiStaticsFunction());
 	loader.RegisterFunction(GetQuackapiHooksFunction());
 	// Definitions kept in the database file: quackapi_save / _restore / _saved / _forget.
@@ -1259,6 +1355,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Durable broker-less job queue (CREATE QUEUE + enqueue/dequeue/ack/nack).
 	// Backing store is the plain quackapi_jobs table; worker = compose cronjob.
 	RegisterQuackapiQueueFunctions(loader);
+	RegisterQuackapiWebhookFunctions(loader);
 	RegisterQuackapiErrorFunction(loader);
 	RegisterQuackapiPasswordFunctions(loader);
 	loader.RegisterFunction(GetQuackapiMiddlewaresFunction());
@@ -1267,25 +1364,28 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// that turn a real web-app source tree into route/model IR rows.
 	RegisterQuackapiFromXFunctions(loader);
 
-	// Thin GraphQL allowlist + named route inspection (CREATE GRAPHQL … DDL).
-	RegisterQuackapiGraphqlFunctions(loader);
+	// Listings and settings of CREATE GRAPHQL ….
+	RegisterQuackapiGraphql(loader);
 
 	// CREATE ROUTE / GROUP / AUTH / QUEUE / POLICY / STREAM / API FOR TABLE /
 	// GRAPHQL FOR TABLE / GRAPHQL ROUTE — all first-class nouns registered.
 	ExtensionCallbackManager::Get(db).Register(RouteDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(GroupDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(ErrorHandlerDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(MountDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(StaticDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(HookDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(AuthDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(LoginDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(TableApiDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(QueueDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(WebhookDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(MiddlewareDdlParserExtension());
 	// CREATE ROW ACCESS / MASKING POLICY + ALTER TABLE policy bind
 	ExtensionCallbackManager::Get(db).Register(PolicyDdlParserExtension());
 	// CREATE STREAM (SSE)
 	ExtensionCallbackManager::Get(db).Register(StreamDdlParserExtension());
-	// CREATE / DROP GRAPHQL FOR TABLE (+ DROP GRAPHQL ALL) + GRAPHQL ROUTE
+	// CREATE / DROP GRAPHQL FOR TABLE (+ DROP GRAPHQL ALL), GRAPHQL ROUTE, GRAPHQL RELATION
 	ExtensionCallbackManager::Get(db).Register(GraphqlDdlParserExtension());
 }
 

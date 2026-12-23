@@ -6,6 +6,7 @@
 #include "quackapi_api_keys.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
+#include "quackapi_edge.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -43,11 +44,15 @@ string ParseGroupOptions(string &rest, QuackapiGroup &group) {
 			return QuackapiConsumeScopes(literal, group.require_scope);
 		} else if (key == "tags") {
 			group.tags = value;
+		} else if (key == "cors") {
+			group.cors = value;
+			auto error = StringUtil::CIEquals(value, "none") ? string() : QuackapiCheckOrigins(value);
+			return error.empty() ? error : "GROUP cors: " + error;
 		} else if (key == "policy") {
 			// Seam for future shared policy; stored, unused at request time in v1.
 			group.policy = value;
 		} else {
-			return "Unknown GROUP option \"" + key + "\" — expected prefix, auth, scope, tags, policy";
+			return "Unknown GROUP option \"" + key + "\" — expected prefix, auth, scope, tags, cors, policy";
 		}
 		return string();
 	});
@@ -83,8 +88,13 @@ string ParseGroupKeywords(string &rest, QuackapiGroup &group) {
 			if (!error.empty()) {
 				return error;
 			}
+		} else if (QuackapiConsumeKeyword(rest, "CORS")) {
+			auto error = QuackapiParseCors(rest, group.cors);
+			if (!error.empty()) {
+				return error;
+			}
 		} else {
-			return "Unexpected token in CREATE GROUP — expected TAGS, REQUIRE or SCOPE";
+			return "Unexpected token in CREATE GROUP — expected TAGS, REQUIRE, SCOPE or CORS";
 		}
 	}
 	return string();
@@ -92,12 +102,13 @@ string ParseGroupKeywords(string &rest, QuackapiGroup &group) {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] [API] GROUP <name> WITH (
-//!     prefix='/abs', [auth=<name>|require=<name>], [scope='<scopes>'], [tags='csv'], [policy=<name>]
+//!     prefix='/abs', [auth=<name>|require=<name>], [scope='<scopes>'], [tags='csv'], [cors='<origins>'],
+//!     [policy=<name>]
 //!   )
 //!   DROP [API] GROUP <name>
 //!
 //! Also accepts positional-ish keywords without WITH for SPEC compatibility:
-//!   CREATE API GROUP <name> PREFIX '/p' [TAGS 't'] [REQUIRE <auth>] [SCOPE '<scopes>']
+//!   CREATE API GROUP <name> PREFIX '/p' [TAGS 't'] [REQUIRE <auth>] [SCOPE '<scopes>'] [CORS '<origins>']
 ParserExtensionParseResult GroupDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
 	GroupStatement statement;
@@ -183,10 +194,12 @@ TableFunction GetQuackapiGroupsFunction() {
 	     {"require_auth", LogicalType::VARCHAR},
 	     {"tags", LogicalType::VARCHAR},
 	     {"members", LogicalType::VARCHAR},
-	     {"require_scope", LogicalType::VARCHAR}},
+	     {"require_scope", LogicalType::VARCHAR},
+	     {"cors", LogicalType::VARCHAR}},
 	    SnapshotGroupEntries, [](const GroupEntry &entry) -> vector<Value> {
 		    return {Value(entry.group.name), Value(entry.group.prefix), Value(entry.group.require_auth),
-		            Value(entry.group.tags), Value(entry.members),      Value(entry.group.require_scope)};
+		            Value(entry.group.tags), Value(entry.members),      Value(entry.group.require_scope),
+		            Value(entry.group.cors)};
 	    });
 }
 

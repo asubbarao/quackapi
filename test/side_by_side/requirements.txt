@@ -1,5 +1,7 @@
 duckdb==2.0.0
 fastapi==0.168.4
+pyjwt
 python-multipart
+strawberry-graphql[fastapi]==0.348.0
 uvicorn[standard]
 websockets

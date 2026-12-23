@@ -1,0 +1,335 @@
+# name: test/sql/quackapi_graphql_query.test
+# description: GraphQL queries: relations, filters, paging, aggregates, variables, fragments and column types
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TYPE mood AS ENUM ('happy', 'sad');
+
+statement ok
+CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, mood mood, joined DATE, tags VARCHAR[], extra JSON,
+  balance DECIMAL(10, 2), place STRUCT(x INTEGER, y DOUBLE), big HUGEINT, links MAP(VARCHAR, INTEGER));
+
+statement ok
+COMMENT ON COLUMN users.name IS 'What to call them';
+
+statement ok
+CREATE TABLE posts (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES users (id), editor_id INTEGER REFERENCES users (id),
+  title VARCHAR, score DOUBLE);
+
+statement ok
+CREATE TABLE comments (id INTEGER PRIMARY KEY, post_id INTEGER REFERENCES posts (id), body VARCHAR);
+
+statement ok
+CREATE TABLE cities (name VARCHAR, "country code" VARCHAR);
+
+statement ok
+CREATE VIEW titles AS SELECT id, title FROM posts;
+
+statement ok
+INSERT INTO users VALUES
+  (1, 'ada', 'happy', '2025-02-03', ['a', 'b'], '{"k": [1, 2]}', 12.50, {'x': 1, 'y': 2.5}, 170141183460469231731687303715884105727, MAP {'z': 1}),
+  (2, 'bob', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (3, 'cy', 'sad', '2026-01-01', [], '"text"', 1, {'x': NULL, 'y': 'nan'::DOUBLE}, 0, MAP {});
+
+statement ok
+INSERT INTO posts VALUES (1, 1, 2, 'first', 1.5), (2, 1, NULL, 'second', 2.5), (3, 2, 1, 'third', NULL), (4, NULL, NULL, 'nobody''s', 9);
+
+statement ok
+INSERT INTO comments VALUES (1, 1, 'c1'), (2, 1, 'c2'), (3, 3, 'c3');
+
+statement ok
+CREATE GRAPHQL FOR TABLE users, posts, comments, cities, titles;
+
+statement ok
+CREATE MACRO ask(q, v := '{}') AS TABLE
+  SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', json_object('query', q, 'variables', v::JSON)::VARCHAR);
+
+# Every column type, as the client sees it.
+query II
+FROM ask('{ users { id name mood joined tags extra balance place big links __typename } }');
+----
+200	{"data":{"users":[{"id":1,"name":"ada","mood":"happy","joined":"2025-02-03","tags":["a","b"],"extra":{"k":[1,2]},"balance":12.50,"place":{"x":1,"y":2.5},"big":170141183460469231731687303715884105727,"links":{"z":1},"__typename":"users"},{"id":2,"name":"bob","mood":null,"joined":null,"tags":null,"extra":null,"balance":null,"place":null,"big":null,"links":null,"__typename":"users"},{"id":3,"name":"cy","mood":"sad","joined":"2026-01-01","tags":[],"extra":"text","balance":1.00,"place":{"x":null,"y":null},"big":0,"links":{},"__typename":"users"}]}}
+
+# Relations of relations, both ways, with the client's own names.
+query II
+FROM ask('{ people: users(order_by: [{name: desc}], limit: 2) { name posts_by_author_id(order_by: [{score: desc}]) {
+  t: title comments { body post { id author { name } } } comments_aggregate { count } } } }');
+----
+200	{"data":{"people":[{"name":"cy","posts_by_author_id":[]},{"name":"bob","posts_by_author_id":[{"t":"third","comments":[{"body":"c3","post":{"id":3,"author":{"name":"bob"}}}],"comments_aggregate":{"count":1}}]}]}}
+
+# A limit counts for each parent, not for all of them together.
+query II
+FROM ask('{ users { id posts_by_author_id(limit: 1, order_by: [{id: desc}]) { id } } }');
+----
+200	{"data":{"users":[{"id":1,"posts_by_author_id":[{"id":2}]},{"id":2,"posts_by_author_id":[{"id":3}]},{"id":3,"posts_by_author_id":[]}]}}
+
+query II
+FROM ask('{ users { id posts_by_author_id(limit: 1, offset: 1) { id } } }');
+----
+200	{"data":{"users":[{"id":1,"posts_by_author_id":[{"id":2}]},{"id":2,"posts_by_author_id":[]},{"id":3,"posts_by_author_id":[]}]}}
+
+# Filters: columns, relations, AND, OR and NOT.
+query II
+FROM ask('{ posts(where: {score: {gte: 2}, title: {contains: "s"}}) { id } }');
+----
+200	{"data":{"posts":[{"id":2},{"id":4}]}}
+
+query II
+FROM ask('{ posts(where: {OR: [{author: {name: {startswith: "b"}}}, {comments: {body: {eq: "c2"}}}]}) { id title } }');
+----
+200	{"data":{"posts":[{"id":1,"title":"first"},{"id":3,"title":"third"}]}}
+
+# NOT is for everything the condition is not true for, a row without a value included.
+query II
+FROM ask('{ posts(where: {NOT: {score: {lt: 2}}}) { id score } }');
+----
+200	{"data":{"posts":[{"id":2,"score":2.5},{"id":3,"score":null},{"id":4,"score":9.0}]}}
+
+query II
+FROM ask('{ posts(where: {id: {in: [4, 2]}, AND: [{author: {id: {isnull: false}}}, {}]}) { id } }');
+----
+200	{"data":{"posts":[{"id":2}]}}
+
+query II
+FROM ask('{ posts(where: {id: {in: []}}) { id } none: posts(where: {OR: []}) { id } }');
+----
+200	{"data":{"posts":[],"none":[]}}
+
+query II
+FROM ask('{ posts(where: {score: {eq: null}}) { id } }');
+----
+200	{"errors":[{"message":"\"score\" cannot be compared with null. Use isnull instead.","locations":[{"line":1,"column":29}],"path":["posts"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+
+query II
+FROM ask('{ users(where: {mood: {eq: sad}, joined: {gt: "2025-12-31"}}) { id } bad: users(where: {joined: {gt: "soon"}}) { id } }');
+----
+200	{"errors":[{"message":"Input should be a valid DATE, to compare with \"joined\".","locations":[{"line":1,"column":102}],"path":["bad"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+
+query II
+FROM ask('{ users(where: {name: {eq: "x'' OR 1=1 --"}}) { id } }');
+----
+200	{"data":{"users":[]}}
+
+# Paging.
+query II
+FROM ask('{ posts(after: 2, limit: 1) { id } down: posts(after: 3, order_by: {id: desc}) { id } }');
+----
+200	{"data":{"posts":[{"id":3}],"down":[{"id":2},{"id":1}]}}
+
+query II
+FROM ask('{ posts(after: 2, order_by: {title: asc}) { id } }');
+----
+200	{"errors":[{"message":"\"after\" pages by the key. Order by \"id\" alone, or page with offset.","locations":[{"line":1,"column":16}],"path":["posts"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+
+query II
+FROM ask('{ posts(limit: 1001) { id } }');
+----
+200	{"errors":[{"message":"\"limit\" must be between 0 and 1000.","locations":[{"line":1,"column":16}],"path":["posts"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+
+query II
+FROM ask('{ posts(offset: -1) { id } }');
+----
+200	{"errors":[{"message":"\"offset\" must be between 0 and 2147483647.","locations":[{"line":1,"column":17}],"path":["posts"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+
+# One row, by its key.
+query II
+FROM ask('{ users_by_id(id: 1) { name posts_by_editor_id { title } } nobody: users_by_id(id: 9) { name } }');
+----
+200	{"data":{"users_by_id":{"name":"ada","posts_by_editor_id":[{"title":"third"}]},"nobody":null}}
+
+# Aggregates.
+query II
+FROM ask('{ posts_aggregate { count sum { score id } avg { score } min { title } max { title score } count_distinct { author_id } } }');
+----
+200	{"data":{"posts_aggregate":{"count":4,"sum":{"score":13.0,"id":10},"avg":{"score":4.333333333333333},"min":{"title":"first"},"max":{"title":"third","score":9.0},"count_distinct":{"author_id":2}}}}
+
+query II
+FROM ask('{ users { id posts_by_author_id_aggregate(where: {score: {gt: 1}}) { count __typename sum { score __typename } count_distinct { title } } } }');
+----
+200	{"data":{"users":[{"id":1,"posts_by_author_id_aggregate":{"count":2,"__typename":"posts_aggregate","sum":{"score":4.0,"__typename":"posts_sum"},"count_distinct":{"title":2}}},{"id":2,"posts_by_author_id_aggregate":{"count":0,"__typename":"posts_aggregate","sum":{"score":null,"__typename":"posts_sum"},"count_distinct":{"title":0}}},{"id":3,"posts_by_author_id_aggregate":{"count":0,"__typename":"posts_aggregate","sum":{"score":null,"__typename":"posts_sum"},"count_distinct":{"title":0}}}]}}
+
+query II
+FROM ask('{ posts_groups(by: [author_id], order_by: [{count: desc}, {key: {author_id: asc}}]) { key { author_id title } count sum { score } } }');
+----
+200	{"data":{"posts_groups":[{"key":{"author_id":1,"title":null},"count":2,"sum":{"score":4.0}},{"key":{"author_id":2,"title":null},"count":1,"sum":{"score":null}},{"key":{"author_id":null,"title":null},"count":1,"sum":{"score":9.0}}]}}
+
+query II
+FROM ask('{ posts_groups(by: [author_id], order_by: {sum: {score: desc}}, limit: 1, offset: 1) { key { author_id } } }');
+----
+200	{"data":{"posts_groups":[{"key":{"author_id":1}}]}}
+
+query II
+FROM ask('{ posts_groups(by: []) { count } }');
+----
+200	{"errors":[{"message":"\"by\" needs at least one column.","locations":[{"line":1,"column":3}],"path":["posts_groups"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+
+query II
+FROM ask('{ posts_groups(by: [author_id], order_by: {key: {title: asc}}) { count } }');
+----
+200	{"errors":[{"message":"Groups can be ordered by a column only when it is in \"by\".","locations":[{"line":1,"column":57}],"path":["posts_groups"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+
+# Variables, defaults, fragments and directives.
+query II
+FROM ask('query Find($where: posts_filter, $n: Int = 1, $more: Boolean!) { posts(where: $where, limit: $n) { ...Parts ... on posts { score @include(if: $more) } } }
+  fragment Parts on posts { id title @skip(if: $more) }', '{"where": {"author_id": {"eq": 1}}, "n": 2, "more": true}');
+----
+200	{"data":{"posts":[{"id":1,"score":1.5},{"id":2,"score":2.5}]}}
+
+# A variable nobody sends takes its condition along.
+query II
+FROM ask('query ($name: String) { users(where: {name: {eq: $name}}) { id } }');
+----
+200	{"data":{"users":[{"id":1},{"id":2},{"id":3}]}}
+
+query II
+FROM ask('query ($name: String!) { users(where: {name: {eq: $name}}) { id } }');
+----
+200	{"errors":[{"message":"Variable \"$name\" of required type \"String!\" was not provided.","locations":[{"line":1,"column":8}],"extensions":{"code":"BAD_USER_INPUT"}}]}
+
+query II
+FROM ask('query ($n: Int) { users(limit: $n) { id } }', '{"n": "two"}');
+----
+200	{"errors":[{"message":"Variable \"$n\" got an invalid value. Expected value of type \"Int\", found \"two\".","locations":[{"line":1,"column":8}],"extensions":{"code":"BAD_USER_INPUT"}}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/graphql',
+  '{"query": "query A { users_by_id(id: 1) { id } } query B { users_by_id(id: 2) { id } }", "operationName": "B"}');
+----
+200	{"data":{"users_by_id":{"id":2}}}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/graphql',
+  '{"query": "query A { users_by_id(id: 1) { id } } query B { users_by_id(id: 2) { id } }"}');
+----
+200	{"errors":[{"message":"Must provide operation name if query contains multiple operations.","extensions":{"code":"BAD_USER_INPUT"}}]}
+
+# Mistakes are found before anything runs, all of them at once.
+query II
+FROM ask('{ users { nam posts_by_author_id(first: 1) } posts { id { x } } }');
+----
+200	{"errors":[{"message":"Cannot query field \"nam\" on type \"users\". Did you mean \"name\"?","locations":[{"line":1,"column":11}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Unknown argument \"first\" on field \"users.posts_by_author_id\".","locations":[{"line":1,"column":34}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Field \"posts_by_author_id\" of type \"[posts!]!\" must have a selection of subfields. Did you mean \"posts_by_author_id { ... }\"?","locations":[{"line":1,"column":15}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Field \"id\" must not have a selection since type \"Int!\" has no subfields.","locations":[{"line":1,"column":54}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query II
+FROM ask('{ users { id ');
+----
+200	{"errors":[{"message":"Syntax Error: Expected Name, found end of document","locations":[{"line":1,"column":14}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query II
+FROM ask('fragment F on users { ...F } { users { ...F } }');
+----
+200	{"errors":[{"message":"Cannot spread fragment \"F\" within itself.","locations":[{"line":1,"column":23}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query II
+FROM ask('mutation { x }');
+----
+200	{"errors":[{"message":"This API has no mutation fields.","locations":[{"line":1,"column":1}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+# A name GraphQL cannot have. The view has no key to find a row by.
+query II
+FROM ask('{ cities { country_code } titles(order_by: {title: asc}, limit: 1) { id title } }');
+----
+200	{"data":{"cities":[],"titles":[{"id":1,"title":"first"}]}}
+
+# Relations nothing in the database declares.
+statement ok
+INSERT INTO cities VALUES ('ada', 'NO'), ('ada', 'SE');
+
+statement ok
+CREATE GRAPHQL RELATION namesake ON users (name) REFERENCES cities (name) INVERSE namesakes;
+
+query II
+FROM ask('{ cities(order_by: {country_code: desc}) { country_code namesakes { id } } users_by_id(id: 2) { namesake { name } } }');
+----
+200	{"data":{"cities":[{"country_code":"SE","namesakes":[{"id":1}]},{"country_code":"NO","namesakes":[{"id":1}]}],"users_by_id":{"namesake":null}}}
+
+query IIIIII
+SELECT name, table_name, columns, referenced_table, referenced_columns, inverse FROM quackapi_graphql_relations();
+----
+namesake	users	[name]	cities	[name]	namesakes
+
+statement error
+CREATE GRAPHQL RELATION namesake ON users (name) REFERENCES cities (name);
+----
+already exists
+
+statement error
+CREATE GRAPHQL RELATION other ON users (nope) REFERENCES cities (name);
+----
+has no column "nope"
+
+statement error
+CREATE GRAPHQL RELATION other ON users (id, name) REFERENCES cities (name);
+----
+same number of columns
+
+statement error
+CREATE GRAPHQL RELATION __other ON users (name) REFERENCES cities (name);
+----
+is not a GraphQL name
+
+statement ok
+DROP GRAPHQL RELATION namesake ON users;
+
+statement error
+DROP GRAPHQL RELATION namesake ON users;
+----
+does not exist
+
+query II
+FROM ask('{ users { namesake { name } } }');
+----
+200	{"errors":[{"message":"Cannot query field \"namesake\" on type \"users\".","locations":[{"line":1,"column":11}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+# A foreign key that is not on the endpoint gives no field.
+statement ok
+DROP GRAPHQL FOR TABLE users;
+
+query II
+FROM ask('{ posts(limit: 1) { author { id } } }');
+----
+200	{"errors":[{"message":"Cannot query field \"author\" on type \"posts\".","locations":[{"line":1,"column":21}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+# The schema follows the tables.
+statement ok
+ALTER TABLE cities ADD COLUMN size INTEGER;
+
+query II
+FROM ask('{ cities(limit: 1, order_by: {country_code: asc}) { size } }');
+----
+200	{"data":{"cities":[{"size":null}]}}
+
+# Introspection, and how to do without it.
+query II
+FROM ask('{ __schema { queryType { name } mutationType { name } } __type(name: "comments") { kind fields { name type { kind ofType { name } } } } nothing: __type(name: "x") { name } }');
+----
+200	{"data":{"__schema":{"queryType":{"name":"Query"},"mutationType":null},"__type":{"kind":"OBJECT","fields":[{"name":"id","type":{"kind":"NON_NULL","ofType":{"name":"Int"}}},{"name":"post_id","type":{"kind":"SCALAR","ofType":null}},{"name":"body","type":{"kind":"SCALAR","ofType":null}},{"name":"post","type":{"kind":"OBJECT","ofType":null}}]},"nothing":null}}
+
+query I
+SELECT decode(body) LIKE '%type comments {%' FROM quackapi_request('GET', '/graphql/schema.graphql');
+----
+true
+
+statement ok
+SET GLOBAL quackapi_graphql_introspection = false;
+
+query II
+FROM ask('{ __schema { queryType { name } } }');
+----
+200	{"errors":[{"message":"Introspection is switched off for this API.","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query II
+FROM ask('{ __typename }');
+----
+200	{"data":{"__typename":"Query"}}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/graphql/schema.graphql');
+----
+404	{"detail":"Introspection is switched off for this API"}
+
+statement ok
+RESET GLOBAL quackapi_graphql_introspection;

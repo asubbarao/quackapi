@@ -70,6 +70,12 @@ CREATE ROUTE twice POST '/twice' BODY ARROW (i INTEGER) AS
 CREATE ROUTE count_up POST '/count-up' BODY ARROW (id INTEGER, step BIGINT) AS
   UPDATE counters SET n = n + b.step FROM quackapi_body() b WHERE counters.id = b.id RETURNING n;
 
+CREATE ROUTE set_steps POST '/set-steps' BODY ARROW (id INTEGER, step BIGINT) AS $$
+  LET sent AS SELECT * FROM quackapi_body();
+  UPDATE counters SET n = step FROM sent WHERE counters.id = sent.id;
+  SELECT count(*) AS sent, sum(n)::BIGINT AS total FROM sent JOIN counters USING (id);
+$$;
+
 CREATE AUTH keys AS API_KEY;
 SELECT * FROM quackapi_add_api_key('keys', 'key-ann', 'ann');
 SELECT * FROM quackapi_add_api_key('keys', 'key-bob', 'bob');
@@ -353,6 +359,11 @@ def writers_at_once():
         thread.join()
     check(statuses == [200] * 100, statuses)
     check(post("/count-up", body)[1] == [{"n": 101}])
+    # Several statements read the same body, on a repeated request too.
+    for step in (7, 8):
+        sent = pa.table({"id": pa.array([1], pa.int32()), "step": [step]})
+        answer = post("/set-steps", stream_bytes(sent))[1]
+        check(answer == [{"sent": 1, "total": step}], answer)
 
 
 def broken_bytes():

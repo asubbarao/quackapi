@@ -28,16 +28,42 @@ statement ok
 CREATE HOOK down ON STOP AS SELECT 1;
 
 statement ok
+CREATE ROUTE several POST '/several' PARAM id INTEGER AS $$
+  LET added AS INSERT INTO items VALUES ($id) RETURNING id;
+  SELECT id + 1 AS next FROM added;
+$$;
+
+statement ok
+CREATE ROUTE bulk POST '/bulk' BODY ARROW (id INTEGER) AS $$
+  INSERT INTO items FROM quackapi_body();
+  SELECT count(*) AS n FROM items;
+$$;
+
+statement ok
+CREATE AUTH site AS API_KEY;
+
+statement ok
+CREATE MOUNT app AT '/app' TO 'http://127.0.0.1:9' REQUIRE site SCOPE 'app:read' CORS 'https://app.example.com';
+
+statement ok
+CREATE ERROR HANDLER FOR 404 AS SELECT 'nothing here' AS text;
+
+statement ok
 FROM quackapi_save();
 
 query II
 SELECT kind, name FROM quackapi_saved() ORDER BY ALL;
 ----
+auth	site
+error handler	404
 hook	down
 hook	up
+mount	app
+route	bulk
 route	cached
 route	fresh
 route	paged
+route	several
 static folder	site
 
 query I

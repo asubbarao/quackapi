@@ -28,6 +28,9 @@ replaced by these two functions; see [migration notes](MIGRATION.md).
 
 ## Move an endpoint into DuckDB
 
+The old app can keep running behind quackapi meanwhile: see
+[moving over one route at a time](guide/from-fastapi.md).
+
 1. Inspect the imported route/model rows and their source evidence.
 2. Create the DuckDB tables or attach an external catalog used by the handler.
 3. Write the handler as SQL and declare its request validation.

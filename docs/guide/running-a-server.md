@@ -49,6 +49,31 @@ cores one query may use.
 
 For a setting that makes every route faster on Linux, see [running the server fast](performance.md).
 
+## Which sites and hosts may use it
+
+| Option | What it does |
+|---|---|
+| `cors_origins := 'https://app.example, https://*.app.example'` | Lets pages of these sites read the answers. `*` is every site |
+| `cors_methods`, `cors_headers`, `cors_expose_headers`, `cors_max_age` | The rest of the CORS answer. By default a site may use every method and send any header |
+| `cors_credentials := true` | Lets those pages send cookies. Not together with `*` |
+| `trusted_hosts := 'api.example, *.api.example'` | Refuses requests for any other host name with 400 |
+| `https_redirect := true` | Sends visitors who came over `http://` to `https://`, as the proxy's `X-Forwarded-Proto` tells |
+| `security_headers := true` | Adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, and `Strict-Transport-Security` on HTTPS |
+| `hide_errors := true` | Sends `Internal Server Error` instead of the database's message |
+
+A route, group, stream or mount can have its own list of sites: `CORS 'https://partner.example'`, `CORS '*'` or
+`CORS 'none'` on it, and `cors = '…'` in `CREATE GROUP`. The route's list wins over the group's, and that over the
+server's. `/health` answers whatever the host name, because load balancers ask by IP address.
+
+```sql
+CREATE GROUP partner WITH (prefix = '/partner', cors = 'https://partner.example');
+CREATE ROUTE partner_orders GET '/orders' GROUP partner AS SELECT 1 AS id;
+CREATE ROUTE prices GET '/prices' CORS '*' AS SELECT 9.5 AS price;
+```
+
+For a server on the internet, start with
+`quackapi_serve(8000, trusted_hosts := 'api.example', security_headers := true, hide_errors := true)`.
+
 ## A machine without internet access
 
 At start `quackapi_serve` looks for `curl_httpfs`, a faster client for the calls that your SQL makes to other

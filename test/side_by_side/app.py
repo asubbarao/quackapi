@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import date
 from decimal import Decimal
@@ -11,14 +12,17 @@ from enum import Enum
 from typing import Annotated
 
 import duckdb
+import jwt
 from fastapi import (
     BackgroundTasks,
+    Body,
     Cookie,
     Depends,
     FastAPI,
     Form,
     HTTPException,
     Query,
+    Request,
     Response,
     Security,
     UploadFile,
@@ -26,10 +30,20 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
-from fastapi.security import APIKeyHeader
-from pydantic import BaseModel, Field
+from fastapi.security import (
+    APIKeyHeader,
+    HTTPBasic,
+    HTTPBasicCredentials,
+    OAuth2PasswordBearer,
+    OAuth2PasswordRequestForm,
+)
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from shop_graphql import graphql_router
 
 
 class Genre(str, Enum):
@@ -60,6 +74,14 @@ class Book(NewBook):
     id: int
 
 
+class Loan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    reader: str
+    books: list[int] = Field(min_length=1)
+
+
 def hash_password(password: str, salt: bytes) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600_000)
 
@@ -86,14 +108,18 @@ async def lifespan(app: FastAPI):
         INSERT INTO books (title, isbn, genre, price, published) VALUES
           ('Dune', '9780441013593', 'fiction', 9.99, '1965-08-01'),
           ('Cosmos', '9780345539434', 'science', 14.50, '1980-10-12');
+        CREATE TABLE loans (id INTEGER PRIMARY KEY, reader VARCHAR);
+        CREATE TABLE loan_books (loan INTEGER, book INTEGER REFERENCES books (id));
         """
     )
+    app.include_router(graphql_router(database))
     yield
 
 
 app = FastAPI(title="Shop", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["https://shop.example"], allow_methods=["*"])
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
 
 def cursor():
@@ -240,3 +266,79 @@ async def echo(socket: WebSocket) -> None:
             await socket.send_json({"said": (await socket.receive_text()).upper()})
     except WebSocketDisconnect:
         pass
+
+
+@app.post("/loans", status_code=201, tags=["books"])
+def lend(loan: Loan, connection: Database) -> dict[str, int]:
+    connection.begin()
+    try:
+        connection.execute("INSERT INTO loans VALUES ($id, $reader)", {"id": loan.id, "reader": loan.reader})
+        connection.execute("INSERT INTO loan_books SELECT $id, unnest($books)", {"id": loan.id, "books": loan.books})
+        connection.commit()
+    except duckdb.ConstraintException as error:
+        connection.rollback()
+        raise HTTPException(409, str(error)) from error
+    return {"id": loan.id, "books": len(loan.books)}
+
+
+@app.get("/loans")
+def loans(connection: Database) -> dict[str, int]:
+    return rows(connection.execute("SELECT count(*) AS loans FROM loans"))[0]
+
+
+@app.post("/photos")
+async def photos(photos: Annotated[list[UploadFile], Field(max_length=3)]) -> dict[str, list[str] | int]:
+    return {"names": [photo.filename or "" for photo in photos], "size": sum(photo.size or 0 for photo in photos)}
+
+
+def signed_in(credentials: Annotated[HTTPBasicCredentials, Depends(HTTPBasic())]) -> str:
+    known = USERS.get(credentials.username)
+    if known is None or not hmac.compare_digest(known, hash_password(credentials.password, SALT)):
+        raise HTTPException(401, "Wrong name or password", {"WWW-Authenticate": "Basic"})
+    return credentials.username
+
+
+@app.get("/me")
+def me(name: Annotated[str, Depends(signed_in)]) -> dict[str, str]:
+    return {"name": name}
+
+
+SECRET = os.urandom(32)
+bearer = OAuth2PasswordBearer(tokenUrl="token", auto_error=False)
+
+
+@app.post("/token")
+def token(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -> dict[str, str]:
+    known = USERS.get(form.username)
+    if known is None or not hmac.compare_digest(known, hash_password(form.password, SALT)):
+        raise HTTPException(401, "Wrong name or password")
+    claims = {"sub": form.username, "exp": int(time.time()) + 3600}
+    return {"access_token": jwt.encode(claims, SECRET, algorithm="HS256"), "token_type": "bearer"}
+
+
+@app.get("/hello")
+def hello(token: Annotated[str | None, Depends(bearer)]) -> dict[str, str]:
+    if token is None:
+        return {"message": "hello stranger"}
+    try:
+        return {"message": "hello " + jwt.decode(token, SECRET, algorithms=["HS256"])["sub"]}
+    except jwt.InvalidTokenError as error:
+        raise HTTPException(401, "Invalid token", {"WWW-Authenticate": "Bearer"}) from error
+
+
+@app.post("/count")
+def count(upto: Annotated[int, Body(embed=True)]) -> StreamingResponse:
+    events = (f"event: tick\ndata: {json.dumps({'n': n})}\n\n" for n in range(upto))
+    return StreamingResponse(events, media_type="text/event-stream")
+
+
+@app.get("/partner")
+def partner() -> dict[str, str]:
+    return {"partner": "yes"}
+
+
+@app.exception_handler(StarletteHTTPException)
+async def nothing_here(request: Request, error: StarletteHTTPException) -> Response:
+    if error.status_code == 404 and request.headers.get("accept") == "text/html":
+        return HTMLResponse("<h1>Nothing here</h1>", 404)
+    return await http_exception_handler(request, error)

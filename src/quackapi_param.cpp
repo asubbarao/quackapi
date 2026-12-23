@@ -61,9 +61,10 @@ idx_t SkipSpaces(const string &text, idx_t pos) {
 } // namespace
 
 bool QuackapiIsParamKeyword(const string &word) {
-	static const case_insensitive_set_t KEYWORDS = {"HEADER", "COOKIE", "QUERY",      "DEFAULT",    "GE",      "GT",
-	                                                "LE",     "LT",     "MIN_LENGTH", "MAX_LENGTH", "PATTERN", "PARAM",
-	                                                "BODY",   "AS",     "WITH",       "TIMEOUT",    "SCHEDULE"};
+	static const case_insensitive_set_t KEYWORDS = {
+	    "HEADER",     "COOKIE",      "QUERY",     "DEFAULT",   "GE",          "GT",      "LE",         "LT",
+	    "MIN_LENGTH", "MAX_LENGTH",  "PATTERN",   "PARAM",     "BODY",        "AS",      "WITH",       "TIMEOUT",
+	    "SCHEDULE",   "MULTIPLE_OF", "MIN_ITEMS", "MAX_ITEMS", "DESCRIPTION", "EXAMPLE", "DEPRECATED", "HIDDEN"};
 	return KEYWORDS.find(word) != KEYWORDS.end();
 }
 
@@ -110,11 +111,25 @@ string QuackapiTakeParamType(string &rest) {
 	return type_name;
 }
 
+static LogicalType UploadType() {
+	return LogicalType::STRUCT({{"filename", LogicalType::VARCHAR},
+	                            {"content_type", LogicalType::VARCHAR},
+	                            {"size", LogicalType::BIGINT},
+	                            {"content", LogicalType::BLOB}});
+}
+
+bool QuackapiIsUpload(const QuackapiParamSpec &spec) {
+	auto name = StringUtil::Replace(spec.type_name, " ", "");
+	return StringUtil::CIEquals(name, "UPLOAD") || StringUtil::CIEquals(name, "UPLOAD[]");
+}
+
 void QuackapiResolveParams(ClientContext &context, vector<QuackapiParamSpec> &params) {
 	for (auto &param : params) {
 		// A bare DECIMAL would round to DECIMAL(18,3). Leave its width to the handler's SQL.
-		if (!param.type_name.empty() && !StringUtil::CIEquals(param.type_name, "DECIMAL") &&
-		    !StringUtil::CIEquals(param.type_name, "NUMERIC")) {
+		if (QuackapiIsUpload(param)) {
+			param.type = StringUtil::EndsWith(param.type_name, "]") ? LogicalType::LIST(UploadType()) : UploadType();
+		} else if (!param.type_name.empty() && !StringUtil::CIEquals(param.type_name, "DECIMAL") &&
+		           !StringUtil::CIEquals(param.type_name, "NUMERIC")) {
 			try {
 				param.type = TransformStringToLogicalType(param.type_name, context);
 			} catch (std::exception &ex) {

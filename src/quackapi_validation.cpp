@@ -8,6 +8,8 @@
 #include "duckdb/main/client_context.hpp"
 #include "utf8proc_wrapper.hpp"
 
+#include <cstring>
+
 namespace duckdb {
 
 namespace {
@@ -665,18 +667,50 @@ bool QuackapiJsonNestingExceeds(const string &json, idx_t max_depth) {
 	if (json.size() <= max_depth) {
 		return false;
 	}
-	idx_t depth = 0;
-	bool in_string = false;
-	for (idx_t i = 0; i < json.size(); i++) {
-		const char c = json[i];
-		if (in_string) {
-			if (c == '\\') {
-				i++;
-			} else if (c == '"') {
-				in_string = false;
+	const char *data = json.data();
+	const idx_t size = json.size();
+	// A body cannot nest deeper than it has opening brackets, strings included, and memchr looks for
+	// them many bytes at a time. That settles nearly every body without reading it as JSON.
+	idx_t openers = 0;
+	for (const char opener : {'{', '['}) {
+		const char *at = data;
+		while (openers <= max_depth) {
+			at = static_cast<const char *>(memchr(at, opener, size - NumericCast<idx_t>(at - data)));
+			if (!at) {
+				break;
 			}
-		} else if (c == '"') {
-			in_string = true;
+			openers++;
+			at++;
+		}
+	}
+	if (openers <= max_depth) {
+		return false;
+	}
+	idx_t depth = 0;
+	idx_t i = 0;
+	while (i < size) {
+		const char c = data[i++];
+		if (c == '"') {
+			// Skip the string. The closing quote is searched again only when the one found turns out to be escaped:
+			// searching after every escape would read a long string of escapes over and over.
+			while (true) {
+				auto quote = static_cast<const char *>(memchr(data + i, '"', size - i));
+				if (!quote) {
+					return false;
+				}
+				const auto end = NumericCast<idx_t>(quote - data);
+				while (i < end) {
+					auto escape = static_cast<const char *>(memchr(data + i, '\\', end - i));
+					if (!escape) {
+						break;
+					}
+					i = NumericCast<idx_t>(escape - data) + 2;
+				}
+				if (i <= end) {
+					i = end + 1;
+					break;
+				}
+			}
 		} else if (c == '{' || c == '[') {
 			if (++depth > max_depth) {
 				return true;

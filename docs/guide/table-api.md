@@ -81,6 +81,7 @@ GET /tasks?status=open&due__lt=2027-01-01&title__contains=docs
 | `col__gt`, `col__gte`, `col__lt`, `col__lte` | is greater, at least, less, at most |
 | `col__in=a,b,c` | is one of up to 100 values; a value cannot contain a comma |
 | `col__contains=x`, `col__startswith=x` | text columns only; case matters, and `%` is an ordinary character |
+| `col__icontains=x` | contains x in any case |
 | `col__isnull=true` or `false` | is, or is not, `NULL` |
 
 A column called `limit`, `offset`, `sort` or `after` is filtered with `__eq`, as in `limit__eq=5`. List, struct, map

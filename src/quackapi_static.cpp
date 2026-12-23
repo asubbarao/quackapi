@@ -217,6 +217,18 @@ bool QuackapiStaticFolder::Covers(const string &path) const {
 	       (StringUtil::StartsWith(path, prefix) && (path.size() == prefix.size() || path[prefix.size()] == '/'));
 }
 
+bool QuackapiStaticHasFile(const QuackapiStaticFolder &folder, const string &path) {
+	string relative, file;
+	if (!RelativePath(folder.prefix == "/" ? path : path.substr(folder.prefix.size()), relative) ||
+	    !ResolveInside(folder.directory, relative, file)) {
+		return false;
+	}
+	if (quackapi_httplib::detail::FileStat(file).is_dir()) {
+		return ResolveInside(folder.directory, relative + "/index.html", file) && IsFile(file);
+	}
+	return path.back() != '/' && IsFile(file);
+}
+
 bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_httplib::Request &req,
                              quackapi_httplib::Response &res, idx_t max_body, bool in_memory, bool everyone) {
 	string relative, path;

@@ -16,6 +16,7 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "quackapi_clause.hpp"
 
 namespace duckdb {
 
@@ -108,6 +109,15 @@ void QuackapiEnterTenant(Connection &connection, const string &database) {
 string QuackapiGetTenant(ClientContext &context) {
 	auto state = context.registered_state->Get<TenantState>(TENANT_STATE);
 	return state ? state->database : string();
+}
+
+string QuackapiSharedPrefix(Connection &connection) {
+	auto &context = *connection.context;
+	if (QuackapiGetTenant(context).empty()) {
+		return string();
+	}
+	const auto shared = DatabaseManager::Get(context).GetDefaultDatabase();
+	return QuackapiQuoteIdentifier(shared.GetIdentifierName()) + "." + DEFAULT_SCHEMA + ".";
 }
 
 void RegisterQuackapiTenant(DatabaseInstance &db) {

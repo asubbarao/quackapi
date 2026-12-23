@@ -1,0 +1,98 @@
+# name: test/sql/quackapi_uploads.test
+# description: PARAM UPLOAD, repeated headers, typed body fields and long forms
+# group: [sql]
+
+require quackapi
+
+require json
+
+# A form with two files under one name, one file under another and a text field.
+statement ok
+CREATE MACRO form() AS
+  '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="photos"; filename="a.png"' || chr(13) || chr(10) || 'Content-Type: image/png' || chr(13) || chr(10) || chr(13) || chr(10) || 'abc' ||
+  chr(13) || chr(10) || '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="photos"; filename="b.txt"' || chr(13) || chr(10) || 'Content-Type: text/plain' || chr(13) || chr(10) || chr(13) || chr(10) || 'back\x5C\x41slash' ||
+  chr(13) || chr(10) || '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="cover"; filename="c.bin"' || chr(13) || chr(10) || chr(13) || chr(10) || 'xy' ||
+  chr(13) || chr(10) || '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="title"' || chr(13) || chr(10) || chr(13) || chr(10) || 'Trip' ||
+  chr(13) || chr(10) || '--XX--' || chr(13) || chr(10);
+
+statement ok
+CREATE MACRO as_form() AS MAP {'Content-Type': 'multipart/form-data; boundary=XX'};
+
+statement ok
+CREATE ROUTE album POST '/album' PARAM photos UPLOAD[] MAX_ITEMS 2 PARAM cover UPLOAD PARAM back UPLOAD DEFAULT NULL
+  AS SELECT $title AS title, $cover.filename AS cover, $cover.size AS cover_size, $back.filename AS back,
+     photo.filename, photo.content_type, photo.size, decode(photo.content) AS text FROM unnest($photos) t(photo);
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/album', form(), headers := as_form());
+----
+[{"title":"Trip","cover":"c.bin","cover_size":2,"back":null,"filename":"a.png","content_type":"image/png","size":3,"text":"abc"},{"title":"Trip","cover":"c.bin","cover_size":2,"back":null,"filename":"b.txt","content_type":"text/plain","size":17,"text":"back\\x5C\\x41slash"}]
+
+statement ok
+CREATE ROUTE one POST '/one' PARAM title UPLOAD PARAM missing UPLOAD PARAM photos UPLOAD[] MIN_ITEMS 3 AS SELECT $title.size AS n, $missing.size AS m, len($photos) AS k;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/one', form(), headers := as_form());
+----
+422	{"detail":[{"loc":["body","title"],"msg":"Input should be an uploaded file","type":"value_error"},{"loc":["body","missing"],"msg":"Field required","type":"missing"},{"loc":["body","photos"],"msg":"List should have at least 3 items after validation, not 2","type":"too_short"}]}
+
+query I
+SELECT decode(body)::JSON -> '$.paths."/album".post.requestBody' FROM quackapi_request('GET', '/openapi.json');
+----
+{"required":true,"content":{"multipart/form-data":{"schema":{"type":"object","properties":{"photos":{"type":"array","items":{"type":"string","format":"binary"},"maxItems":2},"cover":{"type":"string","format":"binary"},"back":{"type":"string","format":"binary"},"title":{"type":"string"}},"required":["photos","cover","title"]}}}}
+
+# Without PARAM UPLOAD, a file is its content. As a BLOB it keeps every byte.
+statement ok
+CREATE ROUTE raw_file POST '/raw' PARAM cover BLOB AS SELECT octet_length($cover) AS n, $cover_filename AS name;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/raw', form(), headers := as_form());
+----
+[{"n":2,"name":"c.bin"}]
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM f UPLOAD AS SELECT $f.size AS n;
+----
+PARAM UPLOAD requires POST, PUT or PATCH
+
+statement error
+CREATE ROUTE bad POST '/bad' BODY TYPE '{"a":"INTEGER"}' PARAM f UPLOAD AS SELECT $f.size AS n;
+----
+UPLOAD reads a multipart form, which BODY cannot describe
+
+statement error
+CREATE ROUTE bad POST '/bad' MCP TOOL 'Upload' PARAM f UPLOAD AS SELECT $f.size AS n;
+----
+PARAM UPLOAD takes a file, and arguments are JSON
+
+# ---------------------------------------------------------------------------
+# Fields of a BODY TYPE have its types under their own names too
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE typed POST '/typed' RETURNS (id INTEGER, price DECIMAL(6,2), tags VARCHAR[], kind VARCHAR)
+  BODY TYPE '{"id":"INTEGER","price":"DECIMAL(6,2)","tags":["VARCHAR"]}'
+  AS SELECT $id AS id, $price AS price, $tags AS tags, typeof($id) AS kind;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/typed', '{"id":7,"price":1.5,"tags":["a","b\"c"]}');
+----
+[{"id":7,"price":1.50,"tags":["a","b\"c"],"kind":"INTEGER"}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/typed', '{"id":"x","price":1.5,"tags":[]}');
+----
+422
+
+# ---------------------------------------------------------------------------
+# A form may be longer than 8 KB
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE essay POST '/essay' AS SELECT length($text) AS n;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/essay', 'text=' || repeat('a', 50000),
+  headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
+----
+[{"n":50000}]

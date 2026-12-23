@@ -15,6 +15,7 @@
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
+#include "quackapi_tenant.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -204,9 +205,35 @@ QuackapiQueue RequireQueue(DatabaseInstance &db, const string &name) {
 	return q;
 }
 
+//! Its options under the name the caller wrote, which is how the caller's jobs are stored.
+QuackapiQueue RequireQueue(DatabaseInstance &db, const Value &name) {
+	auto queue = RequireQueue(db, StringValue::Get(name));
+	queue.name = StringValue::Get(name);
+	return queue;
+}
+
 //===--------------------------------------------------------------------===//
 // quackapi_enqueue(queue, payload [, max_attempts]) → job_id BIGINT
 //===--------------------------------------------------------------------===//
+
+int64_t InsertJob(Connection &con, const string &queue_name, const string &payload_json, int32_t max_att) {
+	// Store payload as JSON text (VARCHAR). Callers may pass JSON or VARCHAR.
+	const auto shared = QuackapiSharedPrefix(con);
+	string sql =
+	    StringUtil::Format("INSERT INTO %squackapi_jobs "
+	                       "(id, queue, payload, status, attempts, max_attempts, visible_at, created_at, updated_at) "
+	                       "SELECT nextval(%s), %s, %s, 'pending', 0, %d, "
+	                       "now()::TIMESTAMP, now()::TIMESTAMP, now()::TIMESTAMP "
+	                       "RETURNING id",
+	                       shared, QuackapiQuoteLiteral(shared + "quackapi_job_seq"), QuackapiQuoteLiteral(queue_name),
+	                       QuackapiQuoteLiteral(payload_json), max_att);
+	auto res = con.Query(sql);
+	CheckQuery(res, "enqueue");
+	if (res->RowCount() == 0) {
+		throw InternalException("quackapi_enqueue: INSERT RETURNING produced no row");
+	}
+	return res->Collection().GetValue(0, 0).GetValue<int64_t>();
+}
 
 int64_t EnqueueJob(DatabaseInstance &db, const string &queue_name, const string &payload_json,
                    int32_t max_attempts_override) {
@@ -215,21 +242,8 @@ int64_t EnqueueJob(DatabaseInstance &db, const string &queue_name, const string 
 	if (max_att < 1) {
 		throw InvalidInputException("quackapi_enqueue: max_attempts must be >= 1");
 	}
-	// Store payload as JSON text (VARCHAR). Callers may pass JSON or VARCHAR.
-	string sql =
-	    StringUtil::Format("INSERT INTO quackapi_jobs "
-	                       "(id, queue, payload, status, attempts, max_attempts, visible_at, created_at, updated_at) "
-	                       "SELECT nextval('quackapi_job_seq'), %s, %s, 'pending', 0, %d, "
-	                       "now()::TIMESTAMP, now()::TIMESTAMP, now()::TIMESTAMP "
-	                       "RETURNING id",
-	                       QuackapiQuoteLiteral(queue_name), QuackapiQuoteLiteral(payload_json), max_att);
 	Connection con(db);
-	auto res = con.Query(sql);
-	CheckQuery(res, "enqueue");
-	if (res->RowCount() == 0) {
-		throw InternalException("quackapi_enqueue: INSERT RETURNING produced no row");
-	}
-	return res->Collection().GetValue(0, 0).GetValue<int64_t>();
+	return InsertJob(con, queue_name, payload_json, max_att);
 }
 
 //===--------------------------------------------------------------------===//
@@ -273,8 +287,9 @@ void RecoverExpiredJobs(Connection &con, const string &queue_name) {
 	CheckQuery(retry, "dequeue expiry sweep");
 }
 
+//! `condition` narrows the claim: SQL over the columns of quackapi_jobs.
 unique_ptr<QueryResult> ClaimPendingJobs(Connection &con, const string &queue_name, int32_t visibility_timeout_sec,
-                                         int32_t count) {
+                                         int32_t count, const string &condition = "true") {
 	string sql =
 	    StringUtil::Format("UPDATE quackapi_jobs SET "
 	                       "status = 'running', "
@@ -289,12 +304,13 @@ unique_ptr<QueryResult> ClaimPendingJobs(Connection &con, const string &queue_na
 	                       "    AND status = 'pending' "
 	                       "    AND attempts < max_attempts "
 	                       "    AND visible_at <= now()::TIMESTAMP "
+	                       "    AND (%s) "
 	                       "  ORDER BY id LIMIT %d"
 	                       ") "
 	                       "AND status = 'pending' "
 	                       "RETURNING id, queue, payload, status, attempts, max_attempts, visible_at, last_error, "
 	                       "delivery_generation",
-	                       visibility_timeout_sec, QuackapiQuoteLiteral(queue_name), count);
+	                       visibility_timeout_sec, QuackapiQuoteLiteral(queue_name), condition, count);
 	unique_ptr<QueryResult> res;
 	for (int attempt = 0; attempt < 8; attempt++) {
 		res = con.Query(sql);
@@ -364,42 +380,59 @@ TableFunction DequeueFunction(vector<LogicalType> arguments) {
 // quackapi_ack(queue, job_id, delivery_generation) → BOOLEAN
 //===--------------------------------------------------------------------===//
 
-bool AckJob(DatabaseInstance &db, const string &queue_name, int64_t job_id, int64_t delivery_generation) {
-	RequireQueue(db, queue_name);
-	auto &qa = QuackapiState::Get(db);
-	std::lock_guard<std::mutex> lock(qa.DequeueClaimMutex());
-	string sql = StringUtil::Format(
-	    "UPDATE quackapi_jobs SET status = 'done', updated_at = now()::TIMESTAMP, worker_id = NULL "
-	    "WHERE id = %lld AND queue = %s AND status = 'running' "
-	    "AND delivery_generation = %lld AND visible_at > now()::TIMESTAMP "
-	    "RETURNING id",
-	    static_cast<long long>(job_id), QuackapiQuoteLiteral(queue_name), static_cast<long long>(delivery_generation));
-	Connection con(db);
+//! The delivery is still this worker's: not finished, not claimed again, and its lease has not run out.
+string HeldDelivery(const string &queue_name, int64_t job_id, int64_t delivery_generation) {
+	return StringUtil::Format("WHERE id = %lld AND queue = %s AND status = 'running' "
+	                          "AND delivery_generation = %lld AND visible_at > now()::TIMESTAMP ",
+	                          static_cast<long long>(job_id), QuackapiQuoteLiteral(queue_name),
+	                          static_cast<long long>(delivery_generation));
+}
+
+//! Runs `sql`, an UPDATE ... RETURNING of one held delivery, and `also` in one transaction. False, and nothing
+//! changed, when the delivery is no longer held. The caller has the claim mutex.
+bool ChangeDelivery(Connection &con, const string &sql, const string &what,
+                    const quackapi_delivery_step_t &also = nullptr) {
+	if (also) {
+		con.BeginTransaction();
+	}
 	auto res = con.Query(sql);
-	CheckQuery(res, "ack");
-	return res->RowCount() > 0;
+	CheckQuery(res, what);
+	const bool held = res->RowCount() > 0;
+	if (also) {
+		if (held) {
+			also(con);
+		}
+		con.Commit();
+	}
+	return held;
+}
+
+bool AckJob(DatabaseInstance &db, const string &queue_name, int64_t job_id, int64_t delivery_generation,
+            const quackapi_delivery_step_t &also = nullptr) {
+	std::lock_guard<std::mutex> lock(QuackapiState::Get(db).DequeueClaimMutex());
+	Connection con(db);
+	return ChangeDelivery(con,
+	                      "UPDATE quackapi_jobs SET status = 'done', updated_at = now()::TIMESTAMP, worker_id = NULL " +
+	                          HeldDelivery(queue_name, job_id, delivery_generation) + "RETURNING id",
+	                      "ack", also);
 }
 
 //===--------------------------------------------------------------------===//
 // quackapi_nack(queue, job_id, delivery_generation [, requeue [, error]]) → VARCHAR status
 //===--------------------------------------------------------------------===//
 
-string NackJob(DatabaseInstance &db, const string &queue_name, int64_t job_id, int64_t delivery_generation,
-               bool requeue, const string &error) {
-	auto q = RequireQueue(db, queue_name);
+//! `also` runs only when the job is dead. A negative `delay_sec` uses the queue's backoff.
+string NackJob(DatabaseInstance &db, const QuackapiQueue &q, int64_t job_id, int64_t delivery_generation, bool requeue,
+               const string &error, int32_t delay_sec = -1, const quackapi_delivery_step_t &also = nullptr) {
 	auto &qa = QuackapiState::Get(db);
 	std::lock_guard<std::mutex> lock(qa.DequeueClaimMutex());
 
 	// The shared delivery lock keeps this read and conditional transition one
 	// queue operation. The generation + unexpired-lease predicate is repeated in
 	// the UPDATE so the ownership proof remains explicit in the SQL itself.
-	string read_sql = StringUtil::Format("SELECT attempts, max_attempts FROM quackapi_jobs "
-	                                     "WHERE id = %lld AND queue = %s AND status = 'running' "
-	                                     "AND delivery_generation = %lld AND visible_at > now()::TIMESTAMP",
-	                                     static_cast<long long>(job_id), QuackapiQuoteLiteral(queue_name),
-	                                     static_cast<long long>(delivery_generation));
+	const auto held = HeldDelivery(q.name, job_id, delivery_generation);
 	Connection con(db);
-	auto read = con.Query(read_sql);
+	auto read = con.Query("SELECT attempts, max_attempts FROM quackapi_jobs " + held);
 	CheckQuery(read, "nack read");
 	if (read->RowCount() == 0) {
 		return "stale";
@@ -407,64 +440,35 @@ string NackJob(DatabaseInstance &db, const string &queue_name, int64_t job_id, i
 	int32_t attempts = read->Collection().GetValue(0, 0).GetValue<int32_t>();
 	int32_t max_att = read->Collection().GetValue(1, 0).GetValue<int32_t>();
 
-	bool to_dead = !requeue || attempts >= max_att;
-	int32_t backoff = 0;
-	if (!to_dead) {
+	const bool to_dead = !requeue || attempts >= max_att;
+	int32_t backoff = MaxValue<int32_t>(0, delay_sec);
+	if (!to_dead && delay_sec < 0 && q.backoff_base_sec > 0) {
 		// exponential: base^min(attempts, 6). backoff_base_sec=0 means immediate retry.
-		if (q.backoff_base_sec > 0) {
-			int exp = MaxValue(0, MinValue(attempts, 6));
-			backoff = static_cast<int32_t>(MinValue(std::pow(static_cast<double>(q.backoff_base_sec), exp), 3600.0));
-		}
+		int exp = MaxValue(0, MinValue(attempts, 6));
+		backoff = static_cast<int32_t>(MinValue(std::pow(static_cast<double>(q.backoff_base_sec), exp), 3600.0));
 	}
-
-	string sql;
-	if (to_dead) {
-		sql = StringUtil::Format("UPDATE quackapi_jobs SET status = 'dead', "
-		                         "visible_at = now()::TIMESTAMP, "
-		                         "last_error = %s, updated_at = now()::TIMESTAMP, worker_id = NULL "
-		                         "WHERE id = %lld AND queue = %s AND status = 'running' "
-		                         "AND delivery_generation = %lld AND visible_at > now()::TIMESTAMP "
-		                         "RETURNING status",
-		                         QuackapiQuoteLiteral(error.empty() ? "nack" : error), static_cast<long long>(job_id),
-		                         QuackapiQuoteLiteral(queue_name), static_cast<long long>(delivery_generation));
-	} else {
-		sql = StringUtil::Format("UPDATE quackapi_jobs SET status = 'pending', "
-		                         "visible_at = now()::TIMESTAMP + to_seconds(%d), "
-		                         "last_error = %s, updated_at = now()::TIMESTAMP, worker_id = NULL "
-		                         "WHERE id = %lld AND queue = %s AND status = 'running' "
-		                         "AND delivery_generation = %lld AND visible_at > now()::TIMESTAMP "
-		                         "RETURNING status",
-		                         backoff, QuackapiQuoteLiteral(error.empty() ? "nack" : error),
-		                         static_cast<long long>(job_id), QuackapiQuoteLiteral(queue_name),
-		                         static_cast<long long>(delivery_generation));
-	}
-	auto res = con.Query(sql);
-	CheckQuery(res, "nack");
-	if (res->RowCount() == 0) {
-		return "stale";
-	}
-	return res->Collection().GetValue(0, 0).GetValue<string>();
+	const string status = to_dead ? "dead" : "pending";
+	auto sql = StringUtil::Format("UPDATE quackapi_jobs SET status = '%s', "
+	                              "visible_at = now()::TIMESTAMP + to_seconds(%d), "
+	                              "last_error = %s, updated_at = now()::TIMESTAMP, worker_id = NULL ",
+	                              status, to_dead ? 0 : backoff, QuackapiQuoteLiteral(error.empty() ? "nack" : error)) +
+	           held + "RETURNING id";
+	return ChangeDelivery(con, sql, "nack", to_dead ? also : nullptr) ? status : "stale";
 }
 
 //===--------------------------------------------------------------------===//
 // quackapi_renew(queue, job_id, delivery_generation) → BOOLEAN
 //===--------------------------------------------------------------------===//
 
-bool RenewJob(DatabaseInstance &db, const string &queue_name, int64_t job_id, int64_t delivery_generation) {
-	auto q = RequireQueue(db, queue_name);
-	auto &qa = QuackapiState::Get(db);
-	std::lock_guard<std::mutex> lock(qa.DequeueClaimMutex());
-	string sql = StringUtil::Format("UPDATE quackapi_jobs SET visible_at = now()::TIMESTAMP + to_seconds(%d), "
-	                                "updated_at = now()::TIMESTAMP "
-	                                "WHERE id = %lld AND queue = %s AND status = 'running' "
-	                                "AND delivery_generation = %lld AND visible_at > now()::TIMESTAMP "
-	                                "RETURNING id",
-	                                q.visibility_timeout_sec, static_cast<long long>(job_id),
-	                                QuackapiQuoteLiteral(queue_name), static_cast<long long>(delivery_generation));
+bool RenewJob(DatabaseInstance &db, const QuackapiQueue &q, int64_t job_id, int64_t delivery_generation) {
+	std::lock_guard<std::mutex> lock(QuackapiState::Get(db).DequeueClaimMutex());
 	Connection con(db);
-	auto res = con.Query(sql);
-	CheckQuery(res, "renew");
-	return res->RowCount() > 0;
+	return ChangeDelivery(con,
+	                      StringUtil::Format("UPDATE quackapi_jobs SET visible_at = now()::TIMESTAMP + to_seconds(%d), "
+	                                         "updated_at = now()::TIMESTAMP ",
+	                                         q.visibility_timeout_sec) +
+	                          HeldDelivery(q.name, job_id, delivery_generation) + "RETURNING id",
+	                      "renew");
 }
 
 //===--------------------------------------------------------------------===//
@@ -498,7 +502,8 @@ void EnqueueScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 //! ack(queue, job_id, delivery_generation)
 void AckScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 	CallPerRow(args, state, result, 3, [](DatabaseInstance &db, const vector<Value> &a) {
-		return Value::BOOLEAN(AckJob(db, StringValue::Get(a[0]), a[1].GetValue<int64_t>(), a[2].GetValue<int64_t>()));
+		auto queue = RequireQueue(db, a[0]);
+		return Value::BOOLEAN(AckJob(db, queue.name, a[1].GetValue<int64_t>(), a[2].GetValue<int64_t>()));
 	});
 }
 
@@ -507,15 +512,16 @@ void NackScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 	CallPerRow(args, state, result, 3, [](DatabaseInstance &db, const vector<Value> &a) {
 		auto requeue = a.size() <= 3 || a[3].IsNull() || a[3].GetValue<bool>();
 		auto error = a.size() > 4 && !a[4].IsNull() ? StringValue::Get(a[4]) : string("nack");
-		return Value(
-		    NackJob(db, StringValue::Get(a[0]), a[1].GetValue<int64_t>(), a[2].GetValue<int64_t>(), requeue, error));
+		auto queue = RequireQueue(db, a[0]);
+		return Value(NackJob(db, queue, a[1].GetValue<int64_t>(), a[2].GetValue<int64_t>(), requeue, error));
 	});
 }
 
 //! renew(queue, job_id, delivery_generation)
 void RenewScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 	CallPerRow(args, state, result, 3, [](DatabaseInstance &db, const vector<Value> &a) {
-		return Value::BOOLEAN(RenewJob(db, StringValue::Get(a[0]), a[1].GetValue<int64_t>(), a[2].GetValue<int64_t>()));
+		auto queue = RequireQueue(db, a[0]);
+		return Value::BOOLEAN(RenewJob(db, queue, a[1].GetValue<int64_t>(), a[2].GetValue<int64_t>()));
 	});
 }
 
@@ -571,6 +577,59 @@ vector<QueueEntry> SnapshotQueueEntries(ClientContext &context, const vector<Val
 }
 
 } // namespace
+
+//===--------------------------------------------------------------------===//
+// The same calls for quackapi's own workers
+//===--------------------------------------------------------------------===//
+
+void QuackapiEnsureQueue(DatabaseInstance &db, const QuackapiQueue &defaults) {
+	EnsureQuackapiJobsTable(db);
+	auto &state = QuackapiState::Get(db);
+	QuackapiQueue existing;
+	if (!state.GetQueue(defaults.name, existing)) {
+		state.AddQueue(defaults, true);
+	}
+}
+
+int64_t QuackapiInsertJob(Connection &con, const QuackapiQueue &queue, const string &payload) {
+	return InsertJob(con, queue.name, payload, queue.max_attempts);
+}
+
+bool QuackapiClaimJob(DatabaseInstance &db, const QuackapiQueue &queue, const string &condition,
+                      QuackapiDelivery &delivery) {
+	Connection con(db);
+	// Most polls find nothing: look before taking the lock and writing.
+	auto due = con.Query("SELECT 1 FROM quackapi_jobs WHERE queue = " + QuackapiQuoteLiteral(queue.name) +
+	                     " AND status IN ('pending', 'running') AND visible_at <= now()::TIMESTAMP LIMIT 1");
+	CheckQuery(due, "poll");
+	if (due->RowCount() == 0) {
+		return false;
+	}
+	std::lock_guard<std::mutex> claim_lock(QuackapiState::Get(db).DequeueClaimMutex());
+	RecoverExpiredJobs(con, queue.name);
+	auto res = ClaimPendingJobs(con, queue.name, queue.visibility_timeout_sec, 1, condition);
+	if (res->RowCount() == 0) {
+		return false;
+	}
+	delivery.queue = queue;
+	delivery.job_id = res->Collection().GetValue(0, 0).GetValue<int64_t>();
+	delivery.payload = res->Collection().GetValue(2, 0).GetValue<string>();
+	delivery.generation = res->Collection().GetValue(8, 0).GetValue<int64_t>();
+	return true;
+}
+
+bool QuackapiFinishJob(DatabaseInstance &db, const QuackapiDelivery &delivery, const quackapi_delivery_step_t &also) {
+	return AckJob(db, delivery.queue.name, delivery.job_id, delivery.generation, also);
+}
+
+string QuackapiFailJob(DatabaseInstance &db, const QuackapiDelivery &delivery, bool retry, const string &error,
+                       int32_t delay_sec, const quackapi_delivery_step_t &when_dead) {
+	return NackJob(db, delivery.queue, delivery.job_id, delivery.generation, retry, error, delay_sec, when_dead);
+}
+
+bool QuackapiRenewJob(DatabaseInstance &db, const QuackapiDelivery &delivery) {
+	return RenewJob(db, delivery.queue, delivery.job_id, delivery.generation);
+}
 
 //===--------------------------------------------------------------------===//
 // Public registration

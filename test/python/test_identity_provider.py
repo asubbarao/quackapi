@@ -284,7 +284,9 @@ def check_tokens(scheme, key, stranger):
             )
             why = reason(scheme, value)
         else:
-            why = json.loads(request(f"/reason-post?scheme={scheme}", "POST", json.dumps({"token": value}))[2])
+            sent = json.dumps({"token": value})
+            answer = request(f"/reason-post?scheme={scheme}", "POST", sent, Content_Type="application/json")
+            why = json.loads(answer[2])
             why = why[0]["reason"]
         check(expected in (why or ""), f"{scheme}: the operator is told about: {name} ({why})")
     check(request(path)[0] == 401, f"{scheme}: no token")

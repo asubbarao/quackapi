@@ -102,12 +102,21 @@ CREATE ROUTE public GET '/public' AS SELECT item FROM orders;
 CREATE GROUP team WITH (prefix='/team', auth=staff);
 CREATE ROUTE grouped GET '/orders' GROUP team AS SELECT item FROM orders ORDER BY id;
 
+CREATE ROUTE report GET '/report' REQUIRE staff ASYNC AS SELECT item FROM orders ORDER BY id;
+CREATE ROUTE report_named GET '/x/report' REQUIRE staff ASYNC AS SELECT * FROM query_table($name);
+CREATE ROUTE once POST '/once' REQUIRE staff IDEMPOTENT AS
+INSERT INTO rooms (room_label) VALUES ($label) RETURNING room_label, current_database() AS db;
+CREATE ROUTE once_read POST '/once-read' REQUIRE staff IDEMPOTENT AS SELECT item FROM orders ORDER BY id;
+CREATE ROUTE once_later POST '/once-later' REQUIRE staff IDEMPOTENT ASYNC AS
+INSERT INTO rooms (room_label) VALUES ($label) RETURNING room_label;
+CREATE ROUTE count_rooms GET '/count-rooms' REQUIRE staff AS SELECT room_label AS item FROM rooms ORDER BY 1;
+
 CREATE STREAM events GET '/events' REQUIRE staff AS SELECT item FROM orders ORDER BY id;
 CREATE STREAM ticks GET '/ticks' REQUIRE staff WITH (interval='300ms') AS SELECT item FROM orders ORDER BY id LIMIT 1;
 CREATE STREAM events_named GET '/x/events' REQUIRE staff AS SELECT item FROM tenant_globex.orders;
 CREATE STREAM ws WS '/ws' REQUIRE staff AS SELECT item FROM orders WHERE id::VARCHAR = $message;
 CREATE STREAM ws_named WS '/x/ws' REQUIRE staff AS SELECT item FROM tenant_globex.orders;
-CREATE GRAPHQL ROUTE gql POST '/gql' FROM orders REQUIRE staff;
+CREATE GRAPHQL ROUTE gql POST '/gql' FROM orders WRITABLE, ROUTE one REQUIRE staff;
 CREATE API FOR TABLE orders AT '/api/orders' WRITABLE REQUIRE staff;
 CREATE API FOR TABLE notes AT '/notes' KEY 'note' GROUP team;
 
@@ -231,6 +240,40 @@ def check_own_database():
     check("globex-1" in got and "acme" not in got, "a session cookie works in its own tenant")
 
 
+def graphql(token, query):
+    return json.loads(post("/gql", token, {"query": query})[2])
+
+
+def check_graphql():
+    """Each tenant has a schema of its own, also right after another tenant's was made."""
+    kind = '{ __type(name: "orders") { fields { name type { name } } } }'
+    for _ in range(2):
+        for name, token, scalar, seven in (("acme", ACME, "Int", 7), ("globex", GLOBEX, "String", "seven")):
+            fields = graphql(token, kind)["data"]["__type"]["fields"]
+            types = {field["name"]: field["type"]["name"] for field in fields}
+            check(types["qty"] == scalar, f"{name}: GraphQL has its column types ({types})")
+            sdl = bearer("/gql/schema.graphql", token)[2]
+            check(f"  qty: {scalar}\n" in sdl, f"{name}: the schema as text has them too")
+            got = graphql(token, f"{{ orders(where: {{qty: {{eq: {json.dumps(seven)}}}}}) {{ item qty }} }}")
+            check(got == {"data": {"orders": [{"item": f"{name}-1", "qty": seven}]}}, f"{name}: a filter ({got})")
+            got = graphql(token, "{ one(id: 1) { item } }")
+            check(got == {"data": {"one": [{"item": f"{name}-1"}]}}, f"{name}: a route as a field ({got})")
+    got = graphql(ACME, "{ orders(where: {qty: {eq: \"seven\"}}) { item } }")
+    check("errors" in got, f"globex's schema is not used for acme ({got})")
+    got = graphql(ACME, 'mutation { create_orders(input: {id: 50, item: "from-graphql"}) { item } }')
+    check(got == {"data": {"create_orders": {"item": "from-graphql"}}}, f"acme: a mutation ({got})")
+    seen = "{ orders_by_id(id: 50) { item } }"
+    check(graphql(GLOBEX, seen) == {"data": {"orders_by_id": None}}, "acme's mutation is not in globex")
+    for query in (
+        "mutation { update_orders(id: 50, input: {item: \"x\"}) { id } }",
+        "mutation { delete_orders(id: 50) { id } }",
+    ):
+        got = graphql(GLOBEX, query)
+        check(list(got["data"].values()) == [None], f"globex cannot change acme's row ({got})")
+    got = graphql(ACME, "mutation { delete_orders(id: 50) { item } }")
+    check(got == {"data": {"delete_orders": {"item": "from-graphql"}}}, f"acme: its row is still there ({got})")
+
+
 def check_no_fallback():
     # globex has no `notes`, but the shared database and acme do.
     check(answers("/notes", ACME) == (200, [{"note": "acme-note"}]), "acme has notes")
@@ -340,6 +383,70 @@ def check_writes():
         got = items(path, GLOBEX)
         wanted = ["globex-1", "globex-2", "globex-3", "globex-5", "globex-6"]
         check(got == wanted, f"{path}: only globex has globex's rows ({got})")
+
+
+def finished(address, token):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        status, job = answers(address, token)
+        if status != 200 or job["status"] in ("done", "failed"):
+            return status, job
+        time.sleep(0.05)
+    return status, job
+
+
+def check_jobs():
+    """The three people have the same `sub`: only their tenant tells them apart."""
+    addresses = {}
+    for name, token in (("acme", ACME), ("globex", GLOBEX), ("initech", INITECH)):
+        status, _, body = bearer("/report", token)
+        check(status == 202, f"{name}: a job is accepted ({status} {body})")
+        addresses[name] = json.loads(body)["status_url"]
+    for name, token in (("acme", ACME), ("globex", GLOBEX), ("initech", INITECH)):
+        status, job = finished(addresses[name], token)
+        got = [row["item"] for row in job["result"]] if job.get("status") == "done" else job
+        check(got and all(item.startswith(name) for item in got), f"{name}: the job works in its database ({got})")
+        for other, address in addresses.items():
+            for path in (address, f"{address}/result"):
+                status = bearer(path, token)[0]
+                check(status == (200 if other == name else 404), f"{name} reads the job of {other}: {status}")
+    status, _, body = bearer("/x/report?name=tenant_globex.orders", ACME)
+    if status == 202:
+        status, job = finished(json.loads(body)["status_url"], ACME)
+        check(status == 200 and job["status"] == "failed", f"a job that names globex fails ({job})")
+        check("globex-" not in json.dumps(job), f"and shows nothing of globex ({job})")
+    else:
+        check(status >= 400 and "globex-" not in body, f"a job that names globex is refused ({status} {body})")
+
+
+def check_idempotency():
+    def send(path, token, body, key="same-key"):
+        return request(
+            path,
+            "POST",
+            json.dumps(body),
+            Authorization=f"Bearer {token}",
+            Content_Type="application/json",
+            Idempotency_Key=key,
+        )
+
+    for name, token in (("acme", ACME), ("globex", GLOBEX)):
+        label = {"label": "blue"}
+        first, second = send("/once", token, label), send("/once", token, label)
+        check(
+            first[0] == 200 and json.loads(first[2]) == [{"room_label": "blue", "db": f"tenant_{name}"}],
+            f"{name}: the same key as another tenant's still runs ({first[0]} {first[2]})",
+        )
+        check(second[2] == first[2], f"{name}: the repeat gets the first answer ({second[0]} {second[2]})")
+        first, second = send("/once-read", token, {}), send("/once-read", token, {})
+        check(f"{name}-1" in first[2] and second[2] == first[2], f"{name}: a kept answer is its own ({second[2]})")
+        first, second = send("/once-later", token, {"label": "red"}), send("/once-later", token, {"label": "red"})
+        check(first[0] == 202 and second[2] == first[2], f"{name}: one job for one key ({first[2]} {second[2]})")
+        if first[0] == 202:
+            status, job = finished(json.loads(first[2])["status_url"], token)
+            check(job.get("status") == "done", f"{name}: that job runs ({job})")
+        got = items("/count-rooms", token)
+        check(got == ["blue", "red"], f"{name}: each write happened once ({got})")
 
 
 def check_together():
@@ -490,9 +597,12 @@ CREATE MACRO shared.globex_macro() AS TABLE SELECT item FROM tenant_globex.order
             f"listing ({rows})",
         )
         check_own_database()
+        check_graphql()
         check_no_fallback()
         check_refusals()
         check_naming()
+        check_jobs()
+        check_idempotency()
         check_together()
         check_policy(run)
         check_writes()

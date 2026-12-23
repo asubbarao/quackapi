@@ -53,6 +53,21 @@ SELECT status FROM quackapi_request('POST', '/hostile/variant', '{"value":"\"' |
 ----
 200
 
+# A long string of escapes is read once. Searching for its end again after every escape takes about 10 seconds.
+statement ok
+SET VARIABLE started = epoch_ms(now());
+
+query I
+SELECT status
+FROM quackapi_request('POST', '/hostile/variant', '{"value":"' || repeat('[', 1000) || repeat('\n', 900000) || '"}');
+----
+200
+
+query I
+SELECT epoch_ms(now()) - getvariable('started') < 4000;
+----
+true
+
 # ---------------------------------------------------------------------------
 # A numeric bound on text went through the SQL parser, whose time grows with the
 # square of nested parentheses: 3,000 of them held a worker for 9 seconds.

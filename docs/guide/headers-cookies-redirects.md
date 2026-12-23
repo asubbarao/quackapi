@@ -96,6 +96,8 @@ curl http://127.0.0.1:8000/header-echo
 # HTTP 422
 ```
 
+A header that may come more than once is a list: `PARAM x_tag VARCHAR[] HEADER`.
+
 ### Explicit wire name
 
 ```sql
@@ -272,6 +274,34 @@ curl http://127.0.0.1:8000/withdraw/80
 A 422 lists its mistakes under `errors`, in the same form as FastAPI's `detail`. `quackapi_error` with a `STRUCT` can
 set `type`, `title` and fields of your own. The setting applies to servers that start after it;
 `error_format := 'problem'` in `quackapi_serve` does the same for one server. The API description changes with it.
+
+---
+
+## Your own error pages
+
+`CREATE ERROR HANDLER` replaces the body of failed requests, also those that no route ever saw:
+
+```sql
+CREATE ERROR HANDLER FOR 404 AS
+SELECT '<h1>There is no such page</h1>' AS html WHERE $accept LIKE '%text/html%';
+
+CREATE ERROR HANDLER FOR 5XX AS
+SELECT 'Something broke. Quote ' || $request_id || ' when you ask us.' AS detail;
+```
+
+- `FOR` takes one status from 400 to 599, `4XX`, `5XX` or `ANY`. The closest one is used.
+- It is one `SELECT`. It reads `$status`, `$detail`, `$method`, `$path`, `$route`, `$request_id` and `$accept`.
+- A column `html` or `text` is the whole answer; otherwise the columns become one JSON object. `response_status` and
+  `response_headers` work as in a route.
+- When it returns no row, as above for a client that did not ask for HTML, or fails itself, the answer stays as it was.
+- A status that a route sets itself with `response_status` is that route's answer, not a failure, and is left alone.
+
+`$path` and `$detail` can hold what a stranger typed, so escape them in HTML, for example with
+`html_escape` from DuckDB's `inet` extension. `DROP ERROR HANDLER FOR 404` removes
+one, and `quackapi_error_handlers()` lists them.
+
+By default a 500 says what went wrong in the SQL, which helps while you build. `hide_errors := true` on
+`quackapi_serve` sends `Internal Server Error` instead; the log keeps the details.
 
 ---
 
