@@ -1,0 +1,1 @@
+static file for the fuzzer

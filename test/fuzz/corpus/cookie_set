@@ -1,0 +1,3 @@
+GET /cookie?v=1 HTTP/1.1
+Host: x
+

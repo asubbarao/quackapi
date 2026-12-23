@@ -1,0 +1,7 @@
+# Added to DuckDB's own list for the thread sanitizer.
+#
+# Not a race: it reads and closes the same socket number, never memory. A worker re-arms a connection
+# with epoll_ctl(EPOLL_CTL_MOD), another worker is handed it by epoll_wait and closes it. The kernel
+# orders the two, but ThreadSanitizer only knows that for EPOLL_CTL_ADD. Races on a connection's
+# memory are still reported.
+race:epoll_ctl$

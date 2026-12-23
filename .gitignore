@@ -25,9 +25,11 @@ agent_signature/
 bench/bench_*.duckdb
 bench/bench_*.duckdb.wal
 bench/__pycache__/
+bench/arrow/__pycache__/
 bench/rig/__pycache__/
 bench/rig/env
 bench/.tmp/
 bench/.venv/
 # Preserve raw benchmark runs locally; publish reviewed summaries in docs.
 bench/results/
+test/side_by_side/__pycache__/

@@ -45,10 +45,6 @@ struct QuackapiHttpFetchResult {
 	bool reused_connection = false;
 	//! Native schema and row values from local exec or explicitly decoded POST responses.
 	QuackapiTypedResult typed_result;
-
-	bool Ok() const {
-		return success && request_error.empty();
-	}
 };
 
 //! Snapshot of the outbound connection pool, exposed as quackapi_http_pool().
@@ -66,10 +62,21 @@ struct QuackapiHttpFetch {
 	                                    const string &content_type = "application/x-www-form-urlencoded",
 	                                    const unordered_map<string, string> &extra_headers = {});
 
+	//! Post() for an http:// url. Needs no database, so a background thread can call it without keeping one open.
+	static QuackapiHttpFetchResult PostPlain(const string &url, const string &body, const string &content_type,
+	                                         const unordered_map<string, string> &extra_headers = {});
+
 	//! GET url, no body. Same pool, deadlines, and receipt shape as Post.
 	//! http:// needs nothing loaded; https:// requires httpfs / curl_httpfs.
 	static QuackapiHttpFetchResult Get(DatabaseInstance &db, const string &url,
 	                                   const unordered_map<string, string> &extra_headers = {});
+
+	//! Call an address whose answer decides who gets in: the certificate is always checked, redirects are not
+	//! followed, and the whole call and the body have a limit. Uses no pooled connection. GET, or POST of `form`
+	//! (already urlencoded) when it is given.
+	static QuackapiHttpFetchResult Trusted(DatabaseInstance &db, const string &url, const string *form,
+	                                       const unordered_map<string, string> &extra_headers, int64_t timeout_ms,
+	                                       idx_t max_bytes);
 
 	//! Per-host pool counters, for tests and quackapi_http_pool().
 	static vector<QuackapiHttpPoolStats> PoolStats();

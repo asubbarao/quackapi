@@ -7,7 +7,10 @@
 // at the first of a host's addresses whose port is in use, closing the
 // connection after an unparsable request or a "Connection: close" response,
 // keep-alive after a handler's 4xx/5xx, sending before polling for writability,
-// matching ".*" without a regex, and memchr/memcpy in the multipart parser.
+// matching ".*" without a regex, memchr/memcpy in the multipart parser,
+// reading every X-Forwarded-For line, one allocation for an uploaded file, a
+// suffix range longer than the body, and finishing answers in pieces when the
+// server stops.
 
 //
 //  httplib.h
@@ -5849,10 +5852,12 @@ inline bool parse_trailers(stream_line_reader &line_reader, Headers &dest,
 
 inline std::pair<size_t, size_t> trim(const char *b, const char *e, size_t left,
                                       size_t right) {
-  while (b + left < e && is_space_or_tab(b[left])) {
+  // quackapi: stay between left and right. Running on to either end of the text made split() quadratic, so one request
+  // line of spaces held a worker.
+  while (left < right && b + left < e && is_space_or_tab(b[left])) {
     left++;
   }
-  while (right > 0 && is_space_or_tab(b[right - 1])) {
+  while (right > left && is_space_or_tab(b[right - 1])) {
     right--;
   }
   return std::make_pair(left, right);
@@ -9483,6 +9488,9 @@ inline bool range_error(Request &req, Response &res) {
       }
 
       if (first_pos == -1) {
+        // quackapi: "the last 500 bytes" of a shorter body is all of it (RFC
+        // 9110, 14.1.2)
+        if (last_pos > content_len) { last_pos = content_len; }
         first_pos = content_len - last_pos;
         last_pos = content_len - 1;
       }
@@ -12719,9 +12727,9 @@ inline bool
 Server::write_content_with_provider(Stream &strm, const Request &req,
                                     Response &res, const std::string &boundary,
                                     const std::string &content_type) {
-  auto is_shutting_down = [this]() {
-    return this->svr_sock_ == INVALID_SOCKET;
-  };
+  // quackapi: a stopping server finishes the answers it has begun. A provider
+  // that never ends returns false by itself.
+  auto is_shutting_down = []() { return false; };
 
   if (res.content_length_ > 0) {
     // Only a 206 response is served as a partial representation, matching the
@@ -12822,6 +12830,17 @@ inline bool Server::read_content(Stream &strm, Request &req, Response &res) {
             } else {
               auto &content = cur_file->second.content;
               if (content.size() + n > content.max_size()) { return false; }
+              // quackapi: one allocation for the file, where growing it step by
+              // step copied a 1 MB upload about twice. Only once data arrives, never
+              // more than the payload limit, and only for the first file: a body of many
+              // tiny files must not reserve its whole length for each.
+              if (content.empty() && req.form.files.size() == 1) {
+                auto declared = req.get_header_value_u64("Content-Length");
+                auto limit = req.payload_max_length > 0 ? req.payload_max_length : (size_t(256) << 20);
+                if (declared > n && declared <= (std::min)(limit, size_t(256) << 20)) {
+                  content.reserve(declared);
+                }
+              }
               content.append(buf, n);
             }
             return true;
@@ -13543,6 +13562,12 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   res.version = "HTTP/1.1";
   res.headers = default_headers_;
 
+  // quackapi: a response that says "Connection: close" is the last one, whichever path wrote it. Reading on could
+  // take the rest of a rejected request for a new one.
+  auto close_after_last_response = detail::scope_exit([&]() {
+    if (res.get_header_value("Connection") == "close") { connection_closed = true; }
+  });
+
   // Request line and headers
   if (!parse_request_line(line_reader.ptr(), req)) {
     // quackapi: what follows an unparsable request must not be read as a new one.
@@ -13601,7 +13626,13 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       [&](const std::string &proxy) { return proxy == remote_addr; });
 
   if (is_trusted_peer && req.has_header("X-Forwarded-For")) {
-    auto x_forwarded_for = req.get_header_value("X-Forwarded-For");
+    // quackapi: a proxy may add its own line after the client's instead of
+    // extending it, so read the lines as one list.
+    std::string x_forwarded_for;
+    auto lines = req.headers.equal_range("X-Forwarded-For");
+    for (auto line = lines.first; line != lines.second; ++line) {
+      x_forwarded_for += (x_forwarded_for.empty() ? "" : ",") + line->second;
+    }
     auto derived = get_client_ip(x_forwarded_for, trusted_proxies_);
     req.remote_addr = derived.empty() ? remote_addr : derived;
   } else {
@@ -13675,7 +13706,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     if (pre_routing_handler_ &&
         pre_routing_handler_(req, res) == HandlerResponse::Handled) {
       if (res.status == -1) { res.status = StatusCode::OK_200; }
-      return write_response(strm, close_connection, req, res);
+      // quackapi: with_content adds Content-Length; without it a client waits for the close to end the answer.
+      return write_response_with_content(strm, close_connection, req, res);
     }
     // Find matching WebSocket handler
     for (const auto &entry : websocket_handlers_) {

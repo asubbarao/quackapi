@@ -1,0 +1,4 @@
+GET /out/large HTTP/1.1
+Host: x
+Accept-Encoding: gzip;q=0.8, br, zstd;q=0
+

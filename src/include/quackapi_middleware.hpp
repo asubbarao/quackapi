@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -36,6 +37,12 @@ struct QuackapiMiddleware {
 
 //! Types every unprotected `$body` reference as `($body::<sql_type>)` (quackapi_server.cpp).
 string QuackapiRewriteTypedBody(const string &sql, const string &sql_type);
+//! The SQL type that a BODY TYPE declaration gives `$body` (quackapi_server.cpp). False with an error when it is
+//! invalid.
+bool QuackapiTypedBodySqlType(Connection &con, const string &body_type, string &sql_type, string &error);
+
+//! The SQL with each $name outside quotes and comments replaced by what `replacement` returns for the name.
+string QuackapiReplaceParameters(const string &sql, const std::function<string(const string &name)> &replacement);
 
 //! Request/response values exposed to the middleware executor. Server code
 //! populates request fields after routing and authentication, and applies the
@@ -65,6 +72,9 @@ struct QuackapiMiddlewareContext {
 	//! Set only for a malformed or failing hook. Its error never reaches HTTP.
 	bool middleware_failed = false;
 };
+
+//! False for a header that could split the response or that only the server may set.
+bool QuackapiIsSafeResponseHeader(const string &name, const string &value);
 
 //! Middleware SQL receives only named prepared-statement parameters; server
 //! code must never interpolate request values into handler_sql.
@@ -129,13 +139,8 @@ private:
 };
 
 //! Parser extension for CREATE [OR REPLACE] / DROP MIDDLEWARE.
-class MiddlewareDdlParserExtension : public ParserExtension {
-public:
-	MiddlewareDdlParserExtension();
-};
+ParserExtension MiddlewareDdlParserExtension();
 
-//! Internal DDL application table function (registered by the extension).
-TableFunction GetApplyMiddlewareFunction();
 //! Introspection: name, phase, group_name, handler_sql, registration_order.
 TableFunction GetQuackapiMiddlewaresFunction();
 

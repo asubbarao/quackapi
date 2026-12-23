@@ -184,3 +184,55 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/5001')
 200	[]
 
 endloop
+
+# A typed body is checked in the transaction the handler then runs in. A bad one must not spoil the next.
+statement ok
+CREATE ROUTE direct_typed POST '/direct/typed' ENVELOPE object BODY TYPE '{"id": "INTEGER", "name": "VARCHAR"}' AS SELECT $id::INTEGER AS id, upper($name) AS name
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/direct/typed', '{"id": 7, "name": "a"}')
+----
+200	{"id":7,"name":"A"}
+
+query I
+SELECT status FROM quackapi_request('POST', '/direct/typed', '{"id": "x", "name": "a"}')
+----
+422
+
+endloop
+
+# One that writes gets a transaction of its own.
+statement ok
+CREATE TABLE direct_rows (id INTEGER PRIMARY KEY, name VARCHAR)
+
+statement ok
+CREATE ROUTE direct_insert POST '/direct/rows' BODY TYPE '{"id": "INTEGER", "name": "VARCHAR"}' AS INSERT INTO direct_rows VALUES ($id, $name) RETURNING id
+
+statement ok
+CREATE ROUTE direct_lookup GET '/direct/rows/:id' AS SELECT id, name FROM direct_rows WHERE id = $id
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) = '[{"id":${i}}]' FROM quackapi_request('POST', '/direct/rows', '{"id": ${i}, "name": "row ${i}"}')
+----
+200	true
+
+query II
+SELECT status, decode(body) = '[{"id":${i},"name":"row ${i}"}]' FROM quackapi_request('GET', '/direct/rows/${i}')
+----
+200	true
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/rows/99')
+----
+200	[]
+
+endloop
+
+query I
+SELECT count(*) FROM direct_rows
+----
+3

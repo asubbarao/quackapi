@@ -71,6 +71,34 @@ static inline int64_t ArrowResolveChunk32(int32_t index, const int32_t* offsets,
   return lo;
 }
 
+static inline int64_t ArrowResolveChunk16(int16_t index, const int16_t* offsets,
+                                          int16_t lo, int16_t hi) {
+  // Similar to std::upper_bound(), but slightly different as our offsets
+  // array always starts with 0.
+  int16_t n = hi - lo;
+  // First iteration does not need to check for n > 1
+  // (lo < hi is guaranteed by the precondition).
+  NANOARROW_DCHECK(n > 1);
+  do {
+    const int16_t m = n >> 1;
+    const int16_t mid = lo + m;
+    if (index >= offsets[mid]) {
+      lo = mid;
+      n -= m;
+    } else {
+      n = m;
+    }
+  } while (n > 1);
+  return lo;
+}
+
+// Return whether a buffer contains the entire range [offset, offset + length).
+static inline int _ArrowBufferRangeIsValid(int64_t size_bytes, int64_t offset,
+                                           int64_t length) {
+  return offset >= 0 && length >= 0 && offset <= size_bytes &&
+         length <= size_bytes - offset;
+}
+
 static inline int64_t _ArrowGrowByFactor(int64_t current_capacity, int64_t new_capacity) {
   int64_t doubled_capacity = current_capacity * 2;
   if (doubled_capacity > new_capacity) {
@@ -96,14 +124,16 @@ static inline uint16_t ArrowFloatToHalfFloat(float value) {
 
   if (exp == 0) {
     res = 0;
+    fc = 0;
   } else if (exp == 0xff) {
     res = 0x1f;
   } else if (res > 0x1e) {
     res = 0x1f;
     fc = 0;
   } else if (res < 0x01) {
+    // Restore the implicit leading bit and shift for a subnormal exponent.
+    fc = res < -9 ? 0 : (uint16_t)((fc | 0x400) >> (1 - res));
     res = 0;
-    fc = 0;
   }
 
   return (uint16_t)((sn << 15) | (uint16_t)(res << 10) | fc);
@@ -119,6 +149,15 @@ static inline float ArrowHalfFloatToFloat(uint16_t value) {
 
   if (exp == 0) {
     res = 0;
+    if (fc != 0) {
+      // Normalize the subnormal significand before rebiasing its exponent.
+      res = 127 - 14;
+      while ((fc & 0x400) == 0) {
+        fc <<= 1;
+        res--;
+      }
+      fc &= 0x3ff;
+    }
   } else if (exp == 0x1f) {
     res = 0xff;
   }
@@ -215,7 +254,7 @@ static inline void ArrowBufferAppendUnsafe(struct ArrowBuffer* buffer, const voi
                                            int64_t size_bytes) {
   if (size_bytes > 0) {
     NANOARROW_DCHECK(buffer->data != NULL);
-    memcpy(buffer->data + buffer->size_bytes, data, size_bytes);
+    memcpy(buffer->data + buffer->size_bytes, data, _ArrowInt64ToSizeT(size_bytes));
     buffer->size_bytes += size_bytes;
   }
 }
@@ -297,7 +336,7 @@ static inline ArrowErrorCode ArrowBufferAppendFill(struct ArrowBuffer* buffer,
   NANOARROW_RETURN_NOT_OK(ArrowBufferReserve(buffer, size_bytes));
 
   NANOARROW_DCHECK(buffer->data != NULL);  // To help clang-tidy
-  memset(buffer->data + buffer->size_bytes, value, size_bytes);
+  memset(buffer->data + buffer->size_bytes, value, _ArrowInt64ToSizeT(size_bytes));
   buffer->size_bytes += size_bytes;
 
   return NANOARROW_OK;
@@ -635,6 +674,10 @@ static inline void ArrowBitmapAppendInt8Unsafe(struct ArrowBitmap* bitmap,
   // First byte
   if ((out_i_cursor % 8) != 0) {
     int64_t n_partial_bits = _ArrowRoundUpToMultipleOf8(out_i_cursor) - out_i_cursor;
+    if (n_partial_bits > n_remaining) {
+      n_partial_bits = n_remaining;
+    }
+
     for (int i = 0; i < n_partial_bits; i++) {
       ArrowBitSetTo(bitmap->buffer.data, out_i_cursor++, values[i]);
     }
@@ -685,6 +728,10 @@ static inline void ArrowBitmapAppendInt32Unsafe(struct ArrowBitmap* bitmap,
   // First byte
   if ((out_i_cursor % 8) != 0) {
     int64_t n_partial_bits = _ArrowRoundUpToMultipleOf8(out_i_cursor) - out_i_cursor;
+    if (n_partial_bits > n_remaining) {
+      n_partial_bits = n_remaining;
+    }
+
     for (int i = 0; i < n_partial_bits; i++) {
       ArrowBitSetTo(bitmap->buffer.data, out_i_cursor++, (uint8_t)values[i]);
     }

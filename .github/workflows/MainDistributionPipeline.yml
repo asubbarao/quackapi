@@ -60,8 +60,23 @@ jobs:
       ENABLE_EXTENSION_AUTOLOADING: "1"
       ENABLE_EXTENSION_AUTOINSTALL: "1"
       QUACKAPI_TEST_PG_DSN: postgresql://quackapi_pg_cache:qa_pg_cache_test@127.0.0.1:5432/quackapi_pg_cache_test
+      QUACKAPI_TEST_MYSQL_DSN: host=127.0.0.1 port=3306 user=quackapi_my password=qa_my_test database=quackapi_my_test ssl_mode=disabled
       QUACKAPI_NETWORK_TESTS: "1"
     services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_USER: quackapi_my
+          MYSQL_PASSWORD: qa_my_test
+          MYSQL_DATABASE: quackapi_my_test
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uquackapi_my -pqa_my_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
       postgres:
         image: postgres:16
         env:
@@ -132,11 +147,23 @@ jobs:
       - name: Verify request body limits
         run: python3 test/python/test_payload_limits.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
-      - name: Verify the README and example commands
-        run: python3 test/python/test_examples.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+      - name: Verify uploads arrive whole
+        run: python3 test/python/test_upload.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Run keep-alive connection regression
         run: python3 test/python/test_keep_alive.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify running requests, cancellation and server load
+        run: python3 test/python/test_live_requests.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify who the admin page lets in
+        run: python3 test/python/test_admin_page.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify stage times, metrics, traces and the live tail
+        run: python3 test/python/test_monitoring.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify the README and example commands
+        run: python3 test/python/test_examples.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify a port in use is reported
         run: python3 test/python/test_port_in_use.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
@@ -144,11 +171,45 @@ jobs:
       - name: Verify stopping a busy blocking server
         run: python3 test/python/test_stop_under_load.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify HTTPS through nginx and Caddy
+        run: |
+          sudo apt-get update && sudo apt-get install -y nginx-core caddy
+          python3 test/python/test_https_proxy.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify concurrent writes to one row
         run: python3 test/python/test_write_conflicts.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify streamed rows
+        run: python3 test/python/test_stream_rows.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify the cache, static files, pages and stopping
+        run: python3 test/python/test_cache_files_pages.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify many streams and slow queries at once
+        run: python3 test/python/test_many_connections.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify definitions saved in a database file
+        run: python3 test/python/test_saved_definitions.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify API keys under load and after a restart
+        run: python3 test/python/test_api_keys.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify record and replay on a busy server
+        run: python3 test/python/test_record_replay.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify MCP tools refuse web pages
+        run: python3 test/python/test_mcp_tools.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Write an attached SQLite file from several requests at once
+        run: python3 test/python/test_sqlite_writes.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Set up uv for HTTP pool shutdown
         uses: astral-sh/setup-uv@v6
+
+      - name: Verify Arrow with pyarrow, pandas, Polars and JavaScript
+        run: |
+          npm install --prefix "$RUNNER_TEMP/arrow" apache-arrow@21.1.0
+          uv run --no-project --with pyarrow==27.0.0 --with pandas --with polars python test/python/test_arrow.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension "$RUNNER_TEMP/arrow"
 
       # Core httpfs: the community repository has no v2.0.0 httpfs build, and
       # the SQLLogic steps above already autoinstall core httpfs into ~/.duckdb.
@@ -156,6 +217,26 @@ jobs:
         run: |
           uv run --with duckdb==2.0.0 python -c "import duckdb; con = duckdb.connect(); con.execute('INSTALL httpfs'); con.close()"
           uv run --with duckdb==2.0.0 python test/python/test_http_pool_shutdown.py build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify the admin page in Chrome
+        run: uv run --with playwright==1.56.0 python test/python/test_admin_page_browser.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Ask the same shop in FastAPI and in Quackapi the same questions
+        run: >
+          uv run --with-requirements test/side_by_side/requirements.txt python test/side_by_side/compare.py
+          build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify identity provider tokens and stream auth
+        run: uv run --with cryptography python test/python/test_identity_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension --https
+
+      - name: Verify browser login with an identity provider
+        run: uv run --with cryptography python test/python/test_browser_login.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify that tenants cannot reach each other's databases
+        run: uv run --with cryptography --with pyarrow python test/python/test_tenants.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify that AI assistants can sign in with OAuth
+        run: uv run --with cryptography --with mcp==2.4.1 python test/python/test_mcp_sign_in.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify disconnect cancellation
         run: |

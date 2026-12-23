@@ -1,0 +1,800 @@
+# name: test/sql/quackapi_table_api_write.test
+# description: CREATE API FOR TABLE ... WRITABLE generates create, replace, update and delete
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE SEQUENCE item_ids START 1;
+
+statement ok
+CREATE TYPE item_size AS ENUM ('S', 'M', 'L');
+
+statement ok
+CREATE TABLE items (
+  id INTEGER PRIMARY KEY DEFAULT nextval('item_ids'),
+  name VARCHAR NOT NULL,
+  price DECIMAL(10, 2) CHECK (price >= 0),
+  size item_size,
+  tags VARCHAR[],
+  location VARCHAR,
+  status VARCHAR NOT NULL DEFAULT 'new',
+  label VARCHAR GENERATED ALWAYS AS (name || '!')
+);
+
+# Without WRITABLE the statement makes the two read routes and nothing else.
+
+statement ok
+CREATE API FOR TABLE items;
+
+query II
+SELECT name, method FROM quackapi_routes() ORDER BY name;
+----
+items_get	GET
+items_list	GET
+
+query I
+SELECT status FROM quackapi_request('POST', '/items', '{"name":"x"}');
+----
+405
+
+query I
+SELECT status FROM quackapi_request('PUT', '/items/1', '{"name":"x"}');
+----
+405
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/items/1', '{"name":"x"}');
+----
+405
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/items/1', '{"name":"x"}');
+----
+405
+
+query I
+CREATE OR REPLACE API FOR TABLE items WRITABLE;
+----
+API for items: GET /items, GET /items/:id, POST /items, PUT /items/:id, PATCH /items/:id, DELETE /items/:id
+
+query IIIII
+SELECT name, method, pattern, status, empty_status FROM quackapi_routes() ORDER BY name;
+----
+items_create	POST	/items	201	0
+items_delete	DELETE	/items/:id	204	404
+items_get	GET	/items/:id	200	404
+items_list	GET	/items	200	0
+items_replace	PUT	/items/:id	200	404
+items_update	PATCH	/items/:id	200	404
+
+# Create: defaults and generated columns come back, and a column named location stays in the body.
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"name":"pen","price":1.5,"size":"M","tags":["a","b"],"location":"shelf"}');
+----
+201	{"id":1,"name":"pen","price":1.50,"size":"M","tags":["a","b"],"location":"shelf","status":"new","label":"pen!"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/items/1');
+----
+200	{"id":1,"name":"pen","price":1.50,"size":"M","tags":["a","b"],"location":"shelf","status":"new","label":"pen!"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/items');
+----
+200	[{"id":1,"name":"pen","price":1.50,"size":"M","tags":["a","b"],"location":"shelf","status":"new","label":"pen!"}]
+
+# Text that looks like a number stays text, null is NULL, and quotes are data.
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"id":7,"name":"3.5","price":null,"status":"it''s \"new\""}');
+----
+201	{"id":7,"name":"3.5","price":null,"size":null,"tags":null,"location":null,"status":"it's \"new\"","label":"3.5!"}
+
+# Every field is checked before anything runs, and every problem is reported.
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"price":"abc","size":"XL","tags":"a","colour":"red","label":"x","status":null}');
+----
+422	{"detail":[{"loc":["body","colour"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"},{"loc":["body","label"],"msg":"Generated column cannot be written","type":"extra_forbidden"},{"loc":["body","name"],"msg":"Field required","type":"missing"},{"loc":["body","price"],"msg":"Input should be a valid DECIMAL(10,2)","type":"type_error"},{"loc":["body","size"],"msg":"Input should be 'S', 'M' or 'L'","type":"enum"},{"loc":["body","tags"],"msg":"Input should be a valid VARCHAR[]","type":"type_error"},{"loc":["body","status"],"msg":"Input should not be null","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"id":1.5,"name":5}');
+----
+422	{"detail":[{"loc":["body","id"],"msg":"Input should be a valid integer","type":"type_error"},{"loc":["body","name"],"msg":"Input should be a valid string","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/items', '[{"name":"x"}]');
+----
+422	{"detail":[{"loc":["body"],"msg":"Input should be a valid dictionary or object to extract fields from","type":"model_attributes_type"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"name":');
+----
+422	{"detail":[{"loc":["body"],"msg":"JSON decode error","type":"json_invalid"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/items', '');
+----
+422	{"detail":[{"loc":["body"],"msg":"JSON decode error","type":"json_invalid"}]}
+
+query I
+SELECT status FROM quackapi_request('POST', '/items', 'name=x', headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
+----
+422
+
+# A key given twice in one body is refused: which one wins would be a guess.
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"name":"a","name":"b"}');
+----
+422	{"detail":[{"loc":["body","name"],"msg":"Field given more than once","type":"value_error"}]}
+
+# A number too large for its column is refused, not stored as infinity.
+
+statement ok
+CREATE TABLE readings (id INTEGER PRIMARY KEY, x DOUBLE);
+
+statement ok
+CREATE API FOR TABLE readings WRITABLE;
+
+query I
+SELECT status FROM quackapi_request('POST', '/readings', '{"id":1,"x":1e400}');
+----
+422
+
+statement ok
+DROP API FOR TABLE readings;
+
+# Constraints the database checks: a taken key is 409, a failed CHECK is 422.
+
+query II
+SELECT status, decode(body) ->> 'detail' LIKE 'Duplicate key "id: 1"%' FROM quackapi_request('POST', '/items', '{"id":1,"name":"x"}');
+----
+409	true
+
+query II
+SELECT status, decode(body) LIKE '{"detail":[{"loc":["body"],"msg":"CHECK constraint failed%' FROM quackapi_request('POST', '/items', '{"name":"x","price":-1}');
+----
+422	true
+
+# Values never become SQL.
+
+query I
+SELECT status FROM quackapi_request('POST', '/items', '{"id":8,"name":"''); DROP TABLE items; --"}');
+----
+201
+
+query I
+SELECT name FROM items WHERE id = 8;
+----
+'); DROP TABLE items; --
+
+# Update changes only the fields that were sent.
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/1', '{"price":2,"tags":[]}');
+----
+200	{"id":1,"name":"pen","price":2.00,"size":"M","tags":[],"location":"shelf","status":"new","label":"pen!"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/1', '{"size":null}');
+----
+200	{"id":1,"name":"pen","price":2.00,"size":null,"tags":[],"location":"shelf","status":"new","label":"pen!"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/1', '{}');
+----
+200	{"id":1,"name":"pen","price":2.00,"size":null,"tags":[],"location":"shelf","status":"new","label":"pen!"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/1', '{"name":null}');
+----
+422	{"detail":[{"loc":["body","name"],"msg":"Input should not be null","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/99', '{"price":2}');
+----
+404	{"detail":"Not Found"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/99', '{}');
+----
+404	{"detail":"Not Found"}
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/items/abc', '{"price":2}');
+----
+422
+
+# Replace resets what was left out to its default.
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/items/1', '{"name":"ink"}');
+----
+200	{"id":1,"name":"ink","price":null,"size":null,"tags":null,"location":null,"status":"new","label":"ink!"}
+
+# DuckDB keeps text of 12 bytes or less inside the value, so only longer text shows a read of freed memory.
+query II
+SELECT status, decode(body)::JSON ->> '$.tags[0]' FROM quackapi_request('PATCH', '/items/1', '{"tags":["a tag of more than 12 bytes"]}');
+----
+200	a tag of more than 12 bytes
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/items/1', '{"tags":null}');
+----
+200
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/items/1', '{"price":3}');
+----
+422	{"detail":[{"loc":["body","name"],"msg":"Field required","type":"missing"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/items/99', '{"name":"ink"}');
+----
+404	{"detail":"Not Found"}
+
+# The key may be repeated in the body, but not changed.
+
+query I
+SELECT status FROM quackapi_request('PUT', '/items/1', '{"id":1,"name":"ink"}');
+----
+200
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/items/1', '{"id":"1","price":4}');
+----
+200
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/items/1', '{"id":2,"name":"ink"}');
+----
+422	{"detail":[{"loc":["body","id"],"msg":"The key cannot be changed; it must match the path","type":"value_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/1', '{"id":2,"name":"ink"}');
+----
+422	{"detail":[{"loc":["body","id"],"msg":"The key cannot be changed; it must match the path","type":"value_error"}]}
+
+# Delete
+
+query II
+SELECT status, decode(body) FROM quackapi_request('DELETE', '/items/7');
+----
+204	(empty)
+
+query II
+SELECT status, decode(body) FROM quackapi_request('DELETE', '/items/7');
+----
+404	{"detail":"Not Found"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/items/7');
+----
+404	{"detail":"Not Found"}
+
+query I
+SELECT count(*) FROM items;
+----
+2
+
+# The routes follow ALTER TABLE without being created again.
+
+statement ok
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body VARCHAR);
+
+statement ok
+CREATE API FOR TABLE notes AT '/v2/notes' WRITABLE (CREATE, DELETE);
+
+query I
+SELECT name FROM quackapi_routes() WHERE name LIKE 'notes%' ORDER BY name;
+----
+notes_create
+notes_delete
+notes_get
+notes_list
+
+query I
+SELECT status FROM quackapi_request('POST', '/v2/notes', '{"id":1,"done":true}');
+----
+422
+
+statement ok
+ALTER TABLE notes ADD COLUMN done BOOLEAN;
+
+# A column named body is an ordinary column.
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/v2/notes', '{"id":1,"body":"b","done":true}');
+----
+201	{"id":1,"body":"b","done":true}
+
+# Every other scalar and nested type survives a round trip.
+
+statement ok
+CREATE TABLE kinds (id BIGINT PRIMARY KEY, b BOOLEAN, h HUGEINT, x DOUBLE, d DATE, ts TIMESTAMP, u UUID, j JSON,
+  s STRUCT(a INTEGER, b VARCHAR), m MAP(VARCHAR, INTEGER), dec DECIMAL(38, 10), v VARIANT, bl BLOB, a INTEGER[2]);
+
+statement ok
+CREATE API FOR TABLE kinds WRITABLE;
+
+query I
+SELECT status FROM quackapi_request('POST', '/kinds', '{"id":9007199254740993,"b":false,"h":170141183460469231731687303715884105727,"x":0.1,"d":"2026-01-02","ts":"2026-01-02 03:04:05","u":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","j":{"k":[1,"2"]},"s":{"a":1,"b":"x"},"m":{"k":1},"dec":1234567890123456789012345678.0123456789,"v":{"a":[1,null]},"bl":"\\xAA","a":[1,2]}');
+----
+201
+
+query IIIIIIIII
+SELECT id, b, h, x, d, ts, u, s.b, m['k'] FROM kinds;
+----
+9007199254740993	false	170141183460469231731687303715884105727	0.1	2026-01-02	2026-01-02 03:04:05	a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	x	1
+
+query IIIII
+SELECT j->>'$.k[1]', dec, v::JSON, bl, a[2] FROM kinds;
+----
+2	1234567890123456789012345678.0123456789	{"a":[1,null]}	\xAA	2
+
+# What a client reads it can write back.
+
+statement ok
+CREATE TABLE before AS FROM kinds;
+
+statement ok
+SET VARIABLE seen = (SELECT decode(body) FROM quackapi_request('GET', '/kinds/9007199254740993'));
+
+query I
+SELECT status FROM quackapi_request('PUT', '/kinds/9007199254740993', getvariable('seen'));
+----
+200
+
+query I
+SELECT count(*) FROM (SELECT * REPLACE (v::JSON AS v) FROM before INTERSECT SELECT * REPLACE (v::JSON AS v) FROM kinds);
+----
+1
+
+# Plain text for a JSON column is a JSON string.
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/kinds/9007199254740993', '{"j":"plain"}');
+----
+200
+
+query I
+SELECT j FROM kinds;
+----
+"plain"
+
+# A table without a second writable column can still be created into and replaced.
+
+statement ok
+CREATE SEQUENCE tick_ids;
+
+statement ok
+CREATE TABLE ticks (id INTEGER PRIMARY KEY DEFAULT nextval('tick_ids'));
+
+statement ok
+CREATE API FOR TABLE ticks WRITABLE;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/ticks', '{}');
+----
+201	{"id":1}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/ticks/1', '{}');
+----
+200	{"id":1}
+
+# Statements that cannot work are refused when they are made.
+
+statement ok
+CREATE TABLE loose (id INTEGER, v VARCHAR);
+
+statement error
+CREATE API FOR TABLE loose WRITABLE;
+----
+must be the primary key or have a unique index
+
+statement ok
+CREATE UNIQUE INDEX loose_id ON loose (id);
+
+statement ok
+CREATE API FOR TABLE loose WRITABLE;
+
+statement ok
+CREATE VIEW items_view AS FROM items;
+
+statement error
+CREATE API FOR TABLE items_view WRITABLE;
+----
+is a view
+
+statement error
+CREATE API FOR TABLE ticks AT '/t2' WRITABLE (MERGE);
+----
+WRITABLE expects
+
+statement error
+CREATE API FOR TABLE ticks AT '/t2' WRITABLE ();
+----
+WRITABLE expects
+
+statement error
+CREATE API FOR TABLE ticks AT '/t2' WRITABLE (CREATE
+----
+
+
+# Replacing a writable API with a read-only one takes the write routes away.
+
+statement ok
+CREATE OR REPLACE API FOR TABLE items;
+
+query I
+SELECT name FROM quackapi_routes() WHERE name LIKE 'items%' ORDER BY name;
+----
+items_get
+items_list
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/items/1');
+----
+405
+
+# DROP API FOR TABLE removes every generated route.
+
+query I
+DROP API FOR TABLE kinds;
+----
+Dropped API for kinds: 6 routes
+
+query I
+SELECT count(*) FROM quackapi_routes() WHERE name LIKE 'kinds%';
+----
+0
+
+statement error
+DROP API FOR TABLE kinds;
+----
+has no API
+
+# REQUIRE protects every route; GROUP adds its prefix, auth and tags.
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+SELECT * FROM quackapi_add_api_key('keys', 'k-ann', 'ann');
+
+statement ok
+SELECT * FROM quackapi_add_api_key('keys', 'k-bob', 'bob');
+
+statement ok
+CREATE OR REPLACE API FOR TABLE ticks WRITABLE REQUIRE keys;
+
+query I
+SELECT status FROM quackapi_request('GET', '/ticks');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('GET', '/ticks/1');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('POST', '/ticks', '{}');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('PUT', '/ticks/1', '{}');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/ticks/1', '{}');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/ticks/1');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('POST', '/ticks', '{}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+201
+
+statement ok
+CREATE GROUP v3 WITH (prefix='/api/v3', auth=keys, tags='things');
+
+statement ok
+CREATE OR REPLACE API FOR TABLE ticks GROUP v3 WRITABLE (DELETE);
+
+query IIII
+SELECT pattern, require_auth, group_name, tags FROM quackapi_routes() WHERE name = 'ticks_delete';
+----
+/api/v3/ticks/:id	keys	v3	things
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/api/v3/ticks/1');
+----
+401
+
+statement error
+CREATE API FOR TABLE loose GROUP nope;
+----
+does not exist
+
+statement error
+CREATE OR REPLACE API FOR TABLE loose REQUIRE nope;
+----
+does not exist
+
+# Row access: a caller reads and changes only their own rows, and cannot make a row that is not theirs.
+
+statement ok
+CREATE TABLE papers (id INTEGER PRIMARY KEY, owner VARCHAR, title VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO papers VALUES (1, 'ann', 'a', 's1'), (2, 'bob', 'b', 's2');
+
+statement ok
+CREATE API FOR TABLE papers WRITABLE REQUIRE keys;
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE papers ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+CREATE MASKING POLICY hide ON VARCHAR USING (CASE WHEN $claims_sub = 'bob' THEN val ELSE '***' END);
+
+statement ok
+ALTER TABLE papers MODIFY COLUMN secret SET MASKING POLICY hide;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/papers/2', headers := MAP {'X-API-Key': 'k-ann'});
+----
+404	{"detail":"Not Found"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/papers/1', '{"title":"aa"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+200	{"id":1,"owner":"ann","title":"aa","secret":"***"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/papers/2', '{"title":"x"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+404	{"detail":"Not Found"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/papers/2', '{}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+404	{"detail":"Not Found"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/papers/2', '{"owner":"bob","secret":"x"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+404	{"detail":"Not Found"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('DELETE', '/papers/2', headers := MAP {'X-API-Key': 'k-ann'});
+----
+404	{"detail":"Not Found"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/papers/1', '{"owner":"bob"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+403	{"detail":"A row access or masking policy denies this write"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/papers', '{"id":3,"owner":"bob"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+403	{"detail":"A row access or masking policy denies this write"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/papers', '{"id":3}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+403	{"detail":"A row access or masking policy denies this write"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/papers', '{"id":3,"owner":"ann","secret":"mine"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+201	{"id":3,"owner":"ann","title":null,"secret":"***"}
+
+# A caller who sees *** cannot overwrite what it hides, by naming the column or by replacing the row.
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/papers/1', '{"secret":"***"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+403	{"detail":"A row access or masking policy denies this write"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/papers/1', '{"owner":"ann"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+403	{"detail":"A row access or masking policy denies this write"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/papers/2', '{"secret":"s3"}', headers := MAP {'X-API-Key': 'k-bob'});
+----
+200	{"id":2,"owner":"bob","title":"b","secret":"s3"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/papers/2', '{"owner":"bob","title":"c"}', headers := MAP {'X-API-Key': 'k-bob'});
+----
+200	{"id":2,"owner":"bob","title":"c","secret":null}
+
+query IIII
+FROM papers ORDER BY id;
+----
+1	ann	aa	s1
+2	bob	c	NULL
+3	ann	NULL	mine
+
+query II
+SELECT status, decode(body) FROM quackapi_request('DELETE', '/papers/3', headers := MAP {'X-API-Key': 'k-ann'});
+----
+204	(empty)
+
+# A row that another table refers to can be updated, and the policies hold there too.
+
+statement ok
+CREATE TABLE authors (id INTEGER PRIMARY KEY, owner VARCHAR, title VARCHAR, secret VARCHAR);
+
+statement ok
+CREATE TABLE books (id INTEGER PRIMARY KEY, author INTEGER REFERENCES authors (id));
+
+statement ok
+INSERT INTO authors VALUES (1, 'ann', 'a', 's1'), (2, 'bob', 'b', 's2');
+
+statement ok
+INSERT INTO books VALUES (1, 1), (2, 2);
+
+statement ok
+CREATE API FOR TABLE authors WRITABLE REQUIRE keys;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/authors/1', '{"title":"aa"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+200	{"id":1,"owner":"ann","title":"aa","secret":"s1"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/authors/2', '{"owner":"bob"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+200	{"id":2,"owner":"bob","title":null,"secret":null}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/authors/9', '{"title":"aa"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+404	{"detail":"Not Found"}
+
+statement ok
+ALTER TABLE authors ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+ALTER TABLE authors MODIFY COLUMN secret SET MASKING POLICY hide;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/authors/1', '{"title":"ab"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+200	{"id":1,"owner":"ann","title":"ab","secret":"***"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/authors/2', '{"title":"x"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+404	{"detail":"Not Found"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/authors/1', '{"owner":"bob"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+403	{"detail":"A row access or masking policy denies this write"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/authors/1', '{"secret":"x"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+403	{"detail":"A row access or masking policy denies this write"}
+
+query II
+SELECT status, decode(body) LIKE '%foreign key%' FROM quackapi_request('DELETE', '/authors/1', headers := MAP {'X-API-Key': 'k-ann'});
+----
+409	true
+
+query IIII
+FROM authors ORDER BY id;
+----
+1	ann	ab	s1
+2	bob	NULL	NULL
+
+# Without a login a table with a policy is closed, and other tables stay open.
+
+statement ok
+CREATE OR REPLACE API FOR TABLE papers WRITABLE;
+
+query I
+SELECT status FROM quackapi_request('POST', '/papers', '{"id":4,"owner":"ann"}');
+----
+403
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/papers/1', '{"title":"x"}');
+----
+403
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/papers/1');
+----
+403
+
+query I
+SELECT status FROM quackapi_request('GET', '/papers/1');
+----
+403
+
+query I
+SELECT status FROM quackapi_request('POST', '/loose', '{"id":1,"v":"x"}');
+----
+201
+
+# A write is refused when it fires a trigger that reaches a table with a policy, and only then.
+
+statement ok
+CREATE TRIGGER loose_insert AFTER INSERT ON loose FOR EACH STATEMENT INSERT INTO papers VALUES (8, 'ann', 't', 's');
+
+statement ok
+CREATE TRIGGER loose_delete AFTER DELETE ON loose FOR EACH STATEMENT
+  INSERT INTO notes (id, body) SELECT 900 + id, secret FROM papers;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"id":2,"v":"x"}');
+----
+403	{"detail":"Policy denies unauthenticated access"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/loose/1', '{"v":"y"}');
+----
+200	{"id":1,"v":"y"}
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/loose/1');
+----
+403
+
+query II
+SELECT (SELECT count(*) FROM papers WHERE id = 8), (SELECT count(*) FROM notes WHERE id > 900);
+----
+0	0
+
+statement ok
+DROP TRIGGER loose_insert ON loose;
+
+query I
+SELECT status FROM quackapi_request('POST', '/loose', '{"id":2,"v":"x"}');
+----
+201
+
+# A policy bound under the table's full name holds on its generated routes.
+
+statement ok
+CREATE TABLE vault (id INTEGER PRIMARY KEY, owner VARCHAR);
+
+statement ok
+ALTER TABLE memory.main.vault ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+CREATE API FOR TABLE vault WRITABLE;
+
+query I
+SELECT status FROM quackapi_request('POST', '/vault', '{"id":1,"owner":"ann"}');
+----
+403
+
+query I
+SELECT status FROM quackapi_request('GET', '/vault');
+----
+403

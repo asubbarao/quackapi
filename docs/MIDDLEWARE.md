@@ -45,9 +45,15 @@ middleware applies only to member routes. Within a scope, creation order is
 stable and `CREATE OR REPLACE` preserves a definition's position. The full
 order is global then group for `BEFORE`, and group then global for `AFTER`.
 Middleware wraps ordinary `CREATE ROUTE` handlers and their in-process
-`quackapi_request` calls. Built-in health endpoints, named GraphQL routes, the
-built-in GraphQL endpoint, and SSE streams keep their dedicated execution
-paths and do not run SQL middleware yet.
+`quackapi_request` calls. Built-in health endpoints, named GraphQL routes, and
+the built-in GraphQL endpoint keep their dedicated execution paths and do not
+run SQL middleware yet.
+
+Streams run it too, once per session. `BEFORE` runs before the stream opens and
+can refuse it or add headers (a WebSocket's handshake answer carries none).
+`AFTER` runs when the stream ends, with `$status` 200 for server-sent events or
+101 for a WebSocket. The answer is out by then, so `AFTER` can record but not
+change it. `$method` is `WS` for a WebSocket, and `$body` is empty.
 
 QuackAPI binds request data through DuckDB prepared-statement parameters. It
 never builds SQL from an HTTP value. Both phases may use `$request_id`,

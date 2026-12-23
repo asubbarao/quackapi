@@ -55,6 +55,27 @@ Path params in patterns use OpenAPI brace form (`/items/{id}`) in the document e
 
 ---
 
+## Describe a route
+
+```sql
+CREATE ROUTE get_book GET '/books/:id'
+  SUMMARY 'Get one book'
+  DESCRIPTION 'Answers 404 when there is none.'
+  TAGS ('books', 'public')
+  DEPRECATED
+  PARAM id INTEGER
+AS SELECT $id AS id;
+```
+
+What the document takes from the route without being told: the type, default, limits, pattern and allowed values of
+each parameter, body fields as a JSON body, `BODY TYPE` and `BODY SCHEMA`, and the names and types of the columns in
+the answer.
+
+`quackapi_serve` takes `api_title`, `api_version` and `api_description` for the document itself, and
+`docs := false` to serve neither the document nor the two pages.
+
+---
+
 ## Tips
 
 - Create routes **before or after** serve — the document always reflects the current registry.  

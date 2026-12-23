@@ -1,0 +1,356 @@
+# name: test/sql/quackapi_table_api_query.test
+# description: CREATE API FOR TABLE list routes filter, sort and page by key
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TYPE pet_kind AS ENUM ('cat', 'dog');
+
+statement ok
+CREATE TABLE pets (id INTEGER PRIMARY KEY, name VARCHAR, kind pet_kind, age INTEGER, weight DECIMAL(5, 2), born DATE,
+  "limit" INTEGER, "odd name" VARCHAR, tags VARCHAR[]);
+
+statement ok
+INSERT INTO pets VALUES
+  (1, 'Ada', 'cat', 3, 4.50, '2023-01-01', 10, 'x', ['a']),
+  (2, 'Bo', 'dog', 5, 20.00, '2021-01-01', 20, 'y', NULL),
+  (3, 'Cy', 'cat', NULL, 3.25, '2024-06-01', 30, 'x', []),
+  (4, '1.5', 'dog', 5, 9.75, NULL, 40, NULL, NULL);
+
+statement ok
+CREATE API FOR TABLE pets;
+
+# No parameters: every row, in key order.
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets');
+----
+200	[1, 2, 3, 4]
+
+# Filters. Several of them all have to hold.
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?name=Bo');
+----
+200	[2]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?age=5');
+----
+200	[2, 4]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?age=5&kind=dog&weight__lt=10');
+----
+200	[4]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?age__gte=5');
+----
+200	[2, 4]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?age__gt=5');
+----
+200	[]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?age__lte=3');
+----
+200	[1]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?age__gte=3&age__lt=5');
+----
+200	[1]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?born__gte=2023-01-01');
+----
+200	[1, 3]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?weight=4.5');
+----
+200	[1]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?name=1.5');
+----
+200	[4]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?name__in=Ada,Cy');
+----
+200	[1, 3]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?id__in=4,2');
+----
+200	[2, 4]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?kind__in=cat');
+----
+200	[1, 3]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?name__contains=o');
+----
+200	[2]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?name__startswith=A');
+----
+200	[1]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?name__contains=%25');
+----
+200	[]
+
+# ne counts NULL as different, and isnull finds it.
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?age__ne=5');
+----
+200	[1, 3]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?age__isnull=true');
+----
+200	[3]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?age__isnull=false');
+----
+200	[1, 2, 4]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?tags__isnull=true');
+----
+200	[2, 4]
+
+# A column that shares its name with a paging parameter is reached with __eq, and any name works when encoded.
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?limit__eq=30');
+----
+200	[3]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?odd%20name=x');
+----
+200	[1, 3]
+
+# Sorting: - is descending, NULL comes last, and the key breaks ties.
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?sort=-age');
+----
+200	[2, 4, 1, 3]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?sort=kind,-weight');
+----
+200	[1, 3, 2, 4]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?sort=-id');
+----
+200	[4, 3, 2, 1]
+
+# Paging by key does not skip or repeat rows when others are inserted before it.
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?limit=2');
+----
+200	[1, 2]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?limit=2&after=2');
+----
+200	[3, 4]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?after=4');
+----
+200	[]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?sort=-id&limit=2&after=3');
+----
+200	[2, 1]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?age=5&after=2');
+----
+200	[4]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?limit=2&offset=1');
+----
+200	[2, 3]
+
+# Everything else is refused, by name.
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?colour=red');
+----
+422	{"detail":[{"loc":["query","colour"],"msg":"Unknown query parameter","type":"extra_forbidden"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age=old');
+----
+422	{"detail":[{"loc":["query","age"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age=1.5');
+----
+422	{"detail":[{"loc":["query","age"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age__gte=x&born=y');
+----
+422	{"detail":[{"loc":["query","age__gte"],"msg":"Input should be a valid integer","type":"type_error"},{"loc":["query","born"],"msg":"Input should be a valid DATE","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?kind=cow');
+----
+422	{"detail":[{"loc":["query","kind"],"msg":"Input should be 'cat' or 'dog'","type":"enum"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age__isnull=maybe');
+----
+422	{"detail":[{"loc":["query","age__isnull"],"msg":"Input should be a valid boolean","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age__contains=1');
+----
+422	{"detail":[{"loc":["query","age__contains"],"msg":"Unknown query parameter","type":"extra_forbidden"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age__like=1');
+----
+422	{"detail":[{"loc":["query","age__like"],"msg":"Unknown query parameter","type":"extra_forbidden"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?tags=a');
+----
+422	{"detail":[{"loc":["query","tags"],"msg":"Unknown query parameter","type":"extra_forbidden"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?sort=colour');
+----
+422	{"detail":[{"loc":["query","sort"],"msg":"Cannot sort by \"colour\"","type":"value_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?sort=name;DROP%20TABLE%20pets');
+----
+422	{"detail":[{"loc":["query","sort"],"msg":"Cannot sort by \"name;DROP TABLE pets\"","type":"value_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?name%22%20OR%201=1');
+----
+422	{"detail":[{"loc":["query","name\" OR 1"],"msg":"Unknown query parameter","type":"extra_forbidden"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?sort=name&after=1');
+----
+422	{"detail":[{"loc":["query","after"],"msg":"after pages by the key; sort by the key alone, or page with offset","type":"value_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/pets?after=x');
+----
+422	{"detail":[{"loc":["query","after"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query I
+SELECT status FROM quackapi_request('GET', '/pets?age=%FF');
+----
+422
+
+query I
+SELECT status FROM quackapi_request('GET', '/pets?limit=0');
+----
+422
+
+query I
+SELECT status FROM quackapi_request('GET', '/pets?limit=1001&age=5');
+----
+422
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?name=x''%20OR%20''1''%20=%20''1');
+----
+200	[]
+
+# More values than an IN list may hold
+
+query I
+SELECT status FROM quackapi_request('GET', '/pets?id__in=' || repeat('1,', 101));
+----
+422
+
+# Views filter and sort the same way.
+
+statement ok
+CREATE VIEW cats AS SELECT id, name, age FROM pets WHERE kind = 'cat';
+
+statement ok
+CREATE API FOR TABLE cats;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/cats?age__isnull=true');
+----
+200	[{"id":3,"name":"Cy","age":null}]
+
+# A filter sees what the caller may see: neither hidden rows nor what a mask hides.
+
+statement ok
+CREATE AUTH pet_keys AS API_KEY;
+
+statement ok
+SELECT * FROM quackapi_add_api_key('pet_keys', 'k', 'cat');
+
+statement ok
+CREATE ROW ACCESS POLICY own_kind AS (kind VARCHAR) RETURNS BOOLEAN USING (kind::VARCHAR = $claims_sub);
+
+statement ok
+ALTER TABLE pets ADD ROW ACCESS POLICY own_kind ON (kind);
+
+statement ok
+CREATE MASKING POLICY hide_name ON VARCHAR USING ('***');
+
+statement ok
+ALTER TABLE pets MODIFY COLUMN name SET MASKING POLICY hide_name;
+
+query I
+SELECT status FROM quackapi_request('GET', '/pets?age=3');
+----
+403
+
+statement ok
+CREATE OR REPLACE API FOR TABLE pets REQUIRE pet_keys;
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?id__gte=1', headers := MAP {'X-API-Key': 'k'});
+----
+200	[1, 3]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?kind=dog', headers := MAP {'X-API-Key': 'k'});
+----
+200	[]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?name=Ada', headers := MAP {'X-API-Key': 'k'});
+----
+200	[]
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/pets?name=***', headers := MAP {'X-API-Key': 'k'});
+----
+200	[1, 3]

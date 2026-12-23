@@ -130,7 +130,7 @@ A job whose lease runs out can be claimed again, or becomes `dead` if that was i
 so a worker that was too slow cannot finish or retry a job that another worker has since claimed.
 
 **What survives a restart:** jobs do, because `quackapi_jobs` is an ordinary table in your `.db` file. The queue's
-options do not, so run `CREATE QUEUE` again at each start.
+options do too once you [save them](after-a-restart.md). Otherwise run `CREATE QUEUE` again at each start.
 
 DuckDB lets one process write to a file, so all workers must run in that process. To spread work over several
 machines, use a broker such as Redis or NATS.

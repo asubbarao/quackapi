@@ -1,0 +1,306 @@
+# name: test/sql/quackapi_record.test
+# description: quackapi_record keeps requests and answers without their secrets, within a size limit
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE users (id INTEGER, name VARCHAR);
+
+statement ok
+INSERT INTO users VALUES (1, 'ann'), (2, 'bob');
+
+statement ok
+CREATE ROUTE user_by_id GET '/users/:id' PARAM verbose DEFAULT 'no' AS SELECT id, name, $verbose AS verbose FROM users WHERE id = $id;
+
+statement ok
+CREATE ROUTE login POST '/login' AS SELECT $name AS name, 'tok-' || $password AS access_token, 'you sent ' || $password AS echo;
+
+statement ok
+CREATE ROUTE other GET '/other' AS SELECT 1 AS one;
+
+# Off until asked for.
+statement ok
+FROM quackapi_request('GET', '/users/1');
+
+query IIII
+SELECT recording, requests, dropped, skipped FROM quackapi_record_status();
+----
+false	0	0	0
+
+query II
+SELECT recording, routes FROM quackapi_record(routes := ['user_by_id', 'login']);
+----
+true	[user_by_id, login]
+
+statement ok
+FROM quackapi_request('GET', '/users/1?verbose=yes', headers := MAP {'Accept': 'application/json', 'X-Internal': 'x'});
+
+# Another route is not recorded, and neither is a path without a route.
+statement ok
+FROM quackapi_request('GET', '/other');
+
+statement ok
+FROM quackapi_request('GET', '/nowhere');
+
+query IIIIIIII
+SELECT id, route, method, path, query, status, answer, left_out FROM quackapi_recorded();
+----
+1	user_by_id	GET	/users/1	verbose=yes	200	[{"id":1,"name":"ann","verbose":"yes"}]	[]
+
+# Only headers that matter to the answer.
+query I
+SELECT headers FROM quackapi_recorded();
+----
+{accept=application/json}
+
+# A password goes out of the body, and its copies out of the answer.
+statement ok
+FROM quackapi_request('POST', '/login', '{"name": "ann", "password": "hunter22"}');
+
+query III
+SELECT body, answer, left_out FROM quackapi_recorded() WHERE route = 'login';
+----
+{"name":"ann","password":"[left out]"}	[{"name":"ann","access_token":"[left out]","echo":"you sent [left out]"}]	[body password, answer access_token]
+
+query I
+SELECT count(*) FROM quackapi_recorded() AS r WHERE contains(r::VARCHAR, 'hunter22');
+----
+0
+
+# Query, form and cookie values, credentials in headers, and an error message that repeats one.
+statement ok
+FROM quackapi_record();
+
+statement ok
+CREATE ROUTE find GET '/find' PARAM q DEFAULT '' AS SELECT $q AS q;
+
+statement ok
+FROM quackapi_request('GET', '/find?q=duck&api_key=k-12345&session=s-6789&code=c-abcd', headers := MAP {'Authorization': 'Bearer bear-1234', 'Cookie': 'sid=cook-1234; theme=dark-mode'});
+
+query III
+SELECT query, answer, list_sort(left_out) FROM quackapi_recorded();
+----
+q=duck&api_key=%5Bleft+out%5D&session=%5Bleft+out%5D&code=%5Bleft+out%5D	[{"q":"duck"}]	[header authorization, header cookie, query api_key, query code, query session]
+
+statement ok
+FROM quackapi_request('GET', '/find?q=bear-1234', headers := MAP {'Authorization': 'Bearer bear-1234'});
+
+query II
+SELECT answer, contains(query, 'bear') FROM quackapi_recorded() WHERE id = 2;
+----
+[{"q":"[left out]"}]	false
+
+statement ok
+CREATE ROUTE form POST '/form' AS SELECT $user AS who, length($pwd) AS size;
+
+statement ok
+FROM quackapi_request('POST', '/form', 'user=ann&pwd=s%26cret', headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
+
+query I
+SELECT body FROM quackapi_recorded() WHERE route = 'form';
+----
+user=ann&pwd=%5Bleft+out%5D
+
+# A token in the path.
+statement ok
+CREATE ROUTE reset GET '/reset/:reset_token' AS SELECT length($reset_token) AS size;
+
+statement ok
+FROM quackapi_request('GET', '/reset/rst-998877');
+
+query II
+SELECT path, left_out FROM quackapi_recorded() WHERE route = 'reset';
+----
+/reset/[left out]	[path reset_token]
+
+# A token under a harmless name is known by its looks. A count of tokens is not a secret.
+statement ok
+CREATE ROUTE usage GET '/usage' AS SELECT 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbm4ifQ.c2ln' AS value, 512 AS max_tokens, true AS has_password;
+
+statement ok
+FROM quackapi_request('GET', '/usage');
+
+query I
+SELECT answer FROM quackapi_recorded() WHERE route = 'usage';
+----
+[{"value":"[left out]","max_tokens":512,"has_password":true}]
+
+# Names that this project calls secret.
+statement ok
+FROM quackapi_record(secrets := ['national_id']);
+
+statement ok
+CREATE ROUTE person GET '/person' AS SELECT 'ann' AS name, 'QQ123456C' AS "nationalId", 'ref QQ123456C' AS note;
+
+statement ok
+FROM quackapi_request('GET', '/person');
+
+query I
+SELECT answer FROM quackapi_recorded();
+----
+[{"name":"ann","nationalId":"[left out]","note":"ref [left out]"}]
+
+# CSV with a secret column, and text that mentions one, keep no answer at all.
+statement ok
+CREATE ROUTE csv GET '/csv' FORMAT csv AS SELECT 'ann' AS name, 'zzzz' AS api_token;
+
+statement ok
+CREATE ROUTE plain_csv GET '/plain.csv' FORMAT csv AS SELECT 'ann' AS name;
+
+statement ok
+FROM quackapi_request('GET', '/csv');
+
+statement ok
+FROM quackapi_request('GET', '/plain.csv');
+
+query IIII
+SELECT route, answer IS NULL, answer_sha256 IS NULL, left_out FROM quackapi_recorded() WHERE route LIKE '%csv' ORDER BY id;
+----
+csv	true	true	[answer body]
+plain_csv	false	false	[]
+
+# Refused sign-ins and SQL from the request are never recorded.
+statement ok
+CREATE AUTH site AS JWT (SECRET 'top-secret');
+
+statement ok
+CREATE ROUTE mine GET '/mine' REQUIRE site AS SELECT $claims_sub AS me;
+
+statement ok
+CREATE ROUTE run_sql POST '/run' AS $sql;
+
+statement ok
+FROM quackapi_record();
+
+statement ok
+FROM quackapi_request('GET', '/mine');
+
+statement ok
+FROM quackapi_request('POST', '/run', '{"sql": "SELECT 1"}');
+
+# A body that is neither JSON nor a form can hold a secret anywhere.
+statement ok
+FROM quackapi_request('POST', '/login', 'password is hunter22', headers := MAP {'Content-Type': 'text/plain'});
+
+query II
+SELECT requests, skipped FROM quackapi_record_status();
+----
+0	3
+
+# Who signed in is kept, the token is not.
+statement ok
+FROM quackapi_request('GET', '/mine', headers := MAP {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbm4iLCJzZXNzaW9uX2lkIjoicy0xMjM0NSJ9.XY3EXh6RSfXxsZPZSbNT7V5qg0bhHrHy0y0GXuejaKc'});
+
+query IIIII
+SELECT signed_in, claims, answer, left_out, contains(r::VARCHAR, 'eyJ') FROM quackapi_recorded() AS r;
+----
+true	{sub=ann}	[{"me":"ann"}]	[header authorization, claim session_id]	false
+
+# Large answers keep a hash, large bodies are skipped, and the oldest requests make room.
+statement ok
+CREATE ROUTE big GET '/big/:n' AS SELECT repeat('x', $n::INTEGER) AS x;
+
+statement ok
+FROM quackapi_record(max_body_bytes := 100, max_bytes := 2500);
+
+statement ok
+FROM quackapi_request('GET', '/big/200');
+
+query III
+SELECT answer IS NULL, length(answer_sha256), answer_bytes FROM quackapi_recorded();
+----
+true	64	210
+
+statement ok
+FROM quackapi_request('POST', '/login', '{"name": "' || repeat('n', 100) || '", "password": "x"}');
+
+query I
+SELECT skipped FROM quackapi_record_status();
+----
+1
+
+loop i 0 20
+
+statement ok
+FROM quackapi_request('GET', '/big/1${i}');
+
+endloop
+
+query IIII
+SELECT requests BETWEEN 1 AND 19, bytes <= 2500, dropped > 0, (SELECT max(id) FROM quackapi_recorded()) = requests + dropped FROM quackapi_record_status();
+----
+true	true	true	true
+
+query II
+SELECT recording, requests > 0 FROM quackapi_record_stop();
+----
+false	true
+
+statement ok
+CREATE TEMP TABLE before AS SELECT requests FROM quackapi_record_status();
+
+statement ok
+FROM quackapi_request('GET', '/big/5');
+
+query I
+SELECT requests = (SELECT requests FROM before) FROM quackapi_record_status();
+----
+true
+
+statement error
+FROM quackapi_record(routes := ['nope']);
+----
+there is no route "nope"
+
+statement error
+FROM quackapi_record(routes := []);
+----
+Leave it out to record every route
+
+statement error
+FROM quackapi_record(max_bytes := 0);
+----
+must be a positive number of bytes
+
+# Credentials that no name gives away, and a JSON column, which arrives as text.
+statement ok
+CREATE ROUTE shapes GET '/shapes' AS SELECT 'Bearer abcdef' AS a, 'postgres://app:pw12345@db/x' AS b, 'https://example.com/a:b@c' AS c, to_json({'password': 'hunter2hunter', 'size': 1}) AS d, 'hunter2hunter' AS e;
+
+statement ok
+FROM quackapi_record(routes := ['shapes']);
+
+statement ok
+FROM quackapi_request('GET', '/shapes');
+
+query I
+SELECT unnest(from_json(answer, '[{"a":"VARCHAR","b":"VARCHAR","c":"VARCHAR","d":"VARCHAR","e":"VARCHAR"}]')) = {'a': '[left out]', 'b': '[left out]', 'c': 'https://example.com/a:b@c', 'd': '{"password":"[left out]","size":1}', 'e': '[left out]'} FROM quackapi_recorded();
+----
+true
+
+query I
+SELECT contains(answer, 'hunter2') OR contains(answer, 'pw12345') FROM quackapi_recorded();
+----
+false
+
+statement ok
+FROM quackapi_record_stop();
+
+# An answer with too many secrets to look for is not kept, rather than searched while the client waits.
+statement ok
+CREATE ROUTE pins GET '/pins' AS SELECT 100000 + range AS pin, 'pin ' || (100000 + range) AS copy FROM range(100000);
+
+statement ok
+FROM quackapi_record(routes := ['pins']);
+
+query I
+SELECT status FROM quackapi_request('GET', '/pins');
+----
+200
+
+query II
+SELECT answer, answer_sha256 FROM quackapi_recorded();
+----
+NULL	NULL

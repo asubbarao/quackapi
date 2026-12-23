@@ -1,0 +1,4 @@
+GET /items/1 HTTP/1.1
+Host: x
+Accept: application/vnd.apache.arrow.stream
+

@@ -1,0 +1,397 @@
+# name: test/sql/quackapi_check.test
+# description: quackapi_route_dependencies lists what each route reads and writes; quackapi_check finds routes that a schema change breaks
+# group: [sql]
+
+require quackapi
+
+query I
+SELECT count(*) FROM quackapi_check();
+----
+0
+
+query I
+SELECT count(*) FROM quackapi_route_dependencies();
+----
+0
+
+statement ok
+CREATE TABLE items (id INTEGER, name VARCHAR, price DECIMAL(10, 2), internal_note VARCHAR);
+
+statement ok
+CREATE TABLE stock (item_id INTEGER, qty INTEGER);
+
+statement ok
+CREATE TABLE audit (what VARCHAR, happened_at TIMESTAMP DEFAULT now());
+
+statement ok
+CREATE VIEW cheap AS SELECT id, name FROM items WHERE price < 5;
+
+statement ok
+CREATE MACRO in_stock(item) AS (SELECT sum(qty) FROM stock WHERE item_id = item);
+
+statement ok
+CREATE ROUTE item GET '/items/:id' AS SELECT name, price FROM items WHERE id = $id;
+
+statement ok
+CREATE ROUTE cheap_items GET '/cheap' AS SELECT name FROM cheap;
+
+statement ok
+CREATE ROUTE item_stock GET '/stock/:id' AS SELECT in_stock($id::INTEGER) AS qty;
+
+statement ok
+CREATE ROUTE how_many GET '/count' AS SELECT count(*) AS n FROM items;
+
+statement ok
+CREATE ROUTE add_item POST '/items' AS INSERT INTO items (id, name) VALUES ($id, $name) RETURNING id;
+
+statement ok
+CREATE ROUTE set_qty PUT '/stock/:id' AS UPDATE stock SET qty = $qty WHERE item_id = $id;
+
+statement ok
+CREATE ROUTE drop_item DELETE '/items/:id' AS DELETE FROM items WHERE id = $id;
+
+statement ok
+CREATE ROUTE hello GET '/hello' AS SELECT 'hi' AS greeting;
+
+# A route's own columns only: internal_note is read by nobody.
+query IIIIIII
+SELECT kind, method, path, object_type, object_name, column_name, access
+FROM quackapi_route_dependencies() WHERE name = 'item' ORDER BY column_name;
+----
+route	GET	/items/:id	table	items	id	read
+route	GET	/items/:id	table	items	name	read
+route	GET	/items/:id	table	items	price	read
+
+query II
+SELECT DISTINCT database_name = current_database(), schema_name FROM quackapi_route_dependencies() WHERE name = 'item';
+----
+true	main
+
+# Through a view and through a macro.
+query III
+SELECT object_type, object_name, column_name FROM quackapi_route_dependencies() WHERE name = 'cheap_items' ORDER BY ALL;
+----
+table	items	id
+table	items	name
+table	items	price
+view	cheap	NULL
+
+query III
+SELECT object_type, object_name, column_name FROM quackapi_route_dependencies() WHERE name = 'item_stock' ORDER BY ALL;
+----
+macro	in_stock	NULL
+table	stock	item_id
+table	stock	qty
+
+# count(*) needs the table and none of its columns.
+query II
+SELECT object_name, column_name FROM quackapi_route_dependencies() WHERE name = 'how_many';
+----
+items	NULL
+
+query II
+SELECT object_name, column_name FROM quackapi_route_dependencies() WHERE name = 'add_item' AND access = 'write' ORDER BY ALL;
+----
+items	id
+items	name
+
+query II
+SELECT object_name, column_name FROM quackapi_route_dependencies() WHERE name = 'set_qty' AND access = 'write';
+----
+stock	qty
+
+query II
+SELECT object_name, column_name FROM quackapi_route_dependencies() WHERE name = 'drop_item' AND access = 'write';
+----
+items	NULL
+
+query I
+SELECT count(*) FROM quackapi_route_dependencies() WHERE name = 'hello';
+----
+0
+
+# Which routes use one column.
+query I
+SELECT DISTINCT name FROM quackapi_route_dependencies() WHERE object_name = 'items' AND column_name = 'price' ORDER BY name;
+----
+cheap_items
+item
+
+query I
+SELECT count(*) FROM quackapi_check() WHERE status <> 'ok';
+----
+0
+
+query I
+SELECT answer FROM quackapi_check() WHERE name = 'item';
+----
+[{'name': name, 'type': VARCHAR}, {'name': price, 'type': 'DECIMAL(10,2)'}]
+
+# A migration is checked before it is committed.
+statement ok
+CREATE TABLE plain (id INTEGER, label VARCHAR, code INTEGER);
+
+statement ok
+CREATE ROUTE plain GET '/plain/:id' AS SELECT * FROM plain WHERE id = $id;
+
+statement ok
+CREATE ROUTE labels GET '/labels' AS SELECT label FROM plain;
+
+statement ok
+BEGIN;
+
+statement ok
+ALTER TABLE plain DROP COLUMN label;
+
+statement ok
+ALTER TABLE plain ALTER COLUMN code TYPE VARCHAR;
+
+statement ok
+ALTER TABLE plain ADD COLUMN extra BOOLEAN;
+
+query III
+SELECT name, status, starts_with(detail, 'Binder Error') FROM quackapi_check() WHERE name = 'labels';
+----
+labels	broken	true
+
+query II
+SELECT status, detail FROM quackapi_check() WHERE name = 'plain';
+----
+changed	column label is gone; column code is VARCHAR, was INTEGER; column extra is new
+
+query I
+SELECT count(*) FROM quackapi_check() WHERE status = 'ok';
+----
+8
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM quackapi_check() WHERE status <> 'ok';
+----
+0
+
+# The values a request must send can change too.
+statement ok
+BEGIN;
+
+statement ok
+ALTER TABLE stock ALTER COLUMN item_id TYPE VARCHAR;
+
+query II
+SELECT status, detail FROM quackapi_check() WHERE name = 'set_qty';
+----
+changed	parameter id is VARCHAR, was INTEGER
+
+statement ok
+ROLLBACK;
+
+# Once a change is committed the broken route stays listed.
+statement ok
+CREATE TABLE gone AS SELECT 1 AS id;
+
+statement ok
+CREATE ROUTE gone GET '/gone' AS SELECT id FROM gone;
+
+statement ok
+DROP TABLE gone;
+
+query II
+SELECT status, contains(detail, 'gone does not exist') FROM quackapi_check() WHERE name = 'gone';
+----
+broken	true
+
+# A statement that an extension adds cannot be planned here.
+statement ok
+CREATE ROUTE meta POST '/meta' AS CREATE ROUTE another GET '/another' AS SELECT 1;
+
+query II
+SELECT status, starts_with(detail, 'is not in DuckDB''s own syntax') FROM quackapi_check() WHERE name = 'meta';
+----
+unknown	true
+
+statement ok
+DROP ROUTE meta;
+
+# Several changes, each in a transaction of its own that is never committed (docs/guide/catch-breaking-changes.md).
+statement ok
+CREATE TABLE ducks (id INTEGER, name VARCHAR);
+
+statement ok
+CREATE ROUTE ducks GET '/ducks' AS SELECT id, name FROM ducks;
+
+statement ok
+CREATE TABLE migrations AS FROM (VALUES (1, 'ALTER TABLE ducks DROP COLUMN name'), (2, 'ALTER TABLE ducks ALTER id TYPE BIGINT'), (3, 'ALTER TABLE ducks ADD COLUMN age INTEGER')) t(id, change);
+
+query II
+WITH RECURSIVE tried AS (SELECT 0 AS id, '' AS answer UNION ALL SELECT id, quackapi_selfdispatch('BEGIN; ' || change || $$; SELECT status FROM quackapi_check() WHERE name = 'ducks'$$).body FROM (SELECT m.id, m.change FROM tried JOIN migrations m ON m.id = tried.id + 1)) SELECT id, answer FROM tried WHERE id > 0 ORDER BY id;
+----
+1	[{"status":"broken"}]
+2	[{"status":"changed"}]
+3	[{"status":"ok"}]
+
+query I
+SELECT string_agg(column_name || ' ' || data_type, ', ' ORDER BY column_index) FROM duckdb_columns() WHERE table_name = 'ducks';
+----
+id INTEGER, name VARCHAR
+
+statement ok
+DROP ROUTE ducks;
+
+statement ok
+DROP TABLE ducks;
+
+# Requests do not see the caller's temporary tables or its USE.
+statement ok
+CREATE TEMP TABLE gone AS SELECT 1 AS id;
+
+query II
+SELECT status, detail FROM quackapi_check() WHERE name = 'gone';
+----
+broken	Binder Error: gone is a temporary table of this connection, which requests cannot see
+
+statement ok
+DROP TABLE temp.gone;
+
+statement ok
+DROP ROUTE gone;
+
+statement ok
+CREATE SCHEMA other;
+
+statement ok
+USE other;
+
+query I
+SELECT count(*) FROM quackapi_check() WHERE status <> 'ok';
+----
+0
+
+statement ok
+USE main;
+
+# SQL that arrives with the request cannot be checked, and a type that cannot be known is not called broken.
+statement ok
+CREATE ROUTE run_sql POST '/run' AS $sql;
+
+statement ok
+CREATE ROUTE untyped GET '/untyped' AS SELECT $a + $b AS total;
+
+statement ok
+CREATE ROUTE typed GET '/typed' PARAM a INTEGER PARAM b INTEGER AS SELECT $a + $b AS total;
+
+query III
+SELECT name, status, detail FROM quackapi_check() WHERE name IN ('run_sql', 'untyped', 'typed') ORDER BY name;
+----
+run_sql	unknown	runs SQL from the request
+typed	ok	NULL
+untyped	unknown	needs the type of a parameter: declare it with PARAM
+
+statement ok
+DROP ROUTE run_sql;
+
+statement ok
+DROP ROUTE untyped;
+
+# Arrow bodies: planned with the columns they declare.
+statement ok
+CREATE TABLE loads (id INTEGER, name VARCHAR);
+
+statement ok
+CREATE ROUTE load POST '/load' BODY ARROW (id INTEGER) AS INSERT INTO loads (id) SELECT id FROM quackapi_body();
+
+statement ok
+CREATE ROUTE load_any POST '/load-any' BODY ARROW AS INSERT INTO loads FROM quackapi_body();
+
+query III
+SELECT name, status, detail FROM quackapi_check() WHERE name IN ('load', 'load_any') ORDER BY name;
+----
+load	ok	NULL
+load_any	unknown	reads the columns that each request sends: declare them with BODY ARROW (<name> <type>, ...)
+
+query IIII
+SELECT name, object_name, column_name, access FROM quackapi_route_dependencies() WHERE name IN ('load', 'load_any');
+----
+load	loads	id	write
+
+# The listings leave quackapi_body() as it was.
+statement error
+FROM quackapi_body();
+----
+works only in the SQL of a route with BODY ARROW
+
+statement ok
+DROP ROUTE load;
+
+statement ok
+DROP ROUTE load_any;
+
+# Streams, middleware and GraphQL mounts.
+statement ok
+CREATE STREAM ticks GET '/ticks' AS SELECT qty FROM stock;
+
+statement ok
+CREATE MIDDLEWARE log_it AFTER AS INSERT INTO audit (what) VALUES ($path);
+
+statement ok
+CREATE GRAPHQL ROUTE shop POST '/shop/graphql' FROM stock;
+
+query IIIII
+SELECT DISTINCT kind, name, object_name, column_name, access FROM quackapi_route_dependencies()
+WHERE kind <> 'route' ORDER BY ALL;
+----
+graphql	shop	stock	item_id	read
+graphql	shop	stock	qty	read
+middleware	log_it	audit	what	write
+stream	ticks	stock	qty	read
+
+statement ok
+BEGIN;
+
+statement ok
+DROP TABLE stock CASCADE;
+
+statement ok
+ALTER TABLE audit RENAME COLUMN what TO path;
+
+query II
+SELECT kind, name FROM quackapi_check() WHERE status = 'broken' ORDER BY ALL;
+----
+graphql	shop
+middleware	log_it
+route	item_stock
+route	set_qty
+stream	ticks
+
+statement ok
+ROLLBACK;
+
+# A masking policy that names a dropped column breaks the route that it protects.
+statement ok
+CREATE AUTH site AS JWT (SECRET 's');
+
+statement ok
+CREATE TABLE people (id INTEGER, email VARCHAR, team VARCHAR);
+
+statement ok
+CREATE ROW ACCESS POLICY own_team AS (team VARCHAR) RETURNS BOOLEAN USING (team = $claims_team);
+
+statement ok
+ALTER TABLE people ADD ROW ACCESS POLICY own_team ON (team);
+
+statement ok
+CREATE ROUTE people GET '/people' REQUIRE site AS SELECT id, email FROM people;
+
+query II
+SELECT status, detail FROM quackapi_check() WHERE name = 'people';
+----
+ok	NULL
+
+statement ok
+ALTER TABLE people DROP COLUMN team;
+
+query I
+SELECT status FROM quackapi_check() WHERE name = 'people';
+----
+broken

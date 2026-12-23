@@ -1,8 +1,11 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "quackapi_extension.hpp"
+#include "quackapi_answer.hpp"
+#include "quackapi_arrow.hpp"
 #include "quackapi_query_log.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_password.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -14,6 +17,8 @@
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -31,17 +36,25 @@
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/main/settings.hpp"
 
+#include "quackapi_api_keys.hpp"
 #include "quackapi_auth.hpp"
 #include "quackapi_ddl.hpp"
+#include "quackapi_dependencies.hpp"
+#include "quackapi_recording.hpp"
 #include "quackapi_from_x.hpp"
 #include "quackapi_graphql.hpp"
 #include "quackapi_http_fetch.hpp"
+#include "quackapi_listing.hpp"
 #include "quackapi_queue.hpp"
 #include "quackapi_policy.hpp"
+#include "quackapi_saved.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_stream.hpp"
+#include "quackapi_login.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_table_api.hpp"
+#include "quackapi_trace.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -139,7 +152,7 @@ struct ServeBindData : public TableFunctionData {
 	bool preserve_insertion_order = false;
 	bool preserve_insertion_order_explicit = false;
 	bool enable_http_metadata_cache = true;
-	int32_t worker_threads = static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
+	int32_t worker_threads = 0;
 	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	int32_t keep_alive_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_TIMEOUT_SEC);
 	int32_t read_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
@@ -153,6 +166,8 @@ struct ServeBindData : public TableFunctionData {
 	//! When true, hold the query open after listen_url until stop / SIGINT / SIGTERM.
 	//! Default false — serve still returns immediately (backward compatible).
 	bool block = false;
+	//! Register the definitions saved in the database file before listening.
+	bool restore = false;
 	//! First Exec emitted listen_url; second Exec blocks when block=true.
 	bool started = false;
 	bool finished = false;
@@ -221,13 +236,56 @@ static void BindResourceLimits(ClientContext &context, TableFunctionBindInput &i
 	opts.max_response_bytes = read("max_response_bytes", 16 * 1024 * 1024, 1024LL * 1024 * 1024);
 	opts.max_request_bytes =
 	    read("max_request_bytes", static_cast<int64_t>(QUACKAPI_PAYLOAD_MAX_LENGTH), QUACKAPI_MAX_PAYLOAD_MAX_LENGTH);
-	opts.max_pending_requests = static_cast<int32_t>(read("max_pending_requests", 256, 100000));
+	opts.max_pending_requests =
+	    static_cast<int32_t>(read("max_pending_requests", QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS, 100000));
+	opts.max_streams = static_cast<int32_t>(read("max_streams", 1000, 100000));
 	opts.slow_request_ms = read("slow_request_ms", 1000, 86400000);
+	auto error_format = StringUtil::Lower(
+	    BindOptionValue<string>(context, input, "error_format", "quackapi_error_format", "detail", true));
+	if (error_format != "detail" && error_format != "problem") {
+		throw InvalidInputException("error_format must be 'detail' or 'problem'");
+	}
+	opts.api_info.problem_errors = error_format == "problem";
 }
 
 static void BindAccessLogPrivacy(ClientContext &context, TableFunctionBindInput &input, QuackapiServeOptions &opts) {
 	opts.log_headers = BindOptionValue<string>(context, input, "log_headers", "quackapi_log_headers", opts.log_headers);
 	opts.log_query = BindOptionValue<bool>(context, input, "log_query", "quackapi_log_query", opts.log_query);
+}
+
+//! Named parameters only: the headers can hold a collector's credentials, and anyone can read a setting.
+static void BindTraceOptions(TableFunctionBindInput &input, QuackapiTraceOptions &trace) {
+	for (auto &parameter : input.named_parameters) {
+		auto name = StringUtil::Lower(parameter.first.GetIdentifierName());
+		auto &value = parameter.second;
+		if (name != "otlp_endpoint" && name != "otlp_headers" && name != "trace_sample" && name != "service_name") {
+			continue;
+		}
+		if (value.IsNull()) {
+			throw InvalidInputException("quackapi_serve: %s must not be NULL", name);
+		}
+		if (name == "otlp_endpoint") {
+			trace.endpoint = QuackapiTraceUrl(value.GetValue<string>());
+		} else if (name == "otlp_headers") {
+			for (auto &entry : MapValue::GetChildren(value)) {
+				auto &pair = StructValue::GetChildren(entry);
+				if (pair[1].IsNull()) {
+					throw InvalidInputException("quackapi_serve: otlp_headers has a NULL value");
+				}
+				trace.headers[pair[0].GetValue<string>()] = pair[1].GetValue<string>();
+			}
+		} else if (name == "trace_sample") {
+			trace.sample_rate = value.GetValue<double>();
+			if (!(trace.sample_rate >= 0 && trace.sample_rate <= 1)) {
+				throw InvalidInputException("quackapi_serve: trace_sample must be between 0 and 1");
+			}
+		} else {
+			trace.service_name = value.GetValue<string>();
+		}
+	}
+	if (trace.endpoint.empty() && !trace.headers.empty()) {
+		throw InvalidInputException("quackapi_serve: otlp_headers needs an otlp_endpoint");
+	}
 }
 
 static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionBindInput &input,
@@ -261,6 +319,7 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	if (bind_data->request_ring < 0 || bind_data->request_ring > 1000000) {
 		throw InvalidInputException("quackapi_serve: request_ring must be between 0 and 1000000");
 	}
+	BindTraceOptions(input, bind_data->limits.trace);
 	auto access_entry = input.named_parameters.find("access_log");
 	if (access_entry != input.named_parameters.end()) {
 		bind_data->access_log = AccessLogValueString(access_entry->second);
@@ -374,6 +433,42 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		}
 		bind_data->limits.reuse_port = reuse_port_entry->second.GetValue<bool>();
 	}
+	auto proxies_entry = input.named_parameters.find("trusted_proxies");
+	if (proxies_entry != input.named_parameters.end()) {
+		bind_data->limits.trusted_proxies = ParseQuackapiTrustedProxies(proxies_entry->second);
+	}
+	auto drain_entry = input.named_parameters.find("drain_timeout_sec");
+	if (drain_entry != input.named_parameters.end()) {
+		if (drain_entry->second.IsNull() || drain_entry->second.GetValue<int32_t>() < 0) {
+			throw InvalidInputException("quackapi_serve: drain_timeout_sec must be >= 0");
+		}
+		bind_data->limits.drain_timeout_sec = drain_entry->second.GetValue<int32_t>();
+	}
+	const std::pair<const char *, string *> admin_options[] = {{"admin_auth", &bind_data->limits.admin.auth},
+	                                                           {"admin_claim", &bind_data->limits.admin.claim}};
+	for (auto &option : admin_options) {
+		auto entry = input.named_parameters.find(option.first);
+		if (entry == input.named_parameters.end()) {
+			continue;
+		}
+		*option.second = entry->second.IsNull() ? string() : entry->second.GetValue<string>();
+		if (option.second->empty()) {
+			throw InvalidInputException("quackapi_serve: %s must not be empty. Leave it out for no admin page",
+			                            option.first);
+		}
+	}
+	auto docs_entry = input.named_parameters.find("docs");
+	if (docs_entry != input.named_parameters.end() && !docs_entry->second.IsNull()) {
+		bind_data->limits.docs = docs_entry->second.GetValue<bool>();
+	}
+	for (auto &field : {std::make_pair("api_title", &bind_data->limits.api_info.title),
+	                    std::make_pair("api_version", &bind_data->limits.api_info.version),
+	                    std::make_pair("api_description", &bind_data->limits.api_info.description)}) {
+		auto entry = input.named_parameters.find(field.first);
+		if (entry != input.named_parameters.end() && !entry->second.IsNull()) {
+			*field.second = entry->second.GetValue<string>();
+		}
+	}
 	auto cache_entry = input.named_parameters.find("handler_cache");
 	if (cache_entry != input.named_parameters.end()) {
 		if (cache_entry->second.IsNull()) {
@@ -384,6 +479,13 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	auto block_entry = input.named_parameters.find("block");
 	if (block_entry != input.named_parameters.end()) {
 		bind_data->block = block_entry->second.GetValue<bool>();
+	}
+	auto restore_entry = input.named_parameters.find("restore");
+	if (restore_entry != input.named_parameters.end()) {
+		if (restore_entry->second.IsNull()) {
+			throw InvalidInputException("restore must not be NULL");
+		}
+		bind_data->restore = restore_entry->second.GetValue<bool>();
 	}
 	// Last, so that a call refused above changes nothing. ServeExec would be too late: it runs on a worker this
 	// resizes.
@@ -408,8 +510,20 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		bind_data.finished = true;
 		return;
 	}
+	if (bind_data.restore) {
+		for (auto &restored : QuackapiRestoreSaved(*context.db)) {
+			if (!restored.problem.empty()) {
+				fprintf(stderr, "quackapi: restored %s \"%s\", but %s\n", restored.kind.c_str(), restored.name.c_str(),
+				        restored.problem.c_str());
+			}
+		}
+	} else if (QuackapiHasUnusedSaved(*context.db)) {
+		fprintf(stderr, "quackapi: this database file has saved definitions that are not in use. List them with "
+		                "FROM quackapi_saved(), and serve them with quackapi_serve(restore := true)\n");
+	}
 	// Batteries-included serve options (all ON / server-optimal by default).
 	QuackapiServeOptions opts = bind_data.limits;
+	CheckQuackapiAdminOptions(*context.db, opts.admin);
 	opts.static_dir = bind_data.static_dir;
 	opts.cors_origins = bind_data.cors_origins;
 	opts.memory_limit = bind_data.memory_limit;
@@ -456,7 +570,20 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		}
 	}
 	opts.compression_min_bytes = bind_data.compression_min_bytes;
-	QuackapiState::Get(*context.db).StartServer(*context.db, bind_data.host, bind_data.port, opts);
+	auto &state = QuackapiState::Get(*context.db);
+	// Before the hooks, whose stop half would otherwise undo what the running server needs.
+	string serving_host;
+	if (state.GetServerHost(bind_data.port, serving_host) && serving_host == bind_data.host) {
+		throw InvalidInputException("quackapi already serving on %s:%d", bind_data.host, bind_data.port);
+	}
+	QuackapiRunStartHooks(context, bind_data.host, bind_data.port);
+	try {
+		state.StartServer(*context.db, bind_data.host, bind_data.port, opts);
+	} catch (...) {
+		// What the start hooks set up is not needed after all.
+		QuackapiRunStopHooks(*context.db, bind_data.host, bind_data.port);
+		throw;
+	}
 	output.SetValue(0, 0, Value(StringUtil::Format("http://%s:%d", bind_data.host, bind_data.port)));
 	output.SetChildCardinality(1);
 	bind_data.started = true;
@@ -515,6 +642,12 @@ static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 		message = StringUtil::Format("Stopped quackapi server on port %d", bind_data.port);
 	} else {
 		message = StringUtil::Format("No quackapi server on port %d", bind_data.port);
+	}
+	// The caller may close the database next, and the stop hooks need it. A request cannot wait for its own server.
+	auto hooks = state.SnapshotHooks();
+	if (!InsideRequest(context) &&
+	    std::any_of(hooks.begin(), hooks.end(), [](const QuackapiHook &hook) { return hook.on_stop; })) {
+		state.WaitForStoppedServers(bind_data.port);
 	}
 	output.SetValue(0, 0, Value(message));
 	output.SetChildCardinality(1);
@@ -734,365 +867,77 @@ static void RequestExec(ClientContext &context, TableFunctionInput &data_p, Data
 // quackapi_routes() — inspect the route registry
 //===--------------------------------------------------------------------===//
 
-struct RoutesBindData : public TableFunctionData {};
-
-struct RoutesGlobalState : public GlobalTableFunctionState {
-	vector<QuackapiRoute> routes;
-	idx_t offset = 0;
+struct ListedRoute {
+	QuackapiRoute route;
+	QuackapiHandlerPath handler;
 };
 
-static unique_ptr<FunctionData> RoutesBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
-                                           vector<Identifier> &names) {
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("name");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("method");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("pattern");
-	return_types.emplace_back(LogicalType::INTEGER);
-	names.emplace_back("status");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("handler");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("require_auth");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("group_name");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("tags");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("format");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("envelope");
-	return_types.emplace_back(LogicalType::INTEGER);
-	names.emplace_back("empty_status");
-	return_types.emplace_back(LogicalType::INTEGER);
-	names.emplace_back("timeout_sec");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("schedule");
-	return_types.emplace_back(LogicalType::BIGINT);
-	names.emplace_back("max_request_bytes");
-	return make_uniq<RoutesBindData>();
-}
-
-static unique_ptr<GlobalTableFunctionState> RoutesInit(ClientContext &context, TableFunctionInitInput &) {
-	auto state = make_uniq<RoutesGlobalState>();
-	state->routes = QuackapiState::Get(*context.db).SnapshotRoutes();
-	return std::move(state);
-}
-
-static void RoutesExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<RoutesGlobalState>();
-	idx_t row = 0;
-	while (state.offset < state.routes.size() && row < STANDARD_VECTOR_SIZE) {
-		auto &route = state.routes[state.offset];
-		output.SetValue(0, row, Value(route.name));
-		output.SetValue(1, row, Value(route.method));
-		output.SetValue(2, row, Value(route.pattern));
-		output.SetValue(3, row, Value::INTEGER(route.status));
-		output.SetValue(4, row, Value(route.handler_sql));
-		output.SetValue(5, row, Value(route.require_auth));
-		output.SetValue(6, row, Value(route.group_name));
-		output.SetValue(7, row, Value(route.tags));
-		output.SetValue(8, row, Value(route.response_format.empty() ? "json" : route.response_format));
-		output.SetValue(9, row, Value(route.response_envelope.empty() ? "array" : route.response_envelope));
-		output.SetValue(10, row, Value::INTEGER(route.empty_status));
-		output.SetValue(11, row, Value::INTEGER(route.timeout_sec));
-		output.SetValue(12, row, route.schedule.empty() ? Value() : Value(route.schedule));
-		output.SetValue(13, row, route.max_request_bytes > 0 ? Value::BIGINT(route.max_request_bytes) : Value());
-		row++;
-		state.offset++;
-	}
-	output.SetChildCardinality(row);
-}
-
-//===--------------------------------------------------------------------===//
-// quackapi_servers() — list running servers
-//===--------------------------------------------------------------------===//
-
-struct ServersBindData : public TableFunctionData {};
-
-struct ServersGlobalState : public GlobalTableFunctionState {
-	vector<std::tuple<string, int, string, string>> servers;
-	idx_t offset = 0;
-};
-
-static unique_ptr<FunctionData> ServersBind(ClientContext &, TableFunctionBindInput &,
-                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("host");
-	return_types.emplace_back(LogicalType::INTEGER);
-	names.emplace_back("port");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("listen_url");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("http_client");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("http_client_reason");
-	return make_uniq<ServersBindData>();
-}
-
-static unique_ptr<GlobalTableFunctionState> ServersInit(ClientContext &context, TableFunctionInitInput &) {
-	auto state = make_uniq<ServersGlobalState>();
-	state->servers = QuackapiState::Get(*context.db).ListServers();
-	return std::move(state);
-}
-
-static void ServersExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<ServersGlobalState>();
-	idx_t row = 0;
-	while (state.offset < state.servers.size() && row < STANDARD_VECTOR_SIZE) {
-		auto &server = state.servers[state.offset];
-		const auto &host = std::get<0>(server);
-		const auto port = std::get<1>(server);
-		const auto &http_client = std::get<2>(server);
-		const auto &http_client_reason = std::get<3>(server);
-		output.SetValue(0, row, Value(host));
-		output.SetValue(1, row, Value::INTEGER(port));
-		output.SetValue(2, row, Value(StringUtil::Format("http://%s:%d", host, port)));
-		output.SetValue(3, row, Value(http_client));
-		output.SetValue(4, row, Value(http_client_reason));
-		row++;
-		state.offset++;
-	}
-	output.SetChildCardinality(row);
-}
-
-//===--------------------------------------------------------------------===//
-// quackapi_requests([port]) — recent TCP requests from the in-memory ring
-//===--------------------------------------------------------------------===//
-
-struct RequestsBindData : public TableFunctionData {
-	int32_t port = 0;
-};
-
-struct RequestsGlobalState : public GlobalTableFunctionState {
-	vector<QuackapiRequestRecord> records;
-	idx_t offset = 0;
-};
-
-static Value RequestsValue(const QuackapiRequestRecord &record, idx_t column) {
-	switch (column) {
-	case 0:
-		return Value(record.request_id);
-	case 1:
-		return Value::TIMESTAMP(timestamp_t(record.received_at_micros));
-	case 2:
-		return Value(record.method);
-	case 3:
-		return Value(record.path);
-	case 4:
-		return record.route_name.empty() ? Value() : Value(record.route_name);
-	case 5:
-		return record.route_path.empty() ? Value() : Value(record.route_path);
-	case 6:
-		return Value::INTEGER(record.status);
-	case 7:
-		return Value::DOUBLE(record.duration_ms);
-	case 8:
-		return record.sql_prepare_ms < 0 ? Value() : Value::DOUBLE(record.sql_prepare_ms);
-	case 9:
-		return record.sql_execute_ms < 0 ? Value() : Value::DOUBLE(record.sql_execute_ms);
-	case 10:
-		return record.rows_out < 0 ? Value() : Value::BIGINT(record.rows_out);
-	case 11:
-		return Value::BIGINT(record.bytes_in);
-	case 12:
-		return Value::BIGINT(record.bytes_out);
-	case 13:
-		return Value(record.client_ip);
-	case 14:
-		return Value(record.user_agent);
-	case 15:
-		return record.http_version.empty() ? Value() : Value(record.http_version);
-	case 16:
-		return record.error_type.empty() ? Value() : Value(record.error_type);
-	case 17:
-		return record.error_message.empty() ? Value() : Value(record.error_message);
-	case 18:
-		return record.trace_id.empty() ? Value() : Value(record.trace_id);
-	case 19:
-		return record.span_id.empty() ? Value() : Value(record.span_id);
-	case 20:
-		return record.parent_span_id.empty() ? Value() : Value(record.parent_span_id);
-	case 21:
-		return Value::BOOLEAN(record.sampled);
-	case 22:
-		return QuackapiRequestHeadersValue(record);
-	case 23:
-		return QuackapiRequestQueryValue(record);
-	default:
-		throw InternalException("unknown quackapi request column");
-	}
-}
-
-static unique_ptr<FunctionData> RequestsBind(ClientContext &, TableFunctionBindInput &input,
-                                             vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto bind_data = make_uniq<RequestsBindData>();
-	const bool has_port = !input.inputs.empty() && !input.inputs[0].IsNull();
-	if (has_port) {
-		bind_data->port = input.inputs[0].GetValue<int32_t>();
-	}
-	if (has_port && (bind_data->port < 1 || bind_data->port > 65535)) {
-		throw InvalidInputException("quackapi_requests: port must be between 1 and 65535");
-	}
-	const LogicalType types[] = {LogicalType::VARCHAR,
-	                             LogicalType::TIMESTAMP,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::INTEGER,
-	                             LogicalType::DOUBLE,
-	                             LogicalType::DOUBLE,
-	                             LogicalType::DOUBLE,
-	                             LogicalType::BIGINT,
-	                             LogicalType::BIGINT,
-	                             LogicalType::BIGINT,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR,
-	                             LogicalType::BOOLEAN,
-	                             LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR),
-	                             LogicalType::VARCHAR};
-	const char *const columns[] = {"request_id",     "received_at", "method",        "path",           "route_name",
-	                               "route_path",     "status",      "duration_ms",   "sql_prepare_ms", "sql_execute_ms",
-	                               "rows_out",       "bytes_in",    "bytes_out",     "client_ip",      "user_agent",
-	                               "http_version",   "error_type",  "error_message", "trace_id",       "span_id",
-	                               "parent_span_id", "sampled",     "headers",       "query"};
-	for (idx_t i = 0; i < 24; i++) {
-		return_types.emplace_back(types[i]);
-		names.emplace_back(columns[i]);
-	}
-	return std::move(bind_data);
-}
-
-static unique_ptr<GlobalTableFunctionState> RequestsInit(ClientContext &context, TableFunctionInitInput &input) {
-	auto state = make_uniq<RequestsGlobalState>();
-	auto &bind_data = input.bind_data->Cast<RequestsBindData>();
-	state->records = QuackapiState::Get(*context.db).SnapshotRequests(bind_data.port);
-	return std::move(state);
-}
-
-static void RequestsExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<RequestsGlobalState>();
-	idx_t row = 0;
-	while (state.offset < state.records.size() && row < STANDARD_VECTOR_SIZE) {
-		auto &record = state.records[state.offset];
-		for (idx_t column = 0; column < 24; column++) {
-			output.SetValue(column, row, RequestsValue(record, column));
+static vector<ListedRoute> ListRoutes(ClientContext &context, const QuackapiListingCall &call) {
+	// Working out how a handler runs plans it, so only do that for a query that looks.
+	constexpr idx_t EXECUTION_PATH = 16;
+	const bool describe = call.Reads(EXECUTION_PATH) || call.Reads(EXECUTION_PATH + 1);
+	vector<ListedRoute> result;
+	for (auto &route : QuackapiState::Get(*context.db).SnapshotRoutes()) {
+		QuackapiHandlerPath handler;
+		if (describe) {
+			handler = QuackapiDescribeHandler(*context.db, route);
 		}
-		row++;
-		state.offset++;
+		result.push_back({std::move(route), std::move(handler)});
 	}
-	output.SetChildCardinality(row);
+	return result;
 }
 
-//===--------------------------------------------------------------------===//
-// Keep sink health queryable without making the writer implementation public.
-//===--------------------------------------------------------------------===//
-
-struct TelemetryStatusBindData : public TableFunctionData {
-	int32_t port = 0;
-};
-
-struct TelemetryStatusGlobalState : public GlobalTableFunctionState {
-	vector<QuackapiTelemetryStatus> statuses;
-	idx_t offset = 0;
-};
-
-static unique_ptr<FunctionData> TelemetryStatusBind(ClientContext &, TableFunctionBindInput &input,
-                                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto bind_data = make_uniq<TelemetryStatusBindData>();
-	const bool has_port = !input.inputs.empty() && !input.inputs[0].IsNull();
-	if (has_port) {
-		bind_data->port = input.inputs[0].GetValue<int32_t>();
-	}
-	if (has_port && (bind_data->port < 1 || bind_data->port > 65535)) {
-		throw InvalidInputException("quackapi_telemetry_status: port must be between 1 and 65535");
-	}
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("sink");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("target");
-	return_types.emplace_back(LogicalType::BIGINT);
-	names.emplace_back("queued");
-	return_types.emplace_back(LogicalType::BIGINT);
-	names.emplace_back("exported_total");
-	return_types.emplace_back(LogicalType::BIGINT);
-	names.emplace_back("dropped_total");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("last_error");
-	return_types.emplace_back(LogicalType::BIGINT);
-	names.emplace_back("last_export_age_ms");
-	return std::move(bind_data);
+static TableFunction RoutesFunction() {
+	return QuackapiListing<ListedRoute, QuackapiListingCall>::Function(
+	    "quackapi_routes", {},
+	    {{"name", LogicalType::VARCHAR},
+	     {"method", LogicalType::VARCHAR},
+	     {"pattern", LogicalType::VARCHAR},
+	     {"status", LogicalType::INTEGER},
+	     {"handler", LogicalType::VARCHAR},
+	     {"require_auth", LogicalType::VARCHAR},
+	     {"group_name", LogicalType::VARCHAR},
+	     {"tags", LogicalType::VARCHAR},
+	     {"format", LogicalType::VARCHAR},
+	     {"envelope", LogicalType::VARCHAR},
+	     {"empty_status", LogicalType::INTEGER},
+	     {"timeout_sec", LogicalType::INTEGER},
+	     {"schedule", LogicalType::VARCHAR},
+	     {"max_request_bytes", LogicalType::BIGINT},
+	     {"mcp_tool", LogicalType::VARCHAR},
+	     {"require_scope", LogicalType::VARCHAR},
+	     {"execution_path", LogicalType::VARCHAR},
+	     {"execution_path_reason", LogicalType::VARCHAR}},
+	    ListRoutes, [](const ListedRoute &entry) -> vector<Value> {
+		    auto &route = entry.route;
+		    auto path = QuackapiExecutionPathName(entry.handler.path);
+		    return {Value(route.name),
+		            Value(route.method),
+		            Value(route.pattern),
+		            Value::INTEGER(route.status),
+		            Value(route.handler_sql),
+		            Value(route.require_auth),
+		            Value(route.group_name),
+		            Value(route.docs.tags),
+		            Value(route.response_format.empty() ? "json" : route.response_format),
+		            Value(route.response_envelope.empty() ? "array" : route.response_envelope),
+		            Value::INTEGER(route.empty_status),
+		            Value::INTEGER(route.timeout_sec),
+		            route.schedule.empty() ? Value() : Value(route.schedule),
+		            route.max_request_bytes > 0 ? Value::BIGINT(route.max_request_bytes) : Value(),
+		            route.mcp_description.empty() ? Value() : Value(route.mcp_description),
+		            Value(route.require_scope),
+		            path ? Value(path) : Value(),
+		            Value(entry.handler.reason)};
+	    });
 }
 
-static unique_ptr<GlobalTableFunctionState> TelemetryStatusInit(ClientContext &context, TableFunctionInitInput &input) {
-	auto state = make_uniq<TelemetryStatusGlobalState>();
-	auto &bind_data = input.bind_data->Cast<TelemetryStatusBindData>();
-	state->statuses = QuackapiState::Get(*context.db).SnapshotTelemetryStatus(bind_data.port);
-	return std::move(state);
-}
-
-static void TelemetryStatusExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<TelemetryStatusGlobalState>();
-	idx_t row = 0;
-	while (state.offset < state.statuses.size() && row < STANDARD_VECTOR_SIZE) {
-		auto &status = state.statuses[state.offset];
-		output.SetValue(0, row, Value(status.sink));
-		output.SetValue(1, row, Value(status.target));
-		output.SetValue(2, row, Value::BIGINT(static_cast<int64_t>(status.queued)));
-		output.SetValue(3, row, Value::BIGINT(static_cast<int64_t>(status.exported_total)));
-		output.SetValue(4, row, Value::BIGINT(static_cast<int64_t>(status.dropped_total)));
-		output.SetValue(5, row, Value(status.last_error));
-		output.SetValue(6, row, Value::BIGINT(status.last_export_age_ms));
-		row++;
-		state.offset++;
-	}
-	output.SetChildCardinality(row);
-}
-
-struct TelemetryFlushBindData : public TableFunctionData {
-	int32_t port = 0;
-	bool finished = false;
-};
-
-static unique_ptr<FunctionData> TelemetryFlushBind(ClientContext &, TableFunctionBindInput &input,
-                                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto bind_data = make_uniq<TelemetryFlushBindData>();
-	const bool has_port = !input.inputs.empty() && !input.inputs[0].IsNull();
-	if (has_port) {
-		bind_data->port = input.inputs[0].GetValue<int32_t>();
-	}
-	if (has_port && (bind_data->port < 1 || bind_data->port > 65535)) {
-		throw InvalidInputException("quackapi_telemetry_flush: port must be between 1 and 65535");
-	}
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("status");
-	return std::move(bind_data);
-}
-
-static void TelemetryFlushExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<TelemetryFlushBindData>();
-	if (bind_data.finished) {
-		return;
-	}
-	if (!QuackapiState::Get(*context.db).FlushTelemetry(bind_data.port)) {
-		output.SetValue(0, 0, Value("No quackapi server to flush"));
-	} else if (bind_data.port == 0) {
-		output.SetValue(0, 0, Value("Flushed telemetry for all quackapi servers"));
-	} else {
-		output.SetValue(0, 0,
-		                Value(StringUtil::Format("Flushed telemetry for quackapi server on port %d", bind_data.port)));
-	}
-	output.SetChildCardinality(1);
-	bind_data.finished = true;
-}
+//! Defined in quackapi_live_functions.cpp: servers, active requests, route stats, cancel.
+void RegisterQuackapiLiveFunctions(ExtensionLoader &loader);
+//! Defined in quackapi_telemetry_functions.cpp: finished requests, their spans, and where they are sent.
+void RegisterQuackapiTelemetryFunctions(ExtensionLoader &loader);
+//! Defined in quackapi_metrics.cpp: quackapi_metrics() and quackapi_metrics_text().
+void RegisterQuackapiMetricsFunctions(ExtensionLoader &loader);
 
 //===--------------------------------------------------------------------===//
 // Load
@@ -1172,6 +1017,9 @@ class QuackapiQueryMetrics : public ExtensionCallback {
 public:
 	void OnConnectionOpened(ClientContext &context) override {
 		context.registered_state->GetOrCreate<QuackapiStatementMetrics>("quackapi.statement_metrics");
+		if (QuackapiReplayDatabase::Active()) {
+			ClientData::Get(context).catalog_search_path = QuackapiReplayDatabase::SearchPath(context);
+		}
 	}
 };
 
@@ -1253,10 +1101,21 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          Value::BIGINT(600000));
 	config.AddExtensionOption("quackapi_max_response_bytes", "Maximum uncompressed response bytes", LogicalType::BIGINT,
 	                          Value::BIGINT(16 * 1024 * 1024));
+	config.AddExtensionOption(
+	    "quackapi_error_format",
+	    "Body of error answers: 'detail' for {\"detail\": ...} as FastAPI writes it, or 'problem' "
+	    "for application/problem+json (RFC 9457). Overridden by error_format named parameter",
+	    LogicalType::VARCHAR, Value("detail"));
+	config.AddExtensionOption("quackapi_cache_max_bytes",
+	                          "Memory for the answers of routes with a CACHE clause; the longest unused go first. "
+	                          "0 turns the cache off",
+	                          LogicalType::BIGINT, Value::BIGINT(QuackapiResponseCache::DEFAULT_MAX_BYTES));
 	config.AddExtensionOption("quackapi_max_request_bytes", "Hard maximum HTTP request body bytes for quackapi_serve",
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_PAYLOAD_MAX_LENGTH));
-	config.AddExtensionOption("quackapi_max_pending_requests", "Maximum queued HTTP connections", LogicalType::BIGINT,
-	                          Value::BIGINT(256));
+	config.AddExtensionOption("quackapi_max_pending_requests", "Maximum open HTTP connections beyond one per worker",
+	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS));
+	config.AddExtensionOption("quackapi_max_streams", "Maximum open SSE streams, WebSockets and streamed answers",
+	                          LogicalType::BIGINT, Value::BIGINT(1000));
 	config.AddExtensionOption(
 	    "quackapi_selfdispatch_max_threads",
 	    "quackapi_selfdispatch tasks admitted to DuckDB's native scheduler at once; past it, rows run "
@@ -1276,6 +1135,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "host", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "static_dir", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "cors_origins", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "error_format", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "memory_limit", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "log_level", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "slow_request_ms", LogicalType::BIGINT);
@@ -1292,19 +1152,33 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "keep_alive_max_count", LogicalType::INTEGER);
 	AddNamedParameter(serve, "keep_alive_timeout_sec", LogicalType::INTEGER);
 	AddNamedParameter(serve, "read_timeout_sec", LogicalType::INTEGER);
+	AddNamedParameter(serve, "drain_timeout_sec", LogicalType::INTEGER);
 	AddNamedParameter(serve, "write_timeout_sec", LogicalType::INTEGER);
 	AddNamedParameter(serve, "compression", LogicalType::ANY);
 	AddNamedParameter(serve, "compression_min_bytes", LogicalType::BIGINT);
 	AddNamedParameter(serve, "http_client", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "pg_dsn", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "block", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "restore", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "reuse_port", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "trusted_proxies", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "admin_auth", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "admin_claim", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "cancel_on_disconnect", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "handler_cache", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "docs", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "api_title", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "api_version", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "api_description", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "query_timeout_ms", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_response_bytes", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_request_bytes", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_pending_requests", LogicalType::BIGINT);
+	AddNamedParameter(serve, "max_streams", LogicalType::BIGINT);
+	AddNamedParameter(serve, "otlp_endpoint", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "otlp_headers", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
+	AddNamedParameter(serve, "trace_sample", LogicalType::DOUBLE);
+	AddNamedParameter(serve, "service_name", LogicalType::VARCHAR);
 	serve_set.AddFunction(serve);
 	serve_set.AddFunction(WithoutPositionalArguments(serve));
 	loader.RegisterFunction(serve_set);
@@ -1338,6 +1212,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(request2, "pg_dsn", LogicalType::VARCHAR);
 	AddNamedParameter(request2, "query_timeout_ms", LogicalType::BIGINT);
 	AddNamedParameter(request2, "max_response_bytes", LogicalType::BIGINT);
+	AddNamedParameter(request2, "error_format", LogicalType::VARCHAR);
 	request_set.AddFunction(request2);
 	request_set.AddFunction(
 	    WithPositionalArguments(request2, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}));
@@ -1346,39 +1221,35 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    WithPositionalArguments(request2, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BLOB}));
 	loader.RegisterFunction(request_set);
 
-	loader.RegisterFunction(TableFunction("quackapi_routes", {}, RoutesExec, RoutesBind, RoutesInit));
-	loader.RegisterFunction(TableFunction("quackapi_servers", {}, ServersExec, ServersBind, ServersInit));
-	TableFunctionSet requests_set("quackapi_requests");
-	TableFunction requests1("quackapi_requests", {LogicalType::INTEGER}, RequestsExec, RequestsBind, RequestsInit);
-	requests_set.AddFunction(requests1);
-	requests_set.AddFunction(WithoutPositionalArguments(requests1));
-	loader.RegisterFunction(requests_set);
-	TableFunctionSet telemetry_status_set("quackapi_telemetry_status");
-	TableFunction telemetry_status1("quackapi_telemetry_status", {LogicalType::INTEGER}, TelemetryStatusExec,
-	                                TelemetryStatusBind, TelemetryStatusInit);
-	telemetry_status_set.AddFunction(telemetry_status1);
-	telemetry_status_set.AddFunction(WithoutPositionalArguments(telemetry_status1));
-	loader.RegisterFunction(telemetry_status_set);
-	TableFunctionSet telemetry_flush_set("quackapi_telemetry_flush");
-	TableFunction telemetry_flush1("quackapi_telemetry_flush", {LogicalType::INTEGER}, TelemetryFlushExec,
-	                               TelemetryFlushBind);
-	telemetry_flush_set.AddFunction(telemetry_flush1);
-	telemetry_flush_set.AddFunction(WithoutPositionalArguments(telemetry_flush1));
-	loader.RegisterFunction(telemetry_flush_set);
+	loader.RegisterFunction(RoutesFunction());
+	RegisterQuackapiLiveFunctions(loader);
+	RegisterQuackapiCacheFunctions(loader);
+	RegisterQuackapiTelemetryFunctions(loader);
+	RegisterQuackapiMetricsFunctions(loader);
+	RegisterQuackapiDependencyFunctions(loader);
+	RegisterQuackapiRecordingFunctions(loader);
+	RegisterQuackapiReplayFunction(loader);
 	loader.RegisterFunction(GetQuackapiGroupsFunction());
+	loader.RegisterFunction(GetQuackapiStaticsFunction());
+	loader.RegisterFunction(GetQuackapiHooksFunction());
+	// Definitions kept in the database file: quackapi_save / _restore / _saved / _forget.
+	RegisterQuackapiSavedFunctions(loader);
 
 	// Auth inspection + API key management (secrets/hashes never exposed).
 	loader.RegisterFunction(GetQuackapiAuthsFunction());
-	loader.RegisterFunction(GetQuackapiAddApiKeyFunction());
+	RegisterQuackapiApiKeyFunctions(loader);
 
 	// Row-access + masking policy inspection (claims-keyed, not DB roles).
 	loader.RegisterFunction(GetQuackapiPoliciesFunction());
 
 	// REST route auth verifier (independent of core quack RPC callbacks).
 	RegisterQuackapiVerifyAuthFunction(loader);
+	RegisterQuackapiLogin(loader);
+	RegisterQuackapiTenant(loader.GetDatabaseInstance());
 
 	// CREATE STREAM + quackapi_streams() (SSE and WebSocket push).
 	RegisterQuackapiStreamFunctions(loader);
+	RegisterQuackapiBodyFunction(loader);
 
 	// Outbound HTTP with a connection pool that survives ACROSS requests:
 	// quackapi_post / quackapi_http_pool. See the header of
@@ -1388,7 +1259,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Durable broker-less job queue (CREATE QUEUE + enqueue/dequeue/ack/nack).
 	// Backing store is the plain quackapi_jobs table; worker = compose cronjob.
 	RegisterQuackapiQueueFunctions(loader);
-	loader.RegisterFunction(GetApplyMiddlewareFunction());
+	RegisterQuackapiErrorFunction(loader);
+	RegisterQuackapiPasswordFunctions(loader);
 	loader.RegisterFunction(GetQuackapiMiddlewaresFunction());
 
 	// quack_from_{fastapi,rails,express,gin}[+_models]: sitting_duck extractors
@@ -1402,7 +1274,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// GRAPHQL FOR TABLE / GRAPHQL ROUTE — all first-class nouns registered.
 	ExtensionCallbackManager::Get(db).Register(RouteDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(GroupDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(StaticDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(HookDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(AuthDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(LoginDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(TableApiDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(QueueDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(MiddlewareDdlParserExtension());

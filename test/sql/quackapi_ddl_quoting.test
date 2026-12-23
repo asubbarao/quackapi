@@ -1,0 +1,61 @@
+# name: test/sql/quackapi_ddl_quoting.test
+# description: quoted values and signed literals read the same way in every quackapi statement
+# group: [sql]
+
+require quackapi
+
+require json
+
+# '' is one quote in a path, as in any SQL string.
+statement ok
+CREATE ROUTE quoted_path GET '/it''s' AS SELECT 1 AS a;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/it''s');
+----
+200	[{"a":1}]
+
+statement ok
+CREATE STREAM quoted_stream GET '/s''t' AS SELECT 1 AS a;
+
+query I
+SELECT pattern FROM quackapi_streams();
+----
+/s't
+
+statement ok
+CREATE AUTH quoted_header AS API_KEY (HEADER 'X-It''s');
+
+query I
+SELECT header FROM quackapi_auths();
+----
+X-It's
+
+# := and = mean the same, and a parenthesis inside a quoted value is text.
+statement ok
+CREATE GROUP quoted_group WITH (prefix := '/a(b)', tags = 'x''y');
+
+query II
+SELECT prefix, tags FROM quackapi_groups();
+----
+/a(b)	x'y
+
+# A negative default.
+statement ok
+CREATE ROUTE signed_default GET '/signed-default' PARAM x INTEGER DEFAULT -5 GE -10 AS SELECT $x AS x;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/signed-default');
+----
+200	[{"x":-5}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/signed-default?x=-7');
+----
+200	[{"x":-7}]
+
+query I
+SELECT decode(body)::JSON->'$.paths."/signed-default".get.parameters[0].schema.default'
+FROM quackapi_request('GET', '/openapi.json');
+----
+-5

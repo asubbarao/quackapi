@@ -11,13 +11,7 @@ namespace duckdb {
 //!   CREATE [OR REPLACE] QUEUE <name>
 //!     [WITH (max_attempts=<n>, visibility_timeout='30s'|30, backoff_base_seconds=<n>)]
 //!   DROP QUEUE <name>
-class QueueDdlParserExtension : public ParserExtension {
-public:
-	QueueDdlParserExtension();
-};
-
-//! Internal apply target for planned CREATE/DROP QUEUE.
-TableFunction GetApplyQueueFunction();
+ParserExtension QueueDdlParserExtension();
 
 //! Register quackapi_enqueue / dequeue / ack / nack / queues functions.
 void RegisterQuackapiQueueFunctions(ExtensionLoader &loader);

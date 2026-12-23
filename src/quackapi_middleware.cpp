@@ -1,4 +1,5 @@
 #include "quackapi_middleware.hpp"
+#include "quackapi_answer.hpp"
 
 #include <chrono>
 
@@ -14,8 +15,11 @@
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 
+#include "quackapi_clause.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_listing.hpp"
 #include "quackapi_policy.hpp"
+#include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -36,251 +40,90 @@ bool IsMiddlewareName(const string &name) {
 	return true;
 }
 
-bool IsWhitespaceBoundary(const string &s, idx_t pos) {
-	return pos >= s.size() || StringUtil::CharacterIsSpace(s[pos]);
-}
+//! CREATE [OR REPLACE] MIDDLEWARE / DROP MIDDLEWARE.
+struct MiddlewareStatement {
+	static constexpr const char *FUNCTION = "quackapi_apply_middleware";
 
-//! Finds a standalone keyword before the SQL body. The grammar's prefix has
-//! no quoted values, so a whitespace boundary is both simpler and stricter
-//! than treating SQL text as an ad-hoc string language.
-idx_t FindStandaloneKeyword(const string &upper, const string &keyword, idx_t start) {
-	for (idx_t pos = start; pos + keyword.size() <= upper.size(); pos++) {
-		if (upper.compare(pos, keyword.size(), keyword) == 0 &&
-		    (pos == 0 || StringUtil::CharacterIsSpace(upper[pos - 1])) &&
-		    IsWhitespaceBoundary(upper, pos + keyword.size())) {
-			return pos;
-		}
-	}
-	return string::npos;
-}
-
-vector<string> WhitespaceTokens(const string &input) {
-	vector<string> result;
-	idx_t pos = 0;
-	while (pos < input.size()) {
-		while (pos < input.size() && StringUtil::CharacterIsSpace(input[pos])) {
-			pos++;
-		}
-		idx_t begin = pos;
-		while (pos < input.size() && !StringUtil::CharacterIsSpace(input[pos])) {
-			pos++;
-		}
-		if (begin < pos) {
-			result.push_back(input.substr(begin, pos - begin));
-		}
-	}
-	return result;
-}
-
-struct MiddlewareDdlParseData : public ParserExtensionParseData {
-	string action; // CREATE or DROP
+	bool drop = false;
 	bool or_replace = false;
 	QuackapiMiddleware middleware;
 
-	unique_ptr<ParserExtensionParseData> Copy() const override {
-		auto copy = make_uniq<MiddlewareDdlParseData>();
-		copy->action = action;
-		copy->or_replace = or_replace;
-		copy->middleware = middleware;
-		return std::move(copy);
+	string ToString() const {
+		return (drop ? "DROP MIDDLEWARE " : "CREATE MIDDLEWARE ") + middleware.name;
 	}
-	string ToString() const override {
-		return action + " MIDDLEWARE " + middleware.name;
-	}
+	string Apply(ClientContext &context);
 };
 
 //! Grammar:
 //!   CREATE [OR REPLACE] MIDDLEWARE <name> BEFORE|AFTER [GROUP <name>] AS <sql>
 //!   DROP MIDDLEWARE <name>
 ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const string &query) {
-	auto q = QuackapiTrim(query);
-	auto upper = StringUtil::Upper(q);
-
-	if (StringUtil::StartsWith(upper, "DROP MIDDLEWARE ")) {
-		auto name = QuackapiTrim(q.substr(16));
-		if (!IsMiddlewareName(name)) {
+	auto rest = QuackapiTrim(query);
+	MiddlewareStatement statement;
+	auto &middleware = statement.middleware;
+	if (QuackapiConsumePrefix(rest, "DROP MIDDLEWARE")) {
+		if (!IsMiddlewareName(rest)) {
 			return ParserExtensionParseResult("DROP MIDDLEWARE expects a single name ([A-Za-z0-9_-], max 128 bytes)");
 		}
-		auto data = make_uniq<MiddlewareDdlParseData>();
-		data->action = "DROP";
-		data->middleware.name = name;
-		return ParserExtensionParseResult(std::move(data));
+		statement.drop = true;
+		middleware.name = rest;
+		return QuackapiStatement<MiddlewareStatement>::Parsed(std::move(statement));
 	}
-
-	bool or_replace = false;
-	idx_t prefix_end = 0;
-	if (StringUtil::StartsWith(upper, "CREATE OR REPLACE MIDDLEWARE ")) {
-		or_replace = true;
-		prefix_end = 29;
-	} else if (StringUtil::StartsWith(upper, "CREATE MIDDLEWARE ")) {
-		prefix_end = 18;
-	} else {
+	if (!QuackapiConsumeCreate(rest, "MIDDLEWARE", statement.or_replace)) {
 		// Not ours; leave normal DuckDB parsing/error reporting intact.
 		return ParserExtensionParseResult();
 	}
 
-	auto as_pos = FindStandaloneKeyword(upper, "AS", prefix_end);
-	if (as_pos == string::npos) {
-		return ParserExtensionParseResult("CREATE MIDDLEWARE <name> BEFORE|AFTER [GROUP <name>] AS <sql>");
-	}
-	auto declaration = QuackapiTrim(q.substr(prefix_end, as_pos - prefix_end));
-	auto tokens = WhitespaceTokens(declaration);
-	if (tokens.size() != 2 && tokens.size() != 4) {
-		return ParserExtensionParseResult("CREATE MIDDLEWARE expects <name> BEFORE|AFTER [GROUP <name>] before AS");
-	}
-	if (!IsMiddlewareName(tokens[0])) {
+	middleware.name = QuackapiConsumeToken(rest);
+	if (!IsMiddlewareName(middleware.name)) {
 		return ParserExtensionParseResult("Middleware name must use [A-Za-z0-9_-] and be at most 128 bytes");
 	}
-	auto phase = StringUtil::Upper(tokens[1]);
-	if (phase != "BEFORE" && phase != "AFTER") {
+	if (QuackapiConsumeKeyword(rest, "BEFORE")) {
+		middleware.phase = QuackapiMiddlewarePhase::BEFORE;
+	} else if (QuackapiConsumeKeyword(rest, "AFTER")) {
+		middleware.phase = QuackapiMiddlewarePhase::AFTER;
+	} else {
 		return ParserExtensionParseResult("MIDDLEWARE phase must be BEFORE or AFTER");
 	}
-	string group_name;
-	if (tokens.size() == 4) {
-		if (!StringUtil::CIEquals(tokens[2], "GROUP") || !IsMiddlewareName(tokens[3])) {
+	if (QuackapiConsumeKeyword(rest, "GROUP")) {
+		middleware.group_name = QuackapiConsumeToken(rest);
+		if (!IsMiddlewareName(middleware.group_name)) {
 			return ParserExtensionParseResult("MIDDLEWARE GROUP expects a name using [A-Za-z0-9_-]");
 		}
-		group_name = tokens[3];
 	}
-	auto handler_sql = QuackapiTrim(q.substr(as_pos + 2));
-	if (handler_sql.empty()) {
+	if (!QuackapiConsumeKeyword(rest, "AS")) {
+		return ParserExtensionParseResult("CREATE MIDDLEWARE <name> BEFORE|AFTER [GROUP <name>] AS <sql>");
+	}
+	if (rest.empty()) {
 		return ParserExtensionParseResult("MIDDLEWARE AS requires SQL");
 	}
-	if (handler_sql.size() > QUACKAPI_MIDDLEWARE_MAX_SQL_BYTES) {
+	if (rest.size() > QUACKAPI_MIDDLEWARE_MAX_SQL_BYTES) {
 		return ParserExtensionParseResult("MIDDLEWARE SQL exceeds the 16 KiB definition limit");
 	}
-
-	auto data = make_uniq<MiddlewareDdlParseData>();
-	data->action = "CREATE";
-	data->or_replace = or_replace;
-	data->middleware.name = tokens[0];
-	data->middleware.phase = phase == "BEFORE" ? QuackapiMiddlewarePhase::BEFORE : QuackapiMiddlewarePhase::AFTER;
-	data->middleware.group_name = group_name;
-	data->middleware.handler_sql = handler_sql;
-	return ParserExtensionParseResult(std::move(data));
+	middleware.handler_sql = rest;
+	return QuackapiStatement<MiddlewareStatement>::Parsed(std::move(statement));
 }
 
-struct ApplyMiddlewareBindData : public TableFunctionData {
-	string action;
-	bool or_replace = false;
-	QuackapiMiddleware middleware;
-	bool finished = false;
-};
-
-unique_ptr<FunctionData> ApplyMiddlewareBind(ClientContext &, TableFunctionBindInput &input,
-                                             vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto bind_data = make_uniq<ApplyMiddlewareBindData>();
-	bind_data->action = input.inputs[0].GetValue<string>();
-	bind_data->or_replace = input.inputs[1].GetValue<bool>();
-	bind_data->middleware.name = input.inputs[2].GetValue<string>();
-	bind_data->middleware.phase = input.inputs[3].GetValue<string>() == "AFTER" ? QuackapiMiddlewarePhase::AFTER
-	                                                                            : QuackapiMiddlewarePhase::BEFORE;
-	bind_data->middleware.group_name = input.inputs[4].GetValue<string>();
-	bind_data->middleware.handler_sql = input.inputs[5].GetValue<string>();
-	BindStatusColumn(return_types, names);
-	return std::move(bind_data);
-}
-
-void ApplyMiddlewareExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<ApplyMiddlewareBindData>();
-	if (bind_data.finished) {
-		return;
-	}
+string MiddlewareStatement::Apply(ClientContext &context) {
 	auto &registry = QuackapiMiddlewareRegistry::Get(*context.db);
-	string message;
-	if (bind_data.action == "CREATE") {
-		if (!IsMiddlewareName(bind_data.middleware.name) ||
-		    (!bind_data.middleware.group_name.empty() && !IsMiddlewareName(bind_data.middleware.group_name))) {
-			throw InvalidInputException("Middleware names must use [A-Za-z0-9_-] and be at most 128 bytes");
+	if (drop) {
+		if (!registry.Drop(middleware.name)) {
+			throw InvalidInputException("Middleware \"%s\" does not exist", middleware.name);
 		}
-		if (bind_data.middleware.handler_sql.empty() ||
-		    bind_data.middleware.handler_sql.size() > QUACKAPI_MIDDLEWARE_MAX_SQL_BYTES) {
-			throw InvalidInputException("Middleware SQL must be between 1 byte and 16 KiB");
-		}
-		// Compile on CREATE so malformed SQL is never registered. Preparation does
-		// not execute the statement; request values bind later through DuckDB's
-		// named-parameter API, never SQL string construction.
-		Connection con(*context.db);
-		auto prepared = con.Prepare(bind_data.middleware.handler_sql);
-		if (prepared->HasError()) {
-			throw InvalidInputException("Invalid handler SQL for middleware \"%s\": %s", bind_data.middleware.name,
-			                            prepared->GetError());
-		}
-		registry.Add(bind_data.middleware, bind_data.or_replace);
-		message = StringUtil::Format(
-		    "Middleware %s: %s%s", bind_data.middleware.name, QuackapiMiddlewarePhaseName(bind_data.middleware.phase),
-		    bind_data.middleware.group_name.empty() ? "" : " GROUP " + bind_data.middleware.group_name);
-	} else if (registry.Drop(bind_data.middleware.name)) {
-		message = StringUtil::Format("Dropped middleware %s", bind_data.middleware.name);
-	} else {
-		throw InvalidInputException("Middleware \"%s\" does not exist", bind_data.middleware.name);
+		return StringUtil::Format("Dropped middleware %s", middleware.name);
 	}
-	EmitOneShotStatus(output, bind_data.finished, message);
-}
-
-TableFunction MakeApplyMiddlewareFunction() {
-	return MakeApplyDdlFunction("quackapi_apply_middleware",
-	                            {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                            ApplyMiddlewareExec, ApplyMiddlewareBind);
-}
-
-ParserExtensionPlanResult MiddlewareDdlPlan(ParserExtensionInfo *, ClientContext &,
-                                            unique_ptr<ParserExtensionParseData> parse_data) {
-	auto &data = static_cast<MiddlewareDdlParseData &>(*parse_data);
-	ParserExtensionPlanResult result;
-	result.function = MakeApplyMiddlewareFunction();
-	result.parameters.push_back(Value(data.action));
-	result.parameters.push_back(Value::BOOLEAN(data.or_replace));
-	result.parameters.push_back(Value(data.middleware.name));
-	result.parameters.push_back(Value(QuackapiMiddlewarePhaseName(data.middleware.phase)));
-	result.parameters.push_back(Value(data.middleware.group_name));
-	result.parameters.push_back(Value(data.middleware.handler_sql));
-	FinishDdlPlan(result);
-	return result;
-}
-
-struct MiddlewaresBindData : public TableFunctionData {};
-
-struct MiddlewaresGlobalState : public GlobalTableFunctionState {
-	vector<QuackapiMiddleware> middlewares;
-	idx_t offset = 0;
-};
-
-unique_ptr<FunctionData> MiddlewaresBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
-                                         vector<Identifier> &names) {
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("name");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("phase");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("group_name");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("handler_sql");
-	return_types.emplace_back(LogicalType::UBIGINT);
-	names.emplace_back("registration_order");
-	return make_uniq<MiddlewaresBindData>();
-}
-
-unique_ptr<GlobalTableFunctionState> MiddlewaresInit(ClientContext &context, TableFunctionInitInput &) {
-	auto state = make_uniq<MiddlewaresGlobalState>();
-	state->middlewares = QuackapiMiddlewareRegistry::Get(*context.db).SnapshotAll();
-	return std::move(state);
-}
-
-void MiddlewaresExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<MiddlewaresGlobalState>();
-	idx_t row = 0;
-	while (state.offset < state.middlewares.size() && row < STANDARD_VECTOR_SIZE) {
-		auto &middleware = state.middlewares[state.offset++];
-		output.SetValue(0, row, Value(middleware.name));
-		output.SetValue(1, row, Value(QuackapiMiddlewarePhaseName(middleware.phase)));
-		output.SetValue(2, row, Value(middleware.group_name));
-		output.SetValue(3, row, Value(middleware.handler_sql));
-		output.SetValue(4, row, Value::UBIGINT(middleware.registration_order));
-		row++;
+	// Compile on CREATE so malformed SQL is never registered. Preparation does
+	// not execute the statement; request values bind later through DuckDB's
+	// named-parameter API, never SQL string construction.
+	Connection con(*context.db);
+	auto prepared = con.Prepare(middleware.handler_sql);
+	if (prepared->HasError()) {
+		throw InvalidInputException("Invalid handler SQL for middleware \"%s\": %s", middleware.name,
+		                            prepared->GetError());
 	}
-	output.SetChildCardinality(row);
+	registry.Add(middleware, or_replace);
+	return StringUtil::Format("Middleware %s: %s%s", middleware.name, QuackapiMiddlewarePhaseName(middleware.phase),
+	                          middleware.group_name.empty() ? "" : " GROUP " + middleware.group_name);
 }
 
 bool IsClaimsParameter(const string &name, string &claim_key) {
@@ -308,19 +151,6 @@ bool IsForbiddenResponseHeader(const string &name) {
 	return lower == "connection" || lower == "content-length" || lower == "keep-alive" ||
 	       lower == "proxy-authenticate" || lower == "proxy-authorization" || lower == "te" || lower == "trailer" ||
 	       lower == "transfer-encoding" || lower == "upgrade";
-}
-
-bool IsSafeResponseHeader(const string &name, const string &value) {
-	if (name.empty() || name.size() > 256 || value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES ||
-	    name.size() + value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES || IsForbiddenResponseHeader(name)) {
-		return false;
-	}
-	for (auto c : name) {
-		if (!IsHttpTokenChar(c)) {
-			return false;
-		}
-	}
-	return value.find('\r') == string::npos && value.find('\n') == string::npos;
 }
 
 void SetMiddlewareFailure(QuackapiMiddlewareContext &context, int32_t status = 500) {
@@ -461,7 +291,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 			bool deny_unauthenticated = false;
 			string policy_error;
 			auto handler_sql = RewriteHandlerWithPolicies(db, definition.handler_sql, authenticated,
-			                                              deny_unauthenticated, policy_error);
+			                                              deny_unauthenticated, policy_error, string());
 			if (deny_unauthenticated) {
 				context.status = 401;
 				context.response_body = "{\"detail\":\"Not authenticated\"}";
@@ -540,6 +370,15 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 			}
 			QuackapiQueryDeadline deadline(connection, timeout_ms);
 			auto result = prepared->Execute(values);
+			QuackapiErrorAnswer answer;
+			if (result->HasError() && !deadline.Expired() && QuackapiAnswerForError(result->GetErrorObject(), answer)) {
+				// quackapi_error() in a middleware refuses the request, like allow = false.
+				context.status = answer.status;
+				context.response_body = std::move(answer.body);
+				context.response_headers.insert(context.response_headers.end(), answer.headers.begin(),
+				                                answer.headers.end());
+				return false;
+			}
 			if (result->HasError() || deadline.Expired()) {
 				SetMiddlewareFailure(context, deadline.Expired() ? 408 : 500);
 				return false;
@@ -594,7 +433,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 						if (!header_name.IsNull()) {
 							auto name = header_name.ToString();
 							auto value = header_value.ToString();
-							if (!IsSafeResponseHeader(name, value)) {
+							if (!QuackapiIsSafeResponseHeader(name, value)) {
 								SetMiddlewareFailure(context);
 								return false;
 							}
@@ -644,17 +483,39 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 	}
 }
 
-MiddlewareDdlParserExtension::MiddlewareDdlParserExtension() {
-	parse_function = QuackapiTokenParse<MiddlewareDdlParse>;
-	plan_function = MiddlewareDdlPlan;
+bool QuackapiIsSafeResponseHeader(const string &name, const string &value) {
+	if (name.empty() || name.size() > 256 || value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES ||
+	    name.size() + value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES || IsForbiddenResponseHeader(name)) {
+		return false;
+	}
+	for (auto c : name) {
+		if (!IsHttpTokenChar(c)) {
+			return false;
+		}
+	}
+	return value.find('\r') == string::npos && value.find('\n') == string::npos;
 }
 
-TableFunction GetApplyMiddlewareFunction() {
-	return MakeApplyMiddlewareFunction();
+ParserExtension MiddlewareDdlParserExtension() {
+	return QuackapiStatement<MiddlewareStatement>::Extension<MiddlewareDdlParse>();
 }
 
 TableFunction GetQuackapiMiddlewaresFunction() {
-	return TableFunction("quackapi_middlewares", {}, MiddlewaresExec, MiddlewaresBind, MiddlewaresInit);
+	return QuackapiListing<QuackapiMiddleware>::Function(
+	    "quackapi_middlewares", {},
+	    {{"name", LogicalType::VARCHAR},
+	     {"phase", LogicalType::VARCHAR},
+	     {"group_name", LogicalType::VARCHAR},
+	     {"handler_sql", LogicalType::VARCHAR},
+	     {"registration_order", LogicalType::UBIGINT}},
+	    [](ClientContext &context, const vector<Value> &) {
+		    return QuackapiMiddlewareRegistry::Get(*context.db).SnapshotAll();
+	    },
+	    [](const QuackapiMiddleware &middleware) -> vector<Value> {
+		    return {Value(middleware.name), Value(QuackapiMiddlewarePhaseName(middleware.phase)),
+		            Value(middleware.group_name), Value(middleware.handler_sql),
+		            Value::UBIGINT(middleware.registration_order)};
+	    });
 }
 
 } // namespace duckdb

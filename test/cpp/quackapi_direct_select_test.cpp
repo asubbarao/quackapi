@@ -23,9 +23,10 @@ void Check(bool ok, const string &sql, const string &what) {
 	}
 }
 
-unique_ptr<QueryResult> Direct(Connection &con, const string &sql, const Parameters &parameters, bool &applicable) {
+unique_ptr<QuackapiDirectResult> Direct(Connection &con, const string &sql, const Parameters &parameters,
+                                        bool &applicable) {
 	auto statements = con.ExtractStatements(sql);
-	applicable = QuackapiDirectSelect::IsCandidate(*statements[0]);
+	applicable = !QuackapiDirectSelect::Obstacle(*statements[0]);
 	return applicable ? QuackapiDirectSelect::TryRun(con, *statements[0], parameters, applicable) : nullptr;
 }
 
@@ -35,9 +36,10 @@ unique_ptr<QueryResult> Native(Connection &con, const string &sql, Parameters pa
 	return con.context->Query(std::move(con.ExtractStatements(sql)[0]), query_parameters);
 }
 
-string Rows(QueryResult &result) {
+template <class NEXT>
+string Rows(NEXT next) {
 	string rows;
-	while (auto chunk = result.Fetch()) {
+	while (auto chunk = next()) {
 		for (idx_t row = 0; row < chunk->size(); row++) {
 			for (idx_t col = 0; col < chunk->ColumnCount(); col++) {
 				rows += chunk->GetValue(col, row).ToSQLString() + "|";
@@ -57,10 +59,10 @@ void Same(Connection &con, const string &sql, const Parameters &parameters = Par
 	if (!direct || native->HasError()) {
 		return;
 	}
-	Check(direct->GetNames() == native->GetNames(), sql, "names differ");
-	Check(direct->GetTypes() == native->GetTypes(), sql, "types differ");
-	auto got = Rows(*direct);
-	auto want = Rows(*native);
+	Check(direct->names == native->GetNames(), sql, "names differ");
+	Check(direct->types == native->GetTypes(), sql, "types differ");
+	auto got = Rows([&]() { return direct->Next(); });
+	auto want = Rows([&]() { return native->Fetch(); });
 	Check(got == want, sql, "\n" + got + "instead of\n" + want);
 }
 
@@ -247,7 +249,7 @@ int main() {
 	                    {}, applicable);
 	Check(clock != nullptr, "now()", "did not run directly");
 	if (clock) {
-		auto row = clock->Fetch();
+		auto row = clock->Next();
 		for (idx_t col = 0; col < row->ColumnCount(); col++) {
 			Check(row->GetValue(col, 0) == Value::BOOLEAN(true), "now()", "column " + to_string(col));
 		}
@@ -300,6 +302,27 @@ int main() {
 	con.Query("CALL disable_logging()");
 	con.Query("SET enable_profiling = 'no_output'");
 	StepsAside(con, "SELECT 1", false);
+
+	// One transaction can span the steps of a request, and never outlives it.
+	Connection request(db);
+	{
+		QuackapiRequestTransaction transaction;
+		transaction.Begin(request);
+		bool ran;
+		Check(Direct(request, "SELECT now()", {}, ran) != nullptr, "transaction", "did not run directly");
+		Check(!Direct(request, "SELECT 'x'::INTEGER", {}, ran), "transaction", "ran directly");
+		Check(request.HasActiveTransaction(), "transaction", "ended by a direct statement");
+		transaction.Commit();
+		Check(!request.HasActiveTransaction(), "transaction", "not committed");
+		transaction.Begin(request);
+	}
+	Check(!request.HasActiveTransaction(), "transaction", "left open");
+	{
+		QuackapiRequestTransaction transaction;
+		transaction.Begin(request);
+		Same(request, "SELECT now() AS n");
+		Check(!request.HasActiveTransaction(), "transaction", "outlived a query");
+	}
 
 	// The Postgres extension registers an optimizer, which has nothing to do for a handler without a scan.
 	// A planner extension may change what a statement means, so it has its say.

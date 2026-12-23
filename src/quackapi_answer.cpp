@@ -1,0 +1,248 @@
+#include "quackapi_answer.hpp"
+
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+
+#include "quackapi_middleware.hpp"
+#include "quackapi_row_writer.hpp"
+#include "quackapi_util.hpp"
+
+namespace duckdb {
+
+namespace {
+
+constexpr const char *STATUS_KEY = "quackapi_status";
+constexpr const char *BODY_KEY = "quackapi_body";
+//! An error keeps its details in an unordered map, so header names carry their position.
+constexpr const char *HEADER_KEY = "quackapi_header_";
+
+//! Name and value pairs of a MAP or a STRUCT. NULL values leave the header out.
+vector<std::pair<string, string>> HeaderPairs(const Value &value) {
+	vector<std::pair<string, string>> pairs;
+	auto add = [&](const string &name, const Value &header) {
+		if (header.IsNull()) {
+			return;
+		}
+		auto text = header.ToString();
+		if (!QuackapiIsSafeResponseHeader(name, text)) {
+			throw InvalidInputException("quackapi: a handler cannot set the response header \"%s\" to this value",
+			                            name);
+		}
+		pairs.emplace_back(name, std::move(text));
+	};
+	if (value.IsNull()) {
+		return pairs;
+	}
+	if (value.type().id() == LogicalTypeId::MAP) {
+		for (auto &entry : MapValue::GetChildren(value)) {
+			auto &fields = StructValue::GetChildren(entry);
+			add(fields[0].ToString(), fields[1]);
+		}
+		return pairs;
+	}
+	if (value.type().id() == LogicalTypeId::STRUCT) {
+		auto &fields = StructValue::GetChildren(value);
+		for (idx_t i = 0; i < fields.size(); i++) {
+			add(StructType::GetChildName(value.type(), i).GetIdentifierName(), fields[i]);
+		}
+		return pairs;
+	}
+	throw InvalidInputException("quackapi: response headers must be a MAP or a STRUCT, not %s",
+	                            value.type().ToString());
+}
+
+void QuackapiErrorFunction(DataChunk &args, ExpressionState &, Vector &) {
+	if (args.size() == 0) {
+		return;
+	}
+	auto status = args.GetValue(0, 0);
+	if (status.IsNull() || status.GetValue<int32_t>() < 400 || status.GetValue<int32_t>() > 599) {
+		throw InvalidInputException("quackapi_error expects a status from 400 to 599, got %s", status.ToString());
+	}
+	auto detail = args.GetValue(1, 0);
+	unordered_map<string, string> extra;
+	extra[STATUS_KEY] = status.ToString();
+	extra[BODY_KEY] = "{\"detail\":" + QuackapiValueToJson(detail) + "}";
+	if (args.ColumnCount() > 2) {
+		idx_t position = 0;
+		for (auto &header : HeaderPairs(args.GetValue(2, 0))) {
+			extra[HEADER_KEY + std::to_string(position++)] = header.first + ":" + header.second;
+		}
+	}
+	throw InvalidInputException(extra, "HTTP " + status.ToString() + ": " + detail.ToString());
+}
+
+string DetailBody(const string &message) {
+	return "{\"detail\":\"" + QuackapiJsonEscape(message) + "\"}";
+}
+
+string FieldBody(const string &column, const string &message, const string &type) {
+	string loc = "\"body\"";
+	if (!column.empty()) {
+		loc += ",\"" + QuackapiJsonEscape(column) + "\"";
+	}
+	return "{\"detail\":[{\"loc\":[" + loc + "],\"msg\":\"" + QuackapiJsonEscape(message) + "\",\"type\":\"" + type +
+	       "\"}]}";
+}
+
+} // namespace
+
+bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer) {
+	auto &extra = error.ExtraInfo();
+	auto status = extra.find(STATUS_KEY);
+	if (status != extra.end()) {
+		answer.status = std::stoi(status->second);
+		answer.body = extra.at(BODY_KEY);
+		for (idx_t position = 0;; position++) {
+			auto header = extra.find(HEADER_KEY + std::to_string(position));
+			if (header == extra.end()) {
+				break;
+			}
+			auto colon = header->second.find(':');
+			answer.headers.emplace_back(header->second.substr(0, colon), header->second.substr(colon + 1));
+		}
+		return true;
+	}
+
+	// DuckDB raises a constraint error; Postgres' comes back as text from its extension.
+	auto &message = error.RawMessage();
+	auto lower = StringUtil::Lower(message);
+	const bool constraint = error.Type() == ExceptionType::CONSTRAINT;
+	if ((constraint && (StringUtil::Contains(lower, "duplicate key") || StringUtil::Contains(lower, "foreign key"))) ||
+	    StringUtil::Contains(lower, "violates unique constraint") ||
+	    StringUtil::Contains(lower, "violates foreign key constraint") ||
+	    StringUtil::Contains(lower, "violates exclusion constraint")) {
+		answer.status = 409;
+		answer.body = DetailBody(message);
+		return true;
+	}
+	if (constraint && StringUtil::Contains(lower, "not null constraint failed")) {
+		// "NOT NULL constraint failed: table.column", where a name that is also a keyword has quotes.
+		string column;
+		if (!message.empty() && message.back() == '"') {
+			auto start = message.rfind(".\"");
+			column = start == string::npos ? string() : message.substr(start + 2, message.size() - start - 3);
+			column = StringUtil::Replace(column, "\"\"", "\"");
+		} else {
+			auto dot = message.rfind('.');
+			column = dot == string::npos ? string() : message.substr(dot + 1);
+		}
+		answer.status = 422;
+		answer.body = FieldBody(column, message, "not_null");
+		return true;
+	}
+	if ((constraint && StringUtil::Contains(lower, "check constraint failed")) ||
+	    StringUtil::Contains(lower, "violates check constraint") ||
+	    StringUtil::Contains(lower, "violates not-null constraint")) {
+		answer.status = 422;
+		answer.body = FieldBody(string(), message, "constraint");
+		return true;
+	}
+	return false;
+}
+
+bool QuackapiControlColumns::IsControl(const string &name) {
+	auto lower = StringUtil::Lower(name);
+	return lower == "location" || lower == "set_cookie" || lower == "set-cookie" || lower == "response_status" ||
+	       lower == "response_headers";
+}
+
+ResponseMode ResponseModeFor(const vector<string> &names) {
+	if (names.size() != 1) {
+		return ResponseMode::JSON;
+	}
+	auto lower = StringUtil::Lower(names[0]);
+	if (lower == "html") {
+		return ResponseMode::HTML;
+	}
+	if (lower == "text") {
+		return ResponseMode::TEXT;
+	}
+	return ResponseMode::JSON;
+}
+
+const char *ResponseModeContentType(ResponseMode mode) {
+	switch (mode) {
+	case ResponseMode::HTML:
+		return "text/html; charset=utf-8";
+	case ResponseMode::TEXT:
+		return "text/plain; charset=utf-8";
+	default:
+		return "application/json";
+	}
+}
+
+QuackapiControlColumns::QuackapiControlColumns(const vector<string> &names)
+    : location_col(names.size()), set_cookie_col(names.size()), status_col(names.size()), headers_col(names.size()) {
+	for (idx_t col = 0; col < names.size(); col++) {
+		if (!IsControl(names[col])) {
+			data_columns.push_back(col);
+			continue;
+		}
+		any = true;
+		auto lower = StringUtil::Lower(names[col]);
+		if (lower == "location") {
+			location_col = col;
+		} else if (lower == "response_status") {
+			status_col = col;
+		} else if (lower == "response_headers") {
+			headers_col = col;
+		} else {
+			set_cookie_col = col;
+		}
+	}
+}
+
+void QuackapiControlColumns::Read(const DataChunk &chunk, idx_t row) {
+	const auto count = chunk.ColumnCount();
+	if (location_col < count && !has_location) {
+		auto value = chunk.GetValue(location_col, row);
+		if (!value.IsNull() && !value.ToString().empty()) {
+			headers.emplace_back("Location", value.ToString());
+			has_location = true;
+		}
+	}
+	if (set_cookie_col < count) {
+		auto value = chunk.GetValue(set_cookie_col, row);
+		if (!value.IsNull()) {
+			headers.emplace_back("Set-Cookie", value.ToString());
+		}
+	}
+	if (status_col < count && status == 0) {
+		auto value = chunk.GetValue(status_col, row);
+		if (!value.IsNull()) {
+			auto number = value.DefaultTryCastAs(LogicalType::INTEGER);
+			if (!number || number->GetValue<int32_t>() < 200 || number->GetValue<int32_t>() > 599) {
+				throw InvalidInputException("quackapi: response_status must be from 200 to 599, got %s",
+				                            value.ToString());
+			}
+			status = number->GetValue<int32_t>();
+		}
+	}
+	if (headers_col < count && !has_headers) {
+		auto value = chunk.GetValue(headers_col, row);
+		has_headers = !value.IsNull();
+		for (auto &header : HeaderPairs(value)) {
+			headers.push_back(std::move(header));
+		}
+	}
+}
+
+void RegisterQuackapiErrorFunction(ExtensionLoader &loader) {
+	ScalarFunctionSet set("quackapi_error");
+	for (auto &arguments : {vector<LogicalType> {LogicalType::INTEGER, LogicalType::ANY},
+	                        vector<LogicalType> {LogicalType::INTEGER, LogicalType::ANY, LogicalType::ANY}}) {
+		// SQLNULL, so that it fits in any CASE or coalesce().
+		ScalarFunction function(arguments, LogicalType::SQLNULL, QuackapiErrorFunction);
+		function.SetVolatile();
+		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		set.AddFunction(function);
+	}
+	RegisterFallible(loader, set);
+}
+
+} // namespace duckdb

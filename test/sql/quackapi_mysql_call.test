@@ -1,0 +1,157 @@
+# name: test/sql/quackapi_mysql_call.test
+# description: A handler that is one mysql_query call behaves the same when it skips DuckDB's planner
+# group: [sql]
+
+require quackapi
+
+require-env QUACKAPI_TEST_MYSQL_DSN
+
+statement ok
+INSTALL mysql;
+
+statement ok
+LOAD mysql;
+
+statement ok
+ATTACH '{QUACKAPI_TEST_MYSQL_DSN}' AS qc_my (TYPE mysql);
+
+statement ok
+CALL mysql_execute('qc_my', 'DROP TABLE IF EXISTS qc_items');
+
+statement ok
+CALL mysql_execute('qc_my', 'DROP TABLE IF EXISTS qc_changing');
+
+statement ok
+CALL mysql_execute('qc_my', 'CREATE TABLE qc_items (id INT PRIMARY KEY, name VARCHAR(40), price DECIMAL(12,2), at DATETIME, raw VARBINARY(8))');
+
+statement ok
+CALL mysql_execute('qc_my', 'INSERT INTO qc_items VALUES (1, ''one'', 1.50, ''2026-01-02 03:04:05'', X''0102''), (2, NULL, NULL, NULL, NULL)');
+
+# The first request to a handler plans it. Later ones call mysql_query directly. The WHERE keeps each second route planned.
+statement ok
+CREATE ROUTE qc_item GET '/qc/item/:id' AS SELECT * FROM mysql_query('qc_my', 'SELECT * FROM qc_items WHERE id = ?', params := row($id::INTEGER));
+
+statement ok
+CREATE ROUTE qc_item_planned GET '/qc/item-planned/:id' AS SELECT * FROM mysql_query('qc_my', 'SELECT * FROM qc_items WHERE id = ?', params := row($id::INTEGER)) WHERE true;
+
+statement ok
+CREATE ROUTE qc_some GET '/qc/some/:id' AS SELECT name, price::DOUBLE AS cost, id::VARCHAR AS id FROM mysql_query('qc_my', 'SELECT * FROM qc_items WHERE id = ?', params := row($id::INTEGER));
+
+statement ok
+CREATE ROUTE qc_some_planned GET '/qc/some-planned/:id' AS SELECT name, price::DOUBLE AS cost, id::VARCHAR AS id FROM mysql_query('qc_my', 'SELECT * FROM qc_items WHERE id = ?', params := row($id::INTEGER)) WHERE true;
+
+loop i 0 3
+
+foreach id 1 2 3 one
+
+query I
+SELECT count(DISTINCT (status, body, headers['Content-Type'])) FROM (
+  SELECT * FROM quackapi_request('GET', '/qc/item/{id}') UNION ALL SELECT * FROM quackapi_request('GET', '/qc/item-planned/{id}'));
+----
+1
+
+query I
+SELECT count(DISTINCT (status, body, headers['Content-Type'])) FROM (
+  SELECT * FROM quackapi_request('GET', '/qc/some/{id}') UNION ALL SELECT * FROM quackapi_request('GET', '/qc/some-planned/{id}'));
+----
+1
+
+endloop
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/some/1');
+----
+200	[{"name":"one","cost":1.5,"id":"1"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/item/3');
+----
+200	[]
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/item/one');
+----
+422
+
+endloop
+
+# ---------------------------------------------------------------------------
+# A write is committed before the response and runs once; a failed one leaves nothing.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE qc_write POST '/qc/write' AS SELECT * FROM mysql_query('qc_my', 'INSERT INTO qc_items (id, name) VALUES (?, ?)', params := row($id::INTEGER, $name::VARCHAR));
+
+loop i 100 104
+
+query I
+SELECT status FROM quackapi_request('POST', '/qc/write', '{"id": {i}, "name": "n"}', headers := MAP {'Content-Type': 'application/json'});
+----
+200
+
+query I
+SELECT count(*) FROM mysql_query('qc_my', 'SELECT 1 FROM qc_items WHERE id = {i}');
+----
+1
+
+endloop
+
+# The same id again: MySQL refuses it, whichever way the request went.
+loop i 0 3
+
+query I
+SELECT status >= 400 FROM quackapi_request('POST', '/qc/write', '{"id": 100, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
+----
+true
+
+endloop
+
+query I
+SELECT * FROM mysql_query('qc_my', 'SELECT name FROM qc_items WHERE id = 100');
+----
+n
+
+# ---------------------------------------------------------------------------
+# A table that changes between requests: the next request reads it as it is.
+# ---------------------------------------------------------------------------
+statement ok
+CALL mysql_execute('qc_my', 'CREATE TABLE qc_changing (id INT, name VARCHAR(20))');
+
+statement ok
+CALL mysql_execute('qc_my', 'INSERT INTO qc_changing VALUES (1, ''first'')');
+
+statement ok
+CREATE ROUTE qc_changing GET '/qc/changing' AS SELECT * FROM mysql_query('qc_my', 'SELECT * FROM qc_changing');
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/changing');
+----
+200	[{"id":1,"name":"first"}]
+
+endloop
+
+statement ok
+CALL mysql_execute('qc_my', 'ALTER TABLE qc_changing ADD COLUMN more VARCHAR(10) DEFAULT ''new'', MODIFY id BIGINT');
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/changing');
+----
+200	[{"id":1,"name":"first","more":"new"}]
+
+# ---------------------------------------------------------------------------
+# Connections go back to the pool, and a pool with a hard limit keeps the planner.
+# ---------------------------------------------------------------------------
+query I
+SELECT total_connections <= max_connections FROM mysql_configure_pool() WHERE catalog_name = 'qc_my';
+----
+true
+
+statement ok
+CALL mysql_execute('qc_my', 'DROP TABLE qc_items');
+
+statement ok
+CALL mysql_execute('qc_my', 'DROP TABLE qc_changing');
+
+statement ok
+DETACH qc_my;
