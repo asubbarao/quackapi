@@ -7,7 +7,8 @@
 // at the first of a host's addresses whose port is in use, closing the
 // connection after an unparsable request or a "Connection: close" response,
 // keep-alive after a handler's 4xx/5xx, sending before polling for writability,
-// matching ".*" without a regex, and memchr/memcpy in the multipart parser.
+// matching ".*" without a regex, memchr/memcpy in the multipart parser, and
+// one allocation for an uploaded file.
 
 //
 //  httplib.h
@@ -12822,6 +12823,16 @@ inline bool Server::read_content(Stream &strm, Request &req, Response &res) {
             } else {
               auto &content = cur_file->second.content;
               if (content.size() + n > content.max_size()) { return false; }
+              // quackapi: one allocation for the file, where growing it step by
+              // step copied a 1 MB upload about twice. Only once data arrives, and never
+              // more than the payload limit.
+              if (content.empty()) {
+                auto declared = req.get_header_value_u64("Content-Length");
+                auto limit = req.payload_max_length > 0 ? req.payload_max_length : (size_t(256) << 20);
+                if (declared > n && declared <= (std::min)(limit, size_t(256) << 20)) {
+                  content.reserve(declared);
+                }
+              }
               content.append(buf, n);
             }
             return true;

@@ -575,18 +575,23 @@ bool TryExtractFlatJsonObject(const string &raw_body, case_insensitive_map_t<Jso
 		}
 		// Find the end first and copy once: a byte at a time, a 1 MB string cost more than the query.
 		const char *start = ++s;
-		while (s < end && *s != '"') {
-			const auto ch = static_cast<unsigned char>(*s);
-			if (ch < 0x20 || *s == '\\') {
-				return false;
-			}
-			s++;
-		}
-		if (s >= end) {
+		auto close = static_cast<const char *>(memchr(start, '"', end - start));
+		if (!close) {
 			return false;
 		}
-		out.assign(start, s - start);
-		s++;
+		if (memchr(start, '\\', close - start)) {
+			return false;
+		}
+		// The lowest byte, without an early exit, so the compiler checks many bytes at a time.
+		unsigned char lowest = 0xff;
+		for (const char *p = start; p < close; p++) {
+			lowest = MinValue<unsigned char>(lowest, static_cast<unsigned char>(*p));
+		}
+		if (close > start && lowest < 0x20) {
+			return false;
+		}
+		out.assign(start, close - start);
+		s = close + 1;
 		return true;
 	};
 	auto parse_number = [&]() {
@@ -662,10 +667,12 @@ bool TryExtractFlatJsonObject(const string &raw_body, case_insensitive_map_t<Jso
 		string val;
 		const char *json_start = s;
 		bool explicit_null = false;
+		bool is_string = false;
 		if (*s == '"') {
 			if (!parse_plain_string(val)) {
 				return false;
 			}
+			is_string = true;
 		} else if (*s == 'n' && s + 4 <= end && string(s, 4) == "null") {
 			explicit_null = true;
 			s += 4;
@@ -685,7 +692,9 @@ bool TryExtractFlatJsonObject(const string &raw_body, case_insensitive_map_t<Jso
 			// nested object/array — not flat; fall back
 			return false;
 		}
-		fields[key] = {std::move(val), explicit_null, string(json_start, s - json_start)};
+		// A string here has no escapes, so its JSON text is the value in quotes: leave it empty
+		// and let the one reader that wants it (a VARIANT parameter) add them, not copy it again.
+		fields[key] = {std::move(val), explicit_null, is_string ? string() : string(json_start, s - json_start)};
 		skip_ws();
 		if (s < end && *s == ',') {
 			s++;
@@ -1024,9 +1033,9 @@ bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, con
 	// The binder validates UTF-8 before calling this function. Count code points,
 	// not bytes, to match character-based min_length/max_length constraints.
 	idx_t character_count = 0;
-	for (unsigned char byte : raw) {
-		if ((byte & 0xc0) != 0x80) {
-			character_count++;
+	if (spec.has_min_length || spec.has_max_length) {
+		for (unsigned char byte : raw) {
+			character_count += (byte & 0xc0) != 0x80;
 		}
 	}
 	if ((spec.has_min_length || spec.has_max_length) && native_variant && !bound.IsNull() &&
@@ -3994,7 +4003,7 @@ struct QuackapiRouteRun {
 	unique_ptr<PreparedStatement> *prepared = nullptr;
 	const BodyFormat *body_format = nullptr;
 	identifier_map_t<BoundParameterData> *named_values = nullptr;
-	case_insensitive_map_t<std::pair<string, string>> *bound_raw = nullptr;
+	case_insensitive_map_t<std::pair<string, const string *>> *bound_raw = nullptr;
 	unique_ptr<QueryResult> *result = nullptr;
 };
 
@@ -5415,7 +5424,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 		identifier_map_t<BoundParameterData> named_values;
 		vector<QuackapiValidationIssue> validation_issues;
 		// Track raw strings for execute-time conversion error → param name recovery.
-		case_insensitive_map_t<std::pair<string, string>> bound_raw; // name -> (loc, raw)
+		// name -> (loc, raw). The raw text belongs to `provided` or to the route, which both outlive this.
+		case_insensitive_map_t<std::pair<string, const string *>> bound_raw;
 
 		for (auto &entry : named_parameters) {
 			auto &param_name = entry.first.GetIdentifierName();
@@ -5506,7 +5516,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				// an invented query location.
 				loc_kind = "body";
 			}
-			string raw;
+			// The value stays where it is, in `provided` or in the route's declaration: it can be a whole upload.
+			const string *raw_source = nullptr;
 			bool from_default = false;
 			bool has_native_variant_default = false;
 			Value native_variant;
@@ -5521,11 +5532,11 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 						continue;
 					}
 					if (expected.id() == LogicalTypeId::VARIANT) {
-						raw = spec->default_raw;
+						raw_source = &spec->default_raw;
 						native_variant = spec->default_variant.DefaultCastAs(LogicalType::VARIANT());
 						has_native_variant_default = true;
 					} else {
-						raw = spec->default_raw;
+						raw_source = &spec->default_raw;
 					}
 					// Defaults keep the declared source loc for error shape.
 				} else {
@@ -5552,8 +5563,9 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					    BoundParameterData(expected.id() == LogicalTypeId::UNKNOWN ? Value() : Value(expected));
 					continue;
 				}
-				raw = it->second.second;
+				raw_source = &it->second.second;
 			}
+			const string &raw = *raw_source;
 
 			// Client bytes are not guaranteed valid UTF-8 (query/form/header/
 			// cookie decoders pass bytes through). DuckDB's Value(string)
@@ -5590,18 +5602,27 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					// Only number-like non-integers (a digit and a non-digit) are rejected, so look
 					// for those first: the cast below copies the value, which may be a whole upload.
 					// Pure text like "abc" fails the cast anyway and is left for later.
-					bool has_digit = false;
-					bool has_non_digit = false;
-					for (unsigned char c : raw) {
-						if (c >= '0' && c <= '9') {
-							has_digit = true;
-						} else if (c != '-' && c != '+') {
-							has_non_digit = true;
-						}
-						if (has_digit && has_non_digit) {
-							break;
+					// A number starts, after any spaces, with a digit, a sign or a point; nothing else
+					// casts to INTEGER, which settles most text in one look.
+					idx_t first = 0;
+					while (first < raw.size() && StringUtil::CharacterIsSpace(raw[first])) {
+						first++;
+					}
+					const bool number_like =
+					    first < raw.size() && (StringUtil::CharacterIsDigit(raw[first]) || raw[first] == '-' ||
+					                           raw[first] == '+' || raw[first] == '.');
+					unsigned digits = 0;
+					unsigned others = 0;
+					if (number_like) {
+						// No early exit, so the compiler checks many bytes at a time.
+						for (unsigned char c : raw) {
+							const unsigned digit = static_cast<unsigned char>(c - '0') < 10;
+							digits |= digit;
+							others |= !digit & (c != '-') & (c != '+');
 						}
 					}
+					const bool has_digit = digits != 0;
+					const bool has_non_digit = others != 0;
 					Value as_int;
 					string cerr;
 					if (has_digit && has_non_digit &&
@@ -5665,7 +5686,9 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 						json_variant_extension_loaded = true;
 					}
 					try {
-						auto json_value = Value(json_it->second).CastAs(*con.context, LogicalType::JSON());
+						// Empty stands for a string without escapes (see TryExtractFlatJsonObject).
+						auto json_value = Value(json_it->second.empty() ? "\"" + raw + "\"" : json_it->second)
+						                      .CastAs(*con.context, LogicalType::JSON());
 						native_variant = json_value.CastAs(*con.context, LogicalType::VARIANT());
 						has_native_variant = true;
 					} catch (std::exception &) {
@@ -5715,7 +5738,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					string cerr;
 					QuackapiTryCast(Value(raw), expected, constraint_val, &cerr);
 				} else {
-					constraint_val = Value(raw);
+					// Bound as text already, and a Value shares its text when copied.
+					constraint_val = bound.GetValue();
 				}
 				if (!CheckParamConstraints(*spec, raw, constraint_val, cmsg, ctype,
 				                           expected.id() == LogicalTypeId::VARIANT)) {
@@ -5725,7 +5749,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			}
 
 			named_values[Identifier(param_name)] = bound;
-			bound_raw[param_name] = {loc_kind, std::move(raw)};
+			bound_raw[param_name] = {loc_kind, raw_source};
 			(void)from_default;
 		}
 		if (!validation_issues.empty()) {
@@ -5795,7 +5819,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			if (IsPlainExecRoute(match.route, body_format)) {
 				// The same code quackapi_selfdispatch() runs, so a receipt reads the same either way.
 				auto response = QuackapiExecSql(
-				    con, sql_it->second.second, NumericCast<idx_t>(options.max_response_bytes), deadline,
+				    con, *sql_it->second.second, NumericCast<idx_t>(options.max_response_bytes), deadline,
 				    sql_it->second.first, exec_param, [&deadline]() { return deadline.Disconnected(); });
 				sql_execute_ms =
 				    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - execute_started)
@@ -5806,7 +5830,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				return true;
 			}
 			string exec_error;
-			const bool exec_ok = ExecuteRequestSql(con, sql_it->second.second, result, exec_error, [&deadline]() {
+			const bool exec_ok = ExecuteRequestSql(con, *sql_it->second.second, result, exec_error, [&deadline]() {
 				return deadline.Expired() || deadline.Disconnected();
 			});
 			sql_execute_ms =
@@ -5900,7 +5924,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				// Recover param name: match raw bound value against the error text.
 				idx_t best_len = 0;
 				for (auto &kv : bound_raw) {
-					auto &raw = kv.second.second;
+					auto &raw = *kv.second.second;
 					if (raw.empty()) {
 						continue;
 					}
@@ -5925,7 +5949,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				string pname = "_";
 				idx_t best_len = 0;
 				for (auto &kv : bound_raw) {
-					auto &raw = kv.second.second;
+					auto &raw = *kv.second.second;
 					if (!raw.empty() && StringUtil::Contains(err, raw) && raw.size() >= best_len) {
 						best_len = raw.size();
 						pname = kv.first;
