@@ -10,6 +10,7 @@
 
 #include "quackapi_static.hpp"
 #include "quackapi_live.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
@@ -37,6 +38,9 @@ class Connection;
 class DatabaseInstance;
 class QuackapiQueryDeadline;
 class Value;
+struct QuackapiAuthResult;
+struct QuackapiStream;
+struct QuackapiStreamAccess;
 bool QuackapiInRequest();
 void QuackapiLogSqlSubmission(Connection &con, const string &sql, timestamp_t started_at, double duration,
                               const string &origin, bool success, const string &error);
@@ -379,6 +383,8 @@ private:
 	bool ExecuteRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	void StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
+	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	//! Before a WebSocket upgrade: match a WS stream, check policy/Origin and bind
 	//! its parameters. Returns true after answering 4xx over HTTP instead.
 	bool RejectWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
@@ -387,6 +393,14 @@ private:
 	//! Rewrites an error body when the server answers with problem details.
 	void ApplyErrorFormat(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	bool OriginAllowed(const quackapi_httplib::Request &req) const;
+	bool OriginNamed(const quackapi_httplib::Request &req) const;
+	//! Every credential check of the server goes through here.
+	QuackapiAuthResult Authenticate(DatabaseInstance &db, const string &require_auth,
+	                                const quackapi_httplib::Request &req,
+	                                const case_insensitive_map_t<string> &headers) const;
+	bool OpenStream(DatabaseInstance &db, const QuackapiStream &stream, const quackapi_httplib::Request &req,
+	                const string &request_id, QuackapiStreamAccess &access, quackapi_httplib::Response &res) const;
+	void CloseStream(DatabaseInstance &db, QuackapiStreamAccess &access, int status) const;
 	void ApplyCorsHeaders(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	string NextRequestId(DatabaseInstance &db);
 	//! Hand one finished request to the log sinks and the request ring.

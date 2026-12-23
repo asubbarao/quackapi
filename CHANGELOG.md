@@ -8,6 +8,12 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
+- [`CREATE API FOR TABLE … WRITABLE`](docs/guide/table-api.md) also makes create, replace, update and delete routes.
+  Every list route made from a table filters by any column, sorts, and pages by key. The statement takes `REQUIRE`
+  and `GROUP`, and `DROP API FOR TABLE` removes its routes ([#98]).
+- `MCP TOOL '<description>'` on a route offers it to AI assistants at `POST /mcp`, behind the same sign-in, row policies
+  and checks as any other request ([#95]). See [routes as tools](docs/guide/mcp-tools.md).
+  When tools require an identity provider's token, assistants find the provider and sign their user in with OAuth.
 - `quackapi_get` calls another service with GET, with the same options and answer columns as `quackapi_post` ([#70]).
 - `BODY BLOB` gives a route the exact bytes of the request ([#60]).
 - [`quack_to_fastapi`](bridges/to_fastapi/README.md), SQL files that write a route out as FastAPI, Pydantic and
@@ -28,10 +34,19 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `quackapi_hash_password` and `quackapi_verify_password` ([#99]).
 - `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#99]).
 - `max_streams` (1,000) limits open event streams, WebSockets and streamed answers ([#99]).
+- A [Docker image](docs/guide/docker.md) that you build yourself, and that runs one SQL file as a server ([#93]).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
   process ([#76]).
+- Tokens from Auth0, Okta, Google, Amazon Cognito and similar: `CREATE AUTH … AS JWT` takes a `JWKS` address, RS256 or
+  ES256, and checks the issuer and audience ([#96]). See [sign-in](docs/guide/auth.md).
+- `CREATE LOGIN` signs browsers in through those providers and starts a session in a cookie ([#96]).
+- `quackapi_sign_token` signs a token with a scheme's secret, and `COOKIE` reads one from a cookie ([#96]).
+- `REQUIRE`, groups and middleware on event streams and WebSockets ([#96]).
 - `trusted_proxies := '127.0.0.1'` on `quackapi_serve` gives rate limits and logs each visitor's address when a proxy is
   in front. The new [HTTPS guide](docs/guide/https.md) has tested Caddy and nginx setups ([#97]).
+- `quackapi_save()` keeps routes, auth schemes, groups, streams and the rest in the database file, and
+  `quackapi_serve(8000, restore := true)` brings them back ([#94]). JWT secrets are left out unless you ask for them.
+  See [Keep your API after a restart](docs/guide/after-a-restart.md).
 
 ### Changed
 
@@ -43,6 +58,10 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   stays exact ([#99]).
 - Mistakes inside a nested JSON body are all reported, each at its own place, such as `["body","items",2,"qty"]`
   ([#99]).
+- **List routes made by `CREATE API FOR TABLE` answer 422 to a query parameter they do not know.** They used to
+  ignore it ([#98]).
+- **`$claims_…` in a stream comes only from the checked credential.** It used to be filled from the query string
+  ([#96]).
 - **Starting a second server on a port in use is now an error.** Before, both started and shared the requests. To
   run several processes on one port, pass `reuse_port := true` to each ([#78]).
 - **Writes that collide on one row are tried again** when that is safe, and answer 409 when it is not. They used to
@@ -60,6 +79,15 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Fixed
 
+- **Row policies could be bypassed** by naming a table as `database.table`, and in five similar ways. All six are
+  closed ([#100]).
+- One row policy no longer blocks every route that writes. Routes that touch no protected table now run; writes to a
+  protected table, and anything that can't be checked, still answer 403. See [Policies](docs/guide/policies.md)
+  ([#100]).
+- Stopping a `quackapi_serve(…, block := true)` process while requests ran could crash it. It now answers them first,
+  so stopping can take as long as the slowest one ([#88]).
+- Hostile requests found by a fuzzer: deeply nested JSON could end the process, `GET //host/path/` could redirect to
+  another site, and JSON that is not UTF-8 was a 500. It is now a 422, and bodies nest at most 256 levels ([#90]).
 - A request that waited for a free worker longer than `keep_alive_timeout_sec` was dropped without an answer ([#104]).
 - "Try it out" in `/docs` did not work on a page loaded over HTTPS or from another machine: `/openapi.json` named the
   server's own address ([#97]).
@@ -141,9 +169,16 @@ DuckDB 1.5.4.
 [#81]: https://github.com/asubbarao/quackapi/pull/81
 [#86]: https://github.com/asubbarao/quackapi/pull/86
 [#87]: https://github.com/asubbarao/quackapi/pull/87
+[#88]: https://github.com/asubbarao/quackapi/pull/88
+[#90]: https://github.com/asubbarao/quackapi/pull/90
+[#95]: https://github.com/asubbarao/quackapi/pull/95
+[#96]: https://github.com/asubbarao/quackapi/pull/96
 [#101]: https://github.com/asubbarao/quackapi/pull/101
 [#104]: https://github.com/asubbarao/quackapi/pull/104
 [#97]: https://github.com/asubbarao/quackapi/pull/97
 [#92]: https://github.com/asubbarao/quackapi/pull/92
-[#92]: https://github.com/asubbarao/quackapi/pull/92
+[#100]: https://github.com/asubbarao/quackapi/pull/100
 [#99]: https://github.com/asubbarao/quackapi/pull/99
+[#98]: https://github.com/asubbarao/quackapi/pull/98
+[#94]: https://github.com/asubbarao/quackapi/pull/94
+[#93]: https://github.com/asubbarao/quackapi/pull/93

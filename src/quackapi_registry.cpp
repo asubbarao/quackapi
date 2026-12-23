@@ -122,8 +122,37 @@ void QuackapiState::AddRoute(const QuackapiRoute &route, bool or_replace) {
 
 void QuackapiState::AddRoutes(const vector<QuackapiRoute> &new_routes, bool or_replace) {
 	std::lock_guard<std::mutex> lock(routes_mutex);
-	// Validate and update a private copy. No route becomes visible on failure.
+	AddRoutesInternal(routes, new_routes, or_replace);
+}
+
+static bool IsTableApiRoute(const QuackapiRoute &route, const string &table) {
+	return route.table_api && StringUtil::CIEquals(route.table_api->table, table);
+}
+
+void QuackapiState::AddTableApi(const string &table, const vector<QuackapiRoute> &new_routes, bool or_replace) {
+	std::lock_guard<std::mutex> lock(routes_mutex);
 	auto proposed = routes;
+	if (or_replace) {
+		proposed.erase(std::remove_if(proposed.begin(), proposed.end(),
+		                              [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); }),
+		               proposed.end());
+	}
+	AddRoutesInternal(std::move(proposed), new_routes, or_replace);
+}
+
+idx_t QuackapiState::DropTableApi(const string &table) {
+	std::lock_guard<std::mutex> lock(routes_mutex);
+	const auto before = routes.size();
+	routes.erase(std::remove_if(routes.begin(), routes.end(),
+	                            [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); }),
+	             routes.end());
+	PublishRoutes();
+	return before - routes.size();
+}
+
+//! Called with routes_mutex held. No route becomes visible on failure.
+void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes,
+                                      bool or_replace) {
 	for (const auto &route : new_routes) {
 		auto existing = proposed.end();
 		for (auto it = proposed.begin(); it != proposed.end(); ++it) {
@@ -360,37 +389,42 @@ string QuackapiState::AddApiKey(const string &auth_name, const string &raw_key, 
 	if (subject.empty()) {
 		throw InvalidInputException("quackapi_add_api_key: subject must not be empty");
 	}
+	QuackapiApiKeyEntry entry;
+	entry.auth_name = auth_name;
+	entry.key_hash = QuackapiSha256(raw_key);
+	entry.subject = subject;
+	AddApiKeyEntry(std::move(entry));
+	return subject;
+}
+
+void QuackapiState::AddApiKeyEntry(QuackapiApiKeyEntry entry) {
 	// Validate auth scheme under the same lock as the key insert.
 	std::lock_guard<std::mutex> lock(auths_mutex);
 	const QuackapiAuth *auth_ptr = nullptr;
 	for (auto &auth : auths) {
-		if (StringUtil::CIEquals(auth.name, auth_name)) {
+		if (StringUtil::CIEquals(auth.name, entry.auth_name)) {
 			auth_ptr = &auth;
 			break;
 		}
 	}
 	if (!auth_ptr) {
-		throw InvalidInputException("Auth \"%s\" does not exist", auth_name);
+		throw InvalidInputException("Auth \"%s\" does not exist", entry.auth_name);
 	}
 	if (auth_ptr->kind != QuackapiAuthKind::API_KEY) {
-		throw InvalidInputException("Auth \"%s\" is not an API_KEY scheme", auth_name);
+		throw InvalidInputException("Auth \"%s\" is not an API_KEY scheme", entry.auth_name);
 	}
-	QuackapiApiKeyEntry entry;
 	// Store the canonical scheme name from the registry (not the caller's casing).
 	entry.auth_name = auth_ptr->name;
-	entry.key_hash = QuackapiSha256(raw_key);
-	entry.subject = subject;
 	// Replace existing key with the same hash (same raw key re-added).
 	for (auto &existing : api_keys) {
 		if (StringUtil::CIEquals(existing.auth_name, entry.auth_name) &&
 		    QuackapiConstantTimeEquals(existing.key_hash, entry.key_hash)) {
-			existing.subject = subject;
+			existing.subject = entry.subject;
 			existing.auth_name = entry.auth_name;
-			return subject;
+			return;
 		}
 	}
 	api_keys.push_back(std::move(entry));
-	return subject;
 }
 
 vector<QuackapiApiKeyEntry> QuackapiState::SnapshotApiKeys(const string &auth_name) {

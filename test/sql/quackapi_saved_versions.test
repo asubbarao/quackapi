@@ -1,0 +1,141 @@
+# name: test/sql/quackapi_saved_versions.test
+# description: Saved definitions from other versions, damaged ones, and databases without a file
+# group: [sql]
+
+require quackapi
+
+# An in-memory database has nowhere to save.
+statement error
+FROM quackapi_save();
+----
+is an in-memory database, so it has no file to keep definitions in
+
+statement error
+FROM quackapi_forget();
+----
+is an in-memory database
+
+query III
+FROM quackapi_restore();
+----
+
+query III
+FROM quackapi_saved();
+----
+
+load {TEST_DIR}/quackapi_saved_versions.db
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+CREATE ROUTE guarded GET '/guarded' REQUIRE keys AS SELECT 1 AS n;
+
+statement ok
+FROM quackapi_save();
+
+# Fields that a version did not have yet take their defaults.
+statement ok
+UPDATE _quackapi.definitions SET definition = '{"name":"guarded","method":"GET","pattern":"/guarded","handler_sql":"SELECT 1 AS n","require_auth":"keys"}'
+WHERE kind = 'route';
+
+restart
+
+query III
+FROM quackapi_restore();
+----
+auth	keys	NULL
+route	guarded	NULL
+
+query I
+SELECT status FROM quackapi_request('GET', '/guarded');
+----
+401
+
+# A field from a later version could be a protection. Nothing is restored without it, not even the rest.
+statement ok
+UPDATE _quackapi.definitions SET definition = '{"name":"guarded","method":"GET","pattern":"/guarded","handler_sql":"SELECT 1 AS n","require_role":"admin"}'
+WHERE kind = 'route';
+
+restart
+
+statement error
+FROM quackapi_restore();
+----
+Cannot read the saved route "guarded": this version of quackapi does not know "require_role"
+
+statement error
+FROM quackapi_serve(18997, restore := true);
+----
+Cannot read the saved route "guarded"
+
+query II
+SELECT (SELECT count(*) FROM quackapi_routes()), (SELECT count(*) FROM quackapi_auths());
+----
+0	0
+
+# The same for a value, a kind and a format from a later version.
+statement ok
+UPDATE _quackapi.definitions SET definition = '{"name":"keys","kind":"PASSKEY"}' WHERE kind = 'auth';
+
+statement error
+FROM quackapi_restore();
+----
+Cannot read the saved auth "keys": the value of "kind" is not one that this version of quackapi knows
+
+statement ok
+UPDATE _quackapi.definitions SET kind = 'firewall' WHERE kind = 'auth';
+
+statement error
+FROM quackapi_restore();
+----
+Cannot read the saved firewall "keys": this version of quackapi does not know that kind
+
+statement ok
+UPDATE _quackapi.definitions SET definition = '{"version":2}' WHERE kind = 'format';
+
+statement error
+FROM quackapi_restore();
+----
+saved by a newer quackapi (format 2, this one reads up to 1)
+
+statement ok
+UPDATE _quackapi.definitions SET definition = 'not json' WHERE kind = 'format';
+
+statement error
+FROM quackapi_restore();
+----
+Cannot read the format of the saved quackapi definitions
+
+# Two routes that cannot exist together: the first is taken back out.
+statement ok
+FROM quackapi_save(replace := true);
+
+statement ok
+CREATE ROUTE one GET '/one' AS SELECT 1 AS n;
+
+statement ok
+INSERT INTO _quackapi.definitions SELECT position + 1, kind, name, definition FROM _quackapi.definitions WHERE kind = 'route';
+
+restart
+
+statement error
+FROM quackapi_restore();
+----
+Route "one" already exists
+
+query I
+SELECT count(*) FROM quackapi_routes();
+----
+0
+
+# An object of another shape under the same name is not read as saved definitions.
+statement ok
+DROP TABLE _quackapi.definitions;
+
+statement ok
+CREATE VIEW _quackapi.definitions AS SELECT error('the view ran') AS kind;
+
+query III
+FROM quackapi_restore();
+----

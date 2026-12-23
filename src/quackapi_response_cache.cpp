@@ -321,9 +321,9 @@ vector<QuackapiCacheListing> QuackapiResponseCache::Snapshot() {
 		}
 		int64_t left = -1;
 		if (answer.expires != std::chrono::steady_clock::time_point::max()) {
-			left = std::chrono::duration_cast<std::chrono::milliseconds>(answer.expires -
-			                                                             std::chrono::steady_clock::now())
-			           .count();
+			left =
+			    std::chrono::duration_cast<std::chrono::milliseconds>(answer.expires - std::chrono::steady_clock::now())
+			        .count();
 		}
 		result.push_back({answer.route, answer.status, entry.second.bytes, answer.hits.load(), answer.created_at, left,
 		                  answer.etag});

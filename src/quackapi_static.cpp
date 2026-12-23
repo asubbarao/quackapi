@@ -70,11 +70,18 @@ bool IsFile(const string &path) {
 }
 
 string ContentType(const string &path) {
-	static const std::map<std::string, std::string> MORE {
-	    {"map", "application/json"},       {"webmanifest", "application/manifest+json"}, {"md", "text/markdown"},
-	    {"parquet", "application/vnd.apache.parquet"}, {"ndjson", "application/x-ndjson"}, {"mp3", "audio/mpeg"},
-	    {"wav", "audio/wav"},              {"jxl", "image/jxl"},                         {"ogg", "audio/ogg"},
-	    {"mov", "video/quicktime"},        {"yaml", "application/yaml"},                 {"yml", "application/yaml"}};
+	static const std::map<std::string, std::string> MORE {{"map", "application/json"},
+	                                                      {"webmanifest", "application/manifest+json"},
+	                                                      {"md", "text/markdown"},
+	                                                      {"parquet", "application/vnd.apache.parquet"},
+	                                                      {"ndjson", "application/x-ndjson"},
+	                                                      {"mp3", "audio/mpeg"},
+	                                                      {"wav", "audio/wav"},
+	                                                      {"jxl", "image/jxl"},
+	                                                      {"ogg", "audio/ogg"},
+	                                                      {"mov", "video/quicktime"},
+	                                                      {"yaml", "application/yaml"},
+	                                                      {"yml", "application/yaml"}};
 	auto type = quackapi_httplib::detail::find_content_type(StringUtil::Lower(path), MORE, "application/octet-stream");
 	return StringUtil::StartsWith(type, "text/") ? type + "; charset=utf-8" : type;
 }
@@ -101,8 +108,7 @@ void NotFound(quackapi_httplib::Response &res) {
 }
 
 //! Finds the page for a path that has no file. Only for someone opening a page: a missing script or picture is a 404.
-bool FindFallback(const QuackapiStaticFolder &folder, const quackapi_httplib::Request &req, string &path,
-                  int &status) {
+bool FindFallback(const QuackapiStaticFolder &folder, const quackapi_httplib::Request &req, string &path, int &status) {
 	if (!folder.fallback || !StringUtil::Contains(StringUtil::Lower(req.get_header_value("Accept")), "text/html")) {
 		return false;
 	}
@@ -196,8 +202,7 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 		return false;
 	}
 	const auto type = ContentType(path);
-	const bool load =
-	    size <= max_body && (in_memory || size <= (IsText(type) ? MAX_TEXT_IN_BODY : MAX_IN_BODY));
+	const bool load = size <= max_body && (in_memory || size <= (IsText(type) ? MAX_TEXT_IN_BODY : MAX_IN_BODY));
 	// A loaded file may be compressed on its way, so its bytes can differ under one ETag: a weak one.
 	const auto etag = StringUtil::Format("%s\"%llx-%llx\"", load ? "W/" : "", static_cast<uint64_t>(modified_micros),
 	                                     static_cast<uint64_t>(size));
@@ -241,18 +246,17 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 		return true;
 	}
 	auto buffer = make_shared_ptr<string>();
-	res.set_content_provider(size, type,
-	                         [file, buffer](size_t offset, size_t length, quackapi_httplib::DataSink &sink) -> bool {
-		                         buffer->resize(MinValue<size_t>(length, SEND_PIECE));
-		                         try {
-			                         LocalFiles().Read(*file, &(*buffer)[0], NumericCast<int64_t>(buffer->size()),
-			                                           offset);
-		                         } catch (std::exception &) {
-			                         // Cut short meanwhile. Closing the connection tells the client that bytes are missing.
-			                         return false;
-		                         }
-		                         return sink.write(buffer->data(), buffer->size());
-	                         });
+	res.set_content_provider(
+	    size, type, [file, buffer](size_t offset, size_t length, quackapi_httplib::DataSink &sink) -> bool {
+		    buffer->resize(MinValue<size_t>(length, SEND_PIECE));
+		    try {
+			    LocalFiles().Read(*file, &(*buffer)[0], NumericCast<int64_t>(buffer->size()), offset);
+		    } catch (std::exception &) {
+			    // Cut short meanwhile. Closing the connection tells the client that bytes are missing.
+			    return false;
+		    }
+		    return sink.write(buffer->data(), buffer->size());
+	    });
 	return true;
 }
 
@@ -374,7 +378,8 @@ string StaticStatement::Apply(ClientContext &context) {
 		}
 		return StringUtil::Format("Dropped static folder %s", folder.name);
 	}
-	// Refuses what the session's own SQL may not read: enable_external_access, allowed_directories, disabled_filesystems.
+	// Refuses what the session's own SQL may not read: enable_external_access, allowed_directories,
+	// disabled_filesystems.
 	if (!FileSystem::GetFileSystem(context).DirectoryExists(folder.directory)) {
 		throw IOException("quackapi: \"%s\" is not a directory", folder.directory);
 	}

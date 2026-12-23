@@ -61,6 +61,9 @@ private:
 	idx_t row_payload_bytes = 0;
 };
 
+//! group prefix + path, once at CREATE time. Rejects a path that already has the prefix (quackapi_ddl.cpp).
+string QuackapiJoinGroupPrefix(const string &prefix, const string &path);
+
 //===--------------------------------------------------------------------===//
 // DDL from the 2.0 token view
 //
