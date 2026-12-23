@@ -114,7 +114,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `@app.middleware("http")` | [`CREATE MIDDLEWARE`](MIDDLEWARE.md) |
 | `CORSMiddleware` | `cors_origins := '…'` in `quackapi_serve` |
 | `GZipMiddleware` | built in, see [compression](guide/compression.md) |
-| `BackgroundTasks`, Celery | [`CREATE QUEUE`](guide/queue.md) |
+| `BackgroundTasks`, Celery | [`ASYNC` on a route](guide/background-jobs.md), [`CREATE QUEUE`](guide/queue.md) |
 | Server-sent events, `WebSocket` | [`CREATE STREAM … GET` and `CREATE STREAM … WS`](guide/stream.md) |
 | `StaticFiles` | `static_dir := '…'` in `quackapi_serve` |
 | `TestClient` | `quackapi_request('GET', '/x')`, called from SQL |

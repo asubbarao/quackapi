@@ -25,26 +25,29 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 **Go beyond request and answer**
 
 12. [Live updates: event streams and WebSockets](guide/stream.md)
-13. [Background jobs](guide/queue.md)
-14. [Routes that also run on a schedule](guide/scheduled-routes.md)
-15. [Endpoints that run the SQL they are sent](guide/sql-over-http.md)
-16. [Routes as tools for AI assistants (MCP)](guide/mcp-tools.md)
-17. [Calling other services](curl_httpfs.md)
-18. [Data from Postgres](guide/postgres.md)
-19. [Recipes with other DuckDB extensions](guide/extension-composition.md)
+13. [Long requests as background jobs](guide/background-jobs.md)
+14. [Repeating a request safely](guide/idempotency.md)
+15. [Webhooks: receiving and sending](guide/webhooks.md)
+16. [Job queues](guide/queue.md)
+17. [Routes that also run on a schedule](guide/scheduled-routes.md)
+18. [Endpoints that run the SQL they are sent](guide/sql-over-http.md)
+19. [Routes as tools for AI assistants (MCP)](guide/mcp-tools.md)
+20. [Calling other services](curl_httpfs.md)
+21. [Data from Postgres](guide/postgres.md)
+22. [Recipes with other DuckDB extensions](guide/extension-composition.md)
 
 **Run it**
 
-20. [Install](guide/install.md)
-21. [Running a server](guide/running-a-server.md)
-22. [Docker](guide/docker.md)
-23. [HTTPS](guide/https.md)
-24. [Keeping your API after a restart](guide/after-a-restart.md)
-25. [Running the server fast](guide/performance.md)
-26. [Limits on time, size and memory](RESOURCE_LIMITS.md)
-27. [Compression](guide/compression.md)
-28. [Static files](guide/static-files.md)
-29. [Logging the SQL that runs](../QUERY_LOGGING.md)
+23. [Install](guide/install.md)
+24. [Running a server](guide/running-a-server.md)
+25. [Docker](guide/docker.md)
+26. [HTTPS](guide/https.md)
+27. [Keeping your API after a restart](guide/after-a-restart.md)
+28. [Running the server fast](guide/performance.md)
+29. [Limits on time, size and memory](RESOURCE_LIMITS.md)
+30. [Compression](guide/compression.md)
+31. [Static files](guide/static-files.md)
+32. [Logging the SQL that runs](../QUERY_LOGGING.md)
 
 ## Reference
 

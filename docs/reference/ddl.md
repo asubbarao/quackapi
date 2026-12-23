@@ -19,6 +19,8 @@ CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
   [TIMEOUT <n>|'30s'|'5m'|'1h']
   [GROUP <group> | IN GROUP <group>]
   [MCP TOOL '<description>']
+  [ASYNC [(queue = <name>, timeout = '1h', keep = '24h')]]
+  [IDEMPOTENT [(header = '<name>', required = true, keep = '24h', shared_keys = true)]]
   [BODY SCHEMA '<json-schema>']
   [BODY TYPE '<duckdb-json-structure>']
   [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', …)] [DEPRECATED]
@@ -43,6 +45,8 @@ DROP ROUTE <name>;
 | **TIMEOUT** / **WITH (timeout_sec)** | Per-request httplib socket read/write deadline in seconds (also `'30s'` / `'5m'` / `'1h'`, max 24h). Default omit/`0` = serve defaults (`quackapi_serve` `read_timeout_sec`/`write_timeout_sec`, usually 30). When set, the matched request extends `SocketStream` select timeouts and `SO_RCVTIMEO`/`SO_SNDTIMEO` on that connection through handler + response write. Synonyms: `TIMEOUT 180` or `WITH (timeout_sec := 180)`. |
 | **GROUP / IN GROUP** | Join group prefix + inherit auth/tags |
 | **MCP TOOL** | Offer the route to AI assistants at `POST /mcp`. The description is required. See [routes as tools](../guide/mcp-tools.md) |
+| **ASYNC** | Answer 202 with a job id at once and run the handler in the background. Status at `/jobs/<id>`, answer at `/jobs/<id>/result`. It can run more than once. See [background jobs](../guide/background-jobs.md) |
+| **IDEMPOTENT** | A repeated request with the same `Idempotency-Key` gets the first answer. `POST`, `PUT`, `PATCH`, `DELETE`; needs `REQUIRE` unless `shared_keys = true`. See [repeating a request safely](../guide/idempotency.md) |
 | **BODY SCHEMA** | Quoted JSON Schema string; the `json_schema` extension is loaded when the route is created (from [Query.Farm's repository](../guide/install.md#extensions-that-quackapi-can-use)); may appear before or after PARAM |
 | **BODY TYPE** | Quoted DuckDB `json_transform` structure; native typed body validation; may appear before or after PARAM |
 | **PARAM** | Zero or more. Any DuckDB type, also `DECIMAL(10,2)`, an `ENUM` by name, `VARCHAR[]` (repeated query or form values) and `STRUCT(…)` (JSON bodies). `PATTERN` is an RE2 regular expression. JSON body VARIANT values preserve their JSON value kinds; text-wire values remain strings. Native default literal types are retained. Numeric/length constraints require matching value kinds. |
@@ -105,6 +109,13 @@ CREATE [OR REPLACE] AUTH <name> AS JWT (
   JWKS '<https address>', ALGORITHM RS256 | ES256, ISSUER '<iss>', AUDIENCE '<aud>'
   [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>] [, REFRESH <seconds>]
   [, SCOPE '<scopes>'] [, TENANT_CLAIM '<claim>']
+);
+
+-- signed webhooks from another service
+CREATE [OR REPLACE] AUTH <name> AS HMAC (
+  STYLE standard | stripe | github | slack, SECRET '<secret>' [, PREVIOUS_SECRET '<secret>']
+  [, HEADER '<header-name>']   -- github only
+  [, TOLERANCE '5m']           -- 1 second to 1 hour, not github
 );
 
 DROP AUTH <name>;
@@ -312,6 +323,18 @@ Queue name: `[A-Za-z0-9_-]+`.
 
 Creates durable table **`quackapi_jobs`** on first use.
 
+### CREATE WEBHOOK
+
+```sql
+CREATE [OR REPLACE] WEBHOOK <name> [URL '<https address>'] SECRET 'whsec_<base64>'
+  [WITH (timeout='10s', queue=webhooks, allow_http=true, allow_private_addresses=true)];
+
+DROP WEBHOOK <name>;
+```
+
+The secret is 24 to 64 bytes in base64. Without `URL`, each message names its address. Send with
+`quackapi_send_webhook`. See [webhooks](../guide/webhooks.md#sending).
+
 **Example:**
 
 ```sql
@@ -427,8 +450,8 @@ execution paths that are intentionally separate.
 
 | Object | Survives process restart? |
 |--------|---------------------------|
-| Routes, auth, groups, queues (options), streams, policies, middleware, GraphQL | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
-| `quackapi_jobs` rows | **Yes** — normal table in your `.db` file |
+| Routes, auth, groups, queues (options), webhooks, streams, policies, middleware, GraphQL | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT, HMAC and webhook secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
+| `quackapi_jobs` rows, answers of `ASYNC` and `IDEMPOTENT` routes | **Yes** — normal tables in your `.db` file |
 | Table data | **Yes** |
 
 ### Raw request bytes

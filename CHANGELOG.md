@@ -51,6 +51,14 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   `quackapi_serve(8000, restore := true)` brings them back ([#94]). JWT secrets are left out unless you ask for them.
   See [Keep your API after a restart](docs/guide/after-a-restart.md).
 
+- `ASYNC` on a route answers 202 with a job id at once and runs the handler in the background. Status and result are at
+  `/jobs/<id>`, for the caller that asked. See [background jobs](docs/guide/background-jobs.md).
+- `IDEMPOTENT` on a route: a request repeated with the same `Idempotency-Key` gets the first answer and does not run
+  twice. See [repeating a request safely](docs/guide/idempotency.md).
+- `CREATE AUTH … AS HMAC` checks signed webhooks from Stripe, GitHub, Slack and Standard Webhooks senders.
+  `CREATE WEBHOOK` and `quackapi_send_webhook` send signed ones, try again when the receiver fails, and refuse
+  internal addresses. See [webhooks](docs/guide/webhooks.md).
+
 ### Changed
 
 - **A write that breaks a table's own rules no longer answers 500.** A duplicate or a missing referenced row is a 409;

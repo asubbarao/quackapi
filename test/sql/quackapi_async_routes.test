@@ -1,0 +1,173 @@
+# name: test/sql/quackapi_async_routes.test
+# description: ASYNC and IDEMPOTENT routes: grammar, answers without a running server, and the API document
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+CREATE TABLE orders (id INTEGER, item VARCHAR);
+
+# ---------------------------------------------------------------------------
+# What is refused
+# ---------------------------------------------------------------------------
+statement error
+CREATE ROUTE bad GET '/bad' ASYNC ASYNC AS SELECT 1;
+----
+ASYNC specified more than once
+
+statement error
+CREATE ROUTE bad GET '/bad' ASYNC (retries = 3) AS SELECT 1;
+----
+Unknown ASYNC option "retries"
+
+statement error
+CREATE ROUTE bad GET '/bad' ASYNC (timeout = '200h') AS SELECT 1;
+----
+timeout
+
+statement error
+CREATE ROUTE bad GET '/bad' ASYNC FORMAT csv WITH (stream := true) AS SELECT 1;
+----
+ASYNC keeps the answer, so it cannot be combined with stream := true
+
+statement error
+CREATE ROUTE bad POST '/bad' ASYNC AS $sql;
+----
+ASYNC cannot be used on a route that runs the request's SQL
+
+statement error
+CREATE ROUTE bad POST '/bad' ASYNC MCP TOOL 'A report' AS SELECT 1;
+----
+MCP TOOL cannot be combined with ASYNC
+
+statement error
+CREATE ROUTE bad POST '/bad' REQUIRE keys IDEMPOTENT (required = true) MCP TOOL 'Add' AS SELECT 1;
+----
+MCP TOOL cannot be combined with IDEMPOTENT (required = true)
+
+statement error
+CREATE ROUTE bad GET '/bad' REQUIRE keys IDEMPOTENT AS SELECT 1;
+----
+IDEMPOTENT is for POST, PUT, PATCH and DELETE
+
+statement error
+CREATE ROUTE bad POST '/bad' IDEMPOTENT AS SELECT 1;
+----
+IDEMPOTENT needs REQUIRE
+
+statement error
+CREATE ROUTE bad POST '/bad' REQUIRE keys IDEMPOTENT (once = true) AS SELECT 1;
+----
+Unknown IDEMPOTENT option "once"
+
+# ---------------------------------------------------------------------------
+# ASYNC: the request is checked and stored, and waits for a server
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE report POST '/report' ASYNC PARAM days INTEGER GE 1 AS SELECT $days AS days;
+
+query I
+SELECT status FROM quackapi_request('POST', '/report', '{"days": 0}');
+----
+422
+
+query I
+SELECT count(*) FROM quackapi_jobs;
+----
+0
+
+statement ok
+CREATE TABLE accepted AS SELECT status, decode(body)::JSON AS body FROM quackapi_request('POST', '/report', '{"days": 7}');
+
+query III
+SELECT status, body->>'status', regexp_full_match(body->>'status_url', '/jobs/job_[0-9a-f]{32}') FROM accepted;
+----
+202	queued	true
+
+statement ok
+SET VARIABLE address = (SELECT body->>'status_url' FROM accepted);
+
+query II
+SELECT status, decode(body)::JSON->>'status' FROM quackapi_request('GET', getvariable('address'));
+----
+200	queued
+
+query I
+SELECT status FROM quackapi_request('GET', getvariable('address') || '/result');
+----
+202
+
+# Neither another id nor another form of path is a job.
+query I
+SELECT status FROM quackapi_request('GET', '/jobs/job_00000000000000000000000000000000');
+----
+404
+
+query I
+SELECT status FROM quackapi_request('GET', getvariable('address') || '/');
+----
+404
+
+query II
+SELECT queue, status FROM quackapi_jobs;
+----
+async	pending
+
+# ---------------------------------------------------------------------------
+# IDEMPOTENT
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE add_order POST '/orders' STATUS 201 IDEMPOTENT (shared_keys = true)
+AS INSERT INTO orders VALUES ($id::INTEGER, $item) RETURNING id, item;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/orders', '{"id": 1, "item": "tea"}', headers := MAP {'Idempotency-Key': 'a'});
+----
+201	[{"id":1,"item":"tea"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/orders', '{"id": 1, "item": "tea"}', headers := MAP {'Idempotency-Key': 'a'});
+----
+201	[{"id":1,"item":"tea"}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/orders', '{"id": 2, "item": "tea"}', headers := MAP {'Idempotency-Key': 'a'});
+----
+422
+
+query I
+SELECT count(*) FROM orders;
+----
+1
+
+# The key itself is not kept.
+query I
+SELECT count(*) FROM quackapi_idempotency_keys WHERE length(key_hash) = 64;
+----
+1
+
+# ---------------------------------------------------------------------------
+# /openapi.json
+# ---------------------------------------------------------------------------
+statement ok
+CREATE VIEW api AS SELECT decode(body)::JSON->'paths' AS paths FROM quackapi_request('GET', '/openapi.json');
+
+query I
+SELECT json_keys(paths->'$."/report".post'->'responses') FROM api;
+----
+[202, 422]
+
+query II
+SELECT paths->'$."/orders".post'->'$.parameters[*].name', json_exists(paths->'$."/orders".post'->'responses', '$."409"') FROM api;
+----
+["Idempotency-Key"]	true
+
+query I
+SELECT list_filter(json_keys(paths), lambda p: p LIKE '/jobs%') FROM api;
+----
+['/jobs/{job_id}', '/jobs/{job_id}/result']
