@@ -461,6 +461,20 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		std::function<string(LogicalType, const QuackapiParamSpec *, bool)> ParamSchema;
 		ParamSchema = [&](LogicalType ptype, const QuackapiParamSpec *spec, bool text_wire) -> string {
 			ptype = QuackapiParamType(spec, ptype);
+			if (spec && QuackapiIsUpload(*spec)) {
+				string file = "{\"type\":\"string\",\"format\":\"binary\"}";
+				if (ptype.id() != LogicalTypeId::LIST) {
+					return file;
+				}
+				auto schema = "{\"type\":\"array\",\"items\":" + file;
+				if (spec->has_min_items) {
+					AppendOasProperty(schema, "minItems", std::to_string(spec->min_items));
+				}
+				if (spec->has_max_items) {
+					AppendOasProperty(schema, "maxItems", std::to_string(spec->max_items));
+				}
+				return schema + "}";
+			}
 			if (spec && ptype.id() == LogicalTypeId::LIST) {
 				// The constraints apply to each value of the list.
 				QuackapiParamSpec element = *spec;
@@ -562,6 +576,9 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 				return false;
 			}
 			auto spec = FindSpec(n);
+			if (spec && QuackapiIsUpload(*spec)) {
+				return true;
+			}
 			if (spec && (spec->source == QuackapiParamSource::HEADER || spec->source == QuackapiParamSource::COOKIE ||
 			             !spec->external_name.empty() || HasVariantBodyAlternative(spec))) {
 				return false;
@@ -759,8 +776,10 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		if (request_body_json.empty() && body_capable && !body_fields.empty()) {
 			// No declared body: describe the fields the handler reads. A form sends the same ones.
 			string properties, required;
+			bool uploads = false;
 			for (auto &field : body_fields) {
 				auto spec = FindSpec(field);
+				uploads = uploads || (spec && QuackapiIsUpload(*spec));
 				auto type = expected_types.find(field);
 				auto field_schema =
 				    ParamSchema(type == expected_types.end() ? LogicalType::VARCHAR : type->second, spec, false);
@@ -776,8 +795,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			string schema = "{\"type\":\"object\",\"properties\":{" + properties + "}" +
 			                (required.empty() ? string() : ",\"required\":[" + required + "]") + "}";
 			request_body_json = "\"requestBody\":{\"required\":" + string(required.empty() ? "false" : "true") +
-			                    ",\"content\":{\"application/json\":{\"schema\":" + schema +
-			                    "},\"application/x-www-form-urlencoded\":{\"schema\":" + schema + "}}},";
+			                    ",\"content\":{" +
+			                    (uploads ? "\"multipart/form-data\":{\"schema\":" + schema
+			                             : "\"application/json\":{\"schema\":" + schema +
+			                                   "},\"application/x-www-form-urlencoded\":{\"schema\":" + schema) +
+			                    "}}},";
 		} else if (request_body_json.empty() && body_capable && ListContains(named_params, "body")) {
 			request_body_json =
 			    "\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{}}}},";

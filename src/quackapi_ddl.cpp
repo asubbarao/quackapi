@@ -732,6 +732,22 @@ string RouteClauses::With() {
 }
 
 string RouteClauses::CheckBodyBlob() const {
+	for (auto &param : route.params) {
+		if (!QuackapiIsUpload(param)) {
+			continue;
+		}
+		if (!route.body_schema.empty() || !route.body_type.empty() || route.body_blob) {
+			return "PARAM " + param.name + " UPLOAD reads a multipart form, which BODY cannot describe";
+		}
+		if (route.method != "POST" && route.method != "PUT" && route.method != "PATCH") {
+			return "PARAM UPLOAD requires POST, PUT or PATCH";
+		}
+		if (param.source == QuackapiParamSource::HEADER || param.source == QuackapiParamSource::COOKIE ||
+		    (param.has_default && !param.default_is_null)) {
+			return "PARAM " + param.name +
+			       " UPLOAD takes only DEFAULT NULL, MIN_ITEMS, MAX_ITEMS and notes for the docs";
+		}
+	}
 	if (!route.body_blob) {
 		return string();
 	}

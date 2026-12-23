@@ -1295,6 +1295,12 @@ vector<string> RepeatedParamValues(const quackapi_httplib::Request &req, const s
 			}
 		}
 	}
+	if (loc_kind == "header") {
+		auto lines = req.headers.equal_range(name);
+		for (auto line = lines.first; line != lines.second; ++line) {
+			values.push_back(line->second);
+		}
+	}
 	return values;
 }
 
@@ -1334,6 +1340,54 @@ bool BindParamList(const QuackapiParamSpec *spec, const vector<string> &values, 
 	}
 	out = Value::LIST(child, std::move(children));
 	return issues.size() == issues_before;
+}
+
+Value UploadValue(const LogicalType &type, const quackapi_httplib::FormData &file) {
+	return Value::STRUCT(type,
+	                     {Value(file.filename), Value(file.content_type),
+	                      Value::BIGINT(NumericCast<int64_t>(file.content.size())), Value::BLOB_RAW(file.content)});
+}
+
+//! Binds a PARAM of type UPLOAD or UPLOAD[] to the files sent under its name.
+bool BindUpload(const quackapi_httplib::Request &req, const QuackapiParamSpec &spec, Value &out,
+                QuackapiValidationIssue &issue) {
+	auto &wire_name = spec.external_name.empty() ? spec.name : spec.external_name;
+	const bool many = spec.type.id() == LogicalTypeId::LIST;
+	const auto type = many ? ListType::GetChildType(spec.type) : spec.type;
+	vector<Value> files;
+	for (auto &entry : req.form.files) {
+		if (!StringUtil::CIEquals(entry.first, wire_name)) {
+			continue;
+		}
+		if (!Value::StringIsValid(entry.second.filename) || !Value::StringIsValid(entry.second.content_type)) {
+			issue = {ValidationLocJson("body", spec.name), "Input should be valid UTF-8 text", "type_error"};
+			return false;
+		}
+		files.push_back(UploadValue(type, entry.second));
+	}
+	if (files.empty()) {
+		if (req.form.has_field(wire_name)) {
+			issue = {ValidationLocJson("body", spec.name), "Input should be an uploaded file", "value_error"};
+			return false;
+		}
+		if (spec.has_default) {
+			out = Value(spec.type);
+			return true;
+		}
+		issue = {ValidationLocJson("body", spec.name), "Field required", "missing"};
+		return false;
+	}
+	if (!many) {
+		// The last one, as for any field that is there once.
+		out = std::move(files.back());
+		return true;
+	}
+	issue.loc_json = ValidationLocJson("body", spec.name);
+	if (!CheckItemCount(spec, files.size(), issue.message, issue.type)) {
+		return false;
+	}
+	out = Value::LIST(type, std::move(files));
+	return true;
 }
 
 //! Mark quoted text and comments before looking for $params. The DuckDB lexer
@@ -3467,6 +3521,34 @@ void ParseQueryStringIntoParams(const string &query, quackapi_httplib::Params &p
 	}
 }
 
+//! Splits a multipart body into its parts, which the server does while it reads one from a socket.
+static void ParseInProcessForm(quackapi_httplib::Request &req) {
+	string boundary;
+	if (!req.is_multipart_form_data() ||
+	    !quackapi_httplib::detail::parse_multipart_boundary(req.get_header_value("Content-Type"), boundary)) {
+		return;
+	}
+	quackapi_httplib::detail::FormDataParser parser;
+	parser.set_boundary(std::move(boundary));
+	string *content = nullptr;
+	parser.parse(
+	    req.body.data(), req.body.size(),
+	    [&](const quackapi_httplib::FormData &part) {
+		    if (part.filename.empty()) {
+			    content =
+			        &req.form.fields.emplace(part.name, quackapi_httplib::FormField {part.name, "", part.headers})
+			             ->second.content;
+		    } else {
+			    content = &req.form.files.emplace(part.name, part)->second.content;
+		    }
+		    return true;
+	    },
+	    [&](const char *data, size_t size) {
+		    content->append(data, size);
+		    return true;
+	    });
+}
+
 void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const string &path_in, const string &body,
                               int &status_out, string &body_out, string &content_type_out,
                               const unordered_map<string, string> *req_headers,
@@ -3518,6 +3600,7 @@ void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const 
 	}
 
 	quackapi_httplib::Response res;
+	ParseInProcessForm(req);
 	// The caller's own SQL is as trusted as a proxy.
 	req.from_trusted_proxy = true;
 	if (!QuackapiRefuseAtEdge(opts.edge, opts.health_routes, req, res)) {
@@ -6112,6 +6195,17 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				expected = LogicalType::VARCHAR;
 			}
 
+			if (spec && QuackapiIsUpload(*spec)) {
+				Value files;
+				QuackapiValidationIssue issue;
+				if (BindUpload(req, *spec, files, issue)) {
+					named_values[Identifier(param_name)] = BoundParameterData(std::move(files));
+				} else {
+					validation_issues.push_back(std::move(issue));
+				}
+				continue;
+			}
+
 			auto it = provided.find(param_name);
 			// A declared header or cookie cannot be satisfied by another source.
 			if (spec && (spec->source == QuackapiParamSource::HEADER || spec->source == QuackapiParamSource::COOKIE)) {
@@ -6189,8 +6283,38 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				raw = it->second.second;
 			}
 
+			if (loc_kind == "body" && has_validated_typed_body && !body_type_has_variant &&
+			    !StringUtil::CIEquals(param_name, "body") &&
+			    validated_typed_body.type().id() == LogicalTypeId::STRUCT) {
+				// BODY TYPE has read this field already, with the type it declares.
+				optional_idx position;
+				auto &fields = StructType::GetChildTypes(validated_typed_body.type());
+				for (idx_t i = 0; i < fields.size(); i++) {
+					if (StringUtil::CIEquals(fields[i].first.GetIdentifierName(), param_name)) {
+						position = i;
+					}
+				}
+				if (position.IsValid()) {
+					if (!spec) {
+						named_values[Identifier(param_name)] =
+						    BoundParameterData(StructValue::GetChildren(validated_typed_body)[position.GetIndex()]);
+						bound_raw[param_name] = {loc_kind, std::move(raw)};
+						continue;
+					}
+					if (spec->type_name.empty()) {
+						expected = fields[position.GetIndex()].second;
+					}
+				}
+			}
+
+			if (expected.id() == LogicalTypeId::BLOB && loc_kind == "body" && req.form.has_file(param_name)) {
+				// A file's bytes are what they are; the text form of a BLOB has escapes.
+				named_values[Identifier(param_name)] = BoundParameterData(Value::BLOB_RAW(raw));
+				continue;
+			}
+
 			if (expected.id() == LogicalTypeId::LIST && !from_default) {
-				auto &wire_name = spec && !spec->external_name.empty() ? spec->external_name : param_name;
+				const auto wire_name = spec ? ParamWireName(*spec) : param_name;
 				auto values = RepeatedParamValues(req, wire_name, loc_kind, IsFormUrlEncodedMediaType(*route.media),
 				                                  IsMultipartMediaType(*route.media) || req.is_multipart_form_data());
 				// One value may also spell out the whole list: ?ids=[1,2].

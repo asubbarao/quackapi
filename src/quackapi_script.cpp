@@ -165,6 +165,22 @@ vector<QuackapiParamSpec> QuackapiDeclaredParams(Connection &con, const Quackapi
 		body.type_name = route.body_blob ? "BLOB" : QuackapiBodySqlType(con, route.body_type);
 		params.push_back(std::move(body));
 		con.context->RunFunctionInTransaction([&]() { QuackapiResolveParams(*con.context, params); });
+		// The fields of an object are parameters too, with the types that BODY TYPE gives them.
+		const auto body_type = params.back().type;
+		if (body_type.id() == LogicalTypeId::STRUCT) {
+			for (auto &child : StructType::GetChildTypes(body_type)) {
+				QuackapiParamSpec field;
+				field.name = child.first.GetIdentifierName();
+				field.type_name = child.second.ToString();
+				field.type = child.second;
+				auto declared = [&](const QuackapiParamSpec &param) {
+					return StringUtil::CIEquals(param.name, field.name) && !param.type_name.empty();
+				};
+				if (std::none_of(params.begin(), params.end(), declared)) {
+					params.push_back(std::move(field));
+				}
+			}
+		}
 	}
 	return params;
 }

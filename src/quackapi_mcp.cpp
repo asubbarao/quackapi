@@ -8,6 +8,7 @@
 //===--------------------------------------------------------------------===//
 #include "quackapi_mcp.hpp"
 #include "quackapi_edge.hpp"
+#include "quackapi_param.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
@@ -552,6 +553,11 @@ string QuackapiMcpToolError(const QuackapiRoute &route) {
 	}
 	if (route.method == "HEAD") {
 		return "a HEAD route has no answer to return";
+	}
+	for (auto &param : route.params) {
+		if (QuackapiIsUpload(param)) {
+			return "PARAM UPLOAD takes a file, and tool arguments are JSON";
+		}
 	}
 	if (route.body_blob) {
 		return "BODY BLOB takes raw bytes, and tool arguments are JSON";

@@ -12832,11 +12832,8 @@ inline bool Server::read_content(Stream &strm, Request &req, Response &res) {
     const auto &content_type = req.get_header_value("Content-Type");
     if (detail::extract_media_type(content_type) ==
         "application/x-www-form-urlencoded") {
-      if (req.body.size() > CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH) {
-        res.status = StatusCode::PayloadTooLarge_413; // NOTE: should be 414?
-        output_error_log(Error::ExceedMaxPayloadSize, &req);
-        return false;
-      }
+      // quackapi: no limit of its own. req.payload_max_length holds for every
+      // body, and a form with a long text in it is an ordinary form.
       detail::parse_query_text(req.body, req.params);
     }
     return true;

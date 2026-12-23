@@ -111,11 +111,25 @@ string QuackapiTakeParamType(string &rest) {
 	return type_name;
 }
 
+static LogicalType UploadType() {
+	return LogicalType::STRUCT({{"filename", LogicalType::VARCHAR},
+	                            {"content_type", LogicalType::VARCHAR},
+	                            {"size", LogicalType::BIGINT},
+	                            {"content", LogicalType::BLOB}});
+}
+
+bool QuackapiIsUpload(const QuackapiParamSpec &spec) {
+	auto name = StringUtil::Replace(spec.type_name, " ", "");
+	return StringUtil::CIEquals(name, "UPLOAD") || StringUtil::CIEquals(name, "UPLOAD[]");
+}
+
 void QuackapiResolveParams(ClientContext &context, vector<QuackapiParamSpec> &params) {
 	for (auto &param : params) {
 		// A bare DECIMAL would round to DECIMAL(18,3). Leave its width to the handler's SQL.
-		if (!param.type_name.empty() && !StringUtil::CIEquals(param.type_name, "DECIMAL") &&
-		    !StringUtil::CIEquals(param.type_name, "NUMERIC")) {
+		if (QuackapiIsUpload(param)) {
+			param.type = StringUtil::EndsWith(param.type_name, "]") ? LogicalType::LIST(UploadType()) : UploadType();
+		} else if (!param.type_name.empty() && !StringUtil::CIEquals(param.type_name, "DECIMAL") &&
+		           !StringUtil::CIEquals(param.type_name, "NUMERIC")) {
 			try {
 				param.type = TransformStringToLogicalType(param.type_name, context);
 			} catch (std::exception &ex) {
