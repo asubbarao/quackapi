@@ -24,6 +24,7 @@
 #include "duckdb/storage/object_cache.hpp"
 #include "yyjson.hpp"
 
+#include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_state.hpp"
@@ -66,11 +67,39 @@ void Fields(V &v, SavedFormat &format) {
 
 template <class V>
 void Fields(V &v, QuackapiAuth &auth) {
-	auto &[name, kind, header, secret] = auth;
+	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, leeway_seconds,
+	       refresh_seconds] = auth;
 	v.Field("name", name);
 	v.Field("kind", kind);
 	v.Field("header", header);
 	v.Secret("secret", secret);
+	v.Field("jwks_url", jwks_url);
+	v.Field("issuer", issuer);
+	v.Field("audience", audience);
+	v.Field("audience_claim", audience_claim);
+	v.Field("cookie", cookie);
+	v.Field("leeway_seconds", leeway_seconds);
+	v.Field("refresh_seconds", refresh_seconds);
+}
+
+template <class V>
+void Fields(V &v, QuackapiLoginOptions &login) {
+	auto &[name, path, issuer, client_id, client_secret, secret_missing, callback, callback_path, session, scope,
+	       claims, return_to, algorithm, expires_seconds] = login;
+	v.Field("name", name);
+	v.Field("path", path);
+	v.Field("issuer", issuer);
+	v.Field("client_id", client_id);
+	v.Secret("client_secret", client_secret);
+	v.Field("secret_missing", secret_missing);
+	v.Field("callback", callback);
+	v.Field("callback_path", callback_path);
+	v.Field("session", session);
+	v.Field("scope", scope);
+	v.Field("claims", claims);
+	v.Field("return_to", return_to);
+	v.Field("algorithm", algorithm);
+	v.Field("expires_seconds", expires_seconds);
 }
 
 template <class V>
@@ -193,13 +222,15 @@ void Fields(V &v, QuackapiRoute &route) {
 
 template <class V>
 void Fields(V &v, QuackapiStream &stream) {
-	auto &[name, method, pattern, handler_sql, interval_ms, transport] = stream;
+	auto &[name, method, pattern, handler_sql, interval_ms, transport, require_auth, group_name] = stream;
 	v.Field("name", name);
 	v.Field("method", method);
 	v.Field("pattern", pattern);
 	v.Field("handler_sql", handler_sql);
 	v.Field("interval_ms", interval_ms);
 	v.Field("transport", transport);
+	v.Field("require_auth", require_auth);
+	v.Field("group_name", group_name);
 }
 
 template <class V>
@@ -266,7 +297,7 @@ string DisplayName(const QuackapiMaskingBinding &binding) {
 
 //! Saved names of each enum's values, in value order.
 const vector<string> &EnumNames(QuackapiAuthKind) {
-	static const vector<string> names {"API_KEY", "JWT_HS256"};
+	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256"};
 	return names;
 }
 const vector<string> &EnumNames(QuackapiParamSource) {
@@ -560,6 +591,7 @@ struct Definitions {
 	vector<QuackapiQueue> queues;
 	vector<string> graphql_tables;
 	vector<QuackapiGraphqlRoute> graphql_routes;
+	vector<QuackapiLoginOptions> logins;
 	vector<QuackapiStream> streams;
 	vector<QuackapiRoute> routes;
 };
@@ -569,7 +601,7 @@ struct Definitions {
 template <class F>
 void ForEachKind(Definitions &definitions, F f) {
 	auto &[auths, api_keys, row_access_policies, row_access_bindings, masking_policies, masking_bindings, middlewares,
-	       groups, queues, graphql_tables, graphql_routes, streams, routes] = definitions;
+	       groups, queues, graphql_tables, graphql_routes, logins, streams, routes] = definitions;
 	f("auth", auths);
 	f("api key", api_keys);
 	f("row access policy", row_access_policies);
@@ -581,6 +613,7 @@ void ForEachKind(Definitions &definitions, F f) {
 	f("queue", queues);
 	f("graphql table", graphql_tables);
 	f("graphql route", graphql_routes);
+	f("login", logins);
 	f("stream", streams);
 	f("route", routes);
 }
@@ -609,6 +642,7 @@ Definitions SnapshotDefinitions(DatabaseInstance &db) {
 	result.queues = state.SnapshotQueues();
 	result.graphql_tables = state.SnapshotGraphqlTables();
 	result.graphql_routes = state.SnapshotGraphqlRoutes();
+	result.logins = QuackapiSnapshotLogins(db);
 	result.streams = state.SnapshotStreams();
 	for (auto &route : state.SnapshotRoutes()) {
 		// quackapi_serve registers /health and /healthz itself.
@@ -652,6 +686,9 @@ void Register(DatabaseInstance &db, const string &graphql_table) {
 void Register(DatabaseInstance &db, const QuackapiGraphqlRoute &route) {
 	QuackapiState::Get(db).AddGraphqlRoute(route, false);
 }
+void Register(DatabaseInstance &db, const QuackapiLoginOptions &login) {
+	QuackapiRestoreLogin(db, login);
+}
 void Register(DatabaseInstance &db, const QuackapiStream &stream) {
 	QuackapiState::Get(db).AddStream(stream, false);
 }
@@ -681,6 +718,9 @@ void Unregister(DatabaseInstance &db) {
 	}
 	for (auto &stream : registered.streams) {
 		state.DropStream(stream.name);
+	}
+	for (auto &login : registered.logins) {
+		QuackapiForgetLogin(db, login.name);
 	}
 	for (auto &route : registered.graphql_routes) {
 		state.DropGraphqlRoute(route.name);
@@ -729,6 +769,9 @@ vector<SavedRow> EncodeRows(Definitions &definitions, bool include_secrets, cons
 	format.include_secrets = include_secrets;
 	format.database = database;
 	auto mode = include_secrets ? SecretMode::INCLUDE : SecretMode::LEAVE_OUT;
+	for (auto &login : definitions.logins) {
+		login.secret_missing = login.secret_missing || (!include_secrets && !login.client_secret.empty());
+	}
 	vector<SavedRow> rows;
 	rows.push_back({FORMAT_KIND, "", DefinitionWriter::Write(format, mode)});
 	ForEachKind(definitions, [&](const char *kind, auto &list) {
@@ -978,8 +1021,15 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route
 	}
 	return problem.empty() ? HandlerProblem(con, route.handler_sql) : problem;
 }
-string Problem(DatabaseInstance &, Connection &con, const QuackapiStream &stream) {
-	return HandlerProblem(con, stream.handler_sql);
+string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &login) {
+	if (!login.secret_missing) {
+		return string();
+	}
+	return "its client secret is not saved, so every sign-in is refused until CREATE OR REPLACE LOGIN sets it again";
+}
+string Problem(DatabaseInstance &db, Connection &con, const QuackapiStream &stream) {
+	auto problem = AuthProblem(db, stream.require_auth);
+	return problem.empty() ? HandlerProblem(con, stream.handler_sql) : problem;
 }
 string Problem(DatabaseInstance &, Connection &con, const QuackapiMiddleware &middleware) {
 	return HandlerProblem(con, middleware.handler_sql);
@@ -1096,6 +1146,11 @@ vector<vector<Value>> Save(ClientContext &context, const FunctionData &data) {
 	for (auto &auth : definitions.auths) {
 		if (!include_secrets && !auth.secret.empty()) {
 			left_out += (left_out.empty() ? "" : ", ") + auth.name;
+		}
+	}
+	for (auto &login : definitions.logins) {
+		if (login.secret_missing) {
+			left_out += (left_out.empty() ? "" : ", ") + login.name;
 		}
 	}
 	if (!left_out.empty()) {

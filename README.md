@@ -99,8 +99,8 @@ see [running the server fast](docs/guide/performance.md).
   writing, not a busy checkout.
 - **Logic that isn't SQL.** An endpoint is a query. If yours needs Python libraries or long procedural code, use
   FastAPI. [Which FastAPI features exist here](docs/fastapi-parity.md) lists what carries over.
-- **Sign-in through Google, Okta or similar.** API keys and JWTs signed with a shared secret (HS256) work. OpenID
-  Connect, RS256 and browser sessions do not. A JWT's issuer and audience are not checked.
+- **Sign-in with SAML.** [Sign-in through Google, Okta, Auth0, Cognito](docs/guide/auth.md) and other OpenID Connect
+  providers works; SAML does not.
 - **A finished, stable product.** quackapi is experimental. The [changelog](CHANGELOG.md) lists what changed.
 
 Endpoints live in memory unless you save them. `FROM quackapi_save()` keeps them in the database file, next to your
@@ -112,7 +112,7 @@ tables, and `quackapi_serve(8000, restore := true)` brings them back. See
 - The server listens on `127.0.0.1`, so only your own machine can reach it. `host := '0.0.0.0'` opens it to the
   network. Anything an endpoint's SQL can read, its callers can read, so put `REQUIRE` on every endpoint first.
 - quackapi does not serve HTTPS itself. Put Caddy or nginx in front: [HTTPS](docs/guide/https.md) has both setups.
-- WebSocket and event streams do not support `REQUIRE` or middleware.
+- WebSocket and event streams are public until you give them `REQUIRE` too.
 
 ## Documentation
 

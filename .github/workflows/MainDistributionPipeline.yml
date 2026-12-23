@@ -179,6 +179,12 @@ jobs:
           uv run --with-requirements test/side_by_side/requirements.txt python test/side_by_side/compare.py
           build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify identity provider tokens and stream auth
+        run: uv run --with cryptography python test/python/test_identity_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension --https
+
+      - name: Verify browser login with an identity provider
+        run: uv run --with cryptography python test/python/test_browser_login.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify disconnect cancellation
         run: |
           c++ -std=c++17 -pthread -Wall -Wextra -Werror -isystem duckdb/src/include test/cpp/quackapi_disconnect_test.cpp -Lbuild/release/src -lduckdb -Wl,-rpath,"$PWD/build/release/src" -o /tmp/quackapi-disconnect-test

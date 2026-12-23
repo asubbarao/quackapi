@@ -256,7 +256,9 @@ SELECT name, method, pattern FROM quackapi_routes();
 
 | | |
 |--|--|
-| **Returns** | `name`, `kind`, `header` — **never** secrets or key hashes |
+| **Returns** | `name`, `kind`, `header`, `cookie`, `issuer`, `audience`, `jwks`, `keys_loaded`, `keys_error` — **never** secrets or key hashes |
+
+`keys_loaded` and `keys_error` describe the last fetch from a `JWKS` address; 0 and NULL mean no token has needed it yet.
 
 ```sql
 SELECT name, kind, header FROM quackapi_auths();
@@ -293,7 +295,7 @@ SELECT name, depth, in_flight, dead FROM quackapi_queues();
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `transport`, `interval_ms`, `handler` |
+| **Returns** | `name`, `method`, `pattern`, `transport`, `interval_ms`, `handler`, `require_auth`, `group_name` |
 
 ```sql
 SELECT name, pattern, transport, interval_ms FROM quackapi_streams();
@@ -382,12 +384,41 @@ Errors if scheme missing or not `API_KEY`.
 |--|--|
 | **Kind** | Scalar → struct |
 | **Args** | `scheme VARCHAR`, `auth_string VARCHAR` |
-| **Returns** | struct with at least `ok BOOLEAN`, `status INTEGER`, `claims_json VARCHAR` |
+| **Returns** | struct with at least `ok BOOLEAN`, `status INTEGER`, `claims_json VARCHAR`, and `reason VARCHAR`: why a token was refused, which HTTP clients are not told |
 
 ```sql
 SELECT (quackapi_verify_auth('site', 'k-secret')).ok;     -- true
 SELECT (quackapi_verify_auth('site', 'wrong')).status;    -- 401
 ```
+
+---
+
+### `quackapi_logins()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `name`, `path`, `issuer`, `client_id`, `callback`, `session`, `last_error` — **never** the client secret |
+
+`last_error` is why the latest failed login failed.
+
+---
+
+### `quackapi_sign_token(scheme, claims, expires_in_seconds)`
+
+| | |
+|--|--|
+| **Kind** | Scalar |
+| **Args** | `scheme VARCHAR` (a `JWT` scheme with a `SECRET`), `claims` (a JSON object), `expires_in_seconds BIGINT` |
+| **Returns** | `VARCHAR`, a signed HS256 token; NULL when an argument is NULL |
+
+Adds `iat`, `exp`, and the scheme's `ISSUER` and `AUDIENCE`; naming one of those in `claims` is an error.
+
+```sql
+SELECT quackapi_sign_token('session', {'sub': 'alice'}::JSON, 3600);
+```
+
+See [Your own sessions](../guide/auth.md#your-own-sessions).
 
 ---
 

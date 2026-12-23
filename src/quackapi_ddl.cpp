@@ -118,30 +118,6 @@ bool ValidateRouteSchedule(const string &schedule, string &error) {
 	return true;
 }
 
-//! Join group.prefix + route path once at CREATE time (flat registry at runtime).
-//! prefix='/api/v1' + '/items' or 'items' → '/api/v1/items'. Rejects double-prefix.
-string JoinGroupPrefix(const string &prefix, const string &path) {
-	if (prefix.empty() || prefix[0] != '/') {
-		throw InvalidInputException("Group prefix must start with '/'");
-	}
-	string p = prefix;
-	while (p.size() > 1 && p.back() == '/') {
-		p.pop_back();
-	}
-	string r = path;
-	if (r.empty()) {
-		return p.empty() ? string("/") : p;
-	}
-	if (r[0] != '/') {
-		r = "/" + r;
-	}
-	if (r == p || StringUtil::StartsWith(r, p + "/")) {
-		throw InvalidInputException(
-		    "Route path \"%s\" already starts with group prefix \"%s\" — omit the prefix or drop GROUP", path, prefix);
-	}
-	return p + r;
-}
-
 } // namespace
 
 void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route) {
@@ -149,7 +125,7 @@ void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route) {
 	if (!state.GetGroup(route.group_name, group)) {
 		throw InvalidInputException("Group \"%s\" does not exist", route.group_name);
 	}
-	route.pattern = JoinGroupPrefix(group.prefix, route.pattern);
+	route.pattern = QuackapiJoinGroupPrefix(group.prefix, route.pattern);
 	if (route.require_auth.empty()) {
 		route.require_auth = group.require_auth;
 	}

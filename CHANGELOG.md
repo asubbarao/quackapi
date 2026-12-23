@@ -33,6 +33,11 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `max_streams` (1,000) limits open event streams, WebSockets and streamed answers ([#99]).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
   process ([#76]).
+- Tokens from Auth0, Okta, Google, Amazon Cognito and similar: `CREATE AUTH … AS JWT` takes a `JWKS` address, RS256 or
+  ES256, and checks the issuer and audience ([#96]). See [sign-in](docs/guide/auth.md).
+- `CREATE LOGIN` signs browsers in through those providers and starts a session in a cookie ([#96]).
+- `quackapi_sign_token` signs a token with a scheme's secret, and `COOKIE` reads one from a cookie ([#96]).
+- `REQUIRE`, groups and middleware on event streams and WebSockets ([#96]).
 - `trusted_proxies := '127.0.0.1'` on `quackapi_serve` gives rate limits and logs each visitor's address when a proxy is
   in front. The new [HTTPS guide](docs/guide/https.md) has tested Caddy and nginx setups ([#97]).
 - `quackapi_save()` keeps routes, auth schemes, groups, streams and the rest in the database file, and
@@ -51,6 +56,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   ([#99]).
 - **List routes made by `CREATE API FOR TABLE` answer 422 to a query parameter they do not know.** They used to
   ignore it ([#98]).
+- **`$claims_…` in a stream comes only from the checked credential.** It used to be filled from the query string
+  ([#96]).
 - **Starting a second server on a port in use is now an error.** Before, both started and shared the requests. To
   run several processes on one port, pass `reuse_port := true` to each ([#78]).
 - **Writes that collide on one row are tried again** when that is safe, and answer 409 when it is not. They used to
@@ -154,6 +161,7 @@ DuckDB 1.5.4.
 [#81]: https://github.com/asubbarao/quackapi/pull/81
 [#86]: https://github.com/asubbarao/quackapi/pull/86
 [#87]: https://github.com/asubbarao/quackapi/pull/87
+[#96]: https://github.com/asubbarao/quackapi/pull/96
 [#101]: https://github.com/asubbarao/quackapi/pull/101
 [#104]: https://github.com/asubbarao/quackapi/pull/104
 [#97]: https://github.com/asubbarao/quackapi/pull/97
