@@ -2875,6 +2875,25 @@ void QuackapiHttpServer::SetRequestPayloadLimit(quackapi_httplib::Request &req) 
 	req.payload_max_length = static_cast<size_t>(effective);
 }
 
+//! Exact addresses only: they are compared with the text of the peer's address, so a range or name would never match.
+std::vector<std::string> ParseQuackapiTrustedProxies(const Value &value) {
+	std::vector<std::string> proxies;
+	for (auto &part : StringUtil::Split(value.IsNull() ? "" : value.GetValue<string>(), ',')) {
+		StringUtil::Trim(part);
+		proxies.push_back(part);
+	}
+	for (auto &proxy : proxies) {
+		if (!quackapi_httplib::detail::is_ip_address(proxy)) {
+			proxies.clear();
+			break;
+		}
+	}
+	if (proxies.empty()) {
+		throw InvalidInputException("quackapi_serve: trusted_proxies must be a comma-separated list of IP addresses");
+	}
+	return proxies;
+}
+
 QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_p, int port_p,
                                        const QuackapiServeOptions &opts, bool bind_and_listen)
     : db_ptr(db.shared_from_this()), host(host_p), port(port_p), cors_origins(opts.cors_origins), options(opts),
@@ -2981,6 +3000,7 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	server->set_write_timeout(opts.write_timeout_sec > 0 ? static_cast<time_t>(opts.write_timeout_sec)
 	                                                     : QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
 	server->set_tcp_nodelay(true);
+	server->set_trusted_proxies(opts.trusted_proxies);
 	// Hard-cap all request bodies. Header-phase setup may lower this further for
 	// a matched route, but can never raise it past the operator's serve ceiling.
 	server->set_payload_max_length(static_cast<size_t>(options.max_request_bytes));
@@ -4232,9 +4252,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		if (req.path == "/openapi.json") {
 			route_name = "openapi";
 			route_path = "/openapi.json";
-			string server_url = StringUtil::Format("http://%s:%d", host, port);
 			try {
-				auto doc = BuildOpenApiDocument(*db, server_url);
+				// Relative to the page's own address, which behind a proxy is not this server's.
+				auto doc = BuildOpenApiDocument(*db, "/");
 				SetJson(res, 200, doc);
 			} catch (std::exception &ex) {
 				SetInternalError(res, ex.what());

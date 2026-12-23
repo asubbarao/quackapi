@@ -129,6 +129,8 @@ struct QuackapiServeOptions {
 	int32_t max_pending_requests = 256;
 	//! Let other processes serve the same port (SO_REUSEPORT). Default false: a taken port is an error.
 	bool reuse_port = false;
+	//! Addresses whose X-Forwarded-For header names the client (trusted_proxies). Empty: believe no one.
+	std::vector<std::string> trusted_proxies;
 
 	// --- Batteries: DuckDB SETs applied at serve (overridable) ---
 	//! Empty = leave DuckDB memory_limit alone. Else SET memory_limit to it.
@@ -267,6 +269,8 @@ private:
 //! Parse log_level named param / setting. Accepts silent|error|warn|info|debug
 //! (case-insensitive). Unknown → INFO.
 QuackapiLogLevel ParseQuackapiLogLevel(const string &raw);
+//! The trusted_proxies option as addresses; throws when one is not an IP address.
+std::vector<std::string> ParseQuackapiTrustedProxies(const Value &value);
 
 //! REST sidecar that dispatches requests to routes in QuackapiState.
 //!
