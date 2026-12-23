@@ -150,7 +150,9 @@ public:
 
 	QuackapiJobRunner(DatabaseInstance &db, idx_t async_threads, run_handler_t run_handler);
 	~QuackapiJobRunner();
-	//! Interrupts running jobs, which go back to their queue, and joins the threads.
+	//! Interrupts running jobs, which go back to their queue, and does not wait.
+	void RequestStop();
+	//! The same, and joins the threads.
 	void Stop();
 
 private:

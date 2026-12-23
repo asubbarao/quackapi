@@ -7405,6 +7405,10 @@ void QuackapiHttpServer::StopAccepting() {
 	if (is_running.exchange(false) && server) {
 		server->stop();
 	}
+	// At once, not when Close() joins them: the process may exit right after quackapi_stop().
+	if (job_runner) {
+		job_runner->RequestStop();
+	}
 }
 
 void QuackapiHttpServer::Close() {

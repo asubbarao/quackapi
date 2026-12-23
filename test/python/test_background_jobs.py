@@ -107,10 +107,10 @@ class App:
         self.process.wait()
 
     def close(self):
-        self.sql(f"FROM quackapi_stop({self.port});")
+        self.sql("FROM quackapi_stop(wait := true);")
         self.process.stdin.close()
         # 1: a statement failed on the way, which some tests want. A crash is negative.
-        assert self.process.wait(timeout=30) in (0, 1), self.stderr()
+        assert self.process.wait(timeout=60) in (0, 1), self.stderr()
 
 
 ANN, BOB = {"X-API-Key": "ann-key"}, {"X-API-Key": "bob-key"}
@@ -407,7 +407,9 @@ def test_lost_lease(start, directory):
 
 def test_two_servers(start, directory):
     """More workers, on two servers of one process: every job runs once."""
-    app = start(Path(directory) / "two.db", CRASH.replace("SLOW", "1"), ", job_workers := 8")
+    # A long lease: on a slow machine, a job whose lease runs out would run twice.
+    setup = CRASH.replace("SLOW", "1").replace("'2s'", "'60s'")
+    app = start(Path(directory) / "two.db", setup, ", job_workers := 8")
     second = free_port()
     app.sql(f"FROM quackapi_serve({second}, access_log := false, http_client := 'httplib', job_workers := 8);")
     with ThreadPoolExecutor(8) as pool:

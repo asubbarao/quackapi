@@ -50,7 +50,7 @@ to compare, so **anyone who has the id can read the job**. The id has 128 random
 |---|---|
 | The handler finishes | Its answer is stored and the job marked done in one transaction |
 | The process crashes or is killed | A database file keeps the job. It runs again when a server is up, once the lease of 30 seconds has run out |
-| The server is stopped | Running handlers are interrupted and their jobs go back to the queue. If the process ends before that is written, the lease runs out instead |
+| The server is stopped | Running handlers are interrupted and their jobs go back to the queue. If the process ends before that is written, the lease runs out instead. `quackapi_stop(wait := true)` waits for it |
 | The handler writes, and the process dies before the job is marked done | **It runs again, and writes again.** The handler's writes are not in the transaction that marks the job done |
 | The handler fails with a 5xx or a write conflict (409) | It runs again after 2, then 4 seconds. After 3 attempts the job is `failed` |
 | The handler fails with another 4xx, or calls `quackapi_error` with one | The job is `failed` at once |
@@ -90,6 +90,12 @@ that; 64 is the most. With 0 the server accepts jobs and leaves them to others i
 
 One process at a time can open a database file, so every worker runs in that process, next to the requests. To spread
 work over several machines, use a broker such as Redis or NATS.
+
+## Stopping
+
+End a server with `FROM quackapi_stop(wait := true)` before the process exits, or serve with `block := true`, which
+does it on Ctrl-C and SIGTERM. A process that exits in the middle of a job can crash on its way out. No data is lost,
+and the job runs again, but the exit code says that something went wrong.
 
 ## Good to know
 

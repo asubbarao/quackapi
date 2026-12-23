@@ -335,7 +335,7 @@ QuackapiJobRunner::~QuackapiJobRunner() {
 	Stop();
 }
 
-void QuackapiJobRunner::Stop() {
+void QuackapiJobRunner::RequestStop() {
 	stopping = true;
 	signal->Notify();
 	{
@@ -345,6 +345,10 @@ void QuackapiJobRunner::Stop() {
 		}
 	}
 	leases_changed.notify_all();
+}
+
+void QuackapiJobRunner::Stop() {
+	RequestStop();
 	for (auto &thread : threads) {
 		if (thread.joinable()) {
 			thread.join();
@@ -375,7 +379,8 @@ void QuackapiJobRunner::Work(const std::function<bool(const shared_ptr<DatabaseI
 		}
 		if (!worked) {
 			std::unique_lock<std::mutex> guard(signal->mutex);
-			signal->changed.wait_for(guard, POLL_INTERVAL, [&]() { return stopping || signal->count != seen; });
+			// KeepLeases() looks for jobs that nobody announced, such as a retry that is due.
+			signal->changed.wait(guard, [&]() { return stopping || signal->count != seen; });
 		}
 	}
 }
@@ -428,10 +433,35 @@ void Purge(DatabaseInstance &db) {
 	}
 }
 
+//! One query for all workers of a server, so that an idle server does next to nothing.
+bool JobsAreDue(DatabaseInstance &db) {
+	auto &state = QuackapiState::Get(db);
+	vector<string> queues;
+	auto routes = state.LiveRoutes();
+	for (auto &route : *routes) {
+		if (!route.async_queue.empty()) {
+			queues.push_back(QuackapiQuoteLiteral(route.async_queue));
+		}
+	}
+	for (auto &webhook : state.SnapshotWebhooks()) {
+		queues.push_back(QuackapiQuoteLiteral(webhook.queue));
+	}
+	if (queues.empty()) {
+		return false;
+	}
+	Connection con(db);
+	auto due = con.Query("SELECT 1 FROM quackapi_jobs WHERE status IN ('pending', 'running') "
+	                     "AND visible_at <= now()::TIMESTAMP AND queue IN (" +
+	                     StringUtil::Join(queues, ", ") + ") LIMIT 1");
+	// On an error, the workers look for themselves and report it.
+	return due->HasError() || due->RowCount() > 0;
+}
+
 } // namespace
 
 void QuackapiJobRunner::KeepLeases() {
 	auto next_purge = std::chrono::steady_clock::now();
+	auto next_poll = next_purge;
 	while (!stopping) {
 		std::vector<std::shared_ptr<QuackapiJobLease>> held;
 		{
@@ -445,7 +475,7 @@ void QuackapiJobRunner::KeepLeases() {
 		    std::remove_if(held.begin(), held.end(),
 		                   [&](const std::shared_ptr<QuackapiJobLease> &lease) { return now < lease->next_renewal; }),
 		    held.end());
-		if (stopping || (held.empty() && now < next_purge)) {
+		if (stopping || (held.empty() && now < next_purge && now < next_poll)) {
 			continue;
 		}
 		auto db = db_ptr.lock();
@@ -462,6 +492,12 @@ void QuackapiJobRunner::KeepLeases() {
 				// The next round tries again; the lease lasts for two more.
 				fprintf(stderr, "quackapi: could not renew the lease of job %lld: %s\n",
 				        static_cast<long long>(lease->delivery.job_id), ex.what());
+			}
+		}
+		if (now >= next_poll) {
+			next_poll = now + POLL_INTERVAL;
+			if (JobsAreDue(*db)) {
+				signal->Notify();
 			}
 		}
 		if (now >= next_purge) {
