@@ -5,6 +5,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
+#include <atomic>
 #include <mutex>
 
 namespace duckdb {
@@ -32,6 +33,8 @@ struct QuackapiHandlerSignature {
 	identifier_map_t<idx_t> named_parameters;
 	case_insensitive_map_t<LogicalType> expected_types;
 	QuackapiCatalogStamp stamp;
+	//! Whether QuackapiDirectSelect may run the statement. Cleared once binding rules it out.
+	mutable std::atomic<bool> direct {false};
 };
 
 //! Handler signatures by SQL text.

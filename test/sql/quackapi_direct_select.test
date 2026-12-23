@@ -1,0 +1,111 @@
+# name: test/sql/quackapi_direct_select.test
+# description: Handlers that read nothing skip DuckDB's planner without changing what they answer
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE ROUTE direct_small GET '/direct/small/:id' AS SELECT $id::INTEGER AS id, 'item ' || $id AS name, NULL AS nothing, [1, 2] AS list, 1.50 AS price
+
+# The first request describes the handler; the ones after it run directly.
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/small/7')
+----
+200	[{"id":7,"name":"item 7","nothing":null,"list":[1,2],"price":1.50}]
+
+query II
+SELECT status, decode(body) LIKE '%"loc":["path","id"]%' FROM quackapi_request('GET', '/direct/small/abc')
+----
+422	true
+
+endloop
+
+statement ok
+CREATE ROUTE direct_uuid GET '/direct/uuid' AS SELECT uuid() AS id
+
+statement ok
+SELECT decode(body) FROM quackapi_request('GET', '/direct/uuid')
+
+# Different text, or DuckDB makes one call of the two.
+query I
+SELECT (SELECT decode(body) FROM quackapi_request('GET', '/direct/uuid')) <> (SELECT decode(body) FROM quackapi_request('GET', '/direct/uuid?again=1'))
+----
+true
+
+# A failure only a value can cause: overflow, then a good value again.
+statement ok
+CREATE ROUTE direct_add GET '/direct/add/:n' AS SELECT $n::INTEGER + 2147483647::INTEGER AS total
+
+loop i 0 2
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/add/0')
+----
+200	[{"total":2147483647}]
+
+query I
+SELECT status >= 400 FROM quackapi_request('GET', '/direct/add/1')
+----
+true
+
+endloop
+
+# Writing still writes, once per request.
+statement ok
+CREATE SEQUENCE direct_seq
+
+statement ok
+CREATE ROUTE direct_next POST '/direct/next' AS SELECT nextval('direct_seq') AS n
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/direct/next')
+----
+[{"n":1}]
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/direct/next')
+----
+[{"n":2}]
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/direct/next')
+----
+[{"n":3}]
+
+# A macro the handler calls can change to read a table.
+statement ok
+CREATE MACRO direct_macro() AS 'one'
+
+statement ok
+CREATE ROUTE direct_macro_route GET '/direct/macro' AS SELECT direct_macro() AS v
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/direct/macro')
+----
+[{"v":"one"}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/direct/macro')
+----
+[{"v":"one"}]
+
+statement ok
+CREATE TABLE direct_table AS SELECT 'two' AS v
+
+statement ok
+CREATE OR REPLACE MACRO direct_macro() AS (SELECT v FROM direct_table)
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/direct/macro')
+----
+[{"v":"two"}]
+
+statement ok
+UPDATE direct_table SET v = 'three'
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/direct/macro')
+----
+[{"v":"three"}]

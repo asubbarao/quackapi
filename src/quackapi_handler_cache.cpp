@@ -1,4 +1,5 @@
 #include "quackapi_handler_cache.hpp"
+#include "quackapi_direct_select.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -93,6 +94,7 @@ void QuackapiHandlerCache::Store(Connection &con, const string &sql, const Quack
 	signature->named_parameters = prepared.GetNamedParameterMap();
 	signature->expected_types = prepared.GetExpectedParameterTypes();
 	signature->stamp = stamp;
+	signature->direct = QuackapiDirectSelect::IsCandidate(*signature->statement);
 
 	std::lock_guard<std::mutex> guard(mutex);
 	if (entries.size() >= MAX_ENTRIES && entries.find(sql) == entries.end()) {
