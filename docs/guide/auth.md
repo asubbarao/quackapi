@@ -100,6 +100,27 @@ Only **`ALGORITHM HS256`** is supported. RS256 / OIDC discovery are not built ye
 
 ---
 
+## Passwords
+
+`quackapi_hash_password(password)` makes a salted PBKDF2-SHA256 hash with 600,000 rounds, and
+`quackapi_verify_password(password, hash)` checks one. The format is Django's `pbkdf2_sha256`, so hashes from a
+Django app work as they are.
+
+```sql
+CREATE TABLE users (name VARCHAR PRIMARY KEY, password VARCHAR NOT NULL);
+INSERT INTO users VALUES ('ann', quackapi_hash_password('correct horse'));
+
+CREATE ROUTE sign_in POST '/sign-in' ENVELOPE object AS
+SELECT coalesce(
+  (SELECT 'welcome ' || name FROM users WHERE name = $name AND quackapi_verify_password($password, password)),
+  quackapi_error(401, 'Wrong name or password')) AS message;
+```
+
+Send passwords in the body, never in the URL, and put a [`RATE LIMIT`](../reference/ddl.md) on the route: a hash is
+slow on purpose, for you as well as for someone guessing.
+
+---
+
 ## Claims in handlers
 
 Verified JWT (and API-key) claims bind as **`$claims_<name>`**.

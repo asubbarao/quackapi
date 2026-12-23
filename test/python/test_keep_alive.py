@@ -249,7 +249,7 @@ def test_stop_answers_running_requests(process):
 
 def start(binary, sql, files):
     def limit_files():
-        resource.setrlimit(resource.RLIMIT_NOFILE, (files, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (files, files))
 
     process = subprocess.Popen(
         [binary, "-unsigned", "-init", "/dev/null", ":memory:"],

@@ -1,0 +1,5 @@
+duckdb==2.0.0
+fastapi==0.168.4
+python-multipart
+uvicorn[standard]
+websockets

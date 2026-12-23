@@ -20,9 +20,10 @@ CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
   [GROUP <group> | IN GROUP <group>]
   [BODY SCHEMA '<json-schema>']
   [BODY TYPE '<duckdb-json-structure>']
+  [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', …)] [DEPRECATED]
   [PARAM <name> [<type>] [HEADER|COOKIE|QUERY [wire-name]]
-         [DEFAULT <lit>] [GE|GT|LE|LT <n>] [MIN_LENGTH|MAX_LENGTH <n>] …]
-  [WITH (timeout_sec [=|:=] <n>|'30s')]
+         [DEFAULT <lit>] [GE|GT|LE|LT <n>] [MIN_LENGTH|MAX_LENGTH <n>] [PATTERN '<regex>'] …]
+  [WITH (timeout_sec [=|:=] <n>|'30s', stream [=|:=] true)]
   AS <select-or-dml>;
 
 DROP ROUTE <name>;
@@ -31,7 +32,7 @@ DROP ROUTE <name>;
 | Piece | Rules |
 |-------|--------|
 | **METHOD** | `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD` |
-| **pattern** | Quoted. Must start with `/` unless the route is in a GROUP (relative join allowed). Captures: `:id` or `{id}` → `$id` |
+| **pattern** | Quoted. Must start with `/` unless the route is in a GROUP (relative join allowed). Captures: `:id` or `{id}` → `$id`, and `{rest:path}` at the end for the rest of the path. The most specific pattern wins |
 | **STATUS** | Integer 100–599. Default 200 |
 | **REQUIRE** | Auth scheme name (checked at request time) |
 | **RATE LIMIT** | Fixed-window limit; `BY ip` is the default, and `BY token` / `BY key` use the authenticated subject or credential digest. Exceeding the limit returns `429` with `Retry-After`. |
@@ -42,7 +43,9 @@ DROP ROUTE <name>;
 | **GROUP / IN GROUP** | Join group prefix + inherit auth/tags |
 | **BODY SCHEMA** | Quoted JSON Schema string; the `json_schema` extension is loaded when the route is created (from [Query.Farm's repository](../guide/install.md#extensions-that-quackapi-can-use)); may appear before or after PARAM |
 | **BODY TYPE** | Quoted DuckDB `json_transform` structure; native typed body validation; may appear before or after PARAM |
-| **PARAM** | Zero or more. Types: INTEGER/INT, BIGINT, SMALLINT, TINYINT, HUGEINT, UBIGINT, UINTEGER, USMALLINT, UTINYINT, DECIMAL/NUMERIC (without a precision: `DECIMAL(10,2)` is refused), VARCHAR/TEXT/STRING, BOOLEAN/BOOL, DOUBLE, FLOAT/REAL, VARIANT. JSON body VARIANT values preserve their JSON value kinds; text-wire values remain strings. Native default literal types are retained. Numeric/length constraints require matching value kinds. |
+| **PARAM** | Zero or more. Any DuckDB type, also `DECIMAL(10,2)`, an `ENUM` by name, `VARCHAR[]` (repeated query or form values) and `STRUCT(…)` (JSON bodies). `PATTERN` is an RE2 regular expression. JSON body VARIANT values preserve their JSON value kinds; text-wire values remain strings. Native default literal types are retained. Numeric/length constraints require matching value kinds. |
+| **SUMMARY**, **DESCRIPTION**, **TAGS**, **DEPRECATED** | Shown in [the API description](../guide/openapi.md#describe-a-route) |
+| **WITH (stream)** | `stream := true` sends `FORMAT csv` or `ndjson` [while the query runs](../guide/response-formats.md#large-csv-and-ndjson-answers-sent-as-they-are-made), at any size |
 | **AS** | Any SQL returning a result; validated at CREATE time |
 
 **Example:**
@@ -79,7 +82,7 @@ CREATE ROUTE chrome_exhaust POST '/chrome/exhaust'
 -- equivalent: … TIMEOUT 180 AS SELECT …
 ```
 
-**Response control columns:** `html`, `text`, `location`, `set_cookie` / `set-cookie` — see [headers guide](../guide/headers-cookies-redirects.md).
+**Response control columns:** `html`, `text`, `location`, `set_cookie` / `set-cookie`, `response_status`, `response_headers` — see [headers guide](../guide/headers-cookies-redirects.md).
 
 ---
 
