@@ -1,0 +1,128 @@
+# name: test/sql/quackapi_row_writer.test
+# description: Response rows written straight from column vectors keep each type's JSON, CSV and text form
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TYPE quack_mood AS ENUM ('sad', 'ok "x"');
+
+statement ok
+CREATE TABLE cells AS
+SELECT i,
+       CASE WHEN i = 1 THEN NULL ELSE i - 5 END::TINYINT AS small,
+       18446744073709551615::UBIGINT AS big,
+       (-170141183460469231731687303715884105728)::HUGEINT AS huge,
+       CASE i WHEN 0 THEN 'nan'::DOUBLE WHEN 1 THEN 'inf'::DOUBLE ELSE 1.5 END AS dbl,
+       (i * 1.25)::DECIMAL(9, 2) AS dec,
+       i = 0 AS flag,
+       CASE i WHEN 0 THEN 'q"uote\back' WHEN 1 THEN 'plain text, longer than eight' || chr(10) || chr(1) || 'é' END AS txt,
+       DATE '2026-01-01' + i::INTEGER AS day,
+       CASE WHEN i = 0 THEN 'sad' ELSE 'ok "x"' END::quack_mood AS mood
+FROM range(3) r(i);
+
+statement ok
+CREATE ROUTE scalars GET '/scalars' AS SELECT * FROM cells ORDER BY i;
+
+query II
+SELECT status, decode(body) = concat(
+    '[{"i":0,"small":-5,"big":18446744073709551615,"huge":-170141183460469231731687303715884105728,"dbl":null,"dec":0.00,"flag":true,"txt":"q\"uote\\back","day":"2026-01-01","mood":"sad"},',
+    '{"i":1,"small":null,"big":18446744073709551615,"huge":-170141183460469231731687303715884105728,"dbl":null,"dec":1.25,"flag":false,"txt":"plain text, longer than eight\n\u0001é","day":"2026-01-02","mood":"ok \"x\""},',
+    '{"i":2,"small":-3,"big":18446744073709551615,"huge":-170141183460469231731687303715884105728,"dbl":1.5,"dec":2.50,"flag":false,"txt":null,"day":"2026-01-03","mood":"ok \"x\""}]')
+FROM quackapi_request('GET', '/scalars');
+----
+200	true
+
+statement ok
+CREATE ROUTE nested GET '/nested' AS
+SELECT CASE WHEN i = 1 THEN NULL ELSE [i, NULL] END AS l,
+       [[i], [], NULL] AS ll,
+       CASE WHEN i = 2 THEN NULL ELSE {'k"y': {'d': [i::DOUBLE]}} END AS s,
+       {'z': [1]} AS const,
+       {'v': 1}::VARIANT AS v,
+       MAP {'a': i} AS m
+FROM range(3) r(i) ORDER BY i;
+
+query II
+SELECT status, decode(body) = concat(
+    '[{"l":[0,null],"ll":[[0],[],null],"s":{"k\"y":{"d":[0.0]}},"const":{"z":[1]},"v":{"v":1},"m":"{a=0}"},',
+    '{"l":null,"ll":[[1],[],null],"s":{"k\"y":{"d":[1.0]}},"const":{"z":[1]},"v":{"v":1},"m":"{a=1}"},',
+    '{"l":[2,null],"ll":[[2],[],null],"s":null,"const":{"z":[1]},"v":{"v":1},"m":"{a=2}"}]')
+FROM quackapi_request('GET', '/nested');
+----
+200	true
+
+# A filter that keeps few rows of a chunk leaves most list children unused.
+statement ok
+CREATE TABLE lists AS
+SELECT i, [x::VARCHAR || '"' FOR x IN range(i, i + 3)] AS l, [[i], [i + 1, i + 2]] AS ll FROM range(5000) r(i);
+
+statement ok
+CREATE ROUTE sparse GET '/sparse' AS SELECT * FROM lists WHERE i IN (7, 2047, 2048, 4999) ORDER BY i;
+
+query II
+SELECT status, decode(body) = concat(
+    '[{"i":7,"l":["7\"","8\"","9\""],"ll":[[7],[8,9]]},',
+    '{"i":2047,"l":["2047\"","2048\"","2049\""],"ll":[[2047],[2048,2049]]},',
+    '{"i":2048,"l":["2048\"","2049\"","2050\""],"ll":[[2048],[2049,2050]]},',
+    '{"i":4999,"l":["4999\"","5000\"","5001\""],"ll":[[4999],[5000,5001]]}]')
+FROM quackapi_request('GET', '/sparse');
+----
+200	true
+
+# More than one chunk, every row present and separated.
+statement ok
+CREATE ROUTE many GET '/many' AS SELECT i, l FROM lists;
+
+query II
+SELECT status, json_array_length(decode(body)) FROM quackapi_request('GET', '/many');
+----
+200	5000
+
+statement ok
+CREATE ROUTE as_csv GET '/csv' FORMAT csv AS
+SELECT i AS "a,b", CASE i WHEN 0 THEN 'x,"y"' END AS s, 'nan'::DOUBLE AS d, [i, 2] AS l FROM range(2) r(i) ORDER BY i;
+
+query II
+SELECT status, decode(body) = concat('"a,b",s,d,l', chr(10), '0,"x,""y""",nan,"[0,2]"', chr(10), '1,,nan,"[1,2]"', chr(10))
+FROM quackapi_request('GET', '/csv');
+----
+200	true
+
+statement ok
+CREATE ROUTE as_lines GET '/lines' FORMAT ndjson AS SELECT i FROM range(2) r(i) ORDER BY i;
+
+query II
+SELECT status, decode(body) = concat('{"i":0}', chr(10), '{"i":1}', chr(10)) FROM quackapi_request('GET', '/lines');
+----
+200	true
+
+statement ok
+CREATE ROUTE as_text GET '/text' AS SELECT CASE WHEN i <> 1 THEN i END AS text FROM range(3) r(i) ORDER BY i;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/text');
+----
+200	02
+
+# Nested and escaped request bodies skip the flat-object fast path.
+statement ok
+CREATE ROUTE fields POST '/fields' AS SELECT $a::VARCHAR AS a, $b::VARCHAR AS b;
+
+query II
+SELECT status, decode(body)
+FROM quackapi_request('POST', '/fields', '{"a":{"x":[1, 2.50, 1e2]},"b":"\u0041\"\ud83d\ude00"}');
+----
+200	[{"a":"{\"x\":[1,2.5,100.0]}","b":"A\"😀"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/fields', '{"a":{"x":[1, 2');
+----
+422	{"detail":[{"loc":["body"],"msg":"JSON decode error","type":"json_invalid"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/fields', '[{"a":1}]');
+----
+422	{"detail":[{"loc":["body"],"msg":"Input should be a valid dictionary or object to extract fields from","type":"model_attributes_type"}]}

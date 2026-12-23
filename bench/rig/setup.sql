@@ -11,13 +11,12 @@ SELECT coalesce(nullif(getenv('RUN_ID'), ''), strftime(get_current_timestamp(), 
 
 -- One row per server. Every server has its own port, so any set of them can be compared.
 -- `against` is the server that a row is compared with. `threads` is request handlers per process, the best for each side in the tuning run.
--- `prepare` is a shell command run just before the server starts.
 -- kind 'compare' is the comparison. kind 'tune' is the same servers with other handler counts, to pick the best for each side.
 -- kind 'allocator' is the same servers with another memory allocator. `label` says in words which build a server is.
 CREATE OR REPLACE VIEW servers AS
 WITH compared AS (
     SELECT UNNEST([
-        {server: 'quackapi', backend: 'duckdb', port: 8100, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_tables.sql'], prepare: NULL::VARCHAR},
+        {server: 'quackapi', backend: 'duckdb', port: 8100, against: 'fastapi', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_tables.sql']},
         {server: 'quackapi candidate', backend: 'duckdb', port: 8101, against: 'fastapi', bin: getenv('CANDIDATE_BIN'), processes: 1, threads: 8, route_files: ['quackapi_routes.sql', 'quackapi_tables.sql']},
         {server: 'fastapi', backend: 'duckdb', port: 8102, against: 'fastapi', bin: getenv('PYTHON_BIN'), processes: 2, threads: 8, route_files: []},
         {server: 'quackapi', backend: 'postgres', port: 8300, against: 'fastapi async', bin: getenv('QUACKAPI_BIN'), processes: 1, threads: 32, route_files: ['quackapi_routes.sql', 'quackapi_pushdown.sql', 'quackapi_writes.sql']},
@@ -38,13 +37,13 @@ WITH compared AS (
         {allocator: 'jemalloc', port_step: 70, environment: concat('LD_PRELOAD=', getenv('JEMALLOC'))}
     ]) AS u(a)
 )
-SELECT * REPLACE (coalesce(environment, '') AS environment, coalesce(prepare, 'true') AS prepare), concat(getenv('RIG_DIR'), '/', backend, '-', replace(replace(server, ',', ''), ' ', '-')) AS state_path,
+SELECT * REPLACE (coalesce(environment, '') AS environment), concat(getenv('RIG_DIR'), '/', backend, '-', replace(replace(server, ',', ''), ' ', '-')) AS state_path,
        CASE WHEN starts_with(server, 'quackapi') THEN list_concat(
            ['env', environment, bin, '-unsigned -batch -no-agent -init /dev/null :memory:', '-cmd "LOAD quackapi" -cmd "SET threads = 1"'],
            CASE backend WHEN 'duckdb' THEN [concat('-cmd "ATTACH ''', getenv('BENCH_DB'), ''' AS bench (READ_ONLY)"')]
                 ELSE [concat('-cmd "LOAD ', getenv('LOAD_POSTGRES'), '"'), concat('-cmd "SET pg_pool_max_connections = ', threads, '"'),
                       '-cmd "SET pg_pool_health_check_query = ''''"', '-cmd "ATTACH ''$PG_DSN'' AS bench (TYPE postgres)"'] END,
-           list_transform(route_files, lambda f: concat('-f ', f)),
+           list_transform(list_concat(route_files, CASE getenv('LIVE') WHEN 'inside' THEN ['quackapi_live.sql'] ELSE [] END), lambda f: concat('-f ', f)),
            [concat('-c "FROM quackapi_serve(', port, ', worker_threads := ', threads, ', access_log := false, static_dir := ''', getenv('RIG_DIR'), '/public'', block := true)"')])
        ELSE ['env', environment, 'DUCKDB_THREADS=1', concat('STATIC_DIR=', getenv('RIG_DIR'), '/public/static'), concat('BACKEND=', replace(replace(setup, 'fastapi ', ''), 'fastapi', 'duckdb')),
              concat('BENCH_DB=', getenv('BENCH_DB')), 'PG_DSN="$PG_DSN"', concat('THREADS=', threads), concat('POOL=', threads),
@@ -62,11 +61,11 @@ FROM declared;
 -- `area` groups tests. `rate` fixes the arrivals per second and counts waiting time; NULL means as fast as it goes.
 -- `body_file` is a file that run.tera writes, sent as the body or, when `form` is set, as a form upload.
 -- `beside` is what other clients do during the load: 'idle' clients connect and stay silent, 'slow' ones never finish a request.
--- `during` is a second load at the same time, as oha options, sent to `during_target`. `before_load` is a shell command run before the warmup.
+-- `before_load` is a shell command run before the warmup.
 CREATE OR REPLACE VIEW tests AS
 WITH declared AS (
     SELECT UNNEST([
-        {test: 'plaintext', area: 'small answers', target: '/plaintext', sample: '/plaintext', method: NULL, during: NULL, during_target: NULL, before_load: NULL},
+        {test: 'plaintext', area: 'small answers', target: '/plaintext', sample: '/plaintext', method: NULL, before_load: NULL},
         {test: 'json', area: 'small answers', target: '/json', sample: '/json', connections: [1, 32, 256, 1000]},
         {test: 'api key', area: 'small answers', target: '/secure', sample: '/secure', key: 'bench-secret'},
         {test: 'unknown path', area: 'errors', target: '/nope', sample: '/nope', expected: '404'},
@@ -106,7 +105,7 @@ WITH declared AS (
 )
 SELECT test, area, kind, target, sample, body, body_file, coalesce(form, false) AS form, key, accept, expected, rate, UNNEST(connections) AS connections,
        coalesce(method, CASE WHEN body IS NULL AND body_file IS NULL THEN 'GET' ELSE 'POST' END) AS method,
-       coalesce(reconnect, false) AS reconnect, during, during_target, coalesce(before_load, 'true') AS before_load, beside, coalesce(beside_clients, 0) AS beside_clients, load_seconds, backends
+       coalesce(reconnect, false) AS reconnect, coalesce(before_load, 'true') AS before_load, beside, coalesce(beside_clients, 0) AS beside_clients, load_seconds, backends
 FROM (SELECT * REPLACE (coalesce(kind, 'speed') AS kind, coalesce(expected, '200') AS expected, coalesce(backends, ['duckdb', 'postgres']) AS backends,
                         coalesce(connections, CASE kind WHEN 'answer' THEN [1] ELSE [32] END) AS connections) FROM declared);
 
@@ -137,8 +136,7 @@ SELECT *, CASE kind WHEN 'answer' THEN 'true' ELSE concat_ws(' ', 'taskset -c', 
               '-m', method, '--latency-correction -q ' || rate, CASE WHEN reconnect THEN '--disable-keepalive' END) END AS load,
        concat_ws(' ', headers, '-D ' || raw_body, concat('--rand-regex-url ''', url, target, '''')) AS request,
        concat_ws(' ', 'curl -sS -w ''\n%{http_code}'' -X', method, CASE WHEN accept IS NOT NULL THEN '--compressed' END, headers, '--data-binary @' || raw_body, concat('''', url, sample, '''')) AS sample_command,
-       CASE WHEN during IS NOT NULL THEN concat_ws(' ', 'taskset -c', load_cpus, oha_bin, '--no-tui --worker-threads 1 -z 600s', during, concat('''', url, during_target, ''''))
-            WHEN beside IS NULL THEN 'true' ELSE concat('timeout 600 bash -c ''for i in $(seq ', beside_clients, '); do exec {f}<>/dev/tcp/127.0.0.1/', port, '; clients="$clients $f"; done; ',
+       CASE WHEN beside IS NULL THEN 'true' ELSE concat('timeout 600 bash -c ''for i in $(seq ', beside_clients, '); do exec {f}<>/dev/tcp/127.0.0.1/', port, '; clients="$clients $f"; done; ',
             CASE beside WHEN 'slow' THEN 'for f in $clients; do printf "GET /json HTTP/1.1\r\nHost: slow\r\n" >&$f; done; ' END,
             'while sleep 1; do ', CASE beside WHEN 'slow' THEN 'for f in $clients; do printf "X-Slow: 1\r\n" >&$f; done' ELSE ':' END, '; done''') END AS beside_command
 FROM requests;
