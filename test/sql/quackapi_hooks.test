@@ -1,0 +1,135 @@
+# name: test/sql/quackapi_hooks.test
+# description: CREATE HOOK runs SQL when a server starts and when it stops
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE SEQUENCE seq;
+
+statement ok
+CREATE TABLE seen(n INTEGER DEFAULT nextval('seq'), what VARCHAR);
+
+statement ok
+CREATE HOOK warm ON START AS INSERT INTO seen(what) VALUES ('start ' || $host || ' ' || $port);
+
+statement ok
+CREATE HOOK second ON START AS INSERT INTO seen(what) VALUES ($url);
+
+statement ok
+CREATE HOOK bye ON STOP AS INSERT INTO seen(what) VALUES ('stop ' || $port);
+
+statement ok
+CREATE HOOK first_out ON STOP AS INSERT INTO seen(what) VALUES ('first out');
+
+query III
+SELECT * FROM quackapi_hooks();
+----
+warm	start	INSERT INTO seen (what) VALUES ('start ' || $host || ' ' || $port)
+second	start	INSERT INTO seen (what) VALUES ($url)
+bye	stop	INSERT INTO seen (what) VALUES ('stop ' || $port)
+first_out	stop	INSERT INTO seen (what) VALUES ('first out')
+
+# Nothing runs before a server does, and not for requests without one.
+statement ok
+FROM quackapi_request('GET', '/health');
+
+query I
+SELECT count(*) FROM seen;
+----
+0
+
+statement ok
+FROM quackapi_serve(29361, access_log := false);
+
+query I
+SELECT what FROM seen ORDER BY n;
+----
+start 127.0.0.1 29361
+http://127.0.0.1:29361
+
+# Serving on the same port again fails before a hook runs.
+statement error
+FROM quackapi_serve(29361, access_log := false);
+----
+already serving
+
+query I
+SELECT count(*) FROM seen;
+----
+2
+
+# The hooks have run when quackapi_stop returns, the newest first.
+statement ok
+FROM quackapi_stop(29361);
+
+query I
+SELECT what FROM seen ORDER BY n OFFSET 2;
+----
+first out
+stop 29361
+
+# A start hook that fails keeps the server from starting; a stop hook that fails keeps nothing from stopping.
+statement ok
+CREATE OR REPLACE HOOK second ON START AS SELECT error('no lights');
+
+statement error
+FROM quackapi_serve(29361, access_log := false);
+----
+hook "second" failed, so the server did not start
+
+query I
+SELECT count(*) FROM quackapi_servers();
+----
+0
+
+statement ok
+DROP HOOK second;
+
+statement ok
+CREATE OR REPLACE HOOK first_out ON STOP AS SELECT error('no exit');
+
+statement ok
+DELETE FROM seen;
+
+statement ok
+FROM quackapi_serve(29361, access_log := false);
+
+statement ok
+FROM quackapi_stop(29361);
+
+query I
+SELECT what FROM seen ORDER BY n;
+----
+start 127.0.0.1 29361
+stop 29361
+
+# Statements that cannot work.
+statement error
+CREATE HOOK warm ON START AS SELECT 1;
+----
+already exists
+
+statement error
+CREATE HOOK bad ON PAUSE AS SELECT 1;
+----
+ON START|STOP
+
+statement error
+CREATE HOOK bad ON START AS SELEC 1;
+----
+syntax error
+
+statement error
+DROP HOOK nosuch;
+----
+does not exist
+
+statement ok
+DROP HOOK warm;
+
+query I
+SELECT name FROM quackapi_hooks();
+----
+bye
+first_out

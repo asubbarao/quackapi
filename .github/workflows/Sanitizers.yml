@@ -1,0 +1,137 @@
+#
+# Runs quackapi under sanitizers and fuzzes its HTTP server (test/fuzz/README.md).
+#
+# Pull requests: the tests, the committed corpus and a short fuzzing run.
+# Every night: the same with hours of fuzzing, continuing from the inputs earlier nights found.
+#
+name: Sanitizers and fuzzing
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'third_party/**'
+      - 'test/**'
+      - 'CMakeLists.txt'
+      - 'Makefile'
+      - 'duckdb'
+      - '.github/workflows/Sanitizers.yml'
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: How long to fuzz
+        default: '10800'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GEN: ninja
+  DUCKDB_GIT_VERSION: v2.0.0
+  CCACHE_MAXSIZE: 2G
+
+jobs:
+  address:
+    name: Memory and undefined behavior, fuzzing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache clang-18 llvm-18 libclang-rt-18-dev
+
+      - uses: hendrikmuhs/ccache-action@main
+        continue-on-error: true
+        with:
+          key: address-sanitizer
+          max-size: 2G
+
+      - name: Build
+        run: make address_sanitizer CLANG=clang-18 CLANGXX=clang++-18
+
+      - name: SQL tests
+        env:
+          ASAN_OPTIONS: detect_stack_use_after_return=1:strict_string_checks=1
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/duckdb/.sanitizer-leak-suppressions.txt
+          UBSAN_OPTIONS: print_stacktrace=1
+          ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-18
+        run: python3 duckdb/scripts/ci/run_tests.py build/address/test/unittest "test/sql/quackapi*"
+
+      - name: Concurrent load
+        env:
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/duckdb/.sanitizer-leak-suppressions.txt
+          UBSAN_OPTIONS: print_stacktrace=1
+          ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-18
+        run: python3 test/python/test_concurrent_load.py build/address/duckdb quackapi 60
+
+      # The inputs earlier runs found. Only main saves them, so a pull request cannot fill the cache.
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      - name: Fuzz the HTTP server
+        env:
+          ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-18
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || (github.event_name == 'schedule' && '10800' || '300') }}
+        run: make fuzz
+
+      - uses: actions/cache/save@v4
+        if: always() && github.ref == 'refs/heads/main'
+        with:
+          path: build/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+
+      - name: Keep inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures
+          path: |
+            build/fuzz/*
+            !build/fuzz/corpus
+          if-no-files-found: ignore
+
+  thread:
+    name: Data races
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache clang-18 llvm-18 libclang-rt-18-dev
+
+      - uses: hendrikmuhs/ccache-action@main
+        continue-on-error: true
+        with:
+          key: thread-sanitizer
+          max-size: 2G
+
+      - name: Build
+        run: make thread_sanitizer CLANG=clang-18 CLANGXX=clang++-18
+
+      - name: Concurrent load
+        env:
+          TSAN_OPTIONS: suppressions=/tmp/thread-suppressions.txt:halt_on_error=1:second_deadlock_stack=1
+          TSAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-18
+        run: |
+          cat duckdb/.sanitizer-thread-suppressions.txt test/fuzz/thread-suppressions.txt > /tmp/thread-suppressions.txt
+          python3 test/python/test_concurrent_load.py build/thread/duckdb quackapi ${{ github.event_name == 'schedule' && '900' || '120' }}

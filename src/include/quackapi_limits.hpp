@@ -40,6 +40,10 @@ public:
 	//! Probe is polled by the shared watchdog while this guard is alive.
 	void WatchDisconnect(std::function<bool()> probe);
 	bool Disconnected() const;
+	//! For QuackapiCancelQuery() from another thread; expires with this guard.
+	std::weak_ptr<QuackapiDeadlineState> State() const {
+		return state;
+	}
 	QuackapiQueryDeadline(const QuackapiQueryDeadline &) = delete;
 	QuackapiQueryDeadline &operator=(const QuackapiQueryDeadline &) = delete;
 
@@ -49,6 +53,9 @@ private:
 	std::chrono::steady_clock::time_point previous;
 	bool thread_affine = true;
 };
+
+//! Interrupts the guarded connection as if its client had left. False once the guard has ended.
+bool QuackapiCancelQuery(QuackapiDeadlineState &state);
 
 //! Outbound clients inherit the request's remaining execution budget.
 std::chrono::steady_clock::time_point QuackapiCurrentDeadline();

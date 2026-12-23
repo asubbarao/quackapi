@@ -99,7 +99,7 @@ quackapi reads the SQL of every route, stream and middleware before it runs. Tab
 |---------|--------------|
 | Reads and writes only tables without a policy | Runs unchanged |
 | Reads a protected table, also inside an `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY (SELECT …) TO` | The filter and masks apply. Without a login: **403** |
-| Writes to a protected table | **403** |
+| Writes to a protected table | **403**. Routes made by [`CREATE API FOR TABLE … WRITABLE`](table-api.md#policies) can: they apply the policies to the write |
 | Writes to a table whose trigger reads or writes a protected table | **403** |
 | Uses something quackapi cannot look inside: a view, a macro, most table functions, a recursive CTE, `CREATE`, `ALTER`, `DROP`, or SQL from the request (`AS $sql`) | **403**, even when no protected table is involved |
 
@@ -117,6 +117,8 @@ A write to a protected table is refused because the policy says which rows a cal
 Every 403 from a policy writes the reason and the SQL to the server's error output. The client gets only the 403.
 
 A policy belongs to the table under every name it has: `orders`, `main.orders` and `mydb.orders` are the same table. Renaming a table does not move its policy, so bind it again after a rename.
+
+With [one database per tenant](auth.md#one-database-per-tenant), a policy on one tenant's table protects the table of that name in every tenant's database.
 
 ---
 

@@ -11,37 +11,48 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 2. [Request bodies: JSON, forms, file uploads](guide/request-bodies.md)
 3. [Response formats: JSON, CSV, Parquet, Arrow, HTML](guide/response-formats.md)
 4. [Headers, cookies, redirects and status codes](guide/headers-cookies-redirects.md)
-5. [Endpoints made from a table](guide/table-api.md)
+5. [A whole API from one table](guide/table-api.md)
 6. [Groups: a shared prefix and sign-in](guide/groups.md)
-7. [OpenAPI and the `/docs` page](guide/openapi.md)
-8. [GraphQL over chosen tables](guide/graphql-v0.md)
+7. [Long lists, one page at a time](guide/pagination.md)
+8. [OpenAPI and the `/docs` page](guide/openapi.md)
+9. [GraphQL over chosen tables](guide/graphql-v0.md)
 
 **Control who sees what**
 
-9. [Sign-in by API key and JWT](guide/auth.md)
-10. [Row access and masking policies](guide/policies.md)
-11. [SQL before and after each request](MIDDLEWARE.md)
+10. [Sign-in by API key, JWT, or Google, Okta and similar](guide/auth.md)
+11. [API keys: scopes, expiry, quotas, rotating and revoking](guide/api-keys.md)
+12. [Row access and masking policies](guide/policies.md)
+13. [SQL before and after each request](MIDDLEWARE.md)
 
 **Go beyond request and answer**
 
-12. [Live updates: event streams and WebSockets](guide/stream.md)
-13. [Background jobs](guide/queue.md)
-14. [Routes that also run on a schedule](guide/scheduled-routes.md)
-15. [Endpoints that run the SQL they are sent](guide/sql-over-http.md)
-16. [Calling other services](curl_httpfs.md)
-17. [Data from Postgres](guide/postgres.md)
-18. [Data from SQLite, MySQL and Parquet files](guide/sqlite-mysql-parquet.md)
-19. [Recipes with other DuckDB extensions](guide/extension-composition.md)
+14. [Live updates: event streams and WebSockets](guide/stream.md)
+15. [Background jobs](guide/queue.md)
+16. [Routes that also run on a schedule](guide/scheduled-routes.md)
+17. [Endpoints that run the SQL they are sent](guide/sql-over-http.md)
+18. [Routes as tools for AI assistants (MCP)](guide/mcp-tools.md)
+19. [Calling other services](curl_httpfs.md)
+20. [Data from Postgres](guide/postgres.md)
+21. [Data from SQLite, MySQL and Parquet files](guide/sqlite-mysql-parquet.md)
+22. [Recipes with other DuckDB extensions](guide/extension-composition.md)
 
 **Run it**
 
-20. [Install](guide/install.md)
-21. [Running a server](guide/running-a-server.md)
-22. [Running the server fast](guide/performance.md)
-23. [Limits on time, size and memory](RESOURCE_LIMITS.md)
-24. [Compression](guide/compression.md)
-25. [Static files](guide/static-files.md)
-26. [Logging the SQL that runs](../QUERY_LOGGING.md)
+23. [Install](guide/install.md)
+24. [Running a server](guide/running-a-server.md)
+25. [The admin page](guide/admin-page.md)
+26. [SQL when a server starts and stops](guide/hooks.md)
+27. [Monitoring: slow requests, metrics and traces](guide/monitoring.md)
+28. [Docker](guide/docker.md)
+29. [HTTPS](guide/https.md)
+30. [Keeping your API after a restart](guide/after-a-restart.md)
+31. [Catching breaking changes before you ship them](guide/catch-breaking-changes.md)
+32. [Cached answers](guide/cache.md)
+33. [Running the server fast](guide/performance.md)
+34. [Limits on time, size and memory](RESOURCE_LIMITS.md)
+35. [Compression](guide/compression.md)
+36. [Static files](guide/static-files.md)
+37. [Logging the SQL that runs](../QUERY_LOGGING.md)
 
 ## Reference
 
@@ -50,13 +61,14 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 
 ## Coming from FastAPI
 
-- [FastAPI features and their equivalents](fastapi-parity.md)
+- [Compared with FastAPI: both run, side by side, and each feature's equivalent](fastapi-parity.md)
 - [Reading routes and models out of existing code](from-fastapi.md)
 - [Validation compared with Pydantic](PYDANTIC_PARITY.md)
 
 ## About the project
 
 - [What is built and what is not](FEATURE_STATUS.md)
+- [Roadmap](ROADMAP.md)
 - [Changelog](../CHANGELOG.md) and [upgrading to 0.2.0](MIGRATION.md)
 - [Benchmarks](../bench/README.md)
 - [Why some functions are built in when another extension has them](EXTENSION_OVERLAP.md)

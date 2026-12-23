@@ -1,0 +1,180 @@
+# name: test/sql/quackapi_login.test
+# description: CREATE LOGIN options and errors; the flow itself is in test/python/test_browser_login.py
+# group: [sql]
+
+require quackapi
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+SESSION: auth "session" does not exist
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+CREATE AUTH no_cookie AS JWT (SECRET 'at-least-32-random-bytes-go-here');
+
+statement ok
+CREATE AUTH session AS JWT (SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session');
+
+foreach session keys no_cookie
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION ${session});
+----
+must be JWT with a SECRET and a COOKIE
+
+endloop
+
+# Nothing half-made is left behind.
+query I
+SELECT count(*) FROM quackapi_routes();
+----
+0
+
+query I
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CLIENT_SECRET 'it''s (secret), no?',
+  CALLBACK 'https://app.example/login/callback', SESSION session, SCOPE 'openid email', CLAIMS 'email, groups',
+  RETURN_TO '/home', EXPIRES 86400, ALGORITHM ES256);
+----
+Login site: GET /login, GET /login/callback
+
+query IIIIIII
+SELECT * FROM quackapi_logins();
+----
+site	/login	https://login.example	x	https://app.example/login/callback	session	NULL
+
+query I
+SELECT count(*) FROM quackapi_routes() WHERE handler LIKE '%secret%';
+----
+0
+
+statement error
+CREATE LOGIN site AT '/other' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+already exists
+
+query I
+CREATE OR REPLACE LOGIN site AT '/other' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+Login site: GET /other, GET /cb
+
+query III
+SELECT name, method, pattern FROM quackapi_routes() ORDER BY name;
+----
+site_callback	GET	/cb
+site_login	GET	/other
+
+# No login was started here.
+query I
+SELECT (quackapi_login_finish('site', 'code', 'state', NULL, NULL, NULL)).ok;
+----
+false
+
+query I
+SELECT last_error LIKE 'no login was started in this browser%' FROM quackapi_logins();
+----
+true
+
+query I
+DROP LOGIN site;
+----
+Dropped login site
+
+query I
+SELECT count(*) FROM quackapi_routes();
+----
+0
+
+statement error
+DROP LOGIN site;
+----
+does not exist
+
+query II
+SELECT step.ok, step.location FROM (SELECT quackapi_login_begin('site', '/') AS step);
+----
+false	(empty)
+
+# Options
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', SESSION session);
+----
+missing CALLBACK
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'http://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+ISSUER must use https://
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'http://app.example/cb', SESSION session);
+----
+CALLBACK must use https://
+
+foreach callback https://app.example https://app.example/login https://app.example/cb?a=b https://app.example/:id https://app.example//cb
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK '${callback}', SESSION session);
+----
+CALLBACK expects the full address
+
+endloop
+
+statement error
+CREATE LOGIN site AT 'login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+AT expects a plain path
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session, SCOPE 'email');
+----
+SCOPE must include openid
+
+foreach claim sub exp login iss
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session, CLAIMS 'email, ${claim}');
+----
+CLAIMS must not name
+
+endloop
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session, RETURN_TO '//evil.example');
+----
+RETURN_TO expects a path
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session, EXPIRES 5);
+----
+EXPIRES expects
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session, ALGORITHM HS256);
+----
+ALGORITHM expects RS256
+
+# A path, then a route name, that is taken
+statement ok
+CREATE ROUTE taken GET '/login' AS SELECT 1 AS x;
+
+statement error
+CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+already used by route "taken"
+
+statement ok
+CREATE ROUTE site_login GET '/mine' AS SELECT 1 AS x;
+
+statement error
+CREATE LOGIN site AT '/free' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+Route "site_login" already exists
+
+query I
+SELECT count(*) FROM quackapi_logins();
+----
+0

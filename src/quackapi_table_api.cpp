@@ -6,69 +6,20 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 
+#include "quackapi_api_keys.hpp"
+#include "quackapi_auth.hpp"
+#include "quackapi_clause.hpp"
+#include "quackapi_ddl.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_statement.hpp"
 #include "quackapi_table_api.hpp"
+#include "quackapi_table_routes.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
 
 namespace {
-
-//! A quoted '<value>' token starting at rest[0]. Returns the inner value and
-//! advances `rest` past the closing quote. Throws a parse-style error via the
-//! bool return (false) on a missing/unterminated quote.
-bool ParseQuoted(string &rest, string &out) {
-	rest = QuackapiTrim(rest);
-	if (rest.empty() || rest[0] != '\'') {
-		return false;
-	}
-	auto close = rest.find('\'', 1);
-	if (close == string::npos) {
-		return false;
-	}
-	out = rest.substr(1, close - 1);
-	rest = QuackapiTrim(rest.substr(close + 1));
-	return true;
-}
-
-//! Parse a SQL identifier: bare token OR double-quoted with "" escapes.
-//! Bare tokens must not contain '"' (those need proper "quoting") so the
-//! statement splitter / shell never sees an unbalanced double-quote.
-bool ParseIdent(string &rest, string &out) {
-	rest = QuackapiTrim(rest);
-	if (rest.empty()) {
-		return false;
-	}
-	if (rest[0] == '"') {
-		string result;
-		idx_t i = 1;
-		while (i < rest.size()) {
-			if (rest[i] == '"') {
-				if (i + 1 < rest.size() && rest[i + 1] == '"') {
-					result += '"';
-					i += 2;
-					continue;
-				}
-				out = result;
-				rest = QuackapiTrim(rest.substr(i + 1));
-				return !out.empty();
-			}
-			result += rest[i];
-			i++;
-		}
-		return false; // unterminated
-	}
-	// Bare identifier: up to whitespace. Reject embedded double-quotes so callers
-	// use standard "quoted""idents" (balanced for the shell / statement splitter).
-	auto space = rest.find(' ');
-	string tok = space == string::npos ? rest : rest.substr(0, space);
-	if (tok.empty() || tok.find('"') != string::npos) {
-		return false;
-	}
-	out = tok;
-	rest = space == string::npos ? string() : QuackapiTrim(rest.substr(space));
-	return true;
-}
 
 //! Path/query param names must be safe bare identifiers ($name).
 bool IsSafeParamName(const string &name) {
@@ -84,74 +35,126 @@ bool IsSafeParamName(const string &name) {
 	return true;
 }
 
-//! Parsed CREATE API FOR TABLE, carried from parse to plan.
-struct TableApiParseData : public ParserExtensionParseData {
+//! The write operations as WRITABLE (...) names them, in the order their routes are made.
+struct WriteOperation {
+	const char *name;
+	QuackapiTableOperation operation;
+};
+
+const WriteOperation WRITE_OPERATIONS[] = {{"CREATE", QuackapiTableOperation::CREATE},
+                                           {"REPLACE", QuackapiTableOperation::REPLACE},
+                                           {"UPDATE", QuackapiTableOperation::UPDATE},
+                                           {"DELETE", QuackapiTableOperation::REMOVE}};
+
+struct TableApiStatement {
+	static constexpr const char *FUNCTION = "quackapi_apply_table_api";
+
+	bool drop = false;
 	bool or_replace = false;
 	string table;
 	string base_path; // empty => default '/<table>'
 	string key = "id";
+	vector<QuackapiTableOperation> writes; // empty => read-only
+	string require_auth;
+	string read_scope;
+	string write_scope;
+	string group_name;
 
-	unique_ptr<ParserExtensionParseData> Copy() const override {
-		auto copy = make_uniq<TableApiParseData>();
-		copy->or_replace = or_replace;
-		copy->table = table;
-		copy->base_path = base_path;
-		copy->key = key;
-		return std::move(copy);
+	string ToString() const {
+		return (drop ? "DROP API FOR TABLE " : "CREATE API FOR TABLE ") + table;
 	}
-	string ToString() const override {
-		return "CREATE API FOR TABLE " + table;
-	}
+	string Apply(ClientContext &context);
 };
+
+//! WRITABLE, or WRITABLE (CREATE, REPLACE, UPDATE, DELETE) with any of the four. `rest` starts after the keyword.
+bool ParseWrites(string &rest, vector<QuackapiTableOperation> &writes) {
+	string list = "CREATE,REPLACE,UPDATE,DELETE";
+	if (!rest.empty() && rest[0] == '(' && !QuackapiConsumeParens(rest, list)) {
+		return false;
+	}
+	case_insensitive_set_t names;
+	for (auto &item : StringUtil::Split(list, ',')) {
+		names.insert(QuackapiTrim(item));
+	}
+	writes.clear();
+	for (auto &write : WRITE_OPERATIONS) {
+		if (names.erase(write.name) > 0) {
+			writes.push_back(write.operation);
+		}
+	}
+	return names.empty() && !writes.empty();
+}
 
 //! Grammar:
 //!   CREATE [OR REPLACE] API FOR TABLE <table> [AT '<base>'] [KEY '<column>']
+//!     [WRITABLE [(CREATE, REPLACE, UPDATE, DELETE)]] [REQUIRE <auth>]
+//!     [SCOPE '<scopes>'] [READ SCOPE '<scopes>'] [WRITE SCOPE '<scopes>'] [[IN] GROUP <group>]
+//!   DROP API FOR TABLE <table>
 ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &query) {
-	auto q = QuackapiTrim(query);
-	auto upper = StringUtil::Upper(q);
-
-	bool or_replace = false;
-	idx_t pos;
-	if (StringUtil::StartsWith(upper, "CREATE API FOR TABLE ")) {
-		pos = 21;
-	} else if (StringUtil::StartsWith(upper, "CREATE OR REPLACE API FOR TABLE ")) {
-		pos = 32;
-		or_replace = true;
-	} else {
+	auto rest = QuackapiTrim(query);
+	TableApiStatement statement;
+	statement.drop = QuackapiConsumePrefix(rest, "DROP API FOR TABLE");
+	if (!statement.drop && !QuackapiConsumeCreate(rest, "API FOR TABLE", statement.or_replace)) {
 		// Not ours — let the core parser (or another extension) handle it.
 		return ParserExtensionParseResult();
-	}
-
-	auto rest = QuackapiTrim(q.substr(pos));
-	if (rest.empty()) {
-		return ParserExtensionParseResult("CREATE API FOR TABLE expects a table name");
 	}
 
 	// <table>: bare ident OR "quoted""ident" (SQL standard). Quoted form is
 	// required when the name embeds double-quotes so the statement splitter
 	// sees balanced quotes.
-	auto data = make_uniq<TableApiParseData>();
-	data->or_replace = or_replace;
-	if (!ParseIdent(rest, data->table)) {
+	if (!QuackapiConsumeIdentifier(rest, statement.table)) {
 		return ParserExtensionParseResult(
 		    "CREATE API FOR TABLE: invalid table name — use a bare identifier or \"quoted\"\"ident\"");
 	}
-	if (data->table.find('\'') != string::npos) {
+	if (statement.table.find('\'') != string::npos) {
 		return ParserExtensionParseResult("CREATE API FOR TABLE: invalid table name");
 	}
+	if (statement.drop) {
+		return rest.empty() ? QuackapiStatement<TableApiStatement>::Parsed(std::move(statement))
+		                    : ParserExtensionParseResult("DROP API FOR TABLE expects a table name and nothing else");
+	}
 
-	// Optional clauses in any order: AT '<base>', KEY '<column>'
+	// Optional clauses in any order.
 	while (!rest.empty()) {
-		auto rest_upper = StringUtil::Upper(rest);
-		if (StringUtil::StartsWith(rest_upper, "AT ")) {
-			rest = rest.substr(3);
-			if (!ParseQuoted(rest, data->base_path) || data->base_path.empty() || data->base_path[0] != '/') {
+		if (QuackapiConsumePrefix(rest, "AT")) {
+			if (!QuackapiConsumeQuoted(rest, statement.base_path) || statement.base_path.empty() ||
+			    statement.base_path[0] != '/') {
 				return ParserExtensionParseResult("CREATE API FOR TABLE: AT expects a quoted '/path'");
 			}
-		} else if (StringUtil::StartsWith(rest_upper, "KEY ")) {
-			rest = rest.substr(4);
-			if (!ParseQuoted(rest, data->key) || data->key.empty()) {
+		} else if (QuackapiConsumePrefix(rest, "KEY")) {
+			if (!QuackapiConsumeQuoted(rest, statement.key) || statement.key.empty()) {
 				return ParserExtensionParseResult("CREATE API FOR TABLE: KEY expects a quoted 'column'");
+			}
+		} else if (QuackapiConsumeKeyword(rest, "WRITABLE")) {
+			if (!ParseWrites(rest, statement.writes)) {
+				return ParserExtensionParseResult(
+				    "CREATE API FOR TABLE: WRITABLE expects nothing, or any of (CREATE, REPLACE, UPDATE, DELETE)");
+			}
+		} else if (QuackapiConsumePrefix(rest, "REQUIRE")) {
+			if (!QuackapiConsumeIdentifier(rest, statement.require_auth)) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: REQUIRE expects an auth name");
+			}
+		} else if (QuackapiConsumePrefix(rest, "SCOPE")) {
+			string scopes;
+			auto error = QuackapiConsumeScopes(rest, scopes);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
+			}
+			statement.read_scope = QuackapiNormalizeScopes(statement.read_scope + " " + scopes);
+			statement.write_scope = QuackapiNormalizeScopes(statement.write_scope + " " + scopes);
+		} else if (QuackapiConsumePrefix(rest, "READ SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, statement.read_scope);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
+			}
+		} else if (QuackapiConsumePrefix(rest, "WRITE SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, statement.write_scope);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
+			}
+		} else if (QuackapiConsumePrefix(rest, "GROUP") || QuackapiConsumePrefix(rest, "IN GROUP")) {
+			if (!QuackapiConsumeIdentifier(rest, statement.group_name)) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: GROUP expects a group name");
 			}
 		} else {
 			return ParserExtensionParseResult("CREATE API FOR TABLE: unexpected clause \"" + rest + "\"");
@@ -159,144 +162,62 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 	}
 
 	// KEY is also the path-param / $name — must be a safe bare identifier.
-	if (!IsSafeParamName(data->key)) {
+	if (!IsSafeParamName(statement.key)) {
 		return ParserExtensionParseResult(
 		    "CREATE API FOR TABLE: KEY must be a bare identifier (letters, digits, underscore)");
 	}
-
-	return ParserExtensionParseResult(std::move(data));
+	return QuackapiStatement<TableApiStatement>::Parsed(std::move(statement));
 }
 
-struct ApplyApiBindData : public TableFunctionData {
-	bool or_replace = false;
-	string table;
-	string base_path;
-	string key;
-	bool finished = false;
-};
-
-unique_ptr<FunctionData> ApplyApiBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
-                                      vector<Identifier> &names) {
-	auto bind_data = make_uniq<ApplyApiBindData>();
-	bind_data->or_replace = input.inputs[0].GetValue<bool>();
-	bind_data->table = input.inputs[1].GetValue<string>();
-	bind_data->base_path = input.inputs[2].GetValue<string>();
-	bind_data->key = input.inputs[3].GetValue<string>();
-	BindStatusColumn(return_types, names);
-	return std::move(bind_data);
-}
-
-//! Backtick-safe identifier quoting for embedding a table/column into generated
-//! handler SQL (double-quote, doubling any embedded quote).
-string QuoteIdent(const string &ident) {
-	string out = "\"";
-	for (char c : ident) {
-		if (c == '"') {
-			out += "\"\"";
-		} else {
-			out += c;
-		}
-	}
-	out += "\"";
-	return out;
-}
-
-void ApplyApiExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<ApplyApiBindData>();
-	if (bind_data.finished) {
-		return;
-	}
+string TableApiStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
+	if (drop) {
+		auto dropped = state.DropTableApi(table);
+		if (dropped == 0) {
+			throw InvalidInputException("Table \"%s\" has no API", table);
+		}
+		return StringUtil::Format("Dropped API for %s: %d routes", table, dropped);
+	}
 
-	auto base = bind_data.base_path.empty() ? ("/" + bind_data.table) : bind_data.base_path;
+	auto base = base_path.empty() ? ("/" + table) : base_path;
 	// Normalize: no trailing slash (except the root itself).
 	while (base.size() > 1 && base.back() == '/') {
 		base.pop_back();
 	}
-	auto quoted_table = QuoteIdent(bind_data.table);
-	auto quoted_key = QuoteIdent(bind_data.key);
-
-	// GET <base>  -> list
-	QuackapiRoute list_route;
-	list_route.name = bind_data.table + "_list";
-	list_route.method = "GET";
-	list_route.pattern = base;
-	list_route.handler_sql =
-	    "SELECT * FROM " + quoted_table + " ORDER BY " + quoted_key + " LIMIT $limit OFFSET $offset";
-	QuackapiParamSpec limit;
-	limit.name = "limit";
-	limit.type_name = "INTEGER";
-	limit.has_default = true;
-	limit.default_raw = "100";
-	limit.has_ge = true;
-	limit.ge = Value::INTEGER(1);
-	limit.has_le = true;
-	limit.le = Value::INTEGER(1000);
-	QuackapiParamSpec offset;
-	offset.name = "offset";
-	offset.type_name = "BIGINT";
-	offset.has_default = true;
-	offset.default_raw = "0";
-	offset.has_ge = true;
-	offset.ge = Value::INTEGER(0);
-	list_route.params = {limit, offset};
-	list_route.status = 200;
-
-	// GET <base>/:<key>  -> by key
-	QuackapiRoute get_route;
-	get_route.name = bind_data.table + "_get";
-	get_route.method = "GET";
-	get_route.pattern = base + "/:" + bind_data.key;
-	get_route.handler_sql = "SELECT * FROM " + quoted_table + " WHERE " + quoted_key + " = $" + bind_data.key;
-	get_route.status = 200;
-
-	// Validate handlers before mutating the registry (CREATE ROUTE parity) so a
-	// missing table cannot leave list/get routes that 500 on first request.
-	{
-		Connection con(*context.db);
-		auto prepared_list = con.Prepare(list_route.handler_sql);
-		if (prepared_list->HasError()) {
-			throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", bind_data.table,
-			                            prepared_list->GetError());
-		}
-		auto prepared_get = con.Prepare(get_route.handler_sql);
-		if (prepared_get->HasError()) {
-			throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", bind_data.table,
-			                            prepared_get->GetError());
-		}
+	QuackapiAuth auth;
+	if (!require_auth.empty() && !state.GetAuth(require_auth, auth)) {
+		throw InvalidInputException("Auth \"%s\" does not exist", require_auth);
 	}
 
-	state.AddRoutes({list_route, get_route}, bind_data.or_replace);
-
-	EmitOneShotStatus(output, bind_data.finished,
-	                  StringUtil::Format("API for %s: GET %s, GET %s/:%s", bind_data.table, base, base, bind_data.key));
-}
-
-TableFunction MakeApplyApiFunction() {
-	return MakeApplyDdlFunction(
-	    "quackapi_apply_table_api",
-	    {LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, ApplyApiExec,
-	    ApplyApiBind);
-}
-
-ParserExtensionPlanResult TableApiPlan(ParserExtensionInfo *, ClientContext &,
-                                       unique_ptr<ParserExtensionParseData> parse_data) {
-	auto &data = static_cast<TableApiParseData &>(*parse_data);
-	ParserExtensionPlanResult result;
-	result.function = MakeApplyApiFunction();
-	result.parameters.push_back(Value::BOOLEAN(data.or_replace));
-	result.parameters.push_back(Value(data.table));
-	result.parameters.push_back(Value(data.base_path));
-	result.parameters.push_back(Value(data.key));
-	FinishDdlPlan(result);
-	return result;
+	auto scheme = require_auth;
+	QuackapiGroup group;
+	if (scheme.empty() && !group_name.empty() && state.GetGroup(group_name, group)) {
+		scheme = group.require_auth;
+	}
+	Connection con(*context.db);
+	QuackapiEnterExampleTenant(con, scheme);
+	auto routes = QuackapiMakeTableRoutes(con, table, base == "/" ? string() : base, key, writes);
+	string message;
+	for (auto &route : routes) {
+		if (route.pattern.empty()) {
+			route.pattern = "/";
+		}
+		route.require_auth = require_auth;
+		route.require_scope = route.method == "GET" ? read_scope : write_scope;
+		route.group_name = group_name;
+		if (!route.group_name.empty()) {
+			QuackapiJoinGroup(state, route);
+		}
+		message += (message.empty() ? "" : ", ") + route.method + " " + route.pattern;
+	}
+	state.AddTableApi(table, routes, or_replace);
+	return "API for " + table + ": " + message;
 }
 
 } // namespace
 
-TableApiDdlParserExtension::TableApiDdlParserExtension() {
-	parse_function = QuackapiTokenParse<TableApiParse>;
-	plan_function = TableApiPlan;
+ParserExtension TableApiDdlParserExtension() {
+	return QuackapiStatement<TableApiStatement>::Extension<TableApiParse>();
 }
 
 } // namespace duckdb

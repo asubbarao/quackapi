@@ -8,19 +8,14 @@ namespace duckdb {
 
 //! CREATE [OR REPLACE] STREAM / DROP STREAM syntax.
 //! Grammar:
-//!   CREATE [OR REPLACE] STREAM <name> GET '<path>'
-//!     [WITH (interval='1s'|1000)]
+//!   CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
+//!     [WITH (interval='1s'|1000)] [REQUIRE <auth>] [SCOPE '<scopes>'] [GROUP <group> | IN GROUP <group>]
 //!     AS <select>
 //!   DROP STREAM <name>
 //!
-//! SSE only (text/event-stream). WebSocket is not supported on bundled
-//! cpp-httplib — CREATE STREAM … WS is rejected with a clear error.
-class StreamDdlParserExtension : public ParserExtension {
-public:
-	StreamDdlParserExtension();
-};
-
-TableFunction GetApplyStreamFunction();
+//! GET serves Server-Sent Events, WS a WebSocket. Authentication and BEFORE
+//! middleware run before either opens.
+ParserExtension StreamDdlParserExtension();
 
 //! Register quackapi_streams() inspection table function.
 void RegisterQuackapiStreamFunctions(ExtensionLoader &loader);

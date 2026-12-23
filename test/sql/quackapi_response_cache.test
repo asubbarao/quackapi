@@ -1,0 +1,562 @@
+# name: test/sql/quackapi_response_cache.test
+# description: CACHE keeps an answer until its data changes, or for a TTL, and never gives it to someone else
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE TABLE items(id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+INSERT INTO items VALUES (1, 'one'), (2, 'two');
+
+statement ok
+CREATE ROUTE items GET '/items' CACHE AS SELECT * FROM items WHERE id >= $low::INTEGER ORDER BY id;
+
+statement ok
+CREATE MACRO ask(path) AS TABLE
+  SELECT status, decode(body) AS body, headers['X-Cache'] AS cache FROM quackapi_request('GET', path);
+
+query III
+SELECT * FROM ask('/items?low=1');
+----
+200	[{"id":1,"name":"one"},{"id":2,"name":"two"}]	MISS
+
+query III
+SELECT * FROM ask('/items?low=1');
+----
+200	[{"id":1,"name":"one"},{"id":2,"name":"two"}]	HIT
+
+# Another value of a parameter is another answer; the same value written differently is not.
+query III
+SELECT * FROM ask('/items?low=2');
+----
+200	[{"id":2,"name":"two"}]	MISS
+
+query I
+SELECT cache FROM ask('/items?low=%31&unused=5');
+----
+HIT
+
+# A commit to the database, from any connection, makes the answer stale.
+statement ok
+INSERT INTO items VALUES (3, 'three');
+
+query II
+SELECT body, cache FROM ask('/items?low=1');
+----
+[{"id":1,"name":"one"},{"id":2,"name":"two"},{"id":3,"name":"three"}]	MISS
+
+query I
+SELECT cache FROM ask('/items?low=1');
+----
+HIT
+
+statement ok con2
+UPDATE items SET name = 'uno' WHERE id = 1;
+
+query II
+SELECT body, cache FROM ask('/items?low=1');
+----
+[{"id":1,"name":"uno"},{"id":2,"name":"two"},{"id":3,"name":"three"}]	MISS
+
+query I
+SELECT cache FROM ask('/items?low=1');
+----
+HIT
+
+statement ok
+DELETE FROM items WHERE id = 3;
+
+query II
+SELECT body, cache FROM ask('/items?low=1');
+----
+[{"id":1,"name":"uno"},{"id":2,"name":"two"}]	MISS
+
+query I
+SELECT cache FROM ask('/items?low=1');
+----
+HIT
+
+# Not before it commits, and not when it is rolled back.
+statement ok con2
+BEGIN;
+
+statement ok con2
+INSERT INTO items VALUES (4, 'four');
+
+query I
+SELECT cache FROM ask('/items?low=1');
+----
+HIT
+
+statement ok con2
+ROLLBACK;
+
+query I
+SELECT cache FROM ask('/items?low=1');
+----
+HIT
+
+# A write to another database does not count.
+statement ok
+ATTACH ':memory:' AS elsewhere;
+
+query I
+SELECT cache FROM ask('/items?low=1');
+----
+MISS
+
+statement ok
+CREATE TABLE elsewhere.t(x INTEGER);
+
+query I
+SELECT cache FROM ask('/items?low=1');
+----
+MISS
+
+statement ok
+INSERT INTO elsewhere.t VALUES (1);
+
+query I
+SELECT cache FROM ask('/items?low=1');
+----
+HIT
+
+# A view that is replaced is another answer.
+statement ok
+CREATE VIEW v AS SELECT 1 AS x;
+
+statement ok
+CREATE ROUTE v GET '/v' CACHE AS FROM v;
+
+query II
+SELECT body, cache FROM ask('/v');
+----
+[{"x":1}]	MISS
+
+statement ok
+CREATE OR REPLACE VIEW v AS SELECT 2 AS x;
+
+query II
+SELECT body, cache FROM ask('/v');
+----
+[{"x":2}]	MISS
+
+# ETag and 304.
+statement ok
+SET VARIABLE etag = (SELECT headers['ETag'] FROM quackapi_request('GET', '/v'));
+
+query IIII
+SELECT status, octet_length(body), headers['ETag'] = getvariable('etag'), headers['Cache-Control']
+FROM quackapi_request('GET', '/v', headers := MAP {'If-None-Match': '"x", ' || getvariable('etag')});
+----
+304	0	true	no-cache
+
+query I
+SELECT status FROM quackapi_request('GET', '/v', headers := MAP {'If-None-Match': '"x"'});
+----
+200
+
+statement ok
+CREATE OR REPLACE VIEW v AS SELECT 3 AS x;
+
+query I
+SELECT status FROM quackapi_request('GET', '/v', headers := MAP {'If-None-Match': getvariable('etag')});
+----
+200
+
+# A handler can also name its own version, without a cache.
+statement ok
+CREATE ROUTE own GET '/own' AS SELECT 1 AS x, {'ETag': '"v7"'} AS response_headers;
+
+query II
+SELECT status, octet_length(body) FROM quackapi_request('GET', '/own', headers := MAP {'If-None-Match': '"v7"'});
+----
+304	0
+
+# A TTL allows what cannot be tracked.
+statement ok
+CREATE SEQUENCE seq;
+
+statement ok
+CREATE ROUTE timed GET '/timed' CACHE TTL '1h' AS SELECT random() AS r;
+
+statement ok
+SET VARIABLE first = (SELECT body FROM ask('/timed'));
+
+query II
+SELECT body = getvariable('first'), cache FROM ask('/timed');
+----
+true	HIT
+
+statement ok
+CREATE ROUTE brief GET '/brief' CACHE TTL '1ms' AS SELECT 1 AS x;
+
+query I
+SELECT cache FROM ask('/brief');
+----
+MISS
+
+sleep 20 milliseconds
+
+query I
+SELECT cache FROM ask('/brief');
+----
+MISS
+
+foreach call random() now() uuid() current_timestamp nextval('seq') age(TIMESTAMP'2020-01-01')
+
+statement error
+CREATE ROUTE bad GET '/bad' CACHE AS SELECT {call};
+----
+a change could go unnoticed
+
+endloop
+
+statement error
+CREATE ROUTE bad GET '/bad' CACHE AS FROM read_csv('/tmp/nothing-*.csv', columns := {'a': 'INTEGER'});
+----
+
+statement error
+CREATE ROUTE bad GET '/bad' CACHE AS FROM items USING SAMPLE 1;
+----
+random sample
+
+statement error
+CREATE ROUTE bad POST '/bad' CACHE AS SELECT 1;
+----
+CACHE is for GET routes
+
+statement error
+CREATE ROUTE bad GET '/bad' CACHE WITH (stream := true) AS SELECT 1;
+----
+cannot be used with stream := true
+
+statement error
+CREATE ROUTE bad GET '/bad' CACHE AS SELECT $request_id;
+----
+new for every request
+
+statement error
+CREATE ROUTE bad GET '/bad' CACHE TTL '0s' AS SELECT 1;
+----
+must be positive
+
+# Errors and cookies are not kept.
+statement ok
+CREATE ROUTE missing GET '/missing' CACHE AS SELECT CASE WHEN true THEN quackapi_error(404, 'Gone') END AS x;
+
+query II
+SELECT status, cache IS DISTINCT FROM 'HIT' FROM ask('/missing');
+----
+404	true
+
+query II
+SELECT status, cache IS DISTINCT FROM 'HIT' FROM ask('/missing');
+----
+404	true
+
+statement ok
+CREATE ROUTE cookie GET '/cookie' CACHE AS SELECT 1 AS x, 'a=b' AS set_cookie;
+
+query I
+SELECT cache IS DISTINCT FROM 'HIT' FROM ask('/cookie');
+----
+true
+
+query I
+SELECT cache IS DISTINCT FROM 'HIT' FROM ask('/cookie');
+----
+true
+
+# Each format is kept on its own.
+query I
+SELECT decode(body) = E'id,name\n2,two\n'
+FROM quackapi_request('GET', '/items?low=2', headers := MAP {'Accept': 'text/csv'});
+----
+true
+
+query I
+SELECT body FROM ask('/items?low=2');
+----
+[{"id":2,"name":"two"}]
+
+# Sign-in comes before the cache, and what a person sees is kept for that person.
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('keys', 'alice-key', 'alice');
+
+statement ok
+FROM quackapi_add_api_key('keys', 'bob-key', 'bob');
+
+statement ok
+CREATE ROUTE me GET '/me' REQUIRE keys CACHE TTL '1h' AS SELECT $claims_sub AS me;
+
+statement ok
+CREATE ROUTE shared GET '/shared' REQUIRE keys CACHE TTL '1h' AS SELECT 1 AS x;
+
+statement ok
+CREATE TABLE notes AS SELECT 1 AS id, 'alice' AS owner UNION ALL SELECT 2, 'bob';
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE notes ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+CREATE ROUTE notes GET '/notes' REQUIRE keys CACHE TTL '1h' AS SELECT * FROM notes;
+
+statement ok
+CREATE MACRO ask_as(person, path) AS TABLE
+  SELECT status, decode(body) AS body, headers['X-Cache'] AS cache, headers['Cache-Control'] AS control
+  FROM quackapi_request('GET', path, headers := MAP {'X-API-Key': person || '-key'});
+
+loop i 0 2
+
+query II
+SELECT body, control FROM ask_as('alice', '/me');
+----
+[{"me":"alice"}]	private, no-cache
+
+query I
+SELECT body FROM ask_as('bob', '/me');
+----
+[{"me":"bob"}]
+
+query I
+SELECT body FROM ask_as('alice', '/notes');
+----
+[{"id":1,"owner":"alice"}]
+
+query I
+SELECT body FROM ask_as('bob', '/notes');
+----
+[{"id":2,"owner":"bob"}]
+
+query I
+SELECT status FROM ask_as('bob', '/shared');
+----
+200
+
+query I
+SELECT status FROM ask('/me');
+----
+401
+
+query I
+SELECT status FROM ask('/shared');
+----
+401
+
+query I
+SELECT status FROM ask('/notes');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('GET', '/shared', headers := MAP {'X-API-Key': 'mallory-key'});
+----
+401
+
+endloop
+
+query II
+SELECT cache, (SELECT cache FROM ask_as('bob', '/me')) FROM ask_as('alice', '/notes');
+----
+HIT	HIT
+
+# Under a row policy a TTL does not outlive a change: access that is taken away is gone at once.
+statement ok
+UPDATE notes SET owner = 'bob' WHERE id = 1;
+
+query II
+SELECT body, cache FROM ask_as('alice', '/notes');
+----
+[]	MISS
+
+# Neither does a policy that changes.
+statement ok
+CREATE OR REPLACE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (false);
+
+query I
+SELECT body FROM ask_as('bob', '/notes');
+----
+[]
+
+# A masking policy too.
+statement ok
+DROP ROW ACCESS POLICY own;
+
+query I
+SELECT body FROM ask_as('bob', '/notes');
+----
+[{"id":1,"owner":"bob"},{"id":2,"owner":"bob"}]
+
+statement ok
+CREATE MASKING POLICY hide ON VARCHAR USING ('***');
+
+statement ok
+ALTER TABLE notes MODIFY COLUMN owner SET MASKING POLICY hide;
+
+query I
+SELECT body FROM ask_as('bob', '/notes');
+----
+[{"id":1,"owner":"***"},{"id":2,"owner":"***"}]
+
+statement ok
+DROP MASKING POLICY hide;
+
+# Middleware that leaves something on the connection switches the cache off.
+statement ok
+CREATE MIDDLEWARE audit BEFORE AS
+  SELECT true AS allow, NULL::INTEGER AS status, NULL::VARCHAR AS body, NULL::VARCHAR AS response_headers;
+
+query I
+SELECT cache FROM ask('/items?low=1') UNION ALL SELECT cache FROM ask('/v');
+----
+MISS
+MISS
+
+query I
+SELECT cache FROM ask('/items?low=1');
+----
+HIT
+
+statement ok
+CREATE OR REPLACE MIDDLEWARE audit BEFORE AS SET VARIABLE tenant = 5;
+
+query I
+SELECT cache FROM ask('/items?low=1');
+----
+BYPASS
+
+statement ok
+DROP MIDDLEWARE audit;
+
+# Neither does the access log, although it is a table of the same database.
+statement ok
+CREATE TABLE log(path VARCHAR, status INTEGER);
+
+statement ok
+SELECT * FROM ask('/items?low=1');
+
+loop i 0 3
+
+query II
+SELECT headers['X-Cache'], headers['ETag'] IS NOT NULL
+FROM quackapi_request('GET', '/items?low=1', access_log := 'log');
+----
+HIT	true
+
+endloop
+
+query I
+SELECT count(*) FROM log;
+----
+3
+
+# What is kept, and how to drop it.
+statement ok
+FROM quackapi_clear_cache();
+
+query I
+SELECT count(*) FROM quackapi_cache();
+----
+0
+
+statement ok
+SELECT * FROM ask('/items?low=1');
+
+statement ok
+SELECT * FROM ask('/items?low=1');
+
+statement ok
+SELECT * FROM ask('/v');
+
+query IIII
+SELECT route, status, hits, bytes > 0 FROM quackapi_cache() ORDER BY route;
+----
+items	200	1	true
+v	200	0	true
+
+statement ok
+FROM quackapi_clear_cache('items');
+
+query I
+SELECT route FROM quackapi_cache();
+----
+v
+
+# A replaced route starts over.
+statement ok
+CREATE OR REPLACE ROUTE v GET '/v' CACHE AS SELECT 9 AS x;
+
+query II
+SELECT body, cache FROM ask('/v');
+----
+[{"x":9}]	MISS
+
+# The limit on memory: the answer used longest ago goes first, and 0 switches it off.
+statement ok
+FROM quackapi_clear_cache();
+
+statement ok
+CREATE ROUTE wide GET '/wide' CACHE AS SELECT repeat('x', 3000) || $n AS x;
+
+statement ok
+SET GLOBAL quackapi_cache_max_bytes = 10000;
+
+query I
+SELECT cache FROM ask('/wide?n=1') UNION ALL SELECT cache FROM ask('/wide?n=2');
+----
+MISS
+MISS
+
+query I
+SELECT cache FROM ask('/wide?n=1');
+----
+HIT
+
+query I
+SELECT cache FROM ask('/wide?n=3');
+----
+MISS
+
+query I
+SELECT cache FROM ask('/wide?n=1');
+----
+HIT
+
+query I
+SELECT cache FROM ask('/wide?n=2');
+----
+MISS
+
+statement ok
+SET GLOBAL quackapi_cache_max_bytes = 0;
+
+query I
+SELECT cache FROM ask('/wide?n=1');
+----
+BYPASS
+
+# A handler's own ETag is the only one.
+statement ok
+SET GLOBAL quackapi_cache_max_bytes = 1000000;
+
+statement ok
+CREATE ROUTE own_tag GET '/own_tag' CACHE TTL '1h' AS SELECT 1 AS n, {'ETag': '"mine"'} AS response_headers;
+
+query II
+SELECT headers['ETag'], headers['X-Cache'] FROM quackapi_request('GET', '/own_tag');
+----
+"mine"	MISS
+
+query II
+SELECT headers['ETag'], headers['X-Cache'] FROM quackapi_request('GET', '/own_tag');
+----
+"mine"	HIT

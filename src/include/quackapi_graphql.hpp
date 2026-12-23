@@ -36,6 +36,8 @@ struct GraphqlExecOptions {
 	idx_t max_response_bytes = 16 * 1024 * 1024;
 	//! In-process calls enclosing this request.
 	QuackapiNesting nesting;
+	//! The caller's own database (QuackapiAuthResult::tenant_database).
+	string tenant_database;
 	//! Schema JSON "mode": "open" | "allowlist" | "route"
 	string mode;
 	//! Optional route name for schema note when mode is "route".
@@ -83,10 +85,7 @@ string BuildGraphqlSchema(DatabaseInstance &db, const GraphqlExecOptions &option
 //! `DROP GRAPHQL ALL`
 //! `CREATE [OR REPLACE] GRAPHQL ROUTE <name> POST '<path>' FROM … [REQUIRE …] [LIMIT n]`
 //! `DROP GRAPHQL ROUTE <name>`
-class GraphqlDdlParserExtension : public ParserExtension {
-public:
-	GraphqlDdlParserExtension();
-};
+ParserExtension GraphqlDdlParserExtension();
 
 //! Register quackapi_graphql_tables() + quackapi_graphql_routes() inspection TFs.
 void RegisterQuackapiGraphqlFunctions(ExtensionLoader &loader);

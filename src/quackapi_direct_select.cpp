@@ -37,27 +37,80 @@
 
 namespace duckdb {
 
-bool QuackapiDirectSelect::IsCandidate(const SQLStatement &statement) {
+QuackapiRequestTransaction::~QuackapiRequestTransaction() {
+	Rollback();
+}
+
+void QuackapiRequestTransaction::Begin(Connection &con) {
+	con.context->transaction.BeginTransaction();
+	connection = &con;
+}
+
+void QuackapiRequestTransaction::Commit() {
+	if (connection && connection->HasActiveTransaction()) {
+		connection->context->transaction.Commit();
+	}
+	connection = nullptr;
+}
+
+void QuackapiRequestTransaction::Rollback() {
+	try {
+		if (connection && connection->HasActiveTransaction()) {
+			connection->context->transaction.Rollback(nullptr);
+		}
+	} catch (std::exception &) {
+		// An invalidated database cannot roll back either. The request has its own error to report.
+	}
+	connection = nullptr;
+}
+
+optional_ptr<DataChunk> QuackapiDirectResult::Next() {
+	if (done) {
+		return nullptr;
+	}
+	if (rows) {
+		chunk.Reset();
+		done = !rows->Scan(scan, chunk);
+	} else {
+		done = true;
+	}
+	if (chunk.size() == 0) {
+		return nullptr;
+	}
+	chunk.Flatten();
+	return &chunk;
+}
+
+const char *QuackapiDirectSelect::Obstacle(const SQLStatement &statement) {
 	if (statement.type != StatementType::SELECT_STATEMENT) {
-		return false;
+		return "it is not a SELECT";
 	}
 	auto &query = *statement.Cast<SelectStatement>().node;
-	if (query.type != QueryNodeType::SELECT_NODE || !query.cte_map.map.empty()) {
-		return false;
+	if (query.type != QueryNodeType::SELECT_NODE) {
+		return "it combines queries, as UNION does";
+	}
+	if (!query.cte_map.map.empty()) {
+		return "it has a WITH clause";
 	}
 	auto &select = query.Cast<SelectNode>();
 	if (!select.from_table || !select.groups.group_expressions.empty() || !select.groups.grouping_sets.empty() ||
 	    select.having || select.qualify || select.sample) {
-		return false;
+		return "it groups, filters groups or samples";
 	}
 	if (select.from_table->type == TableReferenceType::EMPTY_FROM) {
-		return !select.where_clause && query.modifiers.empty();
+		return !select.where_clause && query.modifiers.empty() ? nullptr : "it reads no table but filters or sorts";
 	}
-	if (select.from_table->type != TableReferenceType::BASE_TABLE || !select.where_clause) {
-		return false;
+	if (select.from_table->type != TableReferenceType::BASE_TABLE) {
+		return "it reads something other than one table, such as a join, subquery or table function";
 	}
-	return query.modifiers.empty() ||
-	       (query.modifiers.size() == 1 && query.modifiers[0]->type == ResultModifierType::LIMIT_MODIFIER);
+	if (!select.where_clause) {
+		return "it reads a table without a WHERE clause";
+	}
+	if (query.modifiers.empty() ||
+	    (query.modifiers.size() == 1 && query.modifiers[0]->type == ResultModifierType::LIMIT_MODIFIER)) {
+		return nullptr;
+	}
+	return "it has ORDER BY or DISTINCT";
 }
 
 //! Built-in functions that only turn their arguments into a value, plus the clock and random ones.
@@ -87,11 +140,16 @@ static bool IsPureFunction(const BoundScalarFunction &function) {
 	return function.GetCatalogName() == Identifier::SystemCatalog() && PURE.find(function.GetName()) != PURE.end();
 }
 
-static bool IsPureExpression(const Expression &expression) {
+//! `obstacle` receives what is not pure.
+static bool IsPureExpression(const Expression &expression, string &obstacle) {
 	switch (expression.GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF:
 		// Deeper references belong to a query around this one.
-		return expression.Cast<BoundColumnRefExpression>().Depth() == 0;
+		if (expression.Cast<BoundColumnRefExpression>().Depth() == 0) {
+			return true;
+		}
+		obstacle = "it refers to an outer query";
+		return false;
 	case ExpressionClass::BOUND_CONSTANT:
 	case ExpressionClass::BOUND_PARAMETER:
 	case ExpressionClass::BOUND_CASE:
@@ -103,16 +161,19 @@ static bool IsPureExpression(const Expression &expression) {
 		// Casts and comparisons are bound as functions that no catalog lists.
 		if (!BoundCastExpression::IsCast(expression) && !BoundComparisonExpression::IsComparison(expression) &&
 		    !IsPureFunction(function.Function())) {
+			obstacle = "it calls " + function.Function().GetName().GetIdentifierName() +
+			           ", which is not on quackapi's list of functions that only compute a value";
 			return false;
 		}
 		break;
 	}
 	default:
+		obstacle = "it has an aggregate, window, subquery, unnest or lambda";
 		return false;
 	}
 	bool pure = true;
-	ExpressionIterator::EnumerateChildren(expression,
-	                                      [&](const Expression &child) { pure = pure && IsPureExpression(child); });
+	ExpressionIterator::EnumerateChildren(
+	    expression, [&](const Expression &child) { pure = pure && IsPureExpression(child, obstacle); });
 	return pure;
 }
 
@@ -128,9 +189,9 @@ static bool IsObserved(ClientContext &context) {
 	       logger.ShouldLog(TransactionLogType::NAME, TransactionLogType::LEVEL);
 }
 
-static bool ArePure(const vector<unique_ptr<Expression>> &expressions) {
+static bool ArePure(const vector<unique_ptr<Expression>> &expressions, string &obstacle) {
 	for (auto &expression : expressions) {
-		if (!IsPureExpression(*expression)) {
+		if (!IsPureExpression(*expression, obstacle)) {
 			return false;
 		}
 	}
@@ -157,24 +218,26 @@ struct IndexedValue {
 } // namespace
 
 //! Matches a plan that reads one ordinary DuckDB table and calls nothing but pure functions.
-static bool MatchLookup(LogicalOperator &plan, TableLookup &lookup) {
+static bool MatchLookup(LogicalOperator &plan, TableLookup &lookup, string &obstacle) {
+	obstacle = "DuckDB plans it as more than one filtered table";
 	reference<LogicalOperator> node(plan);
 	if (node.get().type == LogicalOperatorType::LOGICAL_LIMIT) {
 		auto &limit = node.get().Cast<LogicalLimit>();
 		if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
 		    limit.offset_val.Type() != LimitNodeType::UNSET) {
+			obstacle = "it has an OFFSET, or a LIMIT that is not a number";
 			return false;
 		}
 		lookup.limit = limit.limit_val.GetConstantValue();
 		node = *node.get().children[0];
 	}
-	if (node.get().type != LogicalOperatorType::LOGICAL_PROJECTION || !ArePure(node.get().expressions)) {
+	if (node.get().type != LogicalOperatorType::LOGICAL_PROJECTION || !ArePure(node.get().expressions, obstacle)) {
 		return false;
 	}
 	lookup.projection = node.get().Cast<LogicalProjection>();
 	node = *node.get().children[0];
 	if (node.get().type != LogicalOperatorType::LOGICAL_FILTER || node.get().HasProjectionMap() ||
-	    !ArePure(node.get().expressions)) {
+	    !ArePure(node.get().expressions, obstacle)) {
 		return false;
 	}
 	lookup.filter = node.get().Cast<LogicalFilter>();
@@ -188,10 +251,12 @@ static bool MatchLookup(LogicalOperator &plan, TableLookup &lookup) {
 	if (!table || !table->IsDuckTable() || get.function.GetName() != "seq_scan" || !get.function.init_global ||
 	    !get.function.init_local || !get.function.function || get.table_filters.HasFilters() || get.dynamic_filters ||
 	    get.at_clause || get.extra_info.sample_options || get.ordinality_idx.IsValid() || !get.projection_ids.empty()) {
+		obstacle = "it reads a view, or a table that is not stored by DuckDB";
 		return false;
 	}
 	for (auto &column : get.GetColumnIds()) {
 		if (column.IsVirtualColumn() || column.HasChildren()) {
+			obstacle = "it reads rowid or part of a nested column";
 			return false;
 		}
 	}
@@ -370,77 +435,140 @@ static unique_ptr<ColumnDataCollection> RunLookup(ClientContext &context, TableL
 	return rows;
 }
 
-unique_ptr<QueryResult> QuackapiDirectSelect::TryRun(Connection &con, const SQLStatement &statement,
-                                                     const identifier_map_t<BoundParameterData> &parameters,
-                                                     bool &applicable) {
+//! Binds the statement as Planner::CreatePlan does, which would build a whole Optimizer for it. False when its types
+//! depend on the values.
+static bool BindStatement(ClientContext &context, const SQLStatement &statement,
+                          const identifier_map_t<BoundParameterData> &parameters, shared_ptr<Binder> &binder,
+                          BoundStatement &bound) {
+	identifier_map_t<BoundParameterData> values;
+	for (auto &parameter : parameters) {
+		values.emplace(parameter.first, BoundParameterData(parameter.second));
+	}
+	BoundParameterMap bound_parameters(values);
+	binder = Binder::CreateBinder(context);
+	binder->SetParameters(bound_parameters);
+	auto copy = statement.Copy();
+	bound = binder->Bind(*copy);
+	if (bound_parameters.rebind) {
+		return false;
+	}
+	for (auto &extension : PlannerExtension::Iterate(context)) {
+		if (extension.post_bind_function) {
+			PlannerExtensionInput input {context, *binder, extension.planner_info.get()};
+			extension.post_bind_function(input, bound);
+		}
+	}
+	return true;
+}
+
+static bool ReadsNothing(const LogicalOperator &plan) {
+	return plan.type == LogicalOperatorType::LOGICAL_PROJECTION && plan.children.size() == 1 &&
+	       plan.children[0]->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN;
+}
+
+string QuackapiDirectSelect::Describe(Connection &con, const SQLStatement &statement,
+                                      const case_insensitive_map_t<LogicalType> &types, bool &reads_table) {
+	auto shape = Obstacle(statement);
+	if (shape) {
+		return shape;
+	}
+	identifier_map_t<BoundParameterData> samples;
+	for (auto &parameter : statement.named_param_map) {
+		auto type = types.find(parameter.first.GetIdentifierName());
+		// 1 is a value of most types, and unlike NULL a usable LIMIT.
+		Value sample(type == types.end() ? LogicalType(LogicalType::VARCHAR) : type->second);
+		auto one = Value("1").DefaultTryCastAs(sample.type());
+		samples.emplace(parameter.first, BoundParameterData(one ? *one : sample));
+	}
+	auto &context = *con.context;
+	string obstacle;
+	reads_table = false;
+	context.RunFunctionInTransaction([&]() {
+		if (IsObserved(context)) {
+			obstacle = "DuckDB is logging or profiling queries, so there has to be one";
+			return;
+		}
+		shared_ptr<Binder> binder;
+		BoundStatement bound;
+		TableLookup lookup;
+		if (!BindStatement(context, statement, samples, binder, bound)) {
+			obstacle = "its types depend on the values it is given";
+		} else if (!binder->GetStatementProperties().modified_databases.empty()) {
+			obstacle = "it changes data";
+		} else if (ReadsNothing(*bound.plan)) {
+			ArePure(bound.plan->expressions, obstacle);
+		} else if (MatchLookup(*bound.plan, lookup, obstacle)) {
+			reads_table = true;
+			LogicalFilter::SplitPredicates(lookup.filter->expressions);
+			bool possible;
+			FindIndexedValues(context, lookup, possible);
+			obstacle = possible ? "" : "no indexed column is compared with =";
+		}
+	});
+	return obstacle;
+}
+
+unique_ptr<QuackapiDirectResult> QuackapiDirectSelect::TryRun(Connection &con, const SQLStatement &statement,
+                                                              const identifier_map_t<BoundParameterData> &parameters,
+                                                              bool &applicable) {
 	for (auto &parameter : statement.named_param_map) {
 		if (parameters.find(parameter.first) == parameters.end()) {
 			return nullptr;
 		}
 	}
 	auto &context = *con.context;
-	unique_ptr<QueryResult> result;
+	auto result = make_uniq<QuackapiDirectResult>();
+	bool ran = false;
 	try {
 		context.RunFunctionInTransaction([&]() {
 			if (IsObserved(context)) {
 				return;
 			}
-			// Planner::CreatePlan would build a whole Optimizer to bind one statement.
-			identifier_map_t<BoundParameterData> values;
-			for (auto &parameter : parameters) {
-				values.emplace(parameter.first, BoundParameterData(parameter.second));
-			}
-			BoundParameterMap bound_parameters(values);
-			auto binder = Binder::CreateBinder(context);
-			binder->SetParameters(bound_parameters);
-			auto copy = statement.Copy();
-			auto bound = binder->Bind(*copy);
-			if (bound_parameters.rebind) {
+			shared_ptr<Binder> binder;
+			BoundStatement bound;
+			if (!BindStatement(context, statement, parameters, binder, bound)) {
 				return;
 			}
-			for (auto &extension : PlannerExtension::Iterate(context)) {
-				if (extension.post_bind_function) {
-					PlannerExtensionInput input {context, *binder, extension.planner_info.get()};
-					extension.post_bind_function(input, bound);
-				}
-			}
-			auto &properties = binder->GetStatementProperties();
 			auto &plan = *bound.plan;
-			if (!properties.modified_databases.empty()) {
+			if (!binder->GetStatementProperties().modified_databases.empty()) {
 				applicable = false;
 				return;
 			}
-			unique_ptr<ColumnDataCollection> rows;
 			TableLookup lookup;
-			if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION && plan.children.size() == 1 &&
-			    plan.children[0]->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN && ArePure(plan.expressions)) {
-				DataChunk row;
-				row.Initialize(context, bound.types, 1);
-				ExpressionExecutor executor(context, plan.expressions);
-				executor.Execute(row);
-				rows = make_uniq<ColumnDataCollection>(context, bound.types);
-				rows->Append(row);
-			} else if (MatchLookup(plan, lookup)) {
-				rows = RunLookup(context, lookup, bound.types, applicable);
+			string obstacle;
+			if (ReadsNothing(plan) && ArePure(plan.expressions, obstacle)) {
+				result->executor = make_uniq<ExpressionExecutor>(context, plan.expressions);
+				result->chunk.Initialize(context, bound.types, 1);
+				result->executor->Execute(result->chunk);
+				result->binder = std::move(binder);
+				result->plan = std::move(bound.plan);
+			} else if (MatchLookup(plan, lookup, obstacle)) {
+				result->rows = RunLookup(context, lookup, bound.types, applicable);
+				if (!result->rows) {
+					return;
+				}
+				result->rows->InitializeScan(result->scan);
+				result->rows->InitializeScanChunk(result->chunk);
 			} else {
 				applicable = false;
-			}
-			if (!rows) {
 				return;
 			}
 			context.InterruptCheck();
-			result = make_uniq<QueryResult>(StatementType::SELECT_STATEMENT, properties, std::move(bound.names),
-			                                std::move(rows), context.GetClientProperties());
+			result->names = std::move(bound.names);
+			result->types = std::move(bound.types);
+			ran = true;
 		});
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		if (error.Type() == ExceptionType::INTERRUPT) {
-			return make_uniq<QueryResult>(std::move(error));
+			result = make_uniq<QuackapiDirectResult>();
+			result->error = std::move(error);
+			return result;
 		}
 		// DuckDB reports every other failure itself, so its messages and error types stay the same.
 		return nullptr;
 	}
-	return result;
+	return ran ? std::move(result) : nullptr;
 }
 
 } // namespace duckdb

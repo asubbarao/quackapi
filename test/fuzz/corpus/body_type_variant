@@ -1,0 +1,6 @@
+POST /body/variant HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 31
+
+{"d":1.5,"value":{"a":[1,"x"]}}

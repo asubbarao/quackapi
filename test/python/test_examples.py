@@ -16,10 +16,7 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-DUCKDB = str(Path(sys.argv[1]).resolve())
-LOAD = f"LOAD '{Path(sys.argv[2]).resolve()}';" if len(sys.argv) > 2 else "LOAD quackapi;"
 BASE = "http://127.0.0.1:8000"
-SHELL = [DUCKDB, "-unsigned", "-no-agent", "-init", "/dev/null"]
 
 
 def local(sql):
@@ -103,6 +100,10 @@ def readme_quotes_the_example():
     assert route in (REPO / "examples/orders/app.sql").read_text(), "README.md quotes an outdated add_order route"
 
 
-readme_quotes_the_example()
-print(f"README.md: {quickstart()} commands answer as shown")
-print(f"examples/orders/README.md: {orders_example()} commands answer as shown, and added orders survive a restart")
+if __name__ == "__main__":
+    DUCKDB = str(Path(sys.argv[1]).resolve())
+    LOAD = f"LOAD '{Path(sys.argv[2]).resolve()}';" if len(sys.argv) > 2 else "LOAD quackapi;"
+    SHELL = [DUCKDB, "-unsigned", "-no-agent", "-init", "/dev/null"]
+    readme_quotes_the_example()
+    print(f"README.md: {quickstart()} commands answer as shown")
+    print(f"examples/orders/README.md: {orders_example()} commands answer as shown, and added orders survive a restart")

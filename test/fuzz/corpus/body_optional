@@ -1,0 +1,6 @@
+PUT /body/optional/4 HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 25
+
+{"price":1.5,"note":null}

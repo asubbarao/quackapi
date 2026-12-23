@@ -32,30 +32,63 @@ include_directories(src/include)
 
 set(EXTENSION_SOURCES
     src/quackapi_extension.cpp
+    src/quackapi_answer.cpp
     src/quackapi_registry.cpp
+    src/quackapi_admin.cpp
+    src/quackapi_admin_page.cpp
+    src/quackapi_saved.cpp
     src/quackapi_server.cpp
     src/quackapi_connection_pool.cpp
     src/quackapi_validation.cpp
     src/quackapi_batteries.cpp
     src/quackapi_direct_select.cpp
+    src/quackapi_group.cpp
     src/quackapi_handler_cache.cpp
     src/quackapi_ddl.cpp
+    src/quackapi_api_keys.cpp
+    src/quackapi_dependencies.cpp
     src/quackapi_auth.cpp
+    src/quackapi_jwt.cpp
+    src/quackapi_login.cpp
+    src/quackapi_tenant.cpp
+    src/quackapi_clause.cpp
+    src/quackapi_hook.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_limits.cpp
+    src/quackapi_live.cpp
+    src/quackapi_live_functions.cpp
+    src/quackapi_metrics.cpp
+    src/quackapi_telemetry_functions.cpp
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
+    src/quackapi_table_routes.cpp
+    src/quackapi_telemetry.cpp
+    src/quackapi_trace.cpp
     src/quackapi_openapi.cpp
+    src/quackapi_param.cpp
+    src/quackapi_password.cpp
     src/quackapi_graphql.cpp
+    src/quackapi_mcp.cpp
     src/quackapi_queue.cpp
+    src/quackapi_recording.cpp
+    src/quackapi_replay.cpp
     src/quackapi_policy.cpp
+    src/quackapi_problem.cpp
     src/quackapi_postgres_call.cpp
+    src/quackapi_paginate.cpp
+    src/quackapi_static.cpp
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp
+    src/quackapi_body_error.cpp
     src/quackapi_write_conflict.cpp
+    src/quackapi_response_cache.cpp
+    src/quackapi_row_stream.cpp
     src/quackapi_row_writer.cpp
-    ${NANOARROW_SOURCES})
+    src/quackapi_arrow.cpp
+    src/quackapi_arrow_codecs.cpp
+    ${NANOARROW_SOURCES}
+    third_party/p256-m/p256-m.c)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
@@ -89,13 +122,14 @@ target_compile_definitions(${EXTENSION_NAME}
 target_compile_definitions(${LOADABLE_EXTENSION_NAME}
                            PRIVATE NANOARROW_NAMESPACE=QuackapiNanoarrow)
 
-# nanoarrow 0.9.0's bundled flatcc pendian.h maps bswap32/64 to TinyCC's
+# nanoarrow's bundled flatcc pendian.h maps bswap32/64 to TinyCC's
 # tcc_bswap32/64 under GCC, which nothing defines; libduckdb.so then fails to
 # link on Linux. Its #ifndef guards take these compiler builtins instead.
 set_source_files_properties(
   ${NANOARROW_SOURCES}
-  PROPERTIES COMPILE_DEFINITIONS
-             "bswap32=__builtin_bswap32;bswap64=__builtin_bswap64")
+  PROPERTIES
+    COMPILE_DEFINITIONS
+    "bswap32=__builtin_bswap32;bswap64=__builtin_bswap64;QUACKAPI_ARROW_CODECS")
 
 # The vendored httplib default backlog is 5. That drops loopback connections
 # when the outbound pool fans out to its 32-client cap before the server can
@@ -104,6 +138,15 @@ target_compile_definitions(${EXTENSION_NAME}
                            PRIVATE CPPHTTPLIB_LISTEN_BACKLOG=SOMAXCONN)
 target_compile_definitions(${LOADABLE_EXTENSION_NAME}
                            PRIVATE CPPHTTPLIB_LISTEN_BACKLOG=SOMAXCONN)
+
+# ES256 signature checks: DuckDB's bundled mbedtls has no elliptic curves, so
+# the P-256 verifier of the same mbedtls release is vendored (see its
+# VENDORED.md).
+target_include_directories(
+  ${EXTENSION_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/p256-m)
+target_include_directories(
+  ${LOADABLE_EXTENSION_NAME}
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/p256-m)
 
 # Auth crypto uses DuckDB's bundled mbedtls (third_party/mbedtls), the SAME
 # static library httpfs and parquet link as `duckdb_mbedtls`.
@@ -187,4 +230,22 @@ if(WIN32)
     POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:duckdb>
             $<TARGET_FILE_DIR:quackapi_serve_threads_test>)
+endif()
+
+# Fuzzing (test/fuzz/README.md). Needs clang: libFuzzer's coverage counters go
+# into quackapi's own code only, so the fuzzer is guided by our request handling
+# and not by DuckDB's planner.
+option(QUACKAPI_FUZZ "Build the HTTP request fuzzer." OFF)
+if(QUACKAPI_FUZZ)
+  target_compile_options(${EXTENSION_NAME} PRIVATE -fsanitize=fuzzer-no-link)
+  add_executable(quackapi_http_fuzzer test/fuzz/quackapi_http_fuzzer.cpp)
+  target_compile_options(quackapi_http_fuzzer PRIVATE -fsanitize=fuzzer-no-link)
+  target_compile_definitions(
+    quackapi_http_fuzzer
+    PRIVATE QUACKAPI_FUZZ_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fuzz")
+  target_include_directories(
+    quackapi_http_fuzzer
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/yyjson/include)
+  target_link_options(quackapi_http_fuzzer PRIVATE -fsanitize=fuzzer)
+  target_link_libraries(quackapi_http_fuzzer duckdb duckdb_yyjson)
 endif()

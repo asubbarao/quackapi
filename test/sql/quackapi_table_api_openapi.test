@@ -1,0 +1,101 @@
+# name: test/sql/quackapi_table_api_openapi.test
+# description: Routes made by CREATE API FOR TABLE describe their filters, bodies and answers in OpenAPI
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TYPE paint AS ENUM ('red', 'blue');
+
+statement ok
+CREATE TABLE cars (
+  id INTEGER PRIMARY KEY,
+  model VARCHAR NOT NULL,
+  seats INTEGER NOT NULL DEFAULT 4,
+  paint paint,
+  extras JSON,
+  "limit" INTEGER,
+  title VARCHAR GENERATED ALWAYS AS (model || '!')
+);
+
+statement ok
+CREATE API FOR TABLE cars WRITABLE;
+
+statement ok
+CREATE TEMP TABLE spec AS
+SELECT json_extract(decode(body), '$.paths."/cars"') AS many, json_extract(decode(body), '$.paths."/cars/{id}"') AS one
+FROM quackapi_request('GET', '/openapi.json');
+
+query II
+SELECT json_keys(many), json_keys(one) FROM spec;
+----
+[get, post]	[get, put, patch, delete]
+
+# Every filter is listed with its type; a column named limit is filtered as limit__eq.
+query II
+SELECT p ->> 'name', p -> 'schema' FROM (SELECT unnest(json_extract(many, '$.get.parameters[*]')) AS p FROM spec)
+WHERE p ->> 'name' IN ('limit', 'after', 'sort', 'seats__gte', 'paint', 'paint__in', 'paint__gt', 'model__contains', 'extras', 'extras__isnull', 'limit__eq')
+ORDER BY 1;
+----
+after	{"type":"integer"}
+extras__isnull	{"type":"boolean"}
+limit	{"type":"integer","minimum":1,"maximum":1000,"default":100}
+limit__eq	{"type":"integer"}
+model__contains	{"type":"string"}
+paint	{"type":"string","enum":["red","blue"]}
+paint__in	{"type":"string"}
+seats__gte	{"type":"integer"}
+sort	{"type":"string"}
+
+query I
+SELECT list_unique(json_extract_string(many, '$.get.parameters[*].name')) = json_array_length(many, '$.get.parameters') FROM spec;
+----
+true
+
+# Required follows NOT NULL and defaults; an update requires nothing and generated columns are not fields.
+query III
+SELECT json_extract(many, '$.post.requestBody.content."application/json".schema.required'),
+  json_extract(one, '$.put.requestBody.content."application/json".schema.required'),
+  json_extract(one, '$.patch.requestBody.content."application/json".schema.required')
+FROM spec;
+----
+["id","model"]	["model"]	NULL
+
+query I
+SELECT json_extract(many, '$.post.requestBody.content."application/json".schema') FROM spec;
+----
+{"type":"object","properties":{"id":{"type":"integer"},"model":{"type":"string"},"seats":{"type":"integer"},"paint":{"anyOf":[{"type":"string","enum":["red","blue"]},{"type":"null"}]},"extras":{},"limit":{"anyOf":[{"type":"integer"},{"type":"null"}]}},"required":["id","model"],"additionalProperties":false}
+
+query IIIII
+SELECT json_keys(many, '$.get.responses'), json_keys(many, '$.post.responses'), json_keys(one, '$.get.responses'), json_keys(one, '$.patch.responses'), json_keys(one, '$.delete.responses') FROM spec;
+----
+[200, 422]	[201, 422, 403, 409]	[200, 422, 404]	[200, 422, 404, 403, 409]	[204, 422, 404, 403, 409]
+
+query II
+SELECT json_extract_string(many, '$.get.responses.200.content."application/json".schema.type'), json_keys(one, '$.get.responses.200.content."application/json".schema.properties') FROM spec;
+----
+array	[id, model, seats, paint, extras, limit, title]
+
+query I
+SELECT json_extract_string(one, '$.patch.parameters[*].name') FROM spec;
+----
+[id]
+
+# The description follows the table, and survives its loss.
+statement ok
+ALTER TABLE cars ADD COLUMN doors INTEGER;
+
+query I
+SELECT json_contains(json_extract(decode(body), '$.paths."/cars".post.requestBody'), '{"content":{"application/json":{"schema":{"properties":{"doors":{}}}}}}') FROM quackapi_request('GET', '/openapi.json');
+----
+true
+
+statement ok
+DROP TABLE cars;
+
+query II
+SELECT status, json_valid(decode(body)) FROM quackapi_request('GET', '/openapi.json');
+----
+200	true

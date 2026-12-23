@@ -9,7 +9,7 @@ SELECT * FROM quackapi_serve(
   8000, host := '127.0.0.1',
   query_timeout_ms := 30000,
   max_response_bytes := 16777216,
-  max_pending_requests := 256
+  max_pending_requests := 10000
 );
 
 SELECT status, body FROM quackapi_request(
@@ -17,22 +17,23 @@ SELECT status, body FROM quackapi_request(
 );
 ```
 
-The defaults are a 30-second execution budget, a 16 MiB response cap, and 256
-pending HTTP worker tasks (accepted connections). Configure the defaults with
-`quackapi_query_timeout_ms`, `quackapi_max_response_bytes`, and
-`quackapi_max_pending_requests`, or pass the named server options. In-process
+The defaults are a 30-second execution budget, a 16 MiB response cap, 10,000
+open connections beyond one per worker and 1,000 open streams. Configure the
+defaults with `quackapi_query_timeout_ms`, `quackapi_max_response_bytes`,
+`quackapi_max_pending_requests` and `quackapi_max_streams`, or pass the named server options. In-process
 requests accept the execution and response options too. All limits must be
-positive; their maximum values are one day, 1 GiB, and 100,000 pending requests.
+positive; their maximum values are one day, 1 GiB, and 100,000 pending requests or streams.
 
 A shared watchdog interrupts an active DuckDB connection when its budget
 expires. Middleware and GraphQL inherit the request budget; outbound HTTP
 workers inherit the current deadline. An expired ordinary request returns 504.
 An oversized ordinary response returns 507. JSON rows are encoded once while
 fetching DuckDB result chunks, with the exact JSON byte count checked before
-each row is appended. Arrow responses project the native chunk vectors into
-DuckDB's Arrow converter and check the encoded size after each record batch.
-Both formats retain the completed HTTP body in memory; Arrow IPC stream format
-does not imply progressive network delivery. The completed uncompressed body is
+each row is appended. Arrow responses collect the rows into record batches of
+about 1 MiB and check the encoded size after each. Both formats retain the
+completed HTTP body in memory unless the route has `WITH (stream := true)`. An
+[Arrow request body](guide/request-bodies.md#arrow-many-rows-at-once) may take no
+more than `max_request_bytes` before and after decompression. The completed uncompressed body is
 checked before compression. The response cap does not replace DuckDB's
 `memory_limit`: query operators and materialized results can allocate memory
 before serialization.
@@ -75,17 +76,33 @@ runs once and answers 409 at once: one that calls `quackapi_post`,
 than `range`. SQL sent to an exec route or to `quackapi_selfdispatch` is never
 run again.
 
+An attached SQLite file has one writer at a time, and its `database is locked`
+error is handled the same way. Put a file that requests write to in WAL mode
+(`PRAGMA journal_mode = WAL`, once, with any SQLite client). In SQLite's default
+mode readers and the writer block each other, so concurrent writes are slow and
+some still answer 409.
+
 PostgreSQL access uses DuckDB's `postgres` extension and its connection and
 query controls. The former quackapi-specific `pg_dsn` execution path is removed.
 
 The HTTP server keeps at most `worker_threads + max_pending_requests` connections
-open. Connections past that are closed; the admission mechanism does not promise
-an HTTP 503 response. Active requests remain bounded by `worker_threads`.
+open, and up to `max_streams` streams besides. On Linux and macOS `quackapi_serve`
+raises the process's own limit on open files (`ulimit -n`) as far as the system lets
+it. If that is still too low for all of these, it accepts fewer connections, so that
+queries can always open the files they need. Connections past the limit are closed;
+the admission mechanism does not promise an HTTP 503 response. A stream past
+`max_streams` gets one.
+
+The others wait for a worker for as long as it takes; `keep_alive_timeout_sec` closes
+only connections with no request waiting. Lower `max_pending_requests` to turn clients
+away instead of letting them wait. What happens when slow requests hold up the workers
+is in [Running a server](guide/running-a-server.md#how-many-requests-at-once).
 
 SSE applies a finite execution budget to each query/fetch operation and a
 cumulative output cap. Once headers have been sent, a limit closes the stream;
 it cannot change its HTTP status. The initial result is retained for streaming,
-so starting a stream executes its query once. Long-lived idle streams are not
+so starting a stream executes its query once. An answer from a route `WITH (stream := true)` has the execution
+budget for each piece and no output cap. Long-lived idle streams are not
 terminated merely because the ordinary request budget elapsed.
 
 Cancellation is cooperative. DuckDB operators must observe interruption, and
@@ -123,6 +140,10 @@ the smaller of the route limit and server ceiling. Routes with no override keep
 8 MiB even when the server ceiling is raised. The header/body reader enforces
 this for Content-Length and chunked transfers; supported request decompression
 is also bounded. Unsupported request content encodings return 415.
+
+A JSON request body may nest objects and arrays 256 levels deep; a deeper one is
+a 422. DuckDB converts JSON to `VARIANT` by recursion, so without a limit one
+request could overflow the stack and end the process.
 
 `cancel_on_disconnect := true` on `quackapi_serve` enables ordinary-route
 cancellation on downstream socket EOF. The default is false to preserve clients

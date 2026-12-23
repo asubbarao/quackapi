@@ -1,0 +1,107 @@
+# name: test/sql/quackapi_cache_scopes.test
+# description: scopes and quotas of API keys hold for cached answers and static folders
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE AUTH site AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('site', 'reader-key', 'reader', scopes := ['read']);
+
+statement ok
+FROM quackapi_add_api_key('site', 'other-key', 'other', scopes := ['write']);
+
+statement ok
+FROM quackapi_add_api_key('site', 'small-key', 'small', scopes := ['read'], quota := 2, quota_per := 'month');
+
+statement ok
+CREATE ROUTE total GET '/total' REQUIRE site SCOPE 'read' CACHE TTL '1h' AS SELECT 1 AS n;
+
+statement ok
+CREATE STATIC files '/files' FROM 'test/fixtures/static_site' REQUIRE site SCOPE 'read';
+
+statement ok
+CREATE MACRO ask(path, key) AS TABLE
+  SELECT status, headers['X-Cache'] AS cache FROM quackapi_request('GET', path, headers := MAP {'X-API-Key': key});
+
+query II
+FROM ask('/total', 'reader-key');
+----
+200	MISS
+
+query II
+FROM ask('/total', 'reader-key');
+----
+200	HIT
+
+# The answer is there, and still not for a key without the scope.
+query II
+FROM ask('/total', 'other-key');
+----
+403	NULL
+
+query I
+SELECT status FROM ask('/files/digits.txt', 'reader-key');
+----
+200
+
+query I
+SELECT status FROM ask('/files/digits.txt', 'other-key');
+----
+403
+
+query I
+SELECT status FROM quackapi_request('GET', '/files/digits.txt');
+----
+401
+
+# A cached answer and a file each count toward the quota.
+query II
+FROM ask('/total', 'small-key');
+----
+200	HIT
+
+query I
+SELECT status FROM ask('/files/digits.txt', 'small-key');
+----
+200
+
+query II
+FROM ask('/total', 'small-key');
+----
+429	NULL
+
+query I
+SELECT status FROM ask('/files/digits.txt', 'small-key');
+----
+429
+
+query III
+SELECT u.route, u.requests, u.refused FROM quackapi_api_key_usage() u JOIN quackapi_api_keys() k USING (key_id) WHERE k.subject = 'small' ORDER BY u.route;
+----
+files	1	1
+total	1	1
+
+# A group's scope adds to a folder's own.
+statement ok
+CREATE GROUP team WITH (prefix = '/team', auth = site, scope = 'write');
+
+statement ok
+CREATE STATIC shared '/shared' FROM 'test/fixtures/static_site' SCOPE 'read' GROUP team;
+
+query II
+SELECT prefix, require_scope FROM quackapi_statics() WHERE name = 'shared';
+----
+/team/shared	read write
+
+query I
+SELECT status FROM ask('/team/shared/digits.txt', 'reader-key');
+----
+403
+
+statement error
+CREATE STATIC open_scope '/open' FROM 'test/fixtures/static_site' SCOPE 'read';
+----
+SCOPE needs REQUIRE

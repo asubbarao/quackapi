@@ -23,6 +23,7 @@ The results then go in the [Speed section](../README.md#speed) of the main page.
 | `run.sh`, `routes.sql`, `fastapi_app.py`, `scenarios/`, `report.sql` | The first comparison harness: four endpoints over one Postgres database, loaded with [k6](https://k6.io) |
 | `llm_*`, `fanout_*`, `mock_upstream.py` | Endpoints that call another service, one call or many at once |
 | [`large_response.sql`](large_response.sql) | Compares JSON and Arrow output for a large result |
+| [`arrow/`](arrow/run.py) | Times JSON and Arrow, answers and inserts, in quackapi and in FastAPI. The command is at the top of `run.py` |
 | [LLM_GATEWAY.md](LLM_GATEWAY.md), [PG_ATTACH_CONCURRENCY.md](PG_ATTACH_CONCURRENCY.md) | Investigations of two slowdowns, on the versions they name. Causes and fixes, not a comparison |
 
 ## Run the first harness
