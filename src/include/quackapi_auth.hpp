@@ -11,6 +11,7 @@
 
 namespace duckdb {
 
+class Connection;
 class DatabaseInstance;
 class ExtensionLoader;
 
@@ -47,12 +48,19 @@ struct QuackapiAuthResult {
 	//! Non-string / nested JSON values are stored as compact JSON text.
 	//! Absent claims are simply missing from the map (bind SQL NULL).
 	unordered_map<string, string> claims;
+	//! For an API key: what its requests are counted on.
+	shared_ptr<QuackapiApiKeyMeter> api_key;
+	//! Seconds for a Retry-After header; 0 = none.
+	int64_t retry_after = 0;
 	//! Why a token was refused. For the operator only; never part of an HTTP response.
 	string reason;
 	//! Unix second at which the credential stops being accepted; 0 = never. Open streams end then.
 	int64_t expires_at = 0;
 	//! The credential came from a cookie, which a browser also sends for other sites' pages.
 	bool from_cookie = false;
+	//! The caller's own database, for a scheme with TENANT_CLAIM. Everything the request runs must go through
+	//! QuackapiEnterTenant with it.
+	string tenant_database;
 };
 
 //! Policy engine for one CREATE AUTH scheme against a raw credential string
@@ -73,6 +81,20 @@ string ExtractAuthString(const QuackapiAuth &auth, const case_insensitive_map_t<
 QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
                              const case_insensitive_map_t<string> &headers);
 
+//! What the scheme says about a caller whose credential was accepted when the request was recorded.
+QuackapiAuthResult QuackapiAcceptRecordedClaims(DatabaseInstance &db, const string &require_auth,
+                                                const unordered_map<string, string> &claims);
+//! Whether callers under this scheme each have a database of their own.
+bool QuackapiAuthHasTenants(DatabaseInstance &db, const string &require_auth);
+//! For checking a handler at CREATE time: with such a scheme, enter the database of any tenant, because the tables are
+//! theirs and not the shared database's. Throws when no tenant's database is attached.
+void QuackapiEnterExampleTenant(Connection &connection, const string &require_auth);
+
+//! The second half of the check, once the credential was accepted and the request is about to run: `require_scope`
+//! (every one of them) and the quota of an API key. Counts the request in the key's usage under `route`. False when
+//! the request must not run; `auth` then holds the answer.
+bool QuackapiAuthorize(QuackapiAuthResult &auth, const string &require_scope, const string &route);
+
 //===--------------------------------------------------------------------===//
 // CREATE AUTH / DROP AUTH parser extension (mirrors CREATE ROUTE pattern)
 //===--------------------------------------------------------------------===//
@@ -85,7 +107,6 @@ ParserExtension AuthDdlParserExtension();
 //===--------------------------------------------------------------------===//
 
 TableFunction GetQuackapiAuthsFunction();
-TableFunction GetQuackapiAddApiKeyFunction();
 
 //! Register the SQL auth verifier used by REST route authentication.
 void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader);

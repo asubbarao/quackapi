@@ -25,9 +25,12 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Many rows in one request as Arrow, from pyarrow, pandas, Polars or JavaScript | [Request bodies](guide/request-bodies.md#arrow-many-rows-at-once) | `quackapi_arrow_body.test`, `test/python/test_arrow.py` |
 | Password hashing | [Auth](guide/auth.md#passwords) | `quackapi_passwords.test` |
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
+| API keys that expire, with scopes, quotas and usage; rotating and revoking them | [API keys](guide/api-keys.md) | `quackapi_api_keys.test`, `test/python/test_api_keys.py` |
+| Scopes for keys and tokens on routes, groups, streams, GraphQL and table APIs | [API keys](guide/api-keys.md#scopes) | `quackapi_api_keys.test` |
 | Tokens from Auth0, Okta, Google, Cognito and similar (RS256, ES256), with issuer and audience checks | [Auth](guide/auth.md#tokens-from-an-identity-provider) | `test/python/test_identity_provider.py`, `quackapi_jwt_provider.test` |
 | Browser sign-in through those providers (OpenID Connect) | [Auth](guide/auth.md#signing-in-from-a-browser) | `test/python/test_browser_login.py`, `quackapi_login.test` |
 | Browser sessions in a cookie, with an `Origin` check on writes | [Auth](guide/auth.md#your-own-sessions) | `test/python/test_identity_provider.py` |
+| One database per tenant, chosen by a claim in the token | [Auth](guide/auth.md#one-database-per-tenant) | `test/python/test_tenants.py` |
 | `REQUIRE`, groups and middleware on event streams and WebSockets | [Streams](guide/stream.md#who-may-open-a-stream) | `test/python/test_identity_provider.py` |
 | Row access and masking policies | [Policies](guide/policies.md) | `quackapi_policy.test` |
 | Route groups with a shared prefix and sign-in | [Groups](guide/groups.md) | `quackapi_group.test` |
@@ -39,6 +42,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Routes that also run on a schedule | [Schedules](guide/scheduled-routes.md) | `quackapi_schedule_cronjob.test` |
 | Endpoints that run the SQL they are sent | [SQL over HTTP](guide/sql-over-http.md) | `quackapi_exec_route.test`, `quackapi_selfdispatch.test` |
 | What a server is doing now, cancelling a request, numbers per route | [Running a server](guide/running-a-server.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
+| Admin page | [The admin page](guide/admin-page.md) | `quackapi_admin.test`, `test/python/test_admin_page.py`, `test/python/test_admin_page_browser.py` |
 | Calls to other services | [Outbound HTTP](curl_httpfs.md) | `quackapi_get.test`, `quackapi_post_typed_rows.test` |
 | Read-only GraphQL over chosen tables | [GraphQL](guide/graphql-v0.md) | `quackapi_graphql.test` |
 | `/openapi.json`, `/docs`, `/redoc` | [OpenAPI](guide/openapi.md) | `quackapi_openapi_contract_regression.test` |
@@ -52,8 +56,12 @@ Each row names the test that proves it. Test names without a folder are in `test
 | CORS | [Functions](reference/functions.md) | `test/ultra/` |
 | SQL at server start and stop, and a limit on how long a stop takes | [Hooks](guide/hooks.md) | `quackapi_hooks.test`, `test/python/test_cache_files_pages.py` |
 | gzip and zstd | [Compression](guide/compression.md) | `quackapi_compression.test` |
+| Stage times, `/metrics`, traces, live tail | [Monitoring](guide/monitoring.md) | `test/python/test_monitoring.py` |
+| Which path each handler runs on, and why | [Monitoring](guide/monitoring.md#why-a-route-is-fast-or-slow) | `quackapi_execution_path.test` |
 | Request log, recent requests, request ids | [Running a server](guide/running-a-server.md) | `quackapi_access_log.test`, `quackapi_requests_ring.test` |
 | Routes, sign-in and the rest kept in the database file | [After a restart](guide/after-a-restart.md) | `quackapi_saved.test`, `quackapi_saved_versions.test`, `test/python/test_saved_definitions.py` |
+| Which routes a schema change breaks | [Catching breaking changes](guide/catch-breaking-changes.md) | `quackapi_check.test` |
+| Recorded requests, replayed against new code | [Catching breaking changes](guide/catch-breaking-changes.md#record-real-requests) | `quackapi_record.test`, `quackapi_replay.test`, `test/python/test_record_replay.py` |
 | Limits on time, size and memory | [Request budgets](RESOURCE_LIMITS.md) | `quackapi_resource_limits.test` |
 | Calling a route from SQL, for tests | [`test/README.md`](../test/README.md) | `quackapi_request.test` |
 | Reading routes and models out of FastAPI, Rails, Express and Gin code | [Import](from-fastapi.md) | `quackapi_from_x_native.test` |

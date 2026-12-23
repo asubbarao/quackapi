@@ -76,6 +76,12 @@ runs once and answers 409 at once: one that calls `quackapi_post`,
 than `range`. SQL sent to an exec route or to `quackapi_selfdispatch` is never
 run again.
 
+An attached SQLite file has one writer at a time, and its `database is locked`
+error is handled the same way. Put a file that requests write to in WAL mode
+(`PRAGMA journal_mode = WAL`, once, with any SQLite client). In SQLite's default
+mode readers and the writer block each other, so concurrent writes are slow and
+some still answer 409.
+
 PostgreSQL access uses DuckDB's `postgres` extension and its connection and
 query controls. The former quackapi-specific `pg_dsn` execution path is removed.
 

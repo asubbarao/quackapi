@@ -110,6 +110,8 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `HTMLResponse`, `PlainTextResponse` | a column named `html` or `text` |
 | `response_model` | the columns in your `SELECT` |
 | `Depends(api_key)`, `HTTPBearer` | `CREATE AUTH …` and `REQUIRE …` |
+| `Security(…, scopes=[…])` | [`REQUIRE … SCOPE '…'`](guide/api-keys.md#scopes) |
+| An API key table with expiry, quotas and usage (your own code) | [built in](guide/api-keys.md) |
 | `APIRouter(prefix=…, dependencies=…)` | `CREATE GROUP v1 WITH (prefix=…, auth=…)` |
 | `@app.middleware("http")` | [`CREATE MIDDLEWARE`](MIDDLEWARE.md) |
 | `CORSMiddleware` | `cors_origins := '…'` in `quackapi_serve` |

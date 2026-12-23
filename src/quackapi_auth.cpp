@@ -22,9 +22,14 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_statement.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
+#include "yyjson.hpp"
+
 namespace duckdb {
+
+using namespace duckdb_yyjson; // NOLINT
 
 //===--------------------------------------------------------------------===//
 // Crypto helpers. DuckDB-bundled mbedtls (same as httpfs/parquet), so auth
@@ -280,35 +285,51 @@ static string ClaimsToJson(const unordered_map<string, string> &claims) {
 	return out;
 }
 
-QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_name, const string &auth_string) {
-	QuackapiAuth auth;
-	if (!QuackapiState::Get(db).GetAuth(scheme_name, auth)) {
-		return FailClosedUnconfiguredScheme();
+//! `accepted`, in the database that its claim names under a scheme with a TENANT_CLAIM. Refused when there is
+//! none.
+static QuackapiAuthResult ChooseTenant(DatabaseInstance &db, const QuackapiAuth &auth, QuackapiAuthResult accepted) {
+	if (auth.tenant_claim.empty()) {
+		return accepted;
 	}
+	auto claim = accepted.claims.find(auth.tenant_claim);
+	accepted.tenant_database =
+	    claim == accepted.claims.end() ? string() : QuackapiFindTenantDatabase(db, claim->second);
+	if (!accepted.tenant_database.empty()) {
+		return accepted;
+	}
+	QuackapiAuthResult refused;
+	refused.status = 403;
+	refused.body = DetailJson("No database for this account");
+	refused.reason = "claim \"" + auth.tenant_claim + "\" does not name an attached tenant database";
+	return refused;
+}
 
+static QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const QuackapiAuth &auth, const string &auth_string) {
 	if (auth.kind == QuackapiAuthKind::API_KEY) {
 		if (auth_string.empty()) {
 			return Fail401("Not authenticated", "ApiKey");
 		}
-		string hash = QuackapiSha256(auth_string);
-		auto keys = QuackapiState::Get(db).SnapshotApiKeys(auth.name);
-		string subject;
-		bool matched = false;
-		for (auto &entry : keys) {
-			if (QuackapiConstantTimeEquals(hash, entry.key_hash)) {
-				if (!matched) {
-					subject = entry.subject;
-					matched = true;
-				}
+		auto match = QuackapiState::Get(db).ApiKeys().Find(auth.name, QuackapiSha256(auth_string),
+		                                                   Timestamp::GetCurrentTimestamp().value);
+		if (match.status != QuackapiApiKeyMatch::Status::VALID) {
+			// The client does not learn that a key was once good.
+			auto failed = Fail401("Invalid authentication credentials");
+			if (match.status == QuackapiApiKeyMatch::Status::EXPIRED) {
+				failed.reason = "the API key has expired";
+			} else if (match.status == QuackapiApiKeyMatch::Status::REVOKED) {
+				failed.reason = "the API key was revoked";
 			}
-		}
-		if (!matched) {
-			return Fail401("Invalid authentication credentials");
+			return failed;
 		}
 		QuackapiAuthResult ok;
 		ok.ok = true;
 		ok.status = 200;
-		ok.claims["sub"] = subject;
+		ok.claims["sub"] = std::move(match.subject);
+		ok.claims["key_id"] = std::move(match.id);
+		if (!match.scopes.empty()) {
+			ok.claims["scope"] = std::move(match.scopes);
+		}
+		ok.api_key = std::move(match.meter);
 		return ok;
 	}
 
@@ -334,7 +355,15 @@ QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_n
 	ok.status = 200;
 	ok.claims = std::move(token.claims);
 	ok.expires_at = token.expires_at;
-	return ok;
+	return ChooseTenant(db, auth, std::move(ok));
+}
+
+QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_name, const string &auth_string) {
+	QuackapiAuth auth;
+	if (!QuackapiState::Get(db).GetAuth(scheme_name, auth)) {
+		return FailClosedUnconfiguredScheme();
+	}
+	return VerifyAuthScheme(db, auth, auth_string);
 }
 
 //===--------------------------------------------------------------------===//
@@ -357,9 +386,94 @@ QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
 	bool from_cookie = false;
 	string auth_string = ExtractAuthString(auth, headers, &from_cookie);
 
-	auto result = VerifyAuthScheme(db, require_auth, auth_string);
+	auto result = VerifyAuthScheme(db, auth, auth_string);
 	result.from_cookie = from_cookie;
 	return result;
+}
+
+QuackapiAuthResult QuackapiAcceptRecordedClaims(DatabaseInstance &db, const string &require_auth,
+                                                const unordered_map<string, string> &claims) {
+	QuackapiAuthResult accepted;
+	accepted.ok = true;
+	accepted.status = 200;
+	accepted.claims = claims;
+	QuackapiAuth auth;
+	QuackapiState::Get(db).GetAuth(require_auth, auth);
+	return ChooseTenant(db, auth, std::move(accepted));
+}
+
+bool QuackapiAuthHasTenants(DatabaseInstance &db, const string &require_auth) {
+	QuackapiAuth auth;
+	return !require_auth.empty() && QuackapiState::Get(db).GetAuth(require_auth, auth) && !auth.tenant_claim.empty();
+}
+
+void QuackapiEnterExampleTenant(Connection &connection, const string &require_auth) {
+	auto &db = *connection.context->db;
+	if (!QuackapiAuthHasTenants(db, require_auth)) {
+		return;
+	}
+	auto example = QuackapiExampleTenantDatabase(db);
+	if (example.empty()) {
+		throw InvalidInputException("Auth \"%s\" has a TENANT_CLAIM, so the handler is checked against a tenant's "
+		                            "database, and none is attached: ATTACH '<file>' AS tenant_<claim value> first",
+		                            require_auth);
+	}
+	QuackapiEnterTenant(connection, example);
+}
+
+//===--------------------------------------------------------------------===//
+// Scopes and quotas
+//===--------------------------------------------------------------------===//
+
+//! What a token or key may do, separated by spaces. Providers differ in where they put it: `scope` is the standard,
+//! Okta and Microsoft use `scp`, and Auth0 has `permissions`. Each is text or a JSON list.
+static string GrantedScopes(const unordered_map<string, string> &claims) {
+	string granted;
+	for (auto name : {"scope", "scp", "permissions"}) {
+		auto claim = claims.find(name);
+		if (claim == claims.end() || claim->second.empty() || claim->second[0] == '{') {
+			continue;
+		}
+		auto &text = claim->second;
+		if (text[0] != '[') {
+			granted += text + " ";
+			continue;
+		}
+		std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> document(yyjson_read(text.data(), text.size(), 0),
+		                                                                 yyjson_doc_free);
+		size_t index, count;
+		yyjson_val *element;
+		yyjson_arr_foreach(yyjson_doc_get_root(document.get()), index, count, element) {
+			if (yyjson_is_str(element)) {
+				granted += string(yyjson_get_str(element), yyjson_get_len(element)) + " ";
+			}
+		}
+	}
+	return granted;
+}
+
+bool QuackapiAuthorize(QuackapiAuthResult &auth, const string &require_scope, const string &route) {
+	if (!auth.ok) {
+		return false;
+	}
+	const auto now = auth.api_key ? Timestamp::GetCurrentTimestamp().value : 0;
+	if (!require_scope.empty() && !QuackapiScopesInclude(GrantedScopes(auth.claims), require_scope)) {
+		if (auth.api_key) {
+			QuackapiApiKeys::CountRefused(*auth.api_key, route, now);
+		}
+		auth.ok = false;
+		auth.status = 403;
+		auth.body = DetailJson("Not enough permissions");
+		auth.www_authenticate = "Bearer scope=\"" + require_scope + "\"";
+		return false;
+	}
+	if (auth.api_key && !QuackapiApiKeys::Charge(*auth.api_key, route, now, auth.retry_after)) {
+		auth.ok = false;
+		auth.status = 429;
+		auth.body = DetailJson("API key quota exceeded");
+		return false;
+	}
+	return true;
 }
 
 //===--------------------------------------------------------------------===//
@@ -559,9 +673,9 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 		return "JWT requires ( SECRET '<secret>' ) or ( JWKS '<address>', ... )";
 	}
 	unordered_map<string, string> options;
-	auto parse_error =
-	    QuackapiParseOptions(rest, "JWT", {"SECRET", "JWKS", "ISSUER", "AUDIENCE", "AUDIENCE_CLAIM", "COOKIE", "SCOPE"},
-	                         {"ALGORITHM", "LEEWAY", "REFRESH"}, options);
+	auto parse_error = QuackapiParseOptions(
+	    rest, "JWT", {"SECRET", "JWKS", "ISSUER", "AUDIENCE", "AUDIENCE_CLAIM", "COOKIE", "TENANT_CLAIM", "SCOPE"},
+	    {"ALGORITHM", "LEEWAY", "REFRESH"}, options);
 	if (!parse_error.empty()) {
 		return parse_error;
 	}
@@ -607,6 +721,7 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 		}
 		auth.audience_claim = options["AUDIENCE_CLAIM"];
 	}
+	auth.tenant_claim = options["TENANT_CLAIM"];
 	auth.cookie = options["COOKIE"];
 	for (unsigned char c : auth.cookie) {
 		if (c <= ' ' || c >= 0x7f || strchr("()<>@,;:\\\"/[]?={}", c)) {
@@ -638,6 +753,7 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 //!                                            AUDIENCE '<aud>' [, REFRESH <seconds> ] [, SCOPE '<scopes>' ] [, <check>
 //!                                            ...] );
 //!     <check>: ISSUER '<iss>' | AUDIENCE '<aud>' | AUDIENCE_CLAIM '<claim>' | COOKIE '<name>' | LEEWAY <seconds>
+//!              | TENANT_CLAIM '<claim>'
 //!   DROP AUTH <name>;
 ParserExtensionParseResult AuthDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -688,40 +804,6 @@ string AuthStatement::Apply(ClientContext &context) {
 	return StringUtil::Format("Auth %s: %s", auth.name, QuackapiAuthKindName(auth.kind));
 }
 
-//===--------------------------------------------------------------------===//
-// quackapi_add_api_key(auth_name, raw_key, subject) → subject
-//===--------------------------------------------------------------------===//
-
-struct AddApiKeyBindData : public TableFunctionData {
-	string auth_name;
-	string raw_key;
-	string subject;
-	bool finished = false;
-};
-
-unique_ptr<FunctionData> AddApiKeyBind(ClientContext &, TableFunctionBindInput &input,
-                                       vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto bind_data = make_uniq<AddApiKeyBindData>();
-	bind_data->auth_name = input.inputs[0].GetValue<string>();
-	bind_data->raw_key = input.inputs[1].GetValue<string>();
-	bind_data->subject = input.inputs[2].GetValue<string>();
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("subject");
-	return std::move(bind_data);
-}
-
-void AddApiKeyExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<AddApiKeyBindData>();
-	if (bind_data.finished) {
-		return;
-	}
-	auto subject = QuackapiState::Get(*context.db).AddApiKey(bind_data.auth_name, bind_data.raw_key, bind_data.subject);
-	QuackapiKeepSaved(context);
-	output.SetValue(0, 0, Value(subject));
-	output.SetChildCardinality(1);
-	bind_data.finished = true;
-}
-
 } // namespace
 
 ParserExtension AuthDdlParserExtension() {
@@ -745,7 +827,8 @@ TableFunction GetQuackapiAuthsFunction() {
 	     {"audience", LogicalType::VARCHAR},
 	     {"jwks", LogicalType::VARCHAR},
 	     {"keys_loaded", LogicalType::BIGINT},
-	     {"keys_error", LogicalType::VARCHAR}},
+	     {"keys_error", LogicalType::VARCHAR},
+	     {"tenant_claim", LogicalType::VARCHAR}},
 	    [](ClientContext &context, const vector<Value> &) {
 		    vector<AuthListing> listing;
 		    for (auto &auth : QuackapiState::Get(*context.db).SnapshotAuths()) {
@@ -769,13 +852,9 @@ TableFunction GetQuackapiAuthsFunction() {
 		            text(auth.audience),
 		            text(auth.jwks_url),
 		            auth.jwks_url.empty() ? Value(LogicalType::BIGINT) : Value::BIGINT(entry.keys.keys),
-		            text(entry.keys.error)};
+		            text(entry.keys.error),
+		            text(auth.tenant_claim)};
 	    });
-}
-
-TableFunction GetQuackapiAddApiKeyFunction() {
-	return TableFunction("quackapi_add_api_key", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                     AddApiKeyExec, AddApiKeyBind);
 }
 
 } // namespace duckdb

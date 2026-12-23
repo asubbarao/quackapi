@@ -91,6 +91,8 @@ SELECT $body.amount AS amount, $body.payload AS payload;
 ```
 
 The amount binds directly to DECIMAL while only the flexible leaf uses VARIANT.
+A body that doesn't fit is a 422 naming the first part that is wrong, such as
+`"loc":["body","moves",1,"stock_id"]` for the second element of `moves`.
 See [validation and nullability](../PYDANTIC_PARITY.md) for BODY SCHEMA
 intersections and OpenAPI behavior. JSON responses still have JSON's limited
 type vocabulary; use [typed Arrow/Parquet receipts](extension-composition.md#typed-arrow-and-parquet-replies)

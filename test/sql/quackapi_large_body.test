@@ -1,0 +1,172 @@
+# name: test/sql/quackapi_large_body.test
+# description: Large and awkward JSON body values bind as they did before the copies were removed
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE ROUTE note POST '/note' PARAM note VARCHAR AS SELECT length($note) AS characters, md5($note) AS digest;
+
+statement ok
+CREATE ROUTE loose POST '/loose' AS SELECT $v::INTEGER AS v;
+
+statement ok
+CREATE ROUTE text POST '/text' AS SELECT length($v) AS n, left($v, 12) AS head;
+
+statement ok
+CREATE ROUTE variant POST '/variant' PARAM value VARIANT AS SELECT $value AS value, typeof($value) AS t;
+
+statement ok
+CREATE ROUTE bounded POST '/bounded' PARAM note VARCHAR MAX_LENGTH 5 AS SELECT $note AS note;
+
+# A long string is read in one pass and bound without being copied again.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/note', '{"note":"' || repeat('héllo wörld ', 20000) || '"}');
+----
+200	[{"characters":240000,"digest":"7463d744b05e553f2589975dd22d5081"}]
+
+# A string with escapes or quotes leaves the fast reader for the JSON parser.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/note', '{"note":"' || repeat('a\nb', 50000) || '"}');
+----
+200	[{"characters":150000,"digest":"8121b9cb0996200dc96f90bbb4195633"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/note', '{"note":"' || repeat('a\"b', 50000) || '"}');
+----
+200	[{"characters":150000,"digest":"22a09acaad463fb9f6d878f55a64db1b"}]
+
+# A raw control character is not JSON.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/note', '{"note":"a' || chr(9) || 'b"}');
+----
+422	{"detail":[{"loc":["body"],"msg":"JSON decode error","type":"json_invalid"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/note', '{"note":"abc');
+----
+422	{"detail":[{"loc":["body"],"msg":"JSON decode error","type":"json_invalid"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/note', '{"note":""}');
+----
+200	[{"characters":0,"digest":"d41d8cd98f00b204e9800998ecf8427e"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/note', '{"other":"x\"y","note":"abc"}');
+----
+200	[{"characters":3,"digest":"900150983cd24fb0d6963f7d28e17f72"}]
+
+# Number-like text that is not an integer is refused before a cast could round it.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"12"}');
+----
+200	[{"v":12}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"1.5"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"  1.5 "}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":".5"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"1e2"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"+7.0"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"-3"}');
+----
+200	[{"v":-3}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"abc"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"abc1.5"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"0x10"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"1_000.5"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+# Long plain text is not number-like, whatever it holds further in.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/text', '{"v":"' || repeat('lorem ipsum ', 10000) || '"}');
+----
+200	[{"n":120000,"head":"lorem ipsum "}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/text', '{"v":"1.5"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/text', '{"v":"1.5 apples"}');
+----
+200	[{"n":10,"head":"1.5 apples"}]
+
+# A VARIANT parameter gets the JSON text of a string, quotes included.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":"héllo"}');
+----
+200	[{"value":"héllo","t":"VARIANT"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":"123"}');
+----
+200	[{"value":"123","t":"VARIANT"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":""}');
+----
+200	[{"value":"","t":"VARIANT"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":123}');
+----
+200	[{"value":123,"t":"VARIANT"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":"a\"b"}');
+----
+200	[{"value":"a\"b","t":"VARIANT"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":{"a":"b"}}');
+----
+200	[{"value":{"a":"b"},"t":"VARIANT"}]
+
+# Length limits count characters, not bytes.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/bounded', '{"note":"héllo"}');
+----
+200	[{"note":"héllo"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/bounded', '{"note":"héllo!"}');
+----
+422	{"detail":[{"loc":["body","note"],"msg":"String should have at most 5 characters","type":"string_too_long"}]}

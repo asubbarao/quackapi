@@ -6,7 +6,7 @@ Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ## Server lifecycle
 
-### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reuse_port := …, trusted_proxies := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, docs := …, api_title := …, api_version := …, api_description := …, drain_timeout_sec := …, error_format := …)`
+### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, docs := …, api_title := …, api_version := …, api_description := …, drain_timeout_sec := …, error_format := …)`
 
 The former `pg_dsn` / `quackapi_pg_dsn` native adapter is removed. Nonempty
 legacy settings fail explicitly; use DuckDB's `postgres` extension and an
@@ -17,7 +17,7 @@ attached catalog instead.
 |--|--|
 | **Kind** | Table function |
 | **Args** | `port INTEGER` optional (default in implementation if omitted — prefer passing explicitly, e.g. `8000`) |
-| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`, and up to 128 while slow requests hold those up; a number you set is exact), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `restore BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `max_streams BIGINT` (default `1000`; open event streams, WebSockets and streamed answers), `docs BOOLEAN` (default `true`; `false` turns off `/docs`, `/redoc` and `/openapi.json`), `api_title VARCHAR`, `api_version VARCHAR`, `api_description VARCHAR` (what the API description says about itself), `drain_timeout_sec INTEGER` (omitted: a stop waits for running requests as long as they take; `0` cancels them at once), `error_format VARCHAR` (default `detail`, FastAPI's shape; `problem` for [problem+json](../guide/headers-cookies-redirects.md#errors-as-problemjson)), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
+| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`, and up to 128 while slow requests hold those up; a number you set is exact), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `restore BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `admin_auth VARCHAR` and `admin_claim VARCHAR` (default: no admin page), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `max_streams BIGINT` (default `1000`; open event streams, WebSockets and streamed answers), `otlp_endpoint VARCHAR` (default empty; where to send [traces](../guide/monitoring.md#opentelemetry-traces)), `otlp_headers MAP(VARCHAR, VARCHAR)`, `trace_sample DOUBLE` (default `1`), `service_name VARCHAR` (default `quackapi`), `docs BOOLEAN` (default `true`; `false` turns off `/docs`, `/redoc` and `/openapi.json`), `api_title VARCHAR`, `api_version VARCHAR`, `api_description VARCHAR` (what the API description says about itself), `drain_timeout_sec INTEGER` (omitted: a stop waits for running requests as long as they take; `0` cancels them at once), `error_format VARCHAR` (default `detail`, FastAPI's shape; `problem` for [problem+json](../guide/headers-cookies-redirects.md#errors-as-problemjson)), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
 | **Returns** | `listen_url VARCHAR` |
 
 ```sql
@@ -54,6 +54,10 @@ serve the same port and the kernel spreads connections over them (`SO_REUSEPORT`
 them, the client address comes from `X-Forwarded-For`; it is what `RATE LIMIT ... BY ip`, `$client_ip` in middleware and
 the access log use. See [HTTPS](../guide/https.md#what-trusted_proxies-accepts).
 
+**`admin_auth`, `admin_claim`:** without `admin_auth` there is no admin page. With the name of a `CREATE AUTH` scheme,
+`/quackapi/admin` lets in its credentials. `admin_claim := 'name=value'` also asks for that claim, and a JWT scheme needs
+it. See [the admin page](../guide/admin-page.md).
+
 **Memory limit precedence:** named param → `SET quackapi_memory_limit` → else DuckDB's `memory_limit` is left as it is. `preserve_insertion_order` is set only when the named parameter is given.
 
 **Outbound HTTP client:** default `auto` INSTALL/LOADs community `curl_httpfs` and sets
@@ -71,16 +75,17 @@ warning per failure episode, and logs a recovery line when the table works again
 
 `request_ring BIGINT` defaults to `10000` (maximum `1000000`); `0` disables the in-memory ring.
 
-### `quackapi_requests([port])`
+### `quackapi_requests([port], after := …)`
 
 | | |
 |--|--|
 | **Kind** | Table function |
-| **Args** | `port INTEGER` optional; required when multiple servers are running |
-| **Returns** | `request_id`, `received_at`, `method`, `path`, `route_name`, `route_path`, `status`, `duration_ms`, `sql_prepare_ms`, `sql_execute_ms`, `rows_out`, `bytes_in`, `bytes_out`, `client_ip`, `user_agent`, `http_version`, `error_type`, `error_message`, `trace_id`, `span_id`, `parent_span_id`, `sampled`, `headers`, `query` |
+| **Args** | `port INTEGER` optional; required when multiple servers are running. `after BIGINT`: only requests with a later `seq` |
+| **Returns** | `request_id`, `received_at`, `method`, `path`, `route_name`, `route_path`, `status`, `duration_ms`, `sql_prepare_ms`, `sql_execute_ms`, `rows_out`, `bytes_in`, `bytes_out`, `client_ip`, `user_agent`, `http_version`, `error_type`, `error_message`, `trace_id`, `span_id`, `parent_span_id`, `sampled`, `headers`, `query`, `seq`, `execution_path`, `route_ms`, `auth_ms`, `setup_ms`, `params_ms`, `bind_ms`, `encode_ms`, `finish_ms` |
 
 `sql_prepare_ms` is close to zero once `handler_cache` knows a handler; planning
-then counts towards `sql_execute_ms`.
+then counts towards `sql_execute_ms`. The `_ms` columns are explained in
+[Monitoring](../guide/monitoring.md#where-the-time-goes).
 
 Returns recent TCP requests oldest-first from a bounded in-memory ring. It
 returns no rows when no server is running; unknown optional fields are NULL.
@@ -92,6 +97,26 @@ FROM quackapi_requests() WHERE status >= 500;
 FROM quackapi_requests(8000) ORDER BY received_at;
 ```
 
+### `quackapi_spans([port], after := …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | As for `quackapi_requests` |
+| **Returns** | `trace_id`, `span_id`, `parent_span_id`, `name`, `kind`, `start_time`, `duration_ms`, `failed`, `attributes`, `seq` |
+
+The same requests as OpenTelemetry spans: one per request (`kind` is `server`) and one per stage (`internal`).
+
+### `quackapi_metrics()` and `quackapi_metrics_text()`
+
+| | |
+|--|--|
+| **Kind** | Table function, and a scalar function that returns `VARCHAR` |
+| **Returns** | `name`, `type`, `help`, `labels MAP(VARCHAR, VARCHAR)`, `value DOUBLE` |
+
+Counters of every running server, as rows and in Prometheus's text format. See
+[Prometheus](../guide/monitoring.md#prometheus).
+
 ### `quackapi_telemetry_status([port])`
 
 | | |
@@ -101,8 +126,9 @@ FROM quackapi_requests(8000) ORDER BY received_at;
 | **Returns** | `sink`, `target`, `queued`, `exported_total`, `dropped_total`, `last_error`, `last_export_age_ms` |
 
 Returns one row per configured telemetry sink. It returns no rows when no server
-is running. `target` is the table name for the table sink and empty for stderr;
-`dropped_total` counts table-queue overflow.
+is running. `target` is the table name for the table sink, the address for the `otlp`
+sink, and empty for stderr. `dropped_total` counts table-queue overflow, and traces that
+the collector did not take.
 
 ### `quackapi_telemetry_flush([port])`
 
@@ -244,7 +270,10 @@ addresses and SQL, and can stop their requests: put `REQUIRE <scheme>` on any ro
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes`, `mcp_tool` |
+| **Returns** | `name`, `method`, `pattern`, `status`, `handler`, `require_auth`, `group_name`, `tags`, `format`, `envelope`, `empty_status`, `timeout_sec`, `schedule`, `max_request_bytes`, `mcp_tool`, `require_scope`, `execution_path`, `execution_path_reason` |
+
+The last two say [how the handler runs, and why not faster](../guide/monitoring.md#why-a-route-is-fast-or-slow). Reading
+them plans every handler.
 
 ```sql
 SELECT name, method, pattern FROM quackapi_routes();
@@ -256,7 +285,7 @@ SELECT name, method, pattern FROM quackapi_routes();
 
 | | |
 |--|--|
-| **Returns** | `name`, `kind`, `header`, `cookie`, `issuer`, `audience`, `jwks`, `keys_loaded`, `keys_error` — **never** secrets or key hashes |
+| **Returns** | `name`, `kind`, `header`, `cookie`, `issuer`, `audience`, `jwks`, `keys_loaded`, `keys_error`, `tenant_claim` — **never** secrets or key hashes |
 
 `keys_loaded` and `keys_error` describe the last fetch from a `JWKS` address; 0 and NULL mean no token has needed it yet.
 
@@ -271,7 +300,7 @@ SELECT name, kind, header FROM quackapi_auths();
 
 | | |
 |--|--|
-| **Returns** | `name`, `prefix`, `require_auth`, `tags`, `members` |
+| **Returns** | `name`, `prefix`, `require_auth`, `tags`, `members`, `require_scope` |
 
 ```sql
 SELECT name, prefix, members FROM quackapi_groups();
@@ -295,7 +324,7 @@ SELECT name, depth, in_flight, dead FROM quackapi_queues();
 
 | | |
 |--|--|
-| **Returns** | `name`, `method`, `pattern`, `transport`, `interval_ms`, `handler`, `require_auth`, `group_name` |
+| **Returns** | `name`, `method`, `pattern`, `transport`, `interval_ms`, `handler`, `require_auth`, `group_name`, `require_scope` |
 
 ```sql
 SELECT name, pattern, transport, interval_ms FROM quackapi_streams();
@@ -319,7 +348,7 @@ SELECT name, kind, bound_table FROM quackapi_policies();
 
 | | |
 |--|--|
-| **Returns** | `name`, `prefix`, `directory`, `require_auth`, `group_name`, `fallback`, `download`, `max_age_sec` |
+| **Returns** | `name`, `prefix`, `directory`, `require_auth`, `group_name`, `fallback`, `download`, `max_age_sec`, `require_scope` |
 
 ---
 
@@ -362,7 +391,7 @@ Guide: [Keep your API after a restart](../guide/after-a-restart.md).
 | **Args** | `include_secrets BOOLEAN` (default: the file's earlier choice, else `false`) also writes JWT secrets, as plain text; `replace BOOLEAN` (default `false`) overwrites saved definitions that this session has not restored |
 | **Returns** | `status VARCHAR` |
 
-Writes every definition to the database file. Later `CREATE`, `DROP` and `quackapi_add_api_key` calls update it.
+Writes every definition to the database file. Later `CREATE`, `DROP` and changes to API keys update it.
 
 ### `quackapi_restore()`
 
@@ -393,23 +422,136 @@ Removes the saved definitions from the file. Those in use stay until the databas
 
 ---
 
-## Auth helpers
+## Catching breaking changes
 
-### `quackapi_add_api_key(auth_name, raw_key, subject)`
+Guide: [Catch breaking changes before you ship them](../guide/catch-breaking-changes.md).
+
+### `quackapi_check()`
 
 | | |
 |--|--|
 | **Kind** | Table function |
-| **Args** | three `VARCHAR` |
-| **Returns** | `subject VARCHAR` |
-| **Side effect** | Stores **SHA-256** of `raw_key` under the API_KEY scheme |
+| **Returns** | `name VARCHAR`, `kind VARCHAR` (`route`, `stream`, `middleware` or `graphql`), `method VARCHAR`, `path VARCHAR`, `status VARCHAR` (`ok`, `changed`, `broken` or `unknown`), `detail VARCHAR`, `answer STRUCT("name" VARCHAR, "type" VARCHAR)[]` |
+
+Plans the SQL behind every route in the caller's transaction, without running it. In a transaction that changed the
+schema, it shows which routes that change breaks.
+
+### `quackapi_route_dependencies()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `name VARCHAR`, `kind VARCHAR`, `method VARCHAR`, `path VARCHAR`, `object_type VARCHAR` (`table`, `view`, `macro` or `function`), `database_name VARCHAR`, `schema_name VARCHAR`, `object_name VARCHAR`, `column_name VARCHAR` (NULL: the whole object), `access VARCHAR` (`read` or `write`) |
+
+What every route uses. Routes that `quackapi_check()` calls `broken` or `unknown` have no rows.
+
+### `quackapi_record(routes := …, secrets := …, max_bytes := …, max_body_bytes := …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | `routes VARCHAR[]` (default: every route), `secrets VARCHAR[]` more names to leave out, `max_bytes BIGINT` (default `67108864`) for the whole recording, `max_body_bytes BIGINT` (default `65536`) for one body |
+| **Returns** | the columns of `quackapi_record_status()` |
+
+Starts a new recording in memory and forgets the one before. Passwords, tokens, cookies and other secrets are
+[left out](../guide/catch-breaking-changes.md#what-is-left-out). Personal data is not.
+
+### `quackapi_record_stop()` and `quackapi_record_status()`
+
+| | |
+|--|--|
+| **Kind** | Table functions |
+| **Returns** | `recording BOOLEAN`, `routes VARCHAR[]`, `requests BIGINT`, `bytes BIGINT`, `max_bytes BIGINT`, `max_body_bytes BIGINT`, `dropped BIGINT` (removed to stay within `max_bytes`), `skipped BIGINT` (not recorded) |
+
+### `quackapi_recorded()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `id BIGINT`, `recorded_at TIMESTAMPTZ`, `request_id`, `route`, `method`, `path`, `query` (all `VARCHAR`), `headers MAP(VARCHAR, VARCHAR)`, `body VARCHAR`, `signed_in BOOLEAN`, `claims MAP(VARCHAR, VARCHAR)`, `status INTEGER`, `answer_type VARCHAR`, `answer VARCHAR` (NULL when too large or not text), `answer_sha256 VARCHAR`, `answer_bytes BIGINT`, `location VARCHAR`, `duration_ms DOUBLE`, `left_out VARCHAR[]` |
+
+The recorded requests. `CREATE TABLE traffic AS FROM quackapi_recorded()` keeps them.
+
+### `quackapi_replay([source], writes := …, ignore := …, trust_functions := …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | `source VARCHAR` a table, view or file with the columns of `quackapi_recorded()` (default: the recording in memory), `writes BOOLEAN` (default `false`) also runs writes, on a copy of the default database in memory, `ignore VARCHAR[]` fields of the answer that may differ, `trust_functions VARCHAR[]` functions of other extensions that only read |
+| **Returns** | `id BIGINT`, `route VARCHAR`, `method VARCHAR`, `path VARCHAR`, `outcome VARCHAR` (`same`, `changed`, `reordered`, `unstable`, `skipped` or `broken`), `detail VARCHAR`, `recorded_status INTEGER`, `status INTEGER`, `recorded_ms DOUBLE`, `duration_ms DOUBLE` |
+
+Sends recorded requests to the current routes and compares the answers.
+
+---
+
+## Auth helpers
+
+### `quackapi_create_api_key(auth_name, subject, …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | two `VARCHAR`, then by name: `name VARCHAR`, `scopes VARCHAR[]`, `expires_in INTERVAL` or `expires_at TIMESTAMPTZ`, `quota BIGINT` with `quota_per VARCHAR` (`'day'` or `'month'`, UTC) |
+| **Returns** | `key_id`, `api_key` (shown only now), `subject`, `scopes`, `expires_at` |
+| **Side effect** | Stores the **SHA-256** of the new key under the API_KEY scheme |
 
 ```sql
-SELECT * FROM quackapi_add_api_key('site', 'k-secret', 'alice');
+SELECT api_key FROM quackapi_create_api_key('site', 'alice', scopes := ['orders:read'], expires_in := INTERVAL 90 DAY);
+```
+
+Arguments can be columns of another table or request parameters. See [API keys](../guide/api-keys.md).
+
+### `quackapi_rotate_api_key(key_id, …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | `VARCHAR`, then by name: `grace INTERVAL` (how long the old key keeps working; default none), `expires_in` or `expires_at` for the new key |
+| **Returns** | as `quackapi_create_api_key`, for the new key |
+
+The new key has the old one's subject, scopes, quota and lifetime. Errors if the key is unknown, no longer works, or
+was already rotated.
+
+### `quackapi_revoke_api_key(key_id)`
+
+| | |
+|--|--|
+| **Kind** | Scalar → `BOOLEAN` |
+| **Returns** | `true`; `false` if there is no such key or it was revoked before |
+
+The key stops at once and cannot be added again. Streams that it opened are closed.
+
+### `quackapi_add_api_key(auth_name, raw_key, subject, …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | three `VARCHAR`, then the same named arguments as `quackapi_create_api_key` |
+| **Returns** | `subject VARCHAR` |
+| **Side effect** | Stores the **SHA-256** of `raw_key`. A key that exists gets these settings |
+
+```sql
+FROM quackapi_add_api_key('site', 'a-long-random-key', 'alice');
 -- alice
 ```
 
-Errors if scheme missing or not `API_KEY`.
+For keys that clients already have. Errors if the scheme is missing or not `API_KEY`, or the key was revoked.
+
+### `quackapi_api_keys()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `key_id`, `auth_name`, `subject`, `name`, `scopes`, `status` (`active`, `expired` or `revoked`), `created_at`, `expires_at`, `revoked_at`, `rotated_from`, `quota`, `quota_per`, `quota_used`, `quota_resets_at`, `requests`, `last_used_at`. Never the key or its hash |
+
+### `quackapi_api_key_usage()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `key_id`, `route`, `day` (UTC), `requests`, `refused` (missing scope or quota used up), `last_used_at` |
+
+One row per key, route and day, for 92 days.
 
 ---
 

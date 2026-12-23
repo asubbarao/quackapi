@@ -6,6 +6,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 
+#include "quackapi_api_keys.hpp"
 #include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
@@ -13,6 +14,7 @@
 #include "quackapi_statement.hpp"
 #include "quackapi_table_api.hpp"
 #include "quackapi_table_routes.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -54,6 +56,8 @@ struct TableApiStatement {
 	string key = "id";
 	vector<QuackapiTableOperation> writes; // empty => read-only
 	string require_auth;
+	string read_scope;
+	string write_scope;
 	string group_name;
 
 	string ToString() const {
@@ -83,7 +87,8 @@ bool ParseWrites(string &rest, vector<QuackapiTableOperation> &writes) {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] API FOR TABLE <table> [AT '<base>'] [KEY '<column>']
-//!     [WRITABLE [(CREATE, REPLACE, UPDATE, DELETE)]] [REQUIRE <auth>] [[IN] GROUP <group>]
+//!     [WRITABLE [(CREATE, REPLACE, UPDATE, DELETE)]] [REQUIRE <auth>]
+//!     [SCOPE '<scopes>'] [READ SCOPE '<scopes>'] [WRITE SCOPE '<scopes>'] [[IN] GROUP <group>]
 //!   DROP API FOR TABLE <table>
 ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -129,6 +134,24 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 			if (!QuackapiConsumeIdentifier(rest, statement.require_auth)) {
 				return ParserExtensionParseResult("CREATE API FOR TABLE: REQUIRE expects an auth name");
 			}
+		} else if (QuackapiConsumePrefix(rest, "SCOPE")) {
+			string scopes;
+			auto error = QuackapiConsumeScopes(rest, scopes);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
+			}
+			statement.read_scope = QuackapiNormalizeScopes(statement.read_scope + " " + scopes);
+			statement.write_scope = QuackapiNormalizeScopes(statement.write_scope + " " + scopes);
+		} else if (QuackapiConsumePrefix(rest, "READ SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, statement.read_scope);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
+			}
+		} else if (QuackapiConsumePrefix(rest, "WRITE SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, statement.write_scope);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
+			}
 		} else if (QuackapiConsumePrefix(rest, "GROUP") || QuackapiConsumePrefix(rest, "IN GROUP")) {
 			if (!QuackapiConsumeIdentifier(rest, statement.group_name)) {
 				return ParserExtensionParseResult("CREATE API FOR TABLE: GROUP expects a group name");
@@ -166,7 +189,13 @@ string TableApiStatement::Apply(ClientContext &context) {
 		throw InvalidInputException("Auth \"%s\" does not exist", require_auth);
 	}
 
+	auto scheme = require_auth;
+	QuackapiGroup group;
+	if (scheme.empty() && !group_name.empty() && state.GetGroup(group_name, group)) {
+		scheme = group.require_auth;
+	}
 	Connection con(*context.db);
+	QuackapiEnterExampleTenant(con, scheme);
 	auto routes = QuackapiMakeTableRoutes(con, table, base == "/" ? string() : base, key, writes);
 	string message;
 	for (auto &route : routes) {
@@ -174,6 +203,7 @@ string TableApiStatement::Apply(ClientContext &context) {
 			route.pattern = "/";
 		}
 		route.require_auth = require_auth;
+		route.require_scope = route.method == "GET" ? read_scope : write_scope;
 		route.group_name = group_name;
 		if (!route.group_name.empty()) {
 			QuackapiJoinGroup(state, route);

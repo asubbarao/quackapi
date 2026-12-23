@@ -17,6 +17,8 @@ usable. It listens on `127.0.0.1` only. Routes you create, replace or drop take 
 | To see speed and errors per route, last minute | `FROM quackapi_route_stats();` |
 | The routes you saved before a restart | `FROM quackapi_serve(8000, restore := true);` ([guide](after-a-restart.md)) |
 | To see recent requests | `FROM quackapi_requests();` |
+| All of that in a browser | [the admin page](admin-page.md) |
+| Metrics, traces, and why a route is slow | [Monitoring](monitoring.md) |
 | To stop it | `FROM quackapi_stop(8000);` |
 | To stop within 8 seconds even if a request takes longer | `FROM quackapi_serve(8000, drain_timeout_sec := 8);` ([guide](hooks.md#how-long-a-stop-may-take)) |
 | SQL that runs when it starts or stops | `CREATE HOOK … ON START AS …` ([guide](hooks.md)) |

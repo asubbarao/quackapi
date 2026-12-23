@@ -33,8 +33,8 @@ writes from routes, from your own session and from any other connection in the s
 
 Changes are noticed per database, not per table. A route that writes to `orders` also drops the cached answers about
 `products` when both are in one file, and so does middleware that writes a log row for each request. If that happens too
-often, use a TTL, or keep the busy table in a database of its own (`ATTACH 'log.db'`). The table of `access_log` is the
-exception: its rows drop nothing else.
+often, use a TTL, or keep the busy table in a database of its own (`ATTACH 'log.db'`). The table of `access_log` and
+the saved use of API keys are the exception: their rows drop nothing else.
 
 `CREATE ROUTE` refuses plain `CACHE` when a change could go unnoticed, and says why. That is the case for `now()`,
 `random()` and similar functions, for files, for Postgres and other attached systems, and for functions like
@@ -43,12 +43,13 @@ it.
 
 ## Who gets which answer
 
-- Sign-in, rate limits and `BEFORE` middleware come first, on every request. Only then is the cache asked.
+- Sign-in, [scopes and quotas](api-keys.md), rate limits and `BEFORE` middleware come first, on every request. Only then is the cache asked.
 - The parameters are part of what is looked up, and so is every `$claims_…` that the handler uses. A handler that
   selects by `$claims_sub` has one answer per person.
 - Under a [row or masking policy](policies.md) the caller's claims are part of the query itself, so nobody gets another
   person's rows. Such an answer is also dropped when its data changes, even with a TTL, so access that you take away is
   gone at once.
+- With [a database per tenant](auth.md#one-database-per-tenant), each tenant has its own answers.
 - Middleware that sets a variable or creates something for the handler switches the cache off for its routes.
 - An answer with `set_cookie`, and every error, is not kept.
 

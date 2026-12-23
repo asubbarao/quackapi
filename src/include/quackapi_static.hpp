@@ -20,6 +20,8 @@ struct QuackapiStaticFolder {
 	string directory;
 	//! Empty = public.
 	string require_auth;
+	//! What the credential must be allowed to do. Empty = any accepted one.
+	string require_scope;
 	//! Group whose prefix, auth and middleware apply.
 	string group_name;
 	//! A browser that opens a path without a file gets 404.html, or else index.html, as a single-page app needs.

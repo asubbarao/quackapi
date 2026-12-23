@@ -9,7 +9,7 @@ namespace duckdb {
 //! CREATE [OR REPLACE] STREAM / DROP STREAM syntax.
 //! Grammar:
 //!   CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
-//!     [WITH (interval='1s'|1000)] [REQUIRE <auth>] [GROUP <group> | IN GROUP <group>]
+//!     [WITH (interval='1s'|1000)] [REQUIRE <auth>] [SCOPE '<scopes>'] [GROUP <group> | IN GROUP <group>]
 //!     AS <select>
 //!   DROP STREAM <name>
 //!

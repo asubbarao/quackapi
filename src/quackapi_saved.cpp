@@ -1,5 +1,7 @@
 #include "quackapi_saved.hpp"
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <limits>
 #include <memory>
@@ -25,10 +27,13 @@
 #include "yyjson.hpp"
 
 #include "quackapi_arrow.hpp"
+#include "quackapi_api_keys.hpp"
+#include "quackapi_auth.hpp"
 #include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -42,6 +47,7 @@ namespace {
 constexpr int32_t SAVED_FORMAT_VERSION = 1;
 constexpr const char *SAVED_SCHEMA = "_quackapi";
 constexpr const char *SAVED_TABLE = "definitions";
+constexpr const char *USAGE_TABLE = "api_key_usage";
 
 //===--------------------------------------------------------------------===//
 // The fields of each definition
@@ -68,7 +74,7 @@ void Fields(V &v, SavedFormat &format) {
 
 template <class V>
 void Fields(V &v, QuackapiAuth &auth) {
-	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, leeway_seconds,
+	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, tenant_claim, leeway_seconds,
 	       refresh_seconds, scope] = auth;
 	v.Field("name", name);
 	v.Field("kind", kind);
@@ -79,6 +85,7 @@ void Fields(V &v, QuackapiAuth &auth) {
 	v.Field("audience", audience);
 	v.Field("audience_claim", audience_claim);
 	v.Field("cookie", cookie);
+	v.Field("tenant_claim", tenant_claim);
 	v.Field("leeway_seconds", leeway_seconds);
 	v.Field("refresh_seconds", refresh_seconds);
 	v.Field("scope", scope);
@@ -106,10 +113,21 @@ void Fields(V &v, QuackapiLoginOptions &login) {
 
 template <class V>
 void Fields(V &v, QuackapiApiKeyEntry &key) {
-	auto &[auth_name, key_hash, subject] = key;
+	auto &[auth_name, key_hash, subject, id, label, scopes, created_at, expires_at, revoked_at, quota, quota_period,
+	       rotated_from, quota_group] = key;
 	v.Field("auth_name", auth_name);
 	v.Hash("key_sha256", key_hash);
 	v.Field("subject", subject);
+	v.Field("id", id);
+	v.Field("name", label);
+	v.Field("scopes", scopes);
+	v.Field("created_at", created_at);
+	v.Field("expires_at", expires_at);
+	v.Field("revoked_at", revoked_at);
+	v.Field("quota", quota);
+	v.Field("quota_per", quota_period);
+	v.Field("rotated_from", rotated_from);
+	v.Field("quota_group", quota_group);
 }
 
 template <class V>
@@ -154,22 +172,24 @@ void Fields(V &v, QuackapiQueue &queue) {
 
 template <class V>
 void Fields(V &v, QuackapiGroup &group) {
-	auto &[name, prefix, require_auth, tags, policy] = group;
+	auto &[name, prefix, require_auth, require_scope, tags, policy] = group;
 	v.Field("name", name);
 	v.Field("prefix", prefix);
 	v.Field("require_auth", require_auth);
+	v.Field("require_scope", require_scope);
 	v.Field("tags", tags);
 	v.Field("policy", policy);
 }
 
 template <class V>
 void Fields(V &v, QuackapiGraphqlRoute &route) {
-	auto &[name, method, path, tables, require_auth, limit] = route;
+	auto &[name, method, path, tables, require_auth, require_scope, limit] = route;
 	v.Field("name", name);
 	v.Field("method", method);
 	v.Field("path", path);
 	v.Field("tables", tables);
 	v.Field("require_auth", require_auth);
+	v.Field("require_scope", require_scope);
 	v.Field("limit", limit);
 }
 
@@ -196,10 +216,10 @@ void Fields(V &v, QuackapiPageKey &key) {
 
 template <class V>
 void Fields(V &v, QuackapiRoute &route) {
-	auto &[name, method, pattern, handler_sql, status, require_auth, params, body_schema, body_type, body_blob,
-	       body_arrow, body_columns, group_name, docs, stream, cache, cache_ttl_ms, page_keys, max_request_bytes,
-	       rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format, response_envelope, empty_status,
-	       empty_body, timeout_sec, schedule, table_api, mcp_description] = route;
+	auto &[name, method, pattern, handler_sql, status, require_auth, require_scope, params, body_schema, body_type,
+	       body_blob, body_arrow, body_columns, group_name, docs, stream, cache, cache_ttl_ms, page_keys,
+	       max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format, response_envelope,
+	       empty_status, empty_body, timeout_sec, schedule, table_api, mcp_description] = route;
 	auto &[summary, description, tags, deprecated] = docs;
 	v.Field("name", name);
 	v.Field("method", method);
@@ -207,6 +227,7 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("handler_sql", handler_sql);
 	v.Field("status", status);
 	v.Field("require_auth", require_auth);
+	v.Field("require_scope", require_scope);
 	v.Field("params", params);
 	v.Field("body_schema", body_schema);
 	v.Field("body_type", body_type);
@@ -238,7 +259,8 @@ void Fields(V &v, QuackapiRoute &route) {
 
 template <class V>
 void Fields(V &v, QuackapiStream &stream) {
-	auto &[name, method, pattern, handler_sql, interval_ms, transport, require_auth, group_name] = stream;
+	auto &[name, method, pattern, handler_sql, interval_ms, transport, require_auth, require_scope, group_name] =
+	    stream;
 	v.Field("name", name);
 	v.Field("method", method);
 	v.Field("pattern", pattern);
@@ -246,16 +268,18 @@ void Fields(V &v, QuackapiStream &stream) {
 	v.Field("interval_ms", interval_ms);
 	v.Field("transport", transport);
 	v.Field("require_auth", require_auth);
+	v.Field("require_scope", require_scope);
 	v.Field("group_name", group_name);
 }
 
 template <class V>
 void Fields(V &v, QuackapiStaticFolder &folder) {
-	auto &[name, prefix, directory, require_auth, group_name, fallback, download, max_age_sec] = folder;
+	auto &[name, prefix, directory, require_auth, require_scope, group_name, fallback, download, max_age_sec] = folder;
 	v.Field("name", name);
 	v.Field("prefix", prefix);
 	v.Field("directory", directory);
 	v.Field("require_auth", require_auth);
+	v.Field("require_scope", require_scope);
 	v.Field("group_name", group_name);
 	v.Field("fallback", fallback);
 	v.Field("download", download);
@@ -335,6 +359,10 @@ string DisplayName(const QuackapiMaskingBinding &binding) {
 //! Saved names of each enum's values, in value order.
 const vector<string> &EnumNames(QuackapiAuthKind) {
 	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256"};
+	return names;
+}
+const vector<string> &EnumNames(QuackapiQuotaPeriod) {
+	static const vector<string> names {"NONE", "DAY", "MONTH"};
 	return names;
 }
 const vector<string> &EnumNames(QuackapiParamSource) {
@@ -676,11 +704,7 @@ Definitions SnapshotDefinitions(DatabaseInstance &db) {
 	auto &state = QuackapiState::Get(db);
 	Definitions result;
 	result.auths = state.SnapshotAuths();
-	for (auto &auth : result.auths) {
-		for (auto &key : state.SnapshotApiKeys(auth.name)) {
-			result.api_keys.push_back(key);
-		}
-	}
+	result.api_keys = state.ApiKeys().Snapshot();
 	result.row_access_policies = state.SnapshotRowAccessPolicies();
 	result.row_access_bindings = state.SnapshotRowAccessBindings();
 	result.masking_policies = state.SnapshotMaskingPolicies();
@@ -707,7 +731,8 @@ void Register(DatabaseInstance &db, const QuackapiAuth &auth) {
 	QuackapiState::Get(db).AddAuth(auth, false);
 }
 void Register(DatabaseInstance &db, const QuackapiApiKeyEntry &key) {
-	QuackapiState::Get(db).AddApiKeyEntry(key);
+	auto entry = key;
+	QuackapiState::Get(db).AddApiKey(entry);
 }
 void Register(DatabaseInstance &db, const QuackapiRowAccessPolicy &policy) {
 	QuackapiState::Get(db).AddRowAccessPolicy(policy, false);
@@ -918,13 +943,18 @@ public:
 		in_memory = attached->GetCatalog().InMemory();
 		schema_sql = Quote(database) + "." + Quote(SAVED_SCHEMA);
 		table_sql = schema_sql + "." + Quote(SAVED_TABLE);
+		usage_sql = schema_sql + "." + Quote(USAGE_TABLE);
 	}
 
 	bool Exists() {
+		return Exists(SAVED_TABLE);
+	}
+
+	bool Exists(const char *table) {
 		// system.main: a macro in the file cannot stand in for the catalog function. Views are not listed.
 		auto result = Run("SELECT count(*) FROM system.main.duckdb_tables() "
 		                  "WHERE database_name = $1 AND schema_name = $2 AND table_name = $3",
-		                  Value(database), Value(SAVED_SCHEMA), Value(SAVED_TABLE));
+		                  Value(database), Value(SAVED_SCHEMA), Value(table));
 		return result->Fetch()->GetValue(0, 0).GetValue<int64_t>() > 0;
 	}
 
@@ -977,8 +1007,69 @@ public:
 		}
 	}
 
+	vector<QuackapiApiKeyUsage> ReadUsage() {
+		vector<QuackapiApiKeyUsage> rows;
+		if (!Exists(USAGE_TABLE)) {
+			return rows;
+		}
+		auto result = Run("SELECT key_id, route, day, requests, refused, epoch_us(last_used_at) FROM " + usage_sql);
+		while (auto chunk = result->Fetch()) {
+			if (chunk->size() == 0) {
+				break;
+			}
+			for (idx_t i = 0; i < chunk->size(); i++) {
+				QuackapiApiKeyUsage row;
+				row.key_id = chunk->GetValue(0, i).ToString();
+				row.route = chunk->GetValue(1, i).ToString();
+				row.day = chunk->GetValue(2, i).GetValue<date_t>();
+				row.requests = chunk->GetValue(3, i).GetValue<int64_t>();
+				row.refused = chunk->GetValue(4, i).GetValue<int64_t>();
+				row.last_used_at = chunk->GetValue(5, i).GetValue<int64_t>();
+				rows.push_back(std::move(row));
+			}
+		}
+		return rows;
+	}
+
+	//! Each row replaces the one with its key, route and day.
+	void WriteUsage(const vector<QuackapiApiKeyUsage> &usage, date_t oldest) {
+		const auto row_type = LogicalType::STRUCT({{"key_id", LogicalType::VARCHAR},
+		                                           {"route", LogicalType::VARCHAR},
+		                                           {"day", LogicalType::DATE},
+		                                           {"requests", LogicalType::BIGINT},
+		                                           {"refused", LogicalType::BIGINT},
+		                                           {"last_used_at", LogicalType::TIMESTAMP}});
+		vector<Value> rows;
+		for (auto &row : usage) {
+			rows.push_back(Value::STRUCT(row_type, {Value(row.key_id), Value(row.route), Value::DATE(row.day),
+			                                        Value::BIGINT(row.requests), Value::BIGINT(row.refused),
+			                                        Value::TIMESTAMP(timestamp_t(row.last_used_at))}));
+		}
+		if (auto info = con.TableInfo(Identifier(database), Identifier(SAVED_SCHEMA), Identifier(USAGE_TABLE))) {
+			// Written every few seconds, which must not make cached answers from the same file stale.
+			QuackapiState::Get(*con.context->db).ResponseCache().WatchOneTable(con, info->qualified_name);
+		}
+		Run("BEGIN TRANSACTION");
+		try {
+			Run("CREATE SCHEMA IF NOT EXISTS " + schema_sql);
+			Run("CREATE TABLE IF NOT EXISTS " + usage_sql +
+			    " (key_id VARCHAR, route VARCHAR, day DATE, requests BIGINT NOT NULL, refused BIGINT NOT NULL, "
+			    "last_used_at TIMESTAMP NOT NULL, PRIMARY KEY (key_id, route, day))");
+			Run("INSERT OR REPLACE INTO " + usage_sql + " SELECT unnest($1, max_depth := 2)",
+			    Value::LIST(row_type, std::move(rows)));
+			Run("DELETE FROM " + usage_sql + " WHERE day < $1", Value::DATE(oldest));
+			Run("COMMIT");
+		} catch (...) {
+			con.Query("ROLLBACK");
+			throw;
+		}
+	}
+
 	bool Drop() {
 		RequireWritable("forget");
+		if (Exists(USAGE_TABLE)) {
+			Run("DROP TABLE " + usage_sql);
+		}
 		if (!Exists()) {
 			return false;
 		}
@@ -1025,6 +1116,7 @@ private:
 	string database;
 	string schema_sql;
 	string table_sql;
+	string usage_sql;
 	bool read_only;
 	bool in_memory;
 };
@@ -1059,6 +1151,25 @@ public:
 	bool include_secrets = false;
 };
 
+//! Writes what was counted since the last call. Called with the state's mutex held.
+void SaveUsage(DatabaseInstance &db, const SavedState &state) {
+	if (!state.in_use || state.read_only) {
+		return;
+	}
+	auto &keys = QuackapiState::Get(db).ApiKeys();
+	auto usage = keys.TakeUnsavedUsage();
+	if (usage.empty()) {
+		return;
+	}
+	try {
+		SavedTable(db).WriteUsage(usage,
+		                          Timestamp::GetDate(Timestamp::GetCurrentTimestamp()) - QuackapiApiKeys::USAGE_DAYS);
+	} catch (...) {
+		keys.MarkUnsaved(usage);
+		throw;
+	}
+}
+
 //===--------------------------------------------------------------------===//
 // What stops a restored definition from working
 //===--------------------------------------------------------------------===//
@@ -1071,7 +1182,16 @@ string AuthProblem(DatabaseInstance &db, const string &scheme) {
 	return "auth scheme \"" + scheme + "\" does not exist, so every request is refused";
 }
 
-string HandlerProblem(Connection &con, const string &sql) {
+string HandlerProblem(Connection &con, const string &sql, const string &require_auth = string()) {
+	if (QuackapiAuthHasTenants(*con.context->db, require_auth)) {
+		Connection tenant(*con.context->db);
+		try {
+			QuackapiEnterExampleTenant(tenant, require_auth);
+		} catch (std::exception &ex) {
+			return ErrorData(ex).RawMessage();
+		}
+		return HandlerProblem(tenant, sql);
+	}
 	string exec_param;
 	if (QuackapiExecRouteParam(sql, exec_param)) {
 		return string();
@@ -1104,7 +1224,7 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route
 	if (route.body_arrow) {
 		QuackapiSetRequestBody(con, route, nullptr);
 	}
-	return problem.empty() ? HandlerProblem(con, route.handler_sql) : problem;
+	return problem.empty() ? HandlerProblem(con, route.handler_sql, route.require_auth) : problem;
 }
 string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &login) {
 	if (!login.secret_missing) {
@@ -1114,7 +1234,7 @@ string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &log
 }
 string Problem(DatabaseInstance &db, Connection &con, const QuackapiStream &stream) {
 	auto problem = AuthProblem(db, stream.require_auth);
-	return problem.empty() ? HandlerProblem(con, stream.handler_sql) : problem;
+	return problem.empty() ? HandlerProblem(con, stream.handler_sql, stream.require_auth) : problem;
 }
 string Problem(DatabaseInstance &db, Connection &con, const QuackapiStaticFolder &folder) {
 	auto refused = MayRead(con, folder.directory);
@@ -1235,6 +1355,9 @@ vector<vector<Value>> Save(ClientContext &context, const FunctionData &data) {
 	state.in_use = true;
 	state.read_only = false;
 	state.include_secrets = include_secrets;
+	auto &keys = QuackapiState::Get(db).ApiKeys();
+	keys.MarkUnsaved(keys.SnapshotUsage());
+	SaveUsage(db, state);
 
 	auto count = CountDefinitions(definitions);
 	auto status = StringUtil::Format("Saved %llu definition%s in %s. Later CREATE and DROP statements update them",
@@ -1362,6 +1485,7 @@ vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
 		Unregister(db);
 		throw;
 	}
+	QuackapiState::Get(db).ApiKeys().RestoreUsage(table.ReadUsage(), Timestamp::GetCurrentTimestamp().value);
 	state.in_use = true;
 	state.read_only = table.ReadOnly();
 	state.include_secrets = format.include_secrets;
@@ -1384,6 +1508,61 @@ void QuackapiKeepSaved(ClientContext &context) {
 		                  "quackapi_save() to try again. The error was: %s",
 		                  ErrorData(ex).RawMessage());
 	}
+}
+
+//! Shared with the thread, which may outlive the saver: see the destructor.
+struct QuackapiUsageSaver::Shared {
+	weak_ptr<DatabaseInstance> db;
+	std::mutex mutex;
+	std::condition_variable wake;
+	bool stopping = false;
+	bool failing = false;
+
+	void Save() {
+		auto live = db.lock();
+		if (!live) {
+			return;
+		}
+		try {
+			auto &state = SavedState::Get(*live);
+			std::lock_guard<std::mutex> lock(state.mutex);
+			SaveUsage(*live, state);
+			failing = false;
+		} catch (std::exception &ex) {
+			if (!failing) {
+				fprintf(stderr, "quackapi: cannot save API key usage, trying again: %s\n",
+				        ErrorData(ex).RawMessage().c_str());
+			}
+			failing = true;
+		}
+	}
+};
+
+QuackapiUsageSaver::QuackapiUsageSaver(DatabaseInstance &db) : shared(std::make_shared<Shared>()) {
+	shared->db = db.shared_from_this();
+	worker = std::thread([shared = shared]() {
+		std::unique_lock<std::mutex> lock(shared->mutex);
+		while (!shared->wake.wait_for(lock, std::chrono::seconds(5), [&] { return shared->stopping; })) {
+			lock.unlock();
+			shared->Save();
+			lock.lock();
+		}
+	});
+}
+
+QuackapiUsageSaver::~QuackapiUsageSaver() {
+	{
+		std::lock_guard<std::mutex> lock(shared->mutex);
+		shared->stopping = true;
+	}
+	shared->wake.notify_all();
+	if (worker.get_id() == std::this_thread::get_id()) {
+		// Save() held the last reference to the database, so the database is closing on the saver's own thread.
+		worker.detach();
+		return;
+	}
+	worker.join();
+	shared->Save();
 }
 
 bool QuackapiHasUnusedSaved(DatabaseInstance &db) {

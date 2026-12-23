@@ -18,6 +18,7 @@ of two folders the longer path wins.
 | Clause | Meaning |
 |--------|---------|
 | `REQUIRE site` | Only for callers who pass that [auth scheme](auth.md) |
+| `SCOPE 'read'` | And whose [key or token](api-keys.md) has that scope |
 | `GROUP admin` | Joins a [group](groups.md): its path prefix, sign-in and [middleware](../MIDDLEWARE.md) |
 | `WITH (fallback = true)` | For single-page apps, see below |
 | `WITH (download = true)` | Browsers save the files under their names instead of showing them |

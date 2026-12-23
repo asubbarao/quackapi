@@ -1,5 +1,8 @@
 #pragma once
 
+#include <memory>
+#include <thread>
+
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/vector.hpp"
 
@@ -36,6 +39,20 @@ void QuackapiKeepSaved(ClientContext &context);
 
 //! True when the database file has definitions that this session has not restored.
 bool QuackapiHasUnusedSaved(DatabaseInstance &db);
+
+//! While it exists, writes the usage of API keys to the file every few seconds when the definitions are saved there.
+//! Requests only count in memory.
+class QuackapiUsageSaver {
+public:
+	explicit QuackapiUsageSaver(DatabaseInstance &db);
+	//! Writes what is left, if the database is still open.
+	~QuackapiUsageSaver();
+
+private:
+	struct Shared;
+	std::shared_ptr<Shared> shared;
+	std::thread worker;
+};
 
 //! quackapi_save, quackapi_restore, quackapi_saved, quackapi_forget.
 void RegisterQuackapiSavedFunctions(ExtensionLoader &loader);

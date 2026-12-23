@@ -1,6 +1,7 @@
 #include "quackapi_static.hpp"
 
 #include "quackapi_live.hpp"
+#include "quackapi_api_keys.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
@@ -311,7 +312,7 @@ string ParseFlag(const string &key, const string &value, bool &flag) {
 	return string();
 }
 
-//! <name> '<prefix>' FROM '<directory>' [REQUIRE <auth>] [GROUP <name>]
+//! <name> '<prefix>' FROM '<directory>' [REQUIRE <auth>] [SCOPE '<scopes>'] [GROUP <name>]
 //! [WITH (fallback = true, download = true, max_age = '1h')]
 string ParseStatic(string &rest, QuackapiStaticFolder &folder) {
 	const string expected = "CREATE STATIC <name> '/prefix' FROM '<directory>'";
@@ -336,6 +337,11 @@ string ParseStatic(string &rest, QuackapiStaticFolder &folder) {
 			folder.require_auth = QuackapiConsumeToken(rest);
 			if (folder.require_auth.empty()) {
 				return "REQUIRE expects an auth name";
+			}
+		} else if (QuackapiConsumeKeyword(rest, "SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, folder.require_scope);
+			if (!error.empty()) {
+				return error;
 			}
 		} else if (QuackapiConsumeKeyword(rest, "GROUP") || QuackapiConsumeKeyword(rest, "IN GROUP")) {
 			folder.group_name = QuackapiConsumeToken(rest);
@@ -367,7 +373,7 @@ string ParseStatic(string &rest, QuackapiStaticFolder &folder) {
 				return error;
 			}
 		} else {
-			return "Unexpected \"" + QuackapiConsumeToken(rest) + "\" — expected REQUIRE, GROUP or WITH";
+			return "Unexpected \"" + QuackapiConsumeToken(rest) + "\" — expected REQUIRE, SCOPE, GROUP or WITH";
 		}
 	}
 	return string();
@@ -420,6 +426,7 @@ string StaticStatement::Apply(ClientContext &context) {
 		if (folder.require_auth.empty()) {
 			folder.require_auth = group.require_auth;
 		}
+		folder.require_scope = QuackapiNormalizeScopes(folder.require_scope + " " + group.require_scope);
 	}
 	state.AddStatic(folder, or_replace);
 	return StringUtil::Format("Static folder %s: %s from %s", folder.name, folder.prefix, folder.directory);
@@ -445,7 +452,8 @@ TableFunction GetQuackapiStaticsFunction() {
 	     {"group_name", LogicalType::VARCHAR},
 	     {"fallback", LogicalType::BOOLEAN},
 	     {"download", LogicalType::BOOLEAN},
-	     {"max_age_sec", LogicalType::BIGINT}},
+	     {"max_age_sec", LogicalType::BIGINT},
+	     {"require_scope", LogicalType::VARCHAR}},
 	    [](ClientContext &context, const vector<Value> &) { return *QuackapiState::Get(*context.db).LiveStatics(); },
 	    [](const QuackapiStaticFolder &folder) -> vector<Value> {
 		    return {Value(folder.name),
@@ -455,7 +463,8 @@ TableFunction GetQuackapiStaticsFunction() {
 		            TextOrNull(folder.group_name),
 		            Value::BOOLEAN(folder.fallback),
 		            Value::BOOLEAN(folder.download),
-		            Value::BIGINT(folder.max_age_sec)};
+		            Value::BIGINT(folder.max_age_sec),
+		            TextOrNull(folder.require_scope)};
 	    });
 }
 
