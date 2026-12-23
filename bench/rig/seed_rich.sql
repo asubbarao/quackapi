@@ -89,9 +89,14 @@ WITH kinds AS (
 )
 SELECT id, kind, body, length(body)::INTEGER AS characters, strlen(body)::INTEGER AS bytes FROM numbered ORDER BY id;
 
+-- Lists of numbers with all their digits, the shape of a search index: writing them is most of the work of answering.
+CREATE OR REPLACE TABLE vectors AS
+SELECT range::INTEGER AS id, list_transform(range(384), lambda i: hash(range, i)::DOUBLE / 18446744073709551616 - 0.5) AS embedding FROM range(1, 1001);
+
 ALTER TABLE accounts ADD PRIMARY KEY (id);
 ALTER TABLE customers ADD PRIMARY KEY (id);
 CREATE UNIQUE INDEX customers_name ON customers (name);
 ALTER TABLE wide ADD PRIMARY KEY (id);
 ALTER TABLE texts ADD PRIMARY KEY (id);
+ALTER TABLE vectors ADD PRIMARY KEY (id);
 CHECKPOINT;

@@ -92,6 +92,11 @@ class OrderLine(BaseModel):
     note: str
 
 
+class Vector(BaseModel):
+    id: int
+    embedding: list[float]
+
+
 # 50 columns in the table's order: whole numbers n03, n06, ..., fractions x01, x04, ..., texts t02, t05, ...
 Wide = create_model(
     "Wide",
@@ -140,6 +145,7 @@ ACCOUNTS = (
     "SELECT id, active, visits, ledger, balance, score, opened, updated_at, seen_at, alarm, token, "
     "{} AS avatar, label FROM accounts " + PAGE
 )
+VECTORS = f"SELECT id, embedding FROM vectors {PAGE}"
 CUSTOMERS = f"SELECT id, name, tier, address, tags, preferences, visits, settings FROM customers {PAGE}"
 
 # Every page route takes the same two parameters, so each is one row here: path, response model, statement.
@@ -154,12 +160,16 @@ PAGES = [
     ),
 ]
 # Bytes become base64 by another function in each database, and only DuckDB has the nested columns.
-DUCKDB_PAGES = [("/accounts", Account, ACCOUNTS.format("to_base64(avatar)")), ("/customers", Customer, CUSTOMERS)]
+DUCKDB_PAGES = [("/accounts", Account, ACCOUNTS.format("to_base64(avatar)")), ("/customers", Customer, CUSTOMERS), ("/vectors", Vector, VECTORS)]
 POSTGRES_PAGES = [("/accounts", Account, ACCOUNTS.format("encode(avatar, 'base64')"))]
 
 TIERS = (
     "SELECT c.tier, count(*) AS orders, sum(o.quantity)::BIGINT AS quantity, max(o.amount) AS largest "
     "FROM orders o JOIN customers c ON c.name = o.customer WHERE o.quantity >= $1 GROUP BY c.tier ORDER BY c.tier"
+)
+SEARCH = (
+    "SELECT id, region, customer, amount, quantity, note FROM orders "
+    "WHERE ($1::VARCHAR IS NULL OR region = $1) AND amount >= $2 ORDER BY amount DESC, id LIMIT $3"
 )
 EXPORT = "SELECT id, region, customer, amount, quantity, note FROM orders ORDER BY id LIMIT $1"
 
@@ -182,6 +192,10 @@ def add_data_routes(app: FastAPI, query, own_pages: list) -> None:
         async def export(n: ExportSize) -> list[OrderLine]:
             return [OrderLine(**row) for row in await query(EXPORT, n)]
 
+        @app.get("/order-search")
+        async def search(region: str | None = None, min_amount: float = 0, n: PageSize = 20) -> list[OrderLine]:
+            return [OrderLine(**row) for row in await query(SEARCH, region, min_amount, n)]
+
     else:
 
         @app.get("/tiers")
@@ -191,6 +205,10 @@ def add_data_routes(app: FastAPI, query, own_pages: list) -> None:
         @app.get("/export")
         def export(n: ExportSize) -> list[OrderLine]:
             return [OrderLine(**row) for row in query(EXPORT, n)]
+
+        @app.get("/order-search")
+        def search(region: str | None = None, min_amount: float = 0, n: PageSize = 20) -> list[OrderLine]:
+            return [OrderLine(**row) for row in query(SEARCH, region, min_amount, n)]
 
 
 def add_page(app: FastAPI, query, path: str, model: type[BaseModel], sql: str) -> None:

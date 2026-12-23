@@ -146,6 +146,7 @@ row number, so everyone who builds it with the same DuckDB version gets the same
 | `customers` | 5,000 | Structs, lists, maps and JSON in one row, an ENUM, and the other side of the join with `orders` |
 | `wide` | 10,000 | 50 columns, so cost per column shows |
 | `texts` | 1,000 | Quotes, control characters, emoji, right-to-left and combining text, from 36 bytes to 17 KB |
+| `vectors` | 1,000 | Lists of 384 numbers with every digit |
 | `orders` through `/export` | 1 to 100,000 | One route that answers with 120 bytes to 12 MB |
 | `events` | 10,000,000 | 800 MB on disk for a server with 512 MB of memory, asked for evenly and by Zipf's law |
 | `stock`, `stock_moves` | 2,000,000 | Insert, update and delete, alone, on the same few rows, and while others read |

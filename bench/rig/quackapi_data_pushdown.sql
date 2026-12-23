@@ -19,6 +19,14 @@ CREATE ROUTE texts GET '/texts'
   AS SELECT * FROM postgres_query('bench', 'SELECT id, kind, body, characters, bytes FROM texts WHERE id >= $1 ORDER BY id LIMIT $2',
        params := row($after::INTEGER, $n::BIGINT), use_transaction := false);
 
+CREATE ROUTE order_search GET '/order-search'
+  PARAM region VARCHAR DEFAULT NULL
+  PARAM min_amount DOUBLE DEFAULT 0
+  PARAM n INTEGER DEFAULT 20 GE 1 LE 5000
+  AS SELECT * FROM postgres_query('bench',
+       'SELECT id, region, customer, amount, quantity, note FROM orders WHERE ($1::VARCHAR IS NULL OR region = $1) AND amount >= $2 ORDER BY amount DESC, id LIMIT $3',
+       params := row($region::VARCHAR, $min_amount::DOUBLE, $n::BIGINT), use_transaction := false);
+
 CREATE ROUTE order_details GET '/order-details'
   PARAM after INTEGER GE 0
   PARAM n INTEGER DEFAULT 20 GE 1 LE 5000

@@ -9,6 +9,7 @@ DATA picks the routes over the richer data (fastapi_data.py): rich, big or writa
 """
 
 import os
+import re
 import threading
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -82,7 +83,7 @@ class Secure(BaseModel):
     ok: bool
 
 
-# One statement per route; $n placeholders work in DuckDB and asyncpg, psycopg gets %s.
+# One statement per route; $n placeholders work in DuckDB and asyncpg, psycopg gets %(pn)s.
 SQL = {
     "world": "SELECT id, randomnumber FROM world WHERE id = $1",
     "orders": "SELECT id, region, customer, amount, quantity, note FROM orders WHERE id >= $1 ORDER BY id LIMIT $2",
@@ -213,7 +214,8 @@ else:
 
 def query_psycopg(sql: str, *args):
     with pool.connection() as con:
-        return con.execute(sql.replace("$1", "%s").replace("$2", "%s"), args, prepare=True).fetchall()
+        named = {f"p{position}": arg for position, arg in enumerate(args, 1)}
+        return con.execute(re.sub(r"\$(\d+)", r"%(p\1)s", sql), named, prepare=True).fetchall()
 
 
 async def query_asyncpg(sql: str, *args):

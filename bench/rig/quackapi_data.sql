@@ -23,6 +23,19 @@ CREATE ROUTE texts GET '/texts'
   PARAM n INTEGER DEFAULT 20 GE 1 LE 5000
   AS SELECT id, kind, body, characters, bytes FROM bench.texts WHERE id >= $after ORDER BY id LIMIT $n;
 
+CREATE ROUTE vectors GET '/vectors'
+  PARAM after INTEGER GE 0
+  PARAM n INTEGER DEFAULT 20 GE 1 LE 5000
+  AS SELECT id, embedding FROM bench.vectors WHERE id >= $after ORDER BY id LIMIT $n;
+
+-- A search page: one statement serves every combination of filters, so the database cannot plan for the one that was sent.
+CREATE ROUTE order_search GET '/order-search'
+  PARAM region VARCHAR DEFAULT NULL
+  PARAM min_amount DOUBLE DEFAULT 0
+  PARAM n INTEGER DEFAULT 20 GE 1 LE 5000
+  AS SELECT id, region, customer, amount, quantity, note FROM bench.orders
+     WHERE ($region::VARCHAR IS NULL OR region = $region) AND amount >= $min_amount ORDER BY amount DESC, id LIMIT $n;
+
 -- The join: a page of orders with the customer each belongs to, and revenue by tier over all of them.
 CREATE ROUTE order_details GET '/order-details'
   PARAM after INTEGER GE 0
