@@ -22,5 +22,12 @@ SELECT UNNEST([
     {handler: 'stats', backend: 'postgres',
      sql: $$SELECT * FROM postgres_query('bench', 'SELECT region, count(*) AS orders, sum(quantity)::BIGINT AS quantity, max(amount) AS largest FROM orders WHERE quantity >= $1 GROUP BY region ORDER BY region', params := row($min_quantity::INTEGER), use_transaction := false)$$},
     {handler: 'write', backend: 'postgres',
-     sql: $$SELECT * FROM postgres_query('bench', 'INSERT INTO writes (id, note) VALUES ($1, $2) RETURNING id', params := row($id::BIGINT, $note::VARCHAR), use_transaction := false)$$}
+     sql: $$SELECT * FROM postgres_query('bench', 'INSERT INTO writes (id, note) VALUES ($1, $2) RETURNING id', params := row($id::BIGINT, $note::VARCHAR), use_transaction := false)$$},
+    -- sqlite_query gives every column as text, so these routes cast the numbers.
+    {handler: 'world', backend: 'sqlite', sql: $$SELECT id::BIGINT AS id, randomnumber::BIGINT AS randomnumber FROM sqlite_query('bench', 'SELECT id, randomnumber FROM world WHERE id = ?1', params := row($id::BIGINT))$$},
+    {handler: 'orders', backend: 'sqlite', also_under: '/gzip', sql: $$SELECT id::BIGINT AS id, region, customer, amount::DOUBLE AS amount, quantity::BIGINT AS quantity, note FROM sqlite_query('bench', 'SELECT id, region, customer, amount, quantity, note FROM orders WHERE id >= ?1 ORDER BY id LIMIT ?2', params := row($after::BIGINT, $n::BIGINT))$$},
+    {handler: 'stats', backend: 'sqlite', sql: $$SELECT region, orders::BIGINT AS orders, quantity::BIGINT AS quantity, largest::DOUBLE AS largest FROM sqlite_query('bench', 'SELECT region, count(*) AS orders, sum(quantity) AS quantity, max(amount) AS largest FROM orders WHERE quantity >= ?1 GROUP BY region ORDER BY region', params := row($min_quantity::BIGINT))$$},
+    {handler: 'world', backend: 'mysql', sql: $$SELECT * FROM mysql_query('bench', 'SELECT id, randomnumber FROM world WHERE id = ?', params := row($id::BIGINT))$$},
+    {handler: 'orders', backend: 'mysql', also_under: '/gzip', sql: $$SELECT * FROM mysql_query('bench', 'SELECT id, region, customer, amount, quantity, note FROM orders WHERE id >= ? ORDER BY id LIMIT ?', params := row($after::BIGINT, $n::BIGINT))$$},
+    {handler: 'stats', backend: 'mysql', sql: $$SELECT * FROM mysql_query('bench', 'SELECT region, count(*) AS orders, CAST(sum(quantity) AS SIGNED) AS quantity, max(amount) AS largest FROM orders WHERE quantity >= ? GROUP BY region ORDER BY region', params := row($min_quantity::BIGINT))$$}
 ], recursive := true);

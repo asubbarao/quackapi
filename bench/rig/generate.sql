@@ -40,7 +40,7 @@ WITH ast AS (
            answer_type = 'StreamingResponse' AS streams, NOT streams AND answer_type <> 'str' AND NOT starts_with(answer_type, 'list[') AS one_object,
            nullif(missing.status, '') AS empty_status, missing.detail AS empty_detail, coalesce(p.params, []) AS params
     FROM routes r
-    CROSS JOIN UNNEST(['duckdb', 'postgres']) AS b(backend)
+    CROSS JOIN UNNEST(['duckdb', 'postgres', 'sqlite', 'mysql']) AS b(backend)
     LEFT JOIN handlers h ON h.handler = r.handler_name AND coalesce(h.backend, b.backend) = b.backend
     LEFT JOIN params p USING (handler_name) LEFT JOIN answers a USING (handler_name)
     CROSS JOIN UNNEST(list_distinct(['', coalesce(also_under, '')])) AS u(prefix)
@@ -53,6 +53,8 @@ SELECT backend, trim(tera_render('routes.tera', {auths: list_filter(list(DISTINC
 FROM generated g WHERE sql IS NOT NULL GROUP BY ALL;
 COPY (SELECT text FROM generated_files WHERE backend = 'duckdb') TO 'generated_duckdb.sql' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\0', ESCAPE '');
 COPY (SELECT text FROM generated_files WHERE backend = 'postgres') TO 'generated_postgres.sql' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\0', ESCAPE '');
+COPY (SELECT text FROM generated_files WHERE backend = 'sqlite') TO 'generated_sqlite.sql' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\0', ESCAPE '');
+COPY (SELECT text FROM generated_files WHERE backend = 'mysql') TO 'generated_mysql.sql' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\0', ESCAPE '');
 
 -- Routes that the FastAPI app has and quackapi has no SQL for. `write` on DuckDB is expected: two FastAPI processes cannot write one file.
 SELECT backend, method, path, route AS route_without_sql FROM generated WHERE sql IS NULL;

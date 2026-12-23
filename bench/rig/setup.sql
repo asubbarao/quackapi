@@ -41,24 +41,29 @@ WITH compared AS (
     ]) AS u(a)
 )
 SELECT * REPLACE (coalesce(environment, '') AS environment), concat(getenv('RIG_DIR'), '/', replace(replace(concat(backend, '-', server), ',', ''), ' ', '-')) AS state_path,
-       CASE backend WHEN 'duckdb writable' THEN concat(state_path, '.duckdb') WHEN 'duckdb big' THEN getenv('BIG_DB') ELSE getenv('BENCH_DB') END AS database,
+       CASE backend WHEN 'duckdb writable' THEN concat(state_path, '.duckdb') WHEN 'duckdb big' THEN getenv('BIG_DB')
+                    WHEN 'sqlite' THEN getenv('SQLITE_DB') WHEN 'sqlite writable' THEN concat(state_path, '.sqlite') WHEN 'parquet' THEN getenv('PARQUET_DB') ELSE getenv('BENCH_DB') END AS database,
        concat(getenv('MEMORY_CGROUP'), '/rig-', port) AS cgroup,
        -- Run just before the server starts: a fresh file for a server that writes, a memory limit for one that must not cache its table.
        CASE backend WHEN 'duckdb writable' THEN concat('rm -f ', database, '*; ', getenv('RUNNER_BIN'), ' -batch -no-agent -init /dev/null ', database, ' -f seed_writable.sql > /dev/null')
+                    WHEN 'sqlite writable' THEN concat('rm -f ', database, '*; ', getenv('RUNNER_BIN'), ' -unsigned -batch -no-agent -init /dev/null -cmd "LOAD ', getenv('LOAD_SQLITE'), '" -cmd "ATTACH ''', database, ''' AS lite (TYPE sqlite, JOURNAL_MODE ''WAL'')" -f seed_sqlite_writable.sql > /dev/null')
                     WHEN 'duckdb big' THEN concat('mkdir -p ', cgroup, '; echo 512M > "$(ls ', cgroup, '/memory.max ', cgroup, '/memory.limit_in_bytes 2> /dev/null)"')
                     ELSE 'true' END AS prepare,
        CASE backend WHEN 'duckdb big' THEN [concat('sh -c ''echo $$ > ', cgroup, '/cgroup.procs; exec "$@"'' sh')] ELSE [] END AS inside,
        CASE WHEN starts_with(server, 'quackapi') THEN list_concat(
            inside, ['env', environment, bin, '-unsigned -batch -no-agent -init /dev/null :memory:', '-cmd "LOAD quackapi" -cmd "SET threads = 1"'],
            CASE WHEN memory IS NULL THEN [] ELSE [concat('-cmd "SET memory_limit = ''', memory, '''"')] END,
-           CASE WHEN starts_with(backend, 'duckdb') THEN [concat('-cmd "ATTACH ''', database, ''' AS bench', CASE backend WHEN 'duckdb writable' THEN '"' ELSE ' (READ_ONLY)"' END)]
+           CASE WHEN starts_with(backend, 'sqlite') THEN [concat('-cmd "LOAD ', getenv('LOAD_SQLITE'), '"'), concat('-cmd "ATTACH ''', database, ''' AS bench (TYPE sqlite', CASE backend WHEN 'sqlite' THEN ', READ_ONLY' ELSE '' END, ')"')]
+                -- asyncmy does not encrypt on its own, and the extension does.
+                WHEN backend = 'mysql' THEN [concat('-cmd "LOAD ', getenv('LOAD_MYSQL'), '"'), concat('-cmd "SET mysql_pool_size = ', threads, '"'), '-cmd "ATTACH ''$MYSQL_DSN ssl_mode=disabled'' AS bench (TYPE mysql)"']
+                WHEN starts_with(backend, 'duckdb') OR backend = 'parquet' THEN [concat('-cmd "ATTACH ''', database, ''' AS bench', CASE backend WHEN 'duckdb writable' THEN '"' ELSE ' (READ_ONLY)"' END)]
                 ELSE [concat('-cmd "LOAD ', getenv('LOAD_POSTGRES'), '"'), concat('-cmd "SET pg_pool_max_connections = ', threads, '"'),
                       '-cmd "SET pg_pool_health_check_query = ''''"', '-cmd "ATTACH ''$PG_DSN'' AS bench (TYPE postgres)"'] END,
            list_transform(list_concat(route_files, CASE getenv('LIVE') WHEN 'inside' THEN ['quackapi_live.sql'] ELSE [] END), lambda f: concat('-f ', f)),
            [concat('-c "FROM quackapi_serve(', port, ', worker_threads := ', threads, ', access_log := false, static_dir := ''', getenv('RIG_DIR'), '/public'', block := true)"')])
-       ELSE list_concat(inside, ['env', environment, 'DUCKDB_THREADS=1', concat('DATA=', CASE backend WHEN 'duckdb writable' THEN 'writable' WHEN 'duckdb big' THEN 'big' ELSE 'rich' END),
-             coalesce('DUCKDB_MEMORY=' || memory, ''), concat('STATIC_DIR=', getenv('RIG_DIR'), '/public/static'), concat('BACKEND=', replace(replace(setup, 'fastapi ', ''), 'fastapi', 'duckdb')),
-             concat('BENCH_DB=', database), 'PG_DSN="$PG_DSN"', concat('THREADS=', threads), concat('POOL=', threads),
+       ELSE list_concat(inside, ['env', environment, 'DUCKDB_THREADS=1', concat('DATA=', CASE WHEN ends_with(backend, 'writable') THEN 'writable' WHEN backend = 'duckdb big' THEN 'big' ELSE 'rich' END),
+             coalesce('DUCKDB_MEMORY=' || memory, ''), concat('STATIC_DIR=', getenv('RIG_DIR'), '/public/static'), concat('BACKEND=', CASE WHEN starts_with(backend, 'sqlite') THEN 'sqlite' WHEN backend = 'mysql' THEN 'mysql' ELSE replace(replace(setup, 'fastapi ', ''), 'fastapi', 'duckdb') END),
+             concat('BENCH_DB=', database), 'PG_DSN="$PG_DSN" MYSQL_DSN="$MYSQL_DSN"', concat('THREADS=', threads), concat('POOL=', threads),
              bin, '-m uvicorn fastapi_app:app --host 127.0.0.1 --no-access-log --log-level warning', concat('--port ', port), concat('--workers ', processes)])
        END AS start_words,
        CASE WHEN starts_with(server, 'quackapi')
@@ -121,7 +126,7 @@ WITH declared AS (
 SELECT test, area, kind, target, sample, body, body_file, coalesce(form, false) AS form, key, accept, expected, rate, UNNEST(connections) AS connections,
        coalesce(method, CASE WHEN body IS NULL AND body_file IS NULL THEN 'GET' ELSE 'POST' END) AS method,
        coalesce(reconnect, false) AS reconnect, coalesce(before_load, 'true') AS before_load, beside, coalesce(beside_clients, 0) AS beside_clients, during, load_seconds, backends
-FROM (SELECT * REPLACE (coalesce(kind, 'speed') AS kind, coalesce(expected, '200') AS expected, coalesce(backends, ['duckdb', 'postgres']) AS backends,
+FROM (SELECT * REPLACE (coalesce(kind, 'speed') AS kind, coalesce(expected, '200') AS expected, coalesce(backends, ['duckdb', 'postgres', 'sqlite', 'mysql', 'parquet']) AS backends,
                         coalesce(connections, CASE kind WHEN 'answer' THEN [1] ELSE [32] END) AS connections) FROM declared);
 
 -- The statement that starts each server from scratch, on the server cores, and logs what was started.

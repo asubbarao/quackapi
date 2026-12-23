@@ -21,6 +21,9 @@ CREATE ROUTE set_stock PUT '/stock/:id' ENVELOPE object EMPTY STATUS 404 BODY '{
 CREATE ROUTE remove_stock DELETE '/stock/:id' STATUS 204 AS
   DELETE FROM bench.stock WHERE id = $id::INTEGER;
 
+CREATE ROUTE total_moves GET '/stock-moves/total' ENVELOPE object AS
+  SELECT count(*) AS moves, sum(stock_id)::BIGINT AS stock_ids, sum(change)::BIGINT AS changes FROM bench.stock_moves;
+
 -- Not measured. The rig calls these before each repeat of a test that deletes or inserts, so the hundredth repeat finds the tables of the first,
 -- and the faster server isn't left with fewer rows to delete.
 CREATE ROUTE refill_stock POST '/stock/refill' ENVELOPE object AS
