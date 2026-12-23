@@ -52,12 +52,13 @@ generate a different statement per row and the next CTE can read what came back.
 
 Three things to know, all measured:
 
-- **Order comes from how you build the program, not from the aggregate.** `ORDER BY` and
-  `WITH ORDINALITY` give ordered execution when they order the steps *into one dispatch* (as
-  duckstack's `/async` route does), or when each CTE reads the previous receipt. One dispatch per row
-  is parallel: with 200 logging steps, `array_agg(selfdispatch(s) ORDER BY idx)` ran 16 out of order
-  and `unnest ... WITH ORDINALITY` ran 50 out of order. That is the feature, not a bug, but it means
-  dependent steps must not be separate rows.
+- **Order is a setting.** With `SET quackapi_selfdispatch_max_threads = 0`, one dispatch per row runs
+  in row order: `array_agg(selfdispatch(s) ORDER BY idx)` and `unnest ... WITH ORDINALITY` both kept
+  200 logging steps in order in 10 of 10 trials, and `CREATE`, `ALTER`, `INSERT`, `SELECT`, `DROP` as
+  five separate rows all answered 200. At the default (256) the same statements run in parallel: 18
+  to 71 of the 200 steps ran out of order per trial and the dependent DDL rows failed with 422. So
+  pick per statement: 0 for procedural steps, the default for fan-out. Aggregating the steps into
+  one dispatch, or chaining CTEs on the previous receipt, is ordered at any setting.
 - **Parallelism is DuckDB's `threads`.** I/O-bound dispatch scales with it directly (4 threads: 2x,
   32 threads: 16x on the same 4-core runner). For shell and HTTP fan-out, raise `threads` above the
   core count.
