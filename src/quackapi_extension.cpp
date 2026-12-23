@@ -4,6 +4,7 @@
 #include "quackapi_answer.hpp"
 #include "quackapi_query_log.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_error_handler.hpp"
 #include "quackapi_password.hpp"
 
 #include <atomic>
@@ -1314,6 +1315,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterWithOptionalPort(loader, TableFunction("quackapi_telemetry_flush", {LogicalType::INTEGER},
 	                                               TelemetryFlushExec, TelemetryFlushBind));
 	loader.RegisterFunction(GetQuackapiGroupsFunction());
+	RegisterQuackapiErrorHandlerFunctions(loader);
 	// Definitions kept in the database file: quackapi_save / _restore / _saved / _forget.
 	RegisterQuackapiSavedFunctions(loader);
 
@@ -1354,6 +1356,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// GRAPHQL FOR TABLE / GRAPHQL ROUTE — all first-class nouns registered.
 	ExtensionCallbackManager::Get(db).Register(RouteDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(GroupDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(ErrorHandlerDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(AuthDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(LoginDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(TableApiDdlParserExtension());

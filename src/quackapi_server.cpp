@@ -52,6 +52,7 @@
 #include "quackapi_answer.hpp"
 #include "quackapi_auth.hpp"
 #include "quackapi_direct_select.hpp"
+#include "quackapi_error_handler.hpp"
 #include "quackapi_graphql.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_param.hpp"
@@ -4517,6 +4518,8 @@ struct QuackapiRequestRun {
 	double &sql_execute_ms;
 	int64_t &rows_out;
 	std::function<void()> &after_middleware;
+	//! The handler or a middleware chose this failure itself, so no error handler replaces it.
+	bool &own_answer;
 	//! Finishes the response: limits, headers, compression and the access log. A plain function and its
 	//! argument, because a std::function would allocate for it on every request.
 	void (*finish_step)(void *);
@@ -4563,6 +4566,28 @@ struct QuackapiRouteRun {
 	unique_ptr<QuackapiDirectResult> *direct = nullptr;
 };
 
+//! Lets CREATE ERROR HANDLER replace the body and status of a failure. Its other headers stay.
+void QuackapiHttpServer::AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
+                                       const string &request_id, const string &route_name) const {
+	auto db = db_ptr.lock();
+	QuackapiErrorPage page;
+	if (!db || !QuackapiHandleError(*db,
+	                                {res.status, QuackapiErrorDetail(res.body), req.method, QuackapiValidUtf8(req.path),
+	                                 route_name, request_id, QuackapiValidUtf8(req.get_header_value("Accept"))},
+	                                options.query_timeout_ms, options.max_response_bytes, page)) {
+		return;
+	}
+	res.status = page.status;
+	res.headers.erase("Content-Encoding");
+	res.set_content(std::move(page.body), page.content_type);
+	for (auto &header : page.headers) {
+		if (StringUtil::CIEquals(header.first, "content-type")) {
+			res.headers.erase("Content-Type");
+		}
+		res.set_header(header.first, header.second);
+	}
+}
+
 void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
 	ScopedQuackapiRequest request_scope;
 	QuackapiHandlingScope live_request(live);
@@ -4587,6 +4612,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	MakeTraceContext(req.get_header_value("traceparent"), trace_id, span_id, parent_span_id, sampled);
 
 	std::function<void()> after_middleware;
+	bool own_answer = false;
 	auto finish = [&]() {
 		if (after_middleware) {
 			auto run_after = std::move(after_middleware);
@@ -4603,6 +4629,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		} else if (res.body.size() > static_cast<size_t>(options.max_response_bytes)) {
 			res.headers.erase("Content-Encoding");
 			SetJson(res, 507, "{\"detail\":\"Response exceeds configured byte limit\"}");
+		}
+		if (res.status >= 400 && !own_answer) {
+			AnswerFailure(req, res, request_id, route_name);
 		}
 		if (!request_id.empty()) {
 			res.set_header("X-Request-ID", request_id);
@@ -4664,6 +4693,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	                        sql_execute_ms,
 	                        rows_out,
 	                        after_middleware,
+	                        own_answer,
 	                        finish_step,
 	                        &finish,
 	                        db};
@@ -5647,6 +5677,7 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 			context->query_json = PairsToJsonObject(req.params);
 			if (!ExecuteQuackapiMiddleware(con, *db, QuackapiMiddlewarePhase::BEFORE, context->group_name, *context,
 			                               authenticated, auth_result.claims)) {
+				run.own_answer = true;
 				SetJson(res, context->status, context->response_body);
 				for (const auto &header : context->response_headers) {
 					res.set_header(header.first, header.second);
@@ -5655,7 +5686,7 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 				return true;
 			}
 			auto claims = auth_result.claims;
-			after_middleware = [context, db, authenticated, claims, &res, t0]() {
+			after_middleware = [context, db, authenticated, claims, &run, &res, t0]() {
 				context->status = res.status;
 				context->response_body = res.body;
 				context->elapsed_ms =
@@ -5666,6 +5697,7 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 				    "quackapi.http_request");
 				if (!ExecuteQuackapiMiddleware(middleware_connection, *db, QuackapiMiddlewarePhase::AFTER,
 				                               context->group_name, *context, authenticated, claims)) {
+					run.own_answer = true;
 					SetJson(res, context->status, context->response_body);
 				}
 				for (const auto &header : context->response_headers) {
@@ -6995,6 +7027,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		auto &data_cols = control.DataColumns();
 		// Last step of every answer below: the status and headers the rows asked for.
 		auto apply_control = [&]() {
+			run.own_answer = control.Status(0) != 0;
 			for (auto &header : control.Headers()) {
 				if (StringUtil::CIEquals(header.first, "content-type")) {
 					res.headers.erase("Content-Type");

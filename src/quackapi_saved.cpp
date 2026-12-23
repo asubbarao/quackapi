@@ -167,6 +167,13 @@ void Fields(V &v, QuackapiQueue &queue) {
 }
 
 template <class V>
+void Fields(V &v, QuackapiErrorHandler &handler) {
+	auto &[name, handler_sql] = handler;
+	v.Field("name", name);
+	v.Field("handler_sql", handler_sql);
+}
+
+template <class V>
 void Fields(V &v, QuackapiGroup &group) {
 	auto &[name, prefix, require_auth, tags, policy, cors] = group;
 	v.Field("name", name);
@@ -631,6 +638,7 @@ struct Definitions {
 	vector<QuackapiMaskingPolicy> masking_policies;
 	vector<QuackapiMaskingBinding> masking_bindings;
 	vector<QuackapiMiddleware> middlewares;
+	vector<QuackapiErrorHandler> error_handlers;
 	vector<QuackapiGroup> groups;
 	vector<QuackapiQueue> queues;
 	vector<string> graphql_tables;
@@ -645,7 +653,7 @@ struct Definitions {
 template <class F>
 void ForEachKind(Definitions &definitions, F f) {
 	auto &[auths, api_keys, row_access_policies, row_access_bindings, masking_policies, masking_bindings, middlewares,
-	       groups, queues, graphql_tables, graphql_routes, logins, streams, routes] = definitions;
+	       error_handlers, groups, queues, graphql_tables, graphql_routes, logins, streams, routes] = definitions;
 	f("auth", auths);
 	f("api key", api_keys);
 	f("row access policy", row_access_policies);
@@ -653,6 +661,7 @@ void ForEachKind(Definitions &definitions, F f) {
 	f("masking policy", masking_policies);
 	f("masking binding", masking_bindings);
 	f("middleware", middlewares);
+	f("error handler", error_handlers);
 	f("group", groups);
 	f("queue", queues);
 	f("graphql table", graphql_tables);
@@ -682,6 +691,7 @@ Definitions SnapshotDefinitions(DatabaseInstance &db) {
 	result.masking_policies = state.SnapshotMaskingPolicies();
 	result.masking_bindings = state.SnapshotMaskingBindings();
 	result.middlewares = QuackapiMiddlewareRegistry::Get(db).SnapshotAll();
+	result.error_handlers = state.SnapshotErrorHandlers();
 	result.groups = state.SnapshotGroups();
 	result.queues = state.SnapshotQueues();
 	result.graphql_tables = state.SnapshotGraphqlTables();
@@ -717,6 +727,9 @@ void Register(DatabaseInstance &db, const QuackapiMaskingBinding &binding) {
 }
 void Register(DatabaseInstance &db, const QuackapiMiddleware &middleware) {
 	QuackapiMiddlewareRegistry::Get(db).Add(middleware, false);
+}
+void Register(DatabaseInstance &db, const QuackapiErrorHandler &handler) {
+	QuackapiState::Get(db).AddErrorHandler(handler, false);
 }
 void Register(DatabaseInstance &db, const QuackapiGroup &group) {
 	QuackapiState::Get(db).AddGroup(group, false);
@@ -775,6 +788,9 @@ void Unregister(DatabaseInstance &db) {
 	state.ClearGraphqlTables();
 	for (auto &queue : registered.queues) {
 		state.DropQueue(queue.name);
+	}
+	for (auto &handler : registered.error_handlers) {
+		state.DropErrorHandler(handler.name);
 	}
 	for (auto &group : registered.groups) {
 		state.DropGroup(group.name);
@@ -1080,6 +1096,9 @@ string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &log
 string Problem(DatabaseInstance &db, Connection &con, const QuackapiStream &stream) {
 	auto problem = AuthProblem(db, stream.require_auth);
 	return problem.empty() ? HandlerProblem(con, stream.handler_sql) : problem;
+}
+string Problem(DatabaseInstance &, Connection &con, const QuackapiErrorHandler &handler) {
+	return HandlerProblem(con, handler.handler_sql);
 }
 string Problem(DatabaseInstance &, Connection &con, const QuackapiMiddleware &middleware) {
 	return HandlerProblem(con, middleware.handler_sql);

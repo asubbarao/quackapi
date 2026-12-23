@@ -239,6 +239,28 @@ shared_ptr<const vector<QuackapiStream>> QuackapiState::LiveStreams() {
 	return streams_live;
 }
 
+void QuackapiState::AddErrorHandler(const QuackapiErrorHandler &handler, bool or_replace) {
+	std::lock_guard<std::mutex> lock(error_handlers_mutex);
+	PutNamed(error_handlers, handler, or_replace, "Error handler for", "ERROR HANDLER");
+}
+
+bool QuackapiState::DropErrorHandler(const string &name) {
+	std::lock_guard<std::mutex> lock(error_handlers_mutex);
+	return DropNamed(error_handlers, name);
+}
+
+bool QuackapiState::FindErrorHandler(int status, QuackapiErrorHandler &out) {
+	std::lock_guard<std::mutex> lock(error_handlers_mutex);
+	return !error_handlers.empty() &&
+	       (GetNamed(error_handlers, std::to_string(status), out) ||
+	        GetNamed(error_handlers, std::to_string(status / 100) + "XX", out) || GetNamed(error_handlers, "ANY", out));
+}
+
+vector<QuackapiErrorHandler> QuackapiState::SnapshotErrorHandlers() {
+	std::lock_guard<std::mutex> lock(error_handlers_mutex);
+	return error_handlers;
+}
+
 void QuackapiState::AddGroup(const QuackapiGroup &group, bool or_replace) {
 	std::lock_guard<std::mutex> lock(groups_mutex);
 	PutNamed(groups, group, or_replace, "Group", "GROUP");

@@ -180,6 +180,13 @@ struct QuackapiQueue {
 	int32_t backoff_base_sec = 2;
 };
 
+//! CREATE ERROR HANDLER: what answers a request that failed.
+struct QuackapiErrorHandler {
+	//! "404", "4XX", "5XX" or "ANY".
+	string name;
+	string handler_sql;
+};
+
 //! One registered route group (FastAPI APIRouter-style prefix + default auth).
 //! Expanded into routes at CREATE ROUTE time — runtime registry stays flat.
 struct QuackapiGroup {
@@ -399,6 +406,12 @@ public:
 	shared_ptr<const vector<QuackapiStream>> LiveStreams();
 
 	//! CREATE [OR REPLACE] GROUP. Throws on duplicate name unless or_replace.
+	void AddErrorHandler(const QuackapiErrorHandler &handler, bool or_replace);
+	bool DropErrorHandler(const string &name);
+	//! The handler for exactly this status, else for its class, else for any.
+	bool FindErrorHandler(int status, QuackapiErrorHandler &out);
+	vector<QuackapiErrorHandler> SnapshotErrorHandlers();
+
 	void AddGroup(const QuackapiGroup &group, bool or_replace);
 	//! DROP GROUP. Does NOT cascade-drop member routes. Returns false if missing.
 	bool DropGroup(const string &name);
@@ -533,6 +546,9 @@ private:
 
 	std::mutex groups_mutex;
 	vector<QuackapiGroup> groups;
+
+	std::mutex error_handlers_mutex;
+	vector<QuackapiErrorHandler> error_handlers;
 
 	std::mutex auths_mutex;
 	vector<QuackapiAuth> auths;
