@@ -2,10 +2,13 @@
 
 #ifdef QUACKAPI_EVENT_CONNECTIONS
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <stdexcept>
 
+#include <sys/socket.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/epoll.h>
@@ -21,6 +24,27 @@ static constexpr int EXPIRY_INTERVAL_MS = 1000;
 
 static int64_t Now() {
 	return std::chrono::steady_clock::now().time_since_epoch().count();
+}
+
+//! Heads are looked for in this much of what is waiting; a longer head goes to a worker as it is.
+static constexpr size_t HEAD_WINDOW_BYTES = 8192;
+
+//! How many bytes must be waiting on the socket before a worker can read the request's head without
+//! waiting for the client; 0 when it can start now. Nothing is consumed. The body is not waited for:
+//! a request can be refused on its head alone (413, 404), and its client may be waiting for that.
+static size_t BytesAwaited(socket_t sock) {
+	char head[HEAD_WINDOW_BYTES];
+	const auto waiting = recv(sock, head, sizeof(head), MSG_PEEK | MSG_DONTWAIT);
+	if (waiting < 0) {
+		return errno == EAGAIN || errno == EWOULDBLOCK ? 1 : 0;
+	}
+	// Nothing waiting means the client closed; the worker finds that out and closes our side.
+	const auto size = static_cast<size_t>(waiting);
+	static const char END[] = "\r\n\r\n";
+	if (size == 0 || size == sizeof(head) || std::search(head, head + size, END, END + 4) != head + size) {
+		return 0;
+	}
+	return size + 1;
 }
 
 static int64_t Ticks(std::chrono::milliseconds duration) {
@@ -91,18 +115,32 @@ bool QuackapiConnectionPool::Add(std::unique_ptr<QuackapiConnection> connection)
 }
 
 bool QuackapiConnectionPool::Arm(QuackapiConnection &connection, bool first) {
+	connection.idle_since.store(Now(), std::memory_order_release);
+	return Watch(connection, first, 1);
+}
+
+bool QuackapiConnectionPool::Watch(QuackapiConnection &connection, bool first, size_t bytes) {
 	const auto sock = connection.sock;
 	connection.stream.set_readable_hint();
-	connection.idle_since.store(Now(), std::memory_order_release);
 #ifdef __linux__
+	if (bytes != connection.low_water) {
+		// epoll reports the socket once this many bytes wait, and at once when the client closes.
+		const int low_water = static_cast<int>(bytes);
+		if (setsockopt(sock, SOL_SOCKET, SO_RCVLOWAT, &low_water, sizeof(low_water)) != 0) {
+			return false;
+		}
+		connection.low_water = bytes;
+	}
 	epoll_event event {};
 	event.events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT;
 	event.data.ptr = &connection;
 	return epoll_ctl(poller, first ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, sock, &event) == 0;
 #else
 	(void)first;
+	connection.low_water = bytes;
 	struct kevent event;
-	EV_SET(&event, sock, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, &connection);
+	EV_SET(&event, sock, EVFILT_READ, EV_ADD | EV_ONESHOT, bytes > 1 ? NOTE_LOWAT : 0, bytes > 1 ? bytes : 0,
+	       &connection);
 	return kevent(poller, &event, 1, nullptr, 0, nullptr) == 0;
 #endif
 }
@@ -152,12 +190,35 @@ void QuackapiConnectionPool::Work() {
 }
 
 void QuackapiConnectionPool::Serve(QuackapiConnection &connection) {
-	if (connection.idle_since.exchange(QuackapiConnection::ACTIVE, std::memory_order_acq_rel) ==
-	    QuackapiConnection::EXPIRED) {
+	const auto idle_since = connection.idle_since.exchange(QuackapiConnection::ACTIVE, std::memory_order_acq_rel);
+	if (idle_since == QuackapiConnection::EXPIRED) {
 		Close(connection);
 		return;
 	}
 	size_t buffered;
+	connection.stream.buffered_data(buffered);
+	if (buffered == 0 && !stopping.load(std::memory_order_acquire)) {
+		// A worker that started reading now would wait on the client for the rest of the request,
+		// and a handful of slow clients would hold every worker. The connection goes back to the
+		// poller instead, and its idle clock keeps running, so a client that never finishes is closed.
+		const auto awaited = BytesAwaited(connection.sock);
+		if (awaited > 0) {
+			auto active = QuackapiConnection::ACTIVE;
+			if (!connection.idle_since.compare_exchange_strong(active, idle_since, std::memory_order_acq_rel) ||
+			    !Watch(connection, false, awaited)) {
+				Close(connection);
+			}
+			return;
+		}
+	}
+#ifdef __linux__
+	if (connection.low_water != 1) {
+		// A blocking read honours the low-water mark too, and the worker reads in smaller pieces.
+		const int low_water = 1;
+		setsockopt(connection.sock, SOL_SOCKET, SO_RCVLOWAT, &low_water, sizeof(low_water));
+		connection.low_water = 1;
+	}
+#endif
 	do {
 		const bool last = ++connection.requests_served >= max_requests || stopping.load(std::memory_order_acquire);
 		bool keep = false;
