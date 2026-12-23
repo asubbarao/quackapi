@@ -40,9 +40,9 @@ DROP ROUTE <name>;
 | **EMPTY STATUS** | When the handler returns **0 rows**, respond with this HTTP status instead of success `STATUS` + `[]`/`null`. Optional `BODY '<json>'` (default `{"detail":"Not Found"}`). Works with array or object envelope. Listed in OpenAPI responses. |
 | **TIMEOUT** / **WITH (timeout_sec)** | Per-request httplib socket read/write deadline in seconds (also `'30s'` / `'5m'` / `'1h'`, max 24h). Default omit/`0` = serve defaults (`quackapi_serve` `read_timeout_sec`/`write_timeout_sec`, usually 30). When set, the matched request extends `SocketStream` select timeouts and `SO_RCVTIMEO`/`SO_SNDTIMEO` on that connection through handler + response write. Synonyms: `TIMEOUT 180` or `WITH (timeout_sec := 180)`. |
 | **GROUP / IN GROUP** | Join group prefix + inherit auth/tags |
-| **BODY SCHEMA** | Quoted JSON Schema string; the `json_schema` extension is loaded when the route is created (and may be installed from community); may appear before or after PARAM |
+| **BODY SCHEMA** | Quoted JSON Schema string; the `json_schema` extension is loaded when the route is created (from [Query.Farm's repository](../guide/install.md#extensions-that-quackapi-can-use)); may appear before or after PARAM |
 | **BODY TYPE** | Quoted DuckDB `json_transform` structure; native typed body validation; may appear before or after PARAM |
-| **PARAM** | Zero or more. Types: INTEGER/INT, BIGINT, SMALLINT, TINYINT, HUGEINT, UBIGINT, UINTEGER, USMALLINT, UTINYINT, DECIMAL/NUMERIC, VARCHAR/TEXT/STRING, BOOLEAN/BOOL, DOUBLE, FLOAT/REAL, VARIANT. JSON body VARIANT values preserve their JSON value kinds; text-wire values remain strings. Native default literal types are retained. Numeric/length constraints require matching value kinds. |
+| **PARAM** | Zero or more. Types: INTEGER/INT, BIGINT, SMALLINT, TINYINT, HUGEINT, UBIGINT, UINTEGER, USMALLINT, UTINYINT, DECIMAL/NUMERIC (without a precision: `DECIMAL(10,2)` is refused), VARCHAR/TEXT/STRING, BOOLEAN/BOOL, DOUBLE, FLOAT/REAL, VARIANT. JSON body VARIANT values preserve their JSON value kinds; text-wire values remain strings. Native default literal types are retained. Numeric/length constraints require matching value kinds. |
 | **AS** | Any SQL returning a result; validated at CREATE time |
 
 **Example:**
@@ -209,14 +209,14 @@ CREATE API FOR TABLE documents AT '/api/documents' KEY 'doc_id';
 
 ## 5. CREATE GRAPHQL FOR TABLE
 
-Optional allowlist for the built-in thin GraphQL endpoint (`POST /graphql`, `GET /graphql/schema`). Empty allowlist = **open** mode (all main-schema tables). See [graphql-v0.md](../guide/graphql-v0.md).
+Optional allowlist for the built-in thin GraphQL endpoint (`POST /graphql`, `GET /graphql/schema`). With an empty allowlist the endpoint is **closed**: it serves no table until you name one here. `SET GLOBAL quackapi_graphql_allow_all = true` opens every main-schema table to every caller. See [graphql-v0.md](../guide/graphql-v0.md).
 
 ```sql
 CREATE [OR REPLACE] GRAPHQL FOR TABLE <table> [, <table> ...];
 
 DROP GRAPHQL FOR TABLE <table> [, <table> ...];
 
-DROP GRAPHQL ALL;   -- clear allowlist → open mode
+DROP GRAPHQL ALL;   -- clear allowlist → closed again
 ```
 
 | Piece | Rules |
