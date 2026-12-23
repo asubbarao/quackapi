@@ -74,7 +74,7 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 | F3 | Routes survive a restart | Routes, auth schemes, groups and streams live in memory; the README says "Re-run DDL after reopen". Save them in the database file and restore them with `quackapi_serve(restore := true)` or `quackapi_restore()`. Not on `LOAD`: a database file can come from someone else, and its saved routes are SQL that would run on request. Done, PR 94. | M | registry and DDL files |
 | F4 | Auth and middleware on streams and WebSockets | A stream has no `REQUIRE` today, so it is open to anyone who can reach the port. Done, PR 96. | S to M | `src/quackapi_stream.cpp`, `HandleWebSocket` |
 | F17 | Write routes in a database that has a row policy | Reported while testing PR 96: once any row policy exists, every handler and middleware that is not a single `SELECT` is refused, even on tables with no policy. So one policy stops all write routes. Done when the refusal applies only to statements that touch a table with a policy, with a test. Done, PR 100, which also closes six ways past a policy. | M | `src/quackapi_policy.cpp` |
-| F5 | Docker image and one-command start | `docker run … app.sql` is how most people will try it. Built and published by CI on tags. Done, PR 93. | S | packaging only |
+| F5 | Docker image and one-command start | `docker run … app.sql` is how most people will try it. Built and tested by CI. Done, PR 93. Publishing to ghcr.io on tags is written and switched off; turning it on needs alok. | S | packaging only |
 
 ### Wave 3: after the split (R1)
 
@@ -110,7 +110,7 @@ has an owner and is being built on PR 101, which combines everything above; add 
 | A1 | Arrow both ways, and a request body as a table. In progress. | Arrow answers exist (`FORMAT ARROW`, `Accept`). Missing: Arrow sent in pieces for large results, and Arrow, Parquet, CSV and NDJSON request bodies read as a table, so `INSERT INTO t SELECT * FROM body` loads an upload in one statement. FastAPI needs pandas for that. | M | F7's streaming |
 | G1 | GraphQL: mutations, nested relations from foreign keys, `__schema` introspection, variables. In progress. | Today it is read-only, flat, and has no introspection, so GraphiQL and client generators cannot use it. Introspection first: it is what makes tools work. | L | none |
 | N1 | Handlers with several statements in one transaction. In progress. | A handler is one statement, and DuckDB has no data-modifying CTEs, so "insert an order and its lines" cannot be one route. In FastAPI that is ordinary code. Check first what an exec route already does with several statements. | M | R1 |
-| N2 | API key lifecycle and usage. In progress. | Keys can only be added. Add expiry, scopes, revoke, rotate and a listing; quotas per key per day or month; and a usage table per key and route. FastAPI needs three add-ons for this. Here usage is a table anyone can query. | M | none |
+| N2 | API key lifecycle and usage. Done, PR 111. | Keys can only be added. Add expiry, scopes, revoke, rotate and a listing; quotas per key per day or month; and a usage table per key and route. FastAPI needs three add-ons for this. Here usage is a table anyone can query. | M | none |
 | N3 | Idempotency keys and signed webhooks. In progress. | `IDEMPOTENT` on a route: a repeated `Idempotency-Key` gets the stored answer, not a second insert. `CREATE AUTH … HMAC` checks Stripe- and GitHub-style signatures on incoming webhooks. Outgoing webhooks are signed and retried through the existing queue. | M | none |
 | N4 | A declared answer type, checked when the route is created. In progress. | FastAPI's `response_model`, but checked at `CREATE` time, not on each request: `RETURNS (id INTEGER, name VARCHAR)` fails if the handler's columns differ. OpenAPI uses it. Also run the `quack_to_fastapi` and TypeScript writers in CI, which they are not today. | S to M | none |
 | N5 | Which routes a schema change breaks. Done, PR 105. | `quackapi_route_dependencies()` lists the tables and columns each route reads. `quackapi_check()` plans every route again against the current catalog and lists the broken ones, so a migration can be tested before it ships. Only the database can know this. | S to M | none |
@@ -119,7 +119,7 @@ has an owner and is being built on PR 101, which combines everything above; add 
 | N8 | Admin page. Done, PR 92. | A built-in page, behind auth, with routes, requests running now, rates and errors per route, the log, and queue depth. It reads the same table functions anyone can query. FastAPI has none. | M | 92 |
 | N9 | Per-route CORS, trusted hosts and security headers. In progress. | CORS is one setting for the whole server. Add it per route and group, a `Host` allowlist, and a preset for HSTS, `nosniff` and frame headers. FastAPI ships these as middleware. | S | 97 |
 | N10 | One database per tenant | Each request already has its own connection. Pick the attached database from a JWT claim, so tenants are separate files. Done, PR 110. Not included: attaching a tenant's file on its first request, and API keys. | M | F1 |
-| T6 | SQLite and MySQL tracks in the rig. In progress. | Both servers read the same SQLite file, quackapi through DuckDB's `sqlite` extension and FastAPI through `sqlite3`. Then the same for MySQL. With a guide page for each, like the Postgres one. | S to M each | 82 |
+| T6 | SQLite, MySQL and Parquet files in the rig | In PR 106: the same routes and data behind both servers, answers checked, with a guide page. quackapi against FastAPI, 6 short repeats: a one-row lookup is 1.24 times as fast on Parquet, 0.25 on SQLite and 0.14 on MySQL; a list of 1,000 rows is 2.05, 2.23 and 0.57. Small SQLite and MySQL pages lose because DuckDB plans every request again and its extensions reopen the SQLite file, or send MySQL seven statements for one. | S to M each | 82 |
 
 ## Refactor, release and upstream
 
@@ -157,8 +157,10 @@ Adding one is a table, a route on both servers and a row in `data_tests`.
 | T1l | Lists of 384 numbers | in PR 82 | Half of the time goes on writing the numbers |
 | T1m | A lookup while a heavy report runs | in PR 82 | Whether one slow route holds up the others |
 | T1n | The best handler count for the `duckdb writable` and `duckdb big` servers | next | All use 32 now. The tuning run covers only the read-only servers |
-| T1o | Count what was written: rows in the table against answers of 201, also after `kill -9` | next | Checked by hand once: 4,138 inserts confirmed, 4,139 in the file. The rig should check it on every run, for both sides |
+| T1o | Count what was written: rows in the table against answers of 201, also after `kill -9` | partly in PR 106 | The rig now reads back an insert and a delete on DuckDB and SQLite. Left: comparing row counts after a load, and `kill -9`. Checked by hand once: 4,138 inserts confirmed, 4,139 in the file |
 | T1p | Lookups in the big table while a report reads all of it | after T1n | The report pushes the lookups' pages out of memory. T1m fits in memory and cannot show this |
+| T1q | Writes on MySQL | after T1n | PR 106 covers only reads there |
+| T1r | The best handler count for the SQLite, MySQL and Parquet servers | with T1n | 8, 32 and 8 now, none of them measured |
 
 ## HTTP coverage
 
@@ -202,6 +204,7 @@ Where FastAPI has no equivalent, record that as a row. Do not drop the test.
 | Server-side HTML templates in quackapi itself | The `tera` extension does it, and a route returns HTML from a column named `html`. |
 | WebAssembly, Windows arm64 | No server sockets on wasm; no CI builder for the other. |
 | Speed tests on shared CI runners | Timing there is noise. Only answer tests go in CI (T3). |
+| Parquet files over S3 or HTTP in the rig | On one machine there is no real network delay, and that delay is most of the cost. |
 | TPC-H, taxi trips or another public data set | They measure DuckDB, not the server in front of it, and need a download. The rig's own tables already cover joins, skew and size. |
 | 100 million rows or more | 10 million already reach the disk. More rows would measure the disk. |
 | Lookups after a long run of updates | Tried by hand: after 30,000 and 62,000 updates without a restart, lookups ran at 3,397 and 2,354 requests/s, against 2,085 and 2,790 before. That is noise, not a trend. |
