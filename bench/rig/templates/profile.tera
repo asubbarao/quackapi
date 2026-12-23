@@ -1,0 +1,27 @@
+{# One load on one server with a profiler attached, saved as one Parquet row. perf counts the server's CPU time, context
+   switches and system calls over the whole load, and samples its stacks in the middle of it. The stacks go to a folded
+   file that templates/stacks.tera reads.
+   Row: run_id, backend, test, connections, server, repeat_no, load, request, seconds, sample_hz, perf_bin, state_path, call_path, results. #}
+COPY (
+    SELECT started_at, finished_at, version, {{ seconds }} AS sampled_s, {{ sample_hz }} AS sample_hz,
+           "load".statusCodeDistribution AS statuses, "load".errorDistribution AS errors,
+           list_sum(map_values(statuses)) / "load".summary.total AS rps,
+           "load".latencyPercentiles['p50'] * 1000 AS p50_ms,
+           map_from_entries(list_transform(counts, lambda c: (replace(c.event, 'syscalls:sys_enter_', ''), c."counter-value"::DOUBLE / list_sum(map_values(statuses))))) AS per_request,
+           '{{ run_id }}' AS run_id, '{{ backend }}' AS backend, '{{ test }}' AS test, '{{ connections }}' AS connections,
+           '{{ server }}' AS server, '{{ repeat_no }}' AS repeat_no
+    FROM read_json($src$
+        pids=$(pgrep -d, -s "$(cat {{ state_path }}.pid)"); started=$(date -u +%FT%T.%3NZ)
+        rm -f {{ call_path }}.folded
+        {{ perf_bin }} stat -j -e task-clock,context-switches,{{ syscalls }} -p "$pids" -o {{ call_path }}.counts -- {{ load }} -z {{ seconds + 2 }}s {{ request }} > {{ call_path }}.load &
+        sleep 1
+        {{ perf_bin }} record -q -e cpu-clock -F {{ sample_hz }} --call-graph dwarf,65528 -m 16M -p "$pids" -o {{ call_path }}.perf -- sleep {{ seconds }} >&2
+        wait
+        {{ perf_bin }} report -i {{ call_path }}.perf --no-inline --no-children -s comm -F sample --stdio -g folded,0,caller,function,count |
+            sed -nE 's/^([0-9]+) (.*)$/\2 \1/p' > {{ call_path }}.folded
+        jq -nc --slurpfile load {{ call_path }}.load --slurpfile counts {{ call_path }}.counts --rawfile version {{ state_path }}.version \
+            --arg started_at "$started" --arg finished_at "$(date -u +%FT%T.%3NZ)" '$ARGS.named + {load: $load[0]}'
+        rm -f {{ call_path }}.perf
+    |$src$, columns := {started_at: 'TIMESTAMPTZ', finished_at: 'TIMESTAMPTZ', version: 'VARCHAR', counts: 'STRUCT(event VARCHAR, "counter-value" VARCHAR)[]',
+        "load": 'STRUCT(summary STRUCT(total DOUBLE), "latencyPercentiles" MAP(VARCHAR, DOUBLE), "statusCodeDistribution" MAP(VARCHAR, BIGINT), "errorDistribution" MAP(VARCHAR, BIGINT))'})
+) TO '{{ results }}/loads' (FORMAT parquet, PARTITION_BY (run_id, backend, test, connections, server, repeat_no), OVERWRITE_OR_IGNORE)

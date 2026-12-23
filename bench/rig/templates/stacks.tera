@@ -1,0 +1,7 @@
+{# The stacks of one profiled load, one Parquet row per different stack, read by the quack_flamegraph extension. #}
+COPY (
+    SELECT frames, samples,
+           '{{ run_id }}' AS run_id, '{{ backend }}' AS backend, '{{ test }}' AS test, '{{ connections }}' AS connections,
+           '{{ server }}' AS server, '{{ repeat_no }}' AS repeat_no
+    FROM read_folded('{{ call_path }}.folded')
+) TO '{{ results }}/stacks' (FORMAT parquet, PARTITION_BY (run_id, backend, test, connections, server, repeat_no), OVERWRITE_OR_IGNORE)

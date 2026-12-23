@@ -48,6 +48,53 @@ FROM read_parquet('/tmp/quackapi-rig/calls/**/*.parquet', hive_partitioning := t
 GROUP BY ALL ORDER BY test, connections, run_id;
 ```
 
+## See where the time goes
+
+`profile.sql` runs the same tests on the same servers with a profiler attached. Profiling slows a server down, so its
+results go to `profiles/`, never to `calls/`, and are not compared with FastAPI.
+
+```bash
+taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" \
+  -cmd "LOAD $LOAD_FLAMEGRAPH" -f runner.sql -f setup.sql -f profile.sql -f profile_views.sql
+```
+
+It picks tests and servers in its first two CTEs, like `rig.sql`. `perf` counts CPU time, context switches and system calls
+over the whole load and samples the server's stacks in the middle of it. The community extension
+[`quack_flamegraph`](https://github.com/kevintruong/quack-flamegraph) reads the stacks. `profile_views.sql` reads the
+saved Parquet:
+
+| View | What it shows |
+|---|---|
+| `layer_time` | CPU per request in HTTP, parsing, binding, optimizing, executing, the Postgres client and so on, and how much of it is memory allocation |
+| `function_time` | CPU per request in each function: itself, and with everything it calls |
+| `request_counts` | System calls, context switches and CPU milliseconds per request, counted rather than sampled |
+| `profiled_stacks` | Every different stack, for your own questions |
+
+```sql
+PIVOT (SELECT backend, test, layer, us_per_request FROM layer_time WHERE run_id = '...') ON layer USING round(sum(us_per_request), 1);
+```
+
+`layers` holds the rules that put a function in a layer, as rows. They are applied when you read, so a changed rule also
+changes old runs. `flame.sql` draws one profile as a flame graph page:
+
+```bash
+RUN_ID=... BACKEND=duckdb TEST='point lookup' "$RUNNER_BIN" -unsigned -cmd "LOAD $LOAD_TERA" -f profile_views.sql -f flame.sql
+```
+
+CPU time is not the whole wait: time spent waiting for Postgres shows up as context switches and `recvfrom` calls, not as
+CPU. Python's own functions have no names in these stacks, so profile quackapi servers only.
+
+It needs Linux `perf` (`linux-tools-generic`) and permission to use it (root, or `kernel.perf_event_paranoid` at 1 or
+lower plus readable tracepoints). Servers must not be stripped of symbols; quackapi's release build is not.
+`INSTALL quack_flamegraph FROM community` works where the extension is published for your DuckDB. To build it for DuckDB 2.0:
+
+```bash
+git clone https://github.com/kevintruong/quack-flamegraph && cd quack-flamegraph && git checkout 253fab90
+sed -i 's/version = "~1.10505.0"/version = "=1.20000.2"/' Cargo.toml && cargo build --release
+python3 "$HOME/quackapi/extension-ci-tools/scripts/append_extension_metadata.py" -l target/release/libquack_flamegraph.so \
+  -n quack_flamegraph -p linux_amd64 -dv v1.2.0 -ev 0.1.0 --abi-type C_STRUCT -o quack_flamegraph.duckdb_extension
+```
+
 ## What is the same on both sides
 
 | | Every server |
