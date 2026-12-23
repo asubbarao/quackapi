@@ -5566,11 +5566,15 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		// (MIN_LENGTH, DEFAULT, HEADER, …) as any other route parameter.
 		// A handler already described under this catalog skips Prepare; its one plan
 		// is made at execute, with the request's values.
-		// What a BODY ARROW handler takes depends on the columns of each body.
-		const bool cacheable = options.handler_cache && !exec_route && !match.route.body_arrow;
+		// Without declared columns, what a BODY ARROW handler takes depends on the columns of each body.
+		const bool cacheable =
+		    options.handler_cache && !exec_route && (!match.route.body_arrow || !match.route.body_columns.empty());
+		const string arrow_key =
+		    match.route.body_columns.empty() ? string() : match.route.body_columns + ")" + handler_sql;
+		const string &cache_key = arrow_key.empty() ? handler_sql : arrow_key;
 		shared_ptr<const QuackapiHandlerSignature> signature;
 		if (cacheable) {
-			signature = qa_state.HandlerCache().Find(handler_sql);
+			signature = qa_state.HandlerCache().Find(cache_key);
 			if (!catalog_stamp.valid) {
 				if (signature && signature->direct) {
 					transaction.Rollback();
@@ -5608,7 +5612,7 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				return true;
 			}
 			if (cacheable) {
-				qa_state.HandlerCache().Store(con, handler_sql, catalog_stamp, *prepared);
+				qa_state.HandlerCache().Store(con, cache_key, handler_sql, catalog_stamp, *prepared);
 			}
 		}
 		const BodyFormat body_format = ResolveBodyFormat(match.route, req);
@@ -6155,7 +6159,11 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				// planned without values either is broken, whatever the client sent.
 				auto recheck = con.Prepare(handler_sql);
 				if (recheck->HasError()) {
-					SetInternalError(res, recheck->GetError());
+					if (ArrowBodyDoesNotFit(con, match.route, handler_sql)) {
+						SetJson(res, 422, ValidationErrorJsonBody(recheck->GetError(), "type_error"));
+					} else {
+						SetInternalError(res, recheck->GetError());
+					}
 					finish();
 					return true;
 				}

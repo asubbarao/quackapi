@@ -46,7 +46,7 @@ struct QuackapiHandlerSignature {
 	mutable std::atomic<bool> direct {false};
 };
 
-//! Handler signatures by SQL text.
+//! Handler signatures by SQL text, with the declared columns of a BODY ARROW route in front.
 //!
 //! Without one, a request plans its handler twice: Prepare plans it to learn the parameter types,
 //! and Execute plans it again with the values, because DuckDB never reuses the plan of a prepared
@@ -61,10 +61,10 @@ public:
 
 	static QuackapiCatalogStamp Stamp(Connection &con);
 
-	//! What was last remembered for `sql`. Use it only if its stamp equals the current one.
-	shared_ptr<const QuackapiHandlerSignature> Find(const string &sql);
+	//! What was last remembered under `key`. Use it only if its stamp equals the current one.
+	shared_ptr<const QuackapiHandlerSignature> Find(const string &key);
 	//! Remember `sql`, prepared after `stamp` was taken. Ignores a handler that is unsafe to describe once.
-	void Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
+	void Store(Connection &con, const string &key, const string &sql, const QuackapiCatalogStamp &stamp,
 	           const PreparedStatement &prepared);
 
 	//! json_transform_strict bound to a BODY TYPE, with the request body as its one input column.

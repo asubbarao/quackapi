@@ -48,9 +48,9 @@ QuackapiCatalogStamp QuackapiHandlerCache::Stamp(Connection &con) {
 	return stamp;
 }
 
-shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(const string &sql) {
+shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(const string &key) {
 	std::lock_guard<std::mutex> guard(mutex);
-	auto entry = entries.find(sql);
+	auto entry = entries.find(key);
 	if (entry == entries.end() || std::chrono::steady_clock::now() >= entry->second->expires) {
 		return nullptr;
 	}
@@ -81,8 +81,8 @@ static CatalogTracking Tracking(Connection &con, const StatementProperties &prop
 	return unversioned.empty() ? CatalogTracking::VERSIONED : CatalogTracking::TIMED;
 }
 
-void QuackapiHandlerCache::Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
-                                 const PreparedStatement &prepared) {
+void QuackapiHandlerCache::Store(Connection &con, const string &key, const string &sql,
+                                 const QuackapiCatalogStamp &stamp, const PreparedStatement &prepared) {
 	if (!stamp.valid) {
 		return;
 	}
@@ -117,10 +117,10 @@ void QuackapiHandlerCache::Store(Connection &con, const string &sql, const Quack
 	signature->direct = QuackapiDirectSelect::IsCandidate(*signature->statement);
 
 	std::lock_guard<std::mutex> guard(mutex);
-	if (entries.size() >= MAX_ENTRIES && entries.find(sql) == entries.end()) {
+	if (entries.size() >= MAX_ENTRIES && entries.find(key) == entries.end()) {
 		entries.clear();
 	}
-	entries[sql] = std::move(signature);
+	entries[key] = std::move(signature);
 }
 
 shared_ptr<const Expression> QuackapiHandlerCache::BodyTransform(Connection &con, const string &body_type,
