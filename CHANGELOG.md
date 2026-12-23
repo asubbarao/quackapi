@@ -10,6 +10,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 - `MCP TOOL '<description>'` on a route offers it to AI assistants at `POST /mcp`, behind the same sign-in, row policies
   and checks as any other request ([#95]). See [routes as tools](docs/guide/mcp-tools.md).
+  When tools require an identity provider's token, assistants find the provider and sign their user in with OAuth.
 - `quackapi_get` calls another service with GET, with the same options and answer columns as `quackapi_post` ([#70]).
 - `BODY BLOB` gives a route the exact bytes of the request ([#60]).
 - [`quack_to_fastapi`](bridges/to_fastapi/README.md), SQL files that write a route out as FastAPI, Pydantic and

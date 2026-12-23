@@ -100,6 +100,7 @@ CREATE [OR REPLACE] AUTH <name> AS JWT (
 CREATE [OR REPLACE] AUTH <name> AS JWT (
   JWKS '<https address>', ALGORITHM RS256 | ES256, ISSUER '<iss>', AUDIENCE '<aud>'
   [, AUDIENCE_CLAIM '<claim>'] [, COOKIE '<name>'] [, LEEWAY <seconds>] [, REFRESH <seconds>]
+  [, SCOPE '<scopes>']
 );
 
 DROP AUTH <name>;
@@ -118,6 +119,7 @@ DROP AUTH <name>;
 | `COOKIE` | Read the token from this cookie when there is no bearer token. Writes and WebSockets then need a known `Origin` |
 | `LEEWAY` | Clock difference allowed on `exp` and `nbf`, 0 to 300 seconds, default 0 |
 | `REFRESH` | Fetch the keys again after this many seconds, 1 to 86400, default 600 |
+| `SCOPE` | With `JWKS`: scopes that [AI assistants](../guide/mcp-tools.md#signing-in-with-oauth) ask the provider for. Not checked on tokens |
 
 See the [auth guide](../guide/auth.md).
 

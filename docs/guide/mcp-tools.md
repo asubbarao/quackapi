@@ -49,7 +49,8 @@ SELECT name, mcp_tool FROM quackapi_routes() WHERE mcp_tool IS NOT NULL;
 - A `GET` route whose SQL only reads is marked read-only, which some assistants use to skip a confirmation. A `SELECT`
   that calls a function with side effects also counts as reading, so give such a route another method.
 
-The list of tools, like `/openapi.json`, is visible to anyone who can reach the server. Calling one is not.
+The list of tools, like `/openapi.json`, is visible to anyone who can reach the server, unless every tool needs
+[a provider's token](#signing-in-with-oauth). Calling one is not.
 
 `HEAD` routes, `BODY BLOB`, and `FORMAT parquet`, `arrow` or `binary` cannot be tools; `CREATE ROUTE` says so.
 
@@ -78,6 +79,48 @@ claude mcp add --transport http orders http://127.0.0.1:8000/mcp --header 'X-API
 A refused or invalid call comes back as a tool result with `isError`, holding the status and the route's own message
 (`HTTP 422`, then the validation detail), so the assistant can correct itself and try again.
 
+## Signing in with OAuth
+
+Assistants such as Claude on the web cannot send a header you choose, but can sign their user in with OAuth. For that,
+protect the tools with a [provider's tokens](auth.md#tokens-from-an-identity-provider):
+
+```sql
+CREATE AUTH login AS JWT (
+  JWKS 'https://your-tenant.auth0.com/.well-known/jwks.json', ALGORITHM RS256,
+  ISSUER 'https://your-tenant.auth0.com/',
+  AUDIENCE 'https://orders.example/mcp'
+);
+
+CREATE ROUTE my_orders GET '/orders' REQUIRE login
+  MCP TOOL 'The signed-in customer''s orders'
+  AS SELECT * FROM orders WHERE customer = $claims_sub;
+```
+
+The assistant is then given only the address, `https://orders.example/mcp`. Its first request is answered with 401 and
+the way to your provider (`/.well-known/oauth-protected-resource`), it opens the provider's login page, and it comes back
+with a token for that person. Every call runs with that person's claims.
+
+- If every tool requires a provider's token, the assistant has to sign in to connect, and strangers cannot list the
+  tools. If some tools do not, it signs in at the first call that needs it.
+- `AUDIENCE` should be the address of `/mcp` as users type it, because assistants ask the provider for a token for that
+  address. If your provider only issues tokens for an identifier of its own, use that identifier.
+- The server also has to tell assistants its own address. It uses `AUDIENCE` when that ends in `/mcp`, and otherwise the
+  request's `Host`, with `https` (`http` on localhost). Behind [a proxy](running-a-server.md), pass `Host` on.
+- `SCOPE 'orders:read profile'` in `CREATE AUTH` names scopes the assistant should ask for. It does not check them:
+  compare `$claims_scope` in the handler if a route needs one.
+- Use one provider for all tools. Assistants generally sign in to the first one listed.
+
+What the provider has to do:
+
+- Issue access tokens that are JWTs with the `iss` and `aud` above. Google's are not, so Google cannot be used directly.
+- Know the assistant: by dynamic client registration, by client ID metadata documents, or because you registered it
+  and typed its client ID into the assistant. For Claude, the redirect address to register is
+  `https://claude.ai/api/mcp/auth_callback`; [Anthropic's page](https://claude.com/docs/connectors/building/authentication)
+  has the details.
+
+This is tested with the official MCP Python client and a stand-in provider, not with a real provider or a hosted
+assistant.
+
 ## Web pages
 
 A request that carries an `Origin` header, as every POST from a web page does, is refused with 403 unless `cors_origins` lists
@@ -87,8 +130,8 @@ otherwise any site you visit could call the tools of a server on your machine.
 ## Limits
 
 - The whole answer goes to the model. Put a `LIMIT` in routes that can return many rows.
-- Sign-in is by a header the assistant is configured with (API key or bearer token). The OAuth login that MCP
-  describes for hosted assistants is not built.
+- quackapi does not issue OAuth tokens itself: signing in needs an identity provider. Without one, give the assistant
+  an API key or bearer token.
 - Only tools: no MCP resources, prompts or change notifications.
 - MCP revisions 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 are spoken, over HTTP.
 - If your app has its own route at `/mcp`, that route answers and the built-in endpoint is off.

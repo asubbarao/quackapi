@@ -14,6 +14,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 
+#include "quackapi_auth.hpp"
 #include "quackapi_extension.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_util.hpp"
@@ -21,6 +22,9 @@
 #include "httplib.hpp"
 #include "utf8proc_wrapper.hpp"
 #include "yyjson.hpp"
+
+#include <algorithm>
+#include <cstring>
 
 using namespace duckdb_yyjson; // NOLINT
 
@@ -333,7 +337,8 @@ bool IsBuiltInPath(QuackapiState &state, const string &method, const string &pat
 }
 
 string CallTool(QuackapiMcpServer &server, const McpTool &tool, yyjson_val *arguments,
-                const quackapi_httplib::Request &req, quackapi_httplib::Response &res, bool &ran_route) {
+                const quackapi_httplib::Request &req, quackapi_httplib::Response &res, bool &ran_route,
+                int &route_status) {
 	// The caller's own request with a different address and body: credentials, client IP and the
 	// disconnect check carry over.
 	quackapi_httplib::Request call = req;
@@ -357,6 +362,7 @@ string CallTool(QuackapiMcpServer &server, const McpTool &tool, yyjson_val *argu
 	quackapi_httplib::Response answer;
 	ran_route = true;
 	server.handle_request(call, answer);
+	route_status = answer.status;
 
 	for (auto &name : {"X-Request-ID", "Retry-After"}) {
 		if (answer.has_header(name)) {
@@ -420,6 +426,116 @@ bool OriginListed(const string &cors_origins, const string &origin) {
 	return false;
 }
 
+//===--------------------------------------------------------------------===//
+// Sign-in: which identity provider an assistant sends its user to (MCP authorization, RFC 9728)
+//===--------------------------------------------------------------------===//
+
+struct McpSignIn {
+	//! The JWKS schemes that tools require, in route order. Other schemes have no provider to send anyone to.
+	vector<QuackapiAuth> providers;
+	//! No tool can be called without one of them.
+	bool always = true;
+
+	explicit McpSignIn(QuackapiState &state) {
+		const auto routes = state.LiveRoutes();
+		for (auto &route : *routes) {
+			if (route.mcp_description.empty()) {
+				continue;
+			}
+			QuackapiAuth auth;
+			if (route.require_auth.empty() || !state.GetAuth(route.require_auth, auth) || auth.jwks_url.empty()) {
+				always = false;
+				continue;
+			}
+			if (!Find(auth.name)) {
+				providers.push_back(std::move(auth));
+			}
+		}
+		always = always && !providers.empty();
+	}
+
+	const QuackapiAuth *Find(const string &name) const {
+		for (auto &provider : providers) {
+			if (StringUtil::CIEquals(provider.name, name)) {
+				return &provider;
+			}
+		}
+		return nullptr;
+	}
+
+	//! The scopes to ask for, each once.
+	vector<string> Scopes() const {
+		vector<string> scopes;
+		for (auto &provider : providers) {
+			for (auto &scope : StringUtil::Split(provider.scope, ' ')) {
+				if (!scope.empty() && std::find(scopes.begin(), scopes.end(), scope) == scopes.end()) {
+					scopes.push_back(scope);
+				}
+			}
+		}
+		return scopes;
+	}
+};
+
+QuackapiAuthResult CheckCredential(DatabaseInstance &db, const string &scheme, const quackapi_httplib::Request &req) {
+	case_insensitive_map_t<string> headers;
+	for (auto &header : req.headers) {
+		headers.emplace(header.first, header.second);
+	}
+	return CheckAuth(db, scheme, headers);
+}
+
+bool IsLoopbackHost(const string &host) {
+	const auto name = StringUtil::Lower(host.substr(0, host[0] == '[' ? host.find(']') + 1 : host.find(':')));
+	return name == "localhost" || name == "[::1]" ||
+	       (StringUtil::StartsWith(name, "127.") && name.find_first_not_of("0123456789.") == string::npos);
+}
+
+//! The address the assistant's user typed in, which clients compare with theirs. An AUDIENCE that is this
+//! endpoint's address says it outright. Otherwise it is the Host the request names, which only its sender sees,
+//! over https unless that is this machine: a proxy's scheme is not visible here, and no assistant signs in to a
+//! remote server over plain http.
+string ResourceAddress(const McpSignIn &sign_in, const quackapi_httplib::Request &req, const string &listen_address) {
+	for (auto &provider : sign_in.providers) {
+		auto &audience = provider.audience;
+		if ((StringUtil::StartsWith(audience, "https://") || StringUtil::StartsWith(audience, "http://")) &&
+		    StringUtil::EndsWith(audience, QUACKAPI_MCP_PATH) &&
+		    audience.find_first_of("\"\\ \t\r\n?#") == string::npos) {
+			return audience;
+		}
+	}
+	auto host = req.get_header_value("Host");
+	for (auto c : host) {
+		if (!StringUtil::CharacterIsAlphaNumeric(c) && !strchr(".-_:[]", c)) {
+			host.clear();
+			break;
+		}
+	}
+	if (host.empty()) {
+		host = listen_address;
+	}
+	return (IsLoopbackHost(host) ? "http://" : "https://") + host + QUACKAPI_MCP_PATH;
+}
+
+//! 401 with the address of the sign-in metadata: assistants start a sign-in on nothing else.
+void AskToSignIn(quackapi_httplib::Response &res, const string &id, const McpSignIn &sign_in,
+                 const quackapi_httplib::Request &req, const string &listen_address) {
+	const auto resource = ResourceAddress(sign_in, req, listen_address);
+	const auto base = resource.substr(0, resource.size() - strlen(QUACKAPI_MCP_PATH));
+	string challenge = "Bearer ";
+	if (req.has_header("Authorization")) {
+		challenge += "error=\"invalid_token\", ";
+	}
+	challenge += "resource_metadata=\"" + base + QUACKAPI_MCP_METADATA_PATH + QUACKAPI_MCP_PATH + "\"";
+	const auto scopes = sign_in.Scopes();
+	if (!scopes.empty()) {
+		challenge += ", scope=\"" + StringUtil::Join(scopes, " ") + "\"";
+	}
+	res.set_header("WWW-Authenticate", challenge);
+	res.set_header("Access-Control-Expose-Headers", "WWW-Authenticate"); // for assistants that run in a browser
+	SetError(res, 401, id, MCP_INVALID_REQUEST, "Sign in to use this server");
+}
+
 } // namespace
 
 string QuackapiMcpToolError(const QuackapiRoute &route) {
@@ -464,6 +580,31 @@ bool QuackapiMcpEnabled(QuackapiState &state) {
 	return true;
 }
 
+bool QuackapiMcpServer::HandleMetadata(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+	const McpSignIn sign_in(QuackapiState::Get(db));
+	if (sign_in.providers.empty() || (req.method != "GET" && req.method != "HEAD")) {
+		return false;
+	}
+	vector<string> issuers, scopes;
+	for (auto &provider : sign_in.providers) {
+		const auto issuer = Quote(provider.issuer);
+		if (std::find(issuers.begin(), issuers.end(), issuer) == issuers.end()) {
+			issuers.push_back(issuer);
+		}
+	}
+	for (auto &scope : sign_in.Scopes()) {
+		scopes.push_back(Quote(scope));
+	}
+	// The answer can depend on the Host header, so no cache may hand it to someone else.
+	res.set_header("Cache-Control", "no-store");
+	SetBody(res, 200,
+	        "{\"resource\":" + Quote(ResourceAddress(sign_in, req, listen_address)) + ",\"authorization_servers\":[" +
+	            StringUtil::Join(issuers, ",") + "]" +
+	            (scopes.empty() ? string() : ",\"scopes_supported\":[" + StringUtil::Join(scopes, ",") + "]") +
+	            ",\"bearer_methods_supported\":[\"header\"]}");
+	return true;
+}
+
 bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
 	// A browser puts Origin on every cross-site POST, and on a DNS-rebinding one the Host header matches it, so
 	// only origins the operator listed by name pass. cors_origins := '*' lists none.
@@ -482,6 +623,24 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 		res.set_header("Allow", "POST");
 		SetBody(res, 405, "{\"detail\":\"Method Not Allowed\"}");
 		return false;
+	}
+	const McpSignIn sign_in(QuackapiState::Get(db));
+	if (sign_in.always) {
+		// Nothing here works without a sign-in, so ask on connecting instead of at the first call.
+		bool signed_in = false, unavailable = false;
+		for (auto &provider : sign_in.providers) {
+			const auto credential = CheckCredential(db, provider.name, req);
+			signed_in = signed_in || credential.ok;
+			unavailable = unavailable || credential.status == 503;
+		}
+		if (!signed_in && unavailable) {
+			SetError(res, 503, "null", MCP_INTERNAL_ERROR, "Authentication is temporarily unavailable");
+			return false;
+		}
+		if (!signed_in) {
+			AskToSignIn(res, "null", sign_in, req, listen_address);
+			return false;
+		}
 	}
 	auto media = StringUtil::Lower(req.get_header_value("Content-Type"));
 	media = QuackapiTrim(media.substr(0, media.find(';')));
@@ -567,7 +726,14 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 				SetError(res, 200, id, MCP_INVALID_PARAMS, "arguments must be an object");
 				return false;
 			}
-			members = CallTool(*this, BuildTool(db, *route), arguments, req, res, ran_route);
+			int route_status = 0;
+			members = CallTool(*this, BuildTool(db, *route), arguments, req, res, ran_route, route_status);
+			// A 401 can also be the handler's own; only a missing or refused token is worth a sign-in.
+			if (route_status == 401 && sign_in.Find(route->require_auth) &&
+			    CheckCredential(db, route->require_auth, req).status == 401) {
+				AskToSignIn(res, id, sign_in, req, listen_address);
+				return ran_route;
+			}
 		} else if (modern && method == "server/discover") {
 			members = "\"supportedVersions\":" + SupportedVersionsJson(false) + ",\"capabilities\":{\"tools\":{}}" +
 			          cacheable;

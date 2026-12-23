@@ -3113,7 +3113,9 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 }
 
 void QuackapiHttpServer::Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
-	if (req.path != QUACKAPI_MCP_PATH || !HandleMcp(req, res)) {
+	const bool for_mcp = req.path == QUACKAPI_MCP_PATH || req.path == QUACKAPI_MCP_METADATA_PATH ||
+	                     req.path == string(QUACKAPI_MCP_METADATA_PATH) + QUACKAPI_MCP_PATH;
+	if (!for_mcp || !HandleMcp(req, res)) {
 		HandleRequest(req, res);
 	}
 }
@@ -3137,11 +3139,20 @@ bool QuackapiHttpServer::HandleMcp(const quackapi_httplib::Request &req, quackap
 		}
 		return winner == route_name;
 	};
-	QuackapiMcpServer mcp {*db, cors_origins, options.max_request_bytes, reaches_route,
+	QuackapiMcpServer mcp {*db,
+	                       cors_origins,
+	                       options.max_request_bytes,
+	                       host + ":" + std::to_string(port),
+	                       reaches_route,
 	                       [this](const quackapi_httplib::Request &call, quackapi_httplib::Response &answer) {
 		                       HandleRequest(call, answer);
 	                       }};
-	const bool ran_route = mcp.Handle(req, res);
+	bool ran_route = false;
+	if (req.path == QUACKAPI_MCP_PATH) {
+		ran_route = mcp.Handle(req, res);
+	} else if (!reaches_route("GET", req.path, string()) || !mcp.HandleMetadata(req, res)) {
+		return false;
+	}
 	auto request_id = res.get_header_value("X-Request-ID");
 	if (request_id.empty()) {
 		request_id = SanitizeClientRequestId(req.get_header_value("X-Request-ID"));
@@ -3159,8 +3170,8 @@ bool QuackapiHttpServer::HandleMcp(const quackapi_httplib::Request &req, quackap
 		MakeTraceContext(req.get_header_value("traceparent"), trace_id, span_id, parent_span_id, sampled);
 		const double latency_ms =
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-		EmitAccessLog(MakeRequestRecord(req, res, request_id, "mcp", QUACKAPI_MCP_PATH, latency_ms, received_at, -1, -1,
-		                                -1, trace_id, span_id, parent_span_id, sampled, options));
+		EmitAccessLog(MakeRequestRecord(req, res, request_id, "mcp", req.path, latency_ms, received_at, -1, -1, -1,
+		                                trace_id, span_id, parent_span_id, sampled, options));
 	}
 	return true;
 }

@@ -34,6 +34,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Read-only GraphQL over chosen tables | [GraphQL](guide/graphql-v0.md) | `quackapi_graphql.test` |
 | `/openapi.json`, `/docs`, `/redoc` | [OpenAPI](guide/openapi.md) | `quackapi_openapi_contract_regression.test` |
 | Routes as tools for AI assistants (MCP) | [Routes as tools](guide/mcp-tools.md) | `quackapi_mcp.test`, `test/python/test_mcp_tools.py` |
+| OAuth sign-in for AI assistants | [Routes as tools](guide/mcp-tools.md#signing-in-with-oauth) | `test/python/test_mcp_sign_in.py` |
 | Static files, CORS | [Static files](guide/static-files.md) | `quackapi_static_precedence.test`, `test/ultra/` |
 | gzip and zstd | [Compression](guide/compression.md) | `quackapi_compression.test` |
 | Request log, recent requests, request ids | [Running a server](guide/running-a-server.md) | `quackapi_access_log.test`, `quackapi_requests_ring.test` |
@@ -46,6 +47,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 
 | Missing | What to do today |
 |---|---|
+| Issuing OAuth tokens to AI assistants without an identity provider | Use a provider, or an API key |
 | Sign-in with SAML, or OAuth2 without OpenID Connect (GitHub) | Sign in at a proxy or another service that issues JWTs |
 | HTTPS | Put nginx, Caddy or similar in front |
 | `ETag` and cached answers | Cache at a proxy |

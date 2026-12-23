@@ -58,6 +58,8 @@ struct QuackapiAuth {
 	int64_t leeway_seconds = 0;
 	//! JWKS: how old fetched keys get before they are fetched again.
 	int64_t refresh_seconds = 600;
+	//! JWKS: scopes an AI assistant asks the provider for when it signs its user in. Not checked on tokens.
+	string scope;
 };
 
 //! One stored API key (raw key is never retained — only SHA-256 hash).
