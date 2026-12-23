@@ -8,6 +8,70 @@ and unchanged by this document.
 via `QuackapiHttpFetch`) goes through DuckDB’s shared `HTTPUtil` layer — never
 the `curl` CLI.
 
+## Calling another service from a route
+
+A handler that calls an upstream API — an LLM, a payment gateway, a webhook —
+gets a **pooled** connection. The pool lives for the process, so the second
+request to a host does not re-dial.
+
+```sql
+CREATE ROUTE ask POST '/ask' AS
+  SELECT (quackapi_post(
+    'http://127.0.0.1:11434/api/generate',
+    to_json({model: $model::VARCHAR, prompt: $prompt::VARCHAR, stream: false})::VARCHAR
+  )).body AS answer;
+```
+
+| Function | Role |
+|----------|------|
+| `quackapi_post(url, body[, content_type[, headers]], response_format := 'raw', timeout_ms := …)` | Scalar or table POST (`content_type` defaults to `application/json`); both forms return exact `body_blob` bytes, `columns LIST<STRUCT(name VARCHAR, type TYPE)>`, and `rows LIST<VARIANT>`. `arrow` and `parquet` decode native response types; raw/default and failures leave `columns`/`rows` NULL |
+| `quackapi_get(url[, headers], response_format := 'raw', timeout_ms := …)` | The same for GET, with the same connection pool and result columns |
+| `quackapi_http_pool()` | per-origin `host, idle, dialed, reused` |
+| `quackapi_selfdispatch(sql)` | the receipt `quackapi_post` gives from an exec route, computed in-process — see [`quackapi_selfdispatch`](guide/sql-over-http.md#quackapi_selfdispatchsql-the-exec-route-without-http) |
+
+The pool retains at most 64 idle clients per origin, 256 idle clients overall,
+and 256 origin entries; overflow clients are not retained for reuse.
+
+The plain-HTTP client keeps connections across route executions. See
+[EXTENSION_OVERLAP.md](EXTENSION_OVERLAP.md) for a comparison with DuckDB's remote
+readers and the community `http_request` extension.
+
+`http://` uses the vendored httplib client, which implements POST — no companion
+extension needed. `https://` goes through `HTTPUtil`, pooled the same way, so
+`LOAD curl_httpfs` (or `httpfs`) supplies TLS.
+
+Enable `quackapi_serve(..., cancel_on_disconnect := true)` to interrupt ordinary
+route SQL when the downstream socket closes and abort a blocked plain-HTTP POST.
+This is opt-in because socket EOF also includes a client deliberately half-closing
+its write side. The HTTPS `HTTPUtil` interface has no portable abort hook, so a
+blocked HTTPS call remains bounded by its configured timeout.
+
+Per-call outbound timeouts cap only the HTTP wait. They do not extend the
+enclosing query or route's `query_timeout_ms`; the earlier deadline wins. A
+client disconnect closes the response path, but does not guarantee that an
+already-submitted upstream job is cancelled. Call the upstream cancellation
+API when stopping remote work is required.
+
+Pass a keyword-only timeout in milliseconds to either the scalar or table form.
+An explicit value overrides `quackapi_http_timeout_ms` for that call, but still
+cannot exceed the outer deadline:
+
+```sql
+SELECT (quackapi_post('https://api.example.com/jobs', $body::VARCHAR,
+                      timeout_ms := 120000)).body_blob;
+
+SELECT status, body_blob
+FROM quackapi_post('https://api.example.com/jobs', '{"run":true}',
+                   content_type := 'application/json', timeout_ms := 120000);
+```
+
+`body_blob` always preserves the response bytes. The compatibility `body`
+field is `NULL` when those bytes are not valid UTF-8; otherwise it contains the
+same response decoded as text.
+
+Both are `VOLATILE`: DuckDB constant-folds a literal-argument call otherwise, and
+`FROM range(1000)` would issue one request while reporting 1000 rows.
+
 ## Batteries default: `curl_httpfs`
 
 On every `quackapi_serve()`, batteries **prefer** the community
@@ -28,8 +92,7 @@ Flow (same pattern as auto-LOAD companions):
    and `quackapi_servers()`
 
 A web-framework server that fetches remote data needs a production-grade pooled
-client; without it, throughput collapses under concurrency on DuckDB’s default
-per-request httplib client.
+client. DuckDB’s default httplib client opens a connection per request.
 
 ### Platform coverage
 
@@ -133,7 +196,7 @@ CREATE ROUTE proxy GET '/proxy' AS
 SELECT content FROM read_text('https://example.com/data.json');
 ```
 
-See `examples/proxy_curl_httpfs.sql` if present.
+See [`examples/proxy_curl_httpfs.sql`](../examples/proxy_curl_httpfs.sql).
 
 ### C++ outbound (OAuth/OIDC)
 
