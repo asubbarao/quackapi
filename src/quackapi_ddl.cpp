@@ -514,6 +514,10 @@ string RouteClauses::ParamDefault(QuackapiParamSpec &spec) {
 		return string();
 	}
 	auto literal = QuackapiConsumeToken(rest);
+	// A sign is a token of its own.
+	if (literal == "-" || literal == "+") {
+		literal += QuackapiConsumeToken(rest);
+	}
 	if (StringUtil::CIEquals(literal, "NULL")) {
 		spec.default_is_null = true;
 		spec.default_raw.clear();
