@@ -45,6 +45,10 @@ struct QuackapiAuthResult {
 	//! Non-string / nested JSON values are stored as compact JSON text.
 	//! Absent claims are simply missing from the map (bind SQL NULL).
 	unordered_map<string, string> claims;
+	//! For an API key: what its requests are counted on.
+	shared_ptr<QuackapiApiKeyMeter> api_key;
+	//! Seconds for a Retry-After header; 0 = none.
+	int64_t retry_after = 0;
 };
 
 //! Policy engine for one CREATE AUTH scheme against a raw credential string
@@ -65,6 +69,11 @@ string ExtractAuthString(const QuackapiAuth &auth, const case_insensitive_map_t<
 //! Never puts secrets or key hashes into body/claims.
 QuackapiAuthResult CheckAuth(DatabaseInstance &db, const QuackapiRoute &route,
                              const case_insensitive_map_t<string> &headers);
+
+//! The second half of the check, once the credential was accepted and the request is about to run: `require_scope`
+//! (every one of them) and the quota of an API key. Counts the request in the key's usage under `route`. False when
+//! the request must not run; `auth` then holds the answer.
+bool QuackapiAuthorize(QuackapiAuthResult &auth, const string &require_scope, const string &route);
 
 //===--------------------------------------------------------------------===//
 // CREATE AUTH / DROP AUTH parser extension (mirrors CREATE ROUTE pattern)

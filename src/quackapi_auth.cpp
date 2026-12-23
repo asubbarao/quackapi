@@ -23,7 +23,11 @@
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
 
+#include "yyjson.hpp"
+
 namespace duckdb {
+
+using namespace duckdb_yyjson; // NOLINT
 
 //===--------------------------------------------------------------------===//
 // Crypto helpers (JWT HS256 — intentionally self-contained)
@@ -465,15 +469,21 @@ QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_n
 		if (auth_string.empty()) {
 			return Fail401("Not authenticated", "ApiKey");
 		}
-		auto match =
-		    QuackapiState::Get(db).ApiKeys().Find(auth.name, QuackapiSha256(auth_string), Timestamp::GetCurrentTimestamp().value);
+		auto match = QuackapiState::Get(db).ApiKeys().Find(auth.name, QuackapiSha256(auth_string),
+		                                                  Timestamp::GetCurrentTimestamp().value);
 		if (match.status != QuackapiApiKeyMatch::Status::VALID) {
+			// The client does not learn that a key was once good.
 			return Fail401("Invalid authentication credentials");
 		}
 		QuackapiAuthResult ok;
 		ok.ok = true;
 		ok.status = 200;
-		ok.claims["sub"] = match.subject;
+		ok.claims["sub"] = std::move(match.subject);
+		ok.claims["key_id"] = std::move(match.id);
+		if (!match.scopes.empty()) {
+			ok.claims["scope"] = std::move(match.scopes);
+		}
+		ok.api_key = std::move(match.meter);
 		return ok;
 	}
 
@@ -516,6 +526,61 @@ QuackapiAuthResult CheckAuth(DatabaseInstance &db, const QuackapiRoute &route,
 	string auth_string = ExtractAuthString(auth, headers);
 
 	return VerifyAuthScheme(db, route.require_auth, auth_string);
+}
+
+//===--------------------------------------------------------------------===//
+// Scopes and quotas
+//===--------------------------------------------------------------------===//
+
+//! What a token or key may do, separated by spaces. Providers differ in where they put it: `scope` is the standard,
+//! Okta and Microsoft use `scp`, and Auth0 has `permissions`. Each is text or a JSON list.
+static string GrantedScopes(const unordered_map<string, string> &claims) {
+	string granted;
+	for (auto name : {"scope", "scp", "permissions"}) {
+		auto claim = claims.find(name);
+		if (claim == claims.end() || claim->second.empty() || claim->second[0] == '{') {
+			continue;
+		}
+		auto &text = claim->second;
+		if (text[0] != '[') {
+			granted += text + " ";
+			continue;
+		}
+		std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> document(yyjson_read(text.data(), text.size(), 0),
+		                                                                 yyjson_doc_free);
+		size_t index, count;
+		yyjson_val *element;
+		yyjson_arr_foreach(yyjson_doc_get_root(document.get()), index, count, element) {
+			if (yyjson_is_str(element)) {
+				granted += string(yyjson_get_str(element), yyjson_get_len(element)) + " ";
+			}
+		}
+	}
+	return granted;
+}
+
+bool QuackapiAuthorize(QuackapiAuthResult &auth, const string &require_scope, const string &route) {
+	if (!auth.ok) {
+		return false;
+	}
+	const auto now = auth.api_key ? Timestamp::GetCurrentTimestamp().value : 0;
+	if (!require_scope.empty() && !QuackapiScopesInclude(GrantedScopes(auth.claims), require_scope)) {
+		if (auth.api_key) {
+			QuackapiApiKeys::CountRefused(*auth.api_key, route, now);
+		}
+		auth.ok = false;
+		auth.status = 403;
+		auth.body = DetailJson("Not enough permissions");
+		auth.www_authenticate = "Bearer scope=\"" + require_scope + "\"";
+		return false;
+	}
+	if (auth.api_key && !QuackapiApiKeys::Charge(*auth.api_key, route, now, auth.retry_after)) {
+		auth.ok = false;
+		auth.status = 429;
+		auth.body = DetailJson("API key quota exceeded");
+		return false;
+	}
+	return true;
 }
 
 //===--------------------------------------------------------------------===//

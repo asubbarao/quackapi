@@ -564,3 +564,16 @@ query I
 SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('alice')});
 ----
 401
+
+# A table's API takes one scope for reading and one for writing.
+statement ok
+CREATE API FOR TABLE customers AT '/customers' KEY 'n' WRITABLE REQUIRE other READ SCOPE 'customers:read' WRITE SCOPE 'customers:write';
+
+query II
+SELECT DISTINCT method, require_scope FROM quackapi_routes() WHERE pattern LIKE '/customers%' ORDER BY method;
+----
+DELETE	customers:write
+GET	customers:read
+PATCH	customers:write
+POST	customers:write
+PUT	customers:write

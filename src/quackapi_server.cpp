@@ -3875,6 +3875,17 @@ void QuackapiState::ClearRouteRateLimit(const string &route) {
 	}
 }
 
+//! The answer to a request that authentication or QuackapiAuthorize turned away.
+static void SetAuthError(quackapi_httplib::Response &res, const QuackapiAuthResult &auth) {
+	if (!auth.www_authenticate.empty()) {
+		res.set_header("WWW-Authenticate", auth.www_authenticate);
+	}
+	if (auth.retry_after > 0) {
+		res.set_header("Retry-After", std::to_string(auth.retry_after));
+	}
+	SetJson(res, auth.status, auth.body);
+}
+
 static string RateLimitClientKey(DatabaseInstance &db, const quackapi_httplib::Request &req, const string &by,
                                  const QuackapiRoute &route, const QuackapiAuthResult &verified) {
 	if (by == "token" || by == "key") {
@@ -4432,11 +4443,8 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 				auth_probe.require_auth = gql_route.require_auth;
 				auto headers = CollectHeaders(req);
 				auth_result = CheckAuth(*db, auth_probe, headers);
-				if (!auth_result.ok) {
-					if (!auth_result.www_authenticate.empty()) {
-						res.set_header("WWW-Authenticate", auth_result.www_authenticate);
-					}
-					SetJson(res, auth_result.status, auth_result.body);
+				if (!QuackapiAuthorize(auth_result, gql_route.require_scope, route_name)) {
+					SetAuthError(res, auth_result);
 					finish();
 					return true;
 				}
@@ -4476,11 +4484,8 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 				auth_probe.require_auth = gql_route.require_auth;
 				auto headers = CollectHeaders(req);
 				auth_result = CheckAuth(*db, auth_probe, headers);
-				if (!auth_result.ok) {
-					if (!auth_result.www_authenticate.empty()) {
-						res.set_header("WWW-Authenticate", auth_result.www_authenticate);
-					}
-					SetJson(res, auth_result.status, auth_result.body);
+				if (!QuackapiAuthorize(auth_result, gql_route.require_scope, route_name)) {
+					SetAuthError(res, auth_result);
 					finish();
 					return true;
 				}
@@ -5135,11 +5140,8 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 			return;
 		}
 	}
-	if (!auth_result.ok) {
-		if (!auth_result.www_authenticate.empty()) {
-			res.set_header("WWW-Authenticate", auth_result.www_authenticate);
-		}
-		SetJson(res, auth_result.status, auth_result.body);
+	if (!QuackapiAuthorize(auth_result, match.route.require_scope, match.route.name)) {
+		SetAuthError(res, auth_result);
 		finish();
 		return;
 	}
