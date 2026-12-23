@@ -58,7 +58,7 @@ So `CREATE ROUTE home GET '/' AS SELECT … AS html` overrides a static `index.h
 | Wanted | Status |
 |--------|--------|
 | `static_dir` root mount | **Built** |
-| Custom URL prefix (`/assets` → dir) | Coming — see [coming soon](coming-soon.md) |
+| Custom URL prefix (`/assets` → dir) | Not built; put the files in a subfolder instead |
 | Forced `Content-Disposition` download sugar | Coming |
 
 ---
