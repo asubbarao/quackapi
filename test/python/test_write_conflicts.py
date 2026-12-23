@@ -23,6 +23,27 @@ INSERT INTO counter VALUES ($id::INTEGER, 1) ON CONFLICT (id) DO UPDATE SET n = 
 CREATE ROUTE plain_insert POST '/insert/:id' AS INSERT INTO counter VALUES ($id::INTEGER, 1) RETURNING n;
 CREATE ROUTE calls_out POST '/calls-out' AS
 UPDATE counter SET n = n + quackapi_selfdispatch('INSERT INTO calls VALUES (1)').status * 0 WHERE id = 1 RETURNING n;
+CREATE TABLE cells (id INTEGER PRIMARY KEY, owner VARCHAR, c0 INTEGER, c1 INTEGER, c2 INTEGER, c3 INTEGER, c4 INTEGER,
+  c5 INTEGER, c6 INTEGER, c7 INTEGER);
+INSERT INTO cells (id, owner) VALUES (1, 'ann');
+CREATE TABLE guarded AS FROM cells;
+CREATE UNIQUE INDEX guarded_id ON guarded (id);
+CREATE TABLE parents (id INTEGER PRIMARY KEY, owner VARCHAR, c0 INTEGER, c1 INTEGER, c2 INTEGER, c3 INTEGER, c4 INTEGER,
+  c5 INTEGER, c6 INTEGER, c7 INTEGER);
+INSERT INTO parents FROM cells;
+CREATE TABLE children (parent INTEGER REFERENCES parents (id));
+INSERT INTO children VALUES (1);
+CREATE API FOR TABLE cells WRITABLE;
+CREATE API FOR TABLE parents WRITABLE;
+"""
+
+# Last, because a policy on any table stops ordinary routes from writing.
+GUARDED = """
+CREATE AUTH keys AS API_KEY;
+FROM quackapi_add_api_key('keys', 'k', 'ann');
+CREATE API FOR TABLE guarded WRITABLE REQUIRE keys;
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+ALTER TABLE guarded ADD ROW ACCESS POLICY own ON (owner);
 """
 
 
@@ -62,14 +83,34 @@ class Shell:
 
 
 def post(port, path):
+    return send(port, "POST", path, b"")
+
+
+def send(port, method, path, data):
     # No proxy: the server is on this machine.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=b"", method="POST")
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method)
+    if data:
+        request.add_header("Content-Type", "application/json")
+        request.add_header("X-API-Key", "k")
     try:
         with opener.open(request, timeout=30) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:
         return error.code, json.loads(error.read())
+
+
+def check_table(shell, pool, port, table):
+    def count(column):
+        return {send(port, "PATCH", f"/{table}/1", json.dumps({f"c{column}": n}).encode())[0] for n in range(1, 26)}
+
+    assert set().union(*pool.map(count, range(8))) == {200}
+    columns = ", ".join(f"c{column}" for column in range(8))
+    assert shell.run(f"SELECT {columns} FROM {table};") == [",".join(["25"] * 8)]
+    # One of the requests that create the same key wins.
+    row = b'{"id": 2, "owner": "ann"}'
+    statuses = sorted(pool.map(lambda _: send(port, "POST", f"/{table}", row)[0], range(16)))
+    assert statuses == [201] + [409] * 15, statuses
 
 
 def check(binary, extension, handler_cache):
@@ -95,6 +136,9 @@ def check(binary, extension, handler_cache):
             for key in range(100, 130):
                 answers = list(pool.map(lambda _: post(port, f"/upsert/{key}"), range(16)))
                 assert {status for status, _ in answers} == {200}, [a for a in answers if a[0] != 200][:3]
+
+            # Updates of one row through a generated API, each worker counting in a column of its own.
+            check_table(shell, pool, port, "cells")
 
             # A plain duplicate is the client's to resolve, and is not tried again.
             assert post(port, "/insert/1")[0] == 409
@@ -122,8 +166,14 @@ def check(binary, extension, handler_cache):
             shell.run("ROLLBACK;")
             assert shell.run("SELECT sum(n) FROM calls;") == ["1"]
             assert post(port, "/calls-out") == (200, [{"n": 1001}])
+
+            # The check of a row access policy is part of the statement that is run again.
+            shell.run(GUARDED)
+            check_table(shell, pool, port, "guarded")
+            # An update of a row that a foreign key refers to is two statements, and both are run again.
+            check_table(shell, pool, port, "parents")
         print(
-            f"Write conflicts, handler_cache {handler_cache}: concurrent updates and upserts all applied; a held row and a calling handler gave 409"
+            f"Write conflicts, handler_cache {handler_cache}: concurrent updates, upserts and table API writes all applied; a held row and a calling handler gave 409"
         )
     finally:
         shell.close()

@@ -747,6 +747,60 @@ bool RewritePolicySelect(SelectStatement &statement, PolicyRewriteContext &ctx) 
 	return RewritePolicyQueryNode(*statement.node, ctx);
 }
 
+//! The policies bound to one table. False when the request has to be refused; `ctx` then says why.
+bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &identity, QuackapiTablePolicy &policy) {
+	const QuackapiRowAccessBinding *rap_binding = nullptr;
+	vector<reference<const QuackapiMaskingBinding>> masks;
+	for (auto &binding : ctx.rap_bindings) {
+		auto bound = ctx.BindingIdentity(binding.table_name);
+		if (!bound) {
+			return false;
+		}
+		if (identity == *bound) {
+			rap_binding = &binding;
+			break;
+		}
+	}
+	for (auto &binding : ctx.mask_bindings) {
+		auto bound = ctx.BindingIdentity(binding.table_name);
+		if (!bound) {
+			return false;
+		}
+		if (identity == *bound) {
+			masks.push_back(binding);
+		}
+	}
+	if (!rap_binding && masks.empty()) {
+		return true;
+	}
+	policy.bound = true;
+	if (!ctx.authenticated) {
+		ctx.deny_unauthenticated = true;
+		return false;
+	}
+	auto &state = QuackapiState::Get(ctx.db);
+	if (rap_binding) {
+		QuackapiRowAccessPolicy rap;
+		if (!state.GetRowAccessPolicy(rap_binding->policy_name, rap)) {
+			ctx.Reject("row-access policy binding references a missing policy");
+			return false;
+		}
+		policy.row_filter = ReplacePolicyIdentifiers(rap.expression, rap.arg_columns, rap_binding->columns);
+	}
+	for (auto &entry : masks) {
+		auto &binding = entry.get();
+		QuackapiMaskingPolicy mask;
+		if (!state.GetMaskingPolicy(binding.policy_name, mask)) {
+			ctx.Reject("masking policy binding references a missing policy");
+			return false;
+		}
+		policy.masks.emplace_back(
+		    binding.column_name,
+		    SubstituteValPlaceholder(mask.expression, QuackapiQuoteIdentifier(binding.column_name)));
+	}
+	return true;
+}
+
 //! Built-in table functions that turn their arguments into rows and read nothing else. Any other table function may
 //! run SQL or read a table by name.
 bool ReadsOnlyItsArguments(const QualifiedName &name, PolicyRewriteContext &ctx) {
@@ -785,69 +839,17 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 		}
 		const auto identity = PolicyRewriteContext::IdentityOf(*entry);
 
-		const QuackapiRowAccessBinding *rap_binding = nullptr;
-		const QuackapiMaskingBinding *first_mask = nullptr;
-		for (auto &binding : ctx.rap_bindings) {
-			auto bound = ctx.BindingIdentity(binding.table_name);
-			if (!bound) {
-				return false;
-			}
-			if (identity == *bound) {
-				rap_binding = &binding;
-				break;
-			}
-		}
-		for (auto &binding : ctx.mask_bindings) {
-			auto bound = ctx.BindingIdentity(binding.table_name);
-			if (!bound) {
-				return false;
-			}
-			if (identity == *bound) {
-				first_mask = &binding;
-				break;
-			}
-		}
-		if (!rap_binding && !first_mask) {
-			return true;
-		}
-		if (!ctx.authenticated) {
-			ctx.deny_unauthenticated = true;
+		QuackapiTablePolicy policy;
+		if (!FindTablePolicy(ctx, identity, policy)) {
 			return false;
 		}
-
-		auto &state = QuackapiState::Get(ctx.db);
-		QuackapiRowAccessPolicy rap;
-		string where_expr;
-		if (rap_binding) {
-			if (!state.GetRowAccessPolicy(rap_binding->policy_name, rap)) {
-				ctx.Reject("row-access policy binding references a missing policy");
-				return false;
-			}
-			where_expr = ReplacePolicyIdentifiers(rap.expression, rap.arg_columns, rap_binding->columns);
+		if (!policy.bound) {
+			return true;
 		}
-
-		vector<std::pair<string, string>> masked;
-		for (auto &binding : ctx.mask_bindings) {
-			auto bound = ctx.BindingIdentity(binding.table_name);
-			if (!bound) {
-				return false;
-			}
-			if (identity != *bound) {
-				continue;
-			}
-			QuackapiMaskingPolicy mask;
-			if (!state.GetMaskingPolicy(binding.policy_name, mask)) {
-				ctx.Reject("masking policy binding references a missing policy");
-				return false;
-			}
-			masked.emplace_back(
-			    binding.column_name,
-			    SubstituteValPlaceholder(mask.expression, QuackapiQuoteIdentifier(binding.column_name)));
-		}
-
 		unique_ptr<SelectStatement> secure_query;
-		if (!ParseSecureSubquery(BuildSecureSubqueryQuoted(QuotePolicyTableIdentity(identity), where_expr, masked),
-		                         secure_query)) {
+		if (!ParseSecureSubquery(
+		        BuildSecureSubqueryQuoted(QuotePolicyTableIdentity(identity), policy.row_filter, policy.masks),
+		        secure_query)) {
 			ctx.Reject("policy enforcement could not construct a secure subquery");
 			return false;
 		}
@@ -1263,6 +1265,33 @@ bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_s
 	        policy_error.empty() ? "a protected table needs a login" : policy_error.c_str(), handler_sql.c_str());
 	rewritten_sql = handler_sql;
 	return true;
+}
+
+bool QuackapiGetTableWritePolicy(DatabaseInstance &db, const string &table_name, TriggerEventType event,
+                                 bool authenticated, QuackapiTablePolicy &policy) {
+	auto &state = QuackapiState::Get(db);
+	auto rap_bindings = state.SnapshotRowAccessBindings();
+	auto mask_bindings = state.SnapshotMaskingBindings();
+	if (rap_bindings.empty() && mask_bindings.empty()) {
+		return true;
+	}
+	PolicyRewriteContext ctx(db, rap_bindings, mask_bindings, authenticated);
+	bool allowed = false;
+	ctx.con.context->RunFunctionInTransaction([&]() {
+		auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table_name)));
+		if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+			ctx.Reject("policy enforcement could not resolve the table a statement writes to");
+			return;
+		}
+		allowed = FindTablePolicy(ctx, PolicyRewriteContext::IdentityOf(*entry), policy) &&
+		          CheckTriggers(entry->Cast<TableCatalogEntry>(), {event}, ctx);
+	});
+	if (!allowed) {
+		// As for a handler: the client only learns that a policy refused the request.
+		fprintf(stderr, "quackapi: policy refused a write to %s: %s\n", table_name.c_str(),
+		        ctx.error.empty() ? "a protected table needs a login" : ctx.error.c_str());
+	}
+	return allowed;
 }
 
 bool HandlerTouchesPoliciedTable(DatabaseInstance &db, const string &handler_sql) {

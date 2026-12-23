@@ -256,6 +256,30 @@ ParserExtensionParseResult QuackapiParseTokens(ParserExtensionInfo *info, const 
 	return result;
 }
 
+//! Join group.prefix + route path once at CREATE time (flat registry at runtime).
+//! prefix='/api/v1' + '/items' or 'items' → '/api/v1/items'. Rejects double-prefix.
+string QuackapiJoinGroupPrefix(const string &prefix, const string &path) {
+	if (prefix.empty() || prefix[0] != '/') {
+		throw InvalidInputException("Group prefix must start with '/'");
+	}
+	string p = prefix;
+	while (p.size() > 1 && p.back() == '/') {
+		p.pop_back();
+	}
+	string r = path;
+	if (r.empty()) {
+		return p.empty() ? string("/") : p;
+	}
+	if (r[0] != '/') {
+		r = "/" + r;
+	}
+	if (r == p || StringUtil::StartsWith(r, p + "/")) {
+		throw InvalidInputException(
+		    "Route path \"%s\" already starts with group prefix \"%s\" — omit the prefix or drop GROUP", path, prefix);
+	}
+	return p + r;
+}
+
 string QuackapiJsonEscape(const string &input) {
 	string result;
 	result.reserve(input.size() + 2);

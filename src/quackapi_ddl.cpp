@@ -10,6 +10,7 @@
 
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
+#include "quackapi_mcp.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
@@ -119,29 +120,24 @@ bool ValidateRouteSchedule(const string &schedule, string &error) {
 	return true;
 }
 
-//! Join group.prefix + route path once at CREATE time (flat registry at runtime).
-//! prefix='/api/v1' + '/items' or 'items' → '/api/v1/items'. Rejects double-prefix.
-string JoinGroupPrefix(const string &prefix, const string &path) {
-	if (prefix.empty() || prefix[0] != '/') {
-		throw InvalidInputException("Group prefix must start with '/'");
+} // namespace
+
+void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route) {
+	QuackapiGroup group;
+	if (!state.GetGroup(route.group_name, group)) {
+		throw InvalidInputException("Group \"%s\" does not exist", route.group_name);
 	}
-	string p = prefix;
-	while (p.size() > 1 && p.back() == '/') {
-		p.pop_back();
+	route.pattern = QuackapiJoinGroupPrefix(group.prefix, route.pattern);
+	if (route.require_auth.empty()) {
+		route.require_auth = group.require_auth;
 	}
-	string r = path;
-	if (r.empty()) {
-		return p.empty() ? string("/") : p;
+	if (route.docs.tags.empty()) {
+		route.docs.tags = group.tags;
 	}
-	if (r[0] != '/') {
-		r = "/" + r;
-	}
-	if (r == p || StringUtil::StartsWith(r, p + "/")) {
-		throw InvalidInputException(
-		    "Route path \"%s\" already starts with group prefix \"%s\" — omit the prefix or drop GROUP", path, prefix);
-	}
-	return p + r;
+	// policy seam: group.policy reserved for future shared policy; unused in v1.
 }
+
+namespace {
 
 //! TIMEOUT and WITH (timeout_sec): 30 | '30' | '30s' | '5m' | '1h'. Max 24h.
 bool ParseRouteTimeoutSec(const string &raw, int32_t &seconds, string &error) {
@@ -214,6 +210,7 @@ private:
 	string Description();
 	string Tags();
 	string Deprecated();
+	string McpTool();
 	string Body();
 	string Param();
 	void ParamSource(QuackapiParamSpec &spec);
@@ -467,6 +464,20 @@ string RouteClauses::Deprecated() {
 	return string();
 }
 
+//! MCP TOOL '<description>'
+string RouteClauses::McpTool() {
+	if (!QuackapiConsumeKeyword(rest, "TOOL")) {
+		return "Expected MCP TOOL '<description>'";
+	}
+	if (!route.mcp_description.empty()) {
+		return "MCP TOOL specified more than once";
+	}
+	if (!QuackapiConsumeQuoted(rest, route.mcp_description) || QuackapiTrim(route.mcp_description).empty()) {
+		return "MCP TOOL expects a quoted description: it is how an assistant decides when to call the route";
+	}
+	return string();
+}
+
 //! BODY BLOB | BODY SCHEMA '<json-schema>' | BODY TYPE '<duckdb-json-structure>'. BODY TYPE is DuckDB's
 //! json_transform structure syntax, not a second application-model language.
 string RouteClauses::Body() {
@@ -695,7 +706,7 @@ string RouteClauses::Parse() {
 	        Consume("IN GROUP", &RouteClauses::Group, error) || Consume("SCHEDULE", &RouteClauses::Schedule, error) ||
 	        Consume("SUMMARY", &RouteClauses::Summary, error) ||
 	        Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
-	        Consume("DEPRECATED", &RouteClauses::Deprecated, error))) {
+	        Consume("DEPRECATED", &RouteClauses::Deprecated, error) || Consume("MCP", &RouteClauses::McpTool, error))) {
 	}
 	if (!error.empty()) {
 		return error;
@@ -734,6 +745,12 @@ string RouteClauses::Parse() {
 		return "Expected AS <select> in CREATE ROUTE";
 	}
 	route.handler_sql = rest;
+	if (!route.mcp_description.empty()) {
+		auto tool_error = QuackapiMcpToolError(route);
+		if (!tool_error.empty()) {
+			return "Route \"" + route.name + "\" cannot be an MCP TOOL: " + tool_error;
+		}
+	}
 	return string();
 }
 
@@ -743,7 +760,7 @@ string RouteClauses::Parse() {
 //!     [ENVELOPE array|object] [EMPTY STATUS <n> [BODY '<json>']]
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
 //!     [GROUP <name> | IN GROUP <name>]
-//!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED]
+//!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED] [MCP TOOL '<description>']
 //!     [BODY SCHEMA '<json-schema>'] [BODY TYPE '<duckdb-json-structure>']
 //!     [PARAM <name> [<type>] [HEADER|COOKIE [wire-name]]
 //!              [DEFAULT <lit>] [GE/GT/LE/LT/MIN_LENGTH/MAX_LENGTH <n>] [PATTERN '<regex>'] ... ]
@@ -779,26 +796,6 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 		return ParserExtensionParseResult();
 	}
 	return QuackapiStatement<RouteStatement>::Parsed(std::move(statement));
-}
-
-//! Expand GROUP prefix / default auth / tags before registry insert.
-//! Runtime MatchPattern stays absolute — no request-time rewrite.
-void ExpandGroup(QuackapiState &state, QuackapiRoute &route) {
-	if (route.group_name.empty()) {
-		return;
-	}
-	QuackapiGroup group;
-	if (!state.GetGroup(route.group_name, group)) {
-		throw InvalidInputException("Group \"%s\" does not exist", route.group_name);
-	}
-	route.pattern = JoinGroupPrefix(group.prefix, route.pattern);
-	if (route.require_auth.empty()) {
-		route.require_auth = group.require_auth;
-	}
-	if (route.docs.tags.empty()) {
-		route.docs.tags = group.tags;
-	}
-	// policy seam: group.policy reserved for future shared policy; unused in v1.
 }
 
 //! Load what BODY SCHEMA needs and check that the schema is JSON.
@@ -893,7 +890,9 @@ string RouteStatement::Apply(ClientContext &context) {
 		return StringUtil::Format("Dropped route %s", route.name);
 	}
 	QuackapiResolveParams(context, route.params);
-	ExpandGroup(state, route);
+	if (!route.group_name.empty()) {
+		QuackapiJoinGroup(state, route);
+	}
 	// Also rejects a path that is not well formed.
 	const bool has_path_params = HasRoutePathParams(route.pattern);
 	if (!route.schedule.empty() && has_path_params) {
