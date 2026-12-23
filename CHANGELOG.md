@@ -8,6 +8,15 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
+- [`CACHE`](docs/guide/cache.md) keeps a route's answer until its data changes, or for a time with `CACHE TTL '30s'`.
+  Answers have an `ETag`, and a client whose copy is current gets a 304 ([#112]).
+- [`PAGINATE BY id`](docs/guide/pagination.md) answers a list one page at a time, with a `Link` to the next ([#112]).
+- [`CREATE STATIC`](docs/guide/static-files.md) serves a folder under any path, with sign-in, ranges, downloads and
+  single-page apps ([#112]).
+- [`CREATE HOOK … ON START` and `ON STOP`](docs/guide/hooks.md) run SQL with the server, and `drain_timeout_sec` limits
+  how long a stop waits for requests ([#112]).
+- `WITH (stream := true)` also sends JSON lists of any size, and streamed answers are compressed ([#112]).
+- `error_format := 'problem'` answers errors as [RFC 9457 problem details](docs/guide/headers-cookies-redirects.md#errors-as-problemjson) ([#112]).
 - **Monitoring** ([guide](docs/guide/monitoring.md), [#107]):
   - `quackapi_requests()` splits each request's time into nine stages, and `after :=` returns only newer requests.
   - `quackapi_routes()` says how each handler runs and what keeps it from a faster path.
@@ -42,7 +51,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   `docs` on `quackapi_serve`. The API description shows body fields as a body, with limits and allowed values
   ([#99]).
 - `quackapi_hash_password` and `quackapi_verify_password` ([#99]).
-- `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#99]).
+- `WITH (stream := true)` sends CSV and NDJSON of any size while the query runs ([#99]), and Arrow ([#ARROW]).
+- `BODY ARROW` takes many rows in one request from pyarrow, pandas, Polars or JavaScript, and `quackapi_body()` reads
+  them. See [Arrow request bodies](docs/guide/request-bodies.md#arrow-many-rows-at-once) ([#ARROW]).
 - `max_streams` (1,000) limits open event streams, WebSockets and streamed answers ([#99]).
 - A [Docker image](docs/guide/docker.md) that you build yourself, and that runs one SQL file as a server ([#93]).
 - `quackapi_max_nesting_depth` (32 by default) stops a route or statement that calls itself. It used to crash the
@@ -118,6 +129,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   so stopping can take as long as the slowest one ([#88]).
 - Hostile requests found by a fuzzer: deeply nested JSON could end the process, `GET //host/path/` could redirect to
   another site, and JSON that is not UTF-8 was a 500. It is now a 422, and bodies nest at most 256 levels ([#90]).
+- An Arrow answer with an `ENUM` column works; it answered 500. Rows go out in batches of about 1 MiB instead of 2,048
+  rows, which clients read faster ([#ARROW]).
 - A request that waited for a free worker longer than `keep_alive_timeout_sec` was dropped without an answer ([#104]).
 - "Try it out" in `/docs` did not work on a page loaded over HTTPS or from another machine: `/openapi.json` named the
   server's own address ([#97]).
@@ -211,6 +224,7 @@ DuckDB 1.5.4.
 [#97]: https://github.com/asubbarao/quackapi/pull/97
 [#92]: https://github.com/asubbarao/quackapi/pull/92
 [#100]: https://github.com/asubbarao/quackapi/pull/100
+[#112]: https://github.com/asubbarao/quackapi/pull/112
 [#99]: https://github.com/asubbarao/quackapi/pull/99
 [#107]: https://github.com/asubbarao/quackapi/pull/107
 [#98]: https://github.com/asubbarao/quackapi/pull/98

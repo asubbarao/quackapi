@@ -101,7 +101,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `Query(pattern=…)`, `list[str] = Query()`, `date`, `Decimal`, `Enum` | `PATTERN '…'`, `PARAM tag VARCHAR[]`, any DuckDB type |
 | `{name:path}` | `{name:path}` |
 | `Response(status_code=…, headers=…)` | columns `response_status` and `response_headers` |
-| `StreamingResponse` for an export | [`WITH (stream := true)`](guide/response-formats.md#large-csv-and-ndjson-answers-sent-as-they-are-made) |
+| `StreamingResponse` for an export | [`WITH (stream := true)`](guide/response-formats.md#large-answers-sent-as-they-are-made) |
 | `summary=`, `description=`, `tags=`, `deprecated=` | `SUMMARY`, `DESCRIPTION`, `TAGS`, `DEPRECATED` |
 | passlib or pwdlib | [`quackapi_hash_password`, `quackapi_verify_password`](guide/auth.md#passwords) |
 | Returning one object | `ENVELOPE object` |
@@ -118,7 +118,11 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `GZipMiddleware` | built in, see [compression](guide/compression.md) |
 | `BackgroundTasks`, Celery | [`CREATE QUEUE`](guide/queue.md) |
 | Server-sent events, `WebSocket` | [`CREATE STREAM … GET` and `CREATE STREAM … WS`](guide/stream.md) |
-| `StaticFiles` | `static_dir := '…'` in `quackapi_serve` |
+| `StaticFiles` | [`CREATE STATIC assets '/assets' FROM './static'`](guide/static-files.md) |
+| `FileResponse(filename=…)` | `CREATE STATIC … WITH (download = true)` |
+| `lifespan` | [`CREATE HOOK … ON START` and `ON STOP`](guide/hooks.md) |
+| fastapi-cache | [`CACHE`](guide/cache.md) |
+| fastapi-pagination | [`PAGINATE BY id`](guide/pagination.md) |
 | `TestClient` | `quackapi_request('GET', '/x')`, called from SQL |
 | `/openapi.json`, `/docs`, `/redoc` | the same addresses |
 | 422 errors | the same `{"detail":[{"loc","msg","type"}]}` shape |

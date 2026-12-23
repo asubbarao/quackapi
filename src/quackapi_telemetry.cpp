@@ -7,6 +7,7 @@
 #include "duckdb/main/database.hpp"
 #include "quackapi_http_fetch.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_state.hpp"
 #include "quackapi_trace.hpp"
 #include "quackapi_util.hpp"
 
@@ -530,6 +531,8 @@ public:
 		if (!info) {
 			throw CatalogException("access_log table \"%s\" does not exist", table);
 		}
+		// Log rows must not make every cached answer from the same database stale.
+		QuackapiState::Get(*db).ResponseCache().WatchOneTable(con, info->qualified_name);
 		auto appender = TableAppender(con, parts);
 		appender->ClearColumns();
 		vector<reference<const QuackapiRequestColumn>> selected;

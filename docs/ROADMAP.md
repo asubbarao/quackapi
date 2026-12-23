@@ -80,13 +80,13 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
-| F6 | Response cache: `CACHE TTL`, `ETag`, `If-None-Match` and 304 | A cached aggregate costs no query. FastAPI has none built in. The cache is a table, so it can be read and cleared with SQL. | M | R1 |
-| F7 | Stream large JSON results | A JSON response is built whole in memory, capped at 16 MiB by default. B1 does this for CSV and NDJSON; this extends it to the default JSON array, which is what most routes return. | S to M | B1's streaming, R1 |
+| F6 | Response cache: `CACHE TTL`, `ETag`, `If-None-Match` and 304 | A cached aggregate costs no query. FastAPI has none built in. `quackapi_cache()` lists it and `quackapi_clear_cache()` empties it. Done, PR 112. Stale answers are noticed by commits to the database, so `CACHE` needs no TTL. | M | R1 |
+| F7 | Stream large JSON results | A JSON response is built whole in memory, capped at 16 MiB by default. B1 does this for CSV and NDJSON; this extends it to the default JSON array, which is what most routes return. Done, PR 112, compressed on the way. | S to M | B1's streaming, R1 |
 | F8 | Show which path each route runs on | Routes now take one of several paths (no planner, index lookup, Postgres direct, general), each with rules. `quackapi_routes()` should say which one a route gets and why it missed a faster one. Otherwise a small edit to a handler silently costs 5x. Done, PR 107: columns `execution_path` and `execution_path_reason`. | S to M | S1, R1 |
-| F9 | Errors as RFC 9457 `application/problem+json`, as an option | FastAPI's 422 shape stays the default. | S | R1 |
-| F10 | Static files under a URL prefix, with ranges and download names | Today only one `static_dir` at the root. | S | R1 |
-| F11 | Start and stop hooks, and a drain time on stop | FastAPI's lifespan. PR 88 already finishes running requests. | S | 88 |
-| F12 | Paging in the DDL: `PAGINATE` with keyset and a `Link` header | Today it is a recipe to copy. | S | R1 |
+| F9 | Errors as RFC 9457 `application/problem+json`, as an option | FastAPI's 422 shape stays the default. Done, PR 112. | S | R1 |
+| F10 | Static files under a URL prefix, with ranges and download names | Today only one `static_dir` at the root. Done, PR 112, with sign-in, groups and single-page apps. | S | R1 |
+| F11 | Start and stop hooks, and a drain time on stop | FastAPI's lifespan. PR 88 already finishes running requests. Done, PR 112. | S | 88 |
+| F12 | Paging in the DDL: `PAGINATE` with keyset and a `Link` header | Today it is a recipe to copy. Done, PR 112. | S | R1 |
 | R2 | Time per stage in `quackapi_requests()` | Only SQL prepare and execute were timed. Done, PR 107: nine stages that add up to the request. | S | R1 |
 | I4 | Live tail of finished requests over server-sent events | See requests as they finish. Done, PR 107: `quackapi_requests(after := $last_id)` in an ordinary `CREATE STREAM`. | S | I1 |
 | I5 | `/metrics` in Prometheus text format | The counters from I2 and I3 in the format operators ask for first. Done, PR 107: `quackapi_metrics_text()` in an ordinary route, so it takes `REQUIRE`. | S | 92 |
@@ -196,7 +196,7 @@ Where FastAPI has no equivalent, record that as a row. Do not drop the test.
 | F14: TLS in the server | DuckDB's bundled mbedtls is cryptography only, with no TLS code, so httplib cannot use it. A private copy adds 0.6 MB (mbedtls) or 5.1 MB (OpenSSL), and every security fix in it would need a quackapi release; mbedtls 3.6 support ends in March 2027. HTTPS comes from a proxy: `docs/guide/https.md` has tested Caddy and nginx configurations (F18). |
 | HTTP/2 | The vendored httplib server has none, and uvicorn has none either, so it is not a reason to pick FastAPI. A proxy gives it to both. |
 | Running Python validators from imported Pydantic models | It needs a Python runtime in the server. `quack_from_fastapi` reports them as unsupported; keep that boundary explicit. |
-| An Arrow Flight server | The available extensions are clients. Arrow IPC over HTTP is already served. |
+| An Arrow Flight server | It needs gRPC, a second server and port in the process, and its own way to log in, while auth, row policies, rate limits and proxies all work on HTTP here. Routes stream and accept Arrow IPC over HTTP, which the same clients read. DuckDB extensions for Flight exist, but they are clients. |
 | Many concurrent writers to one DuckDB file | DuckDB has one writer per file. Say so plainly in the docs and measure write routes against Postgres. |
 | A stream that fires when a table changes | DuckDB has no triggers or notifications. A stream that polls with `last_id` already does this, and is documented. |
 | Server-side HTML templates in quackapi itself | The `tera` extension does it, and a route returns HTML from a column named `html`. |

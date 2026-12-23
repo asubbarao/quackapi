@@ -1,0 +1,16 @@
+# name: test/sql/quackapi_response_cache_icu.test
+# description: CACHE refuses the clock functions of icu, which DuckDB marks as if they never changed
+# group: [sql]
+
+require quackapi
+
+require icu
+
+foreach call current_localtimestamp() current_localtime() localtimestamp localtime
+
+statement error
+CREATE ROUTE bad GET '/bad' CACHE AS SELECT {call};
+----
+a change could go unnoticed
+
+endloop

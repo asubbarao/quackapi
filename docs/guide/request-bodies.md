@@ -118,6 +118,49 @@ curl -X POST http://127.0.0.1:8000/echo-body \
 
 ---
 
+## Arrow: many rows at once
+
+`BODY ARROW` takes an [Arrow](https://arrow.apache.org) IPC stream or file, and `quackapi_body()` is its rows. It is
+the quick way to insert many rows, because nothing is turned into text and back.
+
+```sql
+CREATE TABLE readings (sensor INTEGER, at TIMESTAMP, value DOUBLE);
+
+CREATE ROUTE add_readings POST '/readings' STATUS 201
+  BODY ARROW (sensor INTEGER, at TIMESTAMP, value DOUBLE)
+  WITH (max_request_bytes := 104857600) AS
+INSERT INTO readings SELECT * FROM quackapi_body();
+```
+
+```python
+import http.client, io
+import pyarrow as pa
+
+def send(table):
+    body = io.BytesIO()
+    with pa.ipc.new_stream(body, table.schema) as writer:
+        writer.write_table(table)
+    connection = http.client.HTTPConnection("127.0.0.1", 8000)
+    connection.request("POST", "/readings", body.getvalue(),
+                       {"Content-Type": "application/vnd.apache.arrow.stream"})
+    return connection.getresponse().status
+
+# From pandas: pa.Table.from_pandas(frame). From Polars: frame.write_ipc_stream(body).
+# In JavaScript, with apache-arrow: tableToIPC(table, "stream").
+```
+
+- **The columns are the contract.** Each one is looked up by name and converted to its type; other columns are left
+  out. A missing column, or a value that does not convert, is a 422. A user-defined type such as an `ENUM` works.
+- **Without a list**, `BODY ARROW` gives the handler whatever columns the client sent. The handler is then checked only
+  when a request comes.
+- **All or nothing.** The rows are one statement, so a bad row undoes the insert.
+- **Limits.** The [body size limit](#body-size-limit) counts the bytes sent, and again the bytes after decompression
+  (ZSTD and LZ4 both work).
+- `$name` parameters come from the path, query, headers and login as always. Authentication and rate limits come before
+  the body is read as Arrow, and a [row policy](policies.md) covers what the handler reads.
+
+---
+
 ## Form urlencoded
 
 `BODY TYPE` and `BODY SCHEMA` require JSON; form and multipart requests are rejected for those routes. Path captures and server-generated request IDs take precedence over form fields.

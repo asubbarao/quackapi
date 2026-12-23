@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "quackapi_admin.hpp"
+#include "quackapi_static.hpp"
 #include "quackapi_live.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/helper.hpp"
@@ -156,6 +157,8 @@ struct QuackapiServeOptions {
 	int32_t read_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
 	//! Socket write timeout seconds. Default 30.
 	int32_t write_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
+	//! How long a stopping server waits for running requests before it cancels them. Below 0: until they are done.
+	int32_t drain_timeout_sec = -1;
 	//! Query deadline is distinct from socket I/O timeouts. Always finite.
 	int64_t query_timeout_ms = 30000;
 	int64_t max_response_bytes = 16 * 1024 * 1024;
@@ -358,6 +361,8 @@ public:
 	//! worker thread (httplib's listen teardown joins all workers).
 	//! Mirrors QuackServer::Close.
 	void Close();
+	//! Gives running requests the drain time to finish, then cancels their queries. Call after StopAccepting.
+	void Drain();
 	//! Same handler path as the TCP server — for quackapi_request() tests.
 	void Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 
@@ -366,6 +371,9 @@ public:
 	}
 	int Port() const {
 		return port;
+	}
+	weak_ptr<DatabaseInstance> Database() const {
+		return db_ptr;
 	}
 	const QuackapiServeOptions &Options() const {
 		return options;
@@ -397,8 +405,12 @@ private:
 	bool CollectRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool PrepareRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool BindRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	bool AnswerFromCache(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	void ServeStaticFolder(struct QuackapiRequestRun &run);
 	bool ExecuteRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	void StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	void SendInPieces(struct QuackapiRequestRun &run, shared_ptr<class QuackapiBodySource> source,
+	                  shared_ptr<void> place, string first, bool more);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
 	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
@@ -407,6 +419,8 @@ private:
 	bool RejectWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	//! After the upgrade: run the stream's SELECT and send each row as a text frame.
 	void HandleWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::ws::WebSocket &ws);
+	//! Rewrites an error body when the server answers with problem details.
+	void ApplyErrorFormat(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	bool OriginAllowed(const quackapi_httplib::Request &req) const;
 	bool OriginNamed(const quackapi_httplib::Request &req) const;
 	//! Every credential check of the server goes through here.
@@ -430,6 +444,8 @@ private:
 	int port;
 	string cors_origins;
 	QuackapiServeOptions options;
+	//! The folder of static_dir. Its directory is empty without one.
+	QuackapiStaticFolder static_root;
 	std::chrono::steady_clock::time_point started_at;
 	const int64_t started_at_micros = Timestamp::GetCurrentTimestamp().value;
 	QuackapiCompressionMode compression = QuackapiCompressionMode::AUTO;

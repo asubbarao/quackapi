@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -231,8 +232,20 @@ def test_live_tail(_):
     check(ids == sorted(set(ids)), "every request once, in order")
 
 
+def test_stopping_ends_the_tail(shell):
+    request = urllib.request.Request(f"http://127.0.0.1:{PORT}/tail", headers={"X-API-Key": "metrics-key"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        check(response.readline(), "the tail runs")
+        started = time.monotonic()
+        shell.query(f"FROM quackapi_stop({PORT})")
+        try:
+            response.read()
+        except IncompleteRead:
+            pass
+    check(time.monotonic() - started < 3, "a stream without an end does not hold up a stop")
+
+
 def test_sampling(shell):
-    shell.query(f"FROM quackapi_stop({PORT})")
     Collector.received.clear()
     serve(shell, "trace_sample := 0.5")
     for _ in range(200):
@@ -289,6 +302,7 @@ SELECT seq AS id, method, path, status, duration_ms FROM quackapi_requests(after
             test_metrics,
             test_collector_down_loses_traces_only,
             test_live_tail,
+            test_stopping_ends_the_tail,
             test_sampling,
         ):
             test(shell)
