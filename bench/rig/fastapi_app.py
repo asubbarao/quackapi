@@ -19,7 +19,7 @@ from fastapi.responses import PlainTextResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
-from fastapi_data import add_big_routes, add_data_routes, add_writable_routes
+from fastapi_data import DUCKDB_PAGES, POSTGRES_PAGES, add_big_routes, add_data_routes, add_writable_routes
 
 BACKEND = os.environ["BACKEND"]
 DATA = os.environ.get("DATA", "rich")
@@ -90,7 +90,6 @@ SQL = {
     "FROM orders WHERE quantity >= $1 GROUP BY region ORDER BY region",
     "write": "INSERT INTO writes (id, note) VALUES ($1, $2) RETURNING id",
 }
-PSYCOPG_SQL = {name: sql.replace("$1", "%s").replace("$2", "%s") for name, sql in SQL.items()}
 
 pool = None
 duck = None
@@ -135,10 +134,7 @@ def require_key(key: Annotated[str | None, Depends(api_key)]) -> None:
 
 
 def fetch(name: str, *args):
-    if BACKEND == "sync":
-        with pool.connection() as con:
-            return con.execute(PSYCOPG_SQL[name], args, prepare=True).fetchall()
-    return query_duckdb(SQL[name], *args)
+    return query_psycopg(SQL[name], *args) if BACKEND == "sync" else query_duckdb(SQL[name], *args)
 
 
 def query_duckdb(sql: str, *args):
@@ -215,6 +211,11 @@ else:
         return WriteOut(**fetch("write", body.id, body.note)[0])
 
 
+def query_psycopg(sql: str, *args):
+    with pool.connection() as con:
+        return con.execute(sql.replace("$1", "%s").replace("$2", "%s"), args, prepare=True).fetchall()
+
+
 async def query_asyncpg(sql: str, *args):
     return [dict(row) for row in await pool.fetch(sql, *args)]
 
@@ -223,5 +224,7 @@ if DATA == "big":
     add_big_routes(app, query_duckdb)
 elif DATA == "writable":
     add_writable_routes(app, query_duckdb)
-elif BACKEND != "sync":
-    add_data_routes(app, query_asyncpg if BACKEND == "async" else query_duckdb)
+elif BACKEND == "duckdb":
+    add_data_routes(app, query_duckdb, DUCKDB_PAGES)
+else:
+    add_data_routes(app, query_asyncpg if BACKEND == "async" else query_psycopg, POSTGRES_PAGES)

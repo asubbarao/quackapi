@@ -6,7 +6,7 @@ FastAPI app with the same routes, and logs every call in DuckDB tables. `rig.sql
 ```bash
 set -a; . ./env; set +a
 taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" \
-  -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" -f runner.sql -f setup.sql -f log.sql -f rig.sql
+  -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" -f runner.sql -f setup_data.sql -f setup.sql -f log.sql -f rig.sql
 ```
 
 ## Pick what runs
@@ -71,7 +71,7 @@ results go to the table `profiles`, never to `calls`, and are not compared with 
 
 ```bash
 taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_SHELLFS" \
-  -cmd "LOAD $LOAD_FLAMEGRAPH" -f runner.sql -f setup.sql -f log.sql -f profile_log.sql -f profile.sql
+  -cmd "LOAD $LOAD_FLAMEGRAPH" -f runner.sql -f setup_data.sql -f setup.sql -f log.sql -f profile_log.sql -f profile.sql
 ```
 
 It picks tests and servers in its first two CTEs and logs its run, servers and statements like `rig.sql`. `perf` counts CPU time, context switches and system calls
@@ -131,9 +131,32 @@ python3 "$HOME/quackapi/extension-ci-tools/scripts/append_extension_metadata.py"
 - **Error bodies.** A rejected request lists the same fields on both sides, but the wording differs. For malformed
   JSON, quackapi reports `["body"]` and FastAPI `["body", 1]`, so that one test is always `not valid`.
 - **Postgres client.** quackapi goes through DuckDB's `postgres` extension; FastAPI uses psycopg or asyncpg.
-- **Inserts** run on Postgres only: several FastAPI processes cannot write one DuckDB file.
+- **Writes** to a DuckDB file: FastAPI has one process there, not two, because several cannot write one file.
 
 Everything runs on one machine over loopback. Treat results from a four-core machine as preliminary.
+
+## The data
+
+`seed.sql` holds the two plain tables. The rest exists to find what plain data hides. Every value comes from `hash()` of the
+row number, so everyone who builds it with the same DuckDB version gets the same rows.
+
+| Table | Rows | What it tests |
+|---|---|---|
+| `accounts` | 10,000 | A column of every type. Rows 1 to 5 hold extreme values: the largest and smallest dates, 2^53 + 1, NaN. From row 5,001 a third of every column but the id is NULL |
+| `customers` | 5,000 | Structs, lists, maps and JSON in one row, an ENUM, and the other side of the join with `orders` |
+| `wide` | 10,000 | 50 columns, so cost per column shows |
+| `texts` | 1,000 | Quotes, control characters, emoji, right-to-left and combining text, from 36 bytes to 17 KB |
+| `orders` through `/export` | 1 to 100,000 | One route that answers with 120 bytes to 12 MB |
+| `events` | 10,000,000 | 800 MB on disk for a server with 512 MB of memory, asked for evenly and by Zipf's law |
+| `stock`, `stock_moves` | 2,000,000 | Insert, update and delete, alone, on the same few rows, and while others read |
+
+`setup_data.sql` declares the tests and the two server setups this needs, `duckdb writable` and `duckdb big`. In both, FastAPI and
+quackapi get the same CPU, memory and file. FastAPI writes from one process, because processes cannot share a DuckDB file
+they write, so there it can use only one of the two cores for Python.
+
+Two values have no JSON form that everyone agrees on, so the routes settle them: money is sent as text, which is what
+Pydantic does with a `Decimal`, and bytes as base64. quackapi repeats a write that loses a conflict for up to five seconds;
+the FastAPI app does the same.
 
 ## Set up
 
@@ -144,8 +167,9 @@ Linux, DuckDB 2.0 with quackapi, tera, shellfs and postgres, [`oha`](https://git
 ```bash
 uv venv venv
 uv pip install --python venv/bin/python fastapi==0.168.4 'uvicorn[standard]==0.58.0' pydantic==2.14.4 \
-  asyncpg==0.32.0 'psycopg[binary]==3.3.10' psycopg_pool duckdb==2.0.0
-"$RUNNER_BIN" "$BENCH_DB" -f seed.sql
+  asyncpg==0.32.0 'psycopg[binary]==3.3.10' psycopg_pool duckdb==2.0.0 pytz
+"$RUNNER_BIN" "$BENCH_DB" -f seed.sql -f seed_rich.sql
+"$RUNNER_BIN" "$BIG_DB" -f seed_big.sql   # about 20 seconds and 800 MB
 ```
 
 Then copy the data to Postgres:
@@ -159,3 +183,6 @@ CALL postgres_execute('pg', 'ALTER TABLE world ADD PRIMARY KEY (id)');
 CALL postgres_execute('pg', 'ALTER TABLE orders ADD PRIMARY KEY (id)');
 CALL postgres_execute('pg', 'ANALYZE');
 ```
+
+`seed_rich_postgres.sql` copies the richer tables the same way. The `duckdb big` servers need root, or a memory cgroup you may write
+to (`MEMORY_CGROUP`), because the rig limits their memory and empties the page cache before each of their measurements.

@@ -10,8 +10,10 @@ FROM read_json($src$
     machine() { grep -E '^cpu[0-9]' /proc/stat; }
     now() { date -u +%FT%T.%3NZ; }
     started=$(now)
+    {{ before_load }}
     {{ load }} -z 2s {{ request }} > /dev/null
     load_started=$(now); server_before=$(server); machine_before=$(machine)
+    {{ during_load }} > /dev/null &
     load=$({{ load }} -z {{ seconds }}s {{ request }})
     machine_after=$(machine); server_after=$(server)
     {{ sample_command }} | jq -Rsc --arg started_at "$started" --arg load_started_at "$load_started" --arg finished_at "$(now)" --arg load_json "${load:-null}" \

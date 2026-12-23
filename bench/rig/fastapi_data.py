@@ -153,6 +153,7 @@ PAGES = [
         "FROM orders o JOIN customers c ON c.name = o.customer WHERE o.id >= $1 ORDER BY o.id LIMIT $2",
     ),
 ]
+# Bytes become base64 by another function in each database, and only DuckDB has the nested columns.
 DUCKDB_PAGES = [("/accounts", Account, ACCOUNTS.format("to_base64(avatar)")), ("/customers", Customer, CUSTOMERS)]
 POSTGRES_PAGES = [("/accounts", Account, ACCOUNTS.format("encode(avatar, 'base64')"))]
 
@@ -167,8 +168,8 @@ PageSize = Annotated[int, Query(ge=1, le=5000)]
 ExportSize = Annotated[int, Query(ge=1, le=100000)]
 
 
-def add_data_routes(app: FastAPI, query) -> None:
-    for path, model, sql in [*PAGES, *(POSTGRES_PAGES if iscoroutinefunction(query) else DUCKDB_PAGES)]:
+def add_data_routes(app: FastAPI, query, own_pages: list) -> None:
+    for path, model, sql in [*PAGES, *own_pages]:
         add_page(app, query, path, model, sql)
 
     if iscoroutinefunction(query):

@@ -8,6 +8,7 @@ FROM read_json($src$
         pkill -TERM -s "$(cat {{ state_path }}.pid)" -f {{ port }}
         timeout 20 tail --pid="$(cat {{ state_path }}.pid)" -f /dev/null
     fi
+    {{ prepare }}
     curl -s --max-time 2 {{ url }}/json > /dev/null && taken=yes
     started=$(date -u +%FT%T.%3NZ)
     setsid --fork sh -c 'echo $$ > {{ state_path }}.pid; exec "$@"' sh {{ start_command }} > {{ state_path }}.log 2>&1 < /dev/null
