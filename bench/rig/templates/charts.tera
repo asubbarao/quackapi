@@ -37,7 +37,7 @@ const scaleOf = values => {
 const rangesOf = list => list.flatMap(t => t.servers.filter(s => isQuackapi(s.server)).flatMap(s => [s.low, s.high]))
 const main = scaleOf(rangesOf(tests.filter(t => !t.fixed_rate)).concat(history.filter(h => tests.some(t => !t.fixed_rate && t.test === h.test)).map(h => h.ratio)))
 const pacedScale = scaleOf(rangesOf(tests.filter(t => t.fixed_rate)))
-const kindOf = verdict => ({ faster: 'faster', slower: 'slower', 'not valid': 'broken' })[verdict] ?? 'even'
+const kindOf = verdict => ({ faster: 'faster', slower: 'slower', 'not valid': 'broken', 'too few repeats': 'even few' })[verdict] ?? 'even'
 
 const ratioMark = (s, { place, grid }) => {
   if (s.ratio == null) return `<span class="track">${grid}</span><span class="result"><em class="${kindOf(s.verdict)}">${escape(s.verdict)}</em></span>`
@@ -107,12 +107,13 @@ const testRow = (t, scale = main) => `<details class="test"><summary class="row"
   builds.map(b => { const s = t.servers.find(s => s.server === b); return forBuild(b, s ? ratioMark(s, scale) : '<span class="track"></span><span class="result quiet">not run</span>', 'span', 'pair') }).join('') + `</summary>${details(t)}</details>`
 
 // The answer: how many tests each build wins, and its largest lead and gap.
-const verdicts = [['faster', 'faster'], ['even', 'too close to call'], ['slower', 'slower'], ['broken', 'not valid']]
+const verdicts = [['faster', 'faster'], ['even', 'too close to call'], ['even few', 'too few repeats'], ['slower', 'slower'], ['broken', 'not valid']]
 const answer = build => {
   const results = tests.filter(t => !t.fixed_rate).map(t => ({ ...t, s: t.servers.find(s => s.server === build) })).filter(t => t.s)
   const count = (list, kind) => list.filter(t => kindOf(t.s.verdict) === kind).length
   const wins = count(results, 'faster'), losses = count(results, 'slower')
-  const title = wins > losses ? `Quackapi is faster than FastAPI on ${wins} of ${results.length} tests` : `Quackapi is slower than FastAPI on ${losses} of ${results.length} tests, faster on ${wins}`
+  const title = !wins && !losses ? (count(results, 'even few') ? 'Too early to say if Quackapi is faster than FastAPI' : 'No test shows a clear difference between Quackapi and FastAPI')
+    : wins > losses ? `Quackapi is faster than FastAPI on ${wins} of ${results.length} tests, slower on ${losses}` : `Quackapi is slower than FastAPI on ${losses} of ${results.length} tests, faster on ${wins}`
   const tally = Object.keys(databases).concat(results.map(t => t.backend)).filter((b, i, all) => all.indexOf(b) === i).map(b => [b, results.filter(t => t.backend === b)]).filter(([, list]) => list.length).map(([b, list]) =>
     `<div class="tally"><h3>${database(b)} data</h3><div class="bar">${verdicts.map(([kind, word]) => [kind, word, count(list, kind)]).filter(v => v[2]).map(([kind, word, n]) => `<i class="${kind}" style="flex-grow:${n}">${n}</i>`).join('')}</div>` +
     `<p class="small">${verdicts.map(([kind, word]) => [word, count(list, kind)]).filter(v => v[1]).map(([word, n]) => `${n} ${word}`).join(', ')}</p></div>`).join('')
