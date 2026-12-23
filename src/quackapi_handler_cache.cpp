@@ -2,11 +2,14 @@
 #include "quackapi_direct_select.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include <algorithm>
 
@@ -22,7 +25,7 @@ QuackapiCatalogStamp QuackapiHandlerCache::Stamp(Connection &con) {
 			for (auto &database : DatabaseManager::Get(context).GetDatabases()) {
 				auto &catalog = database->GetCatalog();
 				// Asking an external catalog could open a remote transaction. A handler that reads one
-				// is never stored, so it only matters here as the place unqualified names resolve.
+				// expires or is never stored, so it only matters here as the place unqualified names resolve.
 				if (!catalog.IsDuckCatalog()) {
 					continue;
 				}
@@ -49,29 +52,44 @@ shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(const stri
                                                                       const QuackapiCatalogStamp &stamp) {
 	std::lock_guard<std::mutex> guard(mutex);
 	auto entry = entries.find(sql);
-	if (entry == entries.end() || !(entry->second->stamp == stamp)) {
+	if (entry == entries.end() || !(entry->second->stamp == stamp) ||
+	    std::chrono::steady_clock::now() >= entry->second->expires) {
 		return nullptr;
 	}
 	return entry->second;
 }
 
-static bool HasVersions(const StatementProperties &properties) {
+enum class CatalogTracking : uint8_t { VERSIONED, TIMED, NONE };
+
+//! How a change to the catalogs a handler uses would be noticed.
+static CatalogTracking Tracking(Connection &con, const StatementProperties &properties) {
+	vector<Identifier> unversioned;
 	for (auto &entry : properties.read_databases) {
 		if (!entry.second.catalog_version.IsValid()) {
-			return false;
+			unversioned.push_back(entry.first);
 		}
 	}
 	for (auto &entry : properties.modified_databases) {
 		if (!entry.second.identity.catalog_version.IsValid()) {
-			return false;
+			unversioned.push_back(entry.first);
 		}
 	}
-	return true;
+	for (auto &name : unversioned) {
+		auto database = DatabaseManager::Get(*con.context).GetDatabase(name);
+		if (!database || database->GetCatalog().GetCatalogType() != "postgres") {
+			return CatalogTracking::NONE;
+		}
+	}
+	return unversioned.empty() ? CatalogTracking::VERSIONED : CatalogTracking::TIMED;
 }
 
 void QuackapiHandlerCache::Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
                                  const PreparedStatement &prepared) {
-	if (!stamp.valid || !HasVersions(prepared.GetStatementProperties())) {
+	if (!stamp.valid) {
+		return;
+	}
+	const auto tracking = Tracking(con, prepared.GetStatementProperties());
+	if (tracking == CatalogTracking::NONE) {
 		return;
 	}
 	switch (prepared.GetStatementType()) {
@@ -94,6 +112,10 @@ void QuackapiHandlerCache::Store(Connection &con, const string &sql, const Quack
 	signature->named_parameters = prepared.GetNamedParameterMap();
 	signature->expected_types = prepared.GetExpectedParameterTypes();
 	signature->stamp = stamp;
+	if (tracking == CatalogTracking::TIMED) {
+		signature->expires = std::chrono::steady_clock::now() + POSTGRES_LIFETIME;
+	}
+	signature->postgres_call = QuackapiPostgresCall::TryCreate(con, *signature->statement);
 	signature->direct = QuackapiDirectSelect::IsCandidate(*signature->statement);
 
 	std::lock_guard<std::mutex> guard(mutex);
@@ -101,6 +123,34 @@ void QuackapiHandlerCache::Store(Connection &con, const string &sql, const Quack
 		entries.clear();
 	}
 	entries[sql] = std::move(signature);
+}
+
+shared_ptr<const Expression> QuackapiHandlerCache::BodyTransform(Connection &con, const string &body_type,
+                                                                 const QuackapiCatalogStamp &stamp) {
+	if (stamp.valid) {
+		std::lock_guard<std::mutex> guard(mutex);
+		auto entry = body_transforms.find(body_type);
+		if (entry != body_transforms.end() && entry->second.first == stamp) {
+			return entry->second.second;
+		}
+	}
+	shared_ptr<const Expression> transform;
+	con.context->RunFunctionInTransaction([&]() {
+		vector<unique_ptr<Expression>> arguments;
+		arguments.push_back(make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0U));
+		arguments.push_back(make_uniq<BoundConstantExpression>(Value(body_type)));
+		FunctionBinder binder(*con.context);
+		transform = shared_ptr<const Expression>(
+		    binder.BindScalarFunction(DEFAULT_SCHEMA, "json_transform_strict", std::move(arguments)));
+	});
+	if (stamp.valid) {
+		std::lock_guard<std::mutex> guard(mutex);
+		if (body_transforms.size() >= MAX_ENTRIES && body_transforms.find(body_type) == body_transforms.end()) {
+			body_transforms.clear();
+		}
+		body_transforms[body_type] = {stamp, transform};
+	}
+	return transform;
 }
 
 } // namespace duckdb
