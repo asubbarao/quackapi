@@ -5,6 +5,7 @@ BACKEND picks the data path, so both ends of a track read the same store:
   duckdb  sync handlers, one DuckDB cursor per thread over the same read-only file quackapi reads
   sync    sync handlers, psycopg3 pool on Postgres
   async   async handlers, asyncpg pool on Postgres
+DATA picks the routes over the richer data (fastapi_data.py): rich, big or writable.
 """
 
 import os
@@ -18,11 +19,17 @@ from fastapi.responses import PlainTextResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
+from fastapi_data import add_big_routes, add_data_routes, add_writable_routes
+
 BACKEND = os.environ["BACKEND"]
+DATA = os.environ.get("DATA", "rich")
 DSN = os.environ.get("PG_DSN", "")
 DUCKDB_FILE = os.environ.get("BENCH_DB", "")
 THREADS = int(os.environ["THREADS"])
 POOL = int(os.environ["POOL"])
+DUCKDB_CONFIG = {"threads": os.environ.get("DUCKDB_THREADS", "1")}
+if "DUCKDB_MEMORY" in os.environ:
+    DUCKDB_CONFIG["memory_limit"] = os.environ["DUCKDB_MEMORY"]
 
 
 class Message(BaseModel):
@@ -111,7 +118,7 @@ async def lifespan(_: FastAPI):
     else:
         import duckdb
 
-        duck = duckdb.connect(DUCKDB_FILE, read_only=True, config={"threads": os.environ["DUCKDB_THREADS"]})
+        duck = duckdb.connect(DUCKDB_FILE, read_only=DATA != "writable", config=DUCKDB_CONFIG)
         yield
         duck.close()
 
@@ -131,10 +138,14 @@ def fetch(name: str, *args):
     if BACKEND == "sync":
         with pool.connection() as con:
             return con.execute(PSYCOPG_SQL[name], args, prepare=True).fetchall()
+    return query_duckdb(SQL[name], *args)
+
+
+def query_duckdb(sql: str, *args):
     cursor = getattr(local, "cursor", None)
     if cursor is None:
         cursor = local.cursor = duck.cursor()
-    result = cursor.execute(SQL[name], args)
+    result = cursor.execute(sql, args)
     columns = [column[0] for column in result.description]
     return [dict(zip(columns, row)) for row in result.fetchall()]
 
@@ -202,3 +213,15 @@ else:
     @app.post("/writes", status_code=201)
     def write(body: WriteIn) -> WriteOut:
         return WriteOut(**fetch("write", body.id, body.note)[0])
+
+
+async def query_asyncpg(sql: str, *args):
+    return [dict(row) for row in await pool.fetch(sql, *args)]
+
+
+if DATA == "big":
+    add_big_routes(app, query_duckdb)
+elif DATA == "writable":
+    add_writable_routes(app, query_duckdb)
+elif BACKEND != "sync":
+    add_data_routes(app, query_asyncpg if BACKEND == "async" else query_duckdb)

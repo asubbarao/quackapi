@@ -1,0 +1,17 @@
+-- Insert, update, delete and read on a DuckDB file the server owns (seed_writable.sql). They match fastapi_data.py.
+-- Every write commits, and so reaches the disk, before its answer. A write that loses a conflict is run again by quackapi.
+
+CREATE ROUTE stock GET '/stock/:id' ENVELOPE object EMPTY STATUS 404 BODY '{"detail":"Not Found"}' AS
+  SELECT id, quantity FROM bench.stock WHERE id = $id::INTEGER;
+
+CREATE ROUTE add_move POST '/stock-moves' STATUS 201 ENVELOPE object
+  PARAM stock_id INTEGER GE 1
+  PARAM change INTEGER GE -1000 LE 1000
+  AS INSERT INTO bench.stock_moves VALUES ($stock_id, $change) RETURNING stock_id, change;
+
+CREATE ROUTE set_stock PUT '/stock/:id' ENVELOPE object EMPTY STATUS 404 BODY '{"detail":"Not Found"}'
+  PARAM quantity INTEGER GE 0
+  AS UPDATE bench.stock SET quantity = $quantity WHERE id = $id::INTEGER RETURNING id, quantity;
+
+CREATE ROUTE remove_stock DELETE '/stock/:id' STATUS 204 AS
+  DELETE FROM bench.stock WHERE id = $id::INTEGER;
