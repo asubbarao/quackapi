@@ -58,4 +58,5 @@ endif
 query_metrics_release:
 	./build/release/extension/quackapi/quackapi_metrics_test ./build/release/extension/quackapi/quackapi.duckdb_extension
 	./build/release/extension/quackapi/quackapi_shutdown_test ./build/release/extension/quackapi/quackapi.duckdb_extension
+	./build/release/extension/quackapi/quackapi_serve_threads_test ./build/release/extension/quackapi/quackapi.duckdb_extension
 .PHONY: query_metrics_release
