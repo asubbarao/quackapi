@@ -59,8 +59,8 @@ WITH plan AS (SELECT getenv('WORK') || '/report.csv' AS path),
 written AS (SELECT *, quackapi_selfdispatch(format('COPY (SELECT ext, count(*) AS files FROM walked GROUP BY ext) TO {} (HEADER)', quote_literal(path))) AS w FROM plan),
 shelled AS (SELECT *, quackapi_selfdispatch(format('SELECT * FROM read_csv({}, header := false, columns := {{''line'': ''VARCHAR''}})',
     quote_literal('chmod 640 ' || path || ' && stat -c %a ' || path || ' && python3 -c "import csv,sys; print(sum(int(r[1]) for r in list(csv.reader(open(sys.argv[1])))[1:]))" ' || path || ' |'))) AS s
-    FROM written WHERE w.status = 200)
-SELECT w.status AS wrote, w.body AS wrote_body, s.status AS shelled, s.rows[1].line::VARCHAR AS mode, s.rows[2].line::VARCHAR AS python_sum, s.error FROM written LEFT JOIN shelled USING (path);
+    FROM written)
+SELECT w.status AS wrote, s.status AS shelled, s.rows[1].line::VARCHAR AS mode, s.rows[2].line::VARCHAR AS python_sum, s.error FROM shelled;
 
 .print == E. Cost of a shell route and a Python shell route, served over HTTP (50 requests each, one client)
 CREATE ROUTE plain GET '/plain' AS SELECT 'ok' AS out;

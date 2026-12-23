@@ -1,0 +1,164 @@
+[
+ {
+  "config": "default",
+  "threads": 54,
+  "rss_mb": 89,
+  "32_idle_keepalive": [
+   200,
+   9965.4
+  ],
+  "200_idle_keepalive": [
+   200,
+   2.0
+  ],
+  "1000_idle_keepalive": [
+   200,
+   1.4
+  ],
+  "300_silent": [
+   "RemoteDisconnected",
+   1.0
+  ],
+  "300_half_sent": [
+   "RemoteDisconnected",
+   0.7
+  ],
+  "hello_c32_rps": 6984,
+  "p99_ms": 17.2
+ },
+ {
+  "config": "worker_threads=256",
+  "threads": 278,
+  "rss_mb": 92,
+  "32_idle_keepalive": [
+   200,
+   1.5
+  ],
+  "200_idle_keepalive": [
+   200,
+   1.8
+  ],
+  "1000_idle_keepalive": [
+   200,
+   1.6
+  ],
+  "300_silent": [
+   200,
+   9698.7
+  ],
+  "300_half_sent": [
+   200,
+   39706.5
+  ],
+  "hello_c32_rps": 7854,
+  "p99_ms": 14.1
+ },
+ {
+  "config": "keep_alive_timeout_sec=1",
+  "threads": 54,
+  "rss_mb": 90,
+  "32_idle_keepalive": [
+   200,
+   962.8
+  ],
+  "200_idle_keepalive": [
+   200,
+   1.6
+  ],
+  "1000_idle_keepalive": [
+   200,
+   3.1
+  ],
+  "300_silent": [
+   "RemoteDisconnected",
+   0.5
+  ],
+  "300_half_sent": [
+   "RemoteDisconnected",
+   0.6
+  ],
+  "hello_c32_rps": 6538,
+  "p99_ms": 19.1
+ },
+ {
+  "config": "keep_alive_max_count=1",
+  "threads": 54,
+  "rss_mb": 90,
+  "32_idle_keepalive": [
+   200,
+   2.2
+  ],
+  "200_idle_keepalive": [
+   200,
+   1.2
+  ],
+  "1000_idle_keepalive": [
+   200,
+   1.7
+  ],
+  "300_silent": [
+   "RemoteDisconnected",
+   0.5
+  ],
+  "300_half_sent": [
+   "RemoteDisconnected",
+   0.6
+  ],
+  "hello_c32_rps": 5581,
+  "p99_ms": 15.6
+ },
+ {
+  "config": "tuned: workers=256, ka_timeout=2, read_timeout=5",
+  "threads": 278,
+  "rss_mb": 92,
+  "32_idle_keepalive": [
+   200,
+   1.8
+  ],
+  "200_idle_keepalive": [
+   200,
+   1.8
+  ],
+  "1000_idle_keepalive": [
+   200,
+   1.5
+  ],
+  "300_silent": [
+   200,
+   1702.8
+  ],
+  "300_half_sent": [
+   200,
+   6704.4
+  ],
+  "hello_c32_rps": 6430,
+  "p99_ms": 18.0
+ },
+ {
+  "config": "workers=1024, ka_timeout=2, read_timeout=5",
+  "threads": 1046,
+  "rss_mb": 99,
+  "32_idle_keepalive": [
+   200,
+   1.9
+  ],
+  "200_idle_keepalive": [
+   200,
+   1.7
+  ],
+  "1000_idle_keepalive": [
+   200,
+   1.5
+  ],
+  "300_silent": [
+   200,
+   2.3
+  ],
+  "300_half_sent": [
+   200,
+   2.2
+  ],
+  "hello_c32_rps": 6410,
+  "p99_ms": 18.9
+ }
+]
