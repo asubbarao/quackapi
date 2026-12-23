@@ -30,6 +30,7 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "quackapi_validation.hpp"
 
 namespace duckdb {
 
@@ -459,7 +460,7 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 						value = entry->second.GetValue();
 					}
 					if (argument.cast_type.id() != LogicalTypeId::INVALID) {
-						value = value.CastAs(context, argument.cast_type);
+						value = QuackapiCastJson(context, value, argument.cast_type, false);
 					}
 					row.push_back(std::move(value));
 				}
