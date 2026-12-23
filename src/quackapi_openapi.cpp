@@ -280,16 +280,6 @@ void AppendOasProperty(string &schema, const string &name, const string &json_va
 	schema += JsonString(name) + ":" + json_value;
 }
 
-string AuthKindString(QuackapiAuthKind kind) {
-	switch (kind) {
-	case QuackapiAuthKind::API_KEY:
-		return "API_KEY";
-	case QuackapiAuthKind::JWT_HS256:
-		return "JWT_HS256";
-	}
-	return "API_KEY";
-}
-
 } // namespace
 
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
@@ -949,12 +939,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 		}
 		auto &a = auths[i];
 		schemes += JsonString(a.name) + ":";
-		if (a.kind == QuackapiAuthKind::JWT_HS256) {
+		if (QuackapiAuthIsJwt(a.kind)) {
 			schemes += "{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"}";
 		} else {
 			schemes += "{\"type\":\"apiKey\",\"in\":\"header\",\"name\":" + JsonString(a.header) + "}";
 		}
-		(void)AuthKindString;
 	}
 	schemes += "}";
 

@@ -52,9 +52,36 @@ string ParseStreamOptions(string &rest, QuackapiStream &stream) {
 	});
 }
 
+//! Reads REQUIRE <auth>, SCOPE '<scopes>' and [IN] GROUP <group>, in any order. Returns an error, or "".
+string ParseStreamAccess(string &rest, QuackapiStream &stream) {
+	while (true) {
+		if (QuackapiConsumeKeyword(rest, "SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, stream.require_scope);
+			if (!error.empty()) {
+				return error;
+			}
+			continue;
+		}
+		const bool require = QuackapiConsumeKeyword(rest, "REQUIRE");
+		if (!require && !QuackapiConsumePrefix(rest, "IN GROUP") && !QuackapiConsumeKeyword(rest, "GROUP")) {
+			return "";
+		}
+		const string keyword = require ? "REQUIRE" : "GROUP";
+		auto &target = require ? stream.require_auth : stream.group_name;
+		auto value = QuackapiConsumeToken(rest);
+		if (value.empty() || StringUtil::CIEquals(value, "AS")) {
+			return keyword + " expects a name";
+		}
+		if (!target.empty()) {
+			return keyword + " specified more than once";
+		}
+		target = value;
+	}
+}
+
 //! Grammar:
 //!   CREATE [OR REPLACE] STREAM <name> GET | WS '<path>'
-//!     [WITH (interval='1s'|1000)]
+//!     [WITH (interval='1s'|1000)] [REQUIRE <auth>] [SCOPE '<scopes>'] [GROUP <group> | IN GROUP <group>]
 //!     AS <select>
 //!   DROP STREAM <name>
 ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &query) {
@@ -102,14 +129,23 @@ ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &q
 	if (!QuackapiConsumeQuoted(rest, stream.pattern)) {
 		return ParserExtensionParseResult("Expected quoted '<path>' after " + method);
 	}
-	if (stream.pattern.empty() || stream.pattern[0] != '/') {
+	// A stream in a group may leave the slash out, as a route may; checked again at CREATE.
+	if (stream.pattern.empty()) {
 		return ParserExtensionParseResult("Stream path must start with '/'");
+	}
+	auto access_error = ParseStreamAccess(rest, stream);
+	if (!access_error.empty()) {
+		return ParserExtensionParseResult(access_error);
 	}
 	if (QuackapiConsumeKeyword(rest, "WITH")) {
 		auto error = ParseStreamOptions(rest, stream);
 		if (!error.empty()) {
 			return ParserExtensionParseResult(error);
 		}
+	}
+	access_error = ParseStreamAccess(rest, stream);
+	if (!access_error.empty()) {
+		return ParserExtensionParseResult(access_error);
 	}
 	if (!QuackapiConsumeKeyword(rest, "AS") || rest.empty()) {
 		return ParserExtensionParseResult("Expected AS <select> in CREATE STREAM");
@@ -125,6 +161,21 @@ string StreamStatement::Apply(ClientContext &context) {
 			throw InvalidInputException("Stream \"%s\" does not exist", stream.name);
 		}
 		return StringUtil::Format("Dropped stream %s", stream.name);
+	}
+	if (!stream.group_name.empty()) {
+		QuackapiGroup group;
+		if (!state.GetGroup(stream.group_name, group)) {
+			throw InvalidInputException("Group \"%s\" does not exist", stream.group_name);
+		}
+		stream.pattern = QuackapiJoinGroupPrefix(group.prefix, stream.pattern);
+		if (stream.require_auth.empty()) {
+			stream.require_auth = group.require_auth;
+		}
+		if (StringUtil::CIEquals(stream.require_auth, group.require_auth)) {
+			stream.require_scope = QuackapiNormalizeScopes(stream.require_scope + " " + group.require_scope);
+		}
+	} else if (stream.pattern[0] != '/') {
+		throw InvalidInputException("Stream path must start with '/'");
 	}
 	Connection con(*context.db);
 	auto prepared = con.Prepare(stream.handler_sql);
@@ -154,7 +205,10 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 	     {"pattern", LogicalType::VARCHAR},
 	     {"transport", LogicalType::VARCHAR},
 	     {"interval_ms", LogicalType::BIGINT},
-	     {"handler", LogicalType::VARCHAR}},
+	     {"handler", LogicalType::VARCHAR},
+	     {"require_auth", LogicalType::VARCHAR},
+	     {"group_name", LogicalType::VARCHAR},
+	     {"require_scope", LogicalType::VARCHAR}},
 	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotStreams(); },
 	    [](const QuackapiStream &stream) -> vector<Value> {
 		    return {Value(stream.name),
@@ -162,7 +216,10 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 		            Value(stream.pattern),
 		            Value(StringUtil::Lower(StreamTransportName(stream.transport))),
 		            Value::BIGINT(stream.interval_ms),
-		            Value(stream.handler_sql)};
+		            Value(stream.handler_sql),
+		            Value(stream.require_auth),
+		            Value(stream.group_name),
+		            Value(stream.require_scope)};
 	    }));
 }
 

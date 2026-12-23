@@ -194,7 +194,7 @@ curl -N http://127.0.0.1:8000/ticks
 | Browser `EventSource` / SSE | **Yes** — `CREATE STREAM … GET` |
 | WebSocket Upgrade | **Yes** — `CREATE STREAM … WS` |
 | Streams in `quackapi_routes()` | **No** — use `quackapi_streams()` (`transport` is `'sse'` or `'ws'`) |
-| `REQUIRE` auth on streams | Not in the current version |
+| `REQUIRE` auth on streams | **Yes** — see [streams](stream.md#who-may-open-a-stream) |
 
 A bus extension (e.g. community pub/sub) can feed the `SELECT` behind the stream
 when LOADed; quackapi only owns the SSE wire format.

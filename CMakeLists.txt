@@ -45,6 +45,8 @@ set(EXTENSION_SOURCES
     src/quackapi_ddl.cpp
     src/quackapi_api_keys.cpp
     src/quackapi_auth.cpp
+    src/quackapi_jwt.cpp
+    src/quackapi_login.cpp
     src/quackapi_clause.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_limits.cpp
@@ -66,7 +68,8 @@ set(EXTENSION_SOURCES
     src/quackapi_write_conflict.cpp
     src/quackapi_row_stream.cpp
     src/quackapi_row_writer.cpp
-    ${NANOARROW_SOURCES})
+    ${NANOARROW_SOURCES}
+    third_party/p256-m/p256-m.c)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
@@ -115,6 +118,15 @@ target_compile_definitions(${EXTENSION_NAME}
                            PRIVATE CPPHTTPLIB_LISTEN_BACKLOG=SOMAXCONN)
 target_compile_definitions(${LOADABLE_EXTENSION_NAME}
                            PRIVATE CPPHTTPLIB_LISTEN_BACKLOG=SOMAXCONN)
+
+# ES256 signature checks: DuckDB's bundled mbedtls has no elliptic curves, so
+# the P-256 verifier of the same mbedtls release is vendored (see its
+# VENDORED.md).
+target_include_directories(
+  ${EXTENSION_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/p256-m)
+target_include_directories(
+  ${LOADABLE_EXTENSION_NAME}
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/p256-m)
 
 # Auth crypto uses DuckDB's bundled mbedtls (third_party/mbedtls), the SAME
 # static library httpfs and parquet link as `duckdb_mbedtls`.

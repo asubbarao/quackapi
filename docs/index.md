@@ -18,7 +18,7 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 
 **Control who sees what**
 
-9. [Sign-in by API key and JWT](guide/auth.md)
+9. [Sign-in by API key, JWT, or Google, Okta and similar](guide/auth.md)
 10. [Row access and masking policies](guide/policies.md)
 11. [SQL before and after each request](MIDDLEWARE.md)
 

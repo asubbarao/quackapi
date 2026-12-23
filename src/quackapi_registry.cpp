@@ -208,6 +208,9 @@ shared_ptr<const vector<QuackapiRoute>> QuackapiState::LiveRoutes() {
 }
 
 void QuackapiState::AddStream(const QuackapiStream &stream, bool or_replace) {
+	if (!stream.require_scope.empty() && stream.require_auth.empty()) {
+		throw InvalidInputException("Stream \"%s\": SCOPE needs REQUIRE <auth>", stream.name);
+	}
 	std::lock_guard<std::mutex> lock(streams_mutex);
 	auto proposed = streams;
 	PutNamed(proposed, stream, or_replace, "Stream", "STREAM");

@@ -29,6 +29,8 @@ bool QuackapiConstantTimeEquals(const string &a, const string &b);
 
 //! Base64url (RFC 7515) encode/decode. Decode returns false on invalid input.
 string QuackapiBase64UrlEncode(const string &data);
+//! Standard base64, padded (HTTP Basic).
+string QuackapiBase64Encode(const string &data);
 bool QuackapiBase64UrlDecode(const string &input, string &out);
 
 //===--------------------------------------------------------------------===//
@@ -49,6 +51,12 @@ struct QuackapiAuthResult {
 	shared_ptr<QuackapiApiKeyMeter> api_key;
 	//! Seconds for a Retry-After header; 0 = none.
 	int64_t retry_after = 0;
+	//! Why a token was refused. For the operator only; never part of an HTTP response.
+	string reason;
+	//! Unix second at which the credential stops being accepted; 0 = never. Open streams end then.
+	int64_t expires_at = 0;
+	//! The credential came from a cookie, which a browser also sends for other sites' pages.
+	bool from_cookie = false;
 };
 
 //! Policy engine for one CREATE AUTH scheme against a raw credential string
@@ -57,17 +65,16 @@ struct QuackapiAuthResult {
 QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_name, const string &auth_string);
 
 //! Extract the credential string a scheme expects from HTTP headers
-//! (X-API-Key / custom header / Authorization: Bearer). Empty if missing.
-string ExtractAuthString(const QuackapiAuth &auth, const case_insensitive_map_t<string> &headers);
+//! (X-API-Key / custom header / Authorization: Bearer / the scheme's cookie). Empty if missing.
+string ExtractAuthString(const QuackapiAuth &auth, const case_insensitive_map_t<string> &headers,
+                         bool *from_cookie = nullptr);
 
-//! Enforce route.require_auth against request headers by dispatching through
-//! the registered SQL auth surface (quackapi_verify_auth), not a private
-//! in-handler branch — same EvaluateAuthQuery pattern as quack's CONNECTION_REQUEST
-//! path (duckdb-quack src/quack_server.cpp).
+//! Check a request's credential against the scheme `require_auth` names. Server code calls
+//! QuackapiHttpServer::Authenticate instead, which adds the Origin check a cookie needs.
 //! Public routes (empty require_auth) return ok=true with empty claims.
 //! Unknown auth name fails closed (ok=false).
 //! Never puts secrets or key hashes into body/claims.
-QuackapiAuthResult CheckAuth(DatabaseInstance &db, const QuackapiRoute &route,
+QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
                              const case_insensitive_map_t<string> &headers);
 
 //! The second half of the check, once the credential was accepted and the request is about to run: `require_scope`
@@ -90,5 +97,13 @@ TableFunction GetQuackapiAuthsFunction();
 
 //! Register the SQL auth verifier used by REST route authentication.
 void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader);
+
+//! Read `( NAME 'value', NAME value, ... )` at the start of `rest`, and leave `rest` after it. `quoted` options take
+//! a string, `bare` ones a word or number. Returns an error, or "".
+string QuackapiParseOptions(string &rest, const string &noun, const vector<string> &quoted, const vector<string> &bare,
+                            unordered_map<string, string> &options);
+//! Read a number of seconds from the options into `out`, unchanged when absent. False when it is out of range.
+bool QuackapiReadSeconds(const unordered_map<string, string> &options, const string &name, int64_t min, int64_t max,
+                         int64_t &out);
 
 } // namespace duckdb
