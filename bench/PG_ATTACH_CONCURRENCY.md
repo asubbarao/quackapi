@@ -12,6 +12,21 @@ plateaus by 16, and **collapses at 32 VUs** even while dozens of PG connections
 sit open. Raising `pg_pool_max_connections` opens more sockets but does **not**
 fix the collapse.
 
+**Cause, found 2026-12-23 (DuckDB 2.0, postgres extension c0f5a3c0).** Two things,
+neither of them Postgres itself:
+
+- The default pool keeps 1.5 connections per core. Above that many concurrent
+  requests, a returned connection is closed and the next request logs in again.
+  `quackapi_serve` now raises the number to its worker count and drops the
+  `SELECT 1` ping around every use.
+- The extension's transaction manager returns a connection to the pool, which
+  runs `DISCARD ALL` on it, while holding the lock every other transaction on
+  that database needs (`TransactionManager::DestroyTransaction`). Requests queue
+  there. Only the extension can fix that for attached tables. A handler that is a
+  single `SELECT * FROM postgres_query(...)` no longer goes through it.
+
+The measurements below predate both changes.
+
 **Recommendation for `serve_quackapi.sh` (one line):**
 
 ```sql

@@ -84,8 +84,8 @@ public:
 		states.erase(std::remove_if(states.begin(), states.end(),
 		                            [](const std::weak_ptr<QuackapiDeadlineState> &item) { return item.expired(); }),
 		             states.end());
+		// No wake-up: Run() looks every 5 ms anyway, and one per request costs a context switch.
 		states.push_back(state);
-		wake.notify_one();
 	}
 	void Add(const std::shared_ptr<QuackapiCancellationState> &state) {
 		std::lock_guard<std::mutex> guard(mutex);
