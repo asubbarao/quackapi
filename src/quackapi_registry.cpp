@@ -18,6 +18,82 @@
 
 namespace duckdb {
 
+namespace {
+
+// Every noun a statement creates is kept in a vector of entries with a `name`. The caller holds
+// the mutex of the vector it passes.
+
+template <class ENTRY>
+typename vector<ENTRY>::iterator FindNamed(vector<ENTRY> &entries, const string &name) {
+	return std::find_if(entries.begin(), entries.end(), [&](const ENTRY &entry) { return entry.name == name; });
+}
+
+//! Adds an entry, or replaces the one with its name. `noun` is as in CREATE OR REPLACE <noun>.
+template <class ENTRY>
+void PutNamed(vector<ENTRY> &entries, const ENTRY &entry, bool or_replace, const char *title, const char *noun) {
+	auto existing = FindNamed(entries, entry.name);
+	if (existing == entries.end()) {
+		entries.push_back(entry);
+		return;
+	}
+	if (!or_replace) {
+		throw InvalidInputException("%s \"%s\" already exists — use CREATE OR REPLACE %s", title, entry.name, noun);
+	}
+	*existing = entry;
+}
+
+template <class ENTRY>
+bool DropNamed(vector<ENTRY> &entries, const string &name) {
+	auto existing = FindNamed(entries, name);
+	if (existing == entries.end()) {
+		return false;
+	}
+	entries.erase(existing);
+	return true;
+}
+
+template <class ENTRY>
+bool GetNamed(vector<ENTRY> &entries, const string &name, ENTRY &out) {
+	auto existing = FindNamed(entries, name);
+	if (existing == entries.end()) {
+		return false;
+	}
+	out = *existing;
+	return true;
+}
+
+//! Drops the bindings of a policy that no longer exists.
+template <class BINDING>
+void DropBindingsOf(vector<BINDING> &bindings, const string &policy_name) {
+	bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
+	                              [&](const BINDING &binding) { return binding.policy_name == policy_name; }),
+	               bindings.end());
+}
+
+template <class SERVERS>
+QuackapiHttpServer *FindServer(SERVERS &servers, int port) {
+	for (auto &entry : servers) {
+		if (entry.second->Port() == port) {
+			return entry.second.get();
+		}
+	}
+	return nullptr;
+}
+
+//! The server an inspection function means: the one on `port`, or the only one when port is 0.
+template <class SERVERS>
+QuackapiHttpServer *SelectServer(SERVERS &servers, int port, const char *function) {
+	if (port != 0) {
+		return FindServer(servers, port);
+	}
+	if (servers.size() > 1) {
+		throw InvalidInputException("%s(): port is required when multiple servers are running", function);
+	}
+	return servers.empty() ? nullptr : servers.begin()->second.get();
+}
+
+} // namespace
+
 QuackapiState::~QuackapiState() {
 	StopAllServers();
 }
@@ -77,15 +153,12 @@ void QuackapiState::AddRoutes(const vector<QuackapiRoute> &new_routes, bool or_r
 
 bool QuackapiState::DropRoute(const string &name) {
 	std::lock_guard<std::mutex> lock(routes_mutex);
-	for (auto it = routes.begin(); it != routes.end(); ++it) {
-		if (it->name == name) {
-			routes.erase(it);
-			PublishRoutes();
-			ClearRouteRateLimit(name);
-			return true;
-		}
+	if (!DropNamed(routes, name)) {
+		return false;
 	}
-	return false;
+	PublishRoutes();
+	ClearRouteRateLimit(name);
+	return true;
 }
 
 vector<QuackapiRoute> QuackapiState::SnapshotRoutes() {
@@ -103,49 +176,25 @@ shared_ptr<const vector<QuackapiRoute>> QuackapiState::LiveRoutes() {
 
 void QuackapiState::AddStream(const QuackapiStream &stream, bool or_replace) {
 	std::lock_guard<std::mutex> lock(streams_mutex);
-	auto collides = [&](const QuackapiStream &candidate, const string &ignore_name) -> const QuackapiStream * {
-		for (auto &other : streams) {
-			if (other.name == ignore_name) {
-				continue;
-			}
-			if (other.method == candidate.method && other.pattern == candidate.pattern) {
-				return &other;
-			}
-		}
-		return nullptr;
-	};
-	for (auto it = streams.begin(); it != streams.end(); ++it) {
-		if (it->name == stream.name) {
-			if (!or_replace) {
-				throw InvalidInputException("Stream \"%s\" already exists — use CREATE OR REPLACE STREAM", stream.name);
-			}
-			if (auto *hit = collides(stream, stream.name)) {
-				throw InvalidInputException("Stream path \"%s %s\" already used by stream \"%s\"", stream.method,
-				                            stream.pattern, hit->name);
-			}
-			*it = stream;
-			PublishStreams();
-			return;
+	auto proposed = streams;
+	PutNamed(proposed, stream, or_replace, "Stream", "STREAM");
+	for (auto &other : proposed) {
+		if (other.name != stream.name && other.method == stream.method && other.pattern == stream.pattern) {
+			throw InvalidInputException("Stream path \"%s %s\" already used by stream \"%s\"", stream.method,
+			                            stream.pattern, other.name);
 		}
 	}
-	if (auto *hit = collides(stream, string())) {
-		throw InvalidInputException("Stream path \"%s %s\" already used by stream \"%s\"", stream.method,
-		                            stream.pattern, hit->name);
-	}
-	streams.push_back(stream);
+	streams = std::move(proposed);
 	PublishStreams();
 }
 
 bool QuackapiState::DropStream(const string &name) {
 	std::lock_guard<std::mutex> lock(streams_mutex);
-	for (auto it = streams.begin(); it != streams.end(); ++it) {
-		if (it->name == name) {
-			streams.erase(it);
-			PublishStreams();
-			return true;
-		}
+	if (!DropNamed(streams, name)) {
+		return false;
 	}
-	return false;
+	PublishStreams();
+	return true;
 }
 
 vector<QuackapiStream> QuackapiState::SnapshotStreams() {
@@ -163,38 +212,17 @@ shared_ptr<const vector<QuackapiStream>> QuackapiState::LiveStreams() {
 
 void QuackapiState::AddGroup(const QuackapiGroup &group, bool or_replace) {
 	std::lock_guard<std::mutex> lock(groups_mutex);
-	for (auto it = groups.begin(); it != groups.end(); ++it) {
-		if (it->name == group.name) {
-			if (!or_replace) {
-				throw InvalidInputException("Group \"%s\" already exists — use CREATE OR REPLACE GROUP", group.name);
-			}
-			*it = group;
-			return;
-		}
-	}
-	groups.push_back(group);
+	PutNamed(groups, group, or_replace, "Group", "GROUP");
 }
 
 bool QuackapiState::DropGroup(const string &name) {
 	std::lock_guard<std::mutex> lock(groups_mutex);
-	for (auto it = groups.begin(); it != groups.end(); ++it) {
-		if (it->name == name) {
-			groups.erase(it);
-			return true;
-		}
-	}
-	return false;
+	return DropNamed(groups, name);
 }
 
 bool QuackapiState::GetGroup(const string &name, QuackapiGroup &out) {
 	std::lock_guard<std::mutex> lock(groups_mutex);
-	for (auto &group : groups) {
-		if (group.name == name) {
-			out = group;
-			return true;
-		}
-	}
-	return false;
+	return GetNamed(groups, name, out);
 }
 
 vector<QuackapiGroup> QuackapiState::SnapshotGroups() {
@@ -331,38 +359,17 @@ vector<QuackapiApiKeyEntry> QuackapiState::SnapshotApiKeys(const string &auth_na
 
 void QuackapiState::AddQueue(const QuackapiQueue &queue, bool or_replace) {
 	std::lock_guard<std::mutex> lock(queues_mutex);
-	for (auto it = queues.begin(); it != queues.end(); ++it) {
-		if (it->name == queue.name) {
-			if (!or_replace) {
-				throw InvalidInputException("Queue \"%s\" already exists — use CREATE OR REPLACE QUEUE", queue.name);
-			}
-			*it = queue;
-			return;
-		}
-	}
-	queues.push_back(queue);
+	PutNamed(queues, queue, or_replace, "Queue", "QUEUE");
 }
 
 bool QuackapiState::DropQueue(const string &name) {
 	std::lock_guard<std::mutex> lock(queues_mutex);
-	for (auto it = queues.begin(); it != queues.end(); ++it) {
-		if (it->name == name) {
-			queues.erase(it);
-			return true;
-		}
-	}
-	return false;
+	return DropNamed(queues, name);
 }
 
 bool QuackapiState::GetQueue(const string &name, QuackapiQueue &out) {
 	std::lock_guard<std::mutex> lock(queues_mutex);
-	for (auto &q : queues) {
-		if (q.name == name) {
-			out = q;
-			return true;
-		}
-	}
-	return false;
+	return GetNamed(queues, name, out);
 }
 
 vector<QuackapiQueue> QuackapiState::SnapshotQueues() {
@@ -462,23 +469,17 @@ void QuackapiState::StopAllServers() {
 
 bool QuackapiState::HasServerOnPort(int port) {
 	std::lock_guard<std::mutex> lock(servers_mutex);
-	for (auto &kv : servers) {
-		if (kv.second->Port() == port) {
-			return true;
-		}
-	}
-	return false;
+	return FindServer(servers, port) != nullptr;
 }
 
 bool QuackapiState::GetServerHost(int port, string &host_out) {
 	std::lock_guard<std::mutex> lock(servers_mutex);
-	for (auto &kv : servers) {
-		if (kv.second->Port() == port) {
-			host_out = kv.second->Host();
-			return true;
-		}
+	auto server = FindServer(servers, port);
+	if (!server) {
+		return false;
 	}
-	return false;
+	host_out = server->Host();
+	return true;
 }
 
 vector<std::tuple<string, int, string, string>> QuackapiState::ListServers() {
@@ -496,63 +497,24 @@ vector<std::tuple<string, int, string, string>> QuackapiState::ListServers() {
 
 vector<QuackapiRequestRecord> QuackapiState::SnapshotRequests(int port) {
 	std::lock_guard<std::mutex> lock(servers_mutex);
-	if (port == 0) {
-		if (servers.empty()) {
-			return {};
-		}
-		if (servers.size() > 1) {
-			throw InvalidInputException("quackapi_requests(): port is required when multiple servers are running");
-		}
-		return servers.begin()->second->SnapshotRequests();
-	}
-	for (auto &kv : servers) {
-		if (kv.second->Port() == port) {
-			return kv.second->SnapshotRequests();
-		}
-	}
-	return {};
+	auto server = SelectServer(servers, port, "quackapi_requests");
+	return server ? server->SnapshotRequests() : vector<QuackapiRequestRecord>();
 }
 
 vector<QuackapiTelemetryStatus> QuackapiState::SnapshotTelemetryStatus(int port) {
 	std::lock_guard<std::mutex> lock(servers_mutex);
-	if (port == 0) {
-		if (servers.empty()) {
-			return {};
-		}
-		if (servers.size() > 1) {
-			throw InvalidInputException(
-			    "quackapi_telemetry_status(): port is required when multiple servers are running");
-		}
-		return servers.begin()->second->SnapshotTelemetryStatus();
-	}
-	for (auto &kv : servers) {
-		if (kv.second->Port() == port) {
-			return kv.second->SnapshotTelemetryStatus();
-		}
-	}
-	return {};
+	auto server = SelectServer(servers, port, "quackapi_telemetry_status");
+	return server ? server->SnapshotTelemetryStatus() : vector<QuackapiTelemetryStatus>();
 }
 
 bool QuackapiState::FlushTelemetry(int port) {
 	std::lock_guard<std::mutex> lock(servers_mutex);
-	if (port == 0) {
-		if (servers.empty()) {
-			return false;
-		}
-		if (servers.size() > 1) {
-			throw InvalidInputException(
-			    "quackapi_telemetry_flush(): port is required when multiple servers are running");
-		}
-		servers.begin()->second->FlushTelemetryPending();
-		return true;
+	auto server = SelectServer(servers, port, "quackapi_telemetry_flush");
+	if (!server) {
+		return false;
 	}
-	for (auto &kv : servers) {
-		if (kv.second->Port() == port) {
-			kv.second->FlushTelemetryPending();
-			return true;
-		}
-	}
-	return false;
+	server->FlushTelemetryPending();
+	return true;
 }
 
 //===--------------------------------------------------------------------===//
@@ -561,53 +523,25 @@ bool QuackapiState::FlushTelemetry(int port) {
 
 void QuackapiState::AddRowAccessPolicy(const QuackapiRowAccessPolicy &policy, bool or_replace) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	for (auto it = row_access_policies.begin(); it != row_access_policies.end(); ++it) {
-		if (it->name == policy.name) {
-			if (!or_replace) {
-				throw InvalidInputException(
-				    "Row access policy \"%s\" already exists — use CREATE OR REPLACE ROW ACCESS POLICY", policy.name);
-			}
-			*it = policy;
-			return;
-		}
+	const bool is_new = FindNamed(row_access_policies, policy.name) == row_access_policies.end();
+	if (is_new && FindNamed(masking_policies, policy.name) != masking_policies.end()) {
+		throw InvalidInputException("Policy name \"%s\" is already used by a masking policy", policy.name);
 	}
-	// Name must not collide with a masking policy.
-	for (auto &m : masking_policies) {
-		if (m.name == policy.name) {
-			throw InvalidInputException("Policy name \"%s\" is already used by a masking policy", policy.name);
-		}
-	}
-	row_access_policies.push_back(policy);
+	PutNamed(row_access_policies, policy, or_replace, "Row access policy", "ROW ACCESS POLICY");
 }
 
 bool QuackapiState::DropRowAccessPolicy(const string &name) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	bool found = false;
-	for (auto it = row_access_policies.begin(); it != row_access_policies.end(); ++it) {
-		if (it->name == name) {
-			row_access_policies.erase(it);
-			found = true;
-			break;
-		}
+	if (!DropNamed(row_access_policies, name)) {
+		return false;
 	}
-	if (found) {
-		row_access_bindings.erase(
-		    std::remove_if(row_access_bindings.begin(), row_access_bindings.end(),
-		                   [&](const QuackapiRowAccessBinding &b) { return b.policy_name == name; }),
-		    row_access_bindings.end());
-	}
-	return found;
+	DropBindingsOf(row_access_bindings, name);
+	return true;
 }
 
 bool QuackapiState::GetRowAccessPolicy(const string &name, QuackapiRowAccessPolicy &out) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	for (auto &p : row_access_policies) {
-		if (p.name == name) {
-			out = p;
-			return true;
-		}
-	}
-	return false;
+	return GetNamed(row_access_policies, name, out);
 }
 
 vector<QuackapiRowAccessPolicy> QuackapiState::SnapshotRowAccessPolicies() {
@@ -617,51 +551,25 @@ vector<QuackapiRowAccessPolicy> QuackapiState::SnapshotRowAccessPolicies() {
 
 void QuackapiState::AddMaskingPolicy(const QuackapiMaskingPolicy &policy, bool or_replace) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	for (auto it = masking_policies.begin(); it != masking_policies.end(); ++it) {
-		if (it->name == policy.name) {
-			if (!or_replace) {
-				throw InvalidInputException(
-				    "Masking policy \"%s\" already exists — use CREATE OR REPLACE MASKING POLICY", policy.name);
-			}
-			*it = policy;
-			return;
-		}
+	const bool is_new = FindNamed(masking_policies, policy.name) == masking_policies.end();
+	if (is_new && FindNamed(row_access_policies, policy.name) != row_access_policies.end()) {
+		throw InvalidInputException("Policy name \"%s\" is already used by a row access policy", policy.name);
 	}
-	for (auto &r : row_access_policies) {
-		if (r.name == policy.name) {
-			throw InvalidInputException("Policy name \"%s\" is already used by a row access policy", policy.name);
-		}
-	}
-	masking_policies.push_back(policy);
+	PutNamed(masking_policies, policy, or_replace, "Masking policy", "MASKING POLICY");
 }
 
 bool QuackapiState::DropMaskingPolicy(const string &name) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	bool found = false;
-	for (auto it = masking_policies.begin(); it != masking_policies.end(); ++it) {
-		if (it->name == name) {
-			masking_policies.erase(it);
-			found = true;
-			break;
-		}
+	if (!DropNamed(masking_policies, name)) {
+		return false;
 	}
-	if (found) {
-		masking_bindings.erase(std::remove_if(masking_bindings.begin(), masking_bindings.end(),
-		                                      [&](const QuackapiMaskingBinding &b) { return b.policy_name == name; }),
-		                       masking_bindings.end());
-	}
-	return found;
+	DropBindingsOf(masking_bindings, name);
+	return true;
 }
 
 bool QuackapiState::GetMaskingPolicy(const string &name, QuackapiMaskingPolicy &out) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	for (auto &p : masking_policies) {
-		if (p.name == name) {
-			out = p;
-			return true;
-		}
-	}
-	return false;
+	return GetNamed(masking_policies, name, out);
 }
 
 vector<QuackapiMaskingPolicy> QuackapiState::SnapshotMaskingPolicies() {
@@ -671,14 +579,8 @@ vector<QuackapiMaskingPolicy> QuackapiState::SnapshotMaskingPolicies() {
 
 void QuackapiState::BindRowAccessPolicy(const QuackapiRowAccessBinding &binding, bool or_replace) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	const QuackapiRowAccessPolicy *pol = nullptr;
-	for (auto &p : row_access_policies) {
-		if (p.name == binding.policy_name) {
-			pol = &p;
-			break;
-		}
-	}
-	if (!pol) {
+	auto pol = FindNamed(row_access_policies, binding.policy_name);
+	if (pol == row_access_policies.end()) {
 		throw InvalidInputException("Row access policy \"%s\" does not exist", binding.policy_name);
 	}
 	if (binding.columns.size() != pol->arg_columns.size()) {
@@ -720,14 +622,7 @@ vector<QuackapiRowAccessBinding> QuackapiState::SnapshotRowAccessBindings() {
 
 void QuackapiState::BindMaskingPolicy(const QuackapiMaskingBinding &binding, bool or_replace) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	bool found = false;
-	for (auto &p : masking_policies) {
-		if (p.name == binding.policy_name) {
-			found = true;
-			break;
-		}
-	}
-	if (!found) {
+	if (FindNamed(masking_policies, binding.policy_name) == masking_policies.end()) {
 		throw InvalidInputException("Masking policy \"%s\" does not exist", binding.policy_name);
 	}
 	for (auto it = masking_bindings.begin(); it != masking_bindings.end(); ++it) {
@@ -875,28 +770,12 @@ void QuackapiState::AddGraphqlRoute(const QuackapiGraphqlRoute &route_in, bool o
 			                            route.path, existing.name);
 		}
 	}
-	for (auto it = graphql_routes.begin(); it != graphql_routes.end(); ++it) {
-		if (it->name == route.name) {
-			if (!or_replace) {
-				throw InvalidInputException("GraphQL route \"%s\" already exists — use CREATE OR REPLACE GRAPHQL ROUTE",
-				                            route.name);
-			}
-			*it = route;
-			return;
-		}
-	}
-	graphql_routes.push_back(route);
+	PutNamed(graphql_routes, route, or_replace, "GraphQL route", "GRAPHQL ROUTE");
 }
 
 bool QuackapiState::DropGraphqlRoute(const string &name) {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
-	for (auto it = graphql_routes.begin(); it != graphql_routes.end(); ++it) {
-		if (it->name == name) {
-			graphql_routes.erase(it);
-			return true;
-		}
-	}
-	return false;
+	return DropNamed(graphql_routes, name);
 }
 
 bool QuackapiState::GetGraphqlRouteByPath(const string &path, const string &method, QuackapiGraphqlRoute &out) {

@@ -314,9 +314,6 @@ related modules). Auto-detection on the community site will list overloads after
 | `quackapi_middlewares()` | table | Inspect SQL middleware definitions |
 | `quack_from_routes(framework, path)` / `quack_from_models(framework, path)` | table | AST metadata for fastapi, rails, express and gin; no handler translation |
 
-Internal apply helpers (`quackapi_apply_route`, `quackapi_apply_auth`, …) exist
-for the planner and are not part of the public app API.
-
 ---
 
 ## Platforms & build

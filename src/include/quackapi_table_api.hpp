@@ -17,9 +17,6 @@ namespace duckdb {
 //! base_path defaults to '/<table>', key defaults to 'id'. Read-only in this
 //! version; the generated routes are ordinary registry rows, so `quackapi_routes()`
 //! shows them and `DROP ROUTE` removes them individually.
-class TableApiDdlParserExtension : public ParserExtension {
-public:
-	TableApiDdlParserExtension();
-};
+ParserExtension TableApiDdlParserExtension();
 
 } // namespace duckdb

@@ -15,12 +15,7 @@ namespace duckdb {
 //!
 //! SSE only (text/event-stream). WebSocket is not supported on bundled
 //! cpp-httplib — CREATE STREAM … WS is rejected with a clear error.
-class StreamDdlParserExtension : public ParserExtension {
-public:
-	StreamDdlParserExtension();
-};
-
-TableFunction GetApplyStreamFunction();
+ParserExtension StreamDdlParserExtension();
 
 //! Register quackapi_streams() inspection table function.
 void RegisterQuackapiStreamFunctions(ExtensionLoader &loader);

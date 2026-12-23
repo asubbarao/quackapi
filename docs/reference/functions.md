@@ -461,9 +461,6 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `quack_from_routes(framework VARCHAR, path VARCHAR)` | → `method, path, handler_name, file, start_line, evidence` |
 | `quack_from_models(framework VARCHAR, path VARCHAR)` | → `model_name, field_name, field_type, is_required, is_optional, has_default, default_expr, file, field_line` |
 
-`quackapi_apply_*` planner functions are internal DDL implementation helpers,
-not application-facing functions.
-
 ---
 
 ## Settings

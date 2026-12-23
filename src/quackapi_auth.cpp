@@ -9,7 +9,6 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/parser/parser_extension.hpp"
 
 // Bundled mbedtls — same target httpfs/parquet link as duckdb_mbedtls.
 #include "mbedtls/base64.h"
@@ -19,6 +18,9 @@
 
 #include <chrono>
 #include <cstring>
+#include "quackapi_clause.hpp"
+#include "quackapi_listing.hpp"
+#include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -576,312 +578,134 @@ void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader) {
 
 namespace {
 
-//! Parsed CREATE/DROP AUTH, carried from parse to plan.
-struct AuthDdlParseData : public ParserExtensionParseData {
-	string action; // CREATE / DROP
+const char *AuthKindName(QuackapiAuthKind kind) {
+	return kind == QuackapiAuthKind::JWT_HS256 ? "JWT_HS256" : "API_KEY";
+}
+
+//! CREATE [OR REPLACE] AUTH / DROP AUTH. The secret stays inside the statement: quackapi_auths() and HTTP responses
+//! never show it.
+struct AuthStatement {
+	static constexpr const char *FUNCTION = "quackapi_apply_auth";
+
+	bool drop = false;
 	bool or_replace = false;
 	QuackapiAuth auth;
 
-	unique_ptr<ParserExtensionParseData> Copy() const override {
-		auto copy = make_uniq<AuthDdlParseData>();
-		copy->action = action;
-		copy->or_replace = or_replace;
-		copy->auth = auth;
-		return std::move(copy);
+	string ToString() const {
+		return (drop ? "DROP AUTH " : "CREATE AUTH ") + auth.name;
 	}
-	string ToString() const override {
-		return action + " AUTH " + auth.name;
-	}
+	string Apply(ClientContext &context);
 };
+
+//! API_KEY [ ( HEADER '<hdr>' ) ]
+string ParseApiKey(string &rest, QuackapiAuth &auth) {
+	auth.kind = QuackapiAuthKind::API_KEY;
+	if (!rest.empty() && rest[0] == '(') {
+		string options;
+		if (!QuackapiConsumeParens(rest, options)) {
+			return "Unterminated API_KEY options";
+		}
+		if (QuackapiConsumeKeyword(options, "HEADER")) {
+			if (!QuackapiConsumeQuoted(options, auth.header)) {
+				return "HEADER expects a quoted string";
+			}
+			if (auth.header.empty()) {
+				return "HEADER must not be empty";
+			}
+		}
+		if (!options.empty()) {
+			return "API_KEY options: expected HEADER '<name>'";
+		}
+	}
+	return rest.empty() ? string() : "Unexpected tokens after API_KEY";
+}
+
+//! JWT ( SECRET '<secret>' [, ALGORITHM HS256 ] )
+string ParseJwt(string &rest, QuackapiAuth &auth) {
+	auth.kind = QuackapiAuthKind::JWT_HS256;
+	if (rest.empty() || rest[0] != '(') {
+		return "JWT requires ( SECRET '<secret>' [, ALGORITHM HS256 ] )";
+	}
+	string options;
+	if (!QuackapiConsumeParens(rest, options)) {
+		return "Unterminated JWT options";
+	}
+	while (!options.empty()) {
+		if (options[0] == ',') {
+			options = QuackapiTrim(options.substr(1));
+		} else if (QuackapiConsumeKeyword(options, "SECRET")) {
+			if (!QuackapiConsumeQuoted(options, auth.secret)) {
+				return "SECRET expects a quoted string";
+			}
+			if (auth.secret.empty()) {
+				return "SECRET must not be empty";
+			}
+		} else if (QuackapiConsumeKeyword(options, "ALGORITHM")) {
+			string algorithm;
+			if (!QuackapiConsumeIdentifier(options, algorithm) || !StringUtil::CIEquals(algorithm, "HS256")) {
+				return "Only ALGORITHM HS256 is supported";
+			}
+		} else {
+			return "JWT options: SECRET '<secret>' [, ALGORITHM HS256 ]";
+		}
+	}
+	if (auth.secret.empty()) {
+		return "JWT requires SECRET '<secret>'";
+	}
+	return rest.empty() ? string() : "Unexpected tokens after JWT options";
+}
 
 //! Grammar:
 //!   CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER '<hdr>' ) ];
 //!   CREATE [OR REPLACE] AUTH <name> AS JWT ( SECRET '<secret>' [, ALGORITHM HS256 ] );
 //!   DROP AUTH <name>;
 ParserExtensionParseResult AuthDdlParse(ParserExtensionInfo *, const string &query) {
-	auto q = QuackapiTrim(query);
-	auto upper = StringUtil::Upper(q);
-
-	bool or_replace = false;
-	idx_t pos;
-	if (StringUtil::StartsWith(upper, "CREATE AUTH ")) {
-		pos = 12;
-	} else if (StringUtil::StartsWith(upper, "CREATE OR REPLACE AUTH ")) {
-		pos = 23;
-		or_replace = true;
-	} else if (StringUtil::StartsWith(upper, "DROP AUTH ")) {
-		auto name = QuackapiTrim(q.substr(10));
-		if (name.empty() || name.find(' ') != string::npos) {
+	auto rest = QuackapiTrim(query);
+	AuthStatement statement;
+	auto &auth = statement.auth;
+	if (QuackapiConsumePrefix(rest, "DROP AUTH")) {
+		if (!QuackapiIsSingleName(rest)) {
 			return ParserExtensionParseResult("DROP AUTH expects a single auth name");
 		}
-		auto data = make_uniq<AuthDdlParseData>();
-		data->action = "DROP";
-		data->auth.name = name;
-		return ParserExtensionParseResult(std::move(data));
-	} else {
+		statement.drop = true;
+		auth.name = rest;
+		return QuackapiStatement<AuthStatement>::Parsed(std::move(statement));
+	}
+	if (!QuackapiConsumeCreate(rest, "AUTH", statement.or_replace)) {
 		return ParserExtensionParseResult();
 	}
 
-	auto rest = QuackapiTrim(q.substr(pos));
-
-	// <name>
-	auto first_space = rest.find(' ');
-	if (first_space == string::npos) {
+	auth.name = QuackapiConsumeToken(rest);
+	if (rest.empty()) {
 		return ParserExtensionParseResult("CREATE AUTH <name> AS API_KEY | JWT (...)");
 	}
-	auto name = rest.substr(0, first_space);
-	rest = QuackapiTrim(rest.substr(first_space));
-	auto rest_upper = StringUtil::Upper(rest);
-
-	// AS <kind>
-	if (!StringUtil::StartsWith(rest_upper, "AS ")) {
+	if (!QuackapiConsumeKeyword(rest, "AS")) {
 		return ParserExtensionParseResult("Expected AS API_KEY | JWT after auth name");
 	}
-	rest = QuackapiTrim(rest.substr(3));
-	rest_upper = StringUtil::Upper(rest);
-
-	QuackapiAuth auth;
-	auth.name = name;
-
-	if (StringUtil::StartsWith(rest_upper, "API_KEY")) {
-		auth.kind = QuackapiAuthKind::API_KEY;
-		auth.header = "X-API-Key";
-		rest = QuackapiTrim(rest.substr(7));
-		rest_upper = StringUtil::Upper(rest);
-		// optional ( HEADER '<hdr>' )
-		if (!rest.empty() && rest[0] == '(') {
-			auto close = rest.find(')');
-			if (close == string::npos) {
-				return ParserExtensionParseResult("Unterminated API_KEY options");
-			}
-			auto opts = QuackapiTrim(rest.substr(1, close - 1));
-			auto opts_upper = StringUtil::Upper(opts);
-			if (StringUtil::StartsWith(opts_upper, "HEADER ")) {
-				auto hrest = QuackapiTrim(opts.substr(7));
-				if (hrest.size() < 2 || hrest.front() != '\'' || hrest.back() != '\'') {
-					return ParserExtensionParseResult("HEADER expects a quoted string");
-				}
-				auth.header = hrest.substr(1, hrest.size() - 2);
-				if (auth.header.empty()) {
-					return ParserExtensionParseResult("HEADER must not be empty");
-				}
-			} else if (!opts.empty()) {
-				return ParserExtensionParseResult("API_KEY options: expected HEADER '<name>'");
-			}
-			rest = QuackapiTrim(rest.substr(close + 1));
-		}
-		if (!rest.empty()) {
-			return ParserExtensionParseResult("Unexpected tokens after API_KEY");
-		}
-	} else if (StringUtil::StartsWith(rest_upper, "JWT")) {
-		auth.kind = QuackapiAuthKind::JWT_HS256;
-		rest = QuackapiTrim(rest.substr(3));
-		if (rest.empty() || rest[0] != '(') {
-			return ParserExtensionParseResult("JWT requires ( SECRET '<secret>' [, ALGORITHM HS256 ] )");
-		}
-		auto close = rest.find(')');
-		if (close == string::npos) {
-			return ParserExtensionParseResult("Unterminated JWT options");
-		}
-		auto opts = QuackapiTrim(rest.substr(1, close - 1));
-		if (opts.empty()) {
-			return ParserExtensionParseResult("JWT requires SECRET '<secret>'");
-		}
-		// Parse comma-separated SECRET '...' and optional ALGORITHM HS256
-		bool have_secret = false;
-		idx_t oi = 0;
-		while (oi < opts.size()) {
-			while (oi < opts.size() && (StringUtil::CharacterIsSpace(opts[oi]) || opts[oi] == ',')) {
-				oi++;
-			}
-			if (oi >= opts.size()) {
-				break;
-			}
-			auto slice = opts.substr(oi);
-			auto slice_upper = StringUtil::Upper(slice);
-			if (StringUtil::StartsWith(slice_upper, "SECRET")) {
-				idx_t p = oi + 6; // past "SECRET"
-				while (p < opts.size() && StringUtil::CharacterIsSpace(opts[p])) {
-					p++;
-				}
-				if (p >= opts.size() || opts[p] != '\'') {
-					return ParserExtensionParseResult("SECRET expects a quoted string");
-				}
-				auto qend = opts.find('\'', p + 1);
-				if (qend == string::npos) {
-					return ParserExtensionParseResult("Unterminated SECRET string");
-				}
-				auth.secret = opts.substr(p + 1, qend - p - 1);
-				if (auth.secret.empty()) {
-					return ParserExtensionParseResult("SECRET must not be empty");
-				}
-				have_secret = true;
-				oi = qend + 1;
-			} else if (StringUtil::StartsWith(slice_upper, "ALGORITHM")) {
-				idx_t p = oi + 9; // past "ALGORITHM"
-				while (p < opts.size() && StringUtil::CharacterIsSpace(opts[p])) {
-					p++;
-				}
-				idx_t end = p;
-				while (end < opts.size() && !StringUtil::CharacterIsSpace(opts[end]) && opts[end] != ',') {
-					end++;
-				}
-				auto alg = StringUtil::Upper(opts.substr(p, end - p));
-				if (alg != "HS256") {
-					return ParserExtensionParseResult("Only ALGORITHM HS256 is supported");
-				}
-				oi = end;
-			} else {
-				return ParserExtensionParseResult("JWT options: SECRET '<secret>' [, ALGORITHM HS256 ]");
-			}
-		}
-		if (!have_secret) {
-			return ParserExtensionParseResult("JWT requires SECRET '<secret>'");
-		}
-		rest = QuackapiTrim(rest.substr(close + 1));
-		if (!rest.empty()) {
-			return ParserExtensionParseResult("Unexpected tokens after JWT options");
-		}
+	string error;
+	if (QuackapiConsumeKeyword(rest, "API_KEY")) {
+		error = ParseApiKey(rest, auth);
+	} else if (QuackapiConsumeKeyword(rest, "JWT")) {
+		error = ParseJwt(rest, auth);
 	} else {
-		return ParserExtensionParseResult("Unknown AUTH kind — expected API_KEY or JWT");
+		error = "Unknown AUTH kind — expected API_KEY or JWT";
 	}
-
-	auto data = make_uniq<AuthDdlParseData>();
-	data->action = "CREATE";
-	data->or_replace = or_replace;
-	data->auth = auth;
-	return ParserExtensionParseResult(std::move(data));
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
+	}
+	return QuackapiStatement<AuthStatement>::Parsed(std::move(statement));
 }
 
-struct ApplyAuthBindData : public TableFunctionData {
-	string action;
-	bool or_replace = false;
-	string name;
-	string kind; // "API_KEY" / "JWT_HS256"
-	string header;
-	string secret;
-	bool finished = false;
-};
-
-unique_ptr<FunctionData> ApplyAuthBind(ClientContext &, TableFunctionBindInput &input,
-                                       vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto bind_data = make_uniq<ApplyAuthBindData>();
-	bind_data->action = input.inputs[0].GetValue<string>();
-	bind_data->or_replace = input.inputs[1].GetValue<bool>();
-	bind_data->name = input.inputs[2].GetValue<string>();
-	bind_data->kind = input.inputs[3].GetValue<string>();
-	bind_data->header = input.inputs[4].GetValue<string>();
-	bind_data->secret = input.inputs[5].GetValue<string>();
-	BindStatusColumn(return_types, names);
-	return std::move(bind_data);
-}
-
-void ApplyAuthExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<ApplyAuthBindData>();
-	if (bind_data.finished) {
-		return;
-	}
+string AuthStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
-	string message;
-	if (bind_data.action == "CREATE") {
-		QuackapiAuth auth;
-		auth.name = bind_data.name;
-		if (bind_data.kind == "API_KEY") {
-			auth.kind = QuackapiAuthKind::API_KEY;
-			auth.header = bind_data.header.empty() ? "X-API-Key" : bind_data.header;
-		} else if (bind_data.kind == "JWT_HS256") {
-			auth.kind = QuackapiAuthKind::JWT_HS256;
-			auth.secret = bind_data.secret;
-		} else {
-			throw InvalidInputException("Unknown auth kind \"%s\"", bind_data.kind);
+	if (drop) {
+		if (!state.DropAuth(auth.name)) {
+			throw InvalidInputException("Auth \"%s\" does not exist", auth.name);
 		}
-		state.AddAuth(auth, bind_data.or_replace);
-		message = StringUtil::Format("Auth %s: %s", auth.name, bind_data.kind);
-	} else {
-		if (state.DropAuth(bind_data.name)) {
-			message = StringUtil::Format("Dropped auth %s", bind_data.name);
-		} else {
-			throw InvalidInputException("Auth \"%s\" does not exist", bind_data.name);
-		}
+		return StringUtil::Format("Dropped auth %s", auth.name);
 	}
-	EmitOneShotStatus(output, bind_data.finished, message);
-}
-
-TableFunction MakeApplyAuthFunction() {
-	return MakeApplyDdlFunction("quackapi_apply_auth",
-	                            {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	                             LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                            ApplyAuthExec, ApplyAuthBind);
-}
-
-string AuthKindToString(QuackapiAuthKind kind) {
-	switch (kind) {
-	case QuackapiAuthKind::API_KEY:
-		return "API_KEY";
-	case QuackapiAuthKind::JWT_HS256:
-		return "JWT_HS256";
-	}
-	return "UNKNOWN";
-}
-
-ParserExtensionPlanResult AuthDdlPlan(ParserExtensionInfo *, ClientContext &,
-                                      unique_ptr<ParserExtensionParseData> parse_data) {
-	auto &data = static_cast<AuthDdlParseData &>(*parse_data);
-	ParserExtensionPlanResult result;
-	result.function = MakeApplyAuthFunction();
-	result.parameters.push_back(Value(data.action));
-	result.parameters.push_back(Value::BOOLEAN(data.or_replace));
-	result.parameters.push_back(Value(data.auth.name));
-	result.parameters.push_back(Value(AuthKindToString(data.auth.kind)));
-	result.parameters.push_back(Value(data.auth.header));
-	// Secret is passed only through the plan→exec pipeline; never exposed via
-	// quackapi_auths() or HTTP responses.
-	result.parameters.push_back(Value(data.auth.secret));
-	FinishDdlPlan(result);
-	return result;
-}
-
-//===--------------------------------------------------------------------===//
-// quackapi_auths() — name, kind, header (NEVER secret)
-//===--------------------------------------------------------------------===//
-
-struct AuthsBindData : public TableFunctionData {
-	idx_t offset = 0;
-	bool initialized = false;
-	vector<QuackapiAuth> auths;
-};
-
-unique_ptr<FunctionData> AuthsBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
-                                   vector<Identifier> &names) {
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("name");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("kind");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("header");
-	return make_uniq<AuthsBindData>();
-}
-
-void AuthsExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<AuthsBindData>();
-	if (!bind_data.initialized) {
-		bind_data.auths = QuackapiState::Get(*context.db).SnapshotAuths();
-		bind_data.initialized = true;
-	}
-	idx_t row = 0;
-	for (; bind_data.offset < bind_data.auths.size() && row < STANDARD_VECTOR_SIZE; bind_data.offset++) {
-		auto &auth = bind_data.auths[bind_data.offset];
-		output.SetValue(0, row, Value(auth.name));
-		output.SetValue(1, row, Value(AuthKindToString(auth.kind)));
-		// For JWT, header is empty/unused; report Authorization conceptually.
-		if (auth.kind == QuackapiAuthKind::JWT_HS256) {
-			output.SetValue(2, row, Value("Authorization"));
-		} else {
-			output.SetValue(2, row, Value(auth.header));
-		}
-		row++;
-	}
-	output.SetChildCardinality(row);
+	state.AddAuth(auth, or_replace);
+	return StringUtil::Format("Auth %s: %s", auth.name, AuthKindName(auth.kind));
 }
 
 //===--------------------------------------------------------------------===//
@@ -919,17 +743,21 @@ void AddApiKeyExec(ClientContext &context, TableFunctionInput &data_p, DataChunk
 
 } // namespace
 
-AuthDdlParserExtension::AuthDdlParserExtension() {
-	parse_function = QuackapiTokenParse<AuthDdlParse>;
-	plan_function = AuthDdlPlan;
+ParserExtension AuthDdlParserExtension() {
+	return QuackapiStatement<AuthStatement>::Extension<AuthDdlParse>();
 }
 
-TableFunction GetApplyAuthFunction() {
-	return MakeApplyAuthFunction();
-}
-
+//! name, kind, header. NEVER the secret.
 TableFunction GetQuackapiAuthsFunction() {
-	return TableFunction("quackapi_auths", {}, AuthsExec, AuthsBind);
+	return QuackapiListing<QuackapiAuth>::Function(
+	    "quackapi_auths", {},
+	    {{"name", LogicalType::VARCHAR}, {"kind", LogicalType::VARCHAR}, {"header", LogicalType::VARCHAR}},
+	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotAuths(); },
+	    [](const QuackapiAuth &auth) -> vector<Value> {
+		    // A JWT always arrives in Authorization; its `header` field is unused.
+		    return {Value(auth.name), Value(AuthKindName(auth.kind)),
+		            Value(auth.kind == QuackapiAuthKind::JWT_HS256 ? "Authorization" : auth.header)};
+	    });
 }
 
 TableFunction GetQuackapiAddApiKeyFunction() {
