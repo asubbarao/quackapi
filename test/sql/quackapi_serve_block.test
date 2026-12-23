@@ -8,9 +8,9 @@ require quackapi
 # Default serve still returns immediately (block defaults false)
 # ---------------------------------------------------------------------------
 query I
-SELECT * FROM quackapi_serve(29451, host := '127.0.0.1', access_log := false);
+SELECT * FROM quackapi_serve(29463, host := '127.0.0.1', access_log := false);
 ----
-http://127.0.0.1:29451
+http://127.0.0.1:29463
 
 # Explicit block := false is identical to default
 query I
@@ -22,9 +22,9 @@ http://127.0.0.1:29452
 # quackapi_wait — ready once the port accepts
 # ---------------------------------------------------------------------------
 query II
-SELECT ready, listen_url FROM quackapi_wait(29451, 2000);
+SELECT ready, listen_url FROM quackapi_wait(29463, 2000);
 ----
-true	http://127.0.0.1:29451
+true	http://127.0.0.1:29463
 
 # Named timeout_ms + host
 query II
@@ -39,13 +39,13 @@ SELECT ready, listen_url IS NULL FROM quackapi_wait(29459, 100);
 false	true
 
 statement ok
-SELECT * FROM quackapi_stop(29451);
+SELECT * FROM quackapi_stop(29463);
 
 statement ok
 SELECT * FROM quackapi_stop(29452);
 
 # After stop, wait times out
 query II
-SELECT ready, listen_url IS NULL FROM quackapi_wait(29451, 100);
+SELECT ready, listen_url IS NULL FROM quackapi_wait(29463, 100);
 ----
 false	true
