@@ -45,7 +45,7 @@ FROM filled ORDER BY id;
 
 -- Nested values, and the other side of the join: every orders.customer is one customers.name. Lists hold 0 to 7 entries.
 CREATE OR REPLACE TABLE customers AS
-SELECT range::INTEGER AS id, concat('customer-', range - 1) AS name, ['free', 'basic', 'pro', 'enterprise'][(hash(range, 'tier') % 4 + 1)::INTEGER] AS tier,
+SELECT range::INTEGER AS id, concat('customer-', range - 1) AS name, ['free', 'basic', 'pro', 'enterprise'][(hash(range, 'tier') % 4 + 1)::INTEGER]::ENUM ('free', 'basic', 'pro', 'enterprise') AS tier,
        {street: concat(hash(range, 'street') % 200 + 1, ' Rue de l''Église'), city: ['Montréal', 'Oslo', '東京', 'São Paulo'][(hash(range, 'city') % 4 + 1)::INTEGER],
         location: {lat: (hash(range, 'lat') % 180000)::DOUBLE / 1000 - 90, lon: (hash(range, 'lon') % 360000)::DOUBLE / 1000 - 180}} AS address,
        list_transform(range((hash(range, 'tags') % 8)::BIGINT), lambda i: concat('tag-', hash(range, i) % 50)) AS tags,

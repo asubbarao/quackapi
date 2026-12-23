@@ -122,6 +122,19 @@ class Move(BaseModel):
     change: int = Field(ge=-1000, le=1000)
 
 
+class MoveIn(BaseModel):
+    stock_id: int
+    change: int
+
+
+class Batch(BaseModel):
+    moves: list[MoveIn]
+
+
+class Added(BaseModel):
+    Count: int  # DuckDB's own name for the number of rows an INSERT added
+
+
 PAGE = "WHERE id >= $1 ORDER BY id LIMIT $2"
 ACCOUNTS = (
     "SELECT id, active, visits, ledger, balance, score, opened, updated_at, seen_at, alarm, token, "
@@ -221,6 +234,14 @@ def add_writable_routes(app: FastAPI, query) -> None:
     def add_move(move: Move) -> Move:
         sql = "INSERT INTO stock_moves VALUES ($1, $2) RETURNING stock_id, change"
         return Move(**one(write(sql, move.stock_id, move.change)))
+
+    @app.post("/stock-moves/batch", status_code=201)
+    def add_moves(batch: Batch) -> Added:
+        sql = (
+            "INSERT INTO stock_moves SELECT move.stock_id, move.change "
+            "FROM (SELECT UNNEST($1::STRUCT(stock_id INTEGER, change INTEGER)[]) AS move)"
+        )
+        return Added(**one(write(sql, [move.model_dump() for move in batch.moves])))
 
     @app.put("/stock/{id}")
     def set_stock(id: int, level: StockLevel) -> Stock:

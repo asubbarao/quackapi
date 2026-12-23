@@ -3,7 +3,7 @@
 -- Usage: duckdb bench.duckdb -cmd "LOAD postgres" -cmd "ATTACH '$PG_DSN' AS pg (TYPE postgres)" -f seed_rich_postgres.sql
 
 CREATE OR REPLACE TABLE pg.accounts AS SELECT * REPLACE (ledger::DECIMAL(38, 0) AS ledger) FROM accounts;
-CREATE OR REPLACE TABLE pg.customers AS SELECT id, name, tier FROM customers;
+CREATE OR REPLACE TABLE pg.customers AS SELECT id, name, tier::VARCHAR AS tier FROM customers;
 CREATE OR REPLACE TABLE pg.wide AS FROM wide;
 CREATE OR REPLACE TABLE pg.texts AS FROM texts;
 CALL postgres_execute('pg', 'ALTER TABLE accounts ADD PRIMARY KEY (id)');

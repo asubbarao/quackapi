@@ -9,6 +9,11 @@ CREATE ROUTE add_move POST '/stock-moves' STATUS 201 ENVELOPE object
   PARAM change INTEGER GE -1000 LE 1000
   AS INSERT INTO bench.stock_moves VALUES ($stock_id, $change) RETURNING stock_id, change;
 
+-- Many rows in one request: a list of objects in the body, one statement, one commit.
+CREATE ROUTE add_moves POST '/stock-moves/batch' STATUS 201 ENVELOPE object
+  BODY TYPE '{"moves":[{"stock_id":"INTEGER","change":"INTEGER"}]}'
+  AS INSERT INTO bench.stock_moves SELECT move.stock_id, move.change FROM (SELECT UNNEST($body.moves) AS move);
+
 CREATE ROUTE set_stock PUT '/stock/:id' ENVELOPE object EMPTY STATUS 404 BODY '{"detail":"Not Found"}'
   PARAM quantity INTEGER GE 0
   AS UPDATE bench.stock SET quantity = $quantity WHERE id = $id::INTEGER RETURNING id, quantity;
