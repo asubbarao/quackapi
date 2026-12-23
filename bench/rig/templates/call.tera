@@ -1,0 +1,25 @@
+{# One call to one server, logged as one row of `calls`. It is the same text for every server; only the holes differ.
+   The shell part starts the other clients if the test has any, warms the server up, loads it with the CPU counters read before and after, and asks for one sample answer.
+   Row: a row of planned_calls. #}
+INSERT OR REPLACE INTO calls BY NAME
+SELECT '{{ run_id }}' AS run_id, '{{ backend }}' AS backend, '{{ test }}' AS test, {{ connections }} AS connections, '{{ server }}' AS server,
+       {{ repeat_no }} AS repeat_no, '{{ against }}' AS against, '{{ expected }}' AS expected, '{{ load_cpus }}' AS load_cpus,
+       $cmd${{ load }} -z {{ seconds }}s {{ request }}$cmd$ AS load_command, $cmd${{ sample_command }}$cmd$ AS sample_command, *
+FROM read_json($src$
+    server() { pgrep -s "$(cat {{ state_path }}.pid)" | xargs -I{} cat /proc/{}/stat; }
+    machine() { grep -E '^cpu[0-9]' /proc/stat; }
+    now() { date -u +%FT%T.%3NZ; }
+    started=$(now)
+    url={{ url }}
+    {{ before_load }}
+    {{ beside_command }} > /dev/null 2>&1 & beside=$!
+    {{ load }} -z {{ warmup }} {{ request }} > /dev/null
+    load_started=$(now); server_before=$(server); machine_before=$(machine)
+    load=$({{ load }} -z {{ seconds }}s {{ request }})
+    machine_after=$(machine); server_after=$(server)
+    kill $beside 2> /dev/null
+    {{ sample_command }} | jq -Rsc --arg started_at "$started" --arg load_started_at "$load_started" --arg finished_at "$(now)" --arg load_json "${load:-null}" \
+        --arg server_before "$server_before" --arg server_after "$server_after" --arg machine_before "$machine_before" --arg machine_after "$machine_after" \
+        --arg server_output "$(tail -c 500 {{ state_path }}.log)" '$ARGS.named + {answer: .}'
+|$src$, hive_partitioning := false, columns := {started_at: 'TIMESTAMPTZ', load_started_at: 'TIMESTAMPTZ', finished_at: 'TIMESTAMPTZ', load_json: 'VARCHAR', server_before: 'VARCHAR',
+    server_after: 'VARCHAR', machine_before: 'VARCHAR', machine_after: 'VARCHAR', server_output: 'VARCHAR', answer: 'VARCHAR'})
