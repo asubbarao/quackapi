@@ -69,5 +69,5 @@ Each row names the test that proves it. Test names without a folder are in `test
 | RFC 9457 "problem details" errors | Errors use FastAPI's shape |
 | Sending a large JSON list, Parquet or Arrow answer piece by piece | Use CSV or NDJSON [`WITH (stream := true)`](guide/response-formats.md) |
 
-What is planned next, and what was considered and turned down, is decided in the project's roadmap. Older design
+What is planned next, and what was considered and turned down, is decided in the [roadmap](ROADMAP.md). Older design
 notes for some of these are in the [archive](archive/README.md).

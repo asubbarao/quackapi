@@ -171,7 +171,6 @@ DuckDB 1.5.4.
 [#104]: https://github.com/asubbarao/quackapi/pull/104
 [#97]: https://github.com/asubbarao/quackapi/pull/97
 [#92]: https://github.com/asubbarao/quackapi/pull/92
-[#92]: https://github.com/asubbarao/quackapi/pull/92
 [#100]: https://github.com/asubbarao/quackapi/pull/100
 [#99]: https://github.com/asubbarao/quackapi/pull/99
 [#98]: https://github.com/asubbarao/quackapi/pull/98
