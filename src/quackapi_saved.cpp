@@ -69,7 +69,7 @@ void Fields(V &v, SavedFormat &format) {
 template <class V>
 void Fields(V &v, QuackapiAuth &auth) {
 	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, leeway_seconds,
-	       refresh_seconds, scope] = auth;
+	       refresh_seconds, scope, query_param, token_url, users_sql] = auth;
 	v.Field("name", name);
 	v.Field("kind", kind);
 	v.Field("header", header);
@@ -82,6 +82,9 @@ void Fields(V &v, QuackapiAuth &auth) {
 	v.Field("leeway_seconds", leeway_seconds);
 	v.Field("refresh_seconds", refresh_seconds);
 	v.Field("scope", scope);
+	v.Field("query_param", query_param);
+	v.Field("token_url", token_url);
+	v.Field("users_sql", users_sql);
 }
 
 template <class V>
@@ -210,8 +213,8 @@ void Fields(V &v, QuackapiReturnColumn &column) {
 
 template <class V>
 void Fields(V &v, QuackapiRoute &route) {
-	auto &[name, method, pattern, handler_sql, status, require_auth, params, body_schema, body_type, body_blob,
-	       group_name, docs, stream, max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by,
+	auto &[name, method, pattern, handler_sql, status, require_auth, auth_optional, params, body_schema, body_type,
+	       body_blob, group_name, docs, stream, max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by,
 	       response_format, response_envelope, empty_status, empty_body, timeout_sec, schedule, table_api,
 	       mcp_description, returns, cors, forbid_extra] = route;
 	auto &[summary, description, tags, deprecated, hidden, openapi] = docs;
@@ -221,6 +224,7 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("handler_sql", handler_sql);
 	v.Field("status", status);
 	v.Field("require_auth", require_auth);
+	v.Field("auth_optional", auth_optional);
 	v.Field("params", params);
 	v.Field("body_schema", body_schema);
 	v.Field("body_type", body_type);
@@ -252,7 +256,8 @@ void Fields(V &v, QuackapiRoute &route) {
 
 template <class V>
 void Fields(V &v, QuackapiStream &stream) {
-	auto &[name, method, pattern, handler_sql, interval_ms, transport, require_auth, group_name, cors] = stream;
+	auto &[name, method, pattern, handler_sql, interval_ms, transport, require_auth, auth_optional, group_name, cors] =
+	    stream;
 	v.Field("name", name);
 	v.Field("method", method);
 	v.Field("pattern", pattern);
@@ -260,6 +265,7 @@ void Fields(V &v, QuackapiStream &stream) {
 	v.Field("interval_ms", interval_ms);
 	v.Field("transport", transport);
 	v.Field("require_auth", require_auth);
+	v.Field("auth_optional", auth_optional);
 	v.Field("group_name", group_name);
 	v.Field("cors", cors);
 }
@@ -328,7 +334,7 @@ string DisplayName(const QuackapiMaskingBinding &binding) {
 
 //! Saved names of each enum's values, in value order.
 const vector<string> &EnumNames(QuackapiAuthKind) {
-	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256"};
+	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256", "BASIC"};
 	return names;
 }
 const vector<string> &EnumNames(QuackapiParamSource) {
@@ -1048,7 +1054,10 @@ template <class T>
 string Problem(DatabaseInstance &, Connection &, const T &) {
 	return string();
 }
-string Problem(DatabaseInstance &, Connection &, const QuackapiAuth &auth) {
+string Problem(DatabaseInstance &, Connection &con, const QuackapiAuth &auth) {
+	if (auth.kind == QuackapiAuthKind::BASIC) {
+		return HandlerProblem(con, auth.users_sql);
+	}
 	if (!auth.NeedsSecret()) {
 		return string();
 	}

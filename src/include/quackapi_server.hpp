@@ -390,7 +390,7 @@ private:
 	//! Every credential check of the server goes through here.
 	QuackapiAuthResult Authenticate(DatabaseInstance &db, const string &require_auth,
 	                                const quackapi_httplib::Request &req, const case_insensitive_map_t<string> &headers,
-	                                const string &route_cors = string()) const;
+	                                const string &route_cors = string(), bool optional = false) const;
 	bool OpenStream(DatabaseInstance &db, const QuackapiStream &stream, const quackapi_httplib::Request &req,
 	                const string &request_id, QuackapiStreamAccess &access, quackapi_httplib::Response &res) const;
 	void CloseStream(DatabaseInstance &db, QuackapiStreamAccess &access, int status) const;

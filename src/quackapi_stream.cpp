@@ -53,7 +53,7 @@ string ParseStreamOptions(string &rest, QuackapiStream &stream) {
 	});
 }
 
-//! Reads REQUIRE <auth>, CORS '<origins>' and [IN] GROUP <group>, in any order. Returns an error, or "".
+//! Reads REQUIRE <auth> [OPTIONAL], CORS '<origins>' and [IN] GROUP <group>, in any order. Returns an error, or "".
 string ParseStreamAccess(string &rest, QuackapiStream &stream) {
 	while (true) {
 		if (QuackapiConsumeKeyword(rest, "CORS")) {
@@ -77,6 +77,9 @@ string ParseStreamAccess(string &rest, QuackapiStream &stream) {
 			return keyword + " specified more than once";
 		}
 		target = value;
+		if (require) {
+			stream.auth_optional = QuackapiConsumeKeyword(rest, "OPTIONAL");
+		}
 	}
 }
 
@@ -209,7 +212,8 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 	     {"handler", LogicalType::VARCHAR},
 	     {"require_auth", LogicalType::VARCHAR},
 	     {"group_name", LogicalType::VARCHAR},
-	     {"cors", LogicalType::VARCHAR}},
+	     {"cors", LogicalType::VARCHAR},
+	     {"auth_optional", LogicalType::BOOLEAN}},
 	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotStreams(); },
 	    [](const QuackapiStream &stream) -> vector<Value> {
 		    return {Value(stream.name),
@@ -220,7 +224,8 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 		            Value(stream.handler_sql),
 		            Value(stream.require_auth),
 		            Value(stream.group_name),
-		            Value(stream.cors)};
+		            Value(stream.cors),
+		            Value::BOOLEAN(stream.auth_optional)};
 	    }));
 }
 

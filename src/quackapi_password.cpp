@@ -1,4 +1,5 @@
 #include "quackapi_password.hpp"
+#include "quackapi_auth.hpp"
 
 #include <array>
 #include <random>
@@ -144,6 +145,38 @@ void VerifyPasswordFunction(DataChunk &args, ExpressionState &, Vector &result) 
 }
 
 } // namespace
+
+QuackapiPasswordChecker::QuackapiPasswordChecker() {
+	std::random_device device;
+	for (idx_t i = 0; i < 8; i++) {
+		digest_key += StringUtil::Format("%08x", static_cast<uint32_t>(device()));
+	}
+}
+
+bool QuackapiPasswordChecker::Check(const string &password, const string &hash) {
+	static constexpr idx_t MAX_REMEMBERED = 10000;
+	if (hash.empty()) {
+		VerifyPassword(password, StringUtil::Format("%s$%d$unknown$none", ALGORITHM, ITERATIONS));
+		return false;
+	}
+	// A hash never holds a line break, so the two cannot run into each other.
+	const auto digest = QuackapiHmacSha256(digest_key, hash + "\n" + password);
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (accepted.count(digest)) {
+			return true;
+		}
+	}
+	if (!VerifyPassword(password, hash)) {
+		return false;
+	}
+	std::lock_guard<std::mutex> guard(lock);
+	if (accepted.size() >= MAX_REMEMBERED) {
+		accepted.clear();
+	}
+	accepted.insert(digest);
+	return true;
+}
 
 void RegisterQuackapiPasswordFunctions(ExtensionLoader &loader) {
 	ScalarFunction hash("quackapi_hash_password", {LogicalType::VARCHAR}, LogicalType::VARCHAR, HashPasswordFunction);

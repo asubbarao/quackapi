@@ -17,6 +17,7 @@
 #include "duckdb/storage/object_cache.hpp"
 
 #include "quackapi_handler_cache.hpp"
+#include "quackapi_password.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_table_routes.hpp"
 
@@ -35,20 +36,22 @@ enum class QuackapiAuthKind : uint8_t {
 	//! Signed by an identity provider; verified with the public keys at a JWKS address.
 	JWT_RS256 = 2,
 	JWT_ES256 = 3,
+	//! A user name and password in every request, checked against a hash a query returns.
+	BASIC = 4,
 };
 
 inline bool QuackapiAuthIsJwt(QuackapiAuthKind kind) {
-	return kind != QuackapiAuthKind::API_KEY;
+	return kind != QuackapiAuthKind::API_KEY && kind != QuackapiAuthKind::BASIC;
 }
-//! "API_KEY", "JWT_HS256", "JWT_RS256" or "JWT_ES256".
+//! "API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256" or "BASIC".
 const char *QuackapiAuthKindName(QuackapiAuthKind kind);
 
 //! One registered auth scheme. Secret is never exposed via table functions.
 struct QuackapiAuth {
 	string name;
 	QuackapiAuthKind kind = QuackapiAuthKind::API_KEY;
-	//! For API_KEY: header to read (default "X-API-Key"). Authorization: Bearer
-	//! is always accepted as a fallback for API_KEY.
+	//! For API_KEY: header to read (default "X-API-Key"; empty when only query_param or cookie is named).
+	//! Authorization: Bearer is always accepted as a fallback for API_KEY.
 	string header = "X-API-Key";
 	//! For JWT_HS256: HMAC secret. Empty for the other kinds.
 	string secret;
@@ -58,7 +61,7 @@ struct QuackapiAuth {
 	string issuer;
 	string audience;
 	string audience_claim = "aud";
-	//! JWT: cookie to read the token from when there is no Authorization header. Empty = none.
+	//! JWT and API_KEY: cookie to read the credential from when no header carries one. Empty = none.
 	string cookie;
 	//! JWT: clock difference accepted on exp and nbf.
 	int64_t leeway_seconds = 0;
@@ -66,6 +69,13 @@ struct QuackapiAuth {
 	int64_t refresh_seconds = 600;
 	//! JWKS: scopes an AI assistant asks the provider for when it signs its user in. Not checked on tokens.
 	string scope;
+	//! API_KEY: query parameter that may carry the key. Empty = none.
+	string query_param;
+	//! JWT: route that answers a user name and password with a token. Only described, for the Authorize button of
+	//! /docs.
+	string token_url;
+	//! BASIC: SELECT with $username. Its first column is the password hash; the others become claims.
+	string users_sql;
 
 	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every token must be
 	//! refused: anyone can sign with an empty key.
@@ -212,6 +222,8 @@ struct QuackapiRoute {
 	int status = 200;   // success status code
 	//! Empty = public. Non-empty = name of a CREATE AUTH scheme required to call.
 	string require_auth;
+	//! REQUIRE ... OPTIONAL: a request without a credential is served too, with every claim NULL.
+	bool auth_optional = false;
 	//! PARAM specs: optional defaults + FastAPI-style numeric/string constraints.
 	vector<QuackapiParamSpec> params;
 	//! Optional JSON Schema (draft) for the request body. Empty = no schema check.
@@ -325,6 +337,8 @@ struct QuackapiStream {
 	QuackapiStreamTransport transport = QuackapiStreamTransport::SSE;
 	//! Auth scheme checked before the stream opens (REQUIRE, or the group's). Empty = public.
 	string require_auth;
+	//! REQUIRE ... OPTIONAL, as on a route.
+	bool auth_optional = false;
 	//! Group whose prefix and auth this stream took; its middleware runs too.
 	string group_name;
 	//! As for a route.
@@ -336,6 +350,9 @@ struct QuackapiStream {
 //! touches the user's catalog and state dies with the database.
 class QuackapiState : public ObjectCacheEntry {
 public:
+	//! Passwords of BASIC schemes.
+	QuackapiPasswordChecker passwords;
+
 	static constexpr const char *CACHE_KEY = "quackapi_state";
 
 	~QuackapiState() override;

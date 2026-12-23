@@ -315,9 +315,10 @@ string RouteClauses::RateLimit() {
 	return string();
 }
 
-//! REQUIRE <auth>
+//! REQUIRE <auth> [OPTIONAL]
 string RouteClauses::Require() {
 	route.require_auth = QuackapiConsumeToken(rest);
+	route.auth_optional = QuackapiConsumeKeyword(rest, "OPTIONAL");
 	return route.require_auth.empty() ? "Expected AS <select> after REQUIRE <auth>" : string();
 }
 
@@ -835,7 +836,7 @@ string RouteClauses::Parse() {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
-//!     [STATUS <n>] [REQUIRE <auth>] [FORMAT json|ndjson|csv|parquet|arrow|binary]
+//!     [STATUS <n>] [REQUIRE <auth> [OPTIONAL]] [FORMAT json|ndjson|csv|parquet|arrow|binary]
 //!     [ENVELOPE array|object] [EMPTY STATUS <n> [BODY '<json>']]
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
 //!     [GROUP <name> | IN GROUP <name>]

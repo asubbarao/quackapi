@@ -873,7 +873,8 @@ static TableFunction RoutesFunction() {
 	     {"timeout_sec", LogicalType::INTEGER},
 	     {"schedule", LogicalType::VARCHAR},
 	     {"max_request_bytes", LogicalType::BIGINT},
-	     {"mcp_tool", LogicalType::VARCHAR}},
+	     {"mcp_tool", LogicalType::VARCHAR},
+	     {"auth_optional", LogicalType::BOOLEAN}},
 	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotRoutes(); },
 	    [](const QuackapiRoute &route) -> vector<Value> {
 		    return {Value(route.name),
@@ -890,7 +891,8 @@ static TableFunction RoutesFunction() {
 		            Value::INTEGER(route.timeout_sec),
 		            route.schedule.empty() ? Value() : Value(route.schedule),
 		            route.max_request_bytes > 0 ? Value::BIGINT(route.max_request_bytes) : Value(),
-		            route.mcp_description.empty() ? Value() : Value(route.mcp_description)};
+		            route.mcp_description.empty() ? Value() : Value(route.mcp_description),
+		            Value::BOOLEAN(route.auth_optional)};
 	    });
 }
 

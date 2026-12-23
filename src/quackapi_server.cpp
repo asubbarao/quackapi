@@ -3762,7 +3762,7 @@ static unordered_map<string, string> RedactedHeaders(const quackapi_httplib::Req
 	return result;
 }
 
-static bool IsDeniedQueryKey(const string &raw_key) {
+static bool IsDeniedQueryKey(const string &raw_key, const vector<string> &credentials) {
 	auto key = StringUtil::Lower(quackapi_httplib::decode_query_component(raw_key, true));
 	static constexpr const char *DENIED_QUERY_KEY_PARTS[] = {"token", "key",  "secret", "password",
 	                                                         "sig",   "code", "auth"};
@@ -3771,10 +3771,16 @@ static bool IsDeniedQueryKey(const string &raw_key) {
 			return true;
 		}
 	}
+	for (auto &name : credentials) {
+		if (StringUtil::CIEquals(key, name)) {
+			return true;
+		}
+	}
 	return false;
 }
 
-static string RedactRawQuery(const string &target) {
+//! `credentials`: parameters that carry a key, whatever they are called.
+static string RedactRawQuery(const string &target, const vector<string> &credentials = {}) {
 	auto query_start = target.find('?');
 	if (query_start == string::npos) {
 		return string();
@@ -3795,7 +3801,7 @@ static string RedactRawQuery(const string &target) {
 		auto equals = pair.find('=');
 		auto raw_key = pair.substr(0, equals);
 		redacted += raw_key;
-		if (IsDeniedQueryKey(raw_key)) {
+		if (IsDeniedQueryKey(raw_key, credentials)) {
 			redacted += "=[REDACTED]";
 		} else if (equals != string::npos) {
 			redacted += pair.substr(equals);
@@ -3884,6 +3890,14 @@ QuackapiServerLoad QuackapiHttpServer::Load() {
 
 void QuackapiHttpServer::EmitAccessLog(QuackapiRequestRecord entry) {
 	live.CountRequest(entry.route_name, entry.route_path, entry.status, entry.duration_ms);
+	auto db = entry.query.empty() ? nullptr : db_ptr.lock();
+	if (db) {
+		vector<string> credentials;
+		for (auto &auth : QuackapiState::Get(*db).SnapshotAuths()) {
+			credentials.push_back(auth.query_param);
+		}
+		entry.query = RedactRawQuery("?" + entry.query, credentials);
+	}
 	ExportAccessLog(entry);
 	if (request_ring) {
 		request_ring->Push(entry);
@@ -4074,18 +4088,31 @@ void QuackapiState::ClearRouteRateLimit(const string &route) {
 	}
 }
 
+static QuackapiQueryLookup QueryLookup(const quackapi_httplib::Request &req) {
+	return [&req](const string &name) {
+		return string(req.get_param_value(name));
+	};
+}
+
+//! The query parameter that carries the key of the scheme `require_auth` names, or "". It is not input of the route.
+static string CredentialParameter(DatabaseInstance &db, const string &require_auth) {
+	QuackapiAuth auth;
+	return !require_auth.empty() && QuackapiState::Get(db).GetAuth(require_auth, auth) ? auth.query_param : string();
+}
+
 static string RateLimitClientKey(DatabaseInstance &db, const quackapi_httplib::Request &req, const string &by,
                                  const QuackapiRoute &route, const QuackapiAuthResult &verified) {
 	if (by == "token" || by == "key") {
 		// Only verified identities can select their own bucket. An unauthenticated
 		// caller cannot evade an IP quota by inventing arbitrary token strings.
 		QuackapiAuth scheme;
-		if (!route.require_auth.empty() && verified.ok && QuackapiState::Get(db).GetAuth(route.require_auth, scheme)) {
+		if (!route.require_auth.empty() && verified.ok && !verified.anonymous &&
+		    QuackapiState::Get(db).GetAuth(route.require_auth, scheme)) {
 			auto sub = verified.claims.find("sub");
 			if (sub != verified.claims.end() && !sub->second.empty()) {
 				return "sub:" + QuackapiSha256(route.require_auth + ":" + sub->second);
 			}
-			return "tok:" + QuackapiSha256(ExtractAuthString(scheme, CollectHeaders(req)));
+			return "tok:" + QuackapiSha256(ExtractAuthString(scheme, CollectHeaders(req), QueryLookup(req)));
 		}
 		// Fall back to IP when no credential presented.
 	}
@@ -4121,11 +4148,14 @@ bool QuackapiHttpServer::OriginNamed(const quackapi_httplib::Request &req, const
 QuackapiAuthResult QuackapiHttpServer::Authenticate(DatabaseInstance &db, const string &require_auth,
                                                     const quackapi_httplib::Request &req,
                                                     const case_insensitive_map_t<string> &headers,
-                                                    const string &route_cors) const {
-	auto result = CheckAuth(db, require_auth, headers);
+                                                    const string &route_cors, bool optional) const {
+	auto result = CheckAuth(db, require_auth, headers, QueryLookup(req), optional);
 	const bool reads_only = (req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS") &&
 	                        !quackapi_httplib::detail::is_websocket_upgrade(req);
-	if (result.ok && result.from_cookie && !reads_only && !OriginNamed(req, route_cors)) {
+	// A cookie always comes from a browser, which names the page's origin. A password comes from other programs too,
+	// which name none.
+	const bool sent_by_browser = result.from_cookie || (result.from_password && req.has_header("Origin"));
+	if (result.ok && sent_by_browser && !reads_only && !OriginNamed(req, route_cors)) {
 		QuackapiAuthResult refused;
 		refused.status = 403;
 		refused.body = "{\"detail\":\"Origin not allowed for cookie authentication\"}";
@@ -4253,14 +4283,15 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		return reject(403, "{\"detail\":\"Origin not allowed\"}");
 	}
 	auto &access = pending->access;
-	access.auth = Authenticate(*db, pending->stream.require_auth, req, CollectHeaders(req), pending->stream.cors);
+	access.auth = Authenticate(*db, pending->stream.require_auth, req, CollectHeaders(req), pending->stream.cors,
+	                           pending->stream.auth_optional);
 	if (!access.auth.ok) {
 		if (!access.auth.www_authenticate.empty()) {
 			res.set_header("WWW-Authenticate", access.auth.www_authenticate);
 		}
 		return reject(access.auth.status, access.auth.body);
 	}
-	access.authenticated = !pending->stream.require_auth.empty();
+	access.authenticated = !access.auth.anonymous;
 	if (open_streams.fetch_add(1) >= stream_limit) {
 		open_streams.fetch_sub(1);
 		return reject(503, "{\"detail\":\"Too many open WebSocket sessions\"}");
@@ -5208,7 +5239,8 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 		try {
 			auto headers = CollectHeaders(req);
 			auto access = std::make_shared<QuackapiStreamAccess>();
-			access->auth = Authenticate(*db, stream_match.stream.require_auth, req, headers, stream_match.stream.cors);
+			access->auth = Authenticate(*db, stream_match.stream.require_auth, req, headers, stream_match.stream.cors,
+			                            stream_match.stream.auth_optional);
 			if (!access->auth.ok) {
 				if (!access->auth.www_authenticate.empty()) {
 					res.set_header("WWW-Authenticate", access->auth.www_authenticate);
@@ -5217,7 +5249,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 				finish();
 				return true;
 			}
-			access->authenticated = !stream_match.stream.require_auth.empty();
+			access->authenticated = !access->auth.anonymous;
 			if (!OpenStream(*db, stream_match.stream, req, request_id, *access, res)) {
 				finish();
 				return true;
@@ -5491,7 +5523,8 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	// Public routes (require_auth empty) pass through unchanged.
 	// REST auth uses quackapi_verify_auth; core Quack RPC keeps its own hooks.
 	auto headers = CollectHeaders(req);
-	auto auth_result = Authenticate(*db, match.route.require_auth, req, headers, match.route.cors);
+	auto auth_result =
+	    Authenticate(*db, match.route.require_auth, req, headers, match.route.cors, match.route.auth_optional);
 	if (match.route.rate_limit_n > 0 && match.route.rate_limit_per_sec > 0) {
 		string by = match.route.rate_limit_by.empty() ? string("ip") : match.route.rate_limit_by;
 		int retry_after = match.route.rate_limit_per_sec;
@@ -5516,7 +5549,7 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	// ---- ROW ACCESS + MASKING (claims-keyed policies on tables) ----
 	// When the handler references a table with RAP/masking bindings, wrap
 	// table refs as secure subqueries. Unauthenticated requests fail closed.
-	bool authenticated = !match.route.require_auth.empty() && auth_result.ok;
+	bool authenticated = auth_result.ok && !auth_result.anonymous;
 	bool deny_unauth = false;
 	string policy_error;
 	// A table route applies them when it writes its SQL, below.
@@ -5661,7 +5694,13 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 		string table_read_back;
 		route.table_read_back = &table_read_back;
 		if (match.route.table_api) {
-			const vector<std::pair<string, string>> query(req.params.begin(), req.params.end());
+			vector<std::pair<string, string>> query;
+			const auto credential = CredentialParameter(*db, match.route.require_auth);
+			for (auto &parameter : req.params) {
+				if (credential.empty() || parameter.first != credential) {
+					query.emplace_back(parameter.first, parameter.second);
+				}
+			}
 			const auto body_media = ContentTypeMedia(*route.headers);
 			auto plan = QuackapiPlanTableRequest(con, match.route, match.path_params,
 			                                     {query, req.body, body_media.empty() || IsJsonMediaType(body_media),
@@ -6079,8 +6118,9 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 //! WITH (extra := 'forbid'): one issue for each query parameter and body field that nothing reads.
 static void FindExtraInputs(const quackapi_httplib::Request &req, const QuackapiRouteRun &run,
                             const QuackapiRoute &route, const identifier_map_t<idx_t> &named_parameters,
-                            vector<QuackapiValidationIssue> &issues) {
+                            const string &credential_parameter, vector<QuackapiValidationIssue> &issues) {
 	case_insensitive_set_t read;
+	read.insert(credential_parameter);
 	bool whole_body = !route.body_schema.empty();
 	for (auto &entry : named_parameters) {
 		auto &name = entry.first.GetIdentifierName();
@@ -6536,7 +6576,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			(void)from_default;
 		}
 		if (match.route.forbid_extra) {
-			FindExtraInputs(req, route, match.route, named_parameters, validation_issues);
+			FindExtraInputs(req, route, match.route, named_parameters,
+			                CredentialParameter(*db, match.route.require_auth), validation_issues);
 		}
 		if (!validation_issues.empty()) {
 			// Report them in the order the route declares its parameters, then by name.

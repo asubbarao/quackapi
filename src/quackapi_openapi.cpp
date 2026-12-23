@@ -915,7 +915,8 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 
 		string security = "[]";
 		if (!route.require_auth.empty()) {
-			security = "[{" + JsonString(route.require_auth) + ":[]}]";
+			// An empty alternative is OpenAPI's way to say optional.
+			security = "[{" + JsonString(route.require_auth) + ":[]}" + (route.auth_optional ? ",{}]" : "]");
 		}
 
 		string method_lc = StringUtil::Lower(route.method);
@@ -1012,10 +1013,17 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		}
 		auto &a = auths[i];
 		schemes += JsonString(a.name) + ":";
-		if (QuackapiAuthIsJwt(a.kind)) {
+		if (a.kind == QuackapiAuthKind::BASIC) {
+			schemes += "{\"type\":\"http\",\"scheme\":\"basic\"}";
+		} else if (!a.token_url.empty()) {
+			schemes += "{\"type\":\"oauth2\",\"flows\":{\"password\":{\"tokenUrl\":" + JsonString(a.token_url) +
+			           ",\"scopes\":{}}}}";
+		} else if (QuackapiAuthIsJwt(a.kind)) {
 			schemes += "{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"}";
 		} else {
-			schemes += "{\"type\":\"apiKey\",\"in\":\"header\",\"name\":" + JsonString(a.header) + "}";
+			const auto &name = !a.header.empty() ? a.header : !a.query_param.empty() ? a.query_param : a.cookie;
+			const auto place = !a.header.empty() ? "header" : !a.query_param.empty() ? "query" : "cookie";
+			schemes += string("{\"type\":\"apiKey\",\"in\":\"") + place + "\",\"name\":" + JsonString(name) + "}";
 		}
 	}
 	schemes += "}";

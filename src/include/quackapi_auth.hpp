@@ -9,6 +9,8 @@
 
 #include "quackapi_state.hpp"
 
+#include <functional>
+
 namespace duckdb {
 
 class DatabaseInstance;
@@ -53,25 +55,35 @@ struct QuackapiAuthResult {
 	int64_t expires_at = 0;
 	//! The credential came from a cookie, which a browser also sends for other sites' pages.
 	bool from_cookie = false;
+	//! The credential is a password that a browser remembers and also sends for other sites' pages.
+	bool from_password = false;
+	//! Nobody signed in: `ok` because sign-in is optional or not asked for.
+	bool anonymous = false;
 };
+
+//! The first value of a parameter of the request's address, or "".
+using QuackapiQueryLookup = std::function<string(const string &name)>;
 
 //! Policy engine for one CREATE AUTH scheme against a raw credential string
 //! (API key material or JWT). Used by the SQL surface and by REST handlers via
 //! EvaluateAuthQuery-style SQL (mirrors quack_server.cpp::EvaluateAuthQuery).
 QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_name, const string &auth_string);
 
-//! Extract the credential string a scheme expects from HTTP headers
-//! (X-API-Key / custom header / Authorization: Bearer / the scheme's cookie). Empty if missing.
+//! Extract the credential string a scheme expects from a request: X-API-Key / custom header / Authorization: Bearer /
+//! the scheme's query parameter / its cookie; "user:password" for BASIC. Empty if missing.
 string ExtractAuthString(const QuackapiAuth &auth, const case_insensitive_map_t<string> &headers,
-                         bool *from_cookie = nullptr);
+                         const QuackapiQueryLookup &query, bool *from_cookie = nullptr);
 
 //! Check a request's credential against the scheme `require_auth` names. Server code calls
 //! QuackapiHttpServer::Authenticate instead, which adds the Origin check a cookie needs.
 //! Public routes (empty require_auth) return ok=true with empty claims.
 //! Unknown auth name fails closed (ok=false).
 //! Never puts secrets or key hashes into body/claims.
+//! `optional` also lets a request without a credential in, or with a cookie that is no longer good: a browser keeps
+//! sending that one, and a page that needs no sign-in should not fail over it.
 QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
-                             const case_insensitive_map_t<string> &headers);
+                             const case_insensitive_map_t<string> &headers, const QuackapiQueryLookup &query,
+                             bool optional = false);
 
 //===--------------------------------------------------------------------===//
 // CREATE AUTH / DROP AUTH parser extension (mirrors CREATE ROUTE pattern)

@@ -372,6 +372,13 @@ string CallTool(QuackapiMcpServer &server, const McpTool &tool, yyjson_val *argu
 	    !server.reaches_route(call.method, call.path, tool.route.name)) {
 		return ToolResult("These arguments address a different route: " + call.method + " " + call.target, true);
 	}
+	// A key in this endpoint's address signs the tool's request in too.
+	QuackapiAuth auth;
+	if (!tool.route.require_auth.empty() && QuackapiState::Get(server.db).GetAuth(tool.route.require_auth, auth) &&
+	    !auth.query_param.empty() && req.has_param(auth.query_param)) {
+		call.params.erase(auth.query_param);
+		call.params.emplace(auth.query_param, req.get_param_value(auth.query_param));
+	}
 	quackapi_httplib::Response answer;
 	ran_route = true;
 	server.handle_request(call, answer);
@@ -447,7 +454,8 @@ struct McpSignIn {
 				continue;
 			}
 			QuackapiAuth auth;
-			if (route.require_auth.empty() || !state.GetAuth(route.require_auth, auth) || auth.jwks_url.empty()) {
+			if (route.require_auth.empty() || route.auth_optional || !state.GetAuth(route.require_auth, auth) ||
+			    auth.jwks_url.empty()) {
 				always = false;
 				continue;
 			}
@@ -486,7 +494,7 @@ QuackapiAuthResult CheckCredential(DatabaseInstance &db, const string &scheme, c
 	for (auto &header : req.headers) {
 		headers.emplace(header.first, header.second);
 	}
-	return CheckAuth(db, scheme, headers);
+	return CheckAuth(db, scheme, headers, [&req](const string &name) { return string(req.get_param_value(name)); });
 }
 
 bool IsLoopbackHost(const string &host) {
