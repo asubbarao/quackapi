@@ -46,6 +46,7 @@
 #include "duckdb/parser/literal.hpp"
 
 #include "quackapi_auth.hpp"
+#include "quackapi_direct_select.hpp"
 #include "quackapi_graphql.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_policy.hpp"
@@ -5512,6 +5513,13 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 				parameters.statement_args = named_values;
 				result = con.context->Query(signature->statement->Copy(), parameters);
 			};
+			if (signature->direct) {
+				bool applicable = true;
+				result = QuackapiDirectSelect::TryRun(con, *signature->statement, named_values, applicable);
+				if (!applicable) {
+					signature->direct = false;
+				}
+			}
 			if (signature->postgres_call) {
 				result = signature->postgres_call->TryExecute(con, named_values);
 				if (!result && (deadline.Expired() || deadline.Disconnected())) {

@@ -7,6 +7,7 @@
 
 #include "quackapi_postgres_call.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <mutex>
 
@@ -40,6 +41,8 @@ struct QuackapiHandlerSignature {
 	std::chrono::steady_clock::time_point expires = std::chrono::steady_clock::time_point::max();
 	//! Set when the handler is a single postgres_query call, which needs no plan at all.
 	shared_ptr<const QuackapiPostgresCall> postgres_call;
+	//! Whether QuackapiDirectSelect may run the statement. Cleared once binding rules it out.
+	mutable std::atomic<bool> direct {false};
 };
 
 //! Handler signatures by SQL text.

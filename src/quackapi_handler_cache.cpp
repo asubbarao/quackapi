@@ -1,4 +1,5 @@
 #include "quackapi_handler_cache.hpp"
+#include "quackapi_direct_select.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -112,6 +113,7 @@ void QuackapiHandlerCache::Store(Connection &con, const string &sql, const Quack
 		signature->expires = std::chrono::steady_clock::now() + POSTGRES_LIFETIME;
 	}
 	signature->postgres_call = QuackapiPostgresCall::TryCreate(con, *signature->statement);
+	signature->direct = QuackapiDirectSelect::IsCandidate(*signature->statement);
 
 	std::lock_guard<std::mutex> guard(mutex);
 	if (entries.size() >= MAX_ENTRIES && entries.find(sql) == entries.end()) {
