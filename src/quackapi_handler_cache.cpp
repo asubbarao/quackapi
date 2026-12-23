@@ -73,6 +73,24 @@ shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(Connection
 	return entry->second;
 }
 
+shared_ptr<const vector<string>> QuackapiHandlerCache::ParameterNames(const string &sql,
+                                                                      vector<string> (*scan)(const string &)) {
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		auto entry = parameter_names.find(sql);
+		if (entry != parameter_names.end()) {
+			return entry->second;
+		}
+	}
+	auto names = make_shared_ptr<const vector<string>>(scan(sql));
+	std::lock_guard<std::mutex> guard(mutex);
+	if (parameter_names.size() >= MAX_ENTRIES) {
+		parameter_names.clear();
+	}
+	parameter_names[sql] = names;
+	return names;
+}
+
 enum class CatalogTracking : uint8_t { VERSIONED, TIMED, NONE };
 
 //! How a change to the catalogs a handler uses would be noticed.

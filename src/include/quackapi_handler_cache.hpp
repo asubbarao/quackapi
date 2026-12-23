@@ -78,11 +78,16 @@ public:
 	shared_ptr<const Expression> BodyTransform(Connection &con, const string &body_type,
 	                                           const QuackapiCatalogStamp &stamp);
 
+	//! What `scan` makes of `sql`, kept so that a handler's text is read once and not for every request. `scan`
+	//! must depend on the text alone.
+	shared_ptr<const vector<string>> ParameterNames(const string &sql, vector<string> (*scan)(const string &));
+
 private:
 	void Insert(const string &key, shared_ptr<const QuackapiHandlerSignature> signature);
 
 	std::mutex mutex;
 	unordered_map<string, shared_ptr<const QuackapiHandlerSignature>> entries;
+	unordered_map<string, shared_ptr<const vector<string>>> parameter_names;
 	//! A BODY TYPE may name a user-defined type, so these depend on the catalog too.
 	unordered_map<string, std::pair<QuackapiCatalogStamp, shared_ptr<const Expression>>> body_transforms;
 };

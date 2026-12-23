@@ -1261,6 +1261,42 @@ bool IsMultipleOf(const Value &value, const Value &factor) {
 	return std::isfinite(number) && (rest <= tolerance || std::fabs(rest - step) <= tolerance);
 }
 
+//! The kind of number a value is, for comparing two without a cast: 1 fits int64, 2 is a double.
+int PlainNumberKind(const Value &value) {
+	switch (value.type().id()) {
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+		return 1;
+	case LogicalTypeId::DOUBLE:
+		return 2;
+	default:
+		return 0;
+	}
+}
+
+//! left >= right, as DuckDB compares the two. Whole numbers and doubles, the usual case of a limit on a
+//! parameter, are compared as they are; DuckDB's comparison of two Values casts both on every call.
+bool AtLeast(const Value &left, const Value &right) {
+	const auto left_kind = PlainNumberKind(left);
+	const auto right_kind = PlainNumberKind(right);
+	if (left_kind == 1 && right_kind == 1) {
+		return left.GetValue<int64_t>() >= right.GetValue<int64_t>();
+	}
+	if (left_kind != 0 && right_kind != 0) {
+		const auto left_number = left.GetValue<double>();
+		const auto right_number = right.GetValue<double>();
+		if (!Value::IsNan(left_number) && !Value::IsNan(right_number)) {
+			return left_number >= right_number;
+		}
+	}
+	return ValueOperations::GreaterThanEquals(left, right);
+}
+
 bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, const Value &bound, string &msg,
                            string &err_type, bool native_variant = false) {
 	// The binder validates UTF-8 before calling this function. Count code points,
@@ -1334,22 +1370,22 @@ bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, con
 	if (numeric.IsNull()) {
 		return true;
 	}
-	if (spec.has_ge && !ValueOperations::GreaterThanEquals(numeric, spec.ge)) {
+	if (spec.has_ge && !AtLeast(numeric, spec.ge)) {
 		msg = "Input should be greater than or equal to " + spec.ge.ToString();
 		err_type = "greater_than_equal";
 		return false;
 	}
-	if (spec.has_gt && !ValueOperations::GreaterThan(numeric, spec.gt)) {
+	if (spec.has_gt && AtLeast(spec.gt, numeric)) {
 		msg = "Input should be greater than " + spec.gt.ToString();
 		err_type = "greater_than";
 		return false;
 	}
-	if (spec.has_le && !ValueOperations::LessThanEquals(numeric, spec.le)) {
+	if (spec.has_le && !AtLeast(spec.le, numeric)) {
 		msg = "Input should be less than or equal to " + spec.le.ToString();
 		err_type = "less_than_equal";
 		return false;
 	}
-	if (spec.has_lt && !ValueOperations::LessThan(numeric, spec.lt)) {
+	if (spec.has_lt && AtLeast(numeric, spec.lt)) {
 		msg = "Input should be less than " + spec.lt.ToString();
 		err_type = "less_than";
 		return false;
@@ -1740,6 +1776,29 @@ string RewriteTypedBodyParameter(const string &sql, const string &sql_type) {
 		rewritten += sql[i++];
 	}
 	return rewritten;
+}
+
+//! Every $name in `sql`, in order and as often as it stands there, outside literals and comments.
+vector<string> DollarNames(const string &sql) {
+	vector<string> names;
+	auto protected_text = ProtectedSqlText(sql);
+	for (idx_t i = 0; i < sql.size(); i++) {
+		if (protected_text[i] || sql[i] != '$') {
+			continue;
+		}
+		if (i + 1 >= sql.size() || !((sql[i + 1] >= 'A' && sql[i + 1] <= 'Z') ||
+		                             (sql[i + 1] >= 'a' && sql[i + 1] <= 'z') || sql[i + 1] == '_')) {
+			continue;
+		}
+		idx_t j = i + 1;
+		while (j < sql.size() && ((sql[j] >= 'A' && sql[j] <= 'Z') || (sql[j] >= 'a' && sql[j] <= 'z') ||
+		                          (sql[j] >= '0' && sql[j] <= '9') || sql[j] == '_')) {
+			j++;
+		}
+		names.push_back(sql.substr(i + 1, j - (i + 1)));
+		i = j - 1;
+	}
+	return names;
 }
 
 struct RouteMatch {
@@ -6215,26 +6274,10 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 		{
 			// Use DuckDB's lexer so quoted literals/comments cannot create phantom
 			// $body/$field request parameters.
-			const auto scanned_sql = script ? QuackapiScript::Body(handler_sql) : handler_sql;
-			auto protected_text = ProtectedSqlText(scanned_sql);
-			for (idx_t i = 0; i < scanned_sql.size(); i++) {
-				if (protected_text[i] || scanned_sql[i] != '$') {
-					continue;
-				}
-				if (i + 1 >= scanned_sql.size() ||
-				    !((scanned_sql[i + 1] >= 'A' && scanned_sql[i + 1] <= 'Z') ||
-				      (scanned_sql[i + 1] >= 'a' && scanned_sql[i + 1] <= 'z') || scanned_sql[i + 1] == '_')) {
-					continue;
-				}
-				idx_t j = i + 1;
-				while (j < scanned_sql.size() &&
-				       ((scanned_sql[j] >= 'A' && scanned_sql[j] <= 'Z') ||
-				        (scanned_sql[j] >= 'a' && scanned_sql[j] <= 'z') ||
-				        (scanned_sql[j] >= '0' && scanned_sql[j] <= '9') || scanned_sql[j] == '_')) {
-					j++;
-				}
-				string pname = scanned_sql.substr(i + 1, j - (i + 1));
-				i = j - 1;
+			// The names depend on the handler's text alone, so it is read once, not for every request.
+			const auto names = qa_state.HandlerCache().ParameterNames(
+			    script ? QuackapiScript::Body(handler_sql) : handler_sql, DollarNames);
+			for (auto &pname : *names) {
 				if (StringUtil::Lower(pname) == "body") {
 					has_body_named = true;
 					needs_body_fields = true;
@@ -6893,6 +6936,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			}
 
 			BoundParameterData bound;
+			bool bound_from_raw = false;
 			string err_json;
 			bool has_native_variant = false;
 			if (expected.id() == LogicalTypeId::VARIANT && loc_kind == "body") {
@@ -6952,7 +6996,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				bound = BoundParameterData(from_json);
 			} else if (has_native_variant) {
 				bound = BoundParameterData(native_variant);
-			} else if (!BindParamValue(raw, expected, loc_kind, param_name, bound, err_json, true)) {
+			} else if ((bound_from_raw = BindParamValue(raw, expected, loc_kind, param_name, bound, err_json, true)) ==
+			           false) {
 				auto loc = ValidationLocJson(loc_kind, param_name);
 				vector<QuackapiValidationIssue> nested;
 				if (expected.IsNested() && loc_kind == "body") {
@@ -6991,10 +7036,12 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				Value constraint_val;
 				if (expected.id() == LogicalTypeId::VARIANT && has_native_variant) {
 					constraint_val = VariantValue::GetValue(native_variant);
-				} else if (expected.id() != LogicalTypeId::UNKNOWN && expected.id() != LogicalTypeId::VARCHAR) {
+				} else if (!bound_from_raw && expected.id() != LogicalTypeId::UNKNOWN &&
+				           expected.id() != LogicalTypeId::VARCHAR) {
 					string cerr;
 					QuackapiTryCast(Value(raw), expected, constraint_val, &cerr);
 				} else {
+					// BindParamValue has just made this cast, or bound the text as it is.
 					// Bound as text already, and a Value shares its text when copied.
 					constraint_val = bound.GetValue();
 				}
