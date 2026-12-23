@@ -124,7 +124,7 @@ SELECT quackapi_enqueue('default', '{"z":1}', 1);
 | nack (requeue) | `pending` + backoff, or `dead` at max_attempts |
 | nack (no requeue) | `dead` immediately |
 
-**Lifecycle note:** queue *options* live on the database instance (re-run `CREATE QUEUE` after reopen). Job *rows* in `quackapi_jobs` are durable in your `.db` file.
+**Lifecycle note:** queue *options* live on the database instance ([save them](after-a-restart.md) to keep them after a restart). Job *rows* in `quackapi_jobs` are durable in your `.db` file.
 
 Concurrency: DuckDB is single-writer per file. Claims serialize on the write lock — correct for one process. For multi-node workers, use an external broker.
 

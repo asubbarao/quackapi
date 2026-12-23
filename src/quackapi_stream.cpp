@@ -1,3 +1,4 @@
+#include "quackapi_saved.hpp"
 #include "quackapi_stream.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -341,6 +342,7 @@ void ApplyStreamExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 			throw InvalidInputException("Stream \"%s\" does not exist", bind_data.stream.name);
 		}
 	}
+	QuackapiKeepSaved(context);
 	EmitOneShotStatus(output, bind_data.finished, message);
 }
 

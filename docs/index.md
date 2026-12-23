@@ -234,7 +234,7 @@ amd64. wasm, Windows MinGW/rtools, and Windows arm64 are excluded.
 - **`CREATE API FOR TABLE`** — read routes only (list + get by key).
 - **WebSocket** — a stream, not a route: [`CREATE STREAM … WS`](guide/stream.md#websocket).
 - **Response gzip / zstd** — [compression guide](guide/compression.md).
-- Registry (routes, auth, groups, queues, streams) lives on the **database instance**. Re-run DDL after reopen. Queue **jobs** (`quackapi_jobs`) are normal tables and survive restart.
+- Registry (routes, auth, groups, queues, streams) lives on the **database instance**. [Save it in the database file](guide/after-a-restart.md) to keep it after a restart. Queue **jobs** (`quackapi_jobs`) are normal tables and survive restart.
 
 ---
 

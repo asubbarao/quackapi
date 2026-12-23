@@ -16,6 +16,7 @@
 
 #include "quackapi_limits.hpp"
 #include "quackapi_policy.hpp"
+#include "quackapi_saved.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -215,6 +216,7 @@ void ApplyMiddlewareExec(ClientContext &context, TableFunctionInput &data_p, Dat
 	} else {
 		throw InvalidInputException("Middleware \"%s\" does not exist", bind_data.middleware.name);
 	}
+	QuackapiKeepSaved(context);
 	EmitOneShotStatus(output, bind_data.finished, message);
 }
 

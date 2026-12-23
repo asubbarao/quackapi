@@ -14,6 +14,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 
+#include "quackapi_saved.hpp"
 #include "quackapi_state.hpp"
 
 #include <algorithm>
@@ -407,6 +408,7 @@ void ApplyQueueExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 			throw InvalidInputException("Queue \"%s\" does not exist", bind_data.name);
 		}
 	}
+	QuackapiKeepSaved(context);
 	EmitOneShotStatus(output, bind_data.finished, message);
 }
 

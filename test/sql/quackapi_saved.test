@@ -1,0 +1,388 @@
+# name: test/sql/quackapi_saved.test
+# description: Definitions kept in the database file by quackapi_save and brought back by quackapi_restore
+# group: [sql]
+
+require quackapi
+
+require json
+
+load {TEST_DIR}/quackapi_saved.db
+
+statement ok
+CREATE TABLE items(id INTEGER, owner VARCHAR, email VARCHAR);
+
+statement ok
+INSERT INTO items VALUES (1, 'alice', 'a@example.com'), (2, 'bob', 'b@example.com');
+
+# Nothing is written, and nothing is there to restore, until someone asks.
+statement ok
+CREATE ROUTE scratch GET '/scratch' AS SELECT 1 AS n;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE schema_name = '_quackapi';
+----
+0
+
+query III
+FROM quackapi_restore();
+----
+
+statement ok
+DROP ROUTE scratch;
+
+# ---------------------------------------------------------------------------
+# One definition of every kind, with every option that a route has
+# ---------------------------------------------------------------------------
+statement ok
+CREATE AUTH site AS JWT (SECRET 'saved-test-secret');
+
+statement ok
+CREATE AUTH keys AS API_KEY (HEADER 'X-Site-Key');
+
+statement ok
+FROM quackapi_add_api_key('keys', 'raw-key-material', 'svc');
+
+statement ok
+CREATE ROW ACCESS POLICY own_rows AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE items ADD ROW ACCESS POLICY own_rows ON (owner);
+
+statement ok
+CREATE MASKING POLICY hide_email ON VARCHAR USING ('***');
+
+statement ok
+ALTER TABLE items MODIFY COLUMN email SET MASKING POLICY hide_email;
+
+statement ok
+CREATE MIDDLEWARE first_mw BEFORE AS SELECT true AS allow, 'X-First' AS header_name, 'it''s "quoted"' AS header_value;
+
+statement ok
+CREATE MIDDLEWARE second_mw AFTER GROUP v1 AS SELECT true AS allow;
+
+statement ok
+CREATE GROUP v1 WITH (prefix='/api/v1', auth=site, tags='items,v1');
+
+statement ok
+CREATE QUEUE mail WITH (max_attempts=5, visibility_timeout='2m', backoff_base_seconds=7);
+
+statement ok
+CREATE GRAPHQL FOR TABLE items;
+
+statement ok
+CREATE GRAPHQL ROUTE items_graph POST '/graph' FROM items REQUIRE keys LIMIT 7;
+
+statement ok
+CREATE STREAM feed WS '/feed' WITH (interval='250ms') AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE own GET '/items' GROUP v1 AS SELECT id, email FROM items ORDER BY id;
+
+statement ok
+CREATE ROUTE checked GET '/checked' STATUS 202 REQUIRE keys RATE LIMIT 1000 PER 60 BY token
+PARAM qty INTEGER DEFAULT 2 GE 1 LE 9
+PARAM price DOUBLE DEFAULT 1.5 GT 0.25 LT 99999999999999999999
+PARAM label VARCHAR DEFAULT 'it''s é' MIN_LENGTH 2 MAX_LENGTH 20
+PARAM trace HEADER 'X-Trace' DEFAULT NULL
+PARAM sid COOKIE 'session' DEFAULT none
+TIMEOUT 5
+AS SELECT $qty AS qty, $price AS price, $label AS label, $trace AS trace, $sid AS sid;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/checked', headers := MAP {'X-Site-Key': 'raw-key-material'});
+----
+[{"qty":2,"price":1.5,"label":"it's é","trace":null,"sid":"none"}]
+
+query I
+FROM quackapi_save();
+----
+Saved 16 definitions in quackapi_saved. Later CREATE and DROP statements update them. Not saved: the secret of site
+
+# The file has neither the secret nor the raw key. The listing has no key hash either.
+query II
+SELECT count(*) FILTER (contains(definition, 'saved-test-secret') OR contains(definition, 'raw-key-material')),
+       count(*) FILTER (contains(definition, sha256('raw-key-material')))
+FROM _quackapi.definitions;
+----
+0	1
+
+query III
+SELECT * FROM quackapi_saved() WHERE kind IN ('auth', 'api key', 'group', 'stream') ORDER BY kind, name;
+----
+api key	svc	{"auth_name":"keys","subject":"svc"}
+auth	keys	{"name":"keys","header":"X-Site-Key"}
+auth	site	{"name":"site","kind":"JWT_HS256"}
+group	v1	{"name":"v1","prefix":"/api/v1","require_auth":"site","tags":"items,v1"}
+stream	feed	{"name":"feed","method":"WS","pattern":"/feed","handler_sql":"SELECT 1 AS n","interval_ms":250,"transport":"WS"}
+
+statement ok
+CREATE TABLE before_restart AS SELECT position, kind, name, definition FROM _quackapi.definitions;
+
+# ---------------------------------------------------------------------------
+# After a restart nothing runs until the definitions are restored
+# ---------------------------------------------------------------------------
+restart
+
+query I
+SELECT count(*) FROM quackapi_routes();
+----
+0
+
+query I
+SELECT count(*) FROM quackapi_saved();
+----
+16
+
+# Saving now would throw away what is in the file.
+statement ok
+CREATE ROUTE early GET '/early' AS SELECT 1 AS n;
+
+statement error
+FROM quackapi_save();
+----
+this file already has saved definitions that this session has not restored
+
+statement error
+FROM quackapi_restore();
+----
+This session already has definitions of its own
+
+statement ok
+DROP ROUTE early;
+
+query III
+SELECT kind, name, problem FROM quackapi_restore() WHERE problem IS NOT NULL;
+----
+auth	site	its secret is not saved, so every token is refused until CREATE OR REPLACE AUTH sets it again
+
+# Every definition came back exactly as it was saved: write them again and compare.
+statement ok
+FROM quackapi_forget();
+
+statement ok
+FROM quackapi_save();
+
+query I
+SELECT count(*) FROM (
+  (SELECT position, kind, name, definition FROM _quackapi.definitions EXCEPT ALL FROM before_restart)
+  UNION ALL
+  (FROM before_restart EXCEPT ALL SELECT position, kind, name, definition FROM _quackapi.definitions));
+----
+0
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/checked', headers := MAP {'X-Site-Key': 'raw-key-material'});
+----
+[{"qty":2,"price":1.5,"label":"it's é","trace":null,"sid":"none"}]
+
+query I
+SELECT status FROM quackapi_request('GET', '/checked?qty=10', headers := MAP {'X-Site-Key': 'raw-key-material'});
+----
+422
+
+query I
+SELECT status FROM quackapi_request('GET', '/checked', headers := MAP {'X-Site-Key': 'wrong'});
+----
+401
+
+# A scheme without its secret refuses everything, also a token signed with an empty key.
+query I
+SELECT status FROM quackapi_request('GET', '/api/v1/items', headers := MAP {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMH0.nBzaqL2h3hXkXigRkpNPBgn10VZTlOZ507832H-eekE'});
+----
+401
+
+query I
+SELECT status FROM quackapi_request('GET', '/api/v1/items', headers := MAP {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMH0.RXvq88l35RaSCKwsyW9BxurHjVy0g_9EMzTyBre3ziQ'});
+----
+401
+
+statement ok
+CREATE OR REPLACE AUTH site AS JWT (SECRET 'saved-test-secret');
+
+# The row policy, the mask and the group came back with the route.
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/api/v1/items', headers := MAP {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMH0.nBzaqL2h3hXkXigRkpNPBgn10VZTlOZ507832H-eekE'});
+----
+[{"id":1,"email":"***"}]
+
+query I
+SELECT count(*) FROM _quackapi.definitions WHERE contains(definition, 'saved-test-secret');
+----
+0
+
+# ---------------------------------------------------------------------------
+# Changes after a save or a restore reach the file
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE added GET '/added' AS SELECT 'one' AS v;
+
+statement ok
+CREATE OR REPLACE ROUTE added GET '/added' AS SELECT 'two' AS v;
+
+statement ok
+DROP ROUTE checked;
+
+statement ok
+FROM quackapi_add_api_key('keys', 'second-key', 'svc2');
+
+statement ok
+CREATE API FOR TABLE before_restart KEY 'position';
+
+statement ok
+DROP GRAPHQL ROUTE items_graph;
+
+statement ok
+DROP TABLE before_restart;
+
+restart
+
+# The second restore only reports. A saved route whose table is gone comes back and says so.
+statement ok
+FROM quackapi_restore();
+
+query II
+SELECT name, contains(problem, 'before_restart') FROM quackapi_restore() WHERE kind = 'route' ORDER BY name;
+----
+added	NULL
+before_restart_get	true
+before_restart_list	true
+own	NULL
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/added');
+----
+[{"v":"two"}]
+
+query I
+SELECT status >= 400 FROM quackapi_request('GET', '/before_restart');
+----
+true
+
+# It works again as soon as the table is back.
+statement ok
+CREATE TABLE before_restart AS SELECT 1 AS position;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/before_restart');
+----
+[{"position":1}]
+
+query I
+SELECT name FROM quackapi_saved() WHERE kind = 'api key' ORDER BY name;
+----
+svc
+svc2
+
+query I
+SELECT count(*) FROM quackapi_saved() WHERE kind = 'graphql route';
+----
+0
+
+query III
+SELECT name, max_attempts, visibility_timeout_sec FROM quackapi_queues();
+----
+mail	5	120
+
+# ---------------------------------------------------------------------------
+# Secrets are written only when asked for
+# ---------------------------------------------------------------------------
+statement ok
+CREATE OR REPLACE AUTH site AS JWT (SECRET 'saved-test-secret');
+
+query I
+SELECT contains(status, 'Not saved') FROM quackapi_save(include_secrets := true);
+----
+false
+
+query I
+SELECT count(*) FROM _quackapi.definitions WHERE contains(definition, 'saved-test-secret');
+----
+1
+
+query I
+SELECT count(*) FROM quackapi_saved() WHERE contains(definition, 'saved-test-secret');
+----
+0
+
+restart
+
+query I
+SELECT count(problem) FROM quackapi_restore() WHERE kind = 'auth';
+----
+0
+
+query I
+SELECT status FROM quackapi_request('GET', '/api/v1/items', headers := MAP {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMH0.nBzaqL2h3hXkXigRkpNPBgn10VZTlOZ507832H-eekE'});
+----
+200
+
+# The choice came back with the definitions, so the next change does not drop the secret.
+statement ok
+DROP ROUTE added;
+
+query I
+SELECT count(*) FROM _quackapi.definitions WHERE contains(definition, 'saved-test-secret');
+----
+1
+
+statement ok
+FROM quackapi_save(include_secrets := false);
+
+query I
+SELECT count(*) FROM _quackapi.definitions WHERE contains(definition, 'saved-test-secret');
+----
+0
+
+# ---------------------------------------------------------------------------
+# A read-only database: restoring works, and changes stay in memory
+# ---------------------------------------------------------------------------
+load {TEST_DIR}/quackapi_saved.db readonly
+
+statement ok
+FROM quackapi_restore();
+
+query I
+SELECT count(*) FROM quackapi_routes() WHERE name = 'own';
+----
+1
+
+statement ok
+CREATE ROUTE temporary GET '/temporary' AS SELECT 1 AS n;
+
+query I
+SELECT count(*) FROM quackapi_saved() WHERE name = 'temporary';
+----
+0
+
+statement error
+FROM quackapi_save();
+----
+is open read-only
+
+statement error
+FROM quackapi_forget();
+----
+is open read-only
+
+# ---------------------------------------------------------------------------
+# Forgetting
+# ---------------------------------------------------------------------------
+load {TEST_DIR}/quackapi_saved_forget.db
+
+statement ok
+FROM quackapi_save();
+
+query I
+FROM quackapi_forget();
+----
+Removed the saved definitions from quackapi_saved_forget. Those in use now last until it closes
+
+query I
+FROM quackapi_forget();
+----
+Nothing was saved in quackapi_saved_forget
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE schema_name = '_quackapi';
+----
+0

@@ -21,6 +21,7 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/list.hpp"
 
+#include "quackapi_saved.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
@@ -685,6 +686,7 @@ void ApplyPolicyExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 		throw InvalidInputException("Unknown policy action \"%s\"", bind_data.action);
 	}
 
+	QuackapiKeepSaved(context);
 	EmitOneShotStatus(output, bind_data.finished, message);
 }
 

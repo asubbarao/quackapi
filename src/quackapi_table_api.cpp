@@ -6,6 +6,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 
+#include "quackapi_saved.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_table_api.hpp"
 #include "quackapi_util.hpp"
@@ -268,6 +269,7 @@ void ApplyApiExec(ClientContext &context, TableFunctionInput &data_p, DataChunk 
 
 	state.AddRoutes({list_route, get_route}, bind_data.or_replace);
 
+	QuackapiKeepSaved(context);
 	EmitOneShotStatus(output, bind_data.finished,
 	                  StringUtil::Format("API for %s: GET %s, GET %s/:%s", bind_data.table, base, base, bind_data.key));
 }

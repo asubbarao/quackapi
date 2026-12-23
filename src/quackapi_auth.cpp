@@ -19,6 +19,7 @@
 
 #include <chrono>
 #include <cstring>
+#include "quackapi_saved.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -486,6 +487,9 @@ QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const string &scheme_n
 	}
 
 	if (auth.kind == QuackapiAuthKind::JWT_HS256) {
+		if (auth.NeedsSecret()) {
+			return FailClosedUnconfiguredScheme();
+		}
 		if (auth_string.empty()) {
 			return Fail401("Not authenticated", "Bearer");
 		}
@@ -804,6 +808,7 @@ void ApplyAuthExec(ClientContext &context, TableFunctionInput &data_p, DataChunk
 			throw InvalidInputException("Auth \"%s\" does not exist", bind_data.name);
 		}
 	}
+	QuackapiKeepSaved(context);
 	EmitOneShotStatus(output, bind_data.finished, message);
 }
 
@@ -912,6 +917,7 @@ void AddApiKeyExec(ClientContext &context, TableFunctionInput &data_p, DataChunk
 		return;
 	}
 	auto subject = QuackapiState::Get(*context.db).AddApiKey(bind_data.auth_name, bind_data.raw_key, bind_data.subject);
+	QuackapiKeepSaved(context);
 	output.SetValue(0, 0, Value(subject));
 	output.SetChildCardinality(1);
 	bind_data.finished = true;

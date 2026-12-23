@@ -38,6 +38,7 @@
 #include "quackapi_http_fetch.hpp"
 #include "quackapi_queue.hpp"
 #include "quackapi_policy.hpp"
+#include "quackapi_saved.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_stream.hpp"
@@ -138,6 +139,8 @@ struct ServeBindData : public TableFunctionData {
 	//! When true, hold the query open after listen_url until stop / SIGINT / SIGTERM.
 	//! Default false — serve still returns immediately (backward compatible).
 	bool block = false;
+	//! Register the definitions saved in the database file before listening.
+	bool restore = false;
 	//! First Exec emitted listen_url; second Exec blocks when block=true.
 	bool started = false;
 	bool finished = false;
@@ -370,6 +373,13 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	if (block_entry != input.named_parameters.end()) {
 		bind_data->block = block_entry->second.GetValue<bool>();
 	}
+	auto restore_entry = input.named_parameters.find("restore");
+	if (restore_entry != input.named_parameters.end()) {
+		if (restore_entry->second.IsNull()) {
+			throw InvalidInputException("restore must not be NULL");
+		}
+		bind_data->restore = restore_entry->second.GetValue<bool>();
+	}
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("listen_url");
 	return std::move(bind_data);
@@ -387,6 +397,17 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		}
 		bind_data.finished = true;
 		return;
+	}
+	if (bind_data.restore) {
+		for (auto &restored : QuackapiRestoreSaved(*context.db)) {
+			if (!restored.problem.empty()) {
+				fprintf(stderr, "quackapi: restored %s \"%s\", but %s\n", restored.kind.c_str(), restored.name.c_str(),
+				        restored.problem.c_str());
+			}
+		}
+	} else if (QuackapiHasUnusedSaved(*context.db)) {
+		fprintf(stderr, "quackapi: this database file has saved definitions that are not in use. List them with "
+		                "FROM quackapi_saved(), and serve them with quackapi_serve(restore := true)\n");
 	}
 	// Batteries-included serve options (all ON / server-optimal by default).
 	QuackapiServeOptions opts = bind_data.limits;
@@ -1280,6 +1301,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "http_client", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "pg_dsn", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "block", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "restore", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "reuse_port", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "cancel_on_disconnect", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "handler_cache", LogicalType::BOOLEAN);
@@ -1348,6 +1370,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	telemetry_flush_set.AddFunction(WithoutPositionalArguments(telemetry_flush1));
 	loader.RegisterFunction(telemetry_flush_set);
 	loader.RegisterFunction(GetQuackapiGroupsFunction());
+	// Definitions kept in the database file: quackapi_save / _restore / _saved / _forget.
+	RegisterQuackapiSavedFunctions(loader);
 
 	// Auth inspection + API key management (secrets/hashes never exposed).
 	loader.RegisterFunction(GetQuackapiAuthsFunction());

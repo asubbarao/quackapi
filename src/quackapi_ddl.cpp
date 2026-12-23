@@ -11,6 +11,7 @@
 #include "duckdb/parser/parser_extension.hpp"
 
 #include "quackapi_ddl.hpp"
+#include "quackapi_saved.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
@@ -1367,6 +1368,7 @@ void ApplyRouteExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 			throw InvalidInputException("Route \"%s\" does not exist", bind_data.route.name);
 		}
 	}
+	QuackapiKeepSaved(context);
 	EmitOneShotStatus(output, bind_data.finished, message);
 }
 
@@ -1730,6 +1732,7 @@ void ApplyGroupExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 			throw InvalidInputException("Group \"%s\" does not exist", bind_data.group.name);
 		}
 	}
+	QuackapiKeepSaved(context);
 	EmitOneShotStatus(output, bind_data.finished, message);
 }
 

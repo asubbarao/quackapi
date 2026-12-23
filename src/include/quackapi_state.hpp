@@ -37,6 +37,12 @@ struct QuackapiAuth {
 	string header = "X-API-Key";
 	//! For JWT_HS256: HMAC secret. Empty for API_KEY.
 	string secret;
+
+	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every token must be
+	//! refused: anyone can sign with an empty key.
+	bool NeedsSecret() const {
+		return kind == QuackapiAuthKind::JWT_HS256 && secret.empty();
+	}
 };
 
 //! One stored API key (raw key is never retained — only SHA-256 hash).
@@ -302,6 +308,8 @@ public:
 	//! Store a hashed API key for an API_KEY auth. Throws if auth missing / wrong kind.
 	//! Returns the subject on success.
 	string AddApiKey(const string &auth_name, const string &raw_key, const string &subject);
+	//! The same for a key that is already hashed.
+	void AddApiKeyEntry(QuackapiApiKeyEntry entry);
 	//! Snapshot of stored keys for an auth (hashes only — never raw keys).
 	vector<QuackapiApiKeyEntry> SnapshotApiKeys(const string &auth_name);
 

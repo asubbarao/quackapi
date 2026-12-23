@@ -15,6 +15,7 @@
 
 #include "quackapi_limits.hpp"
 #include "quackapi_policy.hpp"
+#include "quackapi_saved.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
@@ -831,6 +832,7 @@ void ApplyGraphqlExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 
 	if (bind_data.action == "CLEAR") {
 		state.ClearGraphqlTables();
+		QuackapiKeepSaved(context);
 		EmitOneShotStatus(output, bind_data.finished, "GraphQL allowlist cleared (catalog closed)");
 		return;
 	}
@@ -868,12 +870,14 @@ void ApplyGraphqlExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 			msg += " REQUIRE " + route.require_auth;
 		}
 		msg += " LIMIT " + std::to_string(route.limit);
+		QuackapiKeepSaved(context);
 		EmitOneShotStatus(output, bind_data.finished, msg);
 		return;
 	}
 
 	if (bind_data.action == "DROP_ROUTE") {
 		if (state.DropGraphqlRoute(bind_data.route_name)) {
+			QuackapiKeepSaved(context);
 			EmitOneShotStatus(output, bind_data.finished, "Dropped GraphQL route " + bind_data.route_name);
 		} else {
 			throw InvalidInputException("GraphQL route \"%s\" does not exist", bind_data.route_name);
@@ -912,6 +916,7 @@ void ApplyGraphqlExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 			msg += bind_data.tables[i];
 		}
 		msg += " (allowlist mode on POST /graphql)";
+		QuackapiKeepSaved(context);
 		EmitOneShotStatus(output, bind_data.finished, msg);
 		return;
 	}
@@ -948,6 +953,7 @@ void ApplyGraphqlExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 				msg += missing[i];
 			}
 		}
+		QuackapiKeepSaved(context);
 		EmitOneShotStatus(output, bind_data.finished, msg);
 		return;
 	}

@@ -27,8 +27,8 @@ quackapi_queues() → TABLE(name, depth, in_flight, dead, max_attempts, visibili
 
 - **Jobs** live in `quackapi_jobs` (normal DuckDB table + `quackapi_job_seq`).
   Survives process restart in the user's `.db` file.
-- **Queue options** live on the `DatabaseInstance` (same lifecycle as routes —
-  re-run `CREATE QUEUE` after reopen).
+- **Queue options** live on the `DatabaseInstance` (same lifecycle as routes:
+  `quackapi_save()` keeps them, see [after a restart](guide/after-a-restart.md)).
 - Payload is stored as JSON **text** (`VARCHAR`) so `LOAD json` is not required
   at runtime. Cast to `JSON` when the json extension is loaded.
 

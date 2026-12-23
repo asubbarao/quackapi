@@ -1,0 +1,94 @@
+"""Definitions saved in a database file come back over HTTP after a restart, and only when asked for.
+
+Usage: python test/python/test_saved_definitions.py DUCKDB_BINARY QUACKAPI_EXTENSION
+"""
+
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def status(port, path):
+    # No proxy: the server is on this machine.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}{path}", timeout=5) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode()
+
+
+@contextmanager
+def server(binary, extension, database, options):
+    port = free_port()
+    sql = f"""
+LOAD '{extension}';
+FROM quackapi_serve({port}, access_log := false, http_client := 'httplib', block := true {options});
+"""
+    with tempfile.TemporaryFile("w+") as errors:
+        process = subprocess.Popen(
+            [binary, "-unsigned", "-bail", str(database), "-c", sql], stdout=subprocess.DEVNULL, stderr=errors
+        )
+        try:
+            deadline = time.monotonic() + 20
+            while True:
+                try:
+                    status(port, "/health")
+                    break
+                except OSError:
+                    assert process.poll() is None, "the server ended early"
+                    assert time.monotonic() < deadline, "the server did not start"
+                    time.sleep(0.05)
+            errors.seek(0)
+            yield port, errors.read()
+        finally:
+            process.terminate()
+            process.wait(timeout=20)
+
+
+def main():
+    binary, extension = (str(Path(argument).resolve()) for argument in sys.argv[1:3])
+    with tempfile.TemporaryDirectory() as directory:
+        database = Path(directory) / "app.db"
+        script = f"""
+LOAD '{extension}';
+CREATE TABLE items AS SELECT 1 AS id;
+CREATE AUTH site AS JWT (SECRET 'only-in-memory');
+CREATE ROUTE items GET '/items' AS SELECT id FROM items;
+CREATE ROUTE private GET '/private' REQUIRE site AS SELECT 1 AS n;
+CREATE ROUTE broken GET '/broken' AS SELECT * FROM items;
+FROM quackapi_save();
+"""
+        subprocess.run([binary, "-unsigned", "-bail", str(database), "-c", script], check=True, timeout=60)
+
+        files = [path for path in Path(directory).iterdir() if path.is_file()]
+        assert files and all(b"only-in-memory" not in path.read_bytes() for path in files)
+
+        # Someone who only serves the file does not serve its saved routes, and is told about them.
+        with server(binary, extension, database, "") as (port, errors):
+            assert status(port, "/items")[0] == 404
+            assert "restore := true" in errors, errors
+
+        # Twice: the first restore must leave the saved definitions as they were.
+        for _ in range(2):
+            with server(binary, extension, database, ", restore := true") as (port, errors):
+                assert status(port, "/items") == (200, '[{"id":1}]')
+                assert status(port, "/private")[0] == 401
+                assert 'restored auth "site", but its secret is not saved' in errors, errors
+    print("saved definitions: ok")
+
+
+if __name__ == "__main__":
+    main()

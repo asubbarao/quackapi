@@ -33,6 +33,7 @@ include_directories(src/include)
 set(EXTENSION_SOURCES
     src/quackapi_extension.cpp
     src/quackapi_registry.cpp
+    src/quackapi_saved.cpp
     src/quackapi_server.cpp
     src/quackapi_validation.cpp
     src/quackapi_batteries.cpp

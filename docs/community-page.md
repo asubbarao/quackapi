@@ -356,7 +356,7 @@ result alone does not update the hosted package.
 1. **Single-writer OLTP** — DuckDB file locking; suitable for small concurrent
    reviewer sets, not high-write multi-tenant SaaS.
 2. **Instance-scoped registry** — routes/auth/groups/streams/queue *options*
-   die with the process; re-run DDL on boot. Job **rows** in `quackapi_jobs`
+   die with the process unless you save them with `quackapi_save()`. Job **rows** in `quackapi_jobs`
    persist.
 3. **Serve memory limit** — `quackapi_serve` leaves DuckDB's `memory_limit`
    alone; cap it with `memory_limit := '512MB'` or `SET quackapi_memory_limit`.
