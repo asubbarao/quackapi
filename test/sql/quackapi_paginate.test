@@ -1,0 +1,277 @@
+# name: test/sql/quackapi_paginate.test
+# description: PAGINATE BY answers one page at a time, by key, and names the next in a Link header
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE items AS SELECT i AS id, 'item ' || i AS name, i % 3 AS grp FROM range(1, 8) t(i);
+
+statement ok
+CREATE ROUTE items GET '/items' PAGINATE BY id LIMIT 3 MAX 5 AS SELECT id, name FROM items;
+
+# The first page, and the next one through its link.
+statement ok
+CREATE MACRO page(path) AS TABLE
+  SELECT status, decode(body) AS body, headers['Link'] AS link FROM quackapi_request('GET', path);
+
+query III
+SELECT * FROM page('/items?limit=2');
+----
+200	[{"id":1,"name":"item 1"},{"id":2,"name":"item 2"}]	<?limit=2&after=MToy>; rel="next"
+
+query III
+SELECT * FROM page('/items?limit=2&after=MToy');
+----
+200	[{"id":3,"name":"item 3"},{"id":4,"name":"item 4"}]	<?limit=2&after=MTo0>; rel="next"
+
+# The last page has no link, also when it is exactly full.
+query III
+SELECT * FROM page('/items?after=MTo0');
+----
+200	[{"id":5,"name":"item 5"},{"id":6,"name":"item 6"},{"id":7,"name":"item 7"}]	NULL
+
+query III
+SELECT * FROM page('/items?after=MTo3');
+----
+200	[]	NULL
+
+# A row that is added or removed before the cursor moves nothing.
+statement ok
+DELETE FROM items WHERE id = 2;
+
+query III
+SELECT * FROM page('/items?limit=2&after=MToy');
+----
+200	[{"id":3,"name":"item 3"},{"id":4,"name":"item 4"}]	<?limit=2&after=MTo0>; rel="next"
+
+# LIMIT is the default, MAX the most.
+query I
+SELECT len(from_json(body, '["JSON"]')) FROM page('/items');
+----
+3
+
+query I
+SELECT status FROM page('/items?limit=6');
+----
+422
+
+query I
+SELECT status FROM page('/items?limit=0');
+----
+422
+
+# Only the server makes cursors.
+query II
+SELECT status, body FROM page('/items?after=nonsense!');
+----
+422	{"detail":[{"loc":["query","after"],"msg":"Input should be a cursor from a Link header","type":"value_error"}]}
+
+# "1:x" is not an integer.
+query I
+SELECT status FROM page('/items?after=MTp4');
+----
+422
+
+# Two values for one key.
+query I
+SELECT status FROM page('/items?after=MToxMTox');
+----
+422
+
+# An empty cursor is the first page, and the hidden parameter is not the client's to set.
+query I
+SELECT body FROM page('/items?limit=1&after=&page_key_1=5');
+----
+[{"id":1,"name":"item 1"}]
+
+query I
+SELECT body FROM page('/items?limit=1&after=MTox&page_key_1=5');
+----
+[{"id":3,"name":"item 3"}]
+
+# The link repeats the other parameters, whatever they hold.
+statement ok
+CREATE ROUTE found GET '/found' PAGINATE BY id LIMIT 1 AS SELECT id FROM items WHERE name LIKE $q || '%';
+
+query I
+SELECT link FROM page('/found?q=item%20&x=<a>"&after=');
+----
+<?q=item%20&x=%3Ca%3E%22&after=MTox>; rel="next"
+
+# Several keys, both directions, NULLs last, and values that need care in a cursor.
+statement ok
+CREATE TABLE t(a VARCHAR, b DOUBLE, id INTEGER);
+
+statement ok
+INSERT INTO t VALUES ('x', 1.5, 1), ('x', 1.5, 2), ('x', 0.1, 3), ('7:é', NULL, 4), (NULL, 2, 5), (NULL, NULL, 6),
+  ('', -3, 7), (NULL, NULL, 8), ('x', 'nan', 9), ('x', 'infinity', 10);
+
+statement ok
+CREATE ROUTE many GET '/many' PAGINATE BY a DESC, b, "id" DESC LIMIT 1 AS SELECT * FROM t;
+
+statement ok
+SET VARIABLE next = '/many';
+
+statement ok
+CREATE TABLE walk(n INTEGER, id VARCHAR, link VARCHAR);
+
+loop i 0 10
+
+statement ok
+INSERT INTO walk SELECT {i}, regexp_extract(body, '"id":(\d+)', 1), link FROM page(getvariable('next'));
+
+statement ok
+SET VARIABLE next = (SELECT '/many' || regexp_extract(link, '<(.*)>', 1) FROM walk ORDER BY n DESC LIMIT 1);
+
+endloop
+
+query II
+SELECT string_agg(id, ' ' ORDER BY n), count(link) FROM walk;
+----
+3 2 1 10 9 4 7 5 8 6	9
+
+query I
+SELECT string_agg(id, ' ' ORDER BY a DESC NULLS LAST, b NULLS LAST, id DESC) FROM t;
+----
+3 2 1 10 9 4 7 5 8 6
+
+# Every type that can be a key survives the trip through a cursor.
+statement ok
+CREATE TABLE types AS
+  SELECT i AS id, TIMESTAMP '2026-01-01 00:00:00.123456' + i * INTERVAL 1 MICROSECOND AS ts,
+         ('2026-01-01 00:00:00.12345' || i || '+02')::TIMESTAMPTZ AS tz,
+         DATE '2026-01-01' + i::INTEGER AS d, (i / 3)::DECIMAL(18, 6) AS dec, (i / 3)::FLOAT AS f,
+         ('00000000-0000-0000-0000-00000000000' || i)::UUID AS u, i::HUGEINT * 10::HUGEINT ** 30 AS h,
+         make_timestamp_ns(1700000000000000001 + i) AS ns, i::UTINYINT AS small, TIME '10:00:00.5' + i * INTERVAL 1 SECOND AS tm
+  FROM range(5) t(i);
+
+foreach key ts tz d dec f u h ns small tm
+
+statement ok
+CREATE OR REPLACE ROUTE typed GET '/typed' PAGINATE BY {key} LIMIT 2 AS SELECT * FROM types;
+
+statement ok
+SET VARIABLE next = (SELECT '/typed' || regexp_extract(link, '<(.*)>', 1) FROM page('/typed'));
+
+query II
+SELECT regexp_extract_all(body, '"id":(\d+)', 1), link IS NOT NULL FROM page(getvariable('next'));
+----
+[2, 3]	true
+
+endloop
+
+# Rows with equal keys would be lost between two pages, so that is an error and not a short answer.
+statement ok
+CREATE ROUTE same GET '/same' PAGINATE BY grp LIMIT 1 AS SELECT grp FROM items;
+
+query I
+SELECT status FROM page('/same');
+----
+500
+
+# Formats that are written row by row.
+statement ok
+CREATE ROUTE lines GET '/lines' FORMAT csv PAGINATE BY id LIMIT 2 AS SELECT id FROM items;
+
+query II
+SELECT body = E'id\n1\n3\n', link FROM page('/lines');
+----
+true	<?after=MToz>; rel="next"
+
+query I
+SELECT content_type FROM quackapi_request('GET', '/items',
+  headers := MAP {'Accept': 'application/vnd.apache.parquet'});
+----
+application/json
+
+# The description of the API.
+query III
+SELECT list_transform(p, lambda x: x->>'name'), p[1]->'schema'->>'maximum', p[2]->>'required'
+FROM (SELECT (decode(body)::JSON->'$.paths."/items".get.parameters')::JSON[] AS p
+      FROM quackapi_request('GET', '/openapi.json'));
+----
+[limit, after]	5	false
+
+# What cannot work is refused.
+statement error
+CREATE ROUTE bad GET '/bad' PAGINATE BY nosuch AS SELECT id FROM items;
+----
+the handler returns no such column
+
+statement error
+CREATE ROUTE bad GET '/bad' PAGINATE BY id AS SELECT id FROM items LIMIT $limit;
+----
+adds the parameter "limit" itself
+
+statement error
+CREATE ROUTE bad GET '/bad' PAGINATE BY id PARAM after INTEGER AS SELECT id FROM items;
+----
+cannot declare them
+
+statement error
+CREATE ROUTE bad POST '/bad' PAGINATE BY id AS SELECT id FROM items;
+----
+PAGINATE is for GET routes
+
+statement error
+CREATE ROUTE bad GET '/bad' FORMAT parquet PAGINATE BY id AS SELECT id FROM items;
+----
+PAGINATE needs FORMAT json, ndjson or csv
+
+statement error
+CREATE ROUTE bad GET '/bad' PAGINATE BY id WITH (stream := true) AS SELECT id FROM items;
+----
+PAGINATE cannot be used with stream := true
+
+statement error
+CREATE ROUTE bad GET '/bad' PAGINATE BY l AS SELECT [1] AS l;
+----
+cannot be a key
+
+statement error
+CREATE ROUTE bad GET '/bad' PAGINATE BY id LIMIT 10 MAX 5 AS SELECT id FROM items;
+----
+at least LIMIT
+
+statement error
+CREATE ROUTE bad GET '/bad' PAGINATE BY id, ID AS SELECT id FROM items;
+----
+twice
+
+statement error
+CREATE ROUTE bad GET '/bad' PAGINATE id AS SELECT id FROM items;
+----
+Expected PAGINATE BY
+
+# Row policies apply before the page is cut, and the link carries on for the same person.
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('keys', 'alice-key', 'alice');
+
+statement ok
+CREATE TABLE notes AS SELECT i AS id, CASE i % 2 WHEN 0 THEN 'alice' ELSE 'bob' END AS owner FROM range(8) t(i);
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE notes ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+CREATE ROUTE notes GET '/notes' REQUIRE keys PAGINATE BY id LIMIT 2 AS SELECT * FROM notes;
+
+query II
+SELECT decode(body), headers['Link']
+FROM quackapi_request('GET', '/notes?after=MTow', headers := MAP {'X-API-Key': 'alice-key'});
+----
+[{"id":2,"owner":"alice"},{"id":4,"owner":"alice"}]	<?after=MTo0>; rel="next"
+
+query I
+SELECT status FROM page('/notes');
+----
+401

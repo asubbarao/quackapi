@@ -1,0 +1,261 @@
+# name: test/sql/quackapi_static.test
+# description: CREATE STATIC serves a folder under a path, and nothing outside it
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE STATIC site '/site/' FROM 'test/fixtures/static_site';
+
+query IIIIIIII
+SELECT name, prefix, suffix(directory, '/test/fixtures/static_site'), require_auth, group_name, fallback, download, max_age_sec
+FROM quackapi_statics();
+----
+site	/site	true	NULL	NULL	false	false	0
+
+statement ok
+CREATE MACRO ask(path, h := MAP {}) AS TABLE
+  SELECT status, content_type, rtrim(decode(body), chr(10)) AS body, headers FROM quackapi_request('GET', path, headers := h);
+
+query III
+SELECT status, content_type, body FROM ask('/site/digits.txt');
+----
+200	text/plain; charset=utf-8	0123456789
+
+query III
+SELECT status, content_type, body FROM ask('/site/');
+----
+200	text/html; charset=utf-8	<h1>home</h1>
+
+query II
+SELECT status, body FROM ask('/site/docs/');
+----
+200	<h1>docs</h1>
+
+# Links in a page only work with the slash after its folder.
+query II
+SELECT status, headers['Location'] FROM ask('/site/docs?x=1');
+----
+307	/site/docs/?x=1
+
+query I
+SELECT headers['Location'] FROM ask('/site');
+----
+/site/
+
+query II
+SELECT status, body FROM ask('/site/sub/a%20b.txt');
+----
+200	x
+
+query II
+SELECT status, content_type FROM ask('/site/app.js');
+----
+200	text/javascript; charset=utf-8
+
+query I
+SELECT status FROM ask('/site/.well-known/app.json');
+----
+200
+
+# Nothing outside the folder, no hidden file, no listing, and no word on why.
+foreach path /site/../static_precedence/fallback.txt /site/%2e%2e/static_precedence/fallback.txt /site/..%2fstatic_precedence/fallback.txt /site/sub/../../static_precedence/fallback.txt /site/..%5cstatic_precedence%5cfallback.txt /site//etc/passwd /site/%2fetc%2fpasswd /site/.env /site/.hidden /site/%2eenv /site/sub/ /site/sub/. /site/digits.txt/ /site/digits.txt%00.js /site/nope.txt /siteindex.html /site2
+
+query II
+SELECT status, body FROM ask('{path}');
+----
+404	{"detail":"Not Found"}
+
+endloop
+
+# Only reading.
+query I
+SELECT status FROM quackapi_request('POST', '/site/digits.txt');
+----
+405
+
+query I
+SELECT status FROM quackapi_request('HEAD', '/site/digits.txt');
+----
+200
+
+# A copy that is still current is not sent again.
+statement ok
+SET VARIABLE etag = (SELECT headers['ETag'] FROM ask('/site/digits.txt'));
+
+query IIII
+SELECT status, octet_length(body), headers['Cache-Control'], headers['X-Content-Type-Options']
+FROM quackapi_request('GET', '/site/digits.txt', headers := MAP {'If-None-Match': getvariable('etag')});
+----
+304	0	no-cache	nosniff
+
+query I
+SELECT status FROM ask('/site/digits.txt', h := MAP {'If-Modified-Since': 'Thu, 01 Jan 1970 00:00:00 GMT'});
+----
+200
+
+# Routes come first.
+statement ok
+CREATE ROUTE digits GET '/site/digits.txt' AS SELECT 'route' AS text;
+
+query I
+SELECT body FROM ask('/site/digits.txt');
+----
+route
+
+statement ok
+DROP ROUTE digits;
+
+# Of two folders the longer prefix wins, whichever was made first.
+statement ok
+CREATE STATIC docs '/site/docs' FROM 'test/fixtures/static_pages' WITH (max_age = '1h', download = true);
+
+query III
+SELECT body, headers['Cache-Control'], headers['Content-Disposition'] FROM ask('/site/docs/404.html');
+----
+<h1>lost</h1>	no-cache	attachment; filename="404.html"; filename*=UTF-8''404.html
+
+statement ok
+DROP STATIC docs;
+
+statement ok
+CREATE OR REPLACE STATIC site '/site' FROM 'test/fixtures/static_site' WITH (max_age = '1h', download = true);
+
+query II
+SELECT headers['Cache-Control'], headers['Content-Disposition'] FROM ask('/site/sub/a%20b.txt');
+----
+public, max-age=3600	attachment; filename="a b.txt"; filename*=UTF-8''a%20b.txt
+
+# A page for a path that only the application knows: 404.html if there is one, else index.html. Only for a browser
+# that opens a page.
+statement ok
+CREATE OR REPLACE STATIC site '/site' FROM 'test/fixtures/static_site' WITH (fallback = true);
+
+query II
+SELECT status, body FROM ask('/site/users/7', h := MAP {'Accept': 'text/html,*/*'});
+----
+200	<h1>home</h1>
+
+query I
+SELECT status FROM ask('/site/missing.js', h := MAP {'Accept': '*/*'});
+----
+404
+
+query I
+SELECT status FROM ask('/site/../x', h := MAP {'Accept': 'text/html'});
+----
+404
+
+statement ok
+CREATE STATIC pages '/pages' FROM 'test/fixtures/static_pages' WITH (fallback = true);
+
+query II
+SELECT status, body FROM ask('/pages/users/7', h := MAP {'Accept': 'text/html'});
+----
+404	<h1>lost</h1>
+
+# Sign-in and middleware, directly and through a group.
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('keys', 'alice-key', 'alice');
+
+statement ok
+CREATE STATIC private '/private' FROM 'test/fixtures/static_site' REQUIRE keys WITH (max_age = 60);
+
+query II
+SELECT status, body FROM ask('/private/digits.txt');
+----
+401	{"detail":"Not authenticated"}
+
+query I
+SELECT status FROM ask('/private/nope.txt');
+----
+401
+
+query II
+SELECT status, headers['Cache-Control'] FROM ask('/private/digits.txt', h := MAP {'X-API-Key': 'alice-key'});
+----
+200	private, max-age=60
+
+statement ok
+CREATE GROUP team PREFIX '/team' REQUIRE keys;
+
+statement ok
+CREATE STATIC files '/files' FROM 'test/fixtures/static_site' GROUP team;
+
+query I
+SELECT status FROM ask('/team/files/digits.txt');
+----
+401
+
+query I
+SELECT status FROM ask('/team/files/digits.txt', h := MAP {'X-API-Key': 'alice-key'});
+----
+200
+
+statement ok
+CREATE MIDDLEWARE closed BEFORE GROUP team AS SELECT quackapi_error(403, 'Closed on Sunday');
+
+query II
+SELECT status, body FROM ask('/team/files/digits.txt', h := MAP {'X-API-Key': 'alice-key'});
+----
+403	{"detail":"Closed on Sunday"}
+
+query I
+SELECT status FROM ask('/private/digits.txt', h := MAP {'X-API-Key': 'alice-key'});
+----
+200
+
+# Statements that cannot work.
+statement error
+CREATE STATIC site '/other' FROM 'test/fixtures/static_site';
+----
+already exists
+
+statement error
+CREATE STATIC again '/site' FROM 'test/fixtures/static_site';
+----
+already serves /site
+
+statement error
+CREATE STATIC bad '/bad' FROM 'test/fixtures/nosuch';
+----
+is not a directory
+
+statement error
+CREATE STATIC bad 'bad' FROM 'test/fixtures/static_site';
+----
+must start with '/'
+
+statement error
+CREATE STATIC bad '/bad/:id' FROM 'test/fixtures/static_site';
+----
+is a plain path
+
+statement error
+CREATE STATIC bad '/bad' FROM 'test/fixtures/static_site' WITH (nope = 1);
+----
+Unknown STATIC option
+
+statement ok
+DROP STATIC site;
+
+statement error
+DROP STATIC site;
+----
+does not exist
+
+query I
+SELECT status FROM ask('/site/digits.txt');
+----
+404
+
+# What the session's SQL may not read cannot be served either.
+statement ok
+SET enable_external_access = false;
+
+statement error
+CREATE STATIC late '/late' FROM 'test/fixtures/static_site';
+----

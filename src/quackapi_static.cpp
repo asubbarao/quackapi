@@ -166,8 +166,9 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 	auto below = folder.prefix == "/" ? req.path : req.path.substr(folder.prefix.size());
 	const bool plain = RelativePath(below, relative);
 	bool found = plain && ResolveInside(folder.directory, relative, path);
+	const bool slash = !below.empty() && below.back() == '/';
 	if (found && quackapi_httplib::detail::FileStat(path).is_dir()) {
-		if (below.empty() || below.back() != '/') {
+		if (!slash) {
 			// Relative links in the directory's index.html only work with the slash.
 			string location;
 			for (auto &segment : StringUtil::Split(folder.prefix + relative, '/')) {
@@ -181,6 +182,9 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 			return true;
 		}
 		found = ResolveInside(folder.directory, relative + "/index.html", path);
+	} else if (slash) {
+		// file.txt/ names no file.
+		found = false;
 	}
 	if (!found || !IsFile(path)) {
 		if (!plain || !FindFallback(folder, req, path, status)) {

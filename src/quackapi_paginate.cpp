@@ -10,7 +10,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/connection.hpp"
-#include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/planner/planner.hpp"
 
 #include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
@@ -28,6 +28,17 @@ constexpr int64_t DEFAULT_PAGE_ROWS = 100;
 constexpr int64_t DEFAULT_MAX_PAGE_ROWS = 1000;
 //! Far more than anyone pages by, and few enough that the generated condition stays small.
 constexpr idx_t MAX_PAGE_KEYS = 8;
+
+//! [ASC|DESC], which a comma may follow without a space.
+void ConsumeDirection(string &rest, bool &descending) {
+	auto end = rest.find_first_of(" ,");
+	auto word = StringUtil::Upper(rest.substr(0, end));
+	if (word != "ASC" && word != "DESC") {
+		return;
+	}
+	descending = word == "DESC";
+	rest = QuackapiTrim(rest.substr(word.size()));
+}
 
 bool ConsumeRowCount(string &rest, int64_t &count) {
 	auto token = QuackapiConsumeToken(rest);
@@ -62,6 +73,36 @@ bool CanBePageKey(const LogicalType &type) {
 	}
 }
 
+//! The handler's columns. Every parameter gets a NULL, because a query with one whose type is unknown has no columns
+//! yet.
+void DescribeHandler(Connection &con, const QuackapiRoute &route, vector<Identifier> &names,
+                     vector<LogicalType> &types) {
+	identifier_map_t<BoundParameterData> values;
+	QuackapiReplaceParameters(route.handler_sql, [&](const string &name) -> string {
+		values[Identifier(name)] = BoundParameterData(Value());
+		return "$" + name;
+	});
+	con.context->RunFunctionInTransaction([&]() {
+		for (auto &param : route.params) {
+			if (!param.type_name.empty() && values.find(Identifier(param.name)) != values.end()) {
+				auto type = TransformStringToLogicalType(param.type_name, *con.context);
+				values[Identifier(param.name)] = BoundParameterData(Value(type));
+			}
+		}
+		try {
+			auto statements = con.ExtractStatements(route.handler_sql);
+			Planner planner(*con.context);
+			planner.parameter_data = values;
+			planner.CreatePlan(std::move(statements[0]));
+			names = planner.names;
+			types = planner.types;
+		} catch (std::exception &ex) {
+			throw InvalidInputException("Invalid handler SQL for route \"%s\": %s", route.name,
+			                            ErrorData(ex).RawMessage());
+		}
+	});
+}
+
 } // namespace
 
 string QuackapiPageKeyParameter(idx_t index) {
@@ -84,10 +125,7 @@ string QuackapiParsePaginate(string &rest, QuackapiRoute &route) {
 		if (!QuackapiConsumeIdentifier(rest, key.column)) {
 			return "PAGINATE BY expects a column of the route's answer";
 		}
-		key.descending = QuackapiConsumeKeyword(rest, "DESC");
-		if (!key.descending) {
-			QuackapiConsumeKeyword(rest, "ASC");
-		}
+		ConsumeDirection(rest, key.descending);
 		for (auto &other : route.page_keys) {
 			if (StringUtil::CIEquals(other.column, key.column)) {
 				return "PAGINATE BY names \"" + key.column + "\" twice";
@@ -181,12 +219,9 @@ void QuackapiPaginateHandler(Connection &con, QuackapiRoute &route) {
 	if (statements.size() != 1 || statements[0]->type != StatementType::SELECT_STATEMENT) {
 		throw InvalidInputException("PAGINATE needs a handler that is one SELECT");
 	}
-	auto prepared = con.Prepare(route.handler_sql);
-	if (prepared->HasError()) {
-		throw InvalidInputException("Invalid handler SQL for route \"%s\": %s", route.name, prepared->GetError());
-	}
-	auto &names = prepared->GetNames();
-	auto &types = prepared->GetTypes();
+	vector<Identifier> names;
+	vector<LogicalType> types;
+	DescribeHandler(con, route, names, types);
 
 	string condition;
 	string same_so_far;
@@ -195,7 +230,7 @@ void QuackapiPaginateHandler(Connection &con, QuackapiRoute &route) {
 		auto &key = route.page_keys[i];
 		optional_idx found;
 		for (idx_t col = 0; col < names.size(); col++) {
-			if (StringUtil::CIEquals(string(names[col]), key.column)) {
+			if (StringUtil::CIEquals(names[col].GetIdentifierName(), key.column)) {
 				if (found.IsValid()) {
 					throw InvalidInputException("PAGINATE BY \"%s\": the answer has two columns of that name",
 					                            key.column);

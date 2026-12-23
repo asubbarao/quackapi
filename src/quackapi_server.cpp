@@ -4963,11 +4963,13 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 		}
 	}
 
+	// A folder at the root covers every path, also those that were never meant for it.
+	const bool folder_path = run.static_folder && run.static_folder->prefix != "/";
 	// OPTIONS: FastAPI without CORSMiddleware returns 405 for unregistered
 	// OPTIONS on an otherwise-valid path. With CORS configured we answer
 	// preflight with 204 + Allow (+ Access-Control-* via finish()).
 	if (req.method == "OPTIONS") {
-		if (run.static_folder && methods_for_path.empty()) {
+		if (folder_path && methods_for_path.empty()) {
 			methods_for_path.push_back("GET");
 		}
 		if (!methods_for_path.empty() || path_matched_other_method) {
@@ -5059,6 +5061,9 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 			// Never runs. It lets the checks before a handler treat the folder as a route.
 			match.route.handler_sql = "SELECT 1";
 			return false;
+		}
+		if (folder_path && methods_for_path.empty()) {
+			methods_for_path.push_back("GET");
 		}
 		if (path_matched_other_method || !methods_for_path.empty()) {
 			// Ensure HEAD is advertised when GET is registered.
@@ -6938,6 +6943,7 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 	res.set_header("X-Request-ID", request_id);
 	shared_ptr<StreamCompressor> compressor;
 	const string content_type = source->ContentType();
+	// How long the answer will be is not known while there is more of it.
 	// Events are small and have to arrive at once, and some proxies hold back compressed ones.
 	if (compression != QuackapiCompressionMode::OFF && (more || first.size() >= compression_min_bytes) &&
 	    content_type != "text/event-stream" && !res.has_header("Content-Encoding")) {
