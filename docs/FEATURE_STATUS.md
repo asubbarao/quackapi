@@ -39,6 +39,10 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Rate limits | [DDL reference](reference/ddl.md) | `quackapi_rate_limit.test` |
 | Server-sent events and WebSockets | [Streams](guide/stream.md) | `quackapi_stream.test`, `test/cpp/quackapi_websocket_test.cpp` |
 | Job queue with retries | [Queues](guide/queue.md) | `quackapi_queue.test` |
+| Long requests as background jobs: 202, then status and result | [Background jobs](guide/background-jobs.md) | `test/python/test_background_jobs.py`, `quackapi_async_routes.test` |
+| Idempotency keys | [Repeating a request](guide/idempotency.md) | `test/python/test_background_jobs.py`, `quackapi_async_routes.test` |
+| Checking signed webhooks from Stripe, GitHub, Slack and Standard Webhooks | [Webhooks](guide/webhooks.md#receiving) | `test/python/test_webhooks.py`, `quackapi_webhooks.test` |
+| Signed outgoing webhooks, retried, refused to internal addresses. Sending over https is not covered by a test | [Webhooks](guide/webhooks.md#sending) | `test/python/test_webhooks.py`, `quackapi_webhooks.test` |
 | Routes that also run on a schedule | [Schedules](guide/scheduled-routes.md) | `quackapi_schedule_cronjob.test` |
 | Endpoints that run the SQL they are sent | [SQL over HTTP](guide/sql-over-http.md) | `quackapi_exec_route.test`, `quackapi_selfdispatch.test` |
 | What a server is doing now, cancelling a request, numbers per route | [Running a server](guide/running-a-server.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |

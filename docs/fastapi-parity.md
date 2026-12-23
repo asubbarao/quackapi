@@ -133,7 +133,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `@app.middleware("http")` | [`CREATE MIDDLEWARE`](MIDDLEWARE.md) |
 | `CORSMiddleware` | `cors_origins := '…'` in `quackapi_serve` |
 | `GZipMiddleware` | built in, see [compression](guide/compression.md) |
-| `BackgroundTasks`, Celery | [`CREATE QUEUE`](guide/queue.md) |
+| `BackgroundTasks`, Celery | [`ASYNC` on a route](guide/background-jobs.md), [`CREATE QUEUE`](guide/queue.md) |
 | Strawberry types, resolvers and data loaders | [`CREATE GRAPHQL FOR TABLE`](guide/graphql.md), and `CREATE GRAPHQL FOR ROUTE` for a query of your own |
 | Server-sent events, `WebSocket` | [`CREATE STREAM … GET` and `CREATE STREAM … WS`](guide/stream.md) |
 | `StaticFiles` | [`CREATE STATIC assets '/assets' FROM './static'`](guide/static-files.md) |

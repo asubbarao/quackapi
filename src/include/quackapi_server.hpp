@@ -45,8 +45,13 @@ class QuackapiQueryDeadline;
 struct QuackapiReplayedRequest;
 class Value;
 struct QuackapiAuthResult;
+struct QuackapiAsyncJob;
+struct QuackapiAsyncOutcome;
+struct QuackapiRoute;
 struct QuackapiStream;
 struct QuackapiStreamAccess;
+class QuackapiJobLease;
+class QuackapiJobRunner;
 bool QuackapiInRequest();
 void QuackapiLogSqlSubmission(Connection &con, const string &sql, timestamp_t started_at, double duration,
                               const string &origin, bool success, const string &error);
@@ -150,6 +155,8 @@ struct QuackapiServeOptions {
 	int32_t worker_threads = 0;
 	//! Open SSE streams, WebSockets and streamed answers, each on its own thread besides the workers.
 	int32_t max_streams = 1000;
+	//! Jobs of ASYNC routes that run at the same time. 0: this server runs no background work and sends no webhooks.
+	int32_t job_workers = 2;
 	//! Keep-alive max requests per connection. Default 10000.
 	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	//! Keep-alive idle timeout seconds. Default 10.
@@ -399,11 +406,19 @@ private:
 	//! The stages of HandleRequest, in order. The request state they share is defined in quackapi_server.cpp.
 	bool ServeBuiltInRoute(struct QuackapiRequestRun &run);
 	bool ServeGraphql(struct QuackapiRequestRun &run);
+	bool MatchJob(struct QuackapiRequestRun &run);
 	bool MatchRoute(struct QuackapiRequestRun &run);
 	bool ServeStream(struct QuackapiRequestRun &run);
 	void ServeRoute(struct QuackapiRequestRun &run);
 	//! The stages of ServeRoute. Each calls the next; true means the request was answered and finished.
 	bool StartRoute(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	//! In place of the later stages: GET /jobs/<id>, a route with IDEMPOTENT, and a route with ASYNC.
+	bool ServeJob(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	bool ServeIdempotentRoute(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	bool SubmitJob(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	//! One attempt at the handler of an ASYNC route, on a background worker.
+	QuackapiAsyncOutcome RunAsyncJob(const shared_ptr<DatabaseInstance> &db, const QuackapiRoute &definition,
+	                                 const QuackapiAsyncJob &job, QuackapiJobLease &lease);
 	bool CollectRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool PrepareRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool BindRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
@@ -466,6 +481,8 @@ private:
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;
 	unique_ptr<QuackapiTelemetrySink> trace_sink;
 	unique_ptr<QuackapiUsageSaver> usage_saver;
+	//! Last, so that its threads end before what they use.
+	unique_ptr<QuackapiJobRunner> job_runner;
 };
 
 struct QuackapiRoute;

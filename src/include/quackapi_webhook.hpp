@@ -1,0 +1,58 @@
+//===----------------------------------------------------------------------===//
+// quackapi_webhook.hpp
+//
+// Webhooks in both directions.
+//   In:  CREATE AUTH <name> AS HMAC (...) checks the signature that the sender put on the request body.
+//   Out: CREATE WEBHOOK <name> (...) and quackapi_send_webhook(): a message is a job of a queue, signed the way
+//        Standard Webhooks (https://www.standardwebhooks.com) describes, and sent again until it is accepted.
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/string.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parser_extension.hpp"
+
+#include "quackapi_auth.hpp"
+#include "quackapi_state.hpp"
+
+namespace duckdb {
+
+class Connection;
+class QuackapiJobLease;
+
+//===--------------------------------------------------------------------===//
+// Incoming
+//===--------------------------------------------------------------------===//
+
+//! The options of CREATE AUTH ... AS HMAC, from '(' on. Returns an error message, or an empty string.
+string QuackapiParseHmacAuth(string &rest, QuackapiAuth &auth);
+//! "standard", "stripe", "github" or "slack".
+const char *QuackapiSignatureStyleName(QuackapiSignatureStyle style);
+//! Checks the signature of `body`. The claims of a valid one are sub (the scheme's name), and webhook_id and
+//! webhook_timestamp where the style signs them.
+QuackapiAuthResult QuackapiVerifySignature(const QuackapiAuth &auth, const case_insensitive_map_t<string> &headers,
+                                           const string &body);
+
+//===--------------------------------------------------------------------===//
+// Outgoing
+//===--------------------------------------------------------------------===//
+
+//! Which jobs of a queue are messages: SQL over quackapi_jobs. A worker leaves other jobs of the queue alone.
+static constexpr const char *QUACKAPI_IS_WEBHOOK_MESSAGE = "starts_with(payload, '{\"webhook\":')";
+
+struct QuackapiWebhookOutcome {
+	bool delivered = false;
+	bool retry = true;
+	string error;
+};
+
+ParserExtension WebhookDdlParserExtension();
+//! quackapi_send_webhook, quackapi_webhook_secret and quackapi_webhooks.
+void RegisterQuackapiWebhookFunctions(ExtensionLoader &loader);
+//! One attempt at sending the message of a claimed job.
+QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobLease &lease);
+//! Deletes the messages of these webhooks' queues that ended a week ago.
+void QuackapiPurgeWebhookMessages(Connection &con, const vector<QuackapiWebhook> &webhooks);
+
+} // namespace duckdb

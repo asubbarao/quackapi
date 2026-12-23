@@ -162,7 +162,7 @@ DROP ROUTE early;
 query III
 SELECT kind, name, problem FROM quackapi_restore() WHERE problem IS NOT NULL;
 ----
-auth	site	its secret is not saved, so every token is refused until CREATE OR REPLACE AUTH sets it again
+auth	site	its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again
 
 # Every definition came back exactly as it was saved: write them again and compare.
 statement ok

@@ -1,0 +1,176 @@
+//===----------------------------------------------------------------------===//
+// quackapi_jobs.hpp
+//
+// Work that a request leaves behind: the handlers of ASYNC routes, and webhook messages to send. Both are jobs of
+// ordinary queues (quackapi_queue.hpp), and a running server has the threads that claim them.
+//
+// Delivery is at least once. A job that was running when the process died, or whose lease ran out, runs again.
+//===----------------------------------------------------------------------===//
+#pragma once
+
+#include "duckdb/common/shared_ptr.hpp"
+#include "duckdb/common/string.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/vector.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "quackapi_auth.hpp"
+#include "quackapi_queue.hpp"
+#include "quackapi_state.hpp"
+
+namespace duckdb {
+
+class Connection;
+class DatabaseInstance;
+
+//===--------------------------------------------------------------------===//
+// Shared by ASYNC and IDEMPOTENT, which both keep an answer and give it back later
+//===--------------------------------------------------------------------===//
+
+//! An HTTP answer as it is kept in a table.
+struct QuackapiKeptAnswer {
+	int status = 0;
+	vector<std::pair<string, string>> headers;
+	string body;
+
+	//! STRUCT(name VARCHAR, value VARCHAR)[]
+	Value HeadersValue() const;
+	void ReadHeaders(const Value &value);
+};
+
+//! Who sent an authenticated request: the same for every credential of one subject, different for any other caller.
+//! Empty for a public route. Never contains the credential itself.
+string QuackapiCallerId(DatabaseInstance &db, const string &scheme, const QuackapiAuthResult &auth_result,
+                        const case_insensitive_map_t<string> &headers);
+//! SHA-256 in hex over the parts and their lengths, so that no two lists give the same text.
+string QuackapiHashParts(const vector<string> &parts);
+//! `bytes` unpredictable bytes from the operating system, in hex.
+string QuackapiSecureRandomHex(idx_t bytes);
+string QuackapiHex(const string &raw);
+
+//===--------------------------------------------------------------------===//
+// ASYNC routes
+//===--------------------------------------------------------------------===//
+
+//! A stored request of an ASYNC route.
+struct QuackapiAsyncJob {
+	//! "job_" and 32 random hex digits. On a public route, knowing it is what lets a client read the job.
+	string id;
+	string route;
+	string auth_scheme;
+	//! QuackapiCallerId() of the client that made it.
+	string caller;
+	bool authenticated = false;
+	//! The caller's own database, for a scheme with TENANT_CLAIM.
+	string tenant;
+	unordered_map<string, string> claims;
+	//! The handler's parameters, checked and cast when the request arrived.
+	vector<std::pair<string, Value>> arguments;
+	string accept;
+	int64_t keep_sec = 86400;
+};
+
+//! What GET /jobs/<id> tells.
+struct QuackapiAsyncJobStatus {
+	string id;
+	string route;
+	string auth_scheme;
+	string caller;
+	//! queued, running, done or failed.
+	string state;
+	int64_t attempts = 0;
+	string last_error;
+	Value created_at;
+	Value finished_at;
+	//! status 0 until there is one.
+	QuackapiKeptAnswer answer;
+};
+
+//! Creates the table and the route's queue. For CREATE ROUTE ... ASYNC.
+void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route);
+//! Stores the job in the transaction of `con`, and sets its id.
+void QuackapiSubmitAsyncJob(Connection &con, const QuackapiQueue &queue, QuackapiAsyncJob &job);
+//! `path` as /jobs/<id> or /jobs/<id>/result. Looks only at its form.
+bool QuackapiParseJobPath(const string &path, string &id, bool &result_only);
+bool QuackapiFindAsyncJob(Connection &con, const string &id, QuackapiAsyncJobStatus &job);
+//! The JSON body of GET /jobs/<id>. The answer is included when it is JSON and at most `max_answer_bytes` long.
+string QuackapiAsyncJobJson(const QuackapiAsyncJobStatus &job, idx_t max_answer_bytes);
+
+//===--------------------------------------------------------------------===//
+// The workers
+//===--------------------------------------------------------------------===//
+
+//! A claimed job while a worker has it. The keeper thread renews its lease.
+class QuackapiJobLease {
+public:
+	explicit QuackapiJobLease(QuackapiDelivery delivery);
+
+	const QuackapiDelivery delivery;
+
+	//! What stops the work early, called when the lease is lost or the server stops; at once if that has happened.
+	//! Pass nullptr before anything the function uses goes away.
+	void OnStop(std::function<void()> stop);
+	void Stop(bool lease_lost);
+	bool Lost() const;
+	//! Stopped, for either reason.
+	bool Stopped() const;
+
+private:
+	friend class QuackapiJobRunner;
+	mutable std::mutex mutex;
+	std::function<void()> stop;
+	bool stopped = false;
+	bool lost = false;
+	std::chrono::steady_clock::time_point next_renewal;
+};
+
+//! How one attempt at an ASYNC handler ended.
+struct QuackapiAsyncOutcome {
+	QuackapiKeptAnswer answer;
+	bool failed = false;
+	//! Trying again may help.
+	bool retry = false;
+	string error;
+};
+
+//! The background threads of one server.
+class QuackapiJobRunner {
+public:
+	using run_handler_t =
+	    std::function<QuackapiAsyncOutcome(const shared_ptr<DatabaseInstance> &db, const QuackapiRoute &route,
+	                                       const QuackapiAsyncJob &job, QuackapiJobLease &lease)>;
+
+	QuackapiJobRunner(DatabaseInstance &db, idx_t async_threads, run_handler_t run_handler);
+	~QuackapiJobRunner();
+	//! Interrupts running jobs, which go back to their queue, and does not wait.
+	void RequestStop();
+	//! The same, and joins the threads.
+	void Stop();
+
+private:
+	void Work(const std::function<bool(const shared_ptr<DatabaseInstance> &)> &run_one);
+	void KeepLeases();
+	bool RunAsyncJob(const shared_ptr<DatabaseInstance> &db);
+	bool SendWebhook(const shared_ptr<DatabaseInstance> &db);
+	std::shared_ptr<QuackapiJobLease> Hold(QuackapiDelivery delivery);
+	void Release(const std::shared_ptr<QuackapiJobLease> &lease);
+
+	const weak_ptr<DatabaseInstance> db_ptr;
+	const run_handler_t run_handler;
+	const std::shared_ptr<QuackapiJobSignal> signal;
+	std::atomic<bool> stopping {false};
+	std::mutex leases_mutex;
+	std::condition_variable leases_changed;
+	std::vector<std::shared_ptr<QuackapiJobLease>> leases;
+	std::vector<std::thread> threads;
+};
+
+} // namespace duckdb

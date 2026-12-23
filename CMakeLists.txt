@@ -80,6 +80,9 @@ set(EXTENSION_SOURCES
     src/quackapi_recording.cpp
     src/quackapi_replay.cpp
     src/quackapi_route_call.cpp
+    src/quackapi_jobs.cpp
+    src/quackapi_idempotency.cpp
+    src/quackapi_webhook.cpp
     src/quackapi_policy.cpp
     src/quackapi_problem.cpp
     src/quackapi_postgres_call.cpp

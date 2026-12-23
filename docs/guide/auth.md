@@ -6,6 +6,8 @@ Protect a route with three steps:
 2. **Issue credentials** — [API keys](api-keys.md) via `quackapi_create_api_key`, or mint a JWT with your secret  
 3. **`REQUIRE <scheme>`** on the route (or inherit from a [GROUP](groups.md))
 
+To check the signature on webhooks from Stripe, GitHub, Slack and others, see [webhooks](webhooks.md#receiving).
+
 All examples run against `build/release/duckdb -unsigned` with `LOAD quackapi;`.
 
 ---

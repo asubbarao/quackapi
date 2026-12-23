@@ -14,6 +14,8 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_idempotency.hpp"
+#include "quackapi_jobs.hpp"
 #include "quackapi_mcp.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_state.hpp"
@@ -213,6 +215,8 @@ private:
 	string Timeout();
 	string Group();
 	string Schedule();
+	string Async();
+	string Idempotent();
 	string Summary();
 	string Description();
 	string Tags();
@@ -736,6 +740,78 @@ string RouteClauses::With() {
 	return error;
 }
 
+//! `value` as a whole number of seconds from 1 to `max_sec`.
+string ParseOptionSeconds(const string &key, const string &value, int64_t max_sec, int64_t &seconds) {
+	static const QuackapiDurationRule RULE {"duration", "duration must be positive", false, 366 * 86400};
+	int64_t milliseconds = 0;
+	string error;
+	if (!QuackapiParseDuration(value, RULE, milliseconds, error)) {
+		return key + ": " + error;
+	}
+	seconds = milliseconds / 1000;
+	return seconds < 1 || seconds > max_sec
+	           ? key + " must be between 1 second and " + std::to_string(max_sec / 3600) + " hours"
+	           : string();
+}
+
+string ParseOptionFlag(const string &key, const string &value, bool &flag) {
+	flag = StringUtil::CIEquals(value, "true");
+	return flag || StringUtil::CIEquals(value, "false") ? string() : key + " must be true or false";
+}
+
+constexpr int64_t MAX_KEEP_SEC = 366 * 86400;
+
+//! ASYNC [(queue = <name>, timeout = '1h', keep = '24h')]
+string RouteClauses::Async() {
+	if (!route.async_queue.empty()) {
+		return "ASYNC specified more than once";
+	}
+	route.async_queue = "async";
+	if (rest.empty() || rest[0] != '(') {
+		return string();
+	}
+	return QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
+		if (key == "queue") {
+			route.async_queue = value;
+			return QuackapiIsDashedName(value) ? string() : "queue must be a queue name ([A-Za-z0-9_-]+)";
+		}
+		if (key == "timeout") {
+			return ParseOptionSeconds(key, value, 7 * 86400, route.async_timeout_sec);
+		}
+		if (key == "keep") {
+			return ParseOptionSeconds(key, value, MAX_KEEP_SEC, route.async_keep_sec);
+		}
+		return "Unknown ASYNC option \"" + key + "\" — expected queue, timeout or keep";
+	});
+}
+
+//! IDEMPOTENT [(header = 'Idempotency-Key', required = true, keep = '24h', shared_keys = true)]
+string RouteClauses::Idempotent() {
+	if (!route.idempotency_header.empty()) {
+		return "IDEMPOTENT specified more than once";
+	}
+	route.idempotency_header = "Idempotency-Key";
+	if (rest.empty() || rest[0] != '(') {
+		return string();
+	}
+	return QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
+		if (key == "header") {
+			route.idempotency_header = value;
+			return QuackapiIsDashedName(value) ? string() : "header must be the name of a request header";
+		}
+		if (key == "required") {
+			return ParseOptionFlag(key, value, route.idempotency_required);
+		}
+		if (key == "shared_keys") {
+			return ParseOptionFlag(key, value, route.idempotency_shared);
+		}
+		if (key == "keep") {
+			return ParseOptionSeconds(key, value, MAX_KEEP_SEC, route.idempotency_keep_sec);
+		}
+		return "Unknown IDEMPOTENT option \"" + key + "\" — expected header, required, keep or shared_keys";
+	});
+}
+
 string RouteClauses::CheckRawBody() const {
 	if (!route.body_blob && !route.body_arrow) {
 		return string();
@@ -777,7 +853,9 @@ string RouteClauses::Parse() {
 	        Consume("FORMAT", &RouteClauses::Format, error) || Consume("ENVELOPE", &RouteClauses::Envelope, error) ||
 	        Consume("EMPTY", &RouteClauses::Empty, error) || Consume("TIMEOUT", &RouteClauses::Timeout, error) ||
 	        Consume("GROUP", &RouteClauses::Group, error) || Consume("IN GROUP", &RouteClauses::Group, error) ||
-	        Consume("SCHEDULE", &RouteClauses::Schedule, error) || Consume("SUMMARY", &RouteClauses::Summary, error) ||
+	        Consume("SCHEDULE", &RouteClauses::Schedule, error) || Consume("ASYNC", &RouteClauses::Async, error) ||
+	        Consume("IDEMPOTENT", &RouteClauses::Idempotent, error) ||
+	        Consume("SUMMARY", &RouteClauses::Summary, error) ||
 	        Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
 	        Consume("DEPRECATED", &RouteClauses::Deprecated, error) || Consume("CACHE", &RouteClauses::Cache, error) ||
 	        Consume("PAGINATE", &RouteClauses::Paginate, error) || Consume("MCP", &RouteClauses::McpTool, error))) {
@@ -835,6 +913,9 @@ string RouteClauses::Parse() {
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
 //!     [GROUP <name> | IN GROUP <name>] [CACHE [TTL '30s'|'5m']]
 //!     [PAGINATE BY <column> [ASC|DESC] [, ...] [LIMIT <n> [MAX <n>]]]
+//!     [GROUP <name> | IN GROUP <name>]
+//!     [ASYNC [(queue = <name>, timeout = '1h', keep = '24h')]]
+//!     [IDEMPOTENT [(header = '<name>', required = true, keep = '24h', shared_keys = true)]]
 //!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED] [MCP TOOL '<description>']
 //!     [BODY SCHEMA '<json-schema>'] [BODY TYPE '<duckdb-json-structure>'] | BODY BLOB
 //!     | BODY ARROW [(<name> <type>, ...)]
@@ -1006,6 +1087,48 @@ void PrepareCache(ClientContext &context, Connection &con, const QuackapiRoute &
 	QuackapiState::Get(*context.db).ResponseCache().WatchChanges(*context.db);
 }
 
+//! What ASYNC and IDEMPOTENT cannot be combined with. After the group, which may bring the REQUIRE.
+void ValidateKeptAnswers(const QuackapiRoute &route) {
+	string exec_param;
+	const bool exec_route = QuackapiExecRouteParam(route.handler_sql, exec_param);
+	for (auto &clause : {std::make_pair("ASYNC", !route.async_queue.empty()),
+	                     std::make_pair("IDEMPOTENT", !route.idempotency_header.empty())}) {
+		if (clause.second && exec_route) {
+			throw InvalidInputException("%s cannot be used on a route that runs the request's SQL", clause.first);
+		}
+		if (clause.second && route.stream) {
+			throw InvalidInputException("%s keeps the answer, so it cannot be combined with stream := true",
+			                            clause.first);
+		}
+	}
+	if (!route.async_queue.empty()) {
+		// A job keeps the request's values, and runs without the request.
+		for (auto &clause : {std::make_pair("CACHE", route.cache), std::make_pair("BODY ARROW", route.body_arrow),
+		                     std::make_pair("PAGINATE", !route.page_keys.empty())}) {
+			if (clause.second) {
+				throw InvalidInputException("ASYNC cannot be combined with %s", clause.first);
+			}
+		}
+	}
+	if (!route.mcp_description.empty() && (!route.async_queue.empty() || route.idempotency_required)) {
+		throw InvalidInputException("MCP TOOL cannot be combined with %s: an assistant can only call the tool, not %s",
+		                            route.async_queue.empty() ? "IDEMPOTENT (required = true)" : "ASYNC",
+		                            route.async_queue.empty() ? "send a header" : "ask for the job's result");
+	}
+	if (route.idempotency_header.empty()) {
+		return;
+	}
+	if (route.method == "GET" || route.method == "HEAD") {
+		throw InvalidInputException("IDEMPOTENT is for POST, PUT, PATCH and DELETE; repeating a %s is harmless",
+		                            route.method);
+	}
+	if (route.require_auth.empty() && !route.idempotency_shared) {
+		throw InvalidInputException("IDEMPOTENT needs REQUIRE, because a key belongs to one caller and a public route "
+		                            "cannot tell callers apart. IDEMPOTENT (shared_keys = true) lets anyone who knows "
+		                            "a key and its request read the answer");
+	}
+}
+
 string RouteStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
 	if (drop) {
@@ -1036,10 +1159,19 @@ string RouteStatement::Apply(ClientContext &context) {
 		ValidateBodySchema(con, route);
 	}
 	ValidateHandler(con, route);
+	ValidateKeptAnswers(route);
 	if (route.cache) {
 		PrepareCache(context, con, route);
 	}
+	if (!route.async_queue.empty()) {
+		QuackapiPrepareAsyncRoute(*context.db, route);
+	}
+	if (!route.idempotency_header.empty()) {
+		QuackapiPrepareIdempotentRoute(*context.db);
+	}
 	state.AddRoute(route, or_replace);
+	// Jobs may have been waiting for this route.
+	state.JobSignal()->Notify();
 	return StringUtil::Format("Route %s: %s %s", route.name, route.method, route.pattern);
 }
 

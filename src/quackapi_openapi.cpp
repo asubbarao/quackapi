@@ -297,6 +297,34 @@ static constexpr const char *PROBLEM_SCHEMA =
     "\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},"
     "\"instance\":{\"type\":\"string\",\"format\":\"uri-reference\"},"
     "\"errors\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}";
+//! What a route with ASYNC answers, and GET /jobs/<id> for as long as the job is queued or running.
+static const char *const JOB_ACCEPTED_SCHEMA =
+    R"({"type":"object","properties":{"job_id":{"type":"string"},"status":{"type":"string"},"status_url":{"type":"string"}}})";
+
+//! GET /jobs/{job_id} and GET /jobs/{job_id}/result, which exist once a route has ASYNC. `security` lists the schemes
+//! of those routes; a job answers to the one of its route.
+static void AppendJobPaths(string &paths, const string &security) {
+	static const char *const PARAMETER =
+	    R"("parameters":[{"name":"job_id","in":"path","required":true,"schema":{"type":"string"}}])";
+	const auto not_found = ErrorResponseOas("404", "No such job, or another caller's");
+	paths += paths.size() > 1 ? "," : "";
+	paths +=
+	    string(R"("/jobs/{job_id}":{"get":{"operationId":"job_status","summary":"How a background job is doing",)") +
+	    PARAMETER +
+	    R"(,"responses":{"200":{"description":"The job","content":{"application/json":{"schema":)"
+	    R"({"type":"object","properties":{"job_id":{"type":"string"},"route":{"type":"string"},)"
+	    R"("status":{"type":"string","enum":["queued","running","done","failed"]},"attempts":{"type":"integer"},)"
+	    R"("created_at":{"type":"string"},"finished_at":{"type":["string","null"]},"status_url":{"type":"string"},)"
+	    R"("error":{"type":"string"},"response_status":{"type":"integer"},"result_url":{"type":"string"},)"
+	    R"("result":{}}}}}})" +
+	    not_found + "},\"security\":" + security + "}}";
+	paths +=
+	    string(
+	        R"(,"/jobs/{job_id}/result":{"get":{"operationId":"job_result","summary":"The answer of a background job",)") +
+	    PARAMETER + R"(,"responses":{"200":{"description":"The route's own answer, with its own status"},)" +
+	    R"("202":{"description":"Not finished; try again after Retry-After seconds","content":{"application/json":{"schema":)" +
+	    JOB_ACCEPTED_SCHEMA + "}}}" + not_found + "},\"security\":" + security + "}}";
+}
 
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 	return BuildOpenApiDocument(db, QuackapiState::Get(db).SnapshotRoutes(), info);
@@ -874,6 +902,22 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			    ErrorResponseOas("409", "Another row has the same unique value, another table refers to the row, "
 			                            "or other requests kept writing it");
 		}
+		if (!route.async_queue.empty()) {
+			responses = string("{\"202\":{\"description\":\"Accepted as a background job. The answer will be at "
+			                   "/jobs/{job_id}/result\",\"content\":{\"application/json\":{\"schema\":") +
+			            JOB_ACCEPTED_SCHEMA + "}}}," + responses.substr(responses.find("\"422\":"));
+		}
+		if (!route.idempotency_header.empty()) {
+			responses += ErrorResponseOas("409", ("The first request with this " + route.idempotency_header +
+			                                      " is still running, or its outcome is not known")
+			                                         .c_str());
+			const string parameter =
+			    "{\"name\":" + JsonString(route.idempotency_header) +
+			    ",\"in\":\"header\",\"required\":" + (route.idempotency_required ? "true" : "false") +
+			    ",\"description\":\"A request repeated with the same value gets the first answer again\","
+			    "\"schema\":{\"type\":\"string\",\"maxLength\":255}}";
+			params_json.insert(params_json.size() - 1, (params_json == "[]" ? "" : ",") + parameter);
+		}
 		responses += "}";
 
 		string security = "[]";
@@ -969,6 +1013,19 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		}
 		paths += "}";
 	}
+	string job_security;
+	for (auto &route : routes) {
+		if (route.async_queue.empty()) {
+			continue;
+		}
+		const auto entry = route.require_auth.empty() ? "{}" : "{" + JsonString(route.require_auth) + ":[]}";
+		if (!StringUtil::Contains(job_security, entry)) {
+			job_security += (job_security.empty() ? "" : ",") + entry;
+		}
+	}
+	if (!job_security.empty()) {
+		AppendJobPaths(paths, "[" + job_security + "]");
+	}
 	paths += "}";
 
 	// securitySchemes
@@ -982,7 +1039,10 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		if (QuackapiAuthIsJwt(a.kind)) {
 			schemes += "{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"}";
 		} else {
-			schemes += "{\"type\":\"apiKey\",\"in\":\"header\",\"name\":" + JsonString(a.header) + "}";
+			schemes += "{\"type\":\"apiKey\",\"in\":\"header\",\"name\":" + JsonString(a.header) +
+			           (a.kind == QuackapiAuthKind::HMAC
+			                ? ",\"description\":\"A signature of the request body, made by the sender\"}"
+			                : "}");
 		}
 	}
 	schemes += "}";

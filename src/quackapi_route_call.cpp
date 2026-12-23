@@ -253,6 +253,12 @@ string QuackapiRouteCallError(const QuackapiRoute &route, const string &answer) 
 	if (route.response_format == "parquet" || route.response_format == "arrow" || route.response_format == "binary") {
 		return "FORMAT " + route.response_format + " answers with bytes, and " + answer + " is text";
 	}
+	if (!route.async_queue.empty()) {
+		return "ASYNC answers with a job to ask about later, and " + answer + " is the result itself";
+	}
+	if (route.idempotency_required) {
+		return "IDEMPOTENT (required = true) needs a header of its own for every call, and arguments are JSON";
+	}
 	if (route.stream) {
 		return "WITH (stream := true) sends rows while the query runs, and " + answer + " comes all at once";
 	}

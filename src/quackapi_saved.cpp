@@ -75,7 +75,7 @@ void Fields(V &v, SavedFormat &format) {
 template <class V>
 void Fields(V &v, QuackapiAuth &auth) {
 	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, tenant_claim, leeway_seconds,
-	       refresh_seconds, scope] = auth;
+	       refresh_seconds, scope, previous_secret, signature_style, tolerance_sec] = auth;
 	v.Field("name", name);
 	v.Field("kind", kind);
 	v.Field("header", header);
@@ -89,6 +89,9 @@ void Fields(V &v, QuackapiAuth &auth) {
 	v.Field("leeway_seconds", leeway_seconds);
 	v.Field("refresh_seconds", refresh_seconds);
 	v.Field("scope", scope);
+	v.Secret("previous_secret", previous_secret);
+	v.Field("signature_style", signature_style);
+	v.Field("tolerance_sec", tolerance_sec);
 }
 
 template <class V>
@@ -171,6 +174,18 @@ void Fields(V &v, QuackapiQueue &queue) {
 }
 
 template <class V>
+void Fields(V &v, QuackapiWebhook &webhook) {
+	auto &[name, url, secret, queue, timeout_sec, allow_http, allow_private] = webhook;
+	v.Field("name", name);
+	v.Field("url", url);
+	v.Secret("secret", secret);
+	v.Field("queue", queue);
+	v.Field("timeout_sec", timeout_sec);
+	v.Field("allow_http", allow_http);
+	v.Field("allow_private", allow_private);
+}
+
+template <class V>
 void Fields(V &v, QuackapiGroup &group) {
 	auto &[name, prefix, require_auth, require_scope, tags, policy] = group;
 	v.Field("name", name);
@@ -237,7 +252,8 @@ void Fields(V &v, QuackapiRoute &route) {
 	auto &[name, method, pattern, handler_sql, status, require_auth, require_scope, params, body_schema, body_type,
 	       body_blob, body_arrow, body_columns, group_name, docs, stream, cache, cache_ttl_ms, page_keys,
 	       max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format, response_envelope,
-	       empty_status, empty_body, timeout_sec, schedule, table_api, mcp_description] = route;
+	       empty_status, empty_body, timeout_sec, schedule, table_api, mcp_description, async_queue, async_timeout_sec,
+	       async_keep_sec, idempotency_header, idempotency_required, idempotency_shared, idempotency_keep_sec] = route;
 	auto &[summary, description, tags, deprecated] = docs;
 	v.Field("name", name);
 	v.Field("method", method);
@@ -273,6 +289,13 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("cache", cache);
 	v.Field("cache_ttl_ms", cache_ttl_ms);
 	v.Field("page_keys", page_keys);
+	v.Field("async_queue", async_queue);
+	v.Field("async_timeout_sec", async_timeout_sec);
+	v.Field("async_keep_sec", async_keep_sec);
+	v.Field("idempotency_header", idempotency_header);
+	v.Field("idempotency_required", idempotency_required);
+	v.Field("idempotency_shared", idempotency_shared);
+	v.Field("idempotency_keep_sec", idempotency_keep_sec);
 }
 
 template <class V>
@@ -376,7 +399,11 @@ string DisplayName(const QuackapiMaskingBinding &binding) {
 
 //! Saved names of each enum's values, in value order.
 const vector<string> &EnumNames(QuackapiAuthKind) {
-	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256"};
+	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256", "HMAC"};
+	return names;
+}
+const vector<string> &EnumNames(QuackapiSignatureStyle) {
+	static const vector<string> names {"STANDARD", "STRIPE", "GITHUB", "SLACK"};
 	return names;
 }
 const vector<string> &EnumNames(QuackapiQuotaPeriod) {
@@ -405,11 +432,11 @@ const vector<string> &EnumNames(QuackapiMiddlewarePhase) {
 //===--------------------------------------------------------------------===//
 
 enum class SecretMode : uint8_t {
-	//! JWT secrets in plain text.
+	//! Secrets in plain text.
 	INCLUDE,
-	//! No JWT secrets.
+	//! No secrets.
 	LEAVE_OUT,
-	//! For people to read: no JWT secrets and no key hashes.
+	//! For people to read: no secrets and no key hashes.
 	LISTING,
 };
 
@@ -691,6 +718,7 @@ struct Definitions {
 	vector<QuackapiQueue> queues;
 	vector<QuackapiGraphqlTable> graphql_tables;
 	vector<QuackapiGraphqlRelation> graphql_relations;
+	vector<QuackapiWebhook> webhooks;
 	vector<QuackapiGraphqlRoute> graphql_routes;
 	vector<QuackapiLoginOptions> logins;
 	vector<QuackapiStream> streams;
@@ -704,8 +732,8 @@ struct Definitions {
 template <class F>
 void ForEachKind(Definitions &definitions, F f) {
 	auto &[auths, api_keys, row_access_policies, row_access_bindings, masking_policies, masking_bindings, middlewares,
-	       groups, queues, graphql_tables, graphql_relations, graphql_routes, logins, streams, statics, hooks, routes] =
-	    definitions;
+	       groups, queues, webhooks, graphql_tables, graphql_relations, graphql_routes, logins, streams, statics, hooks,
+	       routes] = definitions;
 	f("auth", auths);
 	f("api key", api_keys);
 	f("row access policy", row_access_policies);
@@ -715,6 +743,7 @@ void ForEachKind(Definitions &definitions, F f) {
 	f("middleware", middlewares);
 	f("group", groups);
 	f("queue", queues);
+	f("webhook", webhooks);
 	f("graphql table", graphql_tables);
 	f("graphql relation", graphql_relations);
 	f("graphql route", graphql_routes);
@@ -743,6 +772,7 @@ Definitions SnapshotDefinitions(DatabaseInstance &db) {
 	result.middlewares = QuackapiMiddlewareRegistry::Get(db).SnapshotAll();
 	result.groups = state.SnapshotGroups();
 	result.queues = state.SnapshotQueues();
+	result.webhooks = state.SnapshotWebhooks();
 	result.graphql_tables = state.SnapshotGraphqlTables();
 	result.graphql_relations = state.SnapshotGraphqlRelations();
 	result.graphql_routes = state.SnapshotGraphqlRoutes();
@@ -792,6 +822,9 @@ void Register(DatabaseInstance &db, const QuackapiGraphqlTable &table) {
 }
 void Register(DatabaseInstance &db, const QuackapiGraphqlRelation &relation) {
 	QuackapiState::Get(db).AddGraphqlRelation(relation, false);
+}
+void Register(DatabaseInstance &db, const QuackapiWebhook &webhook) {
+	QuackapiState::Get(db).AddWebhook(webhook, false);
 }
 void Register(DatabaseInstance &db, const QuackapiGraphqlRoute &route) {
 	QuackapiState::Get(db).AddGraphqlRoute(route, false);
@@ -870,6 +903,9 @@ void Unregister(DatabaseInstance &db) {
 	state.ClearGraphqlTables();
 	for (auto &relation : registered.graphql_relations) {
 		state.DropGraphqlRelation(relation.table, relation.name);
+	}
+	for (auto &webhook : registered.webhooks) {
+		state.DropWebhook(webhook.name);
 	}
 	for (auto &queue : registered.queues) {
 		state.DropQueue(queue.name);
@@ -1256,7 +1292,13 @@ string Problem(DatabaseInstance &, Connection &, const QuackapiAuth &auth) {
 	if (!auth.NeedsSecret()) {
 		return string();
 	}
-	return "its secret is not saved, so every token is refused until CREATE OR REPLACE AUTH sets it again";
+	return "its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again";
+}
+string Problem(DatabaseInstance &, Connection &, const QuackapiWebhook &webhook) {
+	if (!webhook.secret.empty()) {
+		return string();
+	}
+	return "its secret is not saved, so nothing is sent until CREATE OR REPLACE WEBHOOK sets it again";
 }
 string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route) {
 	auto problem = AuthProblem(db, route.require_auth);
@@ -1409,6 +1451,11 @@ vector<vector<Value>> Save(ClientContext &context, const FunctionData &data) {
 	for (auto &auth : definitions.auths) {
 		if (!include_secrets && !auth.secret.empty()) {
 			left_out += (left_out.empty() ? "" : ", ") + auth.name;
+		}
+	}
+	for (auto &webhook : definitions.webhooks) {
+		if (!include_secrets) {
+			left_out += (left_out.empty() ? "" : ", ") + webhook.name;
 		}
 	}
 	for (auto &login : definitions.logins) {

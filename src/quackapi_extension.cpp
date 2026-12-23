@@ -56,6 +56,7 @@
 #include "quackapi_table_api.hpp"
 #include "quackapi_trace.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_webhook.hpp"
 
 namespace duckdb {
 
@@ -239,6 +240,10 @@ static void BindResourceLimits(ClientContext &context, TableFunctionBindInput &i
 	opts.max_pending_requests =
 	    static_cast<int32_t>(read("max_pending_requests", QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS, 100000));
 	opts.max_streams = static_cast<int32_t>(read("max_streams", 1000, 100000));
+	opts.job_workers = BindOptionValue<int32_t>(context, input, "job_workers", "quackapi_job_workers", 2);
+	if (opts.job_workers < 0 || opts.job_workers > 64) {
+		throw InvalidInputException("job_workers must be between 0 and 64");
+	}
 	opts.slow_request_ms = read("slow_request_ms", 1000, 86400000);
 	auto error_format = StringUtil::Lower(
 	    BindOptionValue<string>(context, input, "error_format", "quackapi_error_format", "detail", true));
@@ -1116,6 +1121,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS));
 	config.AddExtensionOption("quackapi_max_streams", "Maximum open SSE streams, WebSockets and streamed answers",
 	                          LogicalType::BIGINT, Value::BIGINT(1000));
+	config.AddExtensionOption("quackapi_job_workers",
+	                          "Jobs of ASYNC routes that run at once (0: no background work in this server)",
+	                          LogicalType::INTEGER, Value::INTEGER(2));
 	config.AddExtensionOption(
 	    "quackapi_selfdispatch_max_threads",
 	    "quackapi_selfdispatch tasks admitted to DuckDB's native scheduler at once; past it, rows run "
@@ -1177,6 +1185,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "otlp_headers", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
 	AddNamedParameter(serve, "trace_sample", LogicalType::DOUBLE);
 	AddNamedParameter(serve, "service_name", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "job_workers", LogicalType::INTEGER);
 	serve_set.AddFunction(serve);
 	serve_set.AddFunction(WithoutPositionalArguments(serve));
 	loader.RegisterFunction(serve_set);
@@ -1257,6 +1266,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Durable broker-less job queue (CREATE QUEUE + enqueue/dequeue/ack/nack).
 	// Backing store is the plain quackapi_jobs table; worker = compose cronjob.
 	RegisterQuackapiQueueFunctions(loader);
+	RegisterQuackapiWebhookFunctions(loader);
 	RegisterQuackapiErrorFunction(loader);
 	RegisterQuackapiPasswordFunctions(loader);
 	loader.RegisterFunction(GetQuackapiMiddlewaresFunction());
@@ -1278,6 +1288,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ExtensionCallbackManager::Get(db).Register(LoginDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(TableApiDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(QueueDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(WebhookDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(MiddlewareDdlParserExtension());
 	// CREATE ROW ACCESS / MASKING POLICY + ALTER TABLE policy bind
 	ExtensionCallbackManager::Get(db).Register(PolicyDdlParserExtension());

@@ -4,7 +4,13 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 
+#include "quackapi_state.hpp"
+
+#include <functional>
+
 namespace duckdb {
+
+class Connection;
 
 //! CREATE [OR REPLACE] QUEUE / DROP QUEUE syntax.
 //! Grammar:
@@ -18,5 +24,36 @@ void RegisterQuackapiQueueFunctions(ExtensionLoader &loader);
 
 //! Ensure the durable quackapi_jobs table + sequence exist (idempotent).
 void EnsureQuackapiJobsTable(DatabaseInstance &db);
+
+//===--------------------------------------------------------------------===//
+// The queue for quackapi's own workers (quackapi_jobs.hpp): what the SQL functions do, one job at a time
+//===--------------------------------------------------------------------===//
+
+//! One claimed job. Whoever claims it again gets a higher generation, which makes this one void.
+struct QuackapiDelivery {
+	QuackapiQueue queue;
+	int64_t job_id = 0;
+	string payload;
+	int64_t generation = 0;
+};
+
+//! Runs in the transaction that ends a delivery, so its writes and the job's new status commit together.
+using quackapi_delivery_step_t = std::function<void(Connection &con)>;
+
+//! Creates the jobs table, and the queue with these options unless one of that name exists.
+void QuackapiEnsureQueue(DatabaseInstance &db, const QuackapiQueue &defaults);
+//! Adds a job in the transaction of `con`. Returns its id.
+int64_t QuackapiInsertJob(Connection &con, const QuackapiQueue &queue, const string &payload);
+//! Claims the oldest job that is due and meets `condition`, SQL over the columns of quackapi_jobs.
+bool QuackapiClaimJob(DatabaseInstance &db, const QuackapiQueue &queue, const string &condition,
+                      QuackapiDelivery &delivery);
+//! Marks the job done. False when the delivery is void; `also` did not run then.
+bool QuackapiFinishJob(DatabaseInstance &db, const QuackapiDelivery &delivery, const quackapi_delivery_step_t &also);
+//! Puts the job back after `delay_sec` (negative: the queue's backoff), or makes it dead when `retry` is false or its
+//! attempts are used up. Returns 'pending', 'dead', or 'stale' when the delivery is void.
+string QuackapiFailJob(DatabaseInstance &db, const QuackapiDelivery &delivery, bool retry, const string &error,
+                       int32_t delay_sec = -1, const quackapi_delivery_step_t &when_dead = nullptr);
+//! Starts the lease again. False when the delivery is void.
+bool QuackapiRenewJob(DatabaseInstance &db, const QuackapiDelivery &delivery);
 
 } // namespace duckdb
