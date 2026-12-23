@@ -36,6 +36,8 @@ set(EXTENSION_SOURCES
     src/quackapi_server.cpp
     src/quackapi_validation.cpp
     src/quackapi_batteries.cpp
+    src/quackapi_direct_select.cpp
+    src/quackapi_handler_cache.cpp
     src/quackapi_ddl.cpp
     src/quackapi_auth.cpp
     src/quackapi_http_fetch.cpp
