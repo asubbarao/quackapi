@@ -24,13 +24,20 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - **Writes that collide on one row are tried again** when that is safe, and answer 409 when it is not. They used to
   answer 500 ([#78]).
 - Less work per request: handlers are planned once instead of twice, handlers that read no table skip planning, and
-  rows and JSON bodies are converted without extra queries ([#74], [#77], [#81]).
+  rows and JSON bodies are converted without extra queries ([#74], [#77], [#81]). Lookups by an indexed column and
+  routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
+- On Linux and macOS, an open connection that sends nothing no longer holds one of the `worker_threads`. A connection
+  can now carry 10,000 requests before it is closed, up from 128 ([#87]).
+- `quackapi_serve` sizes the Postgres connection pool to the number of workers and turns off its health check, unless
+  you changed those settings ([#87]). See [Postgres](docs/guide/postgres.md).
 
 ### Fixed
 
 - `/openapi.json` was invalid JSON when a parameter had certain defaults, such as a date ([#78]).
 - The process could crash on exit after an HTTPS call ([#66]).
 - Outbound calls handle relative redirects, 204 answers and the response size limit correctly ([#70]).
+- Decimals between -1 and 1 could be written as invalid JSON, such as `.50` ([#87]).
+- Closing the database right after interrupting `quackapi_selfdispatch` could crash the process ([#86]).
 - Reading models from Gin code gave some fields to the wrong model ([#63]).
 
 ## 0.2.0 (2026-10-27)
@@ -96,3 +103,5 @@ DuckDB 1.5.4.
 [#77]: https://github.com/asubbarao/quackapi/pull/77
 [#78]: https://github.com/asubbarao/quackapi/pull/78
 [#81]: https://github.com/asubbarao/quackapi/pull/81
+[#86]: https://github.com/asubbarao/quackapi/pull/86
+[#87]: https://github.com/asubbarao/quackapi/pull/87

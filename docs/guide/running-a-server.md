@@ -23,12 +23,15 @@ Every option and setting, with its default, is in the
 ## How many requests at once
 
 HTTP concurrency is server-wide: by default up to 32 requests are active at
-once (`worker_threads`), and up to 256 accepted connections can wait for a
-worker (`max_pending_requests`). These are configurable server-wide limits,
-not per-route limits; all routes share the same pool. Requests
-that arrive after the pending queue fills are closed at the connection
-admission layer, without a guaranteed HTTP error response. This is separate
+once (`worker_threads`). On Linux and macOS a worker is taken per request, so an
+open connection that is not sending anything costs no worker; on Windows each open
+connection holds one. Up to `worker_threads + max_pending_requests` connections
+(32 + 256) can be open. These are configurable server-wide limits,
+not per-route limits; all routes share the same pool. Connections past the limit
+are closed without a guaranteed HTTP error response. This is separate
 from DuckDB's `threads` setting, which controls query execution.
+
+For a setting that makes every route faster on Linux, see [running the server fast](performance.md).
 
 ## Logs
 

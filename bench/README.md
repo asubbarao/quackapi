@@ -1,13 +1,13 @@
 # Benchmarks
 
-**There are no published speed results for quackapi yet.** The full comparison with FastAPI is not finished.
+**There is no published comparison of quackapi with anything else yet.** The one with FastAPI is not finished.
 
 An earlier version of this page had a table from July 2026. It was removed because nobody can check it: the raw
 measurements were not kept, and it used a direct Postgres connection that quackapi no longer has.
 
 ## What may be published
 
-A speed number goes in this repository only if all of these hold:
+A number that compares quackapi with another framework goes in this repository only if all of these hold:
 
 - It comes from a saved run, and the text names the run, the machine and the quackapi commit.
 - Both servers had the same endpoints, data, processor cores and load, and returned the same answers.
