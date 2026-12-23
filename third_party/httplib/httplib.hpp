@@ -3,8 +3,8 @@
 // marked "quackapi" below: its own namespace, request-scoped payload limits,
 // SocketStream::set_write_timeout
 // for per-route IO deadlines, the file request handler running for HEAD and
-// 304s, 0.56's server WebSocket read timeout (ws::Timeout), binding that
-// stops at the first of a host's addresses whose port is in use, closing the
+// 304s, 0.56's server WebSocket read timeout (ws::Timeout), binding that stops
+// at the first of a host's addresses whose port is in use, closing the
 // connection after an unparsable request or a "Connection: close" response,
 // keep-alive after a handler's 4xx/5xx, sending before polling for writability,
 // and matching ".*" without a regex.
