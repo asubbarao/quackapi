@@ -146,7 +146,8 @@ To open both pages after a run has ended, use the usual command without `-f serv
 `-c "FROM quackapi_serve(8200, block := true)"`. `/live` then lists the last run's finished calls, and its charts are empty.
 
 Once a second the runner stores what the kernel says, as text, in `live_raw`. Every 30 seconds, or every 2 while somebody has the
-page open, that becomes a row per server in `live_samples`. Rows stay with the run, so any load can be looked at again later.
+page open, that becomes a row per server in `live_samples`. Rows stay with the run, so any load can be looked at again later;
+the last 30 seconds of a run are added when `/live` is next opened.
 `live_rates` turns the counters into rates.
 
 | On the page | Where it comes from |

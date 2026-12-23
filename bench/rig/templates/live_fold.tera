@@ -8,7 +8,7 @@ WITH lines AS MATERIALIZED (
     SELECT reading, sampled_at, l.run_id, l.backend, l.server, l.port, s.session
     FROM (SELECT reading, regexp_extract(line, '^{{ rig_dir }}/(.*)\.pid:(\d+)$', ['name', 'session']) AS s FROM lines) JOIN clock USING (reading)
     ASOF JOIN runs r ON sampled_at >= r.started_at
-    JOIN server_log l ON l.run_id = r.run_id AND s.name = concat(l.backend, '-', replace(l.server, ' ', '-'))
+    JOIN server_log l ON l.run_id = r.run_id AND s.name = replace(replace(concat(l.backend, '-', l.server), ',', ''), ' ', '-')      -- state_path in setup.sql
 ), processes AS (
     SELECT reading, f[4] AS session, sum(f[12]::BIGINT + f[13]::BIGINT) AS cpu_ticks, sum(f[22]::BIGINT) * 4096 AS memory_bytes, sum(f[18]::INTEGER) AS threads
     FROM (SELECT reading, string_split(regexp_extract(line, '^.*\) (.*)$', 1), ' ') AS f FROM lines WHERE regexp_matches(line, '^\d+ \(')) WHERE len(f) > 22 GROUP BY ALL
