@@ -112,6 +112,27 @@ python3 "$HOME/quackapi/extension-ci-tools/scripts/append_extension_metadata.py"
   -n quack_flamegraph -p linux_amd64 -dv v1.2.0 -ev 0.1.0 --abi-type C_STRUCT -o quack_flamegraph.duckdb_extension
 ```
 
+## The dashboard
+
+`dashboard.sql` adds a page that answers, for each run: is quackapi faster, on which tests, by how much, how sure is that, and
+how each build changed it. A test opens to its latency, errors, every repeat and where the CPU time went. It needs
+[`quickjs`](https://github.com/Query-farm/quickjs), which draws the charts, beside tera.
+
+In the runner, load it after `log.sql` and `profile_log.sql`, then `FROM quackapi_serve(8200)`. The page is at `/`, and
+`/?run=<RUN_ID>` shows an older run. Every request reads the tables again, so a new run needs nothing more.
+
+Only one process can open `rig.duckdb`. To serve the page without the runner, read the Parquet copies:
+
+```bash
+"$RUNNER_BIN" -unsigned -no-agent -cmd "LOAD $LOAD_TERA" -cmd "LOAD $LOAD_QUICKJS" -cmd "LOAD quackapi" \
+  -f log.sql -f profile_log.sql -f dashboard_files.sql -f dashboard.sql -c "FROM quackapi_serve(8200, block := true)"
+```
+
+With `-f dashboard_page.sql` in place of the last part, it saves the page as `$RIG_DIR/dashboard.html`, one file that opens anywhere.
+
+A run is marked preliminary, with the reasons, if it has fewer than 5 repeats, ran on 4 cores or fewer, lost CPU time to the
+host, or was limited by the load generator. Tests named `... /s` have a fixed request rate, so they compare 99th percentile latency.
+
 ## What is the same on both sides
 
 | | Every server |
