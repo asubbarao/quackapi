@@ -47,6 +47,11 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `quackapi_save()` keeps routes, auth schemes, groups, streams and the rest in the database file, and
   `quackapi_serve(8000, restore := true)` brings them back ([#94]). JWT secrets are left out unless you ask for them.
   See [Keep your API after a restart](docs/guide/after-a-restart.md).
+- `quackapi_check()` names the routes that a schema change breaks, before you commit it, and
+  `quackapi_route_dependencies()` lists the tables and columns that each route reads and writes ([#PRNUM]).
+- `quackapi_record()` keeps real requests and answers, without passwords and tokens, and `quackapi_replay()` sends them
+  to changed routes and lists the answers that differ ([#PRNUM]). See
+  [Catch breaking changes](docs/guide/catch-breaking-changes.md).
 
 ### Changed
 

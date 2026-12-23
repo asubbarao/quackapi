@@ -17,6 +17,7 @@
 #include "duckdb/storage/object_cache.hpp"
 
 #include "quackapi_handler_cache.hpp"
+#include "quackapi_recording.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_table_routes.hpp"
 
@@ -338,6 +339,9 @@ public:
 	QuackapiHandlerCache &HandlerCache() {
 		return handler_cache;
 	}
+	QuackapiRecorder &Recorder() {
+		return recorder;
+	}
 
 	//! CREATE [OR REPLACE] STREAM. Throws on duplicate name unless or_replace.
 	void AddStream(const QuackapiStream &stream, bool or_replace);
@@ -475,6 +479,7 @@ private:
 	shared_ptr<const vector<QuackapiRoute>> routes_live;
 
 	QuackapiHandlerCache handler_cache;
+	QuackapiRecorder recorder;
 
 	std::mutex streams_mutex;
 	vector<QuackapiStream> streams;

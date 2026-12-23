@@ -358,6 +358,68 @@ Removes the saved definitions from the file. Those in use stay until the databas
 
 ---
 
+## Catching breaking changes
+
+Guide: [Catch breaking changes before you ship them](../guide/catch-breaking-changes.md).
+
+### `quackapi_check()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `name VARCHAR`, `kind VARCHAR` (`route`, `stream`, `middleware` or `graphql`), `method VARCHAR`, `path VARCHAR`, `status VARCHAR` (`ok`, `changed`, `broken` or `unknown`), `detail VARCHAR`, `answer STRUCT("name" VARCHAR, "type" VARCHAR)[]` |
+
+Plans the SQL behind every route in the caller's transaction, without running it. In a transaction that changed the
+schema, it shows which routes that change breaks.
+
+### `quackapi_route_dependencies()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `name VARCHAR`, `kind VARCHAR`, `method VARCHAR`, `path VARCHAR`, `object_type VARCHAR` (`table`, `view`, `macro` or `function`), `database_name VARCHAR`, `schema_name VARCHAR`, `object_name VARCHAR`, `column_name VARCHAR` (NULL: the whole object), `access VARCHAR` (`read` or `write`) |
+
+What every route uses. Routes that `quackapi_check()` calls `broken` or `unknown` have no rows.
+
+### `quackapi_record(routes := …, secrets := …, max_bytes := …, max_body_bytes := …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | `routes VARCHAR[]` (default: every route), `secrets VARCHAR[]` more names to leave out, `max_bytes BIGINT` (default `67108864`) for the whole recording, `max_body_bytes BIGINT` (default `65536`) for one body |
+| **Returns** | the columns of `quackapi_record_status()` |
+
+Starts a new recording in memory and forgets the one before. Passwords, tokens, cookies and other secrets are
+[left out](../guide/catch-breaking-changes.md#what-is-left-out). Personal data is not.
+
+### `quackapi_record_stop()` and `quackapi_record_status()`
+
+| | |
+|--|--|
+| **Kind** | Table functions |
+| **Returns** | `recording BOOLEAN`, `routes VARCHAR[]`, `requests BIGINT`, `bytes BIGINT`, `max_bytes BIGINT`, `max_body_bytes BIGINT`, `dropped BIGINT` (removed to stay within `max_bytes`), `skipped BIGINT` (not recorded) |
+
+### `quackapi_recorded()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `id BIGINT`, `recorded_at TIMESTAMPTZ`, `request_id`, `route`, `method`, `path`, `query` (all `VARCHAR`), `headers MAP(VARCHAR, VARCHAR)`, `body VARCHAR`, `signed_in BOOLEAN`, `claims MAP(VARCHAR, VARCHAR)`, `status INTEGER`, `answer_type VARCHAR`, `answer VARCHAR` (NULL when too large or not text), `answer_sha256 VARCHAR`, `answer_bytes BIGINT`, `location VARCHAR`, `duration_ms DOUBLE`, `left_out VARCHAR[]` |
+
+The recorded requests. `CREATE TABLE traffic AS FROM quackapi_recorded()` keeps them.
+
+### `quackapi_replay([source], writes := …, ignore := …, trust_functions := …)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | `source VARCHAR` a table, view or file with the columns of `quackapi_recorded()` (default: the recording in memory), `writes BOOLEAN` (default `false`) also runs writes, on a copy of the default database in memory, `ignore VARCHAR[]` fields of the answer that may differ, `trust_functions VARCHAR[]` functions of other extensions that only read |
+| **Returns** | `id BIGINT`, `route VARCHAR`, `method VARCHAR`, `path VARCHAR`, `outcome VARCHAR` (`same`, `changed`, `reordered`, `unstable`, `skipped` or `broken`), `detail VARCHAR`, `recorded_status INTEGER`, `status INTEGER`, `recorded_ms DOUBLE`, `duration_ms DOUBLE` |
+
+Sends recorded requests to the current routes and compares the answers.
+
+---
+
 ## Auth helpers
 
 ### `quackapi_add_api_key(auth_name, raw_key, subject)`

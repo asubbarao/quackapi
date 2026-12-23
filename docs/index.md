@@ -40,11 +40,12 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 22. [Docker](guide/docker.md)
 23. [HTTPS](guide/https.md)
 24. [Keeping your API after a restart](guide/after-a-restart.md)
-25. [Running the server fast](guide/performance.md)
-26. [Limits on time, size and memory](RESOURCE_LIMITS.md)
-27. [Compression](guide/compression.md)
-28. [Static files](guide/static-files.md)
-29. [Logging the SQL that runs](../QUERY_LOGGING.md)
+25. [Catching breaking changes before you ship them](guide/catch-breaking-changes.md)
+26. [Running the server fast](guide/performance.md)
+27. [Limits on time, size and memory](RESOURCE_LIMITS.md)
+28. [Compression](guide/compression.md)
+29. [Static files](guide/static-files.md)
+30. [Logging the SQL that runs](../QUERY_LOGGING.md)
 
 ## Reference
 

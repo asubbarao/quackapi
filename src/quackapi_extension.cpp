@@ -16,6 +16,8 @@
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -35,6 +37,8 @@
 
 #include "quackapi_auth.hpp"
 #include "quackapi_ddl.hpp"
+#include "quackapi_dependencies.hpp"
+#include "quackapi_recording.hpp"
 #include "quackapi_from_x.hpp"
 #include "quackapi_graphql.hpp"
 #include "quackapi_http_fetch.hpp"
@@ -1039,6 +1043,9 @@ class QuackapiQueryMetrics : public ExtensionCallback {
 public:
 	void OnConnectionOpened(ClientContext &context) override {
 		context.registered_state->GetOrCreate<QuackapiStatementMetrics>("quackapi.statement_metrics");
+		if (QuackapiReplayDatabase::Active()) {
+			ClientData::Get(context).catalog_search_path = QuackapiReplayDatabase::SearchPath(context);
+		}
 	}
 };
 
@@ -1224,6 +1231,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	loader.RegisterFunction(RoutesFunction());
 	RegisterQuackapiLiveFunctions(loader);
+	RegisterQuackapiDependencyFunctions(loader);
+	RegisterQuackapiRecordingFunctions(loader);
+	RegisterQuackapiReplayFunction(loader);
 	RegisterWithOptionalPort(loader, RequestsFunction());
 	RegisterWithOptionalPort(loader, TelemetryStatusFunction());
 	RegisterWithOptionalPort(loader, TableFunction("quackapi_telemetry_flush", {LogicalType::INTEGER},

@@ -2343,6 +2343,10 @@ bool MethodListContains(const vector<string> &list, const string &method) {
 
 } // namespace
 
+bool QuackapiTypedBodySqlType(Connection &con, const string &body_type, string &sql_type, string &error) {
+	return ResolveTypedBodySqlType(con, body_type, sql_type, error);
+}
+
 string QuackapiRewriteTypedBody(const string &sql, const string &sql_type) {
 	return RewriteTypedBodyParameter(sql, sql_type);
 }
@@ -3461,6 +3465,36 @@ void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const 
 	}
 }
 
+void QuackapiSendRecorded(DatabaseInstance &db, const QuackapiServeOptions &options, int &status, string &answer_type,
+                          string &answer, string &location) {
+	auto &recorded = *options.replay->recorded;
+	QuackapiHttpServer server(db, "127.0.0.1", 0, options, /*bind_and_listen=*/false);
+	quackapi_httplib::Request req;
+	req.method = recorded.method;
+	req.path = recorded.path;
+	req.target = recorded.path + (recorded.query.empty() ? "" : "?" + recorded.query);
+	req.version = "HTTP/1.1";
+	req.remote_addr = "127.0.0.1";
+	req.local_addr = "127.0.0.1";
+	ParseQueryStringIntoParams(recorded.query, req.params);
+	for (auto &header : recorded.headers) {
+		req.set_header(header.first, header.second);
+	}
+	if (!recorded.request_id.empty()) {
+		req.set_header("X-Request-ID", recorded.request_id);
+	}
+	if (!recorded.body.empty()) {
+		req.body = recorded.body;
+		req.set_header("Content-Length", std::to_string(req.body.size()));
+	}
+	quackapi_httplib::Response res;
+	server.Dispatch(req, res);
+	status = res.status;
+	answer_type = res.get_header_value("Content-Type");
+	answer = std::move(res.body);
+	location = res.get_header_value("Location");
+}
+
 string QuackapiHttpServer::NextRequestId(DatabaseInstance &db) {
 	// Always C++ uuidv7 — never SELECT per request (tsid() was a multi-ms tax
 	// on every route including /hello). request_id_source is informational.
@@ -4400,7 +4434,43 @@ struct QuackapiRequestRun {
 	StreamMatch stream_match;
 	shared_ptr<const vector<QuackapiRoute>> routes;
 	shared_ptr<const vector<QuackapiStream>> streams;
+	//! Set once the route's sign-in was checked.
+	const QuackapiAuthResult *auth_result = nullptr;
 };
+
+//! Keeps the request and its answer when quackapi_record() asked for them.
+static void RecordExchange(const QuackapiRequestRun &run) {
+	if (!run.state || !run.match.matched || !run.auth_result || !run.state->Recorder().Active()) {
+		return;
+	}
+	auto &route = run.match.route;
+	string auth_header;
+	QuackapiAuth auth;
+	if (!route.require_auth.empty() && run.state->GetAuth(route.require_auth, auth)) {
+		auth_header = auth.header;
+	}
+	const auto question = run.req.target.find('?');
+	const auto headers = CollectHeaders(run.req);
+	QuackapiExchange exchange {
+	    route,
+	    run.match.path_params,
+	    headers,
+	    run.auth_result->claims,
+	    !route.require_auth.empty() && run.auth_result->ok,
+	    run.request_id,
+	    run.received_at_micros,
+	    run.req.method,
+	    run.req.path,
+	    question == string::npos ? string() : run.req.target.substr(question + 1),
+	    run.req.body,
+	    run.res.status,
+	    run.res.get_header_value("Content-Type"),
+	    run.res.body,
+	    run.res.get_header_value("Location"),
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - run.t0).count(),
+	    std::move(auth_header)};
+	run.state->Recorder().Record(exchange);
+}
 
 //! The values the stages of a route request hand on, each owned by the stage that declares it.
 struct QuackapiRouteRun {
@@ -4458,6 +4528,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	int64_t rows_out = -1;
 	MakeTraceContext(req.get_header_value("traceparent"), trace_id, span_id, parent_span_id, sampled);
 
+	const QuackapiRequestRun *current_run = nullptr;
 	std::function<void()> after_middleware;
 	auto finish = [&]() {
 		if (after_middleware) {
@@ -4489,6 +4560,12 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			res.content_length_ = 0;
 			res.headers.erase("Content-Type");
 			res.headers.erase("Content-Length");
+		}
+		if (current_run && !options.replay) {
+			try {
+				RecordExchange(*current_run);
+			} catch (...) { // NOLINT: the client gets its answer, recorded or not
+			}
 		}
 		MaybeCompressResponse(req, res);
 		auto t1 = std::chrono::steady_clock::now();
@@ -4539,7 +4616,15 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	                        &finish,
 	                        db};
 	// Each stage answers the request and returns true, or leaves it to the next one.
-	if (ServeBuiltInRoute(run) || MatchRoute(run) || ServeStream(run)) {
+	current_run = &run;
+	if (ServeBuiltInRoute(run) || MatchRoute(run)) {
+		return;
+	}
+	if (options.replay && !(run.match.matched && options.replay->may_run(run.match.route))) {
+		options.replay->refused = true;
+		return;
+	}
+	if (ServeStream(run)) {
 		return;
 	}
 	ServeRoute(run);
@@ -5349,8 +5434,16 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	// Public routes (require_auth empty) pass through unchanged.
 	// REST auth uses quackapi_verify_auth; core Quack RPC keeps its own hooks.
 	auto headers = CollectHeaders(req);
-	auto auth_result = Authenticate(*db, match.route.require_auth, req, headers);
-	if (match.route.rate_limit_n > 0 && match.route.rate_limit_per_sec > 0) {
+	QuackapiAuthResult auth_result;
+	if (options.replay && options.replay->recorded->signed_in) {
+		// The recording has no credentials, only whom they stood for.
+		auth_result.ok = true;
+		auth_result.claims = options.replay->recorded->claims;
+	} else {
+		auth_result = Authenticate(*db, match.route.require_auth, req, headers);
+	}
+	run.auth_result = &auth_result;
+	if (!options.replay && match.route.rate_limit_n > 0 && match.route.rate_limit_per_sec > 0) {
 		string by = match.route.rate_limit_by.empty() ? string("ip") : match.route.rate_limit_by;
 		int retry_after = match.route.rate_limit_per_sec;
 		if (!qa_state.AllowRateLimit(match.route.name, RateLimitClientKey(*db, req, by, match.route, auth_result),

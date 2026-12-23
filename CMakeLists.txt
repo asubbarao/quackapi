@@ -43,6 +43,7 @@ set(EXTENSION_SOURCES
     src/quackapi_group.cpp
     src/quackapi_handler_cache.cpp
     src/quackapi_ddl.cpp
+    src/quackapi_dependencies.cpp
     src/quackapi_auth.cpp
     src/quackapi_jwt.cpp
     src/quackapi_login.cpp
@@ -60,6 +61,8 @@ set(EXTENSION_SOURCES
     src/quackapi_graphql.cpp
     src/quackapi_mcp.cpp
     src/quackapi_queue.cpp
+    src/quackapi_recording.cpp
+    src/quackapi_replay.cpp
     src/quackapi_policy.cpp
     src/quackapi_postgres_call.cpp
     src/quackapi_stream.cpp
