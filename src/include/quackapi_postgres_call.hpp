@@ -9,8 +9,12 @@ class Connection;
 class QueryResult;
 class SQLStatement;
 
-//! A handler that is nothing but one Postgres statement:
+//! A handler that is nothing but one Postgres, MySQL or SQLite statement:
 //!   SELECT * FROM postgres_query('<attached db>', '<sql>' [, params := row(...)] [, use_transaction := <bool>])
+//!   SELECT * FROM mysql_query('<attached db>', '<sql>' [, params := row(...)])
+//!   SELECT * FROM sqlite_query('<attached db>', '<sql>' [, params := row(...)])
+//! In place of the star, the select list may name the statement's columns, cast them to built-in types and
+//! rename them, as in `SELECT id::BIGINT AS id, name FROM ...`: sqlite_query returns every column as text.
 //!
 //! Such a handler gives DuckDB nothing to plan, so a request calls DuckDB's own postgres_query function directly
 //! instead of planning, optimizing and scheduling a query around it. It also borrows its Postgres connection
@@ -30,6 +34,18 @@ struct QuackapiPostgresCall {
 		LogicalType cast_type = LogicalType(LogicalTypeId::INVALID);
 	};
 
+	//! One item of a select list other than the star: a column of the function's result, optionally cast or renamed.
+	struct Column {
+		Identifier source;
+		Identifier name;
+		//! INVALID when the handler does not cast.
+		LogicalType cast_type = LogicalType(LogicalTypeId::INVALID);
+	};
+
+	//! "postgres", "mysql" or "sqlite": the extensions name their functions alike.
+	string extension;
+	//! Empty for `SELECT *`.
+	vector<Column> columns;
 	string database;
 	string sql;
 	vector<Argument> arguments;

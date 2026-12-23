@@ -110,6 +110,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - Less work per request: handlers are planned once instead of twice, handlers that read no table skip planning, and
   rows and JSON bodies are converted without extra queries ([#74], [#77], [#81]). Lookups by an indexed column and
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
+- Routes that are one `mysql_query` or `sqlite_query` call skip most of DuckDB's planning too, and may name, cast and
+  rename columns instead of `SELECT *` ([#101]).
+- JSON bodies of 100 KB and more, and uploads, are read once and bound without another copy ([#101]).
 - On Linux and macOS, an open connection that sends nothing no longer holds one of the `worker_threads`. A connection
   can now carry 10,000 requests before it is closed, up from 128 ([#87]).
 - 10,000 connections can be open at once instead of 256, as far as the system lets the process open files ([#104],

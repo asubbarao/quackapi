@@ -60,8 +60,23 @@ jobs:
       ENABLE_EXTENSION_AUTOLOADING: "1"
       ENABLE_EXTENSION_AUTOINSTALL: "1"
       QUACKAPI_TEST_PG_DSN: postgresql://quackapi_pg_cache:qa_pg_cache_test@127.0.0.1:5432/quackapi_pg_cache_test
+      QUACKAPI_TEST_MYSQL_DSN: host=127.0.0.1 port=3306 user=quackapi_my password=qa_my_test database=quackapi_my_test ssl_mode=disabled
       QUACKAPI_NETWORK_TESTS: "1"
     services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_USER: quackapi_my
+          MYSQL_PASSWORD: qa_my_test
+          MYSQL_DATABASE: quackapi_my_test
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uquackapi_my -pqa_my_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
       postgres:
         image: postgres:16
         env:
