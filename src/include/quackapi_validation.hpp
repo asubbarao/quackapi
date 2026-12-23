@@ -22,6 +22,12 @@ string QuackapiValidationErrorsJson(const vector<QuackapiValidationIssue> &issue
 //! an array index.
 string QuackapiValidationBodyPointerLoc(const string &pointer, const string &json_body);
 
+//! Finds every value inside `json` that does not fit `type`, each at its own place: ["body","items",2,"qty"].
+//! `loc_json` is where `json` itself is. With `fields_required`, a STRUCT field that is absent is an issue too.
+//! Finds nothing in text that is not JSON, or where DuckDB objects to something else: report the whole value then.
+vector<QuackapiValidationIssue> QuackapiNestedIssues(const string &json, const LogicalType &type,
+                                                     const string &loc_json, bool fields_required);
+
 //! Convert DuckDB's json_transform structure syntax into the compatible
 //! OpenAPI schema fragment. The declaration remains the runtime source of
 //! truth; this only projects its native STRUCT/LIST/scalar shape for clients.

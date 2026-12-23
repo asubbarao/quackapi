@@ -1,8 +1,10 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "quackapi_extension.hpp"
+#include "quackapi_answer.hpp"
 #include "quackapi_query_log.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_password.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -124,7 +126,7 @@ struct ServeBindData : public TableFunctionData {
 	bool preserve_insertion_order = false;
 	bool preserve_insertion_order_explicit = false;
 	bool enable_http_metadata_cache = true;
-	int32_t worker_threads = static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
+	int32_t worker_threads = 0;
 	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	int32_t keep_alive_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_TIMEOUT_SEC);
 	int32_t read_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
@@ -206,7 +208,8 @@ static void BindResourceLimits(ClientContext &context, TableFunctionBindInput &i
 	opts.max_response_bytes = read("max_response_bytes", 16 * 1024 * 1024, 1024LL * 1024 * 1024);
 	opts.max_request_bytes =
 	    read("max_request_bytes", static_cast<int64_t>(QUACKAPI_PAYLOAD_MAX_LENGTH), QUACKAPI_MAX_PAYLOAD_MAX_LENGTH);
-	opts.max_pending_requests = static_cast<int32_t>(read("max_pending_requests", 256, 100000));
+	opts.max_pending_requests = static_cast<int32_t>(read("max_pending_requests", 1000, 100000));
+	opts.max_streams = static_cast<int32_t>(read("max_streams", 1000, 100000));
 	opts.slow_request_ms = read("slow_request_ms", 1000, 86400000);
 }
 
@@ -358,6 +361,18 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 			throw InvalidInputException("reuse_port must not be NULL");
 		}
 		bind_data->limits.reuse_port = reuse_port_entry->second.GetValue<bool>();
+	}
+	auto docs_entry = input.named_parameters.find("docs");
+	if (docs_entry != input.named_parameters.end() && !docs_entry->second.IsNull()) {
+		bind_data->limits.docs = docs_entry->second.GetValue<bool>();
+	}
+	for (auto &field : {std::make_pair("api_title", &bind_data->limits.api_info.title),
+	                    std::make_pair("api_version", &bind_data->limits.api_info.version),
+	                    std::make_pair("api_description", &bind_data->limits.api_info.description)}) {
+		auto entry = input.named_parameters.find(field.first);
+		if (entry != input.named_parameters.end() && !entry->second.IsNull()) {
+			*field.second = entry->second.GetValue<string>();
+		}
 	}
 	auto cache_entry = input.named_parameters.find("handler_cache");
 	if (cache_entry != input.named_parameters.end()) {
@@ -774,7 +789,7 @@ static void RoutesExec(ClientContext &, TableFunctionInput &data_p, DataChunk &o
 		output.SetValue(4, row, Value(route.handler_sql));
 		output.SetValue(5, row, Value(route.require_auth));
 		output.SetValue(6, row, Value(route.group_name));
-		output.SetValue(7, row, Value(route.tags));
+		output.SetValue(7, row, Value(route.docs.tags));
 		output.SetValue(8, row, Value(route.response_format.empty() ? "json" : route.response_format));
 		output.SetValue(9, row, Value(route.response_envelope.empty() ? "array" : route.response_envelope));
 		output.SetValue(10, row, Value::INTEGER(route.empty_status));
@@ -1189,7 +1204,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("quackapi_max_request_bytes", "Hard maximum HTTP request body bytes for quackapi_serve",
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_PAYLOAD_MAX_LENGTH));
 	config.AddExtensionOption("quackapi_max_pending_requests", "Maximum queued HTTP connections", LogicalType::BIGINT,
-	                          Value::BIGINT(256));
+	                          Value::BIGINT(1000));
+	config.AddExtensionOption("quackapi_max_streams", "Maximum open SSE streams, WebSockets and streamed answers",
+	                          LogicalType::BIGINT, Value::BIGINT(1000));
 	config.AddExtensionOption(
 	    "quackapi_selfdispatch_max_threads",
 	    "quackapi_selfdispatch tasks admitted to DuckDB's native scheduler at once; past it, rows run "
@@ -1234,10 +1251,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "reuse_port", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "cancel_on_disconnect", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "handler_cache", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "docs", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "api_title", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "api_version", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "api_description", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "query_timeout_ms", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_response_bytes", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_request_bytes", LogicalType::BIGINT);
 	AddNamedParameter(serve, "max_pending_requests", LogicalType::BIGINT);
+	AddNamedParameter(serve, "max_streams", LogicalType::BIGINT);
 	serve_set.AddFunction(serve);
 	serve_set.AddFunction(WithoutPositionalArguments(serve));
 	loader.RegisterFunction(serve_set);
@@ -1321,6 +1343,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Durable broker-less job queue (CREATE QUEUE + enqueue/dequeue/ack/nack).
 	// Backing store is the plain quackapi_jobs table; worker = compose cronjob.
 	RegisterQuackapiQueueFunctions(loader);
+	RegisterQuackapiErrorFunction(loader);
+	RegisterQuackapiPasswordFunctions(loader);
 	loader.RegisterFunction(GetApplyMiddlewareFunction());
 	loader.RegisterFunction(GetQuackapiMiddlewaresFunction());
 

@@ -11,6 +11,7 @@
 #include "duckdb/parser/parser_extension.hpp"
 
 #include "quackapi_ddl.hpp"
+#include "quackapi_param.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
@@ -95,20 +96,18 @@ idx_t ParseLengthParamBound(const string &literal_text) {
 }
 
 bool HasRoutePathParams(const string &pattern) {
-	idx_t start = 0;
-	while (start <= pattern.size()) {
-		auto end = pattern.find('/', start);
-		auto segment = pattern.substr(start, end == string::npos ? string::npos : end - start);
-		if ((!segment.empty() && segment[0] == ':') ||
-		    (segment.size() >= 2 && segment.front() == '{' && segment.back() == '}')) {
-			return true;
+	bool found = false;
+	bool rest = false;
+	for (auto &segment : StringUtil::Split(pattern, '/')) {
+		string name;
+		if (rest && !segment.empty()) {
+			throw InvalidInputException("{name:path} takes the rest of the path, so it must come last: %s", pattern);
 		}
-		if (end == string::npos) {
-			break;
+		if (!segment.empty() && QuackapiPathCapture(segment, name, rest)) {
+			found = true;
 		}
-		start = end + 1;
 	}
-	return false;
+	return found;
 }
 
 bool ValidateRouteSchedule(const string &schedule, string &error) {
@@ -144,7 +143,8 @@ const LogicalType &ParamSpecType() {
 	                                              {"max_length", LogicalType::UBIGINT},
 	                                              {"source", LogicalType::UTINYINT},
 	                                              {"external_name", LogicalType::VARCHAR},
-	                                              {"default_variant", LogicalType::VARIANT()}});
+	                                              {"default_variant", LogicalType::VARIANT()},
+	                                              {"pattern", LogicalType::VARCHAR}});
 	return type;
 }
 
@@ -164,7 +164,8 @@ Value ParamSpecsValue(const vector<QuackapiParamSpec> &specs) {
 		     spec.has_max_length ? Value::UBIGINT(spec.max_length) : Value(LogicalType::UBIGINT),
 		     Value::UTINYINT(static_cast<uint8_t>(spec.source)), Value(spec.external_name),
 		     spec.has_default && !spec.default_is_null ? spec.default_variant.DefaultCastAs(LogicalType::VARIANT())
-		                                               : Value(LogicalType::VARIANT())}));
+		                                               : Value(LogicalType::VARIANT()),
+		     Value(spec.pattern)}));
 	}
 	return Value::LIST(ParamSpecType(), std::move(entries));
 }
@@ -194,6 +195,7 @@ vector<QuackapiParamSpec> ParamSpecsFromValue(const Value &value) {
 		spec.source = static_cast<QuackapiParamSource>(fields[10].GetValue<uint8_t>());
 		spec.external_name = fields[11].GetValue<string>();
 		spec.default_variant = fields[12].IsNull() ? Value() : VariantValue::GetValue(fields[12]);
+		spec.pattern = fields[13].GetValue<string>();
 		specs.push_back(std::move(spec));
 	}
 	return specs;
@@ -411,6 +413,8 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 	int64_t max_request_bytes = 0;
 	string schedule;
 	bool schedule_seen = false;
+	QuackapiRouteDocs docs;
+	bool stream = false;
 	string schedule_error;
 	auto rest_upper = StringUtil::Upper(rest);
 	auto TryConsumeSchedule = [&]() -> bool {
@@ -530,6 +534,14 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 				rate_limit_by = "ip";
 			}
 			rest = after_rate;
+			continue;
+		}
+		// [SUMMARY '...'] [DESCRIPTION '...'] [TAGS ('a', 'b')] [DEPRECATED]
+		string docs_error;
+		if (QuackapiTakeRouteDocs(rest, docs, docs_error)) {
+			if (!docs_error.empty()) {
+				return ParserExtensionParseResult(docs_error);
+			}
 			continue;
 		}
 		// [REQUIRE <auth-name>]
@@ -821,20 +833,18 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 
 		// optional type
 		if (!rest.empty()) {
-			te = NextTokenEnd(rest);
-			auto tok = rest.substr(0, te);
-			if (IsParamTypeName(tok)) {
-				spec.type_name = StringUtil::Upper(tok);
-				if (spec.type_name == "INT") {
-					spec.type_name = "INTEGER";
-				} else if (spec.type_name == "BOOL") {
-					spec.type_name = "BOOLEAN";
-				} else if (spec.type_name == "TEXT" || spec.type_name == "STRING") {
-					spec.type_name = "VARCHAR";
-				} else if (spec.type_name == "REAL") {
-					spec.type_name = "FLOAT";
-				}
-				rest = QuackapiTrim(rest.substr(te));
+			spec.type_name = QuackapiTakeParamType(rest);
+			if (IsParamTypeName(spec.type_name)) {
+				spec.type_name = StringUtil::Upper(spec.type_name);
+			}
+			if (spec.type_name == "INT") {
+				spec.type_name = "INTEGER";
+			} else if (spec.type_name == "BOOL") {
+				spec.type_name = "BOOLEAN";
+			} else if (spec.type_name == "TEXT" || spec.type_name == "STRING") {
+				spec.type_name = "VARCHAR";
+			} else if (spec.type_name == "REAL") {
+				spec.type_name = "FLOAT";
 			}
 		}
 
@@ -870,10 +880,7 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 				} else {
 					te = NextTokenEnd(rest);
 					auto maybe = rest.substr(0, te);
-					auto mu = StringUtil::Upper(maybe);
-					if (mu != "DEFAULT" && mu != "GE" && mu != "GT" && mu != "LE" && mu != "LT" && mu != "MIN_LENGTH" &&
-					    mu != "MAX_LENGTH" && mu != "PARAM" && mu != "BODY" && mu != "AS" && mu != "HEADER" &&
-					    mu != "COOKIE" && mu != "QUERY" && mu != "SCHEDULE" && !IsParamTypeName(maybe)) {
+					if (!QuackapiIsParamKeyword(maybe) && !IsParamTypeName(maybe)) {
 						spec.external_name = maybe;
 						rest = QuackapiTrim(rest.substr(te));
 					}
@@ -954,6 +961,18 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 				}
 				continue;
 			}
+			if (key == "PATTERN") {
+				if (after_key.empty() || after_key[0] != '\'') {
+					return ParserExtensionParseResult("PARAM PATTERN expects a quoted regular expression");
+				}
+				auto tokens = Parser::Tokenize(after_key);
+				auto end = tokens.size() > 1 ? tokens[1].start : after_key.size();
+				auto parser = Parser::GetBuiltinParser();
+				auto expression = parser.ParseSingleExpression(after_key.substr(0, end));
+				spec.pattern = expression->Cast<ConstantExpression>().GetLiteral().text;
+				rest = QuackapiTrim(after_key.substr(end));
+				continue;
+			}
 			if (key == "GE" || key == "GT" || key == "LE" || key == "LT" || key == "MIN_LENGTH" ||
 			    key == "MAX_LENGTH") {
 				if (after_key.empty()) {
@@ -989,7 +1008,7 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 			}
 			return ParserExtensionParseResult(
 			    "Unknown PARAM option \"" + key +
-			    "\" — expected HEADER, COOKIE, DEFAULT, GE, GT, LE, LT, MIN_LENGTH, MAX_LENGTH");
+			    "\" — expected HEADER, COOKIE, DEFAULT, GE, GT, LE, LT, MIN_LENGTH, MAX_LENGTH, PATTERN");
 		}
 
 		params.push_back(std::move(spec));
@@ -1022,7 +1041,9 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 	}
 	if (body_blob) {
 		for (auto &segment : StringUtil::Split(pattern, '/')) {
-			if (StringUtil::CIEquals(segment, ":body") || StringUtil::CIEquals(segment, "{body}")) {
+			string name;
+			bool rest_of_path;
+			if (QuackapiPathCapture(segment, name, rest_of_path) && StringUtil::CIEquals(name, "body")) {
 				return ParserExtensionParseResult("BODY BLOB reserves $body; a path capture named body is not allowed");
 			}
 		}
@@ -1123,9 +1144,18 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 						return ParserExtensionParseResult("max_request_bytes specified more than once");
 					}
 					max_request_bytes = bytes;
+				} else if (key == "stream") {
+					auto flag = StringUtil::Lower(val);
+					if (flag != "true" && flag != "false") {
+						return ParserExtensionParseResult("stream must be true or false");
+					}
+					stream = flag == "true";
+					if (stream && response_format != "csv" && response_format != "ndjson") {
+						return ParserExtensionParseResult("stream := true needs FORMAT csv or FORMAT ndjson");
+					}
 				} else {
 					return ParserExtensionParseResult("Unknown WITH option \"" + key +
-					                                  "\" — expected timeout_sec or max_request_bytes");
+					                                  "\" — expected timeout_sec, max_request_bytes or stream");
 				}
 			}
 			if (comma == string::npos) {
@@ -1170,6 +1200,8 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 	data->route.timeout_sec = timeout_sec;
 	data->route.max_request_bytes = max_request_bytes;
 	data->route.schedule = schedule;
+	data->route.docs = std::move(docs);
+	data->route.stream = stream;
 	return ParserExtensionParseResult(std::move(data));
 }
 
@@ -1183,7 +1215,7 @@ struct ApplyRouteBindData : public TableFunctionData {
 	bool finished = false;
 };
 
-unique_ptr<FunctionData> ApplyRouteBind(ClientContext &, TableFunctionBindInput &input,
+unique_ptr<FunctionData> ApplyRouteBind(ClientContext &context, TableFunctionBindInput &input,
                                         vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto bind_data = make_uniq<ApplyRouteBindData>();
 	bind_data->action = input.inputs[0].GetValue<string>();
@@ -1196,6 +1228,7 @@ unique_ptr<FunctionData> ApplyRouteBind(ClientContext &, TableFunctionBindInput 
 	bind_data->route.require_auth = input.inputs[7].GetValue<string>();
 	if (input.inputs.size() > 8 && !input.inputs[8].IsNull()) {
 		bind_data->route.params = ParamSpecsFromValue(input.inputs[8]);
+		QuackapiResolveParams(context, bind_data->route.params);
 	}
 	if (input.inputs.size() > 9 && !input.inputs[9].IsNull()) {
 		bind_data->route.body_schema = input.inputs[9].GetValue<string>();
@@ -1247,6 +1280,12 @@ unique_ptr<FunctionData> ApplyRouteBind(ClientContext &, TableFunctionBindInput 
 	if (input.inputs.size() > 22 && !input.inputs[22].IsNull()) {
 		bind_data->route.body_blob = input.inputs[22].GetValue<bool>();
 	}
+	if (input.inputs.size() > 23 && !input.inputs[23].IsNull()) {
+		bind_data->route.docs = QuackapiRouteDocsFromValue(input.inputs[23]);
+	}
+	if (input.inputs.size() > 24 && !input.inputs[24].IsNull()) {
+		bind_data->route.stream = input.inputs[24].GetValue<bool>();
+	}
 	BindStatusColumn(return_types, names);
 	return std::move(bind_data);
 }
@@ -1270,14 +1309,16 @@ void ApplyRouteExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 			if (bind_data.route.require_auth.empty() && !group.require_auth.empty()) {
 				bind_data.route.require_auth = group.require_auth;
 			}
-			if (bind_data.route.tags.empty() && !group.tags.empty()) {
-				bind_data.route.tags = group.tags;
+			if (bind_data.route.docs.tags.empty() && !group.tags.empty()) {
+				bind_data.route.docs.tags = group.tags;
 			}
 			// policy seam: group.policy reserved for future shared policy; unused in v1.
 		} else if (bind_data.route.pattern.empty() || bind_data.route.pattern[0] != '/') {
 			throw InvalidInputException("Route pattern must start with '/'");
 		}
-		if (!bind_data.route.schedule.empty() && HasRoutePathParams(bind_data.route.pattern)) {
+		// Also rejects a path that is not well formed.
+		const bool has_path_params = HasRoutePathParams(bind_data.route.pattern);
+		if (!bind_data.route.schedule.empty() && has_path_params) {
 			throw InvalidInputException(
 			    "Scheduled route \"%s\" cannot have path parameters; use a parameter-free route", bind_data.route.name);
 		}
@@ -1373,7 +1414,8 @@ void ApplyRouteExec(ClientContext &context, TableFunctionInput &data_p, DataChun
 TableFunction MakeApplyRouteFunction() {
 	// action, or_replace, name, method, pattern, handler, status, require_auth,
 	// params (LIST<STRUCT>), body_schema, group_name, rate_n, rate_per, rate_by, format,
-	// envelope, empty_status, empty_body, timeout_sec, body_type, schedule, max_request_bytes, body_blob
+	// envelope, empty_status, empty_body, timeout_sec, body_type, schedule, max_request_bytes, body_blob,
+	// docs, stream
 	return MakeApplyDdlFunction("quackapi_apply_route",
 	                            {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::VARCHAR,
 	                             LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
@@ -1382,7 +1424,8 @@ TableFunction MakeApplyRouteFunction() {
 	                             LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR,
 	                             LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::VARCHAR,
 	                             LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	                             LogicalType::BIGINT,  LogicalType::BOOLEAN},
+	                             LogicalType::BIGINT,  LogicalType::BOOLEAN, QuackapiRouteDocsType(),
+	                             LogicalType::BOOLEAN},
 	                            ApplyRouteExec, ApplyRouteBind);
 }
 
@@ -1414,6 +1457,8 @@ ParserExtensionPlanResult RouteDdlPlan(ParserExtensionInfo *, ClientContext &,
 	result.parameters.push_back(Value(data.route.schedule));
 	result.parameters.push_back(Value::BIGINT(data.route.max_request_bytes));
 	result.parameters.push_back(Value::BOOLEAN(data.route.body_blob));
+	result.parameters.push_back(QuackapiRouteDocsValue(data.route.docs));
+	result.parameters.push_back(Value::BOOLEAN(data.route.stream));
 	FinishDdlPlan(result);
 	return result;
 }

@@ -16,6 +16,7 @@
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_openapi.hpp"
 #include "quackapi_util.hpp"
 
 namespace quackapi_httplib {
@@ -45,6 +46,7 @@ static constexpr int64_t QUACKAPI_MAX_PAYLOAD_MAX_LENGTH = 1024ll * 1024ll * 102
 
 //! Default HTTP worker thread-pool size (httplib TaskQueue).
 static constexpr size_t QUACKAPI_DEFAULT_WORKER_THREADS = 32;
+static constexpr size_t QUACKAPI_MAX_WORKER_THREADS = 128;
 //! Default keep-alive max requests per connection.
 static constexpr size_t QUACKAPI_DEFAULT_KEEP_ALIVE_MAX = 10000;
 //! Default keep-alive idle timeout (seconds).
@@ -83,6 +85,9 @@ struct QuackapiServeOptions {
 	bool cancel_on_disconnect = false;
 	//! Remember each handler's parameters so a repeat request plans its SQL once instead of twice.
 	bool handler_cache = true;
+	//! Serve /docs, /redoc and /openapi.json.
+	bool docs = true;
+	QuackapiApiInfo api_info;
 
 	// --- Batteries: logging (ON by default) ---
 	//! Access log + server log verbosity. Default INFO.
@@ -114,8 +119,11 @@ struct QuackapiServeOptions {
 	bool health_routes = true;
 
 	// --- Batteries: transport (overridable; sensible server defaults) ---
-	//! httplib worker threads (max concurrent handlers). Default 32.
-	int32_t worker_threads = static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
+	//! Requests answered at the same time. 0: QUACKAPI_DEFAULT_WORKER_THREADS, and up to QUACKAPI_MAX_WORKER_THREADS
+	//! while slow ones hold those up. A number is exact.
+	int32_t worker_threads = 0;
+	//! Open SSE streams, WebSockets and streamed answers, each on its own thread besides the workers.
+	int32_t max_streams = 1000;
 	//! Keep-alive max requests per connection. Default 10000.
 	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	//! Keep-alive idle timeout seconds. Default 10.
@@ -127,7 +135,7 @@ struct QuackapiServeOptions {
 	//! Query deadline is distinct from socket I/O timeouts. Always finite.
 	int64_t query_timeout_ms = 30000;
 	int64_t max_response_bytes = 16 * 1024 * 1024;
-	int32_t max_pending_requests = 256;
+	int32_t max_pending_requests = 1000;
 	//! Let other processes serve the same port (SO_REUSEPORT). Default false: a taken port is an error.
 	bool reuse_port = false;
 
@@ -276,7 +284,7 @@ struct QuackapiServerLoad {
 	int64_t open_connections = -1;
 	int64_t waiting_requests = -1;
 	int64_t rejected_connections = -1;
-	//! Open SSE streams and WebSocket sessions, each of which holds a worker.
+	//! Open SSE streams, WebSocket sessions and streamed answers.
 	int64_t streaming_sessions = 0;
 };
 
@@ -379,8 +387,8 @@ private:
 	unique_ptr<quackapi_httplib::Server> server;
 	std::vector<std::thread> listen_threads;
 	std::atomic<bool> is_running {false};
-	std::atomic<idx_t> websocket_sessions {0};
-	idx_t websocket_session_limit = 1;
+	std::atomic<idx_t> open_streams {0};
+	idx_t stream_limit = 1;
 	unique_ptr<QuackapiRequestRing> request_ring;
 	QuackapiLive live;
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;

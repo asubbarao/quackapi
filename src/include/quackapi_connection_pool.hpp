@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -50,9 +51,24 @@ struct QuackapiConnectionTable {
 	size_t CountWaiting();
 };
 
-//! Fixed worker threads that wait for *requests*, not for connections. An idle
+//! How many threads a pool runs.
+struct QuackapiPoolLimits {
+	//! Threads that answer requests.
+	size_t workers;
+	//! The most there may be while others stand in for workers that a slow request holds up.
+	size_t max_workers;
+	//! Connections beyond the workers. 0 = no limit.
+	size_t max_pending;
+	//! Open streams, which are on top of both.
+	size_t max_streams;
+};
+
+//! Worker threads that wait for *requests*, not for connections. An idle
 //! keep-alive connection sits in epoll/kqueue and costs no thread; when bytes arrive,
 //! exactly one worker takes the connection, answers, and hands it back.
+//!
+//! A stream or WebSocket keeps its thread until it ends, and so does a slow query. Neither may
+//! use up the workers: another thread starts for each, and threads leave again when it is over.
 //!
 //! Installed as httplib's TaskQueue only for its lifecycle: httplib's accept loop
 //! calls enqueue() with a task that registers the socket here, which never blocks.
@@ -61,20 +77,35 @@ public:
 	//! Serves one request; false closes the connection. `last` asks for Connection: close.
 	using ServeRequest = std::function<bool(QuackapiConnection &connection, bool last)>;
 
-	//! At most `workers + max_pending` connections stay open (0 = no limit).
-	QuackapiConnectionPool(size_t workers, size_t max_pending, size_t max_requests, time_t idle_timeout_sec,
-	                       ServeRequest serve, std::shared_ptr<QuackapiConnectionTable> table);
+	QuackapiConnectionPool(QuackapiPoolLimits limits, size_t max_requests, time_t idle_timeout_sec, ServeRequest serve,
+	                       std::shared_ptr<QuackapiConnectionTable> table);
 	~QuackapiConnectionPool() override;
 
 	//! Takes ownership of the socket. False when the pool is full; the socket is closed.
 	bool Add(std::unique_ptr<QuackapiConnection> connection);
+
+	//! Called by a worker whose request became a stream: it no longer counts as one of the workers.
+	static void CurrentRequestStreams();
 
 	bool enqueue(std::function<void()> fn) override;
 	//! Answers the requests that already arrived, then joins the workers and closes the rest.
 	void shutdown() override;
 
 private:
-	void Work();
+	struct Worker {
+		std::thread thread;
+		//! steady_clock ticks since it took its request. 0 = waiting for one.
+		std::atomic<int64_t> busy_since {0};
+		std::atomic<bool> streaming {false};
+	};
+
+	void Work(Worker &self);
+	//! Starts the threads that are missing, and joins the ones that left.
+	void Staff();
+	//! True when there are more threads than needed and this one is to end.
+	bool Leave(Worker &self);
+	//! Threads to have now. The caller holds staff_mutex.
+	size_t Wanted() const;
 	//! Collects up to `capacity` (at most 2) readable connections; 0 on timeout, wake-up or error.
 	int Wait(QuackapiConnection **ready, int capacity, int timeout_ms);
 	void Serve(QuackapiConnection &connection);
@@ -83,7 +114,8 @@ private:
 	void Close(QuackapiConnection &connection);
 	void ExpireIdle();
 
-	const size_t max_connections;
+	const QuackapiPoolLimits limits;
+	size_t max_connections;
 	const size_t max_requests;
 	const int64_t idle_timeout;
 	const ServeRequest serve;
@@ -93,7 +125,13 @@ private:
 	std::atomic<bool> stopping {false};
 	std::atomic<int64_t> next_expiry {0};
 	const std::shared_ptr<QuackapiConnectionTable> table;
-	std::vector<std::thread> threads;
+
+	std::mutex staff_mutex;
+	std::list<Worker> staff, left;
+	std::atomic<size_t> streams {0};
+	//! More threads than `limits.workers` are running, so workers check whether to leave.
+	std::atomic<bool> extra {false};
+	std::thread manager;
 };
 
 } // namespace duckdb

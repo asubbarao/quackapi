@@ -303,4 +303,22 @@ string QuackapiJsonEscape(const string &input) {
 	return result;
 }
 
+bool QuackapiPathCapture(const string &segment, string &name, bool &rest) {
+	rest = false;
+	if (!segment.empty() && segment[0] == ':') {
+		name = segment.substr(1);
+		return true;
+	}
+	if (segment.size() < 2 || segment.front() != '{' || segment.back() != '}') {
+		return false;
+	}
+	name = segment.substr(1, segment.size() - 2);
+	const string suffix = ":path";
+	if (name.size() > suffix.size() && StringUtil::EndsWith(name, suffix)) {
+		name.resize(name.size() - suffix.size());
+		rest = true;
+	}
+	return true;
+}
+
 } // namespace duckdb

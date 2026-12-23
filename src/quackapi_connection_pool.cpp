@@ -2,11 +2,13 @@
 
 #ifdef QUACKAPI_EVENT_CONNECTIONS
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <stdexcept>
 
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/epoll.h>
@@ -19,6 +21,13 @@ namespace duckdb {
 
 //! How often idle connections are checked, and the longest a worker sleeps.
 static constexpr int EXPIRY_INTERVAL_MS = 1000;
+
+//! A worker that has been on one request for longer than this is held up, and another thread stands in.
+static constexpr int HELD_UP_MS = 250;
+//! How often to look for workers that are held up.
+static constexpr int STAFF_INTERVAL_MS = 50;
+//! Files that the process needs besides its connections: databases, temporary files, outgoing requests.
+static constexpr size_t OTHER_FILES = 256;
 
 static int64_t Now() {
 	return std::chrono::steady_clock::now().time_since_epoch().count();
@@ -42,12 +51,27 @@ size_t QuackapiConnectionTable::CountWaiting() {
 	return waiting;
 }
 
-QuackapiConnectionPool::QuackapiConnectionPool(size_t workers, size_t max_pending, size_t max_requests,
+//! How many of `wanted` files the process may have open, after raising its own limit as far as it may.
+//! Shells often start a process with 1024 (Linux) or 256 (macOS) although the system allows far more.
+static size_t AllowFiles(size_t wanted) {
+	rlimit files {};
+	if (getrlimit(RLIMIT_NOFILE, &files) != 0 || files.rlim_cur == RLIM_INFINITY || files.rlim_cur >= wanted) {
+		return wanted;
+	}
+	const auto before = static_cast<size_t>(files.rlim_cur);
+	files.rlim_cur = files.rlim_max == RLIM_INFINITY || files.rlim_max >= wanted ? wanted : files.rlim_max;
+	return setrlimit(RLIMIT_NOFILE, &files) == 0 ? static_cast<size_t>(files.rlim_cur) : before;
+}
+
+//! The pool and thread that serve the current request.
+static thread_local std::function<void()> *start_stream = nullptr;
+
+QuackapiConnectionPool::QuackapiConnectionPool(QuackapiPoolLimits limits_p, size_t max_requests,
                                                time_t idle_timeout_sec, ServeRequest serve_p,
                                                std::shared_ptr<QuackapiConnectionTable> table_p)
-    : max_connections(max_pending == 0 ? 0 : workers + max_pending), max_requests(max_requests),
-      idle_timeout(Ticks(std::chrono::seconds(idle_timeout_sec))), serve(std::move(serve_p)),
-      table(std::move(table_p)) {
+    : limits(limits_p), max_connections(limits.max_pending == 0 ? 0 : limits.workers + limits.max_pending),
+      max_requests(max_requests), idle_timeout(Ticks(std::chrono::seconds(idle_timeout_sec))),
+      serve(std::move(serve_p)), table(std::move(table_p)) {
 	bool ready;
 #ifdef __linux__
 	poller = epoll_create1(EPOLL_CLOEXEC);
@@ -62,14 +86,26 @@ QuackapiConnectionPool::QuackapiConnectionPool(size_t workers, size_t max_pendin
 	EV_SET(&event, 0, EVFILT_USER, EV_ADD, 0, 0, nullptr);
 	ready = poller >= 0 && kevent(poller, &event, 1, nullptr, 0, nullptr) == 0;
 #endif
+	if (max_connections > 0) {
+		const auto files = AllowFiles(max_connections + limits.max_streams + OTHER_FILES);
+		// Better to refuse a connection than to leave DuckDB without a file it needs.
+		max_connections = std::min(max_connections, files > 2 * OTHER_FILES ? files - OTHER_FILES : files / 2);
+	}
 	try {
 		if (!ready) {
 			throw std::runtime_error("quackapi: cannot create the HTTP connection poller");
 		}
-		threads.reserve(workers);
-		for (size_t i = 0; i < workers; i++) {
-			threads.emplace_back([this]() { Work(); });
-		}
+		Staff();
+		manager = std::thread([this]() {
+			while (!stopping.load(std::memory_order_acquire)) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(STAFF_INTERVAL_MS));
+				try {
+					Staff();
+				} catch (...) {
+					// The system has no thread to spare. The workers that are there carry on.
+				}
+			}
+		});
 	} catch (...) {
 		shutdown();
 		throw;
@@ -78,6 +114,67 @@ QuackapiConnectionPool::QuackapiConnectionPool(size_t workers, size_t max_pendin
 
 QuackapiConnectionPool::~QuackapiConnectionPool() {
 	shutdown();
+}
+
+size_t QuackapiConnectionPool::Wanted() const {
+	const auto open_streams = streams.load(std::memory_order_acquire);
+	size_t held_up = 0;
+	if (limits.max_workers > limits.workers) {
+		const auto since = Now() - Ticks(std::chrono::milliseconds(HELD_UP_MS));
+		for (auto &worker : staff) {
+			const auto busy_since = worker.busy_since.load(std::memory_order_relaxed);
+			held_up += busy_since != 0 && busy_since < since && !worker.streaming.load(std::memory_order_relaxed);
+		}
+	}
+	return std::min(limits.workers + held_up, limits.max_workers) + open_streams;
+}
+
+void QuackapiConnectionPool::Staff() {
+	std::list<Worker> gone;
+	{
+		std::lock_guard<std::mutex> guard(staff_mutex);
+		gone.swap(left);
+		if (!stopping.load(std::memory_order_acquire)) {
+			for (auto wanted = Wanted(); staff.size() < wanted;) {
+				staff.emplace_back();
+				auto &worker = staff.back();
+				try {
+					worker.thread = std::thread([this, &worker]() { Work(worker); });
+				} catch (...) {
+					staff.pop_back();
+					throw;
+				}
+			}
+			extra.store(staff.size() > limits.workers, std::memory_order_release);
+		}
+	}
+	for (auto &worker : gone) {
+		worker.thread.join();
+	}
+}
+
+bool QuackapiConnectionPool::Leave(Worker &self) {
+	if (!extra.load(std::memory_order_acquire)) {
+		return false;
+	}
+	std::lock_guard<std::mutex> guard(staff_mutex);
+	// shutdown() joins the threads that are still in `staff`.
+	if (stopping.load(std::memory_order_acquire) || staff.size() <= Wanted()) {
+		return false;
+	}
+	for (auto entry = staff.begin(); entry != staff.end(); ++entry) {
+		if (&*entry == &self) {
+			left.splice(left.end(), staff, entry);
+			break;
+		}
+	}
+	return true;
+}
+
+void QuackapiConnectionPool::CurrentRequestStreams() {
+	if (start_stream) {
+		(*start_stream)();
+	}
 }
 
 bool QuackapiConnectionPool::enqueue(std::function<void()> fn) {
@@ -90,7 +187,7 @@ bool QuackapiConnectionPool::Add(std::unique_ptr<QuackapiConnection> connection)
 	bool full;
 	{
 		std::lock_guard<std::mutex> guard(table->mutex);
-		full = max_connections > 0 && table->connections.size() >= max_connections;
+		full = max_connections > 0 && table->connections.size() >= max_connections + streams.load();
 		if (full) {
 			table->rejected++;
 		} else {
@@ -149,12 +246,29 @@ int QuackapiConnectionPool::Wait(QuackapiConnection **ready, int capacity, int t
 	return count;
 }
 
-void QuackapiConnectionPool::Work() {
+void QuackapiConnectionPool::Work(Worker &self) {
+	std::function<void()> become_stream = [this, &self]() {
+		if (self.streaming.exchange(true)) {
+			return;
+		}
+		streams.fetch_add(1);
+		try {
+			Staff();
+		} catch (...) {
+			// No thread to stand in. The stream still runs, on one of the workers.
+		}
+	};
+	start_stream = &become_stream;
 	QuackapiConnection *ready[2];
-	while (!stopping.load(std::memory_order_acquire)) {
+	while (!stopping.load(std::memory_order_acquire) && !Leave(self)) {
 		// One at a time: a second connection would wait behind this one's query.
 		if (Wait(ready, 1, EXPIRY_INTERVAL_MS) > 0) {
+			self.busy_since.store(Now(), std::memory_order_relaxed);
 			Serve(*ready[0]);
+			self.busy_since.store(0, std::memory_order_relaxed);
+			if (self.streaming.exchange(false)) {
+				streams.fetch_sub(1);
+			}
 			// With more ready requests than cores, a worker that kept taking new ones would
 			// hold its core while others, preempted halfway through a query, wait for it.
 			std::this_thread::yield();
@@ -163,7 +277,7 @@ void QuackapiConnectionPool::Work() {
 	}
 	// Requests that arrived before the stop still get an answer, with Connection: close.
 	// Room for two, because the wake-up event stays ready next to them.
-	for (int count; (count = Wait(ready, 2, 0)) > 0;) {
+	for (int count; stopping.load(std::memory_order_acquire) && (count = Wait(ready, 2, 0)) > 0;) {
 		for (int i = 0; i < count; i++) {
 			Serve(*ready[i]);
 		}
@@ -232,7 +346,10 @@ void QuackapiConnectionPool::ExpireIdle() {
 }
 
 void QuackapiConnectionPool::shutdown() {
-	stopping.store(true, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> guard(staff_mutex);
+		stopping.store(true, std::memory_order_release);
+	}
 #ifdef __linux__
 	if (wake_fd >= 0) {
 		// Stays readable: every sleeping worker wakes.
@@ -247,10 +364,16 @@ void QuackapiConnectionPool::shutdown() {
 		kevent(poller, &event, 1, nullptr, 0, nullptr);
 	}
 #endif
-	for (auto &thread : threads) {
-		thread.join();
+	if (manager.joinable()) {
+		manager.join();
 	}
-	threads.clear();
+	// Nobody starts or leaves any more.
+	for (auto workers : {&staff, &left}) {
+		for (auto &worker : *workers) {
+			worker.thread.join();
+		}
+		workers->clear();
+	}
 	while (!table->connections.empty()) {
 		Close(*table->connections.begin()->first);
 	}

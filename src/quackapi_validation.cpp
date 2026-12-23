@@ -1,5 +1,6 @@
 #include "quackapi_validation.hpp"
 
+#include "quackapi_param.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -491,7 +492,75 @@ LogicalType RestoreVariantLeaves(const LogicalType &intermediate_type, const Jso
 	return intermediate_type;
 }
 
+//! A large body that is wrong throughout gets an answer of a readable size.
+constexpr idx_t MAX_NESTED_ISSUES = 100;
+
+void FindNestedIssues(const JsonNode &node, const LogicalType &type, const string &loc, bool fields_required,
+                      vector<QuackapiValidationIssue> &issues) {
+	if (node.kind == JsonNodeKind::NIL || issues.size() >= MAX_NESTED_ISSUES) {
+		return;
+	}
+	auto inner_loc = [&](const string &segment) {
+		return loc.substr(0, loc.size() - 1) + "," + segment + "]";
+	};
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT:
+		if (node.kind != JsonNodeKind::OBJECT) {
+			issues.push_back({loc, "Input should be a valid dictionary or object", "type_error"});
+			return;
+		}
+		for (auto &child : StructType::GetChildTypes(type)) {
+			auto &name = child.first.GetIdentifierName();
+			auto child_loc = inner_loc("\"" + QuackapiJsonEscape(name) + "\"");
+			auto member = FindTransformMember(node, name);
+			if (member) {
+				FindNestedIssues(*member, child.second, child_loc, fields_required, issues);
+			} else if (fields_required && issues.size() < MAX_NESTED_ISSUES) {
+				issues.push_back({child_loc, "Field required", "missing"});
+			}
+		}
+		return;
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY: {
+		if (node.kind != JsonNodeKind::ARRAY) {
+			issues.push_back({loc, "Input should be a valid list", "type_error"});
+			return;
+		}
+		auto &child_type =
+		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		for (idx_t i = 0; i < node.children.size(); i++) {
+			FindNestedIssues(node.children[i], child_type, inner_loc(std::to_string(i)), fields_required, issues);
+		}
+		return;
+	}
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::MAP:
+	case LogicalTypeId::UNION:
+	case LogicalTypeId::VARIANT:
+		return;
+	default:
+		break;
+	}
+	Value value;
+	string message;
+	const bool scalar = node.kind != JsonNodeKind::OBJECT && node.kind != JsonNodeKind::ARRAY;
+	// The reader keeps no text for true and false, and both cast to every type that a number does.
+	if (!scalar || (node.kind != JsonNodeKind::BOOL && !QuackapiTryCast(Value(node.scalar), type, value, &message))) {
+		issues.push_back({loc, QuackapiTypeMessage(type), "type_error"});
+	}
+}
+
 } // namespace
+
+vector<QuackapiValidationIssue> QuackapiNestedIssues(const string &json, const LogicalType &type,
+                                                     const string &loc_json, bool fields_required) {
+	vector<QuackapiValidationIssue> issues;
+	JsonNode root;
+	if (JsonReader(json).ParseDocument(root)) {
+		FindNestedIssues(root, type, loc_json, fields_required, issues);
+	}
+	return issues;
+}
 
 string QuackapiValidationBodyPointerLoc(const string &pointer, const string &json_body) {
 	string result = "[\"body\"";

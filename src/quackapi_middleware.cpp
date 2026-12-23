@@ -1,4 +1,5 @@
 #include "quackapi_middleware.hpp"
+#include "quackapi_answer.hpp"
 
 #include <chrono>
 
@@ -310,19 +311,6 @@ bool IsForbiddenResponseHeader(const string &name) {
 	       lower == "transfer-encoding" || lower == "upgrade";
 }
 
-bool IsSafeResponseHeader(const string &name, const string &value) {
-	if (name.empty() || name.size() > 256 || value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES ||
-	    name.size() + value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES || IsForbiddenResponseHeader(name)) {
-		return false;
-	}
-	for (auto c : name) {
-		if (!IsHttpTokenChar(c)) {
-			return false;
-		}
-	}
-	return value.find('\r') == string::npos && value.find('\n') == string::npos;
-}
-
 void SetMiddlewareFailure(QuackapiMiddlewareContext &context, int32_t status = 500) {
 	context.status = status;
 	context.response_body =
@@ -540,6 +528,15 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 			}
 			QuackapiQueryDeadline deadline(connection, timeout_ms);
 			auto result = prepared->Execute(values);
+			QuackapiErrorAnswer answer;
+			if (result->HasError() && !deadline.Expired() && QuackapiAnswerForError(result->GetErrorObject(), answer)) {
+				// quackapi_error() in a middleware refuses the request, like allow = false.
+				context.status = answer.status;
+				context.response_body = std::move(answer.body);
+				context.response_headers.insert(context.response_headers.end(), answer.headers.begin(),
+				                                answer.headers.end());
+				return false;
+			}
 			if (result->HasError() || deadline.Expired()) {
 				SetMiddlewareFailure(context, deadline.Expired() ? 408 : 500);
 				return false;
@@ -594,7 +591,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 						if (!header_name.IsNull()) {
 							auto name = header_name.ToString();
 							auto value = header_value.ToString();
-							if (!IsSafeResponseHeader(name, value)) {
+							if (!QuackapiIsSafeResponseHeader(name, value)) {
 								SetMiddlewareFailure(context);
 								return false;
 							}
@@ -642,6 +639,19 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 		SetMiddlewareFailure(context);
 		return false;
 	}
+}
+
+bool QuackapiIsSafeResponseHeader(const string &name, const string &value) {
+	if (name.empty() || name.size() > 256 || value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES ||
+	    name.size() + value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES || IsForbiddenResponseHeader(name)) {
+		return false;
+	}
+	for (auto c : name) {
+		if (!IsHttpTokenChar(c)) {
+			return false;
+		}
+	}
+	return value.find('\r') == string::npos && value.find('\n') == string::npos;
 }
 
 MiddlewareDdlParserExtension::MiddlewareDdlParserExtension() {

@@ -94,7 +94,7 @@ int main() {
 			// A long-interval SSE stream shares admission with WebSockets and stops promptly.
 			Run(connection, "CREATE STREAM slow_sse GET '/slow-sse' WITH (interval='30s') AS SELECT 1 AS n");
 			Run(connection,
-			    "SELECT * FROM quackapi_serve(29334, host := '127.0.0.1', access_log := false, worker_threads := 2)");
+			    "SELECT * FROM quackapi_serve(29334, host := '127.0.0.1', access_log := false, max_streams := 1)");
 			std::atomic<bool> received {false};
 			std::thread reader([&received] {
 				quackapi_httplib::Client http("127.0.0.1", 29334);
@@ -146,13 +146,13 @@ int main() {
 		Expect(UpgradeStatus(BASE + "/rooms/lobby") == 422, "missing $nick: 422 before the upgrade");
 
 		{
-			// worker_threads := 2 admits one session, so HTTP keeps a worker.
+			// A session has its own thread, so HTTP keeps its workers. max_streams limits the sessions.
 			Run(connection, "SELECT * FROM quackapi_serve(29332, host := '127.0.0.1', access_log := false, "
-			                "worker_threads := 2)");
+			                "worker_threads := 1, max_streams := 1)");
 			ws::WebSocketClient first("ws://127.0.0.1:29332/rooms/lobby?nick=ada");
 			Expect(static_cast<bool>(first.connect()), "first session is admitted");
 			Expect(UpgradeStatus("ws://127.0.0.1:29332/rooms/lobby?nick=bob") == 503,
-			       "a session past half the workers gets 503");
+			       "a session past max_streams gets 503");
 			quackapi_httplib::Client http("127.0.0.1", 29332);
 			http.set_read_timeout(3, 0);
 			auto health = http.Get("/health");

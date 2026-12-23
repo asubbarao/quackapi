@@ -422,9 +422,10 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 	applied.push_back(StringUtil::Format("http read_timeout_sec=%d write_timeout_sec=%d "
 	                                     "(WHY: bound stalled clients so workers are not pinned forever)",
 	                                     opts.read_timeout_sec, opts.write_timeout_sec));
-	applied.push_back(StringUtil::Format("http worker_threads=%d (WHY: concurrent request handlers; cap prevents "
-	                                     "unbounded thread spawn under load)",
-	                                     opts.worker_threads));
+	applied.push_back(StringUtil::Format(
+	    "http worker_threads=%d (WHY: concurrent request handlers; cap prevents "
+	    "unbounded thread spawn under load)",
+	    opts.worker_threads > 0 ? opts.worker_threads : static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS)));
 	applied.push_back(StringUtil::Format("http payload_max_length=%llu (WHY: body size DoS guard — 413 above cap)",
 	                                     (unsigned long long)opts.max_request_bytes));
 	const string access_log_destination =
