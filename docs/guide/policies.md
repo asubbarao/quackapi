@@ -91,6 +91,35 @@ SELECT id, email, tenant_id FROM pol_users ORDER BY id;
 
 ---
 
+## What a route may do once a policy exists
+
+quackapi reads the SQL of every route, stream and middleware before it runs. Tables without a policy are not affected, except through the forms in the last row.
+
+| The SQL | What happens |
+|---------|--------------|
+| Reads and writes only tables without a policy | Runs unchanged |
+| Reads a protected table, also inside an `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY (SELECT …) TO` | The filter and masks apply. Without a login: **403** |
+| Writes to a protected table | **403** |
+| Writes to a table whose trigger reads or writes a protected table | **403** |
+| Uses something quackapi cannot look inside: a view, a macro, most table functions, a recursive CTE, `CREATE`, `ALTER`, `DROP`, or SQL from the request (`AS $sql`) | **403**, even when no protected table is involved |
+
+`unnest`, `range`, `generate_series`, `json_each` and `json_tree` are the table functions that are allowed. `quackapi_selfdispatch` answers 403 in its receipt.
+
+```sql
+-- orders has a policy, order_log does not
+CREATE ROUTE log_view POST '/log' REQUIRE jwt_pol AS
+INSERT INTO order_log SELECT id, now() FROM pol_orders RETURNING id;
+-- inserts only the orders this caller may see
+```
+
+A write to a protected table is refused because the policy says which rows a caller may see. It does not say which rows they may change.
+
+Every 403 from a policy writes the reason and the SQL to the server's error output. The client gets only the 403.
+
+A policy belongs to the table under every name it has: `orders`, `main.orders` and `mydb.orders` are the same table. Renaming a table does not move its policy, so bind it again after a rename.
+
+---
+
 ## Inspect
 
 ```sql
@@ -130,7 +159,6 @@ Names must be unique across both policy kinds.
 ## Design notes
 
 - Policies are **helpers**, not a full multi-tenant RBAC product.
-- With policy bindings present, view, table-macro, table-function and scalar-macro reads are rejected when their dependencies cannot be safely inspected. Scalar macros are rejected conservatively even if unrelated to the protected table.
 - Prefer JWT claims you control (`tenant`, `role`) over trusting query params.  
 - Combine with [CREATE GROUP](groups.md) so every `/api/v1/*` route requires the same auth scheme.
 
