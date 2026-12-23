@@ -332,6 +332,18 @@ public:
 private:
 	static void ListenThread(QuackapiHttpServer *server);
 	void HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! The stages of HandleRequest, in order. The request state they share is defined in quackapi_server.cpp.
+	bool ServeBuiltInRoute(struct QuackapiRequestRun &run);
+	bool MatchRoute(struct QuackapiRequestRun &run);
+	bool ServeStream(struct QuackapiRequestRun &run);
+	void ServeRoute(struct QuackapiRequestRun &run);
+	//! The stages of ServeRoute. Each calls the next; true means the request was answered and finished.
+	bool StartRoute(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	bool CollectRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	bool PrepareRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	bool BindRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	bool ExecuteRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	//! Before a WebSocket upgrade: match a WS stream, check policy/Origin and bind
 	//! its parameters. Returns true after answering 4xx over HTTP instead.
 	bool RejectWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
