@@ -2,6 +2,8 @@
 #include "quackapi_direct_select.hpp"
 
 #include "duckdb.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 
 #include <iostream>
 
@@ -160,6 +162,24 @@ int main() {
 	con.Query("CALL disable_logging()");
 	con.Query("SET enable_profiling = 'no_output'");
 	StepsAside(con, "SELECT 1", false);
+
+	// The Postgres extension registers an optimizer, which has nothing to do for a handler without a scan.
+	// A planner extension may change what a statement means, so it has its say.
+	DuckDB extended(nullptr);
+	auto &config = DBConfig::GetConfig(*extended.instance);
+	OptimizerExtension optimizer;
+	optimizer.optimize_function = [](OptimizerExtensionInput &, unique_ptr<LogicalOperator> &) {
+	};
+	OptimizerExtension::Register(config, optimizer);
+	Connection with_optimizer(extended);
+	Same(with_optimizer, "SELECT 'world' AS msg, 1 + 1 AS two");
+	PlannerExtension planner;
+	planner.post_bind_function = [](PlannerExtensionInput &, BoundStatement &) {
+		throw PermissionException("not allowed");
+	};
+	PlannerExtension::Register(config, planner);
+	Connection with_planner(extended);
+	StepsAside(with_planner, "SELECT 'world' AS msg", false);
 
 	if (failures == 0) {
 		std::cout << "direct select matches DuckDB\n";
