@@ -23,6 +23,12 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   run several processes on one port, pass `reuse_port := true` to each ([#78]).
 - **Writes that collide on one row are tried again** when that is safe, and answer 409 when it is not. They used to
   answer 500 ([#78]).
+- **`JSON`, `MAP`, `ARRAY`, `UNION`, `UHUGEINT` and `BIGNUM` columns are sent as JSON values**, not as strings. Remove
+  a second decode of a `JSON` column from clients, or select `payload::VARCHAR` to keep the string ([#108]).
+- **Timestamps are sent as RFC 3339**, `"2026-02-28T21:59:59.500000Z"`, and times with six digits, as FastAPI does
+  ([#108]). See [How values are written as JSON](docs/guide/routes-and-params.md#how-values-are-written-as-json).
+- A body that doesn't fit its `BODY TYPE` is rejected with the place that is wrong, such as
+  `["body","moves",0,"stock_id"]`, instead of `["body"]` ([#108]).
 - Less work per request: handlers are planned once instead of twice, handlers that read no table skip planning, and
   rows and JSON bodies are converted without extra queries ([#74], [#77], [#81]). Lookups by an indexed column and
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
@@ -33,6 +39,10 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Fixed
 
+- Requests that write an attached SQLite file at the same time are tried again, and answer 409 if the file stays
+  locked. They used to answer 500 ([#108]).
+- A busy server started with `block := true` usually crashed when it was told to stop. It now finishes the running
+  requests first ([#88]).
 - `/openapi.json` was invalid JSON when a parameter had certain defaults, such as a date ([#78]).
 - The process could crash on exit after an HTTPS call ([#66]).
 - Outbound calls handle relative redirects, 204 answers and the response size limit correctly ([#70]).
@@ -105,3 +115,5 @@ DuckDB 1.5.4.
 [#81]: https://github.com/asubbarao/quackapi/pull/81
 [#86]: https://github.com/asubbarao/quackapi/pull/86
 [#87]: https://github.com/asubbarao/quackapi/pull/87
+[#88]: https://github.com/asubbarao/quackapi/pull/88
+[#108]: https://github.com/asubbarao/quackapi/pull/108
