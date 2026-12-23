@@ -20,9 +20,9 @@ SELECT current_setting('quack_authentication_function'), current_setting('quack_
 quack_check_token	quack_nop_authorization
 
 query I
-SELECT * FROM quackapi_serve(29462, host := '127.0.0.1', access_log := false, http_client := 'httplib');
+SELECT * FROM quackapi_serve(29504, host := '127.0.0.1', access_log := false, http_client := 'httplib');
 ----
-http://127.0.0.1:29462
+http://127.0.0.1:29504
 
 query II
 SELECT current_setting('quack_authentication_function'), current_setting('quack_authorization_function');
@@ -30,7 +30,7 @@ SELECT current_setting('quack_authentication_function'), current_setting('quack_
 quack_check_token	quack_nop_authorization
 
 statement ok
-SELECT * FROM quackapi_stop(29462);
+SELECT * FROM quackapi_stop(29504);
 
 statement ok
 CREATE MACRO custom_quack_auth(sid, client_token, server_token) AS client_token = server_token;
@@ -50,9 +50,9 @@ SELECT current_setting('quack_authentication_function'), current_setting('quack_
 custom_quack_auth	custom_quack_authorize
 
 query I
-SELECT * FROM quackapi_serve(29462, host := '127.0.0.1', access_log := false, http_client := 'httplib');
+SELECT * FROM quackapi_serve(29504, host := '127.0.0.1', access_log := false, http_client := 'httplib');
 ----
-http://127.0.0.1:29462
+http://127.0.0.1:29504
 
 query II
 SELECT current_setting('quack_authentication_function'), current_setting('quack_authorization_function');
@@ -125,9 +125,9 @@ DROP AUTH bridge_keys;
 Dropped auth bridge_keys
 
 query I
-SELECT * FROM quackapi_stop(29462);
+SELECT * FROM quackapi_stop(29504);
 ----
-Stopped quackapi server on port 29462
+Stopped quackapi server on port 29504
 
 statement ok
 RESET GLOBAL quack_authentication_function;

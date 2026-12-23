@@ -45,7 +45,7 @@ SELECT repeat('x', 4096) AS value FROM range(1024);
 
 statement ok
 CREATE ROUTE nested_typed_post GET '/nested-typed-post' AS
-SELECT quackapi_post('http://127.0.0.1:29461/post-arrow', '', response_format := 'arrow').rows IS NOT NULL AS typed;
+SELECT quackapi_post('http://127.0.0.1:29500/post-arrow', '', response_format := 'arrow').rows IS NOT NULL AS typed;
 
 statement ok
 CREATE ROUTE post_empty_arrow POST '/post-empty-arrow' FORMAT ARROW AS
@@ -59,18 +59,18 @@ statement ok
 CREATE ROUTE post_bigrows POST '/post-bigrows' AS SELECT range AS n FROM range(10000);
 
 query I
-SELECT * FROM quackapi_serve(29461, host := '127.0.0.1', access_log := false);
+SELECT * FROM quackapi_serve(29500, host := '127.0.0.1', access_log := false);
 ----
-http://127.0.0.1:29461
+http://127.0.0.1:29500
 
 statement error
-SELECT quackapi_post('http://127.0.0.1:29461/post-arrow', '', 'application/json',
+SELECT quackapi_post('http://127.0.0.1:29500/post-arrow', '', 'application/json',
                      map(['Accept'], ['application/vnd.apache.arrow.stream;q=0']), response_format := 'arrow');
 ----
 response_format conflicts
 
 statement error
-SELECT quackapi_post('http://127.0.0.1:29461/post-arrow', '', 'application/json',
+SELECT quackapi_post('http://127.0.0.1:29500/post-arrow', '', 'application/json',
                      map(['Accept'], ['*/*;q=1, application/vnd.apache.arrow.stream;q=0']), response_format := 'arrow');
 ----
 response_format conflicts
@@ -78,7 +78,7 @@ response_format conflicts
 query I
 SELECT bool_and(receipt.error IS NULL AND receipt.rows IS NOT NULL)
 FROM (
-  SELECT quackapi_post('http://127.0.0.1:29461/post-negotiated', '', 'application/json',
+  SELECT quackapi_post('http://127.0.0.1:29500/post-negotiated', '', 'application/json',
                       map(keys, [wildcard, exact]), response_format := 'arrow') AS receipt
   FROM (SELECT unnest(['*/*', '*/*;q=0']) AS wildcard,
                unnest(['application/vnd.apache.arrow.stream;q=0.5', 'application/vnd.apache.arrow.stream;q=0.5']) AS exact,
@@ -88,13 +88,13 @@ FROM (
 true
 
 statement error
-SELECT quackapi_post('http://127.0.0.1:29461/post-arrow', '', 'application/json',
+SELECT quackapi_post('http://127.0.0.1:29500/post-arrow', '', 'application/json',
                      map(['Accept', 'accept'], ['*/*', 'application/vnd.apache.arrow.stream;q=0']), response_format := 'arrow');
 ----
 response_format conflicts
 
 statement error
-SELECT quackapi_post('http://127.0.0.1:29461/post-arrow', '', 'application/json',
+SELECT quackapi_post('http://127.0.0.1:29500/post-arrow', '', 'application/json',
                      map(['accept', 'Accept'], ['application/vnd.apache.arrow.stream;q=0', '*/*']), response_format := 'arrow');
 ----
 response_format conflicts
@@ -102,7 +102,7 @@ response_format conflicts
 query I
 SELECT bool_and(receipt.error IS NULL AND receipt.rows IS NOT NULL)
 FROM (
-  SELECT quackapi_post('http://127.0.0.1:29461/post-negotiated', '', 'application/json',
+  SELECT quackapi_post('http://127.0.0.1:29500/post-negotiated', '', 'application/json',
                       map(['Accept'], [accept]), response_format := 'arrow') AS receipt
   FROM (SELECT unnest(['*/*', 'application/*', 'application/vnd.apache.arrow.stream;q=0.5']) AS accept)
 );
@@ -118,14 +118,14 @@ SELECT bool_and(receipt.error IS NULL AND receipt.status = 200
        AND receipt.rows[1].value.bytes::BLOB = from_hex('00ff')
        AND receipt.rows[1].value.amount = 12345678901234567890.1234::DECIMAL(24,4))
 FROM (
-  SELECT quackapi_post('http://127.0.0.1:29461/native-variant-' || format, '', response_format := format) AS receipt
+  SELECT quackapi_post('http://127.0.0.1:29500/native-variant-' || format, '', response_format := format) AS receipt
   FROM (SELECT unnest(['arrow', 'parquet']) AS format)
 );
 ----
 true
 
 query I
-SELECT (quackapi_post('http://127.0.0.1:29461/post-arrow', '', response_format := 'arrow')).status;
+SELECT (quackapi_post('http://127.0.0.1:29500/post-arrow', '', response_format := 'arrow')).status;
 ----
 200
 
@@ -140,7 +140,7 @@ SELECT r.rows IS NOT NULL AND len(r.rows) = 1
        AND r.rows[1].null_value IS NULL
        AND octet_length(r.body_blob) > 0
        AND starts_with(r.headers['Content-Type'], 'application/vnd.apache.arrow.stream')
-FROM (SELECT quackapi_post('http://127.0.0.1:29461/post-arrow', '', response_format := 'arrow') AS r);
+FROM (SELECT quackapi_post('http://127.0.0.1:29500/post-arrow', '', response_format := 'arrow') AS r);
 ----
 true
 
@@ -155,8 +155,8 @@ SELECT arrow.status = 200
        AND parquet.columns[1].name = 'empty_i' AND parquet.columns[1].type = get_type(NULL::INTEGER)
        AND parquet.columns[2].name = 'empty_d' AND parquet.columns[2].type = get_type(NULL::DECIMAL(6,2))
 FROM (
-  SELECT quackapi_post('http://127.0.0.1:29461/post-empty-arrow', '', response_format := 'arrow') AS arrow,
-         quackapi_post('http://127.0.0.1:29461/post-empty-parquet', '', response_format := 'parquet') AS parquet
+  SELECT quackapi_post('http://127.0.0.1:29500/post-empty-arrow', '', response_format := 'arrow') AS arrow,
+         quackapi_post('http://127.0.0.1:29500/post-empty-parquet', '', response_format := 'parquet') AS parquet
 );
 ----
 true
@@ -167,7 +167,7 @@ SELECT status = 200 AND rows IS NOT NULL AND len(rows) = 1
        AND rows[1].big_value = 9007199254740993
        AND rows[1].decimal_value = 12345678901234567890.1234::DECIMAL(24, 4)
        AND variant_typeof(rows[1].ts_value) = 'TIMESTAMP_MICROS_TZ'
-FROM quackapi_post('http://127.0.0.1:29461/post-arrow', '', response_format := 'arrow');
+FROM quackapi_post('http://127.0.0.1:29500/post-arrow', '', response_format := 'arrow');
 ----
 true
 
@@ -180,7 +180,7 @@ SELECT r.rows IS NOT NULL AND len(r.rows) = 1
        AND r.rows[1].null_value IS NULL
        AND octet_length(r.body_blob) > 0
        AND starts_with(r.headers['Content-Type'], 'application/vnd.apache.parquet')
-FROM (SELECT quackapi_post('http://127.0.0.1:29461/post-parquet', '', response_format := 'parquet') AS r);
+FROM (SELECT quackapi_post('http://127.0.0.1:29500/post-parquet', '', response_format := 'parquet') AS r);
 ----
 true
 
@@ -189,19 +189,19 @@ SELECT status = 200 AND rows IS NOT NULL AND len(rows) = 1
        AND rows[1].big_value = 9007199254740993
        AND rows[1].decimal_value = 12345678901234567890.1234::DECIMAL(24, 4)
        AND variant_typeof(rows[1].ts_value) = 'TIMESTAMP_MICROS_TZ'
-FROM quackapi_post('http://127.0.0.1:29461/post-parquet', '', response_format := 'parquet');
+FROM quackapi_post('http://127.0.0.1:29500/post-parquet', '', response_format := 'parquet');
 ----
 true
 
 query I
 SELECT r.rows IS NULL AND r.status = 200 AND r.body_blob IS NOT NULL
-FROM (SELECT quackapi_post('http://127.0.0.1:29461/post-arrow', '') AS r);
+FROM (SELECT quackapi_post('http://127.0.0.1:29500/post-arrow', '') AS r);
 ----
 true
 
 query I
 SELECT r.status = 200 AND r.rows IS NULL AND r.error IS NOT NULL AND r.body_blob IS NOT NULL
-FROM (SELECT quackapi_post('http://127.0.0.1:29461/post-json', '', response_format := 'arrow') AS r);
+FROM (SELECT quackapi_post('http://127.0.0.1:29500/post-json', '', response_format := 'arrow') AS r);
 ----
 true
 
@@ -220,7 +220,7 @@ SET quackapi_max_response_bytes = 65536;
 query I
 SELECT status = 200 AND rows IS NULL AND columns IS NULL AND error IS NOT NULL
        AND octet_length(body_blob) <= 65536
-FROM quackapi_post('http://127.0.0.1:29461/post-expanded-parquet', '', response_format := 'parquet');
+FROM quackapi_post('http://127.0.0.1:29500/post-expanded-parquet', '', response_format := 'parquet');
 ----
 true
 
@@ -235,21 +235,21 @@ RESET quackapi_max_response_bytes;
 
 query I
 SELECT status = 200 AND rows IS NULL AND error IS NOT NULL AND body_blob IS NOT NULL
-FROM quackapi_post('http://127.0.0.1:29461/post-json', '', response_format := 'arrow');
+FROM quackapi_post('http://127.0.0.1:29500/post-json', '', response_format := 'arrow');
 ----
 true
 
 query I
 SELECT bool_and(
-           CASE WHEN url = 'http://127.0.0.1:29461/post-arrow'
+           CASE WHEN url = 'http://127.0.0.1:29500/post-arrow'
                 THEN receipt.rows IS NOT NULL AND receipt.status = 200
                 ELSE receipt.rows IS NULL AND receipt.status = 404
            END
        )
 FROM (
     SELECT url, quackapi_post(url, '', response_format := 'arrow') AS receipt
-    FROM (SELECT unnest(['http://127.0.0.1:29461/post-arrow',
-                         'http://127.0.0.1:29461/not-found']) AS url) AS endpoints
+    FROM (SELECT unnest(['http://127.0.0.1:29500/post-arrow',
+                         'http://127.0.0.1:29500/not-found']) AS url) AS endpoints
 );
 ----
 true
@@ -260,7 +260,7 @@ SET quackapi_max_response_bytes = 1000;
 
 query I
 SELECT r.status = 200 AND r.error IS NOT NULL AND r.rows IS NULL
-FROM (SELECT quackapi_post('http://127.0.0.1:29461/post-bigrows', '') AS r);
+FROM (SELECT quackapi_post('http://127.0.0.1:29500/post-bigrows', '') AS r);
 ----
 true
 
