@@ -42,7 +42,17 @@ What this replaces in an ordinary stack:
 
 Three things to know before building on it.
 
-**An array of dispatches has no order.** The six ordered steps failed when I dispatched them as `array_agg(quackapi_selfdispatch(sql) ORDER BY step)`, and also through `UNNEST … WITH ORDINALITY`: across 6 runs each, the dependent steps answered 422 in varying places, because the rows run in parallel. Three ways gave the right order every time: a recursive CTE that takes one step per iteration, one program built with `string_agg(sql, '; ' ORDER BY step)`, and `SET quackapi_selfdispatch_max_threads = 0` with a sorted subquery. duckstack's own rule says the same: steps that depend on each other go in one statement or in the next CTE's dispatch.
+**Dispatch is parallel by default, and one setting makes it procedural.** My first test of ordered steps was wrong: I ran the dispatches at the default setting, where up to 256 rows are dispatched at once, and blamed the pattern. Run again with every step a self-dispatch and a sequence recording the real order:
+
+| Shape (six dependent steps, 8 to 10 runs each) | Default (parallel) | `SET quackapi_selfdispatch_max_threads = 0` |
+|---|---|---|
+| `UNNEST([...]) WITH ORDINALITY`, then `array_agg(selfdispatch(sql) ORDER BY idx)`, then `CROSS JOIN UNNEST` | Steps race | Ran 1, 2, 3, 4, 5, 6 every time, all 200 |
+| Sorted subquery, then `array_agg(selfdispatch(sql))` | Steps race | In order every time |
+| `string_agg(sql, ';' ORDER BY idx)` into one dispatch (duckstack's `async.sql`) | In order every time | In order every time |
+| Recursive CTE, one step per iteration | In order every time | In order every time |
+| Shuffled rows with only `array_agg(... ORDER BY step)` | Steps race | Ran in the rows' own order, not sorted |
+
+So the ordinality pattern does run statements procedurally. The order comes from the rows as they arrive, which is what `WITH ORDINALITY` over an array fixes. `ORDER BY` inside `array_agg` alone sorts the receipts and not the execution. One oddity to look at: a list built with `list(sql ORDER BY step)` in one CTE and unnested with ordinality in the next ran 6, 5, 4, 3, 2, 1 every time.
 
 **The receipt is the error handling.** A dispatched program that fails does not fail the outer query. It returns a receipt with status 422. A route that forgets to check it answers 200 with the failure inside.
 

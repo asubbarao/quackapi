@@ -4,7 +4,27 @@ INSTALL quackapi FROM community;
 LOAD quackapi;
 CREATE MACRO quote_literal(s) AS chr(39) || replace(s, chr(39), chr(39) || chr(39)) || chr(39);
 
-.print == 1. Ordered procedural steps in one statement: a recursive CTE runs one step per iteration
+.print == 1. Ordered procedural steps, every step a self-dispatch: UNNEST ... WITH ORDINALITY gives the order,
+-- array_agg(selfdispatch(sql) ORDER BY idx) runs them, CROSS JOIN UNNEST reads the receipts.
+-- Dispatch is parallel by default (up to 256 tasks), so dependent steps need this one setting to run in row order.
+SET quackapi_selfdispatch_max_threads = 0;
+WITH steps AS (
+    SELECT step.executable_sql, step.idx
+    FROM UNNEST([
+        'CREATE TABLE ordered_scratch (id INTEGER)',
+        'ALTER TABLE ordered_scratch ADD COLUMN label VARCHAR',
+        'ALTER TABLE ordered_scratch ADD COLUMN amount DOUBLE',
+        'INSERT INTO ordered_scratch SELECT i, ''row '' || i, i * 1.5 FROM range(3) r(i)',
+        'SELECT count(*) AS n, sum(amount) AS total FROM ordered_scratch',
+        'DROP TABLE ordered_scratch'
+    ]) WITH ORDINALITY AS step(executable_sql, idx)
+), dispatched AS (
+    SELECT array_agg({idx: idx, receipt: quackapi_selfdispatch(executable_sql)} ORDER BY idx) AS receipts FROM steps
+)
+SELECT r.idx, r.receipt.status, r.receipt.rows FROM dispatched CROSS JOIN UNNEST(receipts) AS t(r);
+RESET quackapi_selfdispatch_max_threads;
+
+.print == 1a. The same without the setting: a recursive CTE runs one step per iteration
 -- and takes the next step only if the one before answered 200. The source rows are out of order on purpose.
 WITH RECURSIVE steps(step, executable_sql) AS (VALUES
     (4, 'INSERT INTO scratch SELECT i, ''row '' || i, i * 1.5 FROM range(3) r(i)'),
@@ -22,7 +42,7 @@ WITH RECURSIVE steps(step, executable_sql) AS (VALUES
 )
 SELECT step, receipt.status, receipt.rows FROM walk WHERE step > 0 ORDER BY step;
 
-.print == 1b. The same steps dispatched as one array have no order: they run in parallel and the dependent ones fail
+.print == 1b. At the default setting the rows of one array are dispatched in parallel, so dependent steps race
 WITH steps(step, executable_sql) AS (VALUES
     (1, 'CREATE TABLE scratch2 (id INTEGER)'), (2, 'ALTER TABLE scratch2 ADD COLUMN label VARCHAR'),
     (3, 'ALTER TABLE scratch2 ADD COLUMN amount DOUBLE'), (4, 'DROP TABLE scratch2')
