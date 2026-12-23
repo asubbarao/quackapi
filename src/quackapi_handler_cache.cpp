@@ -1,0 +1,106 @@
+#include "quackapi_handler_cache.hpp"
+#include "quackapi_direct_select.hpp"
+
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/prepared_statement.hpp"
+
+#include <algorithm>
+
+namespace duckdb {
+
+QuackapiCatalogStamp QuackapiHandlerCache::Stamp(Connection &con) {
+	QuackapiCatalogStamp stamp;
+	auto &context = *con.context;
+	try {
+		context.RunFunctionInTransaction([&]() {
+			stamp.default_database = DatabaseManager::GetDefaultDatabase(context);
+			bool default_versioned = false;
+			for (auto &database : DatabaseManager::Get(context).GetDatabases()) {
+				auto &catalog = database->GetCatalog();
+				// Asking an external catalog could open a remote transaction. A handler that reads one
+				// is never stored, so it only matters here as the place unqualified names resolve.
+				if (!catalog.IsDuckCatalog()) {
+					continue;
+				}
+				auto version = catalog.GetCatalogVersion(context);
+				if (!version.IsValid()) {
+					continue;
+				}
+				stamp.versions.emplace_back(catalog.GetOid(), version.GetIndex());
+				if (database->GetName() == stamp.default_database) {
+					default_versioned = true;
+				}
+			}
+			std::sort(stamp.versions.begin(), stamp.versions.end());
+			stamp.valid = default_versioned;
+		});
+	} catch (std::exception &) {
+		// For example a database detached underneath us: describe the handler afresh.
+		stamp.valid = false;
+	}
+	return stamp;
+}
+
+shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(const string &sql,
+                                                                      const QuackapiCatalogStamp &stamp) {
+	std::lock_guard<std::mutex> guard(mutex);
+	auto entry = entries.find(sql);
+	if (entry == entries.end() || !(entry->second->stamp == stamp)) {
+		return nullptr;
+	}
+	return entry->second;
+}
+
+static bool HasVersions(const StatementProperties &properties) {
+	for (auto &entry : properties.read_databases) {
+		if (!entry.second.catalog_version.IsValid()) {
+			return false;
+		}
+	}
+	for (auto &entry : properties.modified_databases) {
+		if (!entry.second.identity.catalog_version.IsValid()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void QuackapiHandlerCache::Store(Connection &con, const string &sql, const QuackapiCatalogStamp &stamp,
+                                 const PreparedStatement &prepared) {
+	if (!stamp.valid || !HasVersions(prepared.GetStatementProperties())) {
+		return;
+	}
+	switch (prepared.GetStatementType()) {
+	case StatementType::SELECT_STATEMENT:
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
+		break;
+	default:
+		return;
+	}
+	auto statements = con.ExtractStatements(sql);
+	// A PRAGMA expands into other statements each time it runs, so its text does not describe it.
+	if (statements.size() != 1 || statements[0]->type != prepared.GetStatementType()) {
+		return;
+	}
+	auto signature = make_shared_ptr<QuackapiHandlerSignature>();
+	signature->statement = std::move(statements[0]);
+	signature->named_parameters = prepared.GetNamedParameterMap();
+	signature->expected_types = prepared.GetExpectedParameterTypes();
+	signature->stamp = stamp;
+	signature->direct = QuackapiDirectSelect::IsCandidate(*signature->statement);
+
+	std::lock_guard<std::mutex> guard(mutex);
+	if (entries.size() >= MAX_ENTRIES && entries.find(sql) == entries.end()) {
+		entries.clear();
+	}
+	entries[sql] = std::move(signature);
+}
+
+} // namespace duckdb

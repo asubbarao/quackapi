@@ -15,6 +15,7 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
+#include "quackapi_handler_cache.hpp"
 #include "quackapi_server.hpp"
 
 namespace duckdb {
@@ -270,6 +271,9 @@ public:
 	vector<QuackapiRoute> SnapshotRoutes();
 	//! Shared immutable view for the HTTP hot path (refcount only — no deep copy).
 	shared_ptr<const vector<QuackapiRoute>> LiveRoutes();
+	QuackapiHandlerCache &HandlerCache() {
+		return handler_cache;
+	}
 
 	//! CREATE [OR REPLACE] STREAM. Throws on duplicate name unless or_replace.
 	void AddStream(const QuackapiStream &stream, bool or_replace);
@@ -402,6 +406,8 @@ private:
 	vector<QuackapiRoute> routes;
 	//! Published under routes_mutex; readers take a shared_ptr copy and drop the lock.
 	shared_ptr<const vector<QuackapiRoute>> routes_live;
+
+	QuackapiHandlerCache handler_cache;
 
 	std::mutex streams_mutex;
 	vector<QuackapiStream> streams;

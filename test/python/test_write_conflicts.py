@@ -72,16 +72,14 @@ def post(port, path):
         return error.code, json.loads(error.read())
 
 
-def main():
-    binary, extension = sys.argv[1:]
-    extension = str(Path(extension).resolve()).replace("'", "''")
+def check(binary, extension, handler_cache):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     shell = Shell(
         binary,
         f"LOAD '{extension}';{ROUTES}"
-        f"FROM quackapi_serve({port}, access_log := false, http_client := 'httplib');"
+        f"FROM quackapi_serve({port}, access_log := false, http_client := 'httplib', handler_cache := {handler_cache});"
         f"FROM quackapi_wait({port}, 10000);",
     )
     try:
@@ -124,9 +122,19 @@ def main():
             shell.run("ROLLBACK;")
             assert shell.run("SELECT sum(n) FROM calls;") == ["1"]
             assert post(port, "/calls-out") == (200, [{"n": 1001}])
-        print("Write conflicts: concurrent updates and upserts all applied; a held row and a calling handler gave 409")
+        print(
+            f"Write conflicts, handler_cache {handler_cache}: concurrent updates and upserts all applied; a held row and a calling handler gave 409"
+        )
     finally:
         shell.close()
+
+
+def main():
+    binary, extension = sys.argv[1:]
+    extension = str(Path(extension).resolve()).replace("'", "''")
+    # The handler cache runs a repeat request's statement on a path of its own.
+    for handler_cache in ("true", "false"):
+        check(binary, extension, handler_cache)
 
 
 if __name__ == "__main__":

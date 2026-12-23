@@ -8,7 +8,6 @@
 #include "duckdb/function/window_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
-#include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -213,10 +212,11 @@ bool QuackapiIsWriteConflict(QueryResult &result) {
 	       StringUtil::Contains(error, "constraint violation");
 }
 
-unique_ptr<QueryResult> QuackapiExecuteHandler(Connection &con, PreparedStatement &prepared, const string &sql,
-                                               identifier_map_t<BoundParameterData> &values,
+unique_ptr<QueryResult> QuackapiExecuteHandler(Connection &con, const string &sql,
+                                               const identifier_map_t<BoundParameterData> &values,
+                                               const std::function<unique_ptr<QueryResult>()> &execute,
                                                const std::function<bool()> &stop) {
-	auto result = prepared.Execute(values);
+	auto result = execute();
 	if (!QuackapiIsWriteConflict(*result) && !IsDuplicateKey(*result)) {
 		return result;
 	}
@@ -240,7 +240,7 @@ unique_ptr<QueryResult> QuackapiExecuteHandler(Connection &con, PreparedStatemen
 		if (stop()) {
 			break;
 		}
-		auto next = prepared.Execute(values);
+		auto next = execute();
 		// An interrupt from `stop` during this run says less than the conflict that preceded it.
 		if (next->HasError() && stop()) {
 			break;
