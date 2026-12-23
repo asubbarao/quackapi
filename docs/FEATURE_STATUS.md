@@ -23,7 +23,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
 | Row access and masking policies | [Policies](guide/policies.md) | `quackapi_policy.test` |
 | Route groups with a shared prefix and sign-in | [Groups](guide/groups.md) | `quackapi_group.test` |
-| List and get endpoints made from a table | [Table API](guide/table-api.md) | `quackapi_table_api.test` |
+| A whole API made from a table: list, filter, sort, get, create, replace, update, delete | [Table API](guide/table-api.md) | `quackapi_table_api*.test`, `test/python/test_write_conflicts.py` |
 | SQL before and after each request | [Middleware](MIDDLEWARE.md) | `quackapi_middleware.test` |
 | Rate limits | [DDL reference](reference/ddl.md) | `quackapi_rate_limit.test` |
 | Server-sent events and WebSockets | [Streams](guide/stream.md) | `quackapi_stream.test`, `test/cpp/quackapi_websocket_test.cpp` |

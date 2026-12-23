@@ -51,6 +51,7 @@ set(EXTENSION_SOURCES
     src/quackapi_live_functions.cpp
     src/quackapi_middleware.cpp
     src/quackapi_table_api.cpp
+    src/quackapi_table_routes.cpp
     src/quackapi_openapi.cpp
     src/quackapi_param.cpp
     src/quackapi_password.cpp

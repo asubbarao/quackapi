@@ -6,10 +6,14 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 
+#include "quackapi_api_keys.hpp"
+#include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
+#include "quackapi_ddl.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_table_api.hpp"
+#include "quackapi_table_routes.hpp"
 #include "quackapi_util.hpp"
 
 namespace duckdb {
@@ -30,26 +34,66 @@ bool IsSafeParamName(const string &name) {
 	return true;
 }
 
+//! The write operations as WRITABLE (...) names them, in the order their routes are made.
+struct WriteOperation {
+	const char *name;
+	QuackapiTableOperation operation;
+};
+
+const WriteOperation WRITE_OPERATIONS[] = {{"CREATE", QuackapiTableOperation::CREATE},
+                                           {"REPLACE", QuackapiTableOperation::REPLACE},
+                                           {"UPDATE", QuackapiTableOperation::UPDATE},
+                                           {"DELETE", QuackapiTableOperation::REMOVE}};
+
 struct TableApiStatement {
 	static constexpr const char *FUNCTION = "quackapi_apply_table_api";
 
+	bool drop = false;
 	bool or_replace = false;
 	string table;
 	string base_path; // empty => default '/<table>'
 	string key = "id";
+	vector<QuackapiTableOperation> writes; // empty => read-only
+	string require_auth;
+	string read_scope;
+	string write_scope;
+	string group_name;
 
 	string ToString() const {
-		return "CREATE API FOR TABLE " + table;
+		return (drop ? "DROP API FOR TABLE " : "CREATE API FOR TABLE ") + table;
 	}
 	string Apply(ClientContext &context);
 };
 
+//! WRITABLE, or WRITABLE (CREATE, REPLACE, UPDATE, DELETE) with any of the four. `rest` starts after the keyword.
+bool ParseWrites(string &rest, vector<QuackapiTableOperation> &writes) {
+	string list = "CREATE,REPLACE,UPDATE,DELETE";
+	if (!rest.empty() && rest[0] == '(' && !QuackapiConsumeParens(rest, list)) {
+		return false;
+	}
+	case_insensitive_set_t names;
+	for (auto &item : StringUtil::Split(list, ',')) {
+		names.insert(QuackapiTrim(item));
+	}
+	writes.clear();
+	for (auto &write : WRITE_OPERATIONS) {
+		if (names.erase(write.name) > 0) {
+			writes.push_back(write.operation);
+		}
+	}
+	return names.empty() && !writes.empty();
+}
+
 //! Grammar:
 //!   CREATE [OR REPLACE] API FOR TABLE <table> [AT '<base>'] [KEY '<column>']
+//!     [WRITABLE [(CREATE, REPLACE, UPDATE, DELETE)]] [REQUIRE <auth>]
+//!     [SCOPE '<scopes>'] [READ SCOPE '<scopes>'] [WRITE SCOPE '<scopes>'] [[IN] GROUP <group>]
+//!   DROP API FOR TABLE <table>
 ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
 	TableApiStatement statement;
-	if (!QuackapiConsumeCreate(rest, "API FOR TABLE", statement.or_replace)) {
+	statement.drop = QuackapiConsumePrefix(rest, "DROP API FOR TABLE");
+	if (!statement.drop && !QuackapiConsumeCreate(rest, "API FOR TABLE", statement.or_replace)) {
 		// Not ours — let the core parser (or another extension) handle it.
 		return ParserExtensionParseResult();
 	}
@@ -64,8 +108,12 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 	if (statement.table.find('\'') != string::npos) {
 		return ParserExtensionParseResult("CREATE API FOR TABLE: invalid table name");
 	}
+	if (statement.drop) {
+		return rest.empty() ? QuackapiStatement<TableApiStatement>::Parsed(std::move(statement))
+		                    : ParserExtensionParseResult("DROP API FOR TABLE expects a table name and nothing else");
+	}
 
-	// Optional clauses in any order: AT '<base>', KEY '<column>'
+	// Optional clauses in any order.
 	while (!rest.empty()) {
 		if (QuackapiConsumePrefix(rest, "AT")) {
 			if (!QuackapiConsumeQuoted(rest, statement.base_path) || statement.base_path.empty() ||
@@ -75,6 +123,37 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 		} else if (QuackapiConsumePrefix(rest, "KEY")) {
 			if (!QuackapiConsumeQuoted(rest, statement.key) || statement.key.empty()) {
 				return ParserExtensionParseResult("CREATE API FOR TABLE: KEY expects a quoted 'column'");
+			}
+		} else if (QuackapiConsumeKeyword(rest, "WRITABLE")) {
+			if (!ParseWrites(rest, statement.writes)) {
+				return ParserExtensionParseResult(
+				    "CREATE API FOR TABLE: WRITABLE expects nothing, or any of (CREATE, REPLACE, UPDATE, DELETE)");
+			}
+		} else if (QuackapiConsumePrefix(rest, "REQUIRE")) {
+			if (!QuackapiConsumeIdentifier(rest, statement.require_auth)) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: REQUIRE expects an auth name");
+			}
+		} else if (QuackapiConsumePrefix(rest, "SCOPE")) {
+			string scopes;
+			auto error = QuackapiConsumeScopes(rest, scopes);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
+			}
+			statement.read_scope = QuackapiNormalizeScopes(statement.read_scope + " " + scopes);
+			statement.write_scope = QuackapiNormalizeScopes(statement.write_scope + " " + scopes);
+		} else if (QuackapiConsumePrefix(rest, "READ SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, statement.read_scope);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
+			}
+		} else if (QuackapiConsumePrefix(rest, "WRITE SCOPE")) {
+			auto error = QuackapiConsumeScopes(rest, statement.write_scope);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
+			}
+		} else if (QuackapiConsumePrefix(rest, "GROUP") || QuackapiConsumePrefix(rest, "IN GROUP")) {
+			if (!QuackapiConsumeIdentifier(rest, statement.group_name)) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: GROUP expects a group name");
 			}
 		} else {
 			return ParserExtensionParseResult("CREATE API FOR TABLE: unexpected clause \"" + rest + "\"");
@@ -91,68 +170,41 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 
 string TableApiStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
+	if (drop) {
+		auto dropped = state.DropTableApi(table);
+		if (dropped == 0) {
+			throw InvalidInputException("Table \"%s\" has no API", table);
+		}
+		return StringUtil::Format("Dropped API for %s: %d routes", table, dropped);
+	}
 
 	auto base = base_path.empty() ? ("/" + table) : base_path;
 	// Normalize: no trailing slash (except the root itself).
 	while (base.size() > 1 && base.back() == '/') {
 		base.pop_back();
 	}
-	auto quoted_table = QuackapiQuoteIdentifier(table);
-	auto quoted_key = QuackapiQuoteIdentifier(key);
-
-	// GET <base>  -> list
-	QuackapiRoute list_route;
-	list_route.name = table + "_list";
-	list_route.method = "GET";
-	list_route.pattern = base;
-	list_route.handler_sql =
-	    "SELECT * FROM " + quoted_table + " ORDER BY " + quoted_key + " LIMIT $limit OFFSET $offset";
-	QuackapiParamSpec limit;
-	limit.name = "limit";
-	limit.type_name = "INTEGER";
-	limit.has_default = true;
-	limit.default_raw = "100";
-	limit.has_ge = true;
-	limit.ge = Value::INTEGER(1);
-	limit.has_le = true;
-	limit.le = Value::INTEGER(1000);
-	QuackapiParamSpec offset;
-	offset.name = "offset";
-	offset.type_name = "BIGINT";
-	offset.has_default = true;
-	offset.default_raw = "0";
-	offset.has_ge = true;
-	offset.ge = Value::INTEGER(0);
-	list_route.params = {limit, offset};
-	list_route.status = 200;
-
-	// GET <base>/:<key>  -> by key
-	QuackapiRoute get_route;
-	get_route.name = table + "_get";
-	get_route.method = "GET";
-	get_route.pattern = base + "/:" + key;
-	get_route.handler_sql = "SELECT * FROM " + quoted_table + " WHERE " + quoted_key + " = $" + key;
-	get_route.status = 200;
-
-	// Validate handlers before mutating the registry (CREATE ROUTE parity) so a
-	// missing table cannot leave list/get routes that 500 on first request.
-	{
-		Connection con(*context.db);
-		auto prepared_list = con.Prepare(list_route.handler_sql);
-		if (prepared_list->HasError()) {
-			throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", table,
-			                            prepared_list->GetError());
-		}
-		auto prepared_get = con.Prepare(get_route.handler_sql);
-		if (prepared_get->HasError()) {
-			throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", table,
-			                            prepared_get->GetError());
-		}
+	QuackapiAuth auth;
+	if (!require_auth.empty() && !state.GetAuth(require_auth, auth)) {
+		throw InvalidInputException("Auth \"%s\" does not exist", require_auth);
 	}
 
-	state.AddRoutes({list_route, get_route}, or_replace);
-
-	return StringUtil::Format("API for %s: GET %s, GET %s/:%s", table, base, base, key);
+	Connection con(*context.db);
+	auto routes = QuackapiMakeTableRoutes(con, table, base == "/" ? string() : base, key, writes);
+	string message;
+	for (auto &route : routes) {
+		if (route.pattern.empty()) {
+			route.pattern = "/";
+		}
+		route.require_auth = require_auth;
+		route.require_scope = route.method == "GET" ? read_scope : write_scope;
+		route.group_name = group_name;
+		if (!route.group_name.empty()) {
+			QuackapiJoinGroup(state, route);
+		}
+		message += (message.empty() ? "" : ", ") + route.method + " " + route.pattern;
+	}
+	state.AddTableApi(table, routes, or_replace);
+	return "API for " + table + ": " + message;
 }
 
 } // namespace

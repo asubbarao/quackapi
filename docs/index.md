@@ -11,7 +11,7 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 2. [Request bodies: JSON, forms, file uploads](guide/request-bodies.md)
 3. [Response formats: JSON, CSV, Parquet, Arrow, HTML](guide/response-formats.md)
 4. [Headers, cookies, redirects and status codes](guide/headers-cookies-redirects.md)
-5. [Endpoints made from a table](guide/table-api.md)
+5. [A whole API from one table](guide/table-api.md)
 6. [Groups: a shared prefix and sign-in](guide/groups.md)
 7. [OpenAPI and the `/docs` page](guide/openapi.md)
 8. [GraphQL over chosen tables](guide/graphql-v0.md)
