@@ -100,9 +100,13 @@ SELECT * FROM quackapi_serve({port}, host := '127.0.0.1', access_log := false, b
             contents = {
                 "words.txt": b"lorem ipsum dolor sit amet " * 40000,
                 "digits.txt": b"1234567890" * 100000,
+                "numbers-and-spaces.txt": b"1 2 3 45 678 " * 70000,
                 "starts-like-a-number.txt": b"1.5 " + b"apples and pears " * 60000,
                 "empty.txt": b"",
                 "one-byte.txt": b"x",
+                "one-number.txt": b"1.5",
+                "padded-number.txt": b" 12 ",
+                "exponent.txt": b"1e3\n",
             }
             for filename, content in contents.items():
                 for chunked in (False, True):

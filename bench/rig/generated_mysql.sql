@@ -23,8 +23,7 @@ CREATE ROUTE create_note POST '/notes' STATUS 201 ENVELOPE object
   AS SELECT length($note) AS characters;
 
 CREATE ROUTE upload POST '/upload' STATUS 201 ENVELOPE object
-  PARAM file UPLOAD
-  AS SELECT $file.filename AS filename, octet_length($file.content) AS bytes;
+  AS SELECT $file_filename::VARCHAR AS filename, strlen($file::VARCHAR) AS bytes;
 
 CREATE STREAM events GET '/events' AS
 SELECT i AS id, 'tick' AS message FROM range(100) AS r(i);

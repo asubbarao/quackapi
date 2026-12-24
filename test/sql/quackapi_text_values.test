@@ -1,0 +1,71 @@
+# name: test/sql/quackapi_text_values.test
+# description: A value the handler reads as text may look like a number; one it reads as a number may not be rounded
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE ROUTE text_cast GET '/text/cast' AS SELECT $q::VARCHAR AS q;
+
+statement ok
+CREATE ROUTE text_search GET '/text/search' AS
+SELECT v AS q FROM (VALUES ('1.5'), ('1e3'), ('.5'), ('two')) t(v) WHERE v LIKE $q::text || '%';
+
+statement ok
+CREATE ROUTE text_standard GET '/text/standard' AS SELECT CAST( $q AS VARCHAR ) AS q;
+
+statement ok
+CREATE ROUTE text_field POST '/text/field' AS SELECT $q :: STRING AS q;
+
+foreach v 1.5 1e3 .5
+
+foreach path cast search standard
+
+query II
+SELECT status, decode(body) = '[{"q":"{v}"}]' FROM quackapi_request('GET', '/text/{path}?q={v}');
+----
+200	true
+
+endloop
+
+query II
+SELECT status, decode(body) = '[{"q":"{v}"}]' FROM quackapi_request('POST', '/text/field', '{"q":"{v}"}');
+----
+200	true
+
+endloop
+
+# Any use as something else keeps the check, so a fraction is never rounded to a whole number.
+statement ok
+CREATE ROUTE text_integer GET '/text/integer' AS SELECT $q::INTEGER AS q;
+
+statement ok
+CREATE ROUTE text_both GET '/text/both' AS SELECT $q::VARCHAR AS q, $Q::INTEGER AS n;
+
+statement ok
+CREATE ROUTE text_then_integer GET '/text/then-integer' AS SELECT $q::VARCHAR::INTEGER AS q;
+
+statement ok
+CREATE ROUTE text_standard_then_integer GET '/text/standard-then-integer' AS SELECT CAST($q AS VARCHAR)::INTEGER AS q;
+
+statement ok
+CREATE ROUTE text_limit GET '/text/limit' AS SELECT i FROM range(5) t(i) LIMIT $q;
+
+statement ok
+CREATE ROUTE text_comment GET '/text/comment' AS SELECT $q /* ::VARCHAR */ ::INTEGER AS q;
+
+foreach path integer both then-integer standard-then-integer limit comment
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/text/{path}?q=1.5');
+----
+422	{"detail":[{"loc":["query","q"],"msg":"Input should be a valid integer","type":"type_error"}]}
+
+query I
+SELECT status FROM quackapi_request('GET', '/text/{path}?q=2');
+----
+200
+
+endloop
