@@ -8,7 +8,7 @@ SELECT UNNEST([
     {handler: 'create_item', sql: $$SELECT $name AS name, $price AS price, $quantity AS quantity$$},
     {handler: 'secure', sql: $$SELECT true AS ok$$},
     {handler: 'create_note', sql: $$SELECT length($note) AS characters$$},
-    {handler: 'upload', sql: $$SELECT $file_filename::VARCHAR AS filename, strlen($file::VARCHAR) AS bytes$$},
+    {handler: 'upload', sql: $$SELECT $file.filename AS filename, octet_length($file.content) AS bytes$$},
     {handler: 'events', sql: $$SELECT i AS id, 'tick' AS message FROM range(100) AS r(i)$$},
     {handler: 'world', backend: 'duckdb', sql: $$SELECT id, randomnumber FROM bench.world WHERE id = $id::INTEGER$$},
     {handler: 'orders', backend: 'duckdb', also_under: '/gzip',

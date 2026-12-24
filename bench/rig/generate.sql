@@ -24,9 +24,9 @@ WITH ast AS (
     UNION ALL BY NAME
     SELECT handler_name, [position, 0] AS position, name, python_type, default_value, python_type AS limits
     FROM signatures ANTI JOIN quack_from_models('fastapi', 'fastapi_app.py') ON model_name = python_type
-    WHERE NOT in_path AND python_type <> 'UploadFile'
+    WHERE NOT in_path
 ), type_names AS (
-    SELECT UNNEST([{python: 'int', duckdb: 'BIGINT'}, {python: 'float', duckdb: 'DOUBLE'}, {python: 'str', duckdb: 'VARCHAR'}, {python: 'bool', duckdb: 'BOOLEAN'}], recursive := true)
+    SELECT UNNEST([{python: 'int', duckdb: 'BIGINT'}, {python: 'float', duckdb: 'DOUBLE'}, {python: 'str', duckdb: 'VARCHAR'}, {python: 'bool', duckdb: 'BOOLEAN'}, {python: 'UploadFile', duckdb: 'UPLOAD'}], recursive := true)
 ), params AS (
     SELECT handler_name, list(concat_ws(' ', name, duckdb, 'DEFAULT ' || default_value,
                nullif(array_to_string(list_transform(regexp_extract_all(limits, '(?:ge|gt|le|lt|min_length|max_length)=[0-9.]+'), lambda l: upper(replace(l, '=', ' '))), ' '), '')) ORDER BY position) AS params
