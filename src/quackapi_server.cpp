@@ -1778,9 +1778,60 @@ string RewriteTypedBodyParameter(const string &sql, const string &sql_type) {
 	return rewritten;
 }
 
-//! Every $name in `sql`, in order and as often as it stands there, outside literals and comments.
-vector<string> DollarNames(const string &sql) {
-	vector<string> names;
+//! True when the $name in sql[begin, end) is cast to text where it stands, and to nothing else after that:
+//! $q::VARCHAR or CAST($q AS VARCHAR). False when in doubt, which keeps the stricter check of its value.
+bool IsCastToText(const string &sql, idx_t begin, idx_t end) {
+	auto skip_spaces = [&sql](idx_t at) {
+		while (at < sql.size() && StringUtil::CharacterIsSpace(sql[at])) {
+			at++;
+		}
+		return at;
+	};
+	auto word_end = [&sql](idx_t at) {
+		while (at < sql.size() && (StringUtil::CharacterIsAlphaNumeric(sql[at]) || sql[at] == '_')) {
+			at++;
+		}
+		return at;
+	};
+	auto at = skip_spaces(end);
+	const bool standard_cast = StringUtil::CIEquals(sql.substr(at, word_end(at) - at), "as");
+	if (standard_cast) {
+		auto before = sql.substr(0, begin);
+		StringUtil::RTrim(before);
+		if (before.empty() || before.back() != '(') {
+			return false;
+		}
+		before.pop_back();
+		StringUtil::RTrim(before);
+		auto word = before.size();
+		while (word > 0 && (StringUtil::CharacterIsAlphaNumeric(before[word - 1]) || before[word - 1] == '_')) {
+			word--;
+		}
+		if (!StringUtil::CIEquals(before.substr(word), "cast")) {
+			return false;
+		}
+	} else if (sql.compare(at, 2, "::") != 0) {
+		return false;
+	}
+	at = skip_spaces(at + 2);
+	const auto type_end = word_end(at);
+	const auto type = StringUtil::Upper(sql.substr(at, type_end - at));
+	if (type != "VARCHAR" && type != "TEXT" && type != "STRING") {
+		return false;
+	}
+	at = skip_spaces(type_end);
+	if (standard_cast) {
+		if (at >= sql.size() || sql[at] != ')') {
+			return false;
+		}
+		at = skip_spaces(at + 1);
+	}
+	return at >= sql.size() || (sql[at] != '[' && sql[at] != '(' && sql.compare(at, 2, "::") != 0);
+}
+
+QuackapiHandlerNames DollarNames(const string &sql) {
+	QuackapiHandlerNames names;
+	case_insensitive_set_t other_uses;
 	auto protected_text = ProtectedSqlText(sql);
 	for (idx_t i = 0; i < sql.size(); i++) {
 		if (protected_text[i] || sql[i] != '$') {
@@ -1795,8 +1846,13 @@ vector<string> DollarNames(const string &sql) {
 		                          (sql[j] >= '0' && sql[j] <= '9') || sql[j] == '_')) {
 			j++;
 		}
-		names.push_back(sql.substr(i + 1, j - (i + 1)));
+		auto name = sql.substr(i + 1, j - (i + 1));
+		(IsCastToText(sql, i, j) ? names.text : other_uses).insert(name);
+		names.all.push_back(std::move(name));
 		i = j - 1;
+	}
+	for (auto &name : other_uses) {
+		names.text.erase(name);
 	}
 	return names;
 }
@@ -4301,6 +4357,7 @@ struct QuackapiRouteRun {
 	QuackapiQueryDeadline *deadline = nullptr;
 	case_insensitive_map_t<std::pair<string, string>> *provided = nullptr;
 	case_insensitive_map_t<const string *> *uploaded = nullptr;
+	shared_ptr<const QuackapiHandlerNames> names;
 	case_insensitive_map_t<bool> *explicit_json_nulls = nullptr;
 	case_insensitive_map_t<string> *json_body_values = nullptr;
 	bool *json_variant_extension_loaded = nullptr;
@@ -6293,9 +6350,9 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 			// Use DuckDB's lexer so quoted literals/comments cannot create phantom
 			// $body/$field request parameters.
 			// The names depend on the handler's text alone, so it is read once, not for every request.
-			const auto names = qa_state.HandlerCache().ParameterNames(
+			route.names = qa_state.HandlerCache().ParameterNames(
 			    script ? QuackapiScript::Body(handler_sql) : handler_sql, DollarNames);
-			for (auto &pname : *names) {
+			for (auto &pname : route.names->all) {
 				if (StringUtil::Lower(pname) == "body") {
 					has_body_named = true;
 					needs_body_fields = true;
@@ -6757,6 +6814,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			// The value stays where it is, in `provided` or in the route's declaration: it can be a whole upload.
 			const string *raw_source = nullptr;
 			bool from_default = false;
+			bool from_file = false;
 			bool has_native_variant_default = false;
 			Value native_variant;
 
@@ -6802,7 +6860,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					continue;
 				}
 				auto file = uploaded.find(it->first);
-				raw_source = file == uploaded.end() ? &it->second.second : file->second;
+				from_file = file != uploaded.end();
+				raw_source = from_file ? file->second : &it->second.second;
 			}
 			const string &raw = *raw_source;
 
@@ -6874,13 +6933,14 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					    {ValidationLocJson(loc_kind, param_name), "Input should be a valid integer", "type_error"});
 					continue;
 				}
-			} else if (!is_exec_sql &&
+			} else if (!is_exec_sql && !from_file && !route.names->text.count(param_name) &&
 			           (expected.id() == LogicalTypeId::UNKNOWN || expected.id() == LogicalTypeId::VARCHAR) &&
 			           !(spec && !spec->type_name.empty())) {
 				// If raw is not a strict integer but DuckDB would accept it as
 				// INTEGER (float/scientific/hex-ish), reject so execute-time
 				// `$param::INTEGER` cannot round. Plain non-numeric strings
 				// ("abc") still reach execute and become 422 with the real name.
+				// A value that is only ever read as text, or the contents of a file, may well say "1.5".
 				if (!raw.empty() && !IsStrictIntegerString(raw, true)) {
 					// Only number-like non-integers (a digit and a non-digit) are rejected, so look
 					// for those first: the cast below copies the value, which may be a whole upload.

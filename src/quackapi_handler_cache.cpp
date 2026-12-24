@@ -73,8 +73,8 @@ shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(Connection
 	return entry->second;
 }
 
-shared_ptr<const vector<string>> QuackapiHandlerCache::ParameterNames(const string &sql,
-                                                                      vector<string> (*scan)(const string &)) {
+shared_ptr<const QuackapiHandlerNames>
+QuackapiHandlerCache::ParameterNames(const string &sql, QuackapiHandlerNames (*scan)(const string &)) {
 	{
 		std::lock_guard<std::mutex> guard(mutex);
 		auto entry = parameter_names.find(sql);
@@ -82,7 +82,7 @@ shared_ptr<const vector<string>> QuackapiHandlerCache::ParameterNames(const stri
 			return entry->second;
 		}
 	}
-	auto names = make_shared_ptr<const vector<string>>(scan(sql));
+	auto names = make_shared_ptr<const QuackapiHandlerNames>(scan(sql));
 	std::lock_guard<std::mutex> guard(mutex);
 	if (parameter_names.size() >= MAX_ENTRIES) {
 		parameter_names.clear();

@@ -47,6 +47,14 @@ struct QuackapiHandlerSignature {
 	mutable std::atomic<bool> direct {false};
 };
 
+//! The $names in a handler's text.
+struct QuackapiHandlerNames {
+	//! In order, and as often as they stand there, outside literals and comments.
+	vector<string> all;
+	//! The names whose every use is a cast to text, as in $q::VARCHAR. Any text is a valid value for these.
+	case_insensitive_set_t text;
+};
+
 //! Handler signatures by SQL text, with the declared columns of a BODY ARROW route in front.
 //!
 //! Without one, a request plans its handler twice: Prepare plans it to learn the parameter types,
@@ -80,14 +88,15 @@ public:
 
 	//! What `scan` makes of `sql`, kept so that a handler's text is read once and not for every request. `scan`
 	//! must depend on the text alone.
-	shared_ptr<const vector<string>> ParameterNames(const string &sql, vector<string> (*scan)(const string &));
+	shared_ptr<const QuackapiHandlerNames> ParameterNames(const string &sql,
+	                                                      QuackapiHandlerNames (*scan)(const string &));
 
 private:
 	void Insert(const string &key, shared_ptr<const QuackapiHandlerSignature> signature);
 
 	std::mutex mutex;
 	unordered_map<string, shared_ptr<const QuackapiHandlerSignature>> entries;
-	unordered_map<string, shared_ptr<const vector<string>>> parameter_names;
+	unordered_map<string, shared_ptr<const QuackapiHandlerNames>> parameter_names;
 	//! A BODY TYPE may name a user-defined type, so these depend on the catalog too.
 	unordered_map<string, std::pair<QuackapiCatalogStamp, shared_ptr<const Expression>>> body_transforms;
 };
