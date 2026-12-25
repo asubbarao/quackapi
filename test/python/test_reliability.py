@@ -784,7 +784,7 @@ def test_start_and_stop(start):
         return len(os.listdir(f"/proc/{app.process.pid}/fd")), threads
 
     port = free_port()
-    before = after = None
+    before = None
     for number in range(60):
         app.serve(port)
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
@@ -794,8 +794,7 @@ def test_start_and_stop(start):
         connection.close()
         if number == 9:
             before = size()
-    after = until(lambda: (now := size()) <= before and now or None, f"{before} grew to {size()}", 10)
-    assert after[0] <= before[0] and after[1] <= before[1], (before, after)
+    until(lambda: all(now <= then for now, then in zip(size(), before)) or None, f"{before} grew to {size()}", 10)
     app.close()
 
 
