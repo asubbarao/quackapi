@@ -45,3 +45,40 @@ SELECT list_sort([f->>'name' || ' ' || coalesce(f->>'$.type.name', f->>'$.type.o
 FROM quackapi_request('POST', '/graphql', '{"query":"{ __type(name: \"wide\") { fields { name type { name ofType { name } } } } }"}');
 ----
 [b BigInt, id Int, t Time, u BigInt, z Timestamp]
+
+# What a GET answers can be sent back, a number too large for HUGEINT and a tuple included
+statement ok
+CREATE TABLE odd (id INTEGER PRIMARY KEY, b BIGNUM, t TUPLE(INTEGER, VARCHAR), ts TUPLE(INTEGER, VARCHAR)[], m MAP(VARCHAR, INTEGER), u UNION(a INTEGER, b VARCHAR), j JSON);
+
+statement ok
+CREATE API FOR TABLE odd WRITABLE;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/odd', '{"id":1,"b":123456789012345678901234567890123456789012,"t":[4,"x"],"ts":[[1,"a"],[2,null]],"m":{"k":1},"u":{"b":"y"},"j":{"z":[1]}}');
+----
+201	{"id":1,"b":123456789012345678901234567890123456789012,"t":[4,"x"],"ts":[[1,"a"],[2,null]],"m":{"k":1},"u":"y","j":{"z":[1]}}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/odd/1', '{"b":-7,"t":null}');
+----
+200	{"id":1,"b":-7,"t":null,"ts":[[1,"a"],[2,null]],"m":{"k":1},"u":"y","j":{"z":[1]}}
+
+foreach body "b":1.5 "b":true "t":{"a":1} "t":["q","x"] "t":4
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/odd/1', '{{body}}');
+----
+422
+
+endloop
+
+# The API description says the same as the answers
+query II
+SELECT key, value FROM json_each((SELECT decode(body) FROM quackapi_request('GET', '/openapi.json')), '$.paths."/odd/{id}".get.responses."200".content."application/json".schema.properties') WHERE key <> 'id' ORDER BY id;
+----
+b	{"anyOf":[{"type":"integer"},{"type":"null"}]}
+t	{"anyOf":[{"type":"array","prefixItems":[{"type":"integer"},{"type":"string"}]},{"type":"null"}]}
+ts	{"anyOf":[{"type":"array","items":{"type":"array","prefixItems":[{"type":"integer"},{"type":"string"}]}},{"type":"null"}]}
+m	{"anyOf":[{"type":"object","additionalProperties":{"type":"integer"}},{"type":"null"}]}
+u	{}
+j	{}

@@ -142,8 +142,15 @@ string DuckTypeToOas(const LogicalType &type) {
 		}
 		return "{\"type\":\"object\",\"properties\":" + properties + "}}";
 	}
+	case LogicalTypeId::TUPLE: {
+		vector<string> items;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			items.push_back(DuckTypeToOas(child.second));
+		}
+		return "{\"type\":\"array\",\"prefixItems\":[" + StringUtil::Join(items, ",") + "]}";
+	}
 	case LogicalTypeId::MAP:
-		return "{\"type\":\"object\"}";
+		return "{\"type\":\"object\",\"additionalProperties\":" + DuckTypeToOas(MapType::ValueType(type)) + "}";
 	case LogicalTypeId::UNION:
 	case LogicalTypeId::VARIANT:
 		// A UNION is sent as its current member's value. VARIANT accepts any JSON value: object, array, scalar, or
@@ -192,15 +199,6 @@ string TableFieldsToOas(const vector<QuackapiTableField> &fields, bool is_body) 
 	vector<string> properties, required;
 	for (auto &field : fields) {
 		auto schema = DuckTypeToOas(field.type);
-		if (is_body && field.type.IsJSONType()) {
-			schema = "{}";
-		} else if (is_body && field.type.id() == LogicalTypeId::ARRAY) {
-			schema = "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ArrayType::GetChildType(field.type)) + "}";
-		} else if (!is_body && (field.type.id() == LogicalTypeId::MAP || field.type.id() == LogicalTypeId::UNION ||
-		                        field.type.IsJSONType())) {
-			// The row writer answers with their text.
-			schema = "{\"type\":\"string\"}";
-		}
 		if (field.nullable && schema != "{}") {
 			// OpenAPI 3.1 uses JSON Schema null, not the 3.0 nullable keyword.
 			schema = "{\"anyOf\":[" + schema + ",{\"type\":\"null\"}]}";

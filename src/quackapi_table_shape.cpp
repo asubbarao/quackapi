@@ -134,6 +134,11 @@ optional_ptr<CatalogEntry> LookupTable(ClientContext &context, const string &tab
 	                         missing);
 }
 
+//! A cast of "1.5" to one of these would round it.
+bool IsWholeNumber(const LogicalType &type) {
+	return type.IsIntegral() || type.id() == LogicalTypeId::BIGNUM;
+}
+
 //! DuckDB rounds 1.5 to 2 when it casts text to an integer.
 bool IsIntegerText(const string &text) {
 	idx_t start = !text.empty() && text[0] == '-' ? 1 : 0;
@@ -264,7 +269,7 @@ QuackapiValueProblem QuackapiTypeProblem(const LogicalType &type) {
 		return {EnumMessage(type), "enum"};
 	}
 	string name = type.WithAlias("").ToString();
-	if (type.IsIntegral()) {
+	if (IsWholeNumber(type)) {
 		name = "integer";
 	} else if (QuackapiIsText(type)) {
 		name = "string";
@@ -293,7 +298,7 @@ QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalTyp
 			}
 		}
 	} else {
-		valid = (!type.IsIntegral() || IsIntegerText(text)) && Value(text).TryCastAs(context, type, nullptr, true);
+		valid = (!IsWholeNumber(type) || IsIntegerText(text)) && Value(text).TryCastAs(context, type, nullptr, true);
 	}
 	return valid ? QuackapiValueProblem() : QuackapiTypeProblem(type);
 }

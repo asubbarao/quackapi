@@ -227,6 +227,10 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - `$n::UHUGEINT` refuses `1.5` and `1e2`, as the other whole number types do. It used to round the first.
 - GraphQL describes `UHUGEINT` and `BIGNUM` columns as `BigInt`, `TIME_NS` as `Time` and `TIMESTAMPTZ_NS` as `Timestamp`.
   They were `String`.
+- `TUPLE` columns are sent as JSON arrays, `[4,"x"]`, and can be written that way. They were text, `"(4, x)"`.
+- The table API takes a `BIGNUM` as a JSON number. Only a string worked.
+- OpenAPI describes a table API's `JSON`, `MAP` and `UNION` columns as they are sent, not as strings, and says what the
+  values of a `MAP` are.
 - The table API and GraphQL can filter and sort by `BIGNUM`, `TIME_NS` and `TIMESTAMPTZ_NS` columns.
 - A NULL port or start option, such as `quackapi_serve(health_routes := NULL)`, is refused. It used to end the whole
   DuckDB session with an internal error.

@@ -247,6 +247,8 @@ string QuackapiValueToJson(const Value &value) {
 		return JsonArray(ListValue::GetChildren(value));
 	case LogicalTypeId::ARRAY:
 		return JsonArray(ArrayValue::GetChildren(value));
+	case LogicalTypeId::TUPLE:
+		return JsonArray(StructValue::GetChildren(value));
 	case LogicalTypeId::MAP: {
 		string result = "{";
 		for (auto &entry : MapValue::GetChildren(value)) {
@@ -350,7 +352,14 @@ struct QuackapiColumnWriter {
 			// A map is a list of {key, value} structs.
 			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
 		} else if (kind == Kind::STRUCT) {
+			// A tuple is a struct without names, and an array in JSON.
+			is_tuple = type.id() == LogicalTypeId::TUPLE;
 			for (auto &child : StructType::GetChildTypes(type)) {
+				if (is_tuple) {
+					child_prefixes.push_back(children.empty() ? "[" : ",");
+					children.push_back(make_uniq<QuackapiColumnWriter>(child.second));
+					continue;
+				}
 				AddField(child.first.GetIdentifierName(), make_uniq<QuackapiColumnWriter>(child.second));
 			}
 		}
@@ -422,6 +431,7 @@ struct QuackapiColumnWriter {
 		case LogicalTypeId::MAP:
 			return Kind::MAP;
 		case LogicalTypeId::STRUCT:
+		case LogicalTypeId::TUPLE:
 			return Kind::STRUCT;
 		case LogicalTypeId::VARIANT:
 		case LogicalTypeId::UNION:
@@ -602,13 +612,13 @@ struct QuackapiColumnWriter {
 		}
 		case Kind::STRUCT:
 			if (children.empty()) {
-				out += '{';
+				out += is_tuple ? '[' : '{';
 			}
 			for (idx_t i = 0; i < children.size(); i++) {
 				out += child_prefixes[i];
 				children[i]->AppendJson(is_constant ? 0 : row, out);
 			}
-			out += '}';
+			out += is_tuple ? ']' : '}';
 			break;
 		default: {
 			auto &value = Text(row);
@@ -654,6 +664,7 @@ struct QuackapiColumnWriter {
 	//! Null for an ARRAY, whose entries all have array_size children
 	const list_entry_t *list_entries = nullptr;
 	idx_t array_size = 0;
+	bool is_tuple = false;
 	string key_json;
 	vector<list_entry_t> compact_entries;
 	unique_ptr<Vector> compact_child;
@@ -664,7 +675,8 @@ struct QuackapiColumnWriter {
 namespace {
 
 bool IsCsvJsonCell(const LogicalType &type) {
-	return type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::STRUCT || type.id() == LogicalTypeId::MAP;
+	return type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::STRUCT ||
+	       type.id() == LogicalTypeId::TUPLE || type.id() == LogicalTypeId::MAP;
 }
 
 } // namespace
