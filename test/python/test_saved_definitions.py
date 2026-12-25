@@ -129,7 +129,8 @@ FROM quackapi_save();
             port = free_port()
             sql = f"LOAD '{extension}'; FROM quackapi_serve({port}, http_client := 'httplib' {options}); FROM quackapi_stop({port});"
             done = subprocess.run([binary, "-unsigned", "-bail", "-c", sql], capture_output=True, text=True, timeout=60)
-            return port, done.stderr.splitlines()
+            # The shell prints a line of its own when a coding agent runs it.
+            return port, [line for line in done.stderr.splitlines() if not line.startswith("duckdb agent mode")]
 
         port, lines = start("")
         assert len(lines) == 1 and f"serving on http://127.0.0.1:{port} (http_client httplib" in lines[0], lines
