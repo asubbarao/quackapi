@@ -652,7 +652,9 @@ INSERT INTO items SELECT * FROM quackapi_body();
 ### `quackapi_error(status, detail [, headers])`
 
 Scalar that never returns: it ends the request with this status (400 to 599) and `{"detail": detail}`. `headers` is a
-`MAP` or `STRUCT`. See [Errors from a handler](../guide/headers-cookies-redirects.md#errors-from-a-handler).
+`MAP` or `STRUCT`. See [Errors from a handler](../guide/headers-cookies-redirects.md#errors-from-a-handler), and
+[how to check something first](../guide/headers-cookies-redirects.md#check-something-first): DuckDB can skip a check
+that is joined to the data.
 
 ---
 

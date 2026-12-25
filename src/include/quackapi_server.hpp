@@ -473,7 +473,11 @@ private:
 	bool AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res, const string &request_id,
 	                   const string &route_name, const string &tenant) const;
 	bool OpenStream(DatabaseInstance &db, const QuackapiStream &stream, const quackapi_httplib::Request &req,
-	                const string &request_id, QuackapiStreamAccess &access, quackapi_httplib::Response &res) const;
+	                const vector<std::pair<string, string>> &path_params, const string &request_id,
+	                QuackapiStreamAccess &access, quackapi_httplib::Response &res, bool &own_answer) const;
+	void RecordRefusal(DatabaseInstance &db, struct QuackapiMiddlewareContext &context,
+	                   const quackapi_httplib::Request &req, const vector<std::pair<string, string>> &path_params,
+	                   const QuackapiAuthResult *auth, std::chrono::steady_clock::time_point started) const;
 	void CloseStream(DatabaseInstance &db, QuackapiStreamAccess &access, int status) const;
 	//! `route_cors` is what the route or stream says about CORS; empty leaves it to the server's cors_origins.
 	void ApplyCorsHeaders(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,

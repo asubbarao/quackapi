@@ -249,7 +249,7 @@ sets itself such as `Content-Length`, is refused.
 
 ## Errors from a handler
 
-`quackapi_error(status, detail [, headers])` ends the request with that answer, wherever it is reached in the query.
+`quackapi_error(status, detail [, headers])` ends the request with that answer when the query reaches it.
 The status is 400 to 599. `detail` is text or any other value, such as a `STRUCT`, which becomes JSON.
 
 ```sql
@@ -277,6 +277,27 @@ A write that breaks a table's own rules answers without any of this:
 | `PRIMARY KEY`, `UNIQUE`, `REFERENCES` | **409**, also for [`UPDATE … RETURNING`](routes-and-params.md#when-requests-write-at-the-same-time) of a row that another table refers to |
 | `NOT NULL` | **422** at `["body","<column>"]` |
 | `CHECK` | **422** at `["body"]` |
+
+### Check something first
+
+DuckDB skips the parts of a query that cannot change its rows, and a check can be such a part: in a CTE or a join, when
+the other side has no rows or nothing uses the column. The answer is then 200 with no rows. So do not join a check to
+the data. Give it a statement of its own, which always runs before the next one:
+
+```sql
+CREATE TABLE rooms (id INTEGER, private BOOLEAN);
+CREATE TABLE notes (room INTEGER, txt VARCHAR);
+INSERT INTO rooms VALUES (1, false), (2, true);
+
+CREATE ROUTE room_notes GET '/rooms/:room/notes' AS $$
+  LET allowed AS SELECT CASE WHEN EXISTS (FROM rooms WHERE id = $room::INTEGER AND NOT private)
+                             THEN true ELSE quackapi_error(404, 'No such room') END;
+  SELECT txt FROM notes WHERE room = $room::INTEGER;
+$$;
+```
+
+For a check that several routes share, and for a stream or a route with `PAGINATE`, which take one `SELECT`, use
+[`BEFORE` middleware](../MIDDLEWARE.md). It always runs first as well.
 
 ### Errors as problem+json
 
@@ -324,7 +345,8 @@ SELECT 'Something broke. Quote ' || $request_id || ' when you ask us.' AS detail
 one, and `quackapi_error_handlers()` lists them.
 
 By default a 500 says what went wrong in the SQL, which helps while you build. `hide_errors := true` on
-`quackapi_serve` sends `Internal Server Error` instead; the log keeps the details.
+`quackapi_serve` sends `Internal Server Error` instead; the log keeps the details. A 409 or 422 keeps its status and
+loses the database's words, which can hold SQL and values. What `quackapi_error` says is sent as it is.
 
 ---
 

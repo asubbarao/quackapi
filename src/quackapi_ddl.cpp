@@ -1183,6 +1183,12 @@ void PrepareCache(ClientContext &context, Connection &con, const QuackapiRoute &
 		}
 		return "$" + name;
 	});
+	if (route.cache_ttl_ms == 0 && QuackapiScript::Is(route.handler_sql)) {
+		throw InvalidInputException(
+		    "CACHE keeps an answer until the data changes, which it can tell only for a handler "
+		    "that is one SELECT, not for a $$ handler. Say how old an answer may be instead, "
+		    "for example CACHE TTL '30s'");
+	}
 	if (route.cache_ttl_ms == 0) {
 		// Without a type a parameter hides the rest of the query. The first request, which has values, checks again.
 		identifier_map_t<BoundParameterData> values;

@@ -111,7 +111,7 @@ void QuackapiThrowAnswer(int status, const string &detail) {
 	throw InvalidInputException(extra, "HTTP " + std::to_string(status) + ": " + detail);
 }
 
-bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer) {
+bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer, bool hide_message) {
 	auto &extra = error.ExtraInfo();
 	auto status = extra.find(STATUS_KEY);
 	if (status != extra.end()) {
@@ -139,12 +139,15 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer)
 		answer.status = 409;
 		// DuckDB's last sentence sends the reader to its own documentation.
 		const auto hint = message.find(" If this is an unexpected constraint violation");
-		answer.body =
-		    DetailBody(hint == string::npos || !StringUtil::Contains(lower, "still referenced")
-		                   ? message
-		                   : message.substr(0, hint) +
-		                         " DuckDB refuses UPDATE ... RETURNING on such a row too: leave out RETURNING and "
-		                         "SELECT the row in the next statement");
+		if (hide_message) {
+			answer.body = DetailBody("This conflicts with data that is already there");
+		} else if (hint == string::npos || !StringUtil::Contains(lower, "still referenced")) {
+			answer.body = DetailBody(message);
+		} else {
+			answer.body = DetailBody(message.substr(0, hint) +
+			                         " DuckDB refuses UPDATE ... RETURNING on such a row too: leave out RETURNING and "
+			                         "SELECT the row in the next statement");
+		}
 		return true;
 	}
 	if (constraint && StringUtil::Contains(lower, "not null constraint failed")) {
@@ -159,14 +162,14 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer)
 			column = dot == string::npos ? string() : message.substr(dot + 1);
 		}
 		answer.status = 422;
-		answer.body = FieldBody(column, message, "not_null");
+		answer.body = FieldBody(column, hide_message ? "Input should not be null" : message, "not_null");
 		return true;
 	}
 	if ((constraint && StringUtil::Contains(lower, "check constraint failed")) ||
 	    StringUtil::Contains(lower, "violates check constraint") ||
 	    StringUtil::Contains(lower, "violates not-null constraint")) {
 		answer.status = 422;
-		answer.body = FieldBody(string(), message, "constraint");
+		answer.body = FieldBody(string(), hide_message ? "A value is not allowed" : message, "constraint");
 		return true;
 	}
 	return false;

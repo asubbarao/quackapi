@@ -4,6 +4,8 @@
 
 require quackapi
 
+require json
+
 # ---------------------------------------------------------------------------
 # Definitions are introspectable and OR REPLACE preserves creation order.
 # ---------------------------------------------------------------------------
@@ -173,3 +175,152 @@ SELECT status, body FROM quackapi_get('http://127.0.0.1:29271/held/rows');
 
 statement ok
 SELECT * FROM quackapi_stop(29271);
+
+# ---------------------------------------------------------------------------
+# AFTER ALL also sees the requests that were refused before the handler
+# ---------------------------------------------------------------------------
+statement ok
+DROP MIDDLEWARE after_replace;
+
+statement ok
+CREATE TABLE audit (kind VARCHAR, path VARCHAR, route VARCHAR, who VARCHAR, status INTEGER);
+
+statement ok
+CREATE MIDDLEWARE audit_all AFTER ALL AS INSERT INTO audit VALUES ('all', $path, $route, $auth_subject, $status);
+
+statement ok
+CREATE MIDDLEWARE audit_some AFTER AS INSERT INTO audit VALUES ('some', $path, $route, $auth_subject, $status);
+
+statement ok
+CREATE MIDDLEWARE audit_group AFTER ALL GROUP api_v1 AS
+  INSERT INTO audit SELECT 'group', $path, $route, $auth_subject, $status;
+
+query I
+SELECT phase FROM quackapi_middlewares() WHERE name = 'audit_all';
+----
+AFTER ALL
+
+statement ok
+CREATE ROUTE scoped GET '/scoped' REQUIRE api SCOPE 'admin' AS SELECT 1 AS n;
+
+statement ok
+CREATE STREAM keyed_feed GET '/keyed-feed' REQUIRE api AS SELECT 1 AS n;
+
+query I
+SELECT status FROM quackapi_request('GET', '/api/v1/guarded');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('GET', '/api/v1/guarded', headers := MAP {'X-API-Key': 'middleware-key'});
+----
+200
+
+query I
+SELECT status FROM quackapi_request('GET', '/scoped', headers := MAP {'X-API-Key': 'middleware-key'});
+----
+403
+
+query I
+SELECT status FROM quackapi_request('GET', '/keyed-feed');
+----
+401
+
+query I
+SELECT status FROM quackapi_request('GET', '/nowhere');
+----
+404
+
+query I
+SELECT status FROM quackapi_request('POST', '/scoped');
+----
+405
+
+# Refused by BEFORE middleware
+query I
+SELECT status FROM quackapi_request('GET', '/admin/stats');
+----
+403
+
+query I
+SELECT status FROM quackapi_request('GET', '/health');
+----
+200
+
+query IIIII
+FROM audit ORDER BY ALL;
+----
+all	/admin/stats	admin_stats	NULL	403
+all	/api/v1/guarded	guarded	middleware-user	200
+all	/api/v1/guarded	guarded	NULL	401
+all	/keyed-feed	keyed_feed	NULL	401
+all	/nowhere	NULL	NULL	404
+all	/scoped	scoped	middleware-user	403
+all	/scoped	NULL	NULL	405
+group	/api/v1/guarded	guarded	middleware-user	200
+group	/api/v1/guarded	guarded	NULL	401
+some	/api/v1/guarded	guarded	middleware-user	200
+
+# It records a refusal and does not change it, also when it fails.
+statement ok
+CREATE OR REPLACE MIDDLEWARE audit_all AFTER ALL AS SELECT false AS allow, 200 AS status, 'welcome' AS body;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/scoped');
+----
+401	{"detail":"Not authenticated"}
+
+statement ok
+CREATE OR REPLACE MIDDLEWARE audit_all AFTER ALL AS SELECT error('broken') IS NULL AS allow;
+
+query I
+SELECT status FROM quackapi_request('GET', '/nowhere');
+----
+404
+
+statement ok
+DROP MIDDLEWARE audit_all;
+
+statement ok
+DROP MIDDLEWARE audit_some;
+
+statement ok
+DROP MIDDLEWARE audit_group;
+
+# ---------------------------------------------------------------------------
+# $path_json has what the path captured, and header names are in lower case
+# ---------------------------------------------------------------------------
+statement ok
+CREATE GROUP rooms WITH (prefix='/rooms');
+
+statement ok
+CREATE ROUTE room_notes GET '/:room/notes/:note' GROUP rooms AS SELECT $room AS room;
+
+statement ok
+CREATE STREAM room_feed GET '/:room/feed' GROUP rooms AS SELECT $room AS room;
+
+statement ok
+CREATE MIDDLEWARE open_rooms BEFORE GROUP rooms AS
+  SELECT CASE WHEN $path_json ->> 'room' = 'lobby' THEN true ELSE quackapi_error(404, 'No room ' || $path_json) END AS allow,
+         'X-Accepts' AS header_name, coalesce($headers_json ->> 'accept', 'none') AS header_value;
+
+query II
+SELECT status, headers['X-Accepts']
+FROM quackapi_request('GET', '/rooms/lobby/notes/1', headers := MAP {'ACCEPT': 'text/x'});
+----
+200	text/x
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/rooms/a%22b/notes/1');
+----
+404	{"detail":"No room {\"room\":\"a\\\"b\",\"note\":\"1\"}"}
+
+query I
+SELECT status FROM quackapi_request('GET', '/rooms/lobby/feed');
+----
+200
+
+query I
+SELECT status FROM quackapi_request('GET', '/rooms/attic/feed');
+----
+404

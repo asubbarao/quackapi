@@ -34,6 +34,8 @@ This is keyset paging. A page far down the list costs no more than the first whe
 that are added or deleted while someone reads neither repeat nor hide others. `OFFSET` does neither.
 
 - An `ORDER BY` in the handler has no effect. A `LIMIT` in it limits the whole list.
+- The handler is one `SELECT`, not a `$$` handler of several statements. A check that has to come first goes in
+  [`BEFORE` middleware](../MIDDLEWARE.md).
 - `limit` and `after` appear in [the API description](openapi.md). The handler cannot use those two names itself.
 - It works with every `FORMAT` but `binary` and `sse`, with [`CACHE`](cache.md) and with [row policies](policies.md).
 - Keys can be numbers, text, dates, times, booleans and UUIDs.

@@ -37,6 +37,7 @@
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/profiler/gathered_metrics.hpp"
@@ -46,6 +47,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -191,6 +193,8 @@ struct QuackapiPendingWebSocket {
 	identifier_map_t<BoundParameterData> named_values;
 	LogicalType message_type = LogicalType::UNKNOWN;
 	bool takes_message = false;
+	//! The rows of a push stream's first run, which was done before the upgrade.
+	unique_ptr<QueryResult> first_result;
 	QuackapiStreamAccess access;
 	string request_id;
 	string trace_id, span_id, parent_span_id;
@@ -641,7 +645,7 @@ string ValidationErrorJsonBody(const string &msg, const string &type) {
 //! httplib Headers/Params → JSON object. Function template, not a generic lambda
 //! (C++14), so the extension stays on DuckDB's C++11 dialect.
 template <class PairRange>
-string PairsToJsonObject(const PairRange &pairs) {
+string PairsToJsonObject(const PairRange &pairs, bool lower_names = false) {
 	string json = "{";
 	bool first = true;
 	for (const auto &pair : pairs) {
@@ -649,7 +653,8 @@ string PairsToJsonObject(const PairRange &pairs) {
 			json += ",";
 		}
 		first = false;
-		json += "\"" + QuackapiJsonEscape(QuackapiValidUtf8(pair.first)) + "\":\"" +
+		const auto name = QuackapiValidUtf8(pair.first);
+		json += "\"" + QuackapiJsonEscape(lower_names ? StringUtil::Lower(name) : name) + "\":\"" +
 		        QuackapiJsonEscape(QuackapiValidUtf8(pair.second)) + "\"";
 	}
 	return json + "}";
@@ -2587,9 +2592,9 @@ void SetInternalError(const QuackapiServeOptions &options, quackapi_httplib::Res
 }
 
 //! Answers what the handler asked for with quackapi_error(), or what a broken constraint means. False: neither.
-bool SetHandlerError(quackapi_httplib::Response &res, const ErrorData &error) {
+bool SetHandlerError(const QuackapiServeOptions &options, quackapi_httplib::Response &res, const ErrorData &error) {
 	QuackapiErrorAnswer answer;
-	if (!QuackapiAnswerForError(error, answer)) {
+	if (!QuackapiAnswerForError(error, answer, options.edge.hide_errors)) {
 		return false;
 	}
 	for (auto &header : answer.headers) {
@@ -2597,6 +2602,11 @@ bool SetHandlerError(quackapi_httplib::Response &res, const ErrorData &error) {
 	}
 	SetJson(res, answer.status, std::move(answer.body));
 	return true;
+}
+
+//! What the client reads about a value that a handler's SQL did not take. The database's words can hold SQL and data.
+string ValueErrorText(const QuackapiServeOptions &options, const string &error) {
+	return options.edge.hide_errors ? string("Input should be a valid value") : error;
 }
 
 void SetWriteConflict(quackapi_httplib::Response &res, const string &error) {
@@ -4033,34 +4043,74 @@ QuackapiAuthResult QuackapiHttpServer::Authenticate(DatabaseInstance &db, const 
 	return result;
 }
 
+//! What a middleware can know about the request itself.
+static void DescribeRequest(QuackapiMiddlewareContext &context, const quackapi_httplib::Request &req,
+                            const vector<std::pair<string, string>> &path_params,
+                            const unordered_map<string, string> &claims) {
+	context.method = quackapi_httplib::detail::is_websocket_upgrade(req) ? "WS" : req.method;
+	// As the route was matched, so that a check on $path sees /admin/x for //admin/x too.
+	context.path = QuackapiValidUtf8(QuackapiSingleSlashes(req.path));
+	context.client_ip = req.remote_addr;
+	auto subject = claims.find("sub");
+	if (subject != claims.end()) {
+		context.auth_subject = subject->second;
+	}
+	context.headers_json = PairsToJsonObject(req.headers, true);
+	context.query_json = PairsToJsonObject(req.params);
+	context.path_json = PairsToJsonObject(path_params);
+}
+
+//! Runs AFTER ALL middleware for a request that was refused before a handler or BEFORE middleware let it in. It can
+//! record the refusal, not change it.
+void QuackapiHttpServer::RecordRefusal(DatabaseInstance &db, QuackapiMiddlewareContext &context,
+                                       const quackapi_httplib::Request &req,
+                                       const vector<std::pair<string, string>> &path_params,
+                                       const QuackapiAuthResult *auth,
+                                       std::chrono::steady_clock::time_point started) const {
+	if (options.replay ||
+	    QuackapiMiddlewareRegistry::Get(db).Snapshot(QuackapiMiddlewarePhase::AFTER_ALL, context.group_name).empty()) {
+		return;
+	}
+	static const unordered_map<string, string> NOBODY;
+	const auto &claims = auth ? auth->claims : NOBODY;
+	try {
+		DescribeRequest(context, req, path_params, claims);
+		context.request_body = QuackapiValidUtf8(req.body);
+		context.timeout_ms = options.query_timeout_ms;
+		context.elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+		Connection con(db);
+		con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
+		ExecuteQuackapiMiddleware(con, db, QuackapiMiddlewarePhase::AFTER_ALL, context.group_name, context,
+		                          !claims.empty(), claims);
+	} catch (std::exception &ex) {
+		fprintf(stderr, "quackapi: AFTER ALL middleware failed: %s\n", ex.what());
+	}
+}
+
 //! Run BEFORE middleware for a stream about to open. False when `res` holds a refusal.
 bool QuackapiHttpServer::OpenStream(DatabaseInstance &db, const QuackapiStream &stream,
-                                    const quackapi_httplib::Request &req, const string &request_id,
-                                    QuackapiStreamAccess &access, quackapi_httplib::Response &res) const {
+                                    const quackapi_httplib::Request &req,
+                                    const vector<std::pair<string, string>> &path_params, const string &request_id,
+                                    QuackapiStreamAccess &access, quackapi_httplib::Response &res,
+                                    bool &own_answer) const {
 	auto &registry = QuackapiMiddlewareRegistry::Get(db);
 	if (registry.Snapshot(QuackapiMiddlewarePhase::BEFORE, stream.group_name).empty() &&
 	    registry.Snapshot(QuackapiMiddlewarePhase::AFTER, stream.group_name).empty()) {
 		return true;
 	}
 	std::unique_ptr<QuackapiMiddlewareContext> context(new QuackapiMiddlewareContext());
-	context->method = stream.transport == QuackapiStreamTransport::WS ? "WS" : req.method;
-	context->path = QuackapiValidUtf8(QuackapiSingleSlashes(req.path));
+	DescribeRequest(*context, req, path_params, access.auth.claims);
 	context->route_name = stream.name;
 	context->group_name = stream.group_name;
 	context->request_id = request_id;
-	context->client_ip = req.remote_addr;
-	auto subject = access.auth.claims.find("sub");
-	if (subject != access.auth.claims.end()) {
-		context->auth_subject = subject->second;
-	}
 	context->timeout_ms = options.query_timeout_ms;
-	context->headers_json = PairsToJsonObject(req.headers);
-	context->query_json = PairsToJsonObject(req.params);
 	Connection con(db);
 	con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
 	const bool allowed = ExecuteQuackapiMiddleware(con, db, QuackapiMiddlewarePhase::BEFORE, stream.group_name,
 	                                               *context, access.authenticated, access.auth.claims);
 	if (!allowed) {
+		own_answer = context->own_body;
 		SetJson(res, context->status, context->response_body);
 	}
 	for (const auto &header : context->response_headers) {
@@ -4086,11 +4136,8 @@ void QuackapiHttpServer::CloseStream(DatabaseInstance &db, QuackapiStreamAccess 
 		        .count();
 		Connection con(db);
 		con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
-		if (!ExecuteQuackapiMiddleware(con, db, QuackapiMiddlewarePhase::AFTER, context->group_name, *context,
-		                               access.authenticated, access.auth.claims) &&
-		    context->middleware_failed) {
-			fprintf(stderr, "quackapi stream %s: AFTER middleware failed\n", context->route_name.c_str());
-		}
+		ExecuteQuackapiMiddleware(con, db, QuackapiMiddlewarePhase::AFTER, context->group_name, *context,
+		                          access.authenticated, access.auth.claims);
 	} catch (std::exception &ex) {
 		fprintf(stderr, "quackapi stream: AFTER middleware failed: %s\n", ex.what());
 	}
@@ -4105,6 +4152,8 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 	pending->started = std::chrono::steady_clock::now();
 	pending->received_at_micros = Timestamp::GetCurrentTimestamp().value;
 	MakeTraceContext(req, options, pending->trace_id, pending->span_id, pending->parent_span_id, pending->sampled);
+	vector<std::pair<string, string>> path_params;
+	bool let_in = false;
 	auto reject = [&](int status, const string &body) {
 		if (status > 0) {
 			SetJson(res, status, body);
@@ -4115,6 +4164,14 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		}
 		if (auto live = db_ptr.lock()) {
 			CloseStream(*live, pending->access, res.status);
+			if (!let_in) {
+				QuackapiMiddlewareContext context;
+				context.route_name = pending->stream.name;
+				context.group_name = pending->stream.group_name;
+				context.request_id = pending->request_id;
+				context.status = res.status;
+				RecordRefusal(*live, context, req, path_params, &pending->access.auth, pending->started);
+			}
 		}
 		auto latency_ms =
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pending->started).count();
@@ -4134,7 +4191,6 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		pending->request_id = NextRequestId(*db);
 	}
 
-	vector<std::pair<string, string>> path_params;
 	const auto live_streams = QuackapiState::Get(*db).LiveStreams();
 	const auto stream = FindMostSpecific(*live_streams, "WS", req.path, path_params);
 	if (!stream) {
@@ -4159,9 +4215,11 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 	pending->session_count = &open_streams;
 
 	try {
-		if (!OpenStream(*db, pending->stream, req, pending->request_id, access, res)) {
+		bool own_answer = false; // no error handler answers an upgrade
+		if (!OpenStream(*db, pending->stream, req, path_params, pending->request_id, access, res, own_answer)) {
 			return reject(0, string());
 		}
+		let_in = true;
 		bool policy_denied = false;
 		string policy_error;
 		auto sql = RewriteHandlerWithPolicies(*db, pending->stream.handler_sql, access.authenticated, policy_denied,
@@ -4193,12 +4251,22 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		auto provided =
 		    StreamProvidedParams(req, path_params, pending->request_id, pending->trace_id, pending->span_id);
 		string err_json;
-		if (!BindStreamParams(*pending->prepared, pending->stream.pattern, provided, {"message"}, access.auth.claims,
-		                      pending->named_values, err_json)) {
+		if (!BindStreamParams(*pending->prepared, pending->stream.pattern, provided, {"message", "last_id"},
+		                      access.auth.claims, pending->named_values, err_json)) {
 			return reject(422, err_json);
 		}
+		if (!pending->takes_message) {
+			// While the upgrade can still be refused with a status.
+			pending->first_result = pending->prepared->Execute(pending->named_values);
+			if (pending->first_result->HasError()) {
+				pending->first_result->GetErrorObject().Throw();
+			}
+		}
 	} catch (std::exception &ex) {
-		SetInternalError(options, res, ex.what());
+		ErrorData error(ex);
+		if (!SetHandlerError(options, res, error)) {
+			SetInternalError(options, res, error.Message());
+		}
 		return reject(0, string());
 	}
 	quackapi_pending_ws = std::move(pending);
@@ -4212,6 +4280,26 @@ static string WebSocketCloseReason(const string &message) {
 		end--;
 	}
 	return message.substr(0, end);
+}
+
+//! The column that numbers a stream's events: sse_id, or else id. The number of columns when there is none.
+static idx_t EventIdColumn(const vector<string> &names) {
+	idx_t id_column = names.size();
+	for (idx_t col = 0; col < names.size(); col++) {
+		const auto lower = StringUtil::Lower(names[col]);
+		if (lower == "sse_id" || (lower == "id" && id_column == names.size())) {
+			id_column = col;
+		}
+	}
+	return id_column;
+}
+
+//! Each run goes on where the last one ended, as a client that reconnects does.
+static void BindLastId(identifier_map_t<BoundParameterData> &values, const Value &last_id) {
+	auto parameter = values.find(Identifier("last_id"));
+	if (parameter != values.end() && !last_id.IsNull()) {
+		parameter->second = BoundParameterData(last_id);
+	}
 }
 
 //! Push mode (no $message): run the SELECT, send each row, then close, or
@@ -4235,10 +4323,20 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 	auto serving = [&]() {
 		return is_running.load() && !live_request.Cancelled() && !pending->access.Expired();
 	};
-	// The close reason is the database message by default, or hidden when hide_errors is set, as for HTTP routes.
-	auto hidden = [&](const string &message) {
-		return WebSocketCloseReason(options.edge.hide_errors ? string("Internal Server Error") : message);
+	// What quackapi_error() or a constraint says closes with 4000 and the status, for example 4404. Any other error
+	// closes with 1011 and the database's message, or without it when hide_errors is set, as for HTTP routes.
+	auto close_failed = [&](const ErrorData &error) {
+		QuackapiErrorAnswer answer;
+		if (QuackapiAnswerForError(error, answer, options.edge.hide_errors)) {
+			ws.close(static_cast<CloseStatus>(4000 + answer.status),
+			         WebSocketCloseReason(QuackapiErrorDetail(answer.body)));
+			return;
+		}
+		fprintf(stderr, "quackapi: stream %s failed: %s\n", pending->stream.name.c_str(), error.Message().c_str());
+		ws.close(CloseStatus::InternalError,
+		         WebSocketCloseReason(options.edge.hide_errors ? string("Internal Server Error") : error.Message()));
 	};
+	Value last_id;
 	// httplib waits 300 s for the rest of a started frame; a client stalled mid-frame
 	// gets the serve read timeout instead, as an HTTP request would.
 	if (quackapi_tls_stream) {
@@ -4267,12 +4365,17 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 			}
 			QuackapiQueryDeadline deadline(*pending->con, options.query_timeout_ms);
 			QuackapiServingScope::Querying(deadline);
-			auto result = pending->prepared->Execute(pending->named_values);
+			auto result = std::move(pending->first_result);
+			if (!result) {
+				BindLastId(pending->named_values, last_id);
+				result = pending->prepared->Execute(pending->named_values);
+			}
 			if (result->HasError()) {
-				ws.close(CloseStatus::InternalError, hidden(result->GetError()));
+				close_failed(result->GetErrorObject());
 				return false;
 			}
 			auto names = QuackapiNames(result->GetNames());
+			const auto id_column = EventIdColumn(names);
 			while (auto chunk = result->Fetch()) {
 				if (chunk->size() == 0) {
 					break;
@@ -4292,11 +4395,14 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 					}
 					bytes_sent += frame.size();
 					rows_sent++;
+					if (id_column < cols.size() && !cols[id_column].IsNull()) {
+						last_id = cols[id_column];
+					}
 				}
 			}
 			return true;
 		} catch (std::exception &ex) {
-			ws.close(CloseStatus::InternalError, hidden(ex.what()));
+			close_failed(ErrorData(ex));
 			return false;
 		}
 	};
@@ -4353,7 +4459,7 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 			}
 		}
 	} catch (std::exception &ex) {
-		ws.close(CloseStatus::InternalError, hidden(ex.what()));
+		close_failed(ErrorData(ex));
 	} catch (...) {
 		ws.close(CloseStatus::InternalError, "unknown exception");
 	}
@@ -4494,7 +4600,8 @@ struct QuackapiRequestRun {
 	QuackapiStageClock &stages;
 	QuackapiExecutionPath &execution_path;
 	int64_t &rows_out;
-	std::function<void()> &after_middleware;
+	//! False when a middleware has replaced the answer.
+	std::function<bool()> &after_middleware;
 	//! The handler or a middleware chose this failure itself, so no error handler replaces it.
 	bool &own_answer;
 	//! Finishes the response: limits, headers, compression and the access log. A plain function and its
@@ -4521,6 +4628,8 @@ struct QuackapiRequestRun {
 	bool job_result_only = false;
 	//! The handler runs in a transaction that its caller opened and ends, so nothing on the way may open or end one.
 	bool in_transaction = false;
+	//! Every check before the handler has passed, BEFORE middleware included.
+	bool let_in = false;
 	//! The handler ran to its end, and the response holds its answer rather than an error.
 	bool handler_answered = false;
 	//! With in_transaction, for the caller to decide on another run: the handler, and the error it ended in.
@@ -4718,7 +4827,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	MakeTraceContext(req, options, trace_id, span_id, parent_span_id, sampled);
 
 	const QuackapiRequestRun *current_run = nullptr;
-	std::function<void()> after_middleware;
+	std::function<bool()> after_middleware;
 	bool own_answer = false;
 	auto finish = [&]() {
 		stages.Enter(QuackapiStage::FINISH);
@@ -4729,6 +4838,17 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			auto run_after = std::move(after_middleware);
 			after_middleware = nullptr;
 			run_after();
+		} else if (current_run && !current_run->let_in && res.status >= 400) {
+			QuackapiMiddlewareContext context;
+			context.route_name = route_name;
+			context.group_name = current_run->match.matched ? current_run->match.route->group_name
+			                                                : current_run->stream_match.stream.group_name;
+			context.request_id = request_id;
+			context.status = res.status;
+			RecordRefusal(*current_run->db, context, req,
+			              current_run->match.matched ? current_run->match.path_params
+			                                         : current_run->stream_match.path_params,
+			              current_run->auth_result, t0);
 		}
 		if (live_request.Cancelled() && (res.status < 200 || res.status >= 400)) {
 			SetJson(res, 503, "{\"detail\":\"Request cancelled\"}");
@@ -5584,9 +5704,10 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 		route_name = stream_match.stream.name;
 		route_path = stream_match.stream.pattern;
 		run.live_request.Matched(route_name, route_path);
+		auto access = std::make_shared<QuackapiStreamAccess>();
+		run.auth_result = &access->auth;
 		try {
 			auto headers = CollectHeaders(req);
-			auto access = std::make_shared<QuackapiStreamAccess>();
 			access->auth = Authenticate(*db, stream_match.stream.require_auth, req, headers, stream_match.stream.cors,
 			                            stream_match.stream.auth_optional);
 			if (!QuackapiAuthorize(access->auth, stream_match.stream.require_scope, route_name)) {
@@ -5595,13 +5716,16 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 				return true;
 			}
 			access->authenticated = !access->auth.anonymous;
-			if (!OpenStream(*db, stream_match.stream, req, request_id, *access, res)) {
+			if (!OpenStream(*db, stream_match.stream, req, stream_match.path_params, request_id, *access, res,
+			                run.own_answer)) {
 				finish();
 				return true;
 			}
+			run.let_in = true;
 			// Until the stream is installed, finish() ends it; afterwards its last event does.
 			after_middleware = [this, db, access, &res]() {
 				CloseStream(*db, *access, res.status);
+				return true;
 			};
 			bool policy_denied = false;
 			string stream_policy_error;
@@ -5644,12 +5768,10 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 			}
 
 			auto provided = StreamProvidedParams(req, stream_match.path_params, request_id, trace_id, span_id);
-			// Last-Event-ID header → last_id (query ?last_id= wins if both set).
-			if (provided.find("last_id") == provided.end()) {
-				string last_event_id;
-				if (FindHeaderValue(headers, "Last-Event-ID", last_event_id) && !last_event_id.empty()) {
-					provided["last_id"] = last_event_id;
-				}
+			// A browser that reconnects asks for the same address as before, so the header is the newer of the two.
+			string last_event_id;
+			if (FindHeaderValue(headers, "Last-Event-ID", last_event_id) && !last_event_id.empty()) {
+				provided["last_id"] = last_event_id;
 			}
 
 			// Optional last_id: missing → SQL NULL so WHERE id > $last_id works with COALESCE.
@@ -5665,9 +5787,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 			// Prove the first execute works before committing to chunked transfer.
 			auto first_result = prepared->Execute(named_values);
 			if (first_result->HasError()) {
-				SetInternalError(options, res, first_result->GetError());
-				finish();
-				return true;
+				first_result->GetErrorObject().Throw();
 			}
 
 			struct SseProviderState {
@@ -5737,11 +5857,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 						    return true;
 					    }
 					    if (state->need_execute) {
-						    // Each poll goes on where the last one ended, as a client that reconnects does.
-						    auto last_id = state->named_values.find(Identifier("last_id"));
-						    if (last_id != state->named_values.end() && !state->last_id.IsNull()) {
-							    last_id->second = BoundParameterData(state->last_id);
-						    }
+						    BindLastId(state->named_values, state->last_id);
 						    state->result = state->prepared->Execute(state->named_values);
 						    if (state->result->HasError()) {
 							    fprintf(stderr, "quackapi stream execute error: %s\n",
@@ -5799,13 +5915,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 					    vector<idx_t> columns(chunk->ColumnCount());
 					    std::iota(columns.begin(), columns.end(), idx_t(0));
 					    const auto names = QuackapiNames(state->result->GetNames());
-					    idx_t id_column = names.size();
-					    for (idx_t col = 0; col < names.size(); col++) {
-						    const auto lower = StringUtil::Lower(names[col]);
-						    if (lower == "sse_id" || (lower == "id" && id_column == names.size())) {
-							    id_column = col;
-						    }
-					    }
+					    const auto id_column = EventIdColumn(names);
 					    QuackapiRowWriter writer(QuackapiRowFormat::EVENT, names, state->result->GetTypes(), columns);
 					    writer.SetChunk(*chunk);
 					    string buf;
@@ -5863,7 +5973,10 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 			// Do not call finish() again — CORS already applied; provider owns body.
 			return true;
 		} catch (std::exception &ex) {
-			SetInternalError(options, res, ex.what());
+			ErrorData error(ex);
+			if (!SetHandlerError(options, res, error)) {
+				SetInternalError(options, res, error.Message());
+			}
 			finish();
 			return true;
 		} catch (...) {
@@ -6025,7 +6138,7 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 		}
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
-		if (!SetHandlerError(res, error)) {
+		if (!SetHandlerError(options, res, error)) {
 			SetInternalError(options, res, error.Message());
 		}
 	} catch (...) {
@@ -6072,26 +6185,17 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 		if (!middleware_registry.Snapshot(QuackapiMiddlewarePhase::BEFORE, match.route->group_name).empty() ||
 		    !middleware_registry.Snapshot(QuackapiMiddlewarePhase::AFTER, match.route->group_name).empty()) {
 			auto context = std::make_shared<QuackapiMiddlewareContext>();
-			context->method = req.method;
-			// As the route was matched, so that a check on $path sees /admin/x for //admin/x too.
-			context->path = QuackapiValidUtf8(QuackapiSingleSlashes(req.path));
+			DescribeRequest(*context, req, match.path_params, auth_result.claims);
 			context->route_name = match.route->name;
 			context->group_name = match.route->group_name;
 			context->request_id = request_id;
 			context->body_blob = match.route->body_blob || match.route->body_arrow;
 			context->request_body = context->body_blob ? req.body : QuackapiValidUtf8(req.body);
-			context->client_ip = req.remote_addr;
-			auto subject = auth_result.claims.find("sub");
-			if (subject != auth_result.claims.end()) {
-				context->auth_subject = subject->second;
-			}
 			context->timeout_ms = QueryTimeoutMs(run, options);
 			context->elapsed_ms = elapsed_ms;
-			context->headers_json = PairsToJsonObject(req.headers);
-			context->query_json = PairsToJsonObject(req.params);
 			if (!ExecuteQuackapiMiddleware(con, *db, QuackapiMiddlewarePhase::BEFORE, context->group_name, *context,
 			                               authenticated, auth_result.claims)) {
-				run.own_answer = true;
+				run.own_answer = context->own_body;
 				SetJson(res, context->status, context->response_body);
 				for (const auto &header : context->response_headers) {
 					res.set_header(header.first, header.second);
@@ -6109,16 +6213,20 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 				Connection middleware_connection(*db);
 				middleware_connection.context->registered_state->GetOrCreate<QuackapiHttpRequestState>(
 				    "quackapi.http_request");
-				if (!ExecuteQuackapiMiddleware(middleware_connection, *db, QuackapiMiddlewarePhase::AFTER,
-				                               context->group_name, *context, authenticated, claims)) {
-					run.own_answer = true;
+				const bool allowed =
+				    ExecuteQuackapiMiddleware(middleware_connection, *db, QuackapiMiddlewarePhase::AFTER,
+				                              context->group_name, *context, authenticated, claims);
+				if (!allowed) {
+					run.own_answer = context->own_body;
 					SetJson(res, context->status, context->response_body);
 				}
 				for (const auto &header : context->response_headers) {
 					res.set_header(header.first, header.second);
 				}
+				return allowed;
 			};
 		}
+		run.let_in = true;
 
 		if (run.static_folder) {
 			ServeStaticFolder(run);
@@ -6446,7 +6554,7 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 	auto execution_path = QuackapiExecutionPath::NONE;
 	int64_t rows_out = -1;
 	bool own_answer = false;
-	std::function<void()> after_middleware;
+	std::function<bool()> after_middleware;
 	QuackapiRequestRun run {req,
 	                        res,
 	                        live_request,
@@ -6577,7 +6685,7 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		run.handler_answered = false;
-		if (!SetHandlerError(res, error)) {
+		if (!SetHandlerError(options, res, error)) {
 			SetInternalError(options, res, error.Message());
 		}
 	}
@@ -7029,7 +7137,8 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 					// Preparing reads the schema of an attached SQLite file, which another transaction can hold.
 					SetWriteConflict(res, prepared->GetError());
 				} else if (ArrowBodyDoesNotFit(con, *match.route, handler_sql)) {
-					SetJson(res, 422, ValidationErrorJsonBody(prepared->GetError(), "type_error"));
+					SetJson(res, 422,
+					        ValidationErrorJsonBody(ValueErrorText(options, prepared->GetError()), "type_error"));
 				} else {
 					SetInternalError(options, res, prepared->GetError());
 				}
@@ -7925,7 +8034,8 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				auto recheck = con.Prepare(handler_sql);
 				if (recheck->HasError()) {
 					if (ArrowBodyDoesNotFit(con, *match.route, handler_sql)) {
-						SetJson(res, 422, ValidationErrorJsonBody(recheck->GetError(), "type_error"));
+						SetJson(res, 422,
+						        ValidationErrorJsonBody(ValueErrorText(options, recheck->GetError()), "type_error"));
 					} else {
 						SetInternalError(options, res, recheck->GetError());
 					}
@@ -7966,13 +8076,17 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			int table_status = 0;
 			string table_error;
 			const bool write_conflict = QuackapiIsWriteConflict(result->GetErrorObject());
-			if (match.route->table_api && !write_conflict && QuackapiTableError(*result, table_status, table_error)) {
+			// With hide_errors a constraint is for SetHandlerError, which has words of its own for it.
+			const bool table_error_shown =
+			    !options.edge.hide_errors || result->GetErrorType() != ExceptionType::CONSTRAINT;
+			if (match.route->table_api && !write_conflict && table_error_shown &&
+			    QuackapiTableError(*result, table_status, table_error)) {
 				SetJson(res, table_status, std::move(table_error));
 			} else if (write_conflict) {
 				if (!run.in_transaction) {
 					SetWriteConflict(res, err);
 				}
-			} else if (SetHandlerError(res, result->GetErrorObject())) {
+			} else if (SetHandlerError(options, res, result->GetErrorObject())) {
 				// Nothing left to do.
 			} else if (limit_neg) {
 				// FastAPI returns [] for limit=-1 without ge constraint; never 500.
@@ -7982,7 +8096,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				fprintf(stderr, "quackapi: param conversion at execute: %s\n", err.c_str());
 				if (match.route->body_arrow) {
 					// The parameters were converted before the handler ran, so this is a value in the body.
-					SetJson(res, 422, ValidationErrorJsonBody(err, "type_error"));
+					SetJson(res, 422, ValidationErrorJsonBody(ValueErrorText(options, err), "type_error"));
 					finish();
 					return true;
 				}
@@ -8006,7 +8120,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 					pname = bound_raw.begin()->first;
 					loc_kind = bound_raw.begin()->second.first;
 				}
-				SetJson(res, 422, ValidationErrorJson(loc_kind, pname, err, "type_error"));
+				SetJson(res, 422, ValidationErrorJson(loc_kind, pname, ValueErrorText(options, err), "type_error"));
 			} else if (StringUtil::Contains(err_lower, "invalid input") ||
 			           StringUtil::Contains(err_lower, "binder error") ||
 			           StringUtil::Contains(err_lower, "out of range")) {
@@ -8031,7 +8145,8 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 					fprintf(stderr, "quackapi: handler error (no client value implicated) → 500: %s\n", err.c_str());
 					SetInternalError(options, res, err);
 				} else {
-					SetJson(res, 422, ValidationErrorJson(loc_kind, pname, err, "value_error"));
+					SetJson(res, 422,
+					        ValidationErrorJson(loc_kind, pname, ValueErrorText(options, err), "value_error"));
 				}
 			} else {
 				SetInternalError(options, res, err);
@@ -8076,6 +8191,11 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	shared_ptr<QuackapiRowStream> rows;
 	bool more;
 	{
+		if (*route.body_format == BodyFormat::SSE) {
+			// Joins and filters would hold a few rows back to send more at a time.
+			ClientConfig::GetConfig(*stream_con->context)
+			    .user_settings.SetUserSetting(EnableCachingOperatorsSetting::SettingIndex, Value::BOOLEAN(false));
+		}
 		QuackapiQueryDeadline first_rows(*stream_con, QueryTimeoutMs(run, options));
 		run.live_request.Querying(first_rows);
 		if (*route.body_format == BodyFormat::ARROW) {
@@ -8135,8 +8255,7 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 		// The last moment at which it can still add headers. It sees no body.
 		auto run_after = std::move(after_middleware);
 		after_middleware = nullptr;
-		run_after();
-		if (run.own_answer) {
+		if (!run_after()) {
 			run.finish_step(run.finish_argument);
 			return;
 		}
@@ -8348,7 +8467,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 			} catch (const std::exception &ex) {
 				if (deadline.Expired()) {
 					SetJson(res, 504, "{\"detail\":\"Query execution deadline exceeded\"}");
-				} else if (!deadline.Disconnected() && !SetHandlerError(res, ErrorData(ex))) {
+				} else if (!deadline.Disconnected() && !SetHandlerError(options, res, ErrorData(ex))) {
 					SetInternalError(options, res, ErrorData(ex).Message());
 				}
 				finish();

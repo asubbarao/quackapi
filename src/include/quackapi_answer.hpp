@@ -30,8 +30,9 @@ struct QuackapiErrorAnswer {
 [[noreturn]] void QuackapiThrowAnswer(int status, const string &detail);
 
 //! True when the error came from quackapi_error(), or from a constraint the request's data broke:
-//! 409 for a duplicate or a missing/referenced row, 422 for NOT NULL and CHECK.
-bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer);
+//! 409 for a duplicate or a missing/referenced row, 422 for NOT NULL and CHECK. `hide_message` keeps the database's
+//! words about a constraint out of the answer; what quackapi_error() says is always meant for the client.
+bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer, bool hide_message = false);
 
 //! The result columns that shape the answer instead of appearing in it:
 //! location, set_cookie, response_status and response_headers.

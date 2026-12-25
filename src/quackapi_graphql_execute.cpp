@@ -1069,6 +1069,9 @@ private:
 			if (StringUtil::StartsWith(message, prefix)) {
 				message = message.substr(prefix.size());
 			}
+			if (execution.hide_errors) {
+				message = status == 409 ? "This conflicts with data that is already there" : "A value is not allowed";
+			}
 			throw GraphqlException(
 			    {{message, GraphqlLocation(), path, status == 409 ? GRAPHQL_CONFLICT : GRAPHQL_BAD_USER_INPUT}});
 		}

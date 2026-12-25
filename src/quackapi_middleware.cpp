@@ -2,6 +2,7 @@
 #include "quackapi_answer.hpp"
 
 #include <chrono>
+#include <cstdio>
 
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/exception.hpp"
@@ -55,7 +56,7 @@ struct MiddlewareStatement {
 };
 
 //! Grammar:
-//!   CREATE [OR REPLACE] MIDDLEWARE <name> BEFORE|AFTER [GROUP <name>] AS <sql>
+//!   CREATE [OR REPLACE] MIDDLEWARE <name> BEFORE | AFTER [ALL] [GROUP <name>] AS <sql>
 //!   DROP MIDDLEWARE <name>
 ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -81,7 +82,8 @@ ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const strin
 	if (QuackapiConsumeKeyword(rest, "BEFORE")) {
 		middleware.phase = QuackapiMiddlewarePhase::BEFORE;
 	} else if (QuackapiConsumeKeyword(rest, "AFTER")) {
-		middleware.phase = QuackapiMiddlewarePhase::AFTER;
+		middleware.phase =
+		    QuackapiConsumeKeyword(rest, "ALL") ? QuackapiMiddlewarePhase::AFTER_ALL : QuackapiMiddlewarePhase::AFTER;
 	} else {
 		return ParserExtensionParseResult("MIDDLEWARE phase must be BEFORE or AFTER");
 	}
@@ -92,7 +94,7 @@ ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const strin
 		}
 	}
 	if (!QuackapiConsumeKeyword(rest, "AS")) {
-		return ParserExtensionParseResult("CREATE MIDDLEWARE <name> BEFORE|AFTER [GROUP <name>] AS <sql>");
+		return ParserExtensionParseResult("CREATE MIDDLEWARE <name> BEFORE | AFTER [ALL] [GROUP <name>] AS <sql>");
 	}
 	if (rest.empty()) {
 		return ParserExtensionParseResult("MIDDLEWARE AS requires SQL");
@@ -205,7 +207,9 @@ bool GetMiddlewareResultColumns(const QueryResult &result, idx_t &allow_col, idx
 } // namespace
 
 string QuackapiMiddlewarePhaseName(QuackapiMiddlewarePhase phase) {
-	return phase == QuackapiMiddlewarePhase::AFTER ? "AFTER" : "BEFORE";
+	return phase == QuackapiMiddlewarePhase::BEFORE  ? "BEFORE"
+	       : phase == QuackapiMiddlewarePhase::AFTER ? "AFTER"
+	                                                 : "AFTER ALL";
 }
 
 QuackapiMiddlewareRegistry &QuackapiMiddlewareRegistry::Get(DatabaseInstance &db) {
@@ -257,8 +261,9 @@ vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::Snapshot(QuackapiMiddlewa
 	result.reserve(middlewares.size());
 	auto append_scope = [&](bool global) {
 		for (auto &middleware : middlewares) {
-			if (middleware.phase == phase &&
-			    (global ? middleware.group_name.empty() : middleware.group_name == group_name)) {
+			const bool runs = middleware.phase == phase || (phase == QuackapiMiddlewarePhase::AFTER &&
+			                                                middleware.phase == QuackapiMiddlewarePhase::AFTER_ALL);
+			if (runs && (global ? middleware.group_name.empty() : middleware.group_name == group_name)) {
 				result.push_back(middleware);
 			}
 		}
@@ -297,7 +302,7 @@ static bool GetMiddlewareParameter(const string &name, const QuackapiMiddlewareC
 	} else if (lower == "path") {
 		value = Value(context.path);
 	} else if (lower == "route") {
-		value = Value(context.route_name);
+		value = QuackapiTextOrNull(context.route_name);
 	} else if (lower == "group") {
 		value = QuackapiTextOrNull(context.group_name);
 	} else if (lower == "client_ip") {
@@ -308,6 +313,8 @@ static bool GetMiddlewareParameter(const string &name, const QuackapiMiddlewareC
 		value = Value(context.headers_json);
 	} else if (lower == "query_json") {
 		value = Value(context.query_json);
+	} else if (lower == "path_json") {
+		value = Value(context.path_json);
 	} else if (lower == "body") {
 		value = context.body_blob ? Value::BLOB_RAW(context.request_body) : Value(context.request_body);
 	} else if (lower == "status") {
@@ -325,6 +332,7 @@ struct MiddlewareVerdict {
 	bool blocked = false;
 	int32_t status = 403;
 	string body;
+	bool own_body = false;
 	vector<std::pair<string, string>> headers;
 };
 
@@ -383,6 +391,7 @@ static bool ReadMiddlewareVerdict(QueryResult &result, MiddlewareVerdict &verdic
 				return false;
 			}
 			verdict.blocked = true;
+			verdict.own_body = !body.IsNull();
 			verdict.status = status_value;
 			verdict.body = std::move(body_value);
 		}
@@ -393,7 +402,9 @@ static bool ReadMiddlewareVerdict(QueryResult &result, MiddlewareVerdict &verdic
 static bool RunMiddleware(Connection &connection, DatabaseInstance &db, const QuackapiMiddleware &definition,
                           QuackapiMiddlewareContext &context, bool authenticated,
                           const unordered_map<string, string> &claims) {
-	auto fail = [&](int32_t status = 500) {
+	// The client only reads that the middleware failed. The log says why.
+	auto fail = [&](const string &reason, int32_t status = 500) {
+		fprintf(stderr, "quackapi: middleware %s failed: %s\n", definition.name.c_str(), reason.c_str());
 		SetMiddlewareFailure(context, status);
 		return false;
 	};
@@ -407,7 +418,7 @@ static bool RunMiddleware(Connection &connection, DatabaseInstance &db, const Qu
 		return false;
 	}
 	if (!policy_error.empty()) {
-		return fail();
+		return fail(policy_error);
 	}
 	if (context.body_blob) {
 		// Untyped $body cannot resolve overloads such as octet_length(BLOB|BIT).
@@ -415,7 +426,7 @@ static bool RunMiddleware(Connection &connection, DatabaseInstance &db, const Qu
 	}
 	auto prepared = connection.Prepare(handler_sql);
 	if (prepared->HasError()) {
-		return fail();
+		return fail(prepared->GetError());
 	}
 
 	identifier_map_t<BoundParameterData> values;
@@ -425,7 +436,7 @@ static bool RunMiddleware(Connection &connection, DatabaseInstance &db, const Qu
 		if (!GetMiddlewareParameter(name, context, claims, value)) {
 			// A middleware cannot draw a value from the HTTP request by naming
 			// an arbitrary parameter. This avoids accidental secret exposure.
-			return fail();
+			return fail("a middleware does not know $" + name);
 		}
 		values[Identifier(name)] = BoundParameterData(std::move(value));
 	}
@@ -434,7 +445,7 @@ static bool RunMiddleware(Connection &connection, DatabaseInstance &db, const Qu
 	// server request, still impose the finite default selected in context.
 	auto timeout_ms = QuackapiRemainingTimeoutMillis(context.timeout_ms > 0 ? context.timeout_ms : 30000);
 	if (timeout_ms <= 0) {
-		return fail(408);
+		return fail("no time left", 408);
 	}
 	QuackapiQueryDeadline deadline(connection, timeout_ms);
 	auto result = prepared->Execute(values);
@@ -447,19 +458,22 @@ static bool RunMiddleware(Connection &connection, DatabaseInstance &db, const Qu
 		return false;
 	}
 	if (result->HasError() || deadline.Expired()) {
-		return fail(deadline.Expired() ? 408 : 500);
+		return deadline.Expired() ? fail("no time left", 408) : fail(result->GetError());
 	}
 	MiddlewareVerdict verdict;
-	if (!ReadMiddlewareVerdict(*result, verdict)) {
-		return fail();
+	// A write without RETURNING has no rows, only a count of them.
+	const bool answers = result->GetStatementProperties().return_type == StatementReturnType::QUERY_RESULT;
+	if (answers && !ReadMiddlewareVerdict(*result, verdict)) {
+		return fail("its rows are not what a middleware may answer: see docs/MIDDLEWARE.md");
 	}
 	if (deadline.Expired()) {
-		return fail(408);
+		return fail("no time left", 408);
 	}
 	context.response_headers.insert(context.response_headers.end(), verdict.headers.begin(), verdict.headers.end());
 	if (verdict.blocked) {
 		context.status = verdict.status;
 		context.response_body = std::move(verdict.body);
+		context.own_body = verdict.own_body;
 		return false;
 	}
 	return true;
