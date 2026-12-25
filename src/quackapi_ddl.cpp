@@ -27,6 +27,7 @@
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
+#include "quackapi_yyjson.hpp"
 
 namespace duckdb {
 
@@ -1092,6 +1093,11 @@ void ValidateBodies(Connection &con, const QuackapiRoute &route) {
 
 //! Load what BODY SCHEMA needs and check that the schema is JSON.
 void ValidateBodySchema(Connection &con, const QuackapiRoute &route) {
+	if (QuackapiSchemaNeverEnds(route.body_schema)) {
+		throw InvalidInputException("BODY SCHEMA of route \"%s\" has a \"$ref\" that leads back to itself for the same "
+		                            "value, so checking a body would never end",
+		                            route.name);
+	}
 	// BODY SCHEMA depends on Query.Farm's json_schema extension on DuckDB 2.0. Resolve it
 	// while creating the route, outside any request deadline, so the first
 	// request cannot unexpectedly pay the installation/network cost.

@@ -416,8 +416,9 @@ and testing the code that no test reached ([#135]).
 ### Fixed
 
 - Requests that meet a write conflict are now also run again when a `LET` unnests or adds a typed parameter, when the
-  handler reads `FROM unnest(…)`, `json_each` or `json_tree`, and when it calls `quackapi_sign_token` or
-  `quackapi_hash_password`.
+  handler reads `FROM unnest(…)`, `json_each` or `json_tree`, and when it calls `quackapi_sign_token`,
+  `quackapi_verify_auth` or `quackapi_hash_password`. So are those whose handler looks for a free key, such as
+  `max(id) + 1`, and lose it to another request, which was a 409.
 - Routes with `IDEMPOTENT` run again after a write conflict, like other routes.
 - `UPDATE … RETURNING` of a row that another table refers to: the 409 says to leave out `RETURNING` and `SELECT` the
   row.
@@ -458,6 +459,8 @@ and testing the code that no test reached ([#135]).
 - `LET x AS SELECT quackapi_selfdispatch(…)` failed with "A table cannot be created with a 'TYPE' column".
 - Finishing a job in the same transaction as its work; `unnest(quackapi_selfdispatch(…))` runs the SQL once per field.
 - Examples in the guide to other extensions that did not run.
+- `CREATE ROUTE` refuses a `BODY SCHEMA` whose `$ref` leads back to itself for the same value. Every request to such a
+  route held a worker until its time was up.
 - `CREATE ROUTE` refuses a `BODY TYPE` that is not JSON or has a type that does not exist or can't be read from JSON.
   It used to accept it, and every request failed.
 - `$n::UHUGEINT` and `$n::BIGNUM` refuse `1.5`, as the other whole number types do. They used to round it.

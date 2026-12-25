@@ -94,6 +94,7 @@
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 #include "quackapi_write_conflict.hpp"
+#include "quackapi_yyjson.hpp"
 
 using namespace duckdb_yyjson; // NOLINT
 
@@ -974,26 +975,8 @@ void AddSchemaFields(yyjson_doc *document, yyjson_val *schema, unordered_set<yyj
 			result.emplace(name, name);
 		}
 	}
-	auto reference = yyjson_get_str(yyjson_obj_get(schema, "$ref"));
-	if (reference && reference[0] == '#') {
-		const auto pointer = quackapi_httplib::decode_uri_component(reference + 1);
-		AddSchemaFields(document, yyjson_doc_ptr_getn(document, pointer.data(), pointer.size()), seen, result);
-	}
-	for (auto combined : {"allOf", "anyOf", "oneOf"}) {
-		yyjson_arr_foreach(yyjson_obj_get(schema, combined), index, count, member) {
-			AddSchemaFields(document, member, seen, result);
-		}
-	}
-	for (auto conditional : {"if", "then", "else", "not"}) {
-		AddSchemaFields(document, yyjson_obj_get(schema, conditional), seen, result);
-	}
-	for (auto keyword : {"dependentSchemas", "dependencies"}) {
-		auto dependent = yyjson_obj_get(schema, keyword);
-		if (yyjson_is_obj(dependent)) {
-			yyjson_obj_foreach(dependent, index, count, key, member) {
-				AddSchemaFields(document, member, seen, result);
-			}
-		}
+	for (auto same : QuackapiSchemasInPlace(document, schema)) {
+		AddSchemaFields(document, same, seen, result);
 	}
 }
 

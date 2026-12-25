@@ -1618,12 +1618,12 @@ string QuackapiKeptDocuments::Get(DatabaseInstance &db, const string &key, const
 			lock.unlock();
 			// Before the text is made, so that a change in the meantime makes it out of date.
 			current.routes = state.LiveRoutes();
-			current.auth_version = state.AuthVersion();
+			current.described_version = state.DescribedVersion();
 			current.stamp = QuackapiHandlerCache::Stamp(con);
 			lock.lock();
 			auto &kept = entries[key];
 			// Also with a stamp that is not valid: LIFETIME bounds what it misses.
-			const bool same = kept.routes == current.routes && kept.auth_version == current.auth_version &&
+			const bool same = kept.routes == current.routes && kept.described_version == current.described_version &&
 			                  kept.stamp.default_database == current.stamp.default_database &&
 			                  kept.stamp.versions == current.stamp.versions;
 			if (same && (kept.building || std::chrono::steady_clock::now() < kept.expires)) {

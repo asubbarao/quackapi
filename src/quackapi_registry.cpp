@@ -430,11 +430,14 @@ vector<QuackapiMount> QuackapiState::SnapshotMounts() {
 void QuackapiState::AddErrorHandler(const QuackapiErrorHandler &handler, bool or_replace) {
 	std::lock_guard<std::mutex> lock(error_handlers_mutex);
 	PutNamed(error_handlers, handler, or_replace, "Error handler for", "ERROR HANDLER");
+	++described_version;
 }
 
 bool QuackapiState::DropErrorHandler(const string &name) {
 	std::lock_guard<std::mutex> lock(error_handlers_mutex);
-	return DropNamed(error_handlers, name);
+	const bool found = DropNamed(error_handlers, name);
+	++described_version;
+	return found;
 }
 
 bool QuackapiState::FindErrorHandler(int status, QuackapiErrorHandler &out) {
@@ -647,22 +650,19 @@ void QuackapiState::AddAuth(const QuackapiAuth &auth, bool or_replace) {
 			}
 			*it = auth;
 			auth_versions[auth.name] = ++last_auth_version;
+			++described_version;
 			return;
 		}
 	}
 	auths.push_back(auth);
 	auth_versions[auth.name] = ++last_auth_version;
+	++described_version;
 }
 
 idx_t QuackapiState::AuthVersion(const string &name) {
 	std::lock_guard<std::mutex> lock(auths_mutex);
 	auto version = auth_versions.find(name);
 	return version == auth_versions.end() ? 0 : version->second;
-}
-
-idx_t QuackapiState::AuthVersion() {
-	std::lock_guard<std::mutex> lock(auths_mutex);
-	return last_auth_version;
 }
 
 bool QuackapiState::DropAuth(const string &name) {
@@ -674,7 +674,7 @@ bool QuackapiState::DropAuth(const string &name) {
 			dropped_name = it->name;
 			auths.erase(it);
 			auth_versions.erase(name);
-			++last_auth_version;
+			++described_version;
 			found = true;
 			break;
 		}
@@ -718,6 +718,9 @@ void QuackapiState::AddApiKey(QuackapiApiKeyEntry &entry) {
 		}
 		entry.auth_name = auth.name;
 		api_keys.Add(entry);
+		if (entry.quota_period != QuackapiQuotaPeriod::NONE) {
+			++described_version;
+		}
 		return;
 	}
 	throw InvalidInputException("Auth \"%s\" does not exist", entry.auth_name);

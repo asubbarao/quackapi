@@ -641,8 +641,11 @@ public:
 	bool GetAuth(const string &name, QuackapiAuth &out);
 	//! Another number after every CREATE, REPLACE or DROP of this scheme. 0 when it is not registered.
 	idx_t AuthVersion(const string &name);
-	//! Changes with every change to any scheme.
-	idx_t AuthVersion();
+	//! Another number after every change to what the OpenAPI document says besides routes: auth schemes, API keys with
+	//! a quota and error handlers.
+	idx_t DescribedVersion() const {
+		return described_version;
+	}
 	vector<QuackapiAuth> SnapshotAuths();
 
 	//! Store an issued key. Throws if its scheme is missing or not API_KEY. Fills in what the caller left out.
@@ -882,6 +885,7 @@ private:
 	vector<QuackapiAuth> auths;
 	case_insensitive_map_t<idx_t> auth_versions;
 	idx_t last_auth_version = 0;
+	std::atomic<idx_t> described_version {0};
 	QuackapiApiKeys api_keys;
 
 	std::mutex queues_mutex;

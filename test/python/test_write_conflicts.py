@@ -62,6 +62,10 @@ CREATE ROUTE signs POST '/count/signs' AS $$
 CREATE ROUTE verifies POST '/count/verifies' AS $$
   LET changed AS UPDATE counter SET n = n + 1 WHERE id = 1 RETURNING n;
   SELECT n, (quackapi_verify_auth('tokens', 'none')).ok AS ok FROM changed; $$;
+CREATE TABLE numbered (id INTEGER PRIMARY KEY);
+CREATE ROUTE next_number POST '/next-number' AS
+INSERT INTO numbered SELECT coalesce(max(id), 0) + 1 FROM numbered RETURNING id;
+CREATE ROUTE taken POST '/taken' AS INSERT INTO numbered VALUES (0), (0) RETURNING id;
 CREATE ROUTE keyed POST '/count/keyed' IDEMPOTENT (shared_keys = true) AS
 UPDATE counter SET n = n + 1 WHERE id = 1 RETURNING n;
 CREATE ROUTE keyed_script POST '/count/keyed-script' IDEMPOTENT (shared_keys = true) AS $$
