@@ -1,0 +1,8 @@
+POST /mcp HTTP/1.1
+Host: x
+Accept: application/json, text/event-stream
+MCP-Protocol-Version: 2025-11-25
+Content-Type: application/json
+Content-Length: 67
+
+{"jsonrpc": "2.0", "id": "a", "method": "tools/list", "params": {}}

@@ -338,6 +338,203 @@ def test_silent_stream(start):
     app.close()
 
 
+def test_websocket_pieces(start):
+    """Frames that arrive byte by byte, and answers longer than what a slow reader has room for."""
+    app = start("CREATE STREAM echo WS '/echo' AS SELECT $message AS said, repeat('x', 8000000) AS padding;")
+    with open_websocket(app.port, "/echo") as client:
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        word = b"a" * 130
+        for byte in bytes([0x81, 0xFE, 0, 130, 0, 0, 0, 0]):
+            client.sendall(bytes([byte]))
+            time.sleep(0.02)
+        client.sendall(word)
+        # Long enough for the server to fill the connection's buffers.
+        time.sleep(1)
+        say(client, b"second")
+        with client.makefile("rb") as answers:
+            for said in (word, b"second"):
+                first, short = answers.read(2)
+                assert (first, short) == (0x81, 127), "the frame before this one was cut off"
+                message = answers.read(int.from_bytes(answers.read(8), "big"))
+                assert json.loads(message)["said"] == said.decode()
+    app.close()
+
+
+def test_slow_readers(start):
+    """What does not fit into a connection's buffer at once arrives all the same, in both directions."""
+    behind = socket.create_server(("127.0.0.1", 0))
+    received = []
+
+    def answer_after_a_while():
+        client, _ = behind.accept()
+        with client:
+            # Meanwhile the sender's buffer fills up.
+            time.sleep(1)
+            head, _, body = read_until(client, b"\r\n\r\n").partition(b"\r\n\r\n")
+            while len(body) < 8_000_000 and (piece := client.recv(1 << 20)):
+                body += piece
+            received.append((head, body))
+            client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+    threading.Thread(target=answer_after_a_while, daemon=True).start()
+    with tempfile.TemporaryDirectory() as folder:
+        content = os.urandom(9_000_000)
+        Path(folder, "data.bin").write_bytes(content)
+        app = start(
+            f"CREATE MOUNT behind AT '/behind' TO 'http://127.0.0.1:{behind.getsockname()[1]}';"
+            f"CREATE STATIC files '/files' FROM '{folder}';"
+        )
+        upload = os.urandom(1000) * 8000
+        client = http.client.HTTPConnection("127.0.0.1", app.port, timeout=20)
+        client.request("POST", "/behind/x", upload, {"X-Long": "y" * 4000})
+        response = client.getresponse()
+        assert (response.status, response.read()) == (200, b"ok")
+        assert b"X-Long: " + b"y" * 4000 in received[0][0] and received[0][1] == upload, "the upload was cut off"
+
+        # Many separators, so that some of them meet a full buffer.
+        ranges = [(first, first + 19_900) for first in range(0, 9_000_000, 20_000)]
+        wanted = ",".join(f"{first}-{last}" for first, last in ranges)
+        request = f"GET /files/data.bin HTTP/1.1\r\nHost: x\r\nRange: bytes={wanted}\r\n\r\n"
+        with raw(app.port, request.encode()) as client:
+            time.sleep(1)
+            head, _, body = read_until(client, b"\r\n\r\n").partition(b"\r\n\r\n")
+            length = int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0])
+            while len(body) < length:
+                piece = client.recv(20_000)
+                assert piece, "the answer is shorter than it said"
+                body += piece
+            assert b" 206 " in head, head
+            for (first, last), part in zip(ranges, body.split(b"Content-Range: ")[1:], strict=True):
+                assert part.partition(b"\r\n\r\n")[2].startswith(content[first : last + 1]), first
+        app.close()
+    behind.close()
+
+
+def test_body_is_no_request(start):
+    """A body that the server does not read ends the connection. It is never taken for the next request."""
+    app = start("CREATE ROUTE secret GET '/secret' AS SELECT 'second' AS answer;")
+    hidden = "GET /secret HTTP/1.1\r\nHost: x\r\n\r\n"
+    upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
+    upgrade += base64.b64encode(b"0" * 16).decode() + "\r\n"
+    for headers in (f"Content-Length: {len(hidden)}, {len(hidden)}\r\n", f"{upgrade}Content-Length: {len(hidden)}\r\n"):
+        with raw(app.port, f"GET /none HTTP/1.1\r\nHost: x\r\n{headers}\r\n{hidden}".encode()) as client:
+            client.settimeout(2)
+            got = b""
+            try:
+                while piece := client.recv(65536):
+                    got += piece
+            except (TimeoutError, ConnectionError):
+                pass
+            assert got.startswith(b"HTTP/1.1 4") and got.count(b"HTTP/1.1 ") == 1, got
+    app.close()
+
+
+def test_rate_limit_of_many_clients(start):
+    """After very many clients in one window, the next one is still served, and a client is an IPv6 network."""
+    app = start(
+        "CREATE ROUTE daily GET '/daily' RATE LIMIT 2 PER 86400 AS SELECT 1 AS n;"
+        "CREATE ROUTE token GET '/token' RATE LIMIT 2 PER 86400 AS SELECT 1 AS n;",
+        ", trusted_proxies := '127.0.0.1'",
+    )
+
+    def ask(path, addresses):
+        """The statuses, over one connection."""
+        requests = "".join(f"GET {path} HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {one}\r\n\r\n" for one in addresses)
+        with raw(app.port) as client, client.makefile("rb") as answers:
+            sender = threading.Thread(target=client.sendall, args=(requests.encode(),))
+            sender.start()
+            statuses = []
+            for _ in addresses:
+                statuses.append(int(answers.readline().split()[1]))
+                length = 0
+                while (line := answers.readline().lower()) != b"\r\n":
+                    if line.startswith(b"content-length:"):
+                        length = int(line.split(b":")[1])
+                answers.read(length)
+            sender.join()
+            return statuses
+
+    assert ask("/token", ["9.9.9.9"] * 3) == [200, 200, 429]
+    many = [f"10.{n >> 16}.{n >> 8 & 255}.{n & 255}" for n in range(100_500)]
+    parts = [many[at : at + 5000] for at in range(0, len(many), 5000)]
+    with ThreadPoolExecutor(8) as pool:
+        for statuses in pool.map(lambda part: ask("/daily", part), parts):
+            assert set(statuses) == {200}, "a new client was turned away"
+    assert ask("/token", ["9.9.9.9"]) == [429], "clients of one route reset the count of another"
+    assert ask("/token", ["2001:db8::1", "2001:db8::2", "2001:db8:0:0:9::3", "2001:db8:0:1::1"]) == [200, 200, 429, 200]
+    app.close()
+
+
+def test_delete_that_enqueues(start):
+    """A DELETE holds a lock that a checkpoint waits for, and here the statement's own function commits enough for one."""
+    with tempfile.TemporaryDirectory() as folder:
+        app = start(
+            "CREATE QUEUE q; CREATE TABLE outbox AS SELECT i AS id, repeat('x', 20000) AS message FROM range(300) t(i);"
+            "CREATE TABLE sent (message VARCHAR); CHECKPOINT; SET checkpoint_threshold = '1MB';"
+            "CREATE ROUTE send POST '/send' AS DELETE FROM outbox"
+            " WHERE quackapi_enqueue('q', to_json(message)) IS NOT NULL RETURNING id;"
+            "CREATE ROUTE run POST '/run' AS DELETE FROM outbox"
+            " WHERE quackapi_selfdispatch(format('INSERT INTO sent VALUES (''{}'')', message)).status = 200 RETURNING id;",
+            database=Path(folder, "app.db"),
+        )
+        for path in ("/send", "/run"):
+            client = http.client.HTTPConnection("127.0.0.1", app.port, timeout=25)
+            client.request("POST", path)
+            response = client.getresponse()
+            body = response.read()
+            assert response.status in (200, 201) and len(json.loads(body)) == 300, body[:300]
+            app.sql("INSERT INTO outbox SELECT i, repeat('y', 20000) FROM range(300) t(i);")
+        assert app.sql("SELECT count(*)::INT AS n FROM quackapi_jobs;")[0]["n"] == 300
+        assert app.sql("SELECT count(*)::INT AS n FROM sent;")[0]["n"] == 300
+        app.close()
+
+
+def test_silent_provider(start):
+    """Requests whose tokens can't be checked, because the provider hangs, leave the other routes alone."""
+    provider = socket.create_server(("127.0.0.1", 0), backlog=200)
+    app = start(
+        f"CREATE AUTH people AS JWT (JWKS 'http://127.0.0.1:{provider.getsockname()[1]}/keys', ALGORITHM RS256,"
+        " ISSUER 'i', AUDIENCE 'a');"
+        "CREATE ROUTE mine GET '/mine' REQUIRE people AS SELECT 1 AS n;"
+        "CREATE ROUTE open GET '/open' AS SELECT 1 AS n;",
+        ", worker_threads := 4",
+    )
+    header = {"alg": "RS256", "kid": "a"}
+    claims = {"sub": "ann", "iss": "i", "aud": "a", "exp": int(time.time()) + 600}
+    parts = (json.dumps(header).encode(), json.dumps(claims).encode(), b"x" * 256)
+    bearer = b".".join(base64.urlsafe_b64encode(part).rstrip(b"=") for part in parts).decode()
+
+    def get(path, headers=None):
+        client = http.client.HTTPConnection("127.0.0.1", app.port, timeout=60)
+        client.request("GET", path, headers=headers or {})
+        status = client.getresponse().status
+        client.close()
+        return status
+
+    # The first one learns that the provider does not answer.
+    assert get("/mine", {"Authorization": f"Bearer {bearer}"}) >= 400
+    stop = time.monotonic() + 8
+
+    def ask():
+        while time.monotonic() < stop:
+            get("/mine", {"Authorization": f"Bearer {bearer}"})
+
+    clients = [threading.Thread(target=ask, daemon=True) for _ in range(12)]
+    for client in clients:
+        client.start()
+    slowest = 0
+    while time.monotonic() < stop:
+        started = time.monotonic()
+        assert get("/open") == 200
+        slowest = max(slowest, time.monotonic() - started)
+        time.sleep(0.05)
+    for client in clients:
+        client.join()
+    assert slowest < 2, f"another route waited {slowest:.1f} s for the identity provider"
+    app.close()
+    provider.close()
+
+
 def listening(port):
     try:
         raw(port).close()

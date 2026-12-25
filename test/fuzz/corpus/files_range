@@ -1,0 +1,4 @@
+GET /files/file.txt HTTP/1.1
+Host: x
+Range: bytes=1-3
+

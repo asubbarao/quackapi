@@ -13,11 +13,14 @@
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/type_visitor.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/function/replacement_scan.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parser_extension.hpp"
@@ -44,10 +47,17 @@
 #include "duckdb/parser/parsed_data/alter_database_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_parameter_expression.hpp"
 #include "duckdb/planner/expression/expression_barrier.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 
@@ -1626,25 +1636,174 @@ void CheckRename(PlannerExtensionInput &input, BoundStatement &statement) {
 	}
 }
 
+//! The filter of a policy, which BuildSecureSubqueryQuoted marked.
+bool IsPolicyFilter(const LogicalOperator &plan) {
+	return plan.type == LogicalOperatorType::LOGICAL_FILTER && plan.expressions.size() == 1 &&
+	       ExpressionBarrier::IsBarrier(*plan.expressions[0]);
+}
+
+//! Computes what reads no column, such as a cast of a request value, so that only what is left can still throw.
+void FoldConstants(ClientContext &context, unique_ptr<Expression> &expression) {
+	// A lambda has no value of its own: computing one is an internal error, which stops the whole database.
+	if (expression->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA ||
+	    expression->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return;
+	}
+	Value value;
+	if (expression->IsFoldable() && ExpressionExecutor::TryEvaluateScalar(context, *expression, value)) {
+		expression = make_uniq<BoundConstantExpression>(std::move(value));
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expression,
+	                                      [&](unique_ptr<Expression> &child) { FoldConstants(context, child); });
+}
+
 //! DuckDB may run the conditions of a handler before the filter of a policy, and an error in one of them quotes the
-//! value that it failed on. So each protected table becomes a secure view: what can throw then only sees the rows
-//! that passed the filter, and everything else is still pushed down to the scan.
-void SecurePolicies(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+//! value that it failed on. stats() shows the smallest and largest value of a column whatever the filter is, and is
+//! volatile, as is what could tell on which rows it ran. `may_move`: a condition further up may take over what is
+//! computed here.
+bool CanReveal(ClientContext &context, LogicalOperator &plan, bool may_move) {
+	if (IsPolicyFilter(plan)) {
+		return false;
+	}
+	may_move = may_move || plan.type == LogicalOperatorType::LOGICAL_FILTER || plan.children.size() > 1;
+	bool result = false;
+	LogicalOperatorVisitor::EnumerateExpressions(plan, [&](unique_ptr<Expression> *expression) {
+		auto copy = (*expression)->Copy();
+		FoldConstants(context, copy);
+		result = result || copy->IsVolatile() || (may_move && copy->CanThrow());
+	});
+	for (auto &child : plan.children) {
+		result = result || CanReveal(context, *child, may_move);
+	}
+	return result;
+}
+
+//! Makes a secure view of each protected table: what can throw then only sees the rows that passed the filter, and
+//! everything else is still pushed down to the scan. Without `secure`, only takes the marks off, because a view also
+//! keeps ORDER BY ... LIMIT and joins from skipping parts of the table. True when `plan` has the filter of a table
+//! whose projection is still to come, which is further up when a mask has a subquery.
+bool SecureTables(unique_ptr<LogicalOperator> &plan, bool secure) {
+	bool filtered = false;
 	for (auto &child : plan->children) {
-		SecurePolicies(input, child);
+		filtered = SecureTables(child, secure) || filtered;
 	}
-	if (plan->type != LogicalOperatorType::LOGICAL_PROJECTION ||
-	    plan->children[0]->type != LogicalOperatorType::LOGICAL_FILTER) {
+	if (IsPolicyFilter(*plan)) {
+		auto &conditions = plan->expressions;
+		auto condition = std::move(conditions[0]->Cast<BoundFunctionExpression>().GetChildrenMutable()[0]);
+		conditions[0] = std::move(condition);
+		LogicalFilter::SplitPredicates(conditions);
+		return true;
+	}
+	if (!filtered || plan->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return filtered;
+	}
+	if (secure) {
+		plan = make_uniq<LogicalSecureView>("policy", std::move(plan));
+	}
+	return false;
+}
+
+void SecurePolicies(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	SecureTables(plan, CanReveal(input.context, *plan, false));
+}
+
+void FindMysqlScans(LogicalOperator &plan, vector<reference<LogicalGet>> &scans) {
+	if (plan.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = plan.Cast<LogicalGet>();
+		auto table = get.GetTable();
+		if (table && table->ParentCatalog().GetCatalogType() == "mysql") {
+			scans.push_back(get);
+		}
+	}
+	for (auto &child : plan.children) {
+		FindMysqlScans(*child, scans);
+	}
+}
+
+bool IsText(const LogicalType &type) {
+	return TypeVisitor::Contains(type, LogicalTypeId::VARCHAR);
+}
+
+//! Whether DuckDB can turn part of `expression` into a constant text that has a backslash, or that only it can compute.
+bool MayGiveBackslash(const Expression &expression) {
+	reference<const Expression> inner(expression);
+	while (BoundCastExpression::IsCast(inner)) {
+		inner = BoundCastExpression::Child(inner.get().Cast<BoundFunctionExpression>());
+	}
+	if (inner.get().GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return StringUtil::Contains(inner.get().Cast<BoundConstantExpression>().GetValue().ToString(), "\\");
+	}
+	if (inner.get().GetExpressionClass() == ExpressionClass::BOUND_PARAMETER) {
+		auto &data = inner.get().Cast<BoundParameterExpression>().ParameterData();
+		return !data || StringUtil::Contains(data->GetValue().ToString(), "\\");
+	}
+	if (IsText(expression.GetReturnType()) && expression.IsFoldable()) {
+		return true;
+	}
+	bool result = false;
+	ExpressionIterator::EnumerateChildren(inner.get(),
+	                                      [&](const Expression &child) { result = result || MayGiveBackslash(child); });
+	return result;
+}
+
+//! Collects the tables whose text `expression` reads.
+void FindText(const Expression &expression, unordered_set<idx_t> &tables) {
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF && IsText(expression.GetReturnType())) {
+		tables.insert(expression.Cast<BoundColumnRefExpression>().Binding().table_index.index);
+	}
+	ExpressionIterator::EnumerateChildren(expression, [&](const Expression &child) { FindText(child, tables); });
+}
+
+//! Whether a filter that DuckDB derives from `plan` may compare a column with a text that has a backslash. The text is
+//! a constant of the plan, or, once the query runs, one that another part of it has read.
+bool MayFilterOnBackslash(const LogicalOperator &plan, bool one_scan) {
+	bool combines_rows = false;
+	switch (plan.type) {
+	case LogicalOperatorType::LOGICAL_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+		combines_rows = true;
+		break;
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+		return true;
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		// Limits a later scan to the values that an earlier one has found.
+		combines_rows = !one_scan;
+		break;
+	default:
+		break;
+	}
+	bool result = false;
+	LogicalOperatorVisitor::EnumerateExpressions(plan, [&](const unique_ptr<Expression> *expression) {
+		unordered_set<idx_t> tables;
+		FindText(**expression, tables);
+		result = result || tables.size() > (combines_rows ? 0 : 1) || MayGiveBackslash(**expression);
+	});
+	for (auto &child : plan.children) {
+		result = result || MayFilterOnBackslash(*child, one_scan);
+	}
+	return result;
+}
+
+//! DuckDB's MySQL extension writes the filters of a scan into its SQL and doubles the quotes in a text, but not the
+//! backslashes. For MySQL a backslash and a quote are one escaped quote, so the text would end early and the rest of
+//! it would run as SQL. DuckDB applies such a filter itself, after the scan.
+void KeepBackslashesFromMysql(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	vector<reference<LogicalGet>> scans;
+	FindMysqlScans(*plan, scans);
+	if (scans.empty() || !MayFilterOnBackslash(*plan, scans.size() == 1)) {
 		return;
 	}
-	auto &conditions = plan->children[0]->expressions;
-	if (conditions.size() != 1 || !ExpressionBarrier::IsBarrier(*conditions[0])) {
-		return;
+	for (auto &scan : scans) {
+		scan.get().function.filter_pushdown = false;
 	}
-	auto condition = std::move(conditions[0]->Cast<BoundFunctionExpression>().GetChildrenMutable()[0]);
-	conditions[0] = std::move(condition);
-	LogicalFilter::SplitPredicates(conditions);
-	plan = make_uniq<LogicalSecureView>("policy", std::move(plan));
 }
 
 } // namespace
@@ -1657,6 +1816,9 @@ void RegisterQuackapiPolicyGuard(DatabaseInstance &db) {
 	OptimizerExtension optimizer;
 	optimizer.pre_optimize_function = SecurePolicies;
 	OptimizerExtension::Register(config, std::move(optimizer));
+	OptimizerExtension mysql;
+	mysql.pre_optimize_function = KeepBackslashesFromMysql;
+	OptimizerExtension::Register(config, std::move(mysql));
 }
 
 ParserExtension PolicyDdlParserExtension() {

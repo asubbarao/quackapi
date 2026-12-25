@@ -1,0 +1,6 @@
+POST /state/gql HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 316
+
+{"query": "mutation($t: String!) { update_rows(id: 2, input: {title: $t, feel: \"happy\", tags: [\"x\"]}) { title feel tags } delete_rows(id: 1) { id } create_lines(input: {id: 77, row_id: 2, big: \"12345678901234567890\", ns: \"2026-01-01T00:00:00.123456789\"}) { row { title } ns big } }", "variables": {"t": "z"}}

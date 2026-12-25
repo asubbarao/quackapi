@@ -62,6 +62,18 @@ SET GLOBAL quackapi_keep_database_sessions = false;
 Every request then starts with a clean Postgres session, as routes over attached
 tables always do.
 
+Postgres stops the statement of such a route when the request's time is up: quackapi sets `statement_timeout` to the
+route's `TIMEOUT`, or to the server's `query_timeout_ms`, unless the session already has a shorter one. It can't do
+that for a handler that DuckDB plans, such as one over an attached table. There the client gets its `504` and the
+HTTP worker is busy until Postgres has finished. Give those connections a limit of their own when you attach:
+
+```sql
+ATTACH 'host=127.0.0.1 dbname=mydb options=''-c statement_timeout=30000''' AS pg (TYPE postgres);
+```
+
+Leave `standard_conforming_strings` on, as Postgres has it. With it off, DuckDB's extension writes a text with a
+backslash into the SQL for an attached table in a way that lets a caller add SQL of their own.
+
 `quackapi_serve` keeps one Postgres connection per HTTP worker and turns off the
 pool's `SELECT 1` health check, unless the pool's settings were changed. After
 Postgres drops idle connections, a request takes a new one. The exception is a
@@ -69,3 +81,28 @@ Postgres drops idle connections, a request takes a new one. The exception is a
 once, because DuckDB may already have run another part of it. Set
 `pg_pool_health_check_query` to any other query, such as `SELECT 2`, to keep the
 check.
+
+## When Postgres restarts, moves or hangs
+
+After a restart, requests take new connections. Every connection is replaced
+after ten minutes (`pg_pool_max_lifetime_millis`), and the host name is looked up
+again then, so a failover through DNS needs no restart of the server.
+
+DuckDB remembers the columns of an attached table. A running server has it look
+again every 30 seconds, and at once when a column is gone, so after an
+`ALTER TABLE` in Postgres a route over an attached table may show the old columns
+for that long. `postgres_query` always sees the table as it is.
+
+`TIMEOUT` and `query_timeout_ms` can't interrupt a statement that waits for
+Postgres: the client gets its 504 only when Postgres answers. Let Postgres end
+long statements, and let the connection notice a dead host:
+
+```sql
+ATTACH 'host=db dbname=shop connect_timeout=5 tcp_user_timeout=15000 options=''-c statement_timeout=30s'''
+  AS pg (TYPE postgres);
+```
+
+If Postgres accepts connections and never answers, requests wait. Once all
+128 threads do, further requests for the same routes get a 503 with `Retry-After: 5`,
+so that routes without Postgres still answer. A fixed `worker_threads` leaves no
+threads for that.

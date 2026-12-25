@@ -18,6 +18,7 @@
 #include "duckdb/storage/table_storage_info.hpp"
 
 #include "quackapi_clause.hpp"
+#include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
 namespace duckdb {
@@ -206,13 +207,16 @@ bool QuackapiHasOrder(const LogicalType &type) {
 	switch (type.id()) {
 	case LogicalTypeId::DATE:
 	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
 	case LogicalTypeId::TIME_TZ:
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_TZ:
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::TIMESTAMP_MS:
 	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
 	case LogicalTypeId::UUID:
+	case LogicalTypeId::BIGNUM:
 		return true;
 	default:
 		return type.IsNumeric() || QuackapiIsText(type);
@@ -261,7 +265,7 @@ QuackapiValueProblem QuackapiTypeProblem(const LogicalType &type) {
 		return {EnumMessage(type), "enum"};
 	}
 	string name = type.WithAlias("").ToString();
-	if (type.IsIntegral()) {
+	if (QuackapiIsWholeNumber(type)) {
 		name = "integer";
 	} else if (QuackapiIsText(type)) {
 		name = "string";
@@ -279,18 +283,20 @@ QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalTyp
 		return {"Input should be valid UTF-8 text", "type_error"};
 	}
 	bool valid;
-	if (is_json) {
-		auto json = Value(text).TryCastAs(context, LogicalType::JSON());
-		valid = json.has_value();
-		if (valid) {
-			try {
+	try {
+		if (is_json) {
+			auto json = Value(text).TryCastAs(context, LogicalType::JSON());
+			valid = json.has_value();
+			if (valid) {
 				QuackapiCastJson(context, *json, type, true);
-			} catch (std::exception &) {
-				valid = false;
 			}
+		} else {
+			valid = (!QuackapiIsWholeNumber(type) || IsIntegerText(text)) &&
+			        Value(text).TryCastAs(context, type, nullptr, true);
 		}
-	} else {
-		valid = (!type.IsIntegral() || IsIntegerText(text)) && Value(text).TryCastAs(context, type, nullptr, true);
+	} catch (std::exception &) {
+		// Text with the wrong number of elements for an ARRAY makes even a try cast throw.
+		valid = false;
 	}
 	return valid ? QuackapiValueProblem() : QuackapiTypeProblem(type);
 }

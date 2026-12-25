@@ -542,6 +542,33 @@ def test_lost_lease(start, directory):
     app.close()
 
 
+def test_clock_is_set(start, directory):
+    """The machine's clock jumps while jobs run and wait: each still runs once, and none waits for the old time."""
+    setup = CRASH.replace("SLOW", SLOW.format(n=3000)).replace("'2s'", "'600s'")
+    app = start(Path(directory) / "clock.db", setup, ", job_workers := 2")
+    # Ahead by an hour: to the database, the leases of running jobs have run out.
+    paths = [app.request("POST", route, {"n": 1}, ANN).headers["Location"] for route in ("/work", "/once")]
+    for path in paths:
+        app.job(path, ANN, until=("running",))
+    app.sql("UPDATE quackapi_jobs SET visible_at = visible_at - INTERVAL 1 HOUR WHERE status = 'running';")
+    for path in paths:
+        job = app.job(path, ANN, seconds=120)
+        assert job["status"] == "done" and job["attempts"] == 1, job
+    app.close()
+
+    # Back by an hour: a job that waits was due an hour from now, and written then.
+    database = Path(directory) / "back.db"
+    app = start(database, CRASH.replace("SLOW", "1"), ", job_workers := 0")
+    path = app.request("POST", "/quick", {"n": 1}, ANN).headers["Location"]
+    app.sql(
+        "UPDATE quackapi_jobs SET visible_at = visible_at + INTERVAL 1 HOUR, updated_at = updated_at + INTERVAL 1 HOUR;"
+    )
+    second = free_port()
+    app.serve(second)
+    assert app.job(path, ANN, seconds=10)["status"] == "done"
+    app.close()
+
+
 def test_two_servers(start, directory):
     """More workers, on two servers of one process: every job runs once."""
     # A long lease: on a slow machine, a job whose lease runs out would run twice.
@@ -564,6 +591,14 @@ def test_two_servers(start, directory):
     path = app.request("POST", "/quick", {"n": 1}, ANN).headers["Location"]
     time.sleep(1.5)
     assert app.request("GET", path, headers=ANN).json()["status"] == "queued"
+    # A job that anyone could make does not run the SQL of a route that needs sign-in by now.
+    app.sql("CREATE ROUTE private POST '/private' ASYNC AS SELECT 'hello' AS answer;")
+    path = app.request("POST", "/private", {}).headers["Location"]
+    app.sql("CREATE OR REPLACE ROUTE private POST '/private' REQUIRE api ASYNC AS SELECT 'secret' AS answer;")
+    app.serve(free_port())
+    job = app.job(path)
+    assert job["status"] == "failed" and "secret" not in str(job), job
+    assert b"secret" not in app.request("GET", path + "/result").body
     app.close()
 
 
@@ -587,6 +622,7 @@ def main():
             test_time_zones,
             test_old_rows_are_deleted,
             test_lost_lease,
+            test_clock_is_set,
             test_two_servers,
         ):
             test(start, directory)

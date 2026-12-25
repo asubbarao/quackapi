@@ -11,6 +11,7 @@
 #include "duckdb/main/query_result.hpp"
 #include "quackapi_yyjson.hpp"
 
+#include "quackapi_error_handler.hpp"
 #include "quackapi_graphql_execute.hpp"
 #include "quackapi_handler_cache.hpp"
 #include "quackapi_tenant.hpp"
@@ -140,7 +141,9 @@ GraphqlParameters ReadParameters(const GraphqlHttpRequest &request) {
 string ErrorsJson(const vector<GraphqlError> &errors) {
 	string json = "\"errors\":[";
 	for (idx_t i = 0; i < errors.size(); i++) {
-		json += (i ? "," : "") + errors[i].ToJson();
+		auto error = errors[i];
+		error.message = QuackapiWithoutConnection(std::move(error.message));
+		json += (i ? "," : "") + error.ToJson();
 	}
 	return json + "]";
 }
@@ -405,9 +408,9 @@ GraphqlHttpResponse GraphqlServe(DatabaseInstance &db, const QuackapiGraphqlRout
 		auto text = error.RawMessage();
 		if (deadline.Expired()) {
 			text = "The query took longer than this server allows.";
-		} else if (request.hide_errors) {
+		} else {
 			fprintf(stderr, "quackapi: internal error: %s\n", text.c_str());
-			text = "Internal Server Error";
+			text = request.hide_errors ? "Internal Server Error" : QuackapiWithoutSql(text);
 		}
 		errors = {{text, GraphqlLocation(), string(), deadline.Expired() ? GRAPHQL_TIMEOUT : GRAPHQL_EXECUTION_FAILED}};
 	}

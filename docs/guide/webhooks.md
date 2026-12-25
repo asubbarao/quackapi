@@ -29,8 +29,9 @@ A request without a valid signature gets a 401 and never reaches the handler.
 | `TOLERANCE` | How far the signed time may be from this server's clock. Default `'5m'`, from 1 second to 1 hour |
 
 The handler can use `$claims_sub` (the scheme's name), and `$claims_webhook_id` and `$claims_webhook_timestamp` where
-the style has them. The signature covers the body, not the path or the query, so don't let a query parameter decide
-anything important. Multipart bodies are refused.
+the style has them. The signature covers the body, not the path or the query. So a field of the body wins over a query
+value of the same name, unlike on other routes. A field that the body leaves out can still come from the query: don't
+let one decide anything important. Multipart bodies are refused.
 
 ### The same message twice
 

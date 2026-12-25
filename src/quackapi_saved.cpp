@@ -309,7 +309,9 @@ void Fields(V &v, QuackapiRoute &route) {
 	       max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format, response_envelope,
 	       empty_status, empty_body, timeout_sec, schedule, table_api, mcp_description, async_queue, async_timeout_sec,
 	       async_keep_sec, async_priority, idempotency_header, idempotency_required, idempotency_shared,
-	       idempotency_keep_sec, returns, cors, forbid_extra] = route;
+	       idempotency_keep_sec, returns, cors, forbid_extra, problem] = route;
+	// Register works this one out.
+	(void)problem;
 	auto &[summary, description, tags, deprecated, hidden, openapi] = docs;
 	v.Field("name", name);
 	v.Field("method", method);
@@ -380,7 +382,8 @@ void Fields(V &v, QuackapiStream &stream) {
 
 template <class V>
 void Fields(V &v, QuackapiStaticFolder &folder) {
-	auto &[name, prefix, directory, require_auth, require_scope, group_name, fallback, download, max_age_sec] = folder;
+	auto &[name, prefix, directory, require_auth, require_scope, group_name, fallback, download, max_age_sec, cors] =
+	    folder;
 	v.Field("name", name);
 	v.Field("prefix", prefix);
 	v.Field("directory", directory);
@@ -390,6 +393,7 @@ void Fields(V &v, QuackapiStaticFolder &folder) {
 	v.Field("fallback", fallback);
 	v.Field("download", download);
 	v.Field("max_age_sec", max_age_sec);
+	v.Field("cors", cors);
 }
 
 template <class V>
@@ -947,10 +951,15 @@ void Register(DatabaseInstance &db, const QuackapiHook &hook) {
 }
 void Register(DatabaseInstance &db, QuackapiRoute route) {
 	Connection con(db);
-	con.context->RunFunctionInTransaction([&]() {
-		QuackapiResolveParams(*con.context, route.params);
-		QuackapiResolveReturns(*con.context, route.returns);
-	});
+	try {
+		con.context->RunFunctionInTransaction([&]() {
+			QuackapiResolveParams(*con.context, route.params);
+			QuackapiResolveReturns(*con.context, route.returns);
+		});
+	} catch (const std::exception &ex) {
+		// A type was dropped, or belongs to an extension that is not loaded. The others can still answer.
+		route.problem = ErrorData(ex).RawMessage();
+	}
 	if (route.cache) {
 		QuackapiState::Get(db).ResponseCache().WatchChanges(db);
 	}
@@ -1323,6 +1332,8 @@ public:
 	bool in_use = false;
 	bool read_only = false;
 	bool include_secrets = false;
+	//! The last change is in effect but not in the table, because writing it failed.
+	bool unsaved = false;
 };
 
 //! Writes what was counted since the last call. Called with the state's mutex held.
@@ -1613,7 +1624,8 @@ string Problem(DatabaseInstance &, Connection &con, const QuackapiAuth &auth) {
 		           : UnreadProblem(auth.previous_secret, "only the new secret is accepted");
 	}
 	if (auth.secret.variable.empty()) {
-		return "its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again";
+		return "its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again, together "
+		       "with the scheme's other options";
 	}
 	return UnreadProblem(auth.secret, "every request is refused");
 }
@@ -1628,6 +1640,9 @@ string Problem(DatabaseInstance &, Connection &, const QuackapiWebhook &webhook)
 }
 string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route) {
 	auto problem = AuthProblem(db, route.require_auth);
+	if (problem.empty() && !route.problem.empty()) {
+		return route.problem + ". Every request gets a 500 until CREATE OR REPLACE ROUTE";
+	}
 	if (problem.empty() && !route.body_schema.empty()) {
 		auto load = con.Query("LOAD json_schema");
 		problem = load->HasError() ? "BODY SCHEMA needs the json_schema extension: " + load->GetError() : string();
@@ -2020,10 +2035,13 @@ void QuackapiKeepSaved(ClientContext &context) {
 		auto definitions = SnapshotDefinitions(db);
 		SavedTable table(db);
 		table.Write(EncodeRows(definitions, state.include_secrets, table.Database()));
+		state.unsaved = false;
 	} catch (std::exception &ex) {
-		throw IOException("The change is in effect, but it could not be saved, so a restart would undo it. Run "
-		                  "quackapi_save() to try again. The error was: %s",
-		                  ErrorData(ex).RawMessage());
+		state.unsaved = true;
+		throw IOException(
+		    "The change is in effect, but it could not be saved, so a restart now would undo it. A running "
+		    "server tries again every few seconds, and so does quackapi_save(). The error was: %s",
+		    ErrorData(ex).RawMessage());
 	}
 }
 
@@ -2043,11 +2061,17 @@ struct QuackapiUsageSaver::Shared {
 		try {
 			auto &state = SavedState::Get(*live);
 			std::lock_guard<std::mutex> lock(state.mutex);
+			if (state.unsaved && state.in_use && !state.read_only) {
+				auto definitions = SnapshotDefinitions(*live);
+				SavedTable table(*live);
+				table.Write(EncodeRows(definitions, state.include_secrets, table.Database()));
+				state.unsaved = false;
+			}
 			SaveUsage(*live, state);
 			failing = false;
 		} catch (std::exception &ex) {
 			if (!failing) {
-				fprintf(stderr, "quackapi: cannot save API key usage, trying again: %s\n",
+				fprintf(stderr, "quackapi: cannot save definitions or API key usage, trying again: %s\n",
 				        ErrorData(ex).RawMessage().c_str());
 			}
 			failing = true;

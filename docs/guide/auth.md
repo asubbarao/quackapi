@@ -352,7 +352,8 @@ behind such a scheme, and a handler must not pass request values to functions th
 every database, so keep them out of these routes.
 
 `query_table($name)` takes the names of tables and views only: no files, none of DuckDB's own lists, and none of
-quackapi's own tables, which hold the kept answers of every tenant. A caller can still name any shared table there, such
+quackapi's own tables, which hold the kept answers of every tenant. `pragma_storage_info($name)` and
+`duckdb_table_sample($name)` follow the same rule. A caller can still name any shared table there, such
 as one that you made for the access log.
 
 ---

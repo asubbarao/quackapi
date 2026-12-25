@@ -53,6 +53,8 @@ of the app to a path below `/api` reaches the client as one below `/v1`.
   [`quackapi_save()`](after-a-restart.md#secrets) leaves them out.
 - The app also gets `X-Request-ID`, `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and
   `X-Forwarded-Prefix`. Start uvicorn with `--proxy-headers`, which it needs behind any proxy.
+- The app behind may ignore upper and lower case, so `/Private/x` is a 404 when a mount at `/private` has `REQUIRE` and
+  a mount further up does not.
 - `CORS`, `trusted_hosts`, `security_headers`, the request log and the request size limit hold for a mount too.
   [Middleware](../MIDDLEWARE.md) written in SQL and [row policies](policies.md) do not: the app reads its own data.
 - When the app does not answer, the client gets a 502, and a 504 when it takes longer than `query_timeout_ms`.

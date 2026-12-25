@@ -129,7 +129,7 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer,
 	}
 
 	// DuckDB raises a constraint error; Postgres' comes back as text from its extension.
-	auto &message = error.RawMessage();
+	const auto message = QuackapiWithoutSql(error.RawMessage());
 	auto lower = StringUtil::Lower(message);
 	const bool constraint = error.Type() == ExceptionType::CONSTRAINT;
 	if ((constraint && (StringUtil::Contains(lower, "duplicate key") || StringUtil::Contains(lower, "foreign key"))) ||

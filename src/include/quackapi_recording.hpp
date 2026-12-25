@@ -103,6 +103,9 @@ private:
 	vector<string> values;
 };
 
+//! `path` with the values of the parameters of `pattern` left out that are named like a secret or look like one.
+string QuackapiRedactPath(const string &path, const string &pattern);
+
 //! The answer as it is stored: JSON and CSV with secrets left out, other text and bytes only when they hold none.
 //! False when it cannot be kept.
 bool QuackapiRedactAnswer(QuackapiRedactor &redactor, const string &answer_type, const string &answer, string &result);

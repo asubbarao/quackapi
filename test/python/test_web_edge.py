@@ -40,6 +40,8 @@ CREATE STREAM ticks WS '/ticks' AS SELECT 1 AS n;
 CREATE AUTH staff AS API_KEY;
 CREATE STREAM room WS '/rooms/:room' AS SELECT $room AS room;
 CREATE STREAM staff_room WS '/rooms/staff' REQUIRE staff AS SELECT 'staff' AS room;
+CREATE ROUTE limited GET '/limited' RATE LIMIT 2 PER 60 AS SELECT 1 AS n;
+CREATE STREAM deep WS '/deep' AS SELECT ($message::JSON::VARIANT) IS NULL AS n;
 CREATE STREAM boom WS '/boom' AS
   SELECT CASE WHEN $message::VARCHAR = 'x' THEN error('leak /etc/secret') ELSE 'ok' END AS n;
 """
@@ -250,6 +252,18 @@ def an_invalid_content_length_is_refused():
         check(answer.count(b"HTTP/1.1 ") == 1, f"Content-Length {value!r} smuggled a second request: {answer[:80]}")
 
 
+def the_body_of_a_refused_upgrade_is_not_a_request():
+    smuggled = b"GET /plain HTTP/1.1\r\nHost: x\r\n\r\n"
+    request = upgrade_request("/plain", "x").replace(b"\r\n\r\n", b"\r\nContent-Length: %d\r\n\r\n" % len(smuggled))
+    with socket.create_connection(("127.0.0.1", OPEN), timeout=20) as client:
+        client.sendall(request + smuggled)
+        client.shutdown(socket.SHUT_WR)
+        answer = b""
+        while chunk := client.recv(65536):
+            answer += chunk
+    check(answer.count(b"HTTP/1.1 ") == 1, f"a refused upgrade smuggled a second request: {answer[:80]}")
+
+
 def websocket_close_reason(port, path, text):
     """Send one masked text message and return everything the server sends until it hangs up."""
     mask = b"\x01\x02\x03\x04"
@@ -274,6 +288,31 @@ def a_websocket_error_honours_hide_errors():
     reason = websocket_close_reason(HIDDEN, "/boom", b"x")
     check(reason == "Internal Server Error", f"hide_errors on a WebSocket: {reason}")
 
+    reason = websocket_close_reason(OPEN, "/deep", b"no json")
+    check("Malformed JSON" in reason and "SELECT" not in reason, f"the close reason quotes the SQL: {reason}")
+
+
+def a_websocket_message_has_the_nesting_limit():
+    message = b"[" * 40_000 + b"]" * 40_000
+    frame = b"\x81\xff" + len(message).to_bytes(8, "big") + bytes(4) + message
+    with socket.create_connection(("127.0.0.1", OPEN), timeout=20) as client:
+        client.sendall(upgrade_request("/deep", "x"))
+        while b"\r\n\r\n" not in client.recv(4096):
+            pass
+        client.sendall(frame)
+        check(b"nested more than 256 levels" in client.recv(4096), "a deeply nested message")
+
+
+def an_ipv6_customer_is_one_client():
+    def ask(address):
+        return send(HIDDEN, ["GET /limited HTTP/1.1", "Host: x", f"X-Forwarded-For: {address}"])[0]
+
+    seen = [ask(f"2001:db8:0:1::{i:x}") for i in range(1, 4)]
+    check(seen == [200, 200, 429], f"addresses of one /64: {seen}")
+    check(ask("2001:db8:0:2::1") == 200, "another /64")
+    seen = [ask("::ffff:198.51.100.1"), ask("198.51.100.1"), ask("198.51.100.1"), ask("::ffff:198.51.100.2")]
+    check(seen == [200, 200, 429, 200], f"IPv4 addresses, also when written as IPv6: {seen}")
+
 
 def main():
     with tempfile.TemporaryDirectory() as folder:
@@ -283,7 +322,7 @@ SELECT * FROM quackapi_serve({OPEN}, http_client := 'httplib', access_log := fal
 SELECT * FROM quackapi_serve({CLOSED}, http_client := 'httplib', access_log := false, static_dir := '{folder}',
   trusted_hosts := 'api.example', security_headers := true, strict_content_type := false);
 SELECT * FROM quackapi_serve({HIDDEN}, http_client := 'httplib', access_log := false, hide_errors := true,
-  error_format := 'problem');
+  error_format := 'problem', trusted_proxies := '127.0.0.1');
 """
         with subprocess.Popen([DUCKDB, "-unsigned"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True) as db:
             try:
@@ -302,7 +341,10 @@ SELECT * FROM quackapi_serve({HIDDEN}, http_client := 'httplib', access_log := f
                 nothing_gets_past_the_host_check()
                 the_more_specific_websocket_answers()
                 an_invalid_content_length_is_refused()
+                the_body_of_a_refused_upgrade_is_not_a_request()
                 a_websocket_error_honours_hide_errors()
+                a_websocket_message_has_the_nesting_limit()
+                an_ipv6_customer_is_one_client()
             finally:
                 db.kill()
     print("Web edge: ok")

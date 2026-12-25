@@ -504,6 +504,12 @@ QuackapiAuthResult QuackapiAcceptRecordedClaims(DatabaseInstance &db, const stri
 	return ChooseTenant(db, auth, std::move(accepted));
 }
 
+bool QuackapiAuthSignsBody(DatabaseInstance &db, const string &require_auth) {
+	QuackapiAuth auth;
+	return !require_auth.empty() && QuackapiState::Get(db).GetAuth(require_auth, auth) &&
+	       auth.kind == QuackapiAuthKind::HMAC;
+}
+
 bool QuackapiAuthHasTenants(DatabaseInstance &db, const string &require_auth) {
 	QuackapiAuth auth;
 	return !require_auth.empty() && QuackapiState::Get(db).GetAuth(require_auth, auth) && !auth.tenant_claim.empty();

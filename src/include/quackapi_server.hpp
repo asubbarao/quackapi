@@ -68,6 +68,8 @@ static constexpr int64_t QUACKAPI_MAX_PAYLOAD_MAX_LENGTH = 1024ll * 1024ll * 102
 static constexpr size_t QUACKAPI_DEFAULT_WORKER_THREADS = 32;
 static constexpr int32_t QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS = 10000;
 static constexpr size_t QUACKAPI_MAX_WORKER_THREADS = 128;
+//! On top of those once all of them hang (QuackapiPoolLimits::reserve).
+static constexpr size_t QUACKAPI_RESERVE_THREADS = 16;
 //! Default keep-alive max requests per connection.
 static constexpr size_t QUACKAPI_DEFAULT_KEEP_ALIVE_MAX = 10000;
 //! Default keep-alive idle timeout (seconds).
@@ -164,6 +166,8 @@ struct QuackapiServeOptions {
 	int32_t max_streams = 1000;
 	//! Jobs of ASYNC routes that run at the same time. 0: this server runs no background work and sends no webhooks.
 	int32_t job_workers = 2;
+	//! Jobs that may wait in the queue of an ASYNC route. Past it the route answers 503.
+	int32_t max_queued_jobs = 10000;
 	//! Keep-alive max requests per connection. Default 10000.
 	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	//! Keep-alive idle timeout seconds. Default 10.
@@ -426,6 +430,7 @@ private:
 	bool MatchRoute(struct QuackapiRequestRun &run);
 	bool ServeStream(struct QuackapiRequestRun &run);
 	void ServeRoute(struct QuackapiRequestRun &run);
+	bool RouteHangs(const string &route_name);
 	//! The stages of ServeRoute. Each calls the next; true means the request was answered and finished.
 	bool StartRoute(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	//! In place of the later stages: GET /jobs/<id>, a route with IDEMPOTENT, and a route with ASYNC.

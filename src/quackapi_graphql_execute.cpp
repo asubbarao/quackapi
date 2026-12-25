@@ -1064,7 +1064,7 @@ private:
 			if (status == 403) {
 				Forbidden(path);
 			}
-			auto message = result.GetError();
+			auto message = QuackapiWithoutSql(result.GetError());
 			const string prefix = "Constraint Error: ";
 			if (StringUtil::StartsWith(message, prefix)) {
 				message = message.substr(prefix.size());
@@ -1079,11 +1079,10 @@ private:
 			throw GraphqlException(
 			    {{string(QUACKAPI_WRITE_CONFLICT_DETAIL) + ".", GraphqlLocation(), path, GRAPHQL_CONFLICT}});
 		}
-		if (execution.hide_errors) {
-			fprintf(stderr, "quackapi: internal error: %s\n", result.GetError().c_str());
-		}
-		throw GraphqlException({{execution.hide_errors ? "Internal Server Error" : result.GetError(), GraphqlLocation(),
-		                         path, GRAPHQL_EXECUTION_FAILED}});
+		fprintf(stderr, "quackapi: internal error: %s\n", result.GetError().c_str());
+		throw GraphqlException(
+		    {{execution.hide_errors ? "Internal Server Error" : QuackapiWithoutSql(result.GetError()),
+		      GraphqlLocation(), path, GRAPHQL_EXECUTION_FAILED}});
 	}
 
 	//! Run a read, with the policies of every table in it applied.

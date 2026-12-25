@@ -2,9 +2,12 @@
 
 #include "duckdb/common/types/value.hpp"
 
+#include <memory>
+#include <set>
 #include <atomic>
 #include <condition_variable>
 #include <future>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <tuple>
@@ -388,6 +391,8 @@ struct QuackapiRoute {
 	string cors;
 	//! WITH (extra := 'forbid'): refuse query parameters and body fields that the handler does not read.
 	bool forbid_extra = false;
+	//! Why a restored route cannot answer, for example because a type it names is gone. Every request gets a 500.
+	string problem;
 };
 
 //! CREATE WEBHOOK: where messages go and how they are signed. The secret is never shown.
@@ -488,6 +493,19 @@ struct QuackapiStream {
 	string group_name;
 	//! As for a route.
 	string cors;
+};
+
+//! The jobs that workers of this process are on. Nobody else can write the file, so their leases can't run out: when
+//! they seem to, the clock was set, or the machine slept.
+class QuackapiHeldJobs : public std::enable_shared_from_this<QuackapiHeldJobs> {
+public:
+	std::shared_ptr<void> Hold(int64_t job_id);
+	//! "id NOT IN (...)", or "true".
+	string Others();
+
+private:
+	std::mutex mutex;
+	std::set<int64_t> ids;
 };
 
 //! Per-database quackapi state: the route registry, auth registry, and running servers.
@@ -632,6 +650,9 @@ public:
 	std::mutex &DequeueClaimMutex() {
 		return dequeue_claim_mutex;
 	}
+	QuackapiHeldJobs &HeldJobs() {
+		return *held_jobs;
+	}
 
 	//! Start serving on host:port. Throws if a server already listens there.
 	void StartServer(DatabaseInstance &db, const string &host, int port, const QuackapiServeOptions &opts);
@@ -640,7 +661,9 @@ public:
 	//! Stop all servers (used at teardown).
 	void StopAllServers();
 	//! Wait until the stopped servers on this port (0 = every stopped server) have finished their running requests.
-	void WaitForStoppedServers(int port = 0);
+	//! Not for the first `skip` that were ever stopped.
+	void WaitForStoppedServers(int port = 0, idx_t skip = 0);
+	idx_t CountStoppedServers();
 	//! Permanently reject new work, then drain HTTP closers and admitted native SQL calls.
 	void Shutdown();
 	//! Admission is balanced by EndNativeSqlCall after all child tasks have finished.
@@ -770,12 +793,19 @@ private:
 
 	struct RateLimitEntry {
 		int count = 0;
-		std::chrono::steady_clock::time_point expires;
+		//! Where the client is in `by_expiry`.
+		std::multimap<std::chrono::steady_clock::time_point, string>::iterator place;
 	};
+	//! The clients of one route in their current windows. Those whose window ends first leave first when there are too
+	//! many: each route has its own, because many clients of one must not reset the counts of another.
+	struct RateLimitBuckets {
+		unordered_map<string, RateLimitEntry> clients;
+		std::multimap<std::chrono::steady_clock::time_point, string> by_expiry;
+	};
+	static constexpr idx_t MAX_RATE_LIMIT_CLIENTS = 100000;
 	std::recursive_mutex statement_mutex;
-
 	std::mutex rate_limit_mutex;
-	unordered_map<string, RateLimitEntry> rate_limit_entries;
+	unordered_map<string, RateLimitBuckets> rate_limits;
 
 	std::mutex routes_mutex;
 	vector<QuackapiRoute> routes;
@@ -819,6 +849,7 @@ private:
 	//! statics are unsafe: static+loadable extension copies would each get an
 	//! independent mutex, allowing concurrent HTTP workers to bypass the fence.
 	std::mutex dequeue_claim_mutex;
+	const std::shared_ptr<QuackapiHeldJobs> held_jobs = std::make_shared<QuackapiHeldJobs>();
 
 	std::mutex webhooks_mutex;
 	vector<QuackapiWebhook> webhooks;
@@ -845,13 +876,21 @@ private:
 	struct ServerCloser {
 		int port;
 		std::shared_future<void> done;
+		//! How many were stopped before it.
+		idx_t number;
 	};
 	vector<ServerCloser> server_closers;
+	idx_t stopped_servers = 0;
+	vector<std::function<void()>> late_closers;
 	std::condition_variable native_sql_drained;
 	idx_t native_sql_calls = 0;
 	bool draining = false;
 	//! Called only while servers_mutex is held; the detached closer owns no registry reference.
 	void RetireServer(unique_ptr<QuackapiHttpServer> server);
+	//! Closes what RetireServer() left, on threads as far as the system has any. The caller holds servers_mutex.
+	void StartLateClosers();
+	//! The same, and what is left on this thread.
+	void RunLateClosers();
 };
 
 } // namespace duckdb

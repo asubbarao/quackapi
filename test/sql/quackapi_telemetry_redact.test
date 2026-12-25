@@ -96,3 +96,30 @@ FROM redaction_log
 WHERE query IS NULL AND headers IS NULL;
 ----
 true	true
+
+# A secret in the path is left out by the same rule: the parameter's name, or a value that is a token.
+statement ok
+CREATE TABLE path_log (path VARCHAR);
+
+statement ok
+CREATE ROUTE reset GET '/reset/:token/step/{step}' AS SELECT 1 AS ok;
+
+statement ok
+CREATE ROUTE folder GET '/folder/{rest:path}' AS SELECT 1 AS ok;
+
+foreach path /reset/t0p-one/step/2 //reset//t0p-two/step/2 /folder/a/eyJhbGciOi.eyJzdWIi.c2ln /folder/a/b
+
+query I
+SELECT status FROM quackapi_request('GET', '${path}', access_log := 'path_log');
+----
+200
+
+endloop
+
+query I
+SELECT path FROM path_log ORDER BY ALL;
+----
+/folder/[left out]
+/folder/a/b
+/reset/[left out]/step/2
+/reset/[left out]/step/2

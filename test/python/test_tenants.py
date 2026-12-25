@@ -84,6 +84,8 @@ SELECT o.item FROM orders o WHERE EXISTS (SELECT 1 FROM tenant_globex.orders g W
 CREATE ROUTE named_view GET '/x/view' REQUIRE staff AS SELECT item FROM shared.globex_orders;
 CREATE ROUTE named_macro GET '/x/macro' REQUIRE staff AS SELECT * FROM shared.globex_macro();
 CREATE ROUTE named_table GET '/x/table' REQUIRE staff AS SELECT * FROM query_table($name);
+CREATE ROUTE table_values GET '/x/values' REQUIRE staff AS SELECT stats FROM pragma_storage_info($name);
+CREATE ROUTE table_sample GET '/x/sample' REQUIRE staff AS SELECT s::VARCHAR AS row FROM duckdb_table_sample($name) s;
 CREATE ROUTE named_with GET '/x/cte' REQUIRE staff AS WITH w AS (SELECT 1 AS mine) SELECT * FROM query_table('w');
 CREATE ROUTE named_query GET '/x/query' REQUIRE staff AS SELECT * FROM query($name);
 CREATE ROUTE named_lookup GET '/x/lookup/:id' REQUIRE staff AS SELECT item FROM tenant_globex.orders WHERE id = $id;
@@ -427,13 +429,14 @@ def check_names_of_shared_data():
     check(items("/x/table?name=orders", ACME) == ["acme-1", "acme-2"], "query_table() with the own table")
     check(answers("/x/table?name=shared.products", ACME) == (200, [{"name": "anvil"}]), "and with a shared one")
     check(answers("/x/cte", ACME) == (200, [{"mine": 1}]), "and with the name of a WITH")
+    check("acme-1" in str(answers("/x/values?name=orders", ACME)), "pragma_storage_info() with the own table")
     with tempfile.TemporaryDirectory() as folder:
         file = Path(folder, "globex.csv")
         file.write_text("item\nglobex-export\n")
         names = [str(file), "memory._quackapi.definitions", "duckdb_databases", "information_schema.tables"]
         names += [f"memory.main.{table}" for table in ("quackapi_async_jobs", "QUACKAPI_IDEMPOTENCY_KEYS")]
         for name in names:
-            for path in ("table", "lines"):
+            for path in ("table", "lines", "values", "sample"):
                 status, _, body = bearer(f"/x/{path}?name={name}", ACME)
                 check(status >= 400 and "globex-" not in body, f"/x/{path}?name={name} ({status} {body[:90]!r})")
 

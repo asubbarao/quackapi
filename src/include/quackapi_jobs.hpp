@@ -101,6 +101,8 @@ struct QuackapiAsyncJobStatus {
 
 //! Creates the table and the route's queue. For CREATE ROUTE ... ASYNC.
 void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route);
+//! Whether `limit` jobs or more already wait in the queue.
+bool QuackapiQueueIsFull(Connection &con, const QuackapiQueue &queue, idx_t limit);
 //! Stores the job in the transaction of `con`, and sets its id.
 void QuackapiSubmitAsyncJob(Connection &con, const QuackapiQueue &queue, QuackapiAsyncJob &job);
 //! Adds the columns that the tables of an earlier version lack, if there are any.
@@ -193,6 +195,15 @@ private:
 	bool Conclude(QuackapiJobLease &lease, const std::function<void()> &write, string &error);
 	//! Deletes what has been kept long enough.
 	void DeleteOld();
+	//! Looks after the connections to other databases (QuackapiKeptConnections::Tend).
+	struct Tending {
+		std::mutex mutex;
+		std::condition_variable changed;
+		std::atomic<bool> stopping {false};
+		bool ended = false;
+	};
+	static void TendConnections(std::shared_ptr<Tending> tending, weak_ptr<DatabaseInstance> database);
+	std::shared_ptr<Tending> tending;
 
 	const weak_ptr<DatabaseInstance> db_ptr;
 	const run_handler_t run_handler;

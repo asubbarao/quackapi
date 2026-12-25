@@ -1,0 +1,4 @@
+GET /cache/plain?n=5 HTTP/1.1
+Host: x
+If-None-Match: *
+

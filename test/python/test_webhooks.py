@@ -55,6 +55,9 @@ CREATE ROUTE standard POST '/standard' REQUIRE standard IDEMPOTENT (header = 'we
   AS INSERT INTO events (sender, id, body) VALUES ($claims_sub, $claims_webhook_id, $body) RETURNING sender, id, seen;
 CREATE ROUTE stripe POST '/stripe' REQUIRE stripe AS SELECT $claims_sub AS sender, $body AS body;
 CREATE ROUTE github POST '/github' REQUIRE github AS SELECT $claims_sub AS sender, $body AS body;
+CREATE ROUTE paid POST '/paid' REQUIRE stripe PARAM shop VARCHAR QUERY 'type' AS
+  SELECT $amount::INTEGER AS amount, $body AS body, $shop AS shop, $extra AS extra;
+CREATE ROUTE due POST '/due' REQUIRE stripe PARAM amount INTEGER DEFAULT 0 AS SELECT $amount AS amount;
 CREATE ROUTE slack POST '/slack' REQUIRE slack AS SELECT $claims_sub AS sender, $command AS command;
 CREATE ROUTE github_once POST '/github-once' REQUIRE github
   IDEMPOTENT (header = 'X-Hub-Signature-256', required = true) AS SELECT uuid() AS id;
@@ -123,6 +126,18 @@ def test_incoming(app):
         for repeat in repeats:
             again = post(path, {**more, name: repeat})
             assert again.status == 200 and again.headers["Idempotent-Replayed"] == "true", (path, repeat, again)
+
+    # The signature does not cover the query, so nothing there replaces a signed value. What PARAM ... QUERY names and
+    # what the body lacks still come from it.
+    forged = post("/paid?amount=1&AMOUNT=2&body=forged&Body=x&type=main&extra=e", stripe(body))
+    assert forged.json() == [{"amount": 12, "body": body.decode(), "shop": "main", "extra": "e"}], forged
+    assert post("/due?amount=1", stripe(body)).json() == [{"amount": 12}]
+    assert post("/due?amount=1", stripe(body), media="text/plain").status == 422
+    # The content type is not signed either: one that hides the body does not leave the query to decide.
+    assert post("/paid?amount=1&type=main&extra=e", stripe(body), media="text/plain").status == 422
+    assert post("/github?body=forged", github(b"a=1"), b"a=1", "application/x-www-form-urlencoded").json() == [
+        {"sender": "github", "body": "a=1"}
+    ]
 
     # A multipart body has been taken apart, so nothing can vouch for it, least of all an empty body's signature.
     form = b'--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--b--\r\n'

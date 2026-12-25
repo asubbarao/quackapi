@@ -1,6 +1,7 @@
 #include "quackapi_tenant.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
@@ -18,6 +19,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/planner_extension.hpp"
@@ -68,6 +70,13 @@ bool HoldsOtherTenants(CatalogEntry &entry) {
 	       entry.ParentSchema().name == "_quackapi";
 }
 
+void CheckShared(CatalogEntry &entry) {
+	if (HoldsOtherTenants(entry)) {
+		QuackapiThrowAnswer(403, "This request may not read " + entry.name.GetIdentifierName() +
+		                             ", which is not one tenant's");
+	}
+}
+
 struct QueryTableInfo : public TableFunctionInfo {
 	explicit QueryTableInfo(table_function_bind_replace_t bind_p) : bind(bind_p) {
 	}
@@ -102,12 +111,28 @@ unique_ptr<TableRef> BindQueryTable(ClientContext &context, TableFunctionBindInp
 		    if (!entry) {
 			    throw CatalogException("Table with name %s does not exist", table.Table().GetIdentifierName());
 		    }
-		    if (HoldsOtherTenants(*entry)) {
-			    QuackapiThrowAnswer(403, "This request may not read " + table.Table().GetIdentifierName() +
-			                                 ", which is not one tenant's");
-		    }
+		    CheckShared(*entry);
 	    });
 	return result;
+}
+
+struct TableContentsInfo : public TableFunctionInfo {
+	explicit TableContentsInfo(table_function_bind_t bind_p) : bind(bind_p) {
+	}
+	const table_function_bind_t bind;
+};
+
+//! These read a table by name too: its smallest and largest values, or some of its rows.
+unique_ptr<FunctionData> BindTableContents(ClientContext &context, TableFunctionBindInput &input,
+                                           vector<LogicalType> &types, vector<Identifier> &names) {
+	QualifiedName name;
+	string error;
+	if (!QuackapiGetTenant(context).empty() && !input.inputs[0].IsNull() &&
+	    QualifiedName::TryParse(input.inputs[0].GetValue<string>(), name, error)) {
+		CatalogEntryRetriever retriever(context);
+		CheckShared(Catalog::GetEntry<TableCatalogEntry>(context, Binder::BindTableName(retriever, name)));
+	}
+	return input.info->Cast<TableContentsInfo>().bind(context, input, types, names);
 }
 
 } // namespace
@@ -184,6 +209,12 @@ void RegisterQuackapiTenant(ExtensionLoader &loader) {
 		function.function_info = make_shared_ptr<QueryTableInfo>(function.bind_replace);
 		function.bind_replace = BindQueryTable;
 	});
+	for (auto name : {"pragma_storage_info", "duckdb_table_sample"}) {
+		loader.GetTableFunction(name).functions.ApplyToFunctions([](TableFunction &function) {
+			function.function_info = make_shared_ptr<TableContentsInfo>(function.bind);
+			function.bind = BindTableContents;
+		});
+	}
 }
 
 } // namespace duckdb

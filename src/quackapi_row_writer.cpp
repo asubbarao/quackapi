@@ -247,6 +247,8 @@ string QuackapiValueToJson(const Value &value) {
 		return JsonArray(ListValue::GetChildren(value));
 	case LogicalTypeId::ARRAY:
 		return JsonArray(ArrayValue::GetChildren(value));
+	case LogicalTypeId::TUPLE:
+		return JsonArray(StructValue::GetChildren(value));
 	case LogicalTypeId::MAP: {
 		string result = "{";
 		for (auto &entry : MapValue::GetChildren(value)) {
@@ -350,7 +352,14 @@ struct QuackapiColumnWriter {
 			// A map is a list of {key, value} structs.
 			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
 		} else if (kind == Kind::STRUCT) {
+			// A tuple is a struct without names, and an array in JSON.
+			is_tuple = type.id() == LogicalTypeId::TUPLE;
 			for (auto &child : StructType::GetChildTypes(type)) {
+				if (is_tuple) {
+					child_prefixes.push_back(children.empty() ? "[" : ",");
+					children.push_back(make_uniq<QuackapiColumnWriter>(child.second));
+					continue;
+				}
 				AddField(child.first.GetIdentifierName(), make_uniq<QuackapiColumnWriter>(child.second));
 			}
 		}
@@ -422,12 +431,23 @@ struct QuackapiColumnWriter {
 		case LogicalTypeId::MAP:
 			return Kind::MAP;
 		case LogicalTypeId::STRUCT:
+		case LogicalTypeId::TUPLE:
 			return Kind::STRUCT;
 		case LogicalTypeId::VARIANT:
 		case LogicalTypeId::UNION:
 			return Kind::VALUE;
 		default:
 			return Kind::STRING;
+		}
+	}
+
+	//! DuckDB does not cast a VARIANT object to text when two of its names differ only in case. Such an object is
+	//! written as JSON, so that one stored value does not break every answer it is in.
+	static string VariantText(const Value &value) {
+		try {
+			return value.ToString();
+		} catch (NotImplementedException &) {
+			return QuackapiValueToJson(value);
 		}
 	}
 
@@ -441,7 +461,17 @@ struct QuackapiColumnWriter {
 			// The same cast Value::ToString runs, once per vector instead of once per cell.
 			auto castable = Vector::Ref(input);
 			text = make_uniq<Vector>(LogicalType::VARCHAR, count);
-			VectorOperations::DefaultCast(castable, *text, count);
+			try {
+				VectorOperations::DefaultCast(castable, *text, count);
+			} catch (NotImplementedException &) {
+				if (input.GetType().id() != LogicalTypeId::VARIANT) {
+					throw;
+				}
+				text = make_uniq<Vector>(LogicalType::VARCHAR, count);
+				for (idx_t i = 0; i < count; i++) {
+					text->SetValue(i, Value(VariantText(input.GetValue(i))));
+				}
+			}
 			text->ToUnifiedFormat(text_format);
 		} else if (kind == Kind::LIST || kind == Kind::MAP || kind == Kind::ARRAY) {
 			SetListChild(input, count);
@@ -602,13 +632,13 @@ struct QuackapiColumnWriter {
 		}
 		case Kind::STRUCT:
 			if (children.empty()) {
-				out += '{';
+				out += is_tuple ? '[' : '{';
 			}
 			for (idx_t i = 0; i < children.size(); i++) {
 				out += child_prefixes[i];
 				children[i]->AppendJson(is_constant ? 0 : row, out);
 			}
-			out += '}';
+			out += is_tuple ? ']' : '}';
 			break;
 		default: {
 			auto &value = Text(row);
@@ -654,6 +684,7 @@ struct QuackapiColumnWriter {
 	//! Null for an ARRAY, whose entries all have array_size children
 	const list_entry_t *list_entries = nullptr;
 	idx_t array_size = 0;
+	bool is_tuple = false;
 	string key_json;
 	vector<list_entry_t> compact_entries;
 	unique_ptr<Vector> compact_child;
@@ -664,7 +695,16 @@ struct QuackapiColumnWriter {
 namespace {
 
 bool IsCsvJsonCell(const LogicalType &type) {
-	return type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::STRUCT || type.id() == LogicalTypeId::MAP;
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY:
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+	case LogicalTypeId::MAP:
+		return true;
+	default:
+		return false;
+	}
 }
 
 } // namespace

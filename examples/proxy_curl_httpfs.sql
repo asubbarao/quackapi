@@ -1,4 +1,4 @@
--- Example: reverse-proxy a URL through a quackapi route, with outbound I/O
+-- Example: reverse-proxy another site through a quackapi route, with outbound I/O
 -- accelerated by curl_httpfs (libcurl MultiCurl) when that extension is loaded.
 --
 -- Prerequisites (once):
@@ -19,14 +19,15 @@ SELECT curl_httpfs_http_util_name() AS curl_httpfs_util;
 -- Optional: libcurl verbose logs to stderr (proof that libcurl, not httplib, runs).
 -- SET curl_httpfs_enable_verbose_logging = true;
 
--- Clients call:  GET /proxy?url=<url-encoded https://...>
--- It fetches any address, and any file, that the caller names: for a try-out on your own machine only.
-CREATE OR REPLACE ROUTE proxy GET '/proxy' AS
+-- Proxy route for one host. Clients call:  GET /proxy/<path on that host>
+-- The host is part of the SQL: read_text() of an address from the request would also read this machine's files.
+CREATE OR REPLACE ROUTE proxy GET '/proxy/{file:path}'
+	PARAM file VARCHAR PATTERN '^[A-Za-z0-9_-][A-Za-z0-9_./-]*$' AS
 SELECT
-	$url AS requested_url,
+	$file AS requested_file,
 	content AS body,
 	length(content) AS bytes
-FROM read_text($url);
+FROM read_text('https://raw.githubusercontent.com/' || $file);
 
 -- Health / diagnostics route (no outbound I/O).
 CREATE OR REPLACE ROUTE http_util GET '/http_util' AS
@@ -35,8 +36,7 @@ SELECT curl_httpfs_http_util_name() AS http_util;
 SELECT * FROM quackapi_serve(18080, host := '127.0.0.1');
 
 -- Manual check (from another shell):
---   ENC=$(python3 -c "import urllib.parse; print(urllib.parse.quote('https://raw.githubusercontent.com/dentiny/duck-read-cache-fs/main/test/data/stock-exchanges.csv', safe=''))")
---   curl -sS "http://127.0.0.1:18080/proxy?url=${ENC}" | head -c 200
+--   curl -sS http://127.0.0.1:18080/proxy/dentiny/duck-read-cache-fs/main/test/data/stock-exchanges.csv | head -c 200
 --   curl -sS http://127.0.0.1:18080/http_util
 --
 -- Expect http_util body like: [{"http_util":"MultiCurl"}]

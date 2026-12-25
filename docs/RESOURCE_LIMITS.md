@@ -121,9 +121,10 @@ memory sandbox for arbitrary native extensions.
 ## Rate-limit identity
 
 Buckets belong to a DuckDB instance and are cleared when their route is replaced
-or dropped. Fixed windows use a monotonic clock. A database holds at most
-100,000 active buckets; when that bound is reached, new identities are denied
-until entries expire.
+or dropped. Fixed windows use a monotonic clock. A route remembers at most
+100,000 clients; the next one takes the place of the client whose window ends
+first. IPv6 clients are counted by their /64 network, because a client can
+choose any address in it.
 
 Authenticated `BY token` and `BY key` limits use the verified subject when
 available, otherwise a credential digest. Equivalent accepted Bearer spelling

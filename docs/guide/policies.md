@@ -103,6 +103,8 @@ quackapi reads the SQL of every route, stream and middleware before it runs. Tab
 | Writes to a table whose trigger reads or writes a protected table | **403** |
 | Uses something quackapi cannot look inside: a view, a macro, most table functions, `CREATE`, `ALTER`, `DROP`, or SQL from the request (`AS $sql`) | **403**, even when no protected table is involved |
 
+A view that lives in an attached Postgres, MySQL or SQLite database is the exception: DuckDB shows it as a table of its own, so a policy on the table it reads does not reach it. Add the policy to such a view as well, or keep it out of routes.
+
 The statement that binds a policy names the routes that it stops, and [`quackapi_check()`](catch-breaking-changes.md) says why. A client that is signed in reads "This endpoint is not allowed to read or write protected data".
 
 These table functions are allowed, because they cannot reach a protected table:

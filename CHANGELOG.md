@@ -8,7 +8,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Security
 
-An audit of the whole server. Each hole was tried out before it was closed, and each has a test ([#126]).
+An audit of the whole server. Each hole was tried out before it was closed, and each has a test ([#128]).
 
 - **Row policies**: errors and column statistics no longer reveal rows that a policy hides, such as a failed cast that
   quoted another customer's value. With a database per tenant, the policies on several tenants' tables all apply, not
@@ -22,6 +22,9 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - **Requests**: an invalid `Content-Length` is a 400 and closes the connection, so that nothing can be hidden behind it.
   Thousands of body fields whose names share a hash no longer keep a worker busy, and validation answers list at most
   100 problems.
+- **Arrow bodies**: some encodings that DuckDB can't read, such as a dictionary of structs, ended the process or made it
+  refuse every query until a restart. So did a batch that lied about its NULLs, and a few bytes could stand for billions
+  of rows. All are a 422 now.
 - **Body checks**: a field that `BODY TYPE` or `BODY SCHEMA` describes only comes from the checked body, not from a
   query value or another spelling. Numeric limits refuse `NaN`.
 - **Sign-in**: users of different `CREATE LOGIN` providers with the same `sub` no longer share idempotent answers, jobs
@@ -35,6 +38,28 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - **Recordings and the access log** leave out secrets in more places: API keys in the query, tokens inside text, and
   redirects.
 - `hide_errors` also covers the close reason of WebSockets, and `trusted_hosts` a `/health` route of your own.
+
+A second audit found these, also each with a test:
+
+- **MySQL**: a backslash in a request value could add SQL of the caller's own to a query on an attached MySQL table.
+- **Postgres and MySQL**: an error no longer shows the connection string and its password. A route's `TIMEOUT` also
+  stops the statement on the database server, where it used to go on.
+- **Row policies** cost nothing where the query has no step that could reveal a hidden row, so `ORDER BY ... LIMIT` and
+  joins on a protected table are fast again.
+- **Deeply nested JSON** inside a form field, a query value, a header, a WebSocket message or an MCP argument ended the
+  process. It is a 422 now, as in a JSON body.
+- **Signed webhooks**: a query value no longer replaces a field of the signed body.
+- **Body checks** also see fields that `BODY SCHEMA` describes inside `allOf`, `anyOf`, `oneOf`, `if` or a `$ref`.
+  `extra := forbid` refuses a second copy of a field in the query.
+- **Limits**: `GE`, `LE` and `PATTERN` hold for each value of a list.
+- **Mounts**: `/private;v=1/x`, `/x/..;/private/x`, paths with a backslash and `/Private/x` don't get past `REQUIRE`.
+- **Background jobs**: a job fails when its route got another `REQUIRE` after it was made.
+- **Tenants**: `pragma_storage_info($name)` and `duckdb_table_sample($name)` read only the tenant's own tables.
+- **Static folders** follow the `cors` of their group.
+- **The access log** leaves out tokens in paths.
+- An `ARRAY` value of the wrong length, a stored `VARIANT` whose names differ only in case, and an MCP version header that
+  is not UTF-8 no longer end in a 500.
+- Examples in the guide that read a file or an address straight from the request now check it first.
 
 ### Added
 
@@ -158,10 +183,6 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - A server hands memory back to the system two seconds after requests or answers of a megabyte or more stop coming.
   It used to keep it for as long as it ran: 1.1 GB after 32 clients had each fetched a 12 MB answer, now 90 MB.
   See [Performance](docs/guide/performance.md#memory-after-large-requests).
-- **`PATTERN` tells upper and lower case apart**, as RE2 and Pydantic do. `PATTERN '^[a-z]+$'` used to
-  accept `ABC`; write `(?i)` in front to keep that ([#126]).
-- `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#126]).
-- In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#126]).
 - Times in `quackapi_jobs` are UTC. They were in the session's time zone, so jobs were late or early after that changed.
   If you insert jobs yourself, write `make_timestamp(epoch_us(now()))` instead of `now()::TIMESTAMP`. If your sessions
   were not in UTC, make the jobs that wait from before due once:
@@ -169,6 +190,15 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - An open event stream or WebSocket ends when its stream or its auth scheme is replaced or dropped, or a policy on its
   tables changes. The client reconnects and gets what holds now. It used to go on under the old rules.
 - An event stream that is silent for 15 seconds sends an empty comment, so that proxies keep the connection.
+- **`PATTERN` tells upper and lower case apart**, as RE2 and Pydantic do. `PATTERN '^[a-z]+$'` used to
+  accept `ABC`; write `(?i)` in front to keep that ([#128]).
+- `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#128]).
+- In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#128]).
+- An `ASYNC` route answers 503 with `Retry-After` when 10,000 jobs wait in its queue. `max_queued_jobs` changes it.
+- `RATE LIMIT BY ip` counts an IPv6 /64 network as one client.
+- Error answers no longer quote the handler's SQL. The server's log still does.
+- A `BODY SCHEMA` or `BODY TYPE` route refuses a body that names a field twice.
+- A route name can't start with `__quackapi_`, and a group can't take a `policy` option, which never had an effect.
 - **`TIMEOUT` on a route also limits its SQL**, whether that is shorter or longer than the server's `query_timeout_ms`.
   A route with `TIMEOUT '3m'` was still stopped after the server's 30 seconds ([#122]).
 - **A table or column that a policy protects can't be renamed** until the policy is taken off. The rename used to work,
@@ -218,6 +248,17 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 
 ### Fixed
 
+- `CREATE ROUTE` refuses a `BODY TYPE` that is not JSON or has a type that does not exist or can't be read from JSON.
+  It used to accept it, and every request failed.
+- `$n::UHUGEINT` and `$n::BIGNUM` refuse `1.5`, as the other whole number types do. They used to round it.
+- GraphQL describes `UHUGEINT` and `BIGNUM` columns as `BigInt`, `TIME_NS` as `Time` and `TIMESTAMPTZ_NS` as `Timestamp`.
+  They were `String`.
+- `TUPLE` columns are sent as JSON arrays, `[4,"x"]`, and can be written that way. They were text, `"(4, x)"`.
+- CSV answers write `ARRAY` and `TUPLE` columns as JSON, as they do lists and structs.
+- The table API takes a `BIGNUM` as a JSON number. Only a string worked.
+- OpenAPI describes a table API's `JSON`, `MAP` and `UNION` columns as they are sent, not as strings, and says what the
+  values of a `MAP` are.
+- The table API and GraphQL can filter and sort by `BIGNUM`, `TIME_NS` and `TIMESTAMPTZ_NS` columns.
 - A NULL port or start option, such as `quackapi_serve(health_routes := NULL)`, is refused. It used to end the whole
   DuckDB session with an internal error.
 - **Long runs under load.** These were found by reading the code for it and by keeping servers busy:
@@ -231,6 +272,34 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
     opened again. A `block := true` server now ends then, so that whatever started it can start it again, and `/health`
     answers 503. It used to answer 500 to everything, with `/health` still fine.
   - After a `block := true` server had ended, the process ignored SIGTERM and Ctrl-C.
+  - A `DELETE` whose statement also called `quackapi_enqueue` or `quackapi_selfdispatch` could wait for good, and every
+    later write with it.
+  - A login provider that takes connections and says nothing cost each request five seconds, one after the other. Only
+    one request asks it now, and the others are refused at once until it answers.
+  - A request that starts a `block := true` server in place of its own no longer waits for itself.
+- **Saved definitions**:
+  - One route that needs a type that is gone kept every other route from coming back after a restart. Now only that
+    route answers 500, and the reason is printed at the start.
+  - `CREATE OR REPLACE ROW ACCESS POLICY` refuses another number of columns while the policy is on a table. After that,
+    the saved definitions could not be restored.
+  - A change that could not be saved, for example because the disk was full, is saved later. API keys that were rotated
+    in one call are saved even if a later row of it fails.
+- **A Postgres or MySQL server that goes away and comes back**:
+  - After a restart, a route over an attached Postgres table could answer 500 once for each connection that had waited.
+    `GET` routes now take another connection, however they are written.
+  - A database that hangs took all threads, and with them the routes that don't need it. Once all threads hang, further
+    requests of a route that hangs get a 503 with `Retry-After`. This needs `worker_threads` to be left alone.
+  - A connection whose host was gone could hold up a request for another database.
+  - Connections are replaced after ten minutes, so the server follows a host name that moves to another machine.
+- **Attached Postgres and MySQL tables whose columns change**: DuckDB remembers an attached table's columns for good, so
+  a renamed column broke its routes until a restart, a new one stayed missing, and one whose type changed could be read
+  as wrong numbers. A server now looks again every 30 seconds, and at once when a column is gone.
+- A `mysql_query` route used the session time zone in `mysql_session_time_zone` for its first request only.
+- **`RATE LIMIT`**: after 100,000 clients within one window, every new client was refused, on all routes with a limit.
+  Now each route remembers its own 100,000, and the client whose window ends first makes room. IPv6 clients count by
+  their /64 network, so one of them can't get a new quota by changing its address.
+- When the system had no threads to spare: a server that could not start answering held its port without a word, a stop
+  could crash the process, and one worker could go on answering 504 for good.
 - **Background jobs**:
   - Old jobs, answers and idempotency keys are deleted in small steps, also with `job_workers := 0` and after the route
     that made them is gone.
@@ -238,7 +307,12 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
   - A job whose answer can't be stored for a moment, because of a write conflict or a full disk, waits for that
     and is not run again.
   - Jobs wait while the database of their tenant is detached. They used to fail.
+  - Setting the machine's clock ahead made running jobs run a second time. Setting it back made waiting jobs wait until
+    the clock was where it had been.
 - A request with an idempotency key whose commit another DuckDB database refused can be repeated with that key.
+- A route over an attached Postgres or MySQL table no longer opens a new connection for every request once a route
+  that is one `postgres_query` or `mysql_query` call has run. The pool keeps two connections per worker, and at most
+  half of them wait for those routes. MySQL pools are sized with the server now, as Postgres pools were.
 - The API docs left out a route whose path differs from another's only in upper and lower case.
 - `quackapi_save()` stored webhooks, GraphQL tables and GraphQL relations under each other's names, so
   `quackapi_saved()` listed them wrongly. If you saved any of the three with a build from before this change, create them
@@ -360,6 +434,7 @@ DuckDB 1.5.4.
 [#107]: https://github.com/asubbarao/quackapi/pull/107
 [#98]: https://github.com/asubbarao/quackapi/pull/98
 [#122]: https://github.com/asubbarao/quackapi/pull/122
+[#128]: https://github.com/asubbarao/quackapi/pull/128
 [#111]: https://github.com/asubbarao/quackapi/pull/111
 [#94]: https://github.com/asubbarao/quackapi/pull/94
 [#93]: https://github.com/asubbarao/quackapi/pull/93

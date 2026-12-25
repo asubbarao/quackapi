@@ -1,0 +1,6 @@
+PUT /state/rows/2 HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 213
+
+{"id": 2, "title": "new", "day": "2026-05-06", "price": 1.125, "feel": "so so", "tags": ["x", null], "spec": {"a": 1, "b": [1.5]}, "props": {"k": 2}, "extra": {"a": [1]}, "bytes": "ab", "iv": "2 days", "ok": null}

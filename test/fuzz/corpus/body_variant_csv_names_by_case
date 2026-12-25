@@ -1,0 +1,6 @@
+POST /body/variant-csv HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 23
+
+{"value":{"a":1,"A":2}}

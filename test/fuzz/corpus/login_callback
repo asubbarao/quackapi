@@ -1,0 +1,4 @@
+GET /login/callback?code=abc&state=def HTTP/1.1
+Host: x
+Cookie: sso_login=def; session=x
+

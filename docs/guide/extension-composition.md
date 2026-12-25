@@ -38,14 +38,29 @@ you up for free — see [curl_httpfs](../curl_httpfs.md).
 LOAD httpfs;        -- or curl_httpfs
 LOAD quackapi;
 
-CREATE ROUTE remote_item GET '/remote/:id' ENVELOPE object AS
-SELECT content AS body, length(content) AS characters
-FROM read_text('https://api.example.com/items/' || $id);
+CREATE OR REPLACE ROUTE proxy GET '/proxy/{file:path}'
+  PARAM file VARCHAR PATTERN '^[A-Za-z0-9_-][A-Za-z0-9_./-]*$' AS
+SELECT
+  $file AS requested_file,
+  content AS body,
+  length(content) AS bytes
+FROM read_text('https://raw.githubusercontent.com/' || $file);
+
+CREATE OR REPLACE ROUTE http_util GET '/http_util' AS
+SELECT curl_httpfs_http_util_name() AS http_util;
+
+SELECT * FROM quackapi_serve(18080);
 ```
 
-Write the host into the route, as here. A route that reads any address its caller names also reads your internal
-services and, through `read_text`, your files. For a try-out on your own machine there is
-[`examples/proxy_curl_httpfs.sql`](../../examples/proxy_curl_httpfs.sql), which also shows which client is in use.
+Write the host into the SQL, as here. `read_text($url)` with an address from the request would also read the
+server's own files, such as `.env`, and addresses inside your network.
+
+```sh
+curl -sS "http://127.0.0.1:18080/http_util"
+# [{"http_util":"MultiCurl"}]   # when curl_httpfs is active
+```
+
+[`examples/proxy_curl_httpfs.sql`](../../examples/proxy_curl_httpfs.sql) is this as a file to run.
 
 `quackapi_get` and `quackapi_post` call other services and reuse connections ([outbound HTTP](../curl_httpfs.md)). For remote data
 files, DuckDB's `read_json`, `read_csv`, and `read_parquet` are alternatives

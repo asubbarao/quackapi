@@ -202,9 +202,21 @@ def checks():
 
     check(ask("GET", "/private/x")[0].status == 401, "REQUIRE")
     # The other server may read each of these as /private/x, so the mount at / must not pass them on.
-    for path in ("//private/x", "/./private/x", "/%2Fprivate/x", "/%2e/private/x"):
+    for path in (
+        "//private/x",
+        "/./private/x",
+        "/%2Fprivate/x",
+        "/%2e/private/x",
+        "/%5Cprivate/x",
+        "/private;v=1/x",
+        "/x/..;/private/x",
+        "/;/private/x",
+        "/Private/x",
+        "/%50RIVATE",
+    ):
         check(ask("GET", path)[0].status == 404, f"{path} does not get past REQUIRE")
     check(json.loads(ask("GET", "/any//b")[1])["path"] == "/any//b", "other doubled slashes stay as they are")
+    check(ask("GET", "/a;v=1/private;b")[0].status == 201, "a semicolon elsewhere in a path")
     seen = json.loads(ask("GET", "/private/x", headers={"X-API-Key": "k1"})[1])
     check(seen["path"] == "/x" and seen["headers"]["x-auth-subject"] == "ada", seen)
     check("x-api-key" not in seen["headers"], "the key that REQUIRE checked is not sent on")
