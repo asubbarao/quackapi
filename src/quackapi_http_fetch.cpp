@@ -5,6 +5,7 @@
 #include "quackapi_util.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_query_log.hpp"
+#include "quackapi_stack.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_tenant.hpp"
 
@@ -1408,6 +1409,9 @@ QuackapiHttpFetchResult ExecReceipt(QuackapiExecResponse response) {
 
 //! `parent` is set only for a row run on the calling thread, which the caller outlives.
 void RunExecRow(ExecCall &call, idx_t i, ClientContext *parent) {
+	if (QuackapiStackRunsLow()) {
+		return QuackapiContinueOnNewStack([&]() { RunExecRow(call, i, parent); });
+	}
 	QuackapiHttpFetchResult receipt;
 	try {
 		{
@@ -1499,6 +1503,11 @@ public:
 	bool Step() {
 		if (finished) {
 			return true;
+		}
+		if (QuackapiStackRunsLow()) {
+			bool done = false;
+			QuackapiContinueOnNewStack([&]() { done = Step(); });
+			return done;
 		}
 		NativeExecScope scope;
 		ScopedOutboundDeadline thread_deadline(call.deadline);

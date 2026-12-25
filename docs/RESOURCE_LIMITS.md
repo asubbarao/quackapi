@@ -54,8 +54,8 @@ without running anything, so a statement or route that calls itself ends instead
 of overflowing the stack. The outermost caller's value applies to the whole
 chain; nested SQL cannot raise it. A call sent through `quackapi_post` or
 `quackapi_get` starts a new chain on a server worker, where the worker count
-bounds it. The default fits a 512 KB thread stack, the smallest default among
-supported platforms; a higher limit needs more.
+bounds it. A chain that is about to run out of stack goes on on a thread with
+8 MB, so the limit holds on every platform, whatever the size of its threads.
 
 `quackapi_selfdispatch` collects native `rows` and `columns` before JSON
 serialization. The serialized native result is checked incrementally against

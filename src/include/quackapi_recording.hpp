@@ -177,6 +177,7 @@ public:
 	//! The search path of a connection opened now on this thread.
 	static unique_ptr<CatalogSearchPath> SearchPath(ClientContext &context);
 	static bool Active();
+	static string Name();
 
 private:
 	string previous;

@@ -57,6 +57,10 @@ class QuackapiJobLease;
 class QuackapiJobRunner;
 struct QuackapiMount;
 bool QuackapiInRequest();
+
+//! Goes on with nested work on a thread with more stack (QuackapiStackRunsLow), as part of the same request: what this
+//! thread knows about the request goes along.
+void QuackapiContinueOnNewStack(const std::function<void()> &work);
 void QuackapiLogSqlSubmission(Connection &con, const string &sql, timestamp_t started_at, double duration,
                               const string &origin, bool success, const string &error);
 
