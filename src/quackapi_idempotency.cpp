@@ -128,6 +128,7 @@ void QuackapiIdempotentRequest::Commit(Connection &con, DatabaseInstance &db, co
 	Keep(keys, key, fingerprint, nullptr, keep_sec);
 	// From here to the second Keep, a crash leaves the mark. A commit that reports an error may still have happened in
 	// another system (a lost connection does not say), so the mark stays then too.
+	may_have_committed = true;
 	try {
 		con.Commit();
 	} catch (std::exception &ex) {
@@ -135,6 +136,7 @@ void QuackapiIdempotentRequest::Commit(Connection &con, DatabaseInstance &db, co
 			Checked(
 			    keys.Query("DELETE FROM " + QuackapiSharedPrefix(keys) + "quackapi_idempotency_keys WHERE key_hash = ?",
 			               Value(key)));
+			may_have_committed = false;
 		}
 		throw;
 	}

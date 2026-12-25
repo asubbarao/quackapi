@@ -12,6 +12,10 @@ class Connection;
 class ErrorData;
 class QueryResult;
 
+//! What a client reads when its request still met a write conflict after the last run.
+constexpr const char *QUACKAPI_WRITE_CONFLICT_DETAIL =
+    "Another request was writing the same data at the same time. Send this request again";
+
 //! True when DuckDB rolled the statement back because another transaction changed the same data first, or
 //! because another transaction held an attached SQLite file.
 bool QuackapiIsWriteConflict(const ErrorData &error_data);
@@ -35,7 +39,7 @@ struct QuackapiRanStatement {
 };
 
 //! The same for `execute` that runs a whole transaction. It clears `ran`, then adds every statement it runs, and all
-//! of them have to be safe to run again.
+//! of them have to be safe to run again. `execute` may return null for a transaction that was committed.
 unique_ptr<QueryResult> QuackapiExecuteTransaction(Connection &con, const vector<QuackapiRanStatement> &ran,
                                                    const std::function<unique_ptr<QueryResult>()> &execute,
                                                    const std::function<bool()> &stop);

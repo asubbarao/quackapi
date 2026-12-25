@@ -218,7 +218,7 @@ AS $$
   LET new_order AS INSERT INTO orders (customer) VALUES ($customer) RETURNING id;
   LET wanted AS SELECT unnest($lines, recursive := true);
   INSERT INTO order_lines SELECT id, item, qty FROM new_order, wanted;
-  UPDATE stock SET in_stock = in_stock - qty FROM wanted WHERE stock.item = wanted.item;
+  UPDATE stock SET in_stock = in_stock - qty FROM wanted WHERE stock.item = wanted.item RETURNING stock.item;
   SELECT id, (SELECT count(*) FROM wanted) AS lines FROM new_order;
 $$;
 ```
@@ -237,6 +237,42 @@ curl -X POST http://127.0.0.1:8000/orders -H 'Content-Type: application/json' \
 - The answer is the result of the last statement.
 - `quackapi_error` in any statement ends the request and takes back what the earlier ones did.
 - `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` work. `BEGIN`, `COMMIT` and `CREATE` do not.
+
+### When requests write at the same time
+
+Two requests that change the same row cannot both go through at once. quackapi runs the later handler again, all of it,
+for up to 5 seconds, so that many orders for one pen at once all count. After that the answer is 409 with `Retry-After`.
+A handler that calls another service is [not run again](../RESOURCE_LIMITS.md).
+
+**End every `UPDATE` of a table that has a key or an index with `RETURNING`, or none of them.** DuckDB does not notice the
+conflict between an `UPDATE` with `RETURNING` and one without, and one of the two changes is lost although both requests
+succeed. The same holds for `MERGE` and for `INSERT … ON CONFLICT DO UPDATE`.
+
+- With `RETURNING` is the usual choice. The routes of the [table API](table-api.md) use it too.
+- Without it, if another table refers to this one with `REFERENCES`: DuckDB refuses `UPDATE … RETURNING` on a row that is
+  referred to, and the answer is 409. The table API leaves it out for such a table. `SELECT` the changed row in the next
+  statement.
+
+**A check does not see what another request is about to write.** Say a team must keep one owner. If two owners step down at
+the same moment, each request still sees the other owner, and the team ends up with none. Let every request that depends
+on the check first change one row that they share. Then one of them has to run again, and sees what the other did:
+
+```sql
+CREATE TABLE teams (id INTEGER PRIMARY KEY, changes INTEGER DEFAULT 0);
+CREATE TABLE members (team INTEGER, name VARCHAR, role VARCHAR);
+INSERT INTO teams (id) VALUES (1);
+INSERT INTO members VALUES (1, 'ada', 'owner'), (1, 'bob', 'owner');
+
+CREATE ROUTE step_down POST '/teams/:team/members/:name/step-down' PARAM team INTEGER AS $$
+  UPDATE teams SET changes = changes + 1 WHERE id = $team RETURNING id;
+  UPDATE members SET role = 'member' WHERE team = $team AND name = $name RETURNING name;
+  SELECT CASE WHEN EXISTS (FROM members WHERE team = $team AND role = 'owner') THEN 'done'
+              ELSE quackapi_error(409, 'A team needs an owner') END AS result;
+$$;
+```
+
+The value has to change: DuckDB skips `SET changes = changes`. A rule that a `PRIMARY KEY`, `UNIQUE` or `CHECK` states
+needs none of this, since DuckDB holds it for every request.
 
 ---
 

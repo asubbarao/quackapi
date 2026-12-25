@@ -309,7 +309,8 @@ route limit.
 
 ## Mutation pattern (INSERT … RETURNING)
 
-Handlers are ordinary SQL. Mutations are `INSERT` / `UPDATE` / `DELETE` with `RETURNING`:
+Handlers are ordinary SQL. Mutations are `INSERT` / `UPDATE` / `DELETE` with `RETURNING`. The exception is an `UPDATE` of a
+table that [another one refers to](routes-and-params.md#when-requests-write-at-the-same-time).
 
 ```sql
 CREATE TABLE decisions (
