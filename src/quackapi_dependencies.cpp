@@ -681,10 +681,6 @@ namespace {
 
 using Row = vector<Value>;
 
-Value TextOrNull(const string &text) {
-	return text.empty() ? Value(LogicalType::VARCHAR) : Value(text);
-}
-
 vector<Row> DependencyRows(ClientContext &context, const vector<Value> &) {
 	vector<Row> rows;
 	Connection requests(*context.db);
@@ -696,10 +692,10 @@ vector<Row> DependencyRows(ClientContext &context, const vector<Value> &) {
 		}
 		auto plan = QuackapiPlanHandler(context, handler, sql);
 		for (auto &dependency : plan.dependencies) {
-			rows.push_back({Value(handler.name), Value(handler.kind), TextOrNull(handler.method),
-			                TextOrNull(handler.path), Value(dependency.object_type),
-			                TextOrNull(dependency.database_name), TextOrNull(dependency.schema_name),
-			                Value(dependency.object_name), TextOrNull(dependency.column_name),
+			rows.push_back({Value(handler.name), Value(handler.kind), QuackapiTextOrNull(handler.method),
+			                QuackapiTextOrNull(handler.path), Value(dependency.object_type),
+			                QuackapiTextOrNull(dependency.database_name), QuackapiTextOrNull(dependency.schema_name),
+			                Value(dependency.object_name), QuackapiTextOrNull(dependency.column_name),
 			                Value(dependency.write ? "write" : "read")});
 		}
 	}
@@ -774,8 +770,8 @@ vector<Row> CheckRows(ClientContext &context, const vector<Value> &) {
 				}
 			}
 		}
-		rows.push_back({Value(handler.name), Value(handler.kind), TextOrNull(handler.method), TextOrNull(handler.path),
-		                Value(status), TextOrNull(detail),
+		rows.push_back({Value(handler.name), Value(handler.kind), QuackapiTextOrNull(handler.method),
+		                QuackapiTextOrNull(handler.path), Value(status), QuackapiTextOrNull(detail),
 		                plan.status == QuackapiPlanStatus::OK ? AnswerValue(plan.answer) : Value(AnswerType())});
 	}
 	return rows;

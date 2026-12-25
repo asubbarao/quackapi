@@ -507,10 +507,6 @@ Value TimeOrNull(int64_t micros) {
 	return micros == 0 ? Value(LogicalType::TIMESTAMP_TZ) : Value::TIMESTAMPTZ(timestamp_tz_t(micros));
 }
 
-Value TextOrNull(const string &text) {
-	return text.empty() ? Value(LogicalType::VARCHAR) : Value(text);
-}
-
 Value ScopeList(const string &scopes) {
 	vector<Value> names;
 	for (auto &name : StringUtil::Split(scopes, ' ')) {
@@ -811,13 +807,13 @@ vector<Value> KeyRow(const QuackapiApiKeyListing &row) {
 	return {Value(entry.id),
 	        Value(entry.auth_name),
 	        Value(entry.subject),
-	        TextOrNull(entry.label),
+	        QuackapiTextOrNull(entry.label),
 	        ScopeList(entry.scopes),
 	        Value(status),
 	        TimeOrNull(entry.created_at),
 	        TimeOrNull(entry.expires_at),
 	        TimeOrNull(entry.revoked_at),
-	        TextOrNull(entry.rotated_from),
+	        QuackapiTextOrNull(entry.rotated_from),
 	        has_quota ? Value::BIGINT(entry.quota) : Value(LogicalType::BIGINT),
 	        has_quota ? Value(PeriodName(entry.quota_period)) : Value(LogicalType::VARCHAR),
 	        has_quota ? Value::BIGINT(row.quota_used) : Value(LogicalType::BIGINT),

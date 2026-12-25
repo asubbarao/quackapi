@@ -9,7 +9,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/query_result.hpp"
-#include "yyjson.hpp"
+#include "quackapi_yyjson.hpp"
 
 #include "quackapi_graphql_execute.hpp"
 #include "quackapi_handler_cache.hpp"
@@ -29,8 +29,6 @@ constexpr const char *RESPONSE_TYPE = "application/graphql-response+json";
 constexpr idx_t MAX_DOCUMENT_BYTES = 64 * 1024;
 //! Converting JSON recurses.
 constexpr idx_t MAX_VARIABLE_NESTING = 100;
-
-using JsonDocument = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
 
 struct GraphqlParameters {
 	string query;
@@ -75,11 +73,11 @@ GraphqlValue FromJson(yyjson_val *json) {
 	return value;
 }
 
-JsonDocument ParseJson(const string &text, const char *what) {
+QuackapiJsonDocument ParseJson(const string &text, const char *what) {
 	if (QuackapiJsonNestingExceeds(text, MAX_VARIABLE_NESTING)) {
 		BadRequest(string(what) + " is nested too deeply.");
 	}
-	JsonDocument document(yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free);
+	auto document = QuackapiReadJson(text);
 	if (!document) {
 		BadRequest(string(what) + " is not valid JSON.");
 	}

@@ -24,7 +24,7 @@
 
 #include "httplib.hpp"
 #include "utf8proc_wrapper.hpp"
-#include "yyjson.hpp"
+#include "quackapi_yyjson.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -50,25 +50,9 @@ constexpr int MCP_INTERNAL_ERROR = -32603;
 constexpr int MCP_HEADER_MISMATCH = -32020;
 constexpr int MCP_UNSUPPORTED_VERSION = -32022;
 
-using JsonDoc = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
-
 //! Numbers stay as the text the client sent, so a DECIMAL or a 64-bit ID reaches the route unchanged.
-JsonDoc ReadJson(const string &text) {
-	return JsonDoc(yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free);
-}
-
-string WriteJson(yyjson_val *value) {
-	size_t size = 0;
-	std::unique_ptr<char, decltype(&free)> text(yyjson_val_write(value, YYJSON_WRITE_NOFLAG, &size), free);
-	return text ? string(text.get(), size) : string("null");
-}
-
 string Quote(const string &text) {
 	return "\"" + QuackapiJsonEscape(text) + "\"";
-}
-
-string StringOf(yyjson_val *value) {
-	return yyjson_is_str(value) ? string(yyjson_get_str(value), yyjson_get_len(value)) : string();
 }
 
 bool IsLegacyVersion(const string &version) {
@@ -426,7 +410,7 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 		SetError(res, 413, "null", MCP_INVALID_REQUEST, "Request body too large");
 		return false;
 	}
-	auto document = ReadJson(req.body);
+	auto document = QuackapiReadJson(req.body);
 	if (!document) {
 		SetError(res, 400, "null", MCP_PARSE_ERROR, "Parse error");
 		return false;
@@ -434,9 +418,9 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 	auto root = yyjson_doc_get_root(document.get());
 	auto id_value = yyjson_obj_get(root, "id");
 	const bool id_usable = yyjson_is_str(id_value) || yyjson_is_raw(id_value);
-	const string id = id_usable ? WriteJson(id_value) : "null";
-	const auto method = StringOf(yyjson_obj_get(root, "method"));
-	if (StringOf(yyjson_obj_get(root, "jsonrpc")) != "2.0" || method.empty() || (id_value && !id_usable)) {
+	const string id = id_usable ? QuackapiWriteJson(id_value) : "null";
+	const auto method = QuackapiJsonString(yyjson_obj_get(root, "method"));
+	if (QuackapiJsonString(yyjson_obj_get(root, "jsonrpc")) != "2.0" || method.empty() || (id_value && !id_usable)) {
 		SetError(res, 400, id, MCP_INVALID_REQUEST, "Expected one JSON-RPC 2.0 request");
 		return false;
 	}
@@ -449,7 +433,7 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 	// Which revision: 2026-07-28 names itself in every request, earlier ones only in a header after initialize.
 	auto params = yyjson_obj_get(root, "params");
 	const auto header_version = req.get_header_value("MCP-Protocol-Version");
-	const auto body_version = StringOf(yyjson_obj_get(yyjson_obj_get(params, "_meta"), MCP_VERSION_KEY));
+	const auto body_version = QuackapiJsonString(yyjson_obj_get(yyjson_obj_get(params, "_meta"), MCP_VERSION_KEY));
 	const bool modern = !body_version.empty() || header_version == MCP_VERSION;
 	if (modern && body_version != header_version) {
 		SetError(res, 400, id, MCP_HEADER_MISMATCH,
@@ -463,7 +447,7 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 		         "{\"supported\":" + SupportedVersionsJson(true) + ",\"requested\":" + Quote(requested) + "}");
 		return false;
 	}
-	const auto tool_name = StringOf(yyjson_obj_get(params, "name"));
+	const auto tool_name = QuackapiJsonString(yyjson_obj_get(params, "name"));
 	if (modern) {
 		if (req.get_header_value("Mcp-Method") != method) {
 			SetError(res, 400, id, MCP_HEADER_MISMATCH, "Header mismatch: Mcp-Method must be '" + method + "'");
@@ -512,7 +496,7 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 			members = "\"supportedVersions\":" + SupportedVersionsJson(false) + ",\"capabilities\":{\"tools\":{}}" +
 			          cacheable;
 		} else if (!modern && method == "initialize") {
-			const auto wanted = StringOf(yyjson_obj_get(params, "protocolVersion"));
+			const auto wanted = QuackapiJsonString(yyjson_obj_get(params, "protocolVersion"));
 			members = "\"protocolVersion\":" + Quote(IsLegacyVersion(wanted) ? wanted : MCP_LEGACY_VERSIONS[0]) +
 			          ",\"capabilities\":{\"tools\":{}},\"serverInfo\":" + server_info;
 		} else if (!modern && method == "ping") {

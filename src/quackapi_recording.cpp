@@ -582,14 +582,6 @@ vector<QuackapiColumn> StatusColumns() {
 	        {"dropped", LogicalType::BIGINT},    {"skipped", LogicalType::BIGINT}};
 }
 
-Value TextList(const vector<string> &texts) {
-	vector<Value> values;
-	for (auto &text : texts) {
-		values.emplace_back(text);
-	}
-	return Value::LIST(LogicalType::VARCHAR, std::move(values));
-}
-
 Value TextMap(const unordered_map<string, string> &pairs) {
 	vector<std::pair<string, string>> sorted(pairs.begin(), pairs.end());
 	std::sort(sorted.begin(), sorted.end());
@@ -602,14 +594,10 @@ Value TextMap(const unordered_map<string, string> &pairs) {
 	return Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values));
 }
 
-Value TextOrNull(const string &text) {
-	return text.empty() ? Value(LogicalType::VARCHAR) : Value(text);
-}
-
 vector<Value> StatusRow(const QuackapiRecordingStatus &status) {
 	return {Value::BOOLEAN(status.recording),
 	        status.options.routes.empty() ? Value(LogicalType::LIST(LogicalType::VARCHAR))
-	                                      : TextList(status.options.routes),
+	                                      : QuackapiTextList(status.options.routes),
 	        Value::BIGINT(status.requests),
 	        Value::BIGINT(status.bytes),
 	        Value::BIGINT(status.options.max_bytes),
@@ -736,23 +724,23 @@ void RegisterQuackapiRecordingFunctions(ExtensionLoader &loader) {
 	                             [](const QuackapiRecordedRequest &request) -> vector<Value> {
 		                             return {Value::BIGINT(request.id),
 		                                     Value::TIMESTAMPTZ(timestamp_tz_t(request.recorded_at_micros)),
-		                                     TextOrNull(request.request_id),
+		                                     QuackapiTextOrNull(request.request_id),
 		                                     Value(request.route),
 		                                     Value(request.method),
 		                                     Value(request.path),
-		                                     TextOrNull(request.query),
+		                                     QuackapiTextOrNull(request.query),
 		                                     TextMap(request.headers),
-		                                     TextOrNull(request.body),
+		                                     QuackapiTextOrNull(request.body),
 		                                     Value::BOOLEAN(request.signed_in),
 		                                     TextMap(request.claims),
 		                                     Value::INTEGER(request.status),
-		                                     TextOrNull(request.answer_type),
+		                                     QuackapiTextOrNull(request.answer_type),
 		                                     request.has_answer ? Value(request.answer) : Value(LogicalType::VARCHAR),
-		                                     TextOrNull(request.answer_sha256),
+		                                     QuackapiTextOrNull(request.answer_sha256),
 		                                     Value::BIGINT(request.answer_bytes),
-		                                     TextOrNull(request.location),
+		                                     QuackapiTextOrNull(request.location),
 		                                     Value::DOUBLE(request.duration_ms),
-		                                     TextList(request.left_out)};
+		                                     QuackapiTextList(request.left_out)};
 	                             }));
 }
 
