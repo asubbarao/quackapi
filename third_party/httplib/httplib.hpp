@@ -6410,8 +6410,17 @@ public:
   // question that was answered a moment ago. Consumed by that read.
   void set_readable_hint() { readable_hint_ = true; }
 
+  // quackapi: while a request body is read. A peer that sends one byte at a time
+  // never runs into the read timeout, so its body also has to arrive at a pace.
+  void set_paced(bool paced) {
+    paced_ = paced;
+    paced_bytes_ = 0;
+    if (paced) { paced_since_ = std::chrono::steady_clock::now(); }
+  }
+
 private:
   bool ensure_readable();
+  bool keeps_pace() const;
 
   socket_t sock_;
   time_t read_timeout_sec_;
@@ -6425,6 +6434,9 @@ private:
   size_t read_buff_off_ = 0;
   size_t read_buff_content_size_ = 0;
   bool readable_hint_ = false;
+  bool paced_ = false;
+  uint64_t paced_bytes_ = 0;
+  std::chrono::steady_clock::time_point paced_since_;
 
   static const size_t read_buff_size_ = 1024l * 4;
 };
@@ -11614,6 +11626,17 @@ inline bool SocketStream::is_peer_alive() const {
   return detail::is_socket_alive(sock_);
 }
 
+inline bool SocketStream::keeps_pace() const {
+  if (!paced_) { return true; }
+  // Any network that works carries more. Not asked for before one read timeout is over.
+  constexpr uint64_t BYTES_PER_SECOND = 500;
+  const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::steady_clock::now() - paced_since_)
+                           .count();
+  return seconds <= read_timeout_sec_ ||
+         paced_bytes_ >= static_cast<uint64_t>(seconds) * BYTES_PER_SECOND;
+}
+
 inline ssize_t SocketStream::read(char *ptr, size_t size) {
 #ifdef _WIN32
   size =
@@ -11636,7 +11659,7 @@ inline ssize_t SocketStream::read(char *ptr, size_t size) {
     }
   }
 
-  if (!ensure_readable()) {
+  if (!keeps_pace() || !ensure_readable()) {
     error_ = Error::Timeout;
     return -1;
   }
@@ -11647,6 +11670,7 @@ inline ssize_t SocketStream::read(char *ptr, size_t size) {
   if (size < read_buff_size_) {
     auto n = read_socket(sock_, read_buff_.data(), read_buff_size_,
                          CPPHTTPLIB_RECV_FLAGS);
+    if (n > 0) { paced_bytes_ += static_cast<uint64_t>(n); }
     if (n <= 0) {
       if (n == 0) {
         error_ = Error::ConnectionClosed;
@@ -11665,6 +11689,7 @@ inline ssize_t SocketStream::read(char *ptr, size_t size) {
     }
   } else {
     auto n = read_socket(sock_, ptr, size, CPPHTTPLIB_RECV_FLAGS);
+    if (n > 0) { paced_bytes_ += static_cast<uint64_t>(n); }
     if (n <= 0) {
       if (n == 0) {
         error_ = Error::ConnectionClosed;

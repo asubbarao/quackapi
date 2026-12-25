@@ -104,3 +104,53 @@ statement error
 SELECT * FROM quackapi_serve(29376, max_streams := 0);
 ----
 max_streams must be between 1 and
+
+# The document is kept between requests, but never past a change of what it describes.
+statement ok
+CREATE TABLE stock (id INTEGER);
+
+statement ok
+CREATE AUTH shop_key AS API_KEY;
+
+statement ok
+CREATE ROUTE stock_list GET '/stock' MCP TOOL 'Stock' PARAM least INTEGER DEFAULT 0 AS SELECT * FROM stock;
+
+statement ok
+CREATE VIEW kept AS
+SELECT json_keys(doc->'$.paths."/stock".get.responses."200".content."application/json".schema.items.properties') AS columns,
+       json_exists(doc, '$.components.securitySchemes.shop_key') AS auth, json_exists(doc, '$.paths."/stock2"') AS second,
+       (SELECT decode(body)::JSON->>'$.result.tools[#-1].name' FROM quackapi_request('POST', '/mcp',
+          '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')) AS tool
+FROM (SELECT decode(body)::JSON AS doc FROM quackapi_request('GET', '/openapi.json'));
+
+query IIII
+FROM kept;
+----
+[id]	true	false	stock_list
+
+statement ok
+ALTER TABLE stock ADD COLUMN size VARCHAR;
+
+query I
+SELECT columns FROM kept;
+----
+[id, size]
+
+statement ok
+DROP AUTH shop_key;
+
+statement ok
+CREATE ROUTE stock_more GET '/stock2' MCP TOOL 'More' AS SELECT 1 AS n;
+
+query IIII
+FROM kept;
+----
+[id, size]	false	true	stock_more
+
+statement ok
+DROP ROUTE stock_more;
+
+query IIII
+FROM kept;
+----
+[id, size]	false	false	stock_list

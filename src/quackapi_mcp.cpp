@@ -467,7 +467,7 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 	string members;
 	try {
 		if (method == "tools/list") {
-			members = ToolsJson(db) + cacheable;
+			members = QuackapiState::Get(db).Documents().Get(db, "tools", [&]() { return ToolsJson(db); }) + cacheable;
 		} else if (method == "tools/call") {
 			const QuackapiRoute *route = nullptr;
 			const auto routes = QuackapiState::Get(db).LiveRoutes();

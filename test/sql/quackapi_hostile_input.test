@@ -253,3 +253,47 @@ FROM quackapi_request('GET', '/hostile_points', headers := MAP {'Accept': 'text/
 
 statement ok
 DROP API FOR TABLE hostile_points;
+
+# Bytes are JSON only once the handler reads them as such. Those that it converts to VARIANT overflowed the stack too.
+statement ok
+CREATE ROUTE hostile_bytes POST '/hostile/bytes' BODY BLOB AS SELECT octet_length($body) AS n;
+
+statement ok
+CREATE ROUTE hostile_bytes_variant POST '/hostile/bytes-variant' BODY BLOB AS SELECT decode($body)::JSON::VARIANT AS v;
+
+statement ok
+CREATE ROUTE hostile_bytes_inside POST '/hostile/bytes-inside' BODY BLOB AS
+SELECT {'list': [decode($body)::JSON]}::VARIANT AS v;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/hostile/bytes', getvariable('deep'), headers := MAP {'Content-Type': 'application/octet-stream'});
+----
+200	[{"n":80000}]
+
+statement ok
+CREATE ROUTE hostile_bytes_contains POST '/hostile/bytes-contains' BODY BLOB AS SELECT json_contains(decode($body), '1') AS found;
+
+foreach path /hostile/bytes-variant /hostile/bytes-inside /hostile/bytes-contains
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '${path}', getvariable('deep'), headers := MAP {'Content-Type': 'application/octet-stream'});
+----
+500	{"detail":"Invalid Input Error: JSON is nested more than 256 levels deep"}
+
+endloop
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/hostile/bytes-inside', '{"a":[1,null]}', headers := MAP {'Content-Type': 'application/octet-stream'});
+----
+[{"v":{"list":[{"a":[1,null]}]}}]
+
+query I
+SELECT [v, NULL]::VARIANT::JSON FROM (VALUES ('{"a":1}'::JSON), (NULL)) t(v);
+----
+[{"a":1},null]
+[null,null]
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/hostile/bytes-contains', '{"a":[1,null]}', headers := MAP {'Content-Type': 'application/octet-stream'});
+----
+[{"found":true}]

@@ -478,6 +478,11 @@ idx_t QuackapiState::AuthVersion(const string &name) {
 	return version == auth_versions.end() ? 0 : version->second;
 }
 
+idx_t QuackapiState::AuthVersion() {
+	std::lock_guard<std::mutex> lock(auths_mutex);
+	return last_auth_version;
+}
+
 bool QuackapiState::DropAuth(const string &name) {
 	std::lock_guard<std::mutex> lock(auths_mutex);
 	bool found = false;
@@ -487,6 +492,7 @@ bool QuackapiState::DropAuth(const string &name) {
 			dropped_name = it->name;
 			auths.erase(it);
 			auth_versions.erase(name);
+			++last_auth_version;
 			found = true;
 			break;
 		}
