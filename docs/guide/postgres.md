@@ -31,6 +31,9 @@ The select list may also name, cast and rename the statement's columns, as in
 `SELECT COLUMNS('^n')::BIGINT, COLUMNS('^t')`. Anything more, such as a `WHERE`
 or an expression, sends the handler through DuckDB's planner on every request.
 
+Once a table has a [row policy](policies.md#what-a-route-may-do-once-a-policy-exists), the SQL must be written in the
+route, as here, and no policy may be on a Postgres table: an attached table, `FROM pg.orders`, then does it.
+
 It runs inside `BEGIN … COMMIT` like any other handler. Add
 `use_transaction := false` to let the one statement be its own transaction, which
 saves two round trips.

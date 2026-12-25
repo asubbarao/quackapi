@@ -86,8 +86,7 @@ private:
 		if (bind_data.finished) {
 			return;
 		}
-		auto message = bind_data.statement.Apply(context);
-		QuackapiKeepSaved(context);
+		auto message = QuackapiApplyStatement(context, [&]() { return bind_data.statement.Apply(context); });
 		output.data[0].SetValue(0, Value(message));
 		output.SetChildCardinality(1);
 		bind_data.finished = true;

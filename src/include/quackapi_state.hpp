@@ -692,6 +692,59 @@ public:
 	void KeepGraphqlSchema(const string &key, const QuackapiCatalogStamp &stamp,
 	                       shared_ptr<const GraphqlSchema> schema);
 
+	//! Held while a statement runs, so that what changes meanwhile is known to be its work.
+	std::recursive_mutex &StatementMutex() {
+		return statement_mutex;
+	}
+	//! Calls `edit(vector<T> &)` for every registry, for ROLLBACK. It returns whether it changed the list, and requests
+	//! see all of its changes to one registry at once.
+	template <class EDIT>
+	void EditDefinitions(EDIT edit) {
+		{
+			std::lock_guard<std::mutex> lock(auths_mutex);
+			if (edit(auths)) {
+				auth_versions.clear();
+				for (auto &auth : auths) {
+					auth_versions[auth.name] = ++last_auth_version;
+				}
+			}
+		}
+		{
+			std::lock_guard<std::mutex> lock(policies_mutex);
+			edit(row_access_policies);
+			edit(row_access_bindings);
+			edit(masking_policies);
+			edit(masking_bindings);
+		}
+		auto edit_locked = [&](std::mutex &mutex, auto &list) {
+			std::lock_guard<std::mutex> lock(mutex);
+			edit(list);
+		};
+		edit_locked(error_handlers_mutex, error_handlers);
+		edit_locked(mounts_mutex, mounts);
+		edit_locked(groups_mutex, groups);
+		edit_locked(queues_mutex, queues);
+		edit_locked(webhooks_mutex, webhooks);
+		edit_locked(hooks_mutex, hooks);
+		edit_locked(graphql_mutex, graphql_tables);
+		edit_locked(graphql_mutex, graphql_relations);
+		edit_locked(graphql_mutex, graphql_routes);
+		{
+			std::lock_guard<std::mutex> lock(streams_mutex);
+			edit(streams);
+			PublishStreams();
+		}
+		{
+			std::lock_guard<std::mutex> lock(statics_mutex);
+			auto folders = *live_statics;
+			edit(folders);
+			live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(folders));
+		}
+		std::lock_guard<std::mutex> lock(routes_mutex);
+		edit(routes);
+		PublishRoutes();
+	}
+
 private:
 	void AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes, bool or_replace);
 	void PublishRoutes();
@@ -701,6 +754,8 @@ private:
 		int count = 0;
 		std::chrono::steady_clock::time_point expires;
 	};
+	std::recursive_mutex statement_mutex;
+
 	std::mutex rate_limit_mutex;
 	unordered_map<string, RateLimitEntry> rate_limit_entries;
 

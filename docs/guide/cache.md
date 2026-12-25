@@ -34,7 +34,8 @@ writes from routes, from your own session and from any other connection in the s
 Changes are noticed per database, not per table. A route that writes to `orders` also drops the cached answers about
 `products` when both are in one file, and so does middleware that writes a log row for each request. If that happens too
 often, use a TTL, or keep the busy table in a database of its own (`ATTACH 'log.db'`). The table of `access_log` and
-the saved use of API keys are the exception: their rows drop nothing else.
+the saved use of API keys are the exception: their rows drop nothing else. A macro counts as reading the database that it
+is defined in.
 
 `CREATE ROUTE` refuses plain `CACHE` when a change could go unnoticed, and says why. That is the case for `now()`,
 `random()` and similar functions, for files, for Postgres and other attached systems, and for functions like

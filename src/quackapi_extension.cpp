@@ -682,7 +682,12 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		QuackapiRunStopHooks(*context.db, bind_data.host, bind_data.port);
 		throw;
 	}
-	output.SetValue(0, 0, Value(StringUtil::Format("http://%s:%d", bind_data.host, bind_data.port)));
+	const auto listen_url = StringUtil::Format("http://%s:%d", bind_data.host, bind_data.port);
+	if (opts.log_level >= QuackapiLogLevel::INFO) {
+		fprintf(stderr, "quackapi: serving on %s (http_client %s; log_level := 'debug' lists every setting)\n",
+		        listen_url.c_str(), opts.http_client_active.c_str());
+	}
+	output.SetValue(0, 0, Value(listen_url));
 	output.SetChildCardinality(1);
 	bind_data.started = true;
 	// Emit listen_url now; block on the next Exec so the row reaches the client

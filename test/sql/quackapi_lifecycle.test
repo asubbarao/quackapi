@@ -161,7 +161,7 @@ DROP GRAPHQL FOR TABLE users;
 statement error
 CREATE API FOR TABLE no_such_table;
 ----
-Invalid handler SQL
+there is no table "no_such_table"
 
 query I
 SELECT count(*) FROM quackapi_routes() WHERE name IN ('no_such_table_list', 'no_such_table_get');

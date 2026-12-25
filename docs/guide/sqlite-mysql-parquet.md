@@ -80,4 +80,6 @@ CREATE ROUTE events_after GET '/events'
 A request opens the files and reads the row groups that can hold a match. If the rows are stored in the order you search by, it skips the
 others. For many small lookups, copy the file into a DuckDB table with an index.
 
+Once a table has a [row policy](policies.md#what-a-route-may-do-once-a-policy-exists), a route may only read files whose names are written in it.
+
 [The testing rig](../../bench/rig/README.md) runs the same routes over all of these on quackapi and on FastAPI.

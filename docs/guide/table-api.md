@@ -63,6 +63,10 @@ CREATE API FOR TABLE documents GROUP v1 WRITABLE;
 | `READ SCOPE 'x'`, `WRITE SCOPE 'y'` | none | a scope for the routes that read, and one for those that write |
 | `GROUP name` | none | adds the [group](groups.md)'s prefix, login and tags |
 
+A table can have one generated API. For a second version next to it, make a view: `CREATE VIEW documents_v2 AS …;
+CREATE API FOR TABLE documents_v2 AT '/documents' KEY 'doc_id' GROUP v2;`. A view does it for a table of an attached
+database too: `CREATE VIEW artist AS FROM shop.artist; CREATE API FOR TABLE artist;`. An API on a view only reads.
+
 **A `WRITABLE` API without `REQUIRE` or a group that has a login can be written to by anyone who can reach the
 server.**
 

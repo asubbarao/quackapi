@@ -40,8 +40,10 @@ vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &tab
 bool QuackapiTableRouteWrites(const QuackapiTableApi &api);
 
 //! The statement a write route runs when a request sends every column, for the table as `context` sees it now, before
-//! any policy is applied. Throws when the table no longer takes such a write.
-string QuackapiTableWriteSql(ClientContext &context, const QuackapiTableApi &api);
+//! any policy is applied, and the column that each of its parameters is for. Throws when the table no longer takes such
+//! a write.
+string QuackapiTableWriteSql(ClientContext &context, const QuackapiTableApi &api,
+                             unordered_map<string, string> &parameter_columns);
 
 //! False when policies refuse every request to a write route, whatever it sends.
 bool QuackapiTableWriteAllowed(DatabaseInstance &db, const QuackapiTableApi &api, bool authenticated,

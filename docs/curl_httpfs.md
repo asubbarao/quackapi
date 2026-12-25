@@ -88,7 +88,7 @@ Flow (same pattern as auto-LOAD companions):
 1. Best-effort `LOAD` / `INSTALL` **httpfs**
 2. `INSTALL curl_httpfs FROM community` + `LOAD curl_httpfs` (if not already loaded)
 3. `SET httpfs_client_implementation = 'curl'`
-4. Log `quackapi.http_client=curl` and record `http_client=curl` on `/healthz`
+4. Record `http_client=curl` on `/healthz`
    and `quackapi_servers()`
 
 A web-framework server that fetches remote data needs a production-grade pooled
@@ -116,7 +116,7 @@ Named param wins over the SET.
 |---|---|
 | **`auto`** | Prefer curl_httpfs. If INSTALL/LOAD fails, **fall back to httplib** and report **loudly**: stderr line, `/healthz` `http_client` + `http_client_reason`, `quackapi_servers()`. |
 | **`curl`** | **Require** curl_httpfs. If INSTALL/LOAD fails, **serve fails** (no silent fallback). Production guarantee. |
-| **`httplib`** | Skip curl_httpfs install; force stock client. Logs `reason=operator_forced`. |
+| **`httplib`** | Skip curl_httpfs install; DuckDB uses its own client. `/healthz` shows `operator_forced`. |
 
 ```sql
 -- Default (prefer curl_httpfs; loud fallback if unavailable)

@@ -186,27 +186,6 @@ static void SetUpLogging(ClientContext &context, Connection &con, const Quackapi
 	}
 }
 
-static void SetUpQuackLog(ClientContext &context, Connection &con, vector<string> &applied) {
-	// WHY: when duckdb-quack is loaded, share one log surface with REST.
-	auto &config = DBConfig::GetConfig(*context.db);
-	Value existing;
-	string err;
-	const bool has_level = config.TryGetCurrentSetting("quack_log_level", existing);
-	const bool has_logging = config.TryGetCurrentSetting("quack_logging", existing);
-	// Best-effort: set to a verbose-enough value when present.
-	if (has_level) {
-		RunSet(con, "SET quack_log_level = 'info'", err);
-		applied.push_back("quack_log_level=info (WHY: wire quack transport log when present)");
-	}
-	if (has_logging) {
-		RunSet(con, "SET quack_logging = true", err);
-		applied.push_back("quack_logging=true (WHY: wire quack transport log when present)");
-	}
-	if (!has_level && !has_logging) {
-		applied.push_back("quack transport log=<n/a> (WHY: quack not loaded; no settings to wire)");
-	}
-}
-
 //! Loads curl_httpfs, installing it when it has to. False with the reason in `failure`.
 static bool LoadCurlHttpfs(Connection &con, bool give_up_offline, string &failure) {
 	// Best-effort: ensure core httpfs first (curl_httpfs is 100% compatible
@@ -256,12 +235,13 @@ static void ChooseHttpClient(Connection &con, QuackapiServeOptions &opts, vector
 	if (pref == "httplib") {
 		// Operator forced stock client — do not INSTALL/LOAD curl_httpfs.
 		// If curl_httpfs was already LOADed earlier in the process, flip the
-		// backend back to httplib so this serve matches the knob. The setting may
-		// not exist until httpfs/curl_httpfs is loaded, which is fine.
-		RunSet(con, "SET httpfs_client_implementation = 'httplib'", ignored);
+		// backend back to httplib so this serve matches the knob. Otherwise leave
+		// DuckDB's setting alone: DuckDB prints a deprecation warning when it is set.
+		if (con.context->db->ExtensionIsLoaded("curl_httpfs")) {
+			RunSet(con, "SET httpfs_client_implementation = 'httplib'", ignored);
+		}
 		opts.http_client_active = "httplib";
 		opts.http_client_reason = "operator_forced";
-		fprintf(stderr, "quackapi.http_client=httplib reason=operator_forced\n");
 		applied.push_back("http_client=httplib (WHY: operator forced stock httplib client; "
 		                  "no curl_httpfs install)");
 		return;
@@ -278,7 +258,6 @@ static void ChooseHttpClient(Connection &con, QuackapiServeOptions &opts, vector
 		    RunSet(con, "SET curl_httpfs_client_implementation = 'multi_curl'", ignored);
 		opts.http_client_active = "curl";
 		opts.http_client_reason.clear();
-		fprintf(stderr, "quackapi.http_client=curl\n");
 		applied.push_back("http_client=curl (WHY: curl_httpfs — libcurl pool + HTTP/2 + async IO for "
 		                  "outbound https reads from handlers; 100% httpfs-compatible)");
 		return;
@@ -422,12 +401,11 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 	}
 
 	SetUpLogging(context, con, opts, applied);
-	SetUpQuackLog(context, con, applied);
 	ChooseHttpClient(con, opts, applied);
 	DescribeTransport(opts, applied);
 
 	string summary = StringUtil::Join(applied, "\n");
-	if (opts.log_level >= QuackapiLogLevel::INFO) {
+	if (opts.log_level >= QuackapiLogLevel::DEBUG_LEVEL) {
 		fprintf(stderr, "quackapi: server defaults applied:\n%s\n", summary.c_str());
 	}
 	return summary;

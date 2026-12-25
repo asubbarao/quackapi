@@ -302,8 +302,8 @@ names no attached database gets **403** `{"detail":"No database for this account
 
 - A claim value may use letters, digits, `_` and `-`, up to 64 characters, and must match the attached name exactly,
   capitals included.
-- **Another tenant's database is refused** wherever the SQL names it, also through a parameter, as in
-  `query_table($name)`. This holds for routes, streamed answers, event streams, WebSockets, GraphQL, table APIs,
+- **Another tenant's database is refused** with **403** wherever the SQL names it, also through a parameter, as in
+  `query_table($name)`. The answer does not say whether there is such a database. This holds for routes, streamed answers, event streams, WebSockets, GraphQL, table APIs,
   AI assistants' tools and nested `quackapi_selfdispatch` calls.
 - Tables outside the tenants' databases are shared. Name them in full, such as `memory.main.products`: a bare name
   only ever means the tenant's own table.

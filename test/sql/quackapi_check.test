@@ -475,3 +475,24 @@ query I
 SELECT DISTINCT status FROM quackapi_check() WHERE starts_with(name, 'docs');
 ----
 ok
+
+# A table API's parameters go by the names of their columns.
+statement ok
+CREATE TABLE songs (id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+CREATE API FOR TABLE songs WRITABLE (CREATE);
+
+statement ok
+BEGIN;
+
+statement ok
+ALTER TABLE songs ADD COLUMN isrc VARCHAR;
+
+query I
+SELECT detail FROM quackapi_check() WHERE name = 'songs_create';
+----
+column isrc is new; parameter isrc is new
+
+statement ok
+ROLLBACK;

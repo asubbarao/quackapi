@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <type_traits>
+#include <typeindex>
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
@@ -17,6 +18,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
@@ -1330,6 +1332,201 @@ void SaveUsage(DatabaseInstance &db, const SavedState &state) {
 }
 
 //===--------------------------------------------------------------------===//
+// ROLLBACK
+//===--------------------------------------------------------------------===//
+
+//! What tells two definitions of one kind apart.
+template <class T>
+string DefinitionId(const T &definition) {
+	return DisplayName(definition);
+}
+string DefinitionId(const QuackapiApiKeyEntry &key) {
+	return key.id;
+}
+string DefinitionId(const QuackapiGraphqlTable &table) {
+	return (table.is_route ? "route " : "table ") + table.name;
+}
+
+template <class T>
+string Encode(const T &definition) {
+	return DefinitionWriter::Write(definition, SecretMode::INCLUDE);
+}
+
+//! One definition that a statement created, replaced or dropped.
+struct DefinitionChange {
+	std::type_index type;
+	string id;
+	//! The definition before the statement, of the type above, and its place in the list. Null when there was none.
+	shared_ptr<void> before;
+	idx_t position;
+	//! The encoded definition after the statement. Empty when it dropped it.
+	string after;
+};
+
+//! The changes of the transaction that BEGIN opened on one connection.
+class DefinitionUndo : public ClientContextState {
+public:
+	static constexpr const char *STATE = "quackapi.definition_undo";
+
+	void Remember(DatabaseInstance &db, Definitions &before, vector<QuackapiApiKeyUsage> usage_before) {
+		auto after = SnapshotDefinitions(db);
+		after.routes = QuackapiState::Get(db).SnapshotRoutes();
+		ForEachKind(before, [&](const char *kind, auto &old_list) {
+			ForEachKind(after, [&](const char *other_kind, auto &new_list) {
+				if constexpr (std::is_same<decltype(old_list), decltype(new_list)>::value) {
+					if (string(kind) == other_kind) {
+						RememberList(old_list, new_list);
+					}
+				}
+			});
+		});
+		for (auto &usage : usage_before) {
+			if (std::any_of(changes.begin(), changes.end(), [&](const DefinitionChange &change) {
+				    return change.type == typeid(QuackapiApiKeyEntry) && change.id == usage.key_id &&
+				           change.after.empty();
+			    })) {
+				key_usage.push_back(std::move(usage));
+			}
+		}
+	}
+	bool Pending() const {
+		return !changes.empty();
+	}
+
+	void TransactionCommit(MetaTransaction &, ClientContext &context) override {
+		if (Pending()) {
+			Clear();
+			QuackapiKeepSaved(context);
+		}
+	}
+	void TransactionRollback(MetaTransaction &, ClientContext &context) override {
+		if (Pending()) {
+			Undo(*context.db);
+			Clear();
+			QuackapiKeepSaved(context);
+		}
+	}
+
+private:
+	template <class T>
+	void RememberList(vector<T> &old_list, vector<T> &new_list) {
+		unordered_map<string, string> remaining;
+		for (auto &definition : new_list) {
+			remaining[DefinitionId(definition)] = Encode(definition);
+		}
+		// Undo goes backwards through the changes, so it puts the first of a list back first.
+		for (idx_t i = old_list.size(); i-- > 0;) {
+			auto id = DefinitionId(old_list[i]);
+			auto now = remaining.find(id);
+			auto after = now == remaining.end() ? string() : now->second;
+			if (after != Encode(old_list[i])) {
+				changes.push_back({typeid(T), id, make_shared_ptr<T>(old_list[i]), i, after});
+			}
+			remaining.erase(id);
+		}
+		for (auto &created : remaining) {
+			changes.push_back({typeid(T), created.first, nullptr, 0, created.second});
+		}
+	}
+
+	//! Take the changes to one list back, except to what somebody else has changed since. Returns whether it changed.
+	template <class T>
+	bool UndoList(vector<T> &list) {
+		bool changed = false;
+		for (idx_t i = changes.size(); i-- > 0;) {
+			auto &change = changes[i];
+			if (change.type != typeid(T)) {
+				continue;
+			}
+			auto current = std::find_if(list.begin(), list.end(),
+			                            [&](const T &definition) { return DefinitionId(definition) == change.id; });
+			if ((current == list.end() ? string() : Encode(*current)) != change.after) {
+				continue;
+			}
+			if (!change.before) {
+				list.erase(current);
+			} else {
+				auto &before = *static_cast<const T *>(change.before.get());
+				if (current != list.end()) {
+					*current = before;
+				} else {
+					list.insert(list.begin() + NumericCast<int64_t>(MinValue<idx_t>(change.position, list.size())),
+					            before);
+				}
+			}
+			changed = true;
+		}
+		return changed;
+	}
+
+	void Undo(DatabaseInstance &db) {
+		auto &state = QuackapiState::Get(db);
+		std::lock_guard<std::recursive_mutex> statements(state.StatementMutex());
+		auto edit = [&](auto &list) {
+			return UndoList(list);
+		};
+		QuackapiMiddlewareRegistry::Get(db).EditDefinitions(edit);
+		state.EditDefinitions(edit);
+		UndoLogins(db);
+		UndoApiKeys(state.ApiKeys());
+		Connection con(db);
+		for (auto &change : changes) {
+			if (change.type == typeid(QuackapiRoute)) {
+				state.ResponseCache().Clear(change.id);
+			} else if (change.type == typeid(QuackapiStaticFolder) && change.before) {
+				auto &folder = *static_cast<const QuackapiStaticFolder *>(change.before.get());
+				if (!MayRead(con, folder.directory).empty()) {
+					state.CloseStatic(folder.name);
+				}
+			}
+		}
+		// Jobs may have been waiting for a route that is back.
+		state.JobSignal()->Notify();
+	}
+
+	void UndoLogins(DatabaseInstance &db) {
+		auto logins = QuackapiSnapshotLogins(db);
+		if (!UndoList(logins)) {
+			return;
+		}
+		for (auto &login : QuackapiSnapshotLogins(db)) {
+			QuackapiForgetLogin(db, login.name);
+		}
+		for (auto &login : logins) {
+			QuackapiRestoreLogin(db, login);
+		}
+	}
+
+	//! A statement drops keys with their scheme, or gives the scheme another case.
+	void UndoApiKeys(QuackapiApiKeys &keys) {
+		for (idx_t i = changes.size(); i-- > 0;) {
+			auto &change = changes[i];
+			if (change.type != typeid(QuackapiApiKeyEntry) || !change.before) {
+				continue;
+			}
+			auto before = *static_cast<const QuackapiApiKeyEntry *>(change.before.get());
+			if (change.after.empty()) {
+				keys.Add(before);
+			} else {
+				keys.RenameScheme(before.auth_name, before.auth_name);
+			}
+		}
+		// Quotas go on where they were.
+		keys.RestoreUsage(key_usage, Timestamp::GetCurrentTimestamp().value);
+	}
+
+	void Clear() {
+		changes.clear();
+		key_usage.clear();
+	}
+
+	//! In the order they were made.
+	vector<DefinitionChange> changes;
+	//! What the dropped keys had been used for.
+	vector<QuackapiApiKeyUsage> key_usage;
+};
+
+//===--------------------------------------------------------------------===//
 // What stops a restored definition from working
 //===--------------------------------------------------------------------===//
 
@@ -1555,6 +1752,8 @@ vector<vector<Value>> Save(ClientContext &context, const FunctionData &data) {
 	state.include_secrets = include_secrets;
 	auto &keys = QuackapiState::Get(db).ApiKeys();
 	keys.MarkUnsaved(keys.SnapshotUsage());
+	// Makes the table now: a new table later would make every cached answer from this file stale.
+	table.WriteUsage({}, date_t(0));
 	SaveUsage(db, state);
 
 	auto count = CountDefinitions(definitions);
@@ -1582,15 +1781,36 @@ vector<vector<Value>> Save(ClientContext &context, const FunctionData &data) {
 	return {{Value(status)}};
 }
 
-unique_ptr<FunctionData> RestoreBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+struct RestoreBindData : public TableFunctionData {
+	//! Set by api_keys := [...]: restore the API keys of these schemes and nothing else.
+	bool only_keys = false;
+	case_insensitive_set_t schemes;
+};
+
+unique_ptr<FunctionData> RestoreBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
                                      vector<Identifier> &names) {
+	auto bind_data = make_uniq<RestoreBindData>();
+	auto entry = input.named_parameters.find("api_keys");
+	if (entry != input.named_parameters.end()) {
+		bind_data->only_keys = true;
+		if (!entry->second.IsNull()) {
+			for (auto &scheme : ListValue::GetChildren(entry->second)) {
+				bind_data->schemes.insert(scheme.ToString());
+			}
+		}
+		if (bind_data->schemes.empty()) {
+			throw InvalidInputException("quackapi_restore: api_keys must be a list of auth schemes, such as ['site']");
+		}
+	}
 	VarcharColumns(return_types, names, {"kind", "name", "problem"});
-	return make_uniq<TableFunctionData>();
+	return std::move(bind_data);
 }
 
-vector<vector<Value>> Restore(ClientContext &context, const FunctionData &) {
+vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, const RestoreBindData &options);
+
+vector<vector<Value>> Restore(ClientContext &context, const FunctionData &data) {
 	vector<vector<Value>> rows;
-	for (auto &restored : QuackapiRestoreSaved(*context.db)) {
+	for (auto &restored : RestoreDefinitions(*context.db, data.Cast<RestoreBindData>())) {
 		rows.push_back({Value(restored.kind), Value(restored.name),
 		                restored.problem.empty() ? Value(LogicalType::VARCHAR) : Value(restored.problem)});
 	}
@@ -1645,9 +1865,7 @@ vector<vector<Value>> Forget(ClientContext &context, const FunctionData &) {
 	                       : "Nothing was saved in " + table.Database())}};
 }
 
-} // namespace
-
-vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
+vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, const RestoreBindData &options) {
 	auto &state = SavedState::Get(db);
 	std::lock_guard<std::mutex> lock(state.mutex);
 	SavedTable table(db);
@@ -1666,6 +1884,20 @@ vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
 	Definitions definitions;
 	for (idx_t i = 1; i < saved.size(); i++) {
 		DecodeRow(saved[i], definitions);
+	}
+	if (options.only_keys) {
+		Definitions kept;
+		for (auto &auth : definitions.auths) {
+			if (auth.kind == QuackapiAuthKind::API_KEY && options.schemes.count(auth.name)) {
+				kept.auths.push_back(auth);
+			}
+		}
+		for (auto &key : definitions.api_keys) {
+			if (options.schemes.count(key.auth_name)) {
+				kept.api_keys.push_back(key);
+			}
+		}
+		definitions = std::move(kept);
 	}
 	for (auto &binding : definitions.row_access_bindings) {
 		FollowRename(binding.table_name, format.database, table.Database());
@@ -1695,7 +1927,37 @@ vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
 	return DescribeDefinitions(db, table.GetConnection(), definitions);
 }
 
+} // namespace
+
+vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
+	return RestoreDefinitions(db, RestoreBindData());
+}
+
+string QuackapiApplyStatement(ClientContext &context, const std::function<string()> &apply) {
+	auto &db = *context.db;
+	auto &state = QuackapiState::Get(db);
+	std::lock_guard<std::recursive_mutex> lock(state.StatementMutex());
+	string message;
+	if (context.transaction.IsAutoCommit()) {
+		message = apply();
+	} else {
+		auto before = SnapshotDefinitions(db);
+		before.routes = state.SnapshotRoutes();
+		auto usage = state.ApiKeys().SnapshotUsage();
+		message = apply();
+		context.registered_state->GetOrCreate<DefinitionUndo>(DefinitionUndo::STATE)
+		    ->Remember(db, before, std::move(usage));
+	}
+	QuackapiKeepSaved(context);
+	return message;
+}
+
 void QuackapiKeepSaved(ClientContext &context) {
+	auto undo = context.registered_state->Get<DefinitionUndo>(DefinitionUndo::STATE);
+	if (undo && undo->Pending()) {
+		// The transaction may still be rolled back.
+		return;
+	}
 	auto &db = *context.db;
 	auto &state = SavedState::Get(db);
 	std::lock_guard<std::mutex> lock(state.mutex);
@@ -1779,7 +2041,9 @@ void RegisterQuackapiSavedFunctions(ExtensionLoader &loader) {
 	AddNamedParameter(save, "include_secrets", LogicalType::BOOLEAN);
 	AddNamedParameter(save, "replace", LogicalType::BOOLEAN);
 	QuackapiRegister(loader, save);
-	QuackapiRegister(loader, TableFunction("quackapi_restore", {}, RowsExec<Restore>, RestoreBind, RowsInit));
+	TableFunction restore("quackapi_restore", {}, RowsExec<Restore>, RestoreBind, RowsInit);
+	AddNamedParameter(restore, "api_keys", LogicalType::LIST(LogicalType::VARCHAR));
+	QuackapiRegister(loader, restore);
 	QuackapiRegister(loader, TableFunction("quackapi_saved", {}, RowsExec<Saved>, SavedBind, RowsInit));
 	QuackapiRegister(loader, TableFunction("quackapi_forget", {}, RowsExec<Forget>, ForgetBind, RowsInit));
 }

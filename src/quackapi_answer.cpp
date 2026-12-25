@@ -91,6 +91,13 @@ string FieldBody(const string &column, const string &message, const string &type
 
 } // namespace
 
+void QuackapiThrowAnswer(int status, const string &detail) {
+	unordered_map<string, string> extra;
+	extra[STATUS_KEY] = std::to_string(status);
+	extra[BODY_KEY] = DetailBody(detail);
+	throw InvalidInputException(extra, "HTTP " + std::to_string(status) + ": " + detail);
+}
+
 bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer) {
 	auto &extra = error.ExtraInfo();
 	auto status = extra.find(STATUS_KEY);

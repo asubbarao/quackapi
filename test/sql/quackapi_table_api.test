@@ -130,3 +130,55 @@ query I
 SELECT status FROM quackapi_request('GET', '/api/documents?limit=1001');
 ----
 422
+
+# A second API for a table is refused by its name, not by that of a route.
+statement ok
+CREATE TABLE versioned (id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+CREATE GROUP api_v1 WITH (prefix='/v1');
+
+statement ok
+CREATE GROUP api_v2 WITH (prefix='/v2');
+
+statement ok
+CREATE API FOR TABLE versioned GROUP api_v1;
+
+statement error
+CREATE API FOR TABLE versioned GROUP api_v2;
+----
+Table "versioned" already has an API, with GET /v1/versioned, and can have only one
+
+statement ok
+CREATE VIEW versioned_v2 AS SELECT id, name AS title FROM versioned;
+
+statement ok
+CREATE API FOR TABLE versioned_v2 AT '/versioned' GROUP api_v2;
+
+query I
+SELECT status FROM quackapi_request('GET', '/v2/versioned');
+----
+200
+
+# A table of an attached database needs a view, which the error writes out.
+statement ok
+ATTACH ':memory:' AS chinook;
+
+statement ok
+CREATE TABLE chinook.artist AS SELECT 1 AS id, 'AC/DC' AS name;
+
+statement error
+CREATE API FOR TABLE chinook.artist;
+----
+CREATE VIEW artist AS FROM <database>.artist; CREATE API FOR TABLE artist
+
+statement ok
+CREATE VIEW artist AS FROM chinook.artist;
+
+statement ok
+CREATE API FOR TABLE artist;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/artist?name=AC%2FDC');
+----
+[{"id":1,"name":"AC/DC"}]

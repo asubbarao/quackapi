@@ -133,6 +133,14 @@ static bool IsTableApiRoute(const QuackapiRoute &route, const string &table) {
 void QuackapiState::AddTableApi(const string &table, const vector<QuackapiRoute> &new_routes, bool or_replace) {
 	std::lock_guard<std::mutex> lock(routes_mutex);
 	auto proposed = routes;
+	auto existing = std::find_if(routes.begin(), routes.end(),
+	                             [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); });
+	if (!or_replace && existing != routes.end()) {
+		throw InvalidInputException(
+		    "Table \"%s\" already has an API, with %s %s, and can have only one. CREATE OR REPLACE API FOR TABLE takes "
+		    "its place. For a second one next to it, make a view of the table or write the routes yourself",
+		    table, existing->method, existing->pattern);
+	}
 	if (or_replace) {
 		proposed.erase(std::remove_if(proposed.begin(), proposed.end(),
 		                              [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); }),

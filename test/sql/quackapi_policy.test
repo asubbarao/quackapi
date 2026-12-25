@@ -304,7 +304,7 @@ FROM quackapi_request(
   headers := MAP {'Authorization': 'Bearer ' || getvariable('jwt_acme_user')}
 );
 ----
-403	{"detail":"Policy denies unauthenticated access"}
+403	{"detail":"This endpoint is not allowed to read or write protected data"}
 
 query II
 SELECT status, decode(body)
@@ -313,7 +313,7 @@ FROM quackapi_request(
   headers := MAP {'Authorization': 'Bearer ' || getvariable('jwt_acme_user')}
 );
 ----
-403	{"detail":"Policy denies unauthenticated access"}
+403	{"detail":"This endpoint is not allowed to read or write protected data"}
 
 query I
 SELECT amount FROM policy_orders WHERE id = 1;

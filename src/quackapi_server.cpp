@@ -2752,7 +2752,7 @@ QuackapiExecResponse QuackapiExecTimeoutResponse() {
 }
 
 QuackapiExecResponse QuackapiExecPolicyDeniedResponse() {
-	return ExecJsonResponse(403, "{\"detail\":\"Policy denies unauthenticated access\"}");
+	return ExecJsonResponse(403, "{\"detail\":\"" + QuackapiPolicyDenied(false) + "\"}");
 }
 
 QuackapiExecResponse QuackapiExecErrorResponse(const string &error) {
@@ -4113,7 +4113,7 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		auto sql = RewriteHandlerWithPolicies(*db, pending->stream.handler_sql, access.authenticated, policy_denied,
 		                                      policy_error, access.auth.tenant_database);
 		if (policy_denied || !policy_error.empty()) {
-			return reject(403, "{\"detail\":\"Policy denies unauthenticated access\"}");
+			return reject(403, "{\"detail\":\"" + QuackapiPolicyDenied(access.authenticated) + "\"}");
 		}
 		access.stream = pending->stream;
 		access.sql = sql;
@@ -5492,7 +5492,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 			    RewriteHandlerWithPolicies(*db, stream_match.stream.handler_sql, access->authenticated, policy_denied,
 			                               stream_policy_error, access->auth.tenant_database);
 			if (policy_denied || !stream_policy_error.empty()) {
-				SetJson(res, 403, "{\"detail\":\"Policy denies unauthenticated access\"}");
+				SetJson(res, 403, "{\"detail\":\"" + QuackapiPolicyDenied(access->authenticated) + "\"}");
 				finish();
 				return true;
 			}
@@ -5864,7 +5864,7 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 		return;
 	}
 	if (deny_unauth || !policy_error.empty()) {
-		SetJson(res, 403, "{\"detail\":\"Policy denies unauthenticated access\"}");
+		SetJson(res, 403, "{\"detail\":\"" + QuackapiPolicyDenied(authenticated) + "\"}");
 		finish();
 		return;
 	}
@@ -6341,7 +6341,7 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 		auto handler_sql = RewriteHandlerWithPolicies(*db, definition.handler_sql, job.authenticated,
 		                                              deny_unauthenticated, policy_error, job.tenant);
 		if (deny_unauthenticated || !policy_error.empty()) {
-			SetJson(res, 403, "{\"detail\":\"Policy denies unauthenticated access\"}");
+			SetJson(res, 403, "{\"detail\":\"" + QuackapiPolicyDenied(job.authenticated) + "\"}");
 		} else {
 			if (definition.body_blob || !definition.body_type.empty()) {
 				for (auto &argument : job.arguments) {

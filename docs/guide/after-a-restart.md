@@ -22,7 +22,7 @@ FROM quackapi_serve(8000, restore := true);
 
 `restore := true` does nothing when the file has no saved definitions, so the same start command works the first time too.
 
-After a save or a restore, every `CREATE`, `CREATE OR REPLACE`, `DROP` and change to an API key also updates the file. You do not have to save again.
+After a save or a restore, every `CREATE`, `CREATE OR REPLACE`, `DROP` and change to an API key also updates the file. You do not have to save again. Between `BEGIN` and `COMMIT` the file waits for the `COMMIT`.
 
 ## The four functions
 
@@ -34,6 +34,25 @@ After a save or a restore, every `CREATE`, `CREATE OR REPLACE`, `DROP` and chang
 | `FROM quackapi_forget()` | Removes the saved definitions from the file |
 
 Restore first, then create. `quackapi_restore()` refuses to mix the saved definitions with ones that this session already made, and `quackapi_save()` refuses to overwrite saved definitions that you have not restored. `quackapi_save(replace := true)` overwrites them on purpose.
+
+## When your API is in a script
+
+Many projects keep their routes in a file such as `app.sql` that runs at every start, and only the API keys are made while the server runs. Restore just those keys. A route that you deleted from the script, or a key that you replaced in it, is then gone after a restart:
+
+```sql
+LOAD quackapi;
+FROM quackapi_restore(api_keys := ['customers']);   -- the keys of this scheme, with their usage
+
+CREATE OR REPLACE AUTH customers AS API_KEY;
+CREATE OR REPLACE AUTH ops AS API_KEY;
+FROM quackapi_add_api_key('ops', getenv('OPS_KEY'), 'ops');
+CREATE OR REPLACE ROUTE items GET '/items' REQUIRE customers AS SELECT * FROM items;
+
+FROM quackapi_save();
+FROM quackapi_serve(8000);
+```
+
+Give keys that the script adds a scheme of their own, like `ops` here, and leave it out of the list: keys of a restored scheme stay valid until you revoke them. A plain `quackapi_restore()` brings everything back that was ever saved and not dropped, also what the script no longer creates.
 
 ## Files from someone else
 

@@ -26,6 +26,9 @@ struct QuackapiErrorAnswer {
 	vector<std::pair<string, string>> headers;
 };
 
+//! Throws what quackapi_error(status, detail) throws.
+[[noreturn]] void QuackapiThrowAnswer(int status, const string &detail);
+
 //! True when the error came from quackapi_error(), or from a constraint the request's data broke:
 //! 409 for a duplicate or a missing/referenced row, 422 for NOT NULL and CHECK.
 bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer);

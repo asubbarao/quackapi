@@ -131,6 +131,12 @@ public:
 	vector<QuackapiMiddleware> Snapshot(QuackapiMiddlewarePhase phase, const string &group_name);
 	//! Full registration-order snapshot for quackapi_middlewares().
 	vector<QuackapiMiddleware> SnapshotAll();
+	//! As QuackapiState::EditDefinitions.
+	template <class EDIT>
+	void EditDefinitions(EDIT edit) {
+		std::lock_guard<std::mutex> lock(mutex);
+		edit(middlewares);
+	}
 
 private:
 	std::mutex mutex;

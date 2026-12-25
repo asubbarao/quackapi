@@ -387,3 +387,78 @@ query I
 SELECT count(*) FROM duckdb_schemas() WHERE schema_name = '_quackapi';
 ----
 0
+
+# ---------------------------------------------------------------------------
+# The API is in app.sql, and only the keys that were made at run time are in the file (docs/guide/after-a-restart.md)
+# ---------------------------------------------------------------------------
+load {TEST_DIR}/quackapi_saved_keys.db
+
+statement ok
+CREATE AUTH customers AS API_KEY;
+
+statement ok
+CREATE AUTH ops AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('customers', 'customer-key', 'c1', quota := 5, quota_per := 'month');
+
+statement ok
+FROM quackapi_add_api_key('ops', 'old-ops-key', 'op');
+
+statement ok
+CREATE ROUTE me GET '/me' REQUIRE customers AS SELECT $claims_sub AS sub;
+
+statement ok
+CREATE ROUTE old_admin GET '/old_admin' AS SELECT 'open' AS n;
+
+# Saving makes the table for the use of keys at once, so that no cached answer is dropped for it later.
+statement ok
+FROM quackapi_save();
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE schema_name = '_quackapi' AND table_name = 'api_key_usage';
+----
+1
+
+query I
+SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': 'customer-key'});
+----
+200
+
+statement ok
+FROM quackapi_save();
+
+restart
+
+statement error
+FROM quackapi_restore(api_keys := []);
+----
+api_keys must be a list of auth schemes
+
+query III
+FROM quackapi_restore(api_keys := ['customers']);
+----
+auth	customers	NULL
+api key	c1	NULL
+
+statement ok
+CREATE OR REPLACE AUTH customers AS API_KEY;
+
+statement ok
+CREATE OR REPLACE AUTH ops AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('ops', 'new-ops-key', 'op');
+
+statement ok
+CREATE OR REPLACE ROUTE me GET '/me' REQUIRE customers AS SELECT $claims_sub AS sub;
+
+query IIII
+SELECT (SELECT status FROM quackapi_request('GET', '/old_admin')), (quackapi_verify_auth('ops', 'old-ops-key')).ok, (quackapi_verify_auth('ops', 'new-ops-key')).ok, (SELECT requests FROM quackapi_api_keys() WHERE subject = 'c1');
+----
+404	false	true	1
+
+query I
+SELECT string_agg(kind || ' ' || name, ', ' ORDER BY kind, name) FROM quackapi_saved();
+----
+api key c1, api key op, auth customers, auth ops, route me

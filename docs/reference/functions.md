@@ -63,8 +63,12 @@ Each option needs the other. See [the admin page](../guide/admin-page.md).
 **Outbound HTTP client:** default `auto` INSTALL/LOADs community `curl_httpfs` and sets
 `httpfs_client_implementation='curl'` (connection pool, HTTP/2, async). If unavailable
 (Windows/WASM/offline), logs `quackapi.http_client=httplib reason=curl_httpfs_unavailable`
-and continues. Override with `http_client := 'httplib'` or `SET quackapi_http_client`.
+and continues. Override with `http_client := 'httplib'` or `SET quackapi_http_client`: quackapi then installs
+nothing and leaves the choice of client to DuckDB.
 Inbound server remains httplib. See [curl_httpfs.md](../curl_httpfs.md).
+
+**Start log:** one line with the address on stderr. `log_level := 'debug'` also lists every setting that the server
+applied and why, and `'warn'` prints nothing.
 
 **Access log:** a table destination is written asynchronously in batches of up to
 100 rows or one second. `quackapi_telemetry_flush` drains pending rows without
@@ -415,6 +419,7 @@ Writes every definition to the database file. Later `CREATE`, `DROP` and changes
 | | |
 |--|--|
 | **Kind** | Table function |
+| **Args** | `api_keys VARCHAR[]` (default: everything is restored) restores only the API keys of these auth schemes, with the schemes and the usage. [When to use it](../guide/after-a-restart.md#when-your-api-is-in-a-script) |
 | **Returns** | `kind VARCHAR`, `name VARCHAR`, `problem VARCHAR` (NULL when nothing is wrong) |
 
 Registers all saved definitions, or none and an error. Must run before the session creates any of its own.

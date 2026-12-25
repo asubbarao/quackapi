@@ -101,9 +101,20 @@ quackapi reads the SQL of every route, stream and middleware before it runs. Tab
 | Reads a protected table, also inside an `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY (SELECT …) TO` | The filter and masks apply. Without a login: **403** |
 | Writes to a protected table | **403**. Routes made by [`CREATE API FOR TABLE … WRITABLE`](table-api.md#policies) can: they apply the policies to the write |
 | Writes to a table whose trigger reads or writes a protected table | **403** |
-| Uses something quackapi cannot look inside: a view, a macro, most table functions, a recursive CTE, `CREATE`, `ALTER`, `DROP`, or SQL from the request (`AS $sql`) | **403**, even when no protected table is involved |
+| Uses something quackapi cannot look inside: a view, a macro, most table functions, `CREATE`, `ALTER`, `DROP`, or SQL from the request (`AS $sql`) | **403**, even when no protected table is involved |
 
-`unnest`, `range`, `generate_series`, `json_each` and `json_tree` are the table functions that are allowed. `quackapi_selfdispatch` answers 403 in its receipt.
+The statement that binds a policy names the routes that it stops, and [`quackapi_check()`](catch-breaking-changes.md) says why. A client that is signed in reads "This endpoint is not allowed to read or write protected data".
+
+These table functions are allowed, because they cannot reach a protected table:
+
+| Function | Condition |
+|----------|-----------|
+| `unnest`, `range`, `generate_series`, `json_each`, `json_tree` | |
+| `read_parquet`, `read_csv`, `read_json` and their variants | The file names are written in the route and end in `.parquet`, `.csv`, `.tsv` or `.json` (also `.gz` and `.zst`). `FROM 'plays/*.parquet'` works as well |
+| `postgres_query`, `mysql_query` | The database and the SQL are written in the route, and no policy is on a table outside DuckDB. An attached table, `FROM pg.orders`, works too |
+| quackapi's own lists, such as `quackapi_api_keys()`, `quackapi_requests()` and `quackapi_metrics()` | Not `quackapi_queues()`, `quackapi_recorded()` and `quackapi_spans()` |
+
+`read_text`, `read_blob` and `FROM 'other.db'` are refused, because they can read a database file. A file that you exported from a protected table has no policy. `quackapi_selfdispatch` answers 403 in its receipt.
 
 ```sql
 -- orders has a policy, order_log does not
@@ -136,7 +147,7 @@ ALTER TABLE pol_orders RENAME TO pol_sales;
 ALTER TABLE pol_sales ADD ROW ACCESS POLICY tenant_isolation ON (tenant_id);
 ```
 
-Do this while no server is running, because the rows are open to every route between the first line and the last. `DROP ROW ACCESS POLICY <name>` without a table removes the policy from every table that has it.
+Do this while no server is running, because the rows are open to every route between the first line and the last. A transaction does not hide them: a policy statement holds for every request at once, and `ROLLBACK` takes it back. `DROP ROW ACCESS POLICY <name>` without a table removes the policy from every table that has it.
 
 With [one database per tenant](auth.md#one-database-per-tenant), a policy on one tenant's table protects the table of that name in every tenant's database.
 

@@ -123,6 +123,18 @@ FROM quackapi_save();
         old.rename(new)
         with server(binary, extension, new, ", restore := true") as (port, errors):
             assert status(port, "/people")[0] == 403, errors
+
+        # A start prints one line, and the whole list of settings only when asked.
+        def start(options):
+            port = free_port()
+            sql = f"LOAD '{extension}'; FROM quackapi_serve({port}, http_client := 'httplib' {options}); FROM quackapi_stop({port});"
+            done = subprocess.run([binary, "-unsigned", "-bail", "-c", sql], capture_output=True, text=True, timeout=60)
+            return port, done.stderr.splitlines()
+
+        port, lines = start("")
+        assert len(lines) == 1 and f"serving on http://127.0.0.1:{port} (http_client httplib" in lines[0], lines
+        assert start(", log_level := 'warn'")[1] == []
+        assert any("worker_threads" in line for line in start(", log_level := 'debug'")[1])
     print("saved definitions: ok")
 
 

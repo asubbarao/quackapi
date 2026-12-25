@@ -490,7 +490,7 @@ bool QuackapiRequestSql(Connection &requests, const QuackapiHandler &handler, bo
 		bool denied = false;
 		string policy_error;
 		sql = RewriteHandlerWithPolicies(*requests.context->db, sql, handler.authenticated, denied, policy_error,
-		                                 handler.tenant_database);
+		                                 handler.tenant_database, false);
 		if (!policy_error.empty()) {
 			error = "answers 403: " + policy_error;
 			return false;
@@ -528,13 +528,21 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 	}
 	if (handler.table_api && QuackapiTableRouteWrites(*handler.table_api)) {
 		string write;
+		unordered_map<string, string> parameter_columns;
 		try {
 			FreshSearchPath search_path(context, handler.tenant_database);
-			write = QuackapiTableWriteSql(context, *handler.table_api);
+			write = QuackapiTableWriteSql(context, *handler.table_api, parameter_columns);
 		} catch (std::exception &ex) {
 			return Broken(ShortMessage(ErrorData(ex)));
 		}
-		return PlanStatement(context, handler, write);
+		auto plan = PlanStatement(context, handler, write);
+		for (auto &parameter : plan.parameters) {
+			auto column = parameter_columns.find(parameter.name);
+			if (column != parameter_columns.end()) {
+				parameter.name = column->second;
+			}
+		}
+		return plan;
 	}
 	auto plan = QuackapiScript::Is(sql) ? PlanScript(context, handler, sql) : PlanStatement(context, handler, sql);
 	if (plan.status == QuackapiPlanStatus::OK && !handler.returns.empty()) {
