@@ -296,8 +296,8 @@ SELECT 'Something broke. Quote ' || $request_id || ' when you ask us.' AS detail
 - When it returns no row, as above for a client that did not ask for HTML, or fails itself, the answer stays as it was.
 - A status that a route sets itself with `response_status` is that route's answer, not a failure, and is left alone.
 
-`$path` and `$detail` can hold what a stranger typed, so escape them in HTML, for example with
-`html_escape` from DuckDB's `inet` extension. `DROP ERROR HANDLER FOR 404` removes
+`$path` and `$detail` can hold what a stranger typed, so escape them in HTML, with a
+[template](html-pages.md#errors-as-pages) or `html_escape` from DuckDB's `inet` extension. `DROP ERROR HANDLER FOR 404` removes
 one, and `quackapi_error_handlers()` lists them.
 
 By default a 500 says what went wrong in the SQL, which helps while you build. `hide_errors := true` on
@@ -336,6 +336,9 @@ curl -i http://127.0.0.1:8000/page
 # Content-Type: text/html; charset=utf-8
 # <h1>hi</h1>
 ```
+
+Never add a value to HTML with `||`: a visitor's text could then run as a script. [HTML pages](html-pages.md) shows
+templates, which escape it, and forms.
 
 ### Plain text
 

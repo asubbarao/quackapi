@@ -19,9 +19,9 @@ SELECT curl_httpfs_http_util_name() AS curl_httpfs_util;
 -- Optional: libcurl verbose logs to stderr (proof that libcurl, not httplib, runs).
 -- SET curl_httpfs_enable_verbose_logging = true;
 
--- Proxy route: path param :url is a full percent-encoded URL.
--- Clients call:  GET /proxy/<url-encoded https://...>
-CREATE OR REPLACE ROUTE proxy GET '/proxy/:url' AS
+-- Clients call:  GET /proxy?url=<url-encoded https://...>
+-- It fetches any address, and any file, that the caller names: for a try-out on your own machine only.
+CREATE OR REPLACE ROUTE proxy GET '/proxy' AS
 SELECT
 	$url AS requested_url,
 	content AS body,
@@ -36,7 +36,7 @@ SELECT * FROM quackapi_serve(18080, host := '127.0.0.1');
 
 -- Manual check (from another shell):
 --   ENC=$(python3 -c "import urllib.parse; print(urllib.parse.quote('https://raw.githubusercontent.com/dentiny/duck-read-cache-fs/main/test/data/stock-exchanges.csv', safe=''))")
---   curl -sS "http://127.0.0.1:18080/proxy/${ENC}" | head -c 200
+--   curl -sS "http://127.0.0.1:18080/proxy?url=${ENC}" | head -c 200
 --   curl -sS http://127.0.0.1:18080/http_util
 --
 -- Expect http_util body like: [{"http_util":"MultiCurl"}]
