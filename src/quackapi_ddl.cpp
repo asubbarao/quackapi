@@ -1065,14 +1065,8 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 	return QuackapiStatement<RouteStatement>::Parsed(std::move(statement));
 }
 
-//! A handler that does not use $body would hide a declaration that every request fails on.
-void ValidateBodyTypes(Connection &con, const QuackapiRoute &route) {
-	string type, error;
-	// Without the json extension the first request loads it.
-	if (!route.body_type.empty() && !QuackapiTypedBodySqlType(con, route.body_type, type, error) &&
-	    !StringUtil::Contains(error, "exists in the json extension")) {
-		throw InvalidInputException("Invalid BODY TYPE '%s': %s", route.body_type, error);
-	}
+//! Refuses BODY ARROW columns of a type that does not exist, and an EMPTY STATUS body that is not JSON.
+void ValidateBodies(Connection &con, const QuackapiRoute &route) {
 	if (!route.body_columns.empty()) {
 		for (auto &column : QuackapiParseBodyColumns(route.body_columns)) {
 			auto check = con.Prepare("SELECT NULL::" + column.type);
@@ -1366,7 +1360,7 @@ string RouteStatement::Apply(ClientContext &context) {
 	if (!route.body_schema.empty()) {
 		ValidateBodySchema(con, route);
 	}
-	ValidateBodyTypes(con, route);
+	ValidateBodies(con, route);
 	ValidateHandler(con, route);
 	if (route.cache) {
 		PrepareCache(context, con, route);

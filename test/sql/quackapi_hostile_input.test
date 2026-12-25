@@ -228,7 +228,7 @@ FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":"[1, 2, 3]"}', he
 
 query I
 SELECT status
-FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":"[1, 2]"}', headers := MAP {'Content-Type': 'application/json'});
+FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":[1, 2]}', headers := MAP {'Content-Type': 'application/json'});
 ----
 201
 

@@ -194,7 +194,7 @@ def a_websocket_error_honours_hide_errors():
     check(reason == "Internal Server Error", f"hide_errors on a WebSocket: {reason}")
 
     reason = websocket_close_reason(OPEN, "/deep", b"no json")
-    check("Malformed JSON" in reason and "SELECT" not in reason, f"the close reason quotes the SQL: {reason}")
+    check("valid JSON" in reason and "SELECT" not in reason, f"the answer quotes the SQL: {reason}")
 
 
 def a_websocket_message_has_the_nesting_limit():

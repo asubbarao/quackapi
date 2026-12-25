@@ -39,10 +39,10 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
   redirects.
 - `hide_errors` also covers the close reason of WebSockets, and `trusted_hosts` a `/health` route of your own.
 - A row access or masking policy that used a parameter other than `$claims_*`, for example a misspelled `$claim_sub`,
-  let the request choose its value. Such a policy is refused, and one that is already saved denies access. ([#130])
+  let the request choose its value. Such a policy is refused, and one that is already saved denies access. ([#135])
 - `ALTER TABLE … ROW ACCESS POLICY` and `SET MASKING POLICY` accepted tables and columns that do not exist, which left
-  the real table open. They also check that the types fit. ([#130])
-- Middleware on a group with a misspelled name was accepted and never ran. ([#130])
+  the real table open. They also check that the types fit. ([#135])
+- Middleware on a group with a misspelled name was accepted and never ran. ([#135])
 
 A second audit found these, also each with a test:
 
@@ -196,8 +196,18 @@ A third one, on the newest code:
   internal addresses. See [webhooks](docs/guide/webhooks.md).
 
 The following came from comparing requests with FastAPI one by one, trying every statement with odd but valid syntax,
-and testing the code that no test reached ([#130]).
+and testing the code that no test reached ([#135]).
 
+- A `PARAM` that the handler does not use is now checked, described in `/openapi.json` and accepted by `extra :=
+  'forbid'`, as FastAPI does. Before, it was ignored without a word.
+- The API description lists the errors that clients of a route meet: 401 for `REQUIRE`, 403 for `SCOPE`, 429 for `RATE
+  LIMIT` and API key quotas, 409 for writes, 400, 413 and 415 where they apply, with their headers
+  (`WWW-Authenticate`, `Retry-After`, and `Link` and `Location` on the answers that have them). Statuses that the
+  handler's SQL spells out, in `quackapi_error(404, '...')` or `response_status`, are listed too.
+- User-defined `ENUM` and `STRUCT` types are described once, in `components.schemas` under their own names, so
+  generated clients have classes such as `Genre`. Errors are there as `HTTPValidationError`, `HTTPError` and
+  `Problem`.
+- GraphQL route fields take and answer lists such as `[String!]`, and user-defined enums under their names.
 - Every name in a statement can be quoted, so `CREATE ROUTE "my route"` and `CREATE QUEUE "a-b"` work.
 - `E'…'` and `$$…$$` work wherever a statement takes a text.
 - The clauses of `CREATE ROUTE` can be in any order: `STATUS`, `SUMMARY` and the others may also follow `BODY` and
@@ -284,8 +294,22 @@ and testing the code that no test reached ([#130]).
   you changed those settings ([#87]). See [Postgres](docs/guide/postgres.md).
 
 The following came from comparing requests with FastAPI one by one, trying every statement with odd but valid syntax,
-and testing the code that no test reached ([#130]).
+and testing the code that no test reached ([#135]).
 
+- A value of the wrong type is a 422 with the error `type` and `msg` of Pydantic 2, such as `int_parsing`,
+  `string_type`, `date_from_datetime_parsing`, `uuid_parsing`, `enum` or `list_type`, instead of `type_error` for all
+  of them. Messages no longer show SQL type names. Clients that look for `type_error` must be changed.
+- A number outside the range of its integer type is `less_than_equal` or `greater_than_equal` and names the limit.
+- `PARAM body` is the field `body` of a JSON body. It was the whole body as text. `$body` without such a `PARAM` is
+  still the whole body, now also when the body has a field called `body`. `BODY TYPE` together with `PARAM body` is
+  refused.
+- A failed `CHECK` has the type `value_error` from every route; it was `constraint` from a route of your own. A broken
+  `NOT NULL` in a table API names its column and has the type `not_null`.
+- A handler that fails to convert a value of its own answers 500. It was a 422 that blamed a parameter of the client.
+- A whole number written as `5.0` in a JSON body is accepted for an integer `PARAM`, as in FastAPI.
+- The API description lists a body as JSON only, no longer as a form too. Routes still read forms.
+  openapi-python-client made clients that could not be imported.
+- A route without parameters, a body or a write no longer lists a 422.
 - `CREATE OR REPLACE GROUP` changes the routes, streams and static folders in the group: prefix, `REQUIRE`, `SCOPE`,
   `CORS` and tags. It used to change the group alone, so a `REQUIRE` added later protected nothing. It names the
   routes that an earlier build saved, which have to be created again first. `DROP GROUP` says which definitions keep
@@ -443,8 +467,19 @@ and testing the code that no test reached ([#130]).
 - `''` inside a quoted value means one quote in every statement, such as a route path or a `HEADER` name ([#101]).
 
 The following came from comparing requests with FastAPI one by one, trying every statement with odd but valid syntax,
-and testing the code that no test reached ([#130]).
+and testing the code that no test reached ([#135]).
 
+- `extra := 'forbid'` now also refuses unknown fields when the handler reads `$body`, if the route declares its fields
+  with `PARAM`.
+- A request without a body to a handler that reads `$body` is reported at `["body"]`, and `/openapi.json` says that
+  the body is required.
+- No 422 shows a line of the handler's SQL any more, and with `hide_errors := true` it does not show the database's
+  message either.
+- Two operations of the API description could share an `operationId` when a route was named `job_status` or
+  `job_result`.
+- Lists passed to a `GET` route by an MCP tool or a GraphQL field arrived as one value with JSON text in it.
+- With `error_format := 'problem'`, the `/jobs/...` paths and the 409s of writes were described in the other format.
+- A `BODY SCHEMA` with `$ref`s to its own `$defs` made an API description with broken references.
 - A masking policy that writes `"val"` in quotes works. It refused every request.
 - `AFTER` middleware that is an `INSERT` without `RETURNING` no longer answers 500.
 - A value that cannot be converted in a handler that takes nothing from the request answers 500. It answered 422,
@@ -600,7 +635,7 @@ DuckDB 1.5.4.
 [#98]: https://github.com/asubbarao/quackapi/pull/98
 [#122]: https://github.com/asubbarao/quackapi/pull/122
 [#128]: https://github.com/asubbarao/quackapi/pull/128
-[#130]: https://github.com/asubbarao/quackapi/pull/130
+[#135]: https://github.com/asubbarao/quackapi/pull/135
 [#111]: https://github.com/asubbarao/quackapi/pull/111
 [#94]: https://github.com/asubbarao/quackapi/pull/94
 [#93]: https://github.com/asubbarao/quackapi/pull/93
