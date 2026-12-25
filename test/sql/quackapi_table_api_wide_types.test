@@ -76,10 +76,10 @@ endloop
 query II
 SELECT key, value FROM json_each((SELECT decode(body) FROM quackapi_request('GET', '/openapi.json')), '$.paths."/odd/{id}".get.responses."200".content."application/json".schema.properties') WHERE key <> 'id' ORDER BY id;
 ----
-b	{"anyOf":[{"type":"integer"},{"type":"null"}]}
-t	{"anyOf":[{"type":"array","prefixItems":[{"type":"integer"},{"type":"string"}]},{"type":"null"}]}
-ts	{"anyOf":[{"type":"array","items":{"type":"array","prefixItems":[{"type":"integer"},{"type":"string"}]}},{"type":"null"}]}
-m	{"anyOf":[{"type":"object","additionalProperties":{"type":"integer"}},{"type":"null"}]}
+b	{"type":["integer","null"]}
+t	{"type":["array","null"],"prefixItems":[{"type":["integer","null"]},{"type":["string","null"]}]}
+ts	{"type":["array","null"],"items":{"type":["array","null"],"prefixItems":[{"type":["integer","null"]},{"type":["string","null"]}]}}
+m	{"type":["object","null"],"additionalProperties":{"type":["integer","null"]}}
 u	{}
 j	{}
 
