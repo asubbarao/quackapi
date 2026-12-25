@@ -87,7 +87,11 @@ vector<duckdb_yyjson::yyjson_val *> QuackapiSchemasInPlace(duckdb_yyjson::yyjson
 		result.push_back(yyjson_obj_get(schema, conditional));
 	}
 	for (auto keyword : {"dependentSchemas", "dependencies"}) {
-		yyjson_obj_foreach(yyjson_obj_get(schema, keyword), index, count, key, member) {
+		auto schemas = yyjson_obj_get(schema, keyword);
+		if (!schemas) {
+			continue;
+		}
+		yyjson_obj_foreach(schemas, index, count, key, member) {
 			result.push_back(member);
 		}
 	}
