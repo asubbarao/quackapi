@@ -1,0 +1,152 @@
+# name: test/sql/quackapi_answer_values.test
+# description: What a column's value turns into, in every format, and the format that Accept picks
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE MACRO answer(path) AS (SELECT decode(body) FROM quackapi_request('GET', path));
+
+statement ok
+CREATE MACRO answer_as(path, accept) AS
+  (SELECT decode(body) FROM quackapi_request('GET', path, headers := MAP {'Accept': accept}));
+
+# row(...) is an array, at any depth.
+statement ok
+CREATE ROUTE tuples GET '/tuples' AS
+  SELECT row(1, DATE '2024-01-01') AS r, [row(1, 'a'), NULL] AS l, {'t': row(1.5, NULL)} AS s;
+
+query I
+SELECT answer('/tuples');
+----
+[{"r":[1,"2024-01-01"],"l":[[1,"a"],null],"s":{"t":[1.5,null]}}]
+
+# Two columns with one name keep both values, under the names that CREATE TABLE AS gives them.
+statement ok
+CREATE ROUTE twice GET '/twice' AS
+  SELECT * FROM (SELECT 1 AS id, 'x' AS n) a JOIN (SELECT 1 AS id, 'y' AS n) b ON a.id = b.id;
+
+query I
+SELECT answer('/twice');
+----
+[{"id":1,"n":"x","id_1":1,"n_1":"y"}]
+
+query I
+SELECT answer_as('/twice', 'text/csv') = E'id,n,id_1,n_1\n1,x,1,y\n';
+----
+true
+
+query I
+SELECT rtrim(answer_as('/twice', 'application/x-ndjson'), chr(10));
+----
+{"id":1,"n":"x","id_1":1,"n_1":"y"}
+
+statement ok
+CREATE ROUTE taken GET '/taken' ENVELOPE object AS SELECT 1 AS id_1, 2 AS id, 3 AS id, 4 AS "ID";
+
+query I
+SELECT answer('/taken');
+----
+{"id_1":1,"id":2,"id_2":3,"ID":4}
+
+# The two cookies are one control column each, not data. Both are sent.
+statement ok
+CREATE ROUTE cookies GET '/cookies' AS SELECT 'a=1' AS set_cookie, 'b=2' AS set_cookie, 1 AS n;
+
+query I
+SELECT answer('/cookies');
+----
+[{"n":1}]
+
+# CSV: every nested value is JSON, and NULL is not the empty string.
+statement ok
+CREATE ROUTE cells GET '/cells' FORMAT csv AS
+  SELECT [1.5, NULL] AS l, ['x', 'y']::VARCHAR[2] AS a, row(1, 'z') AS t, unnest(['', NULL]) AS e, 1 AS b;
+
+query I
+SELECT answer('/cells') = E'l,a,t,e,b\n"[1.5,null]","[""x"",""y""]","[1,""z""]","",1\n"[1.5,null]","[""x"",""y""]","[1,""z""]",,1\n';
+----
+true
+
+# The first format of the highest weight wins. */* names none, so any other goes before it.
+statement ok
+CREATE ROUTE one GET '/one' AS SELECT 1 AS id;
+
+foreach accept application/json,text/csv application/json;q=0.5,text/csv;q=0.5 */* application/json,,
+
+query I
+SELECT answer_as('/one', '${accept}');
+----
+[{"id":1}]
+
+endloop
+
+foreach accept text/csv,application/json */*,text/csv application/json;q=0.5,text/csv
+
+query I
+SELECT answer_as('/one', '${accept}') = E'id\n1\n';
+----
+true
+
+endloop
+
+# Caches keep one answer per Accept where Accept picks the format, and only there.
+statement ok
+CREATE ROUTE page GET '/page' AS SELECT '<p>' AS html;
+
+query IIII
+SELECT (SELECT headers['Vary'] FROM quackapi_request('GET', '/one')),
+       (SELECT headers['Vary'] FROM quackapi_request('GET', '/one', headers := MAP {'Accept': 'text/csv'})),
+       (SELECT headers['Vary'] FROM quackapi_request('GET', '/cells')),
+       (SELECT headers['Vary'] FROM quackapi_request('GET', '/page'));
+----
+Accept	Accept	NULL	NULL
+
+# An address is ASCII without spaces. What is encoded already stays as it is.
+statement ok
+CREATE ROUTE away GET '/away' STATUS 303 AS SELECT '/é x?q=ü&r=%20#top' AS location;
+
+query II
+SELECT status, headers['Location'] FROM quackapi_request('GET', '/away');
+----
+303	/%C3%A9%20x?q=%C3%BC&r=%20#top
+
+# A line break would lose the header, or with another library start a new one.
+statement ok
+CREATE ROUTE broken_location GET '/broken-location' STATUS 303 AS SELECT E'/a\r\nX-Evil: 1' AS location;
+
+statement ok
+CREATE ROUTE broken_cookie GET '/broken-cookie' AS SELECT E'c=1\nX' AS set_cookie, 1 AS n;
+
+foreach path broken-location broken-cookie
+
+query III
+SELECT status, headers['Location'], headers['Set-Cookie'] FROM quackapi_request('GET', '/${path}');
+----
+500	NULL	NULL
+
+endloop
+
+# A client waits for more after a 1xx.
+statement error
+CREATE ROUTE interim GET '/interim' STATUS 100 AS SELECT 1 AS a;
+----
+STATUS must be an HTTP status from 200 to 599
+
+statement error
+CREATE ROUTE interim GET '/interim' EMPTY STATUS 199 AS SELECT 1 AS a;
+----
+EMPTY STATUS must be an HTTP status from 200 to 599
+
+# Errors show the message, not DuckDB's JSON form of it.
+statement error
+CREATE ROUTE typo POST '/typo' BODY ARROW AS SELEC nope;
+----
+Invalid handler SQL for route "typo": syntax error at or near "SELEC"
+
+statement error
+FROM quackapi_serve(8000, memory_limit := 'x');
+----
+invalid memory_limit 'x': Memory must have a number

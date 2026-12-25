@@ -173,6 +173,8 @@ struct QuackapiRouteDocs {
 struct QuackapiReturnColumn {
 	string name;
 	string type_name;
+	//! NOT NULL: a NULL here is a failure of the handler.
+	bool not_null = false;
 	//! Set from type_name when the route is created.
 	LogicalType type;
 	//! Nothing said the handler's type when the route was created, so requests are not held to `type`.

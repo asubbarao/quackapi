@@ -54,14 +54,14 @@ query II
 SELECT allowed(headers), headers['Vary'] FROM quackapi_request('GET', '/plain', headers := ask('https://app.example'),
   cors_origins := 'https://app.example, https://b.example');
 ----
-https://app.example	Origin
+https://app.example	Accept, Origin
 
 # A cache must not give this answer to a page that may read it, so it varies too.
 query II
 SELECT allowed(headers), headers['Vary'] FROM quackapi_request('GET', '/plain', headers := ask('https://evil.example'),
   cors_origins := 'https://app.example');
 ----
-NULL	Origin
+NULL	Accept, Origin
 
 query I
 SELECT allowed(headers) FROM quackapi_request('GET', '/open', headers := ask('https://anyone.example'));

@@ -24,7 +24,7 @@ CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
   [STATUS <n>]
   [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …']
   [CORS '<origins>'|'*'|'none']
-  [RETURNS (<column> <type>, …)]
+  [RETURNS (<column> <type> [NOT NULL], …)]
   [RATE LIMIT <n> PER <seconds> [BY ip|token|key]]
   [FORMAT json|ndjson|csv|parquet|arrow|binary|sse]
   [ENVELOPE array|object]
@@ -55,11 +55,11 @@ DROP ROUTE <name>;
 |-------|--------|
 | **METHOD** | `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD` |
 | **pattern** | Quoted. Must start with `/` unless the route is in a GROUP (relative join allowed). Captures: `:id` or `{id}` → `$id`, and `{rest:path}` at the end for the rest of the path. The most specific pattern wins |
-| **STATUS** | Integer 100–599. Default 200 |
+| **STATUS** | Integer 200–599. Default 200 |
 | **REQUIRE** | Auth scheme name (checked at request time). `OPTIONAL` also [lets visitors in who have not signed in](../guide/auth.md#signing-in-is-optional) |
 | **SCOPE** | What the key or token must be allowed to do, separated by spaces; it needs all of them, or the answer is 403. See [scopes](../guide/api-keys.md#scopes) |
 | **CORS** | Sites whose pages may read this route, instead of the [group's or server's list](../guide/running-a-server.md#which-sites-and-hosts-may-use-it) |
-| **RETURNS** | The [columns of the answer](../guide/response-formats.md#promise-the-columns-of-an-answer), checked when the route is created and on each request |
+| **RETURNS** | The [columns of the answer](../guide/response-formats.md#promise-the-columns-of-an-answer), checked when the route is created and on each request. `NOT NULL` makes a NULL there a 500 |
 | **RATE LIMIT** | Fixed-window limit; `BY ip` is the default, and `BY token` / `BY key` use the authenticated subject or credential digest. Exceeding the limit returns `429` with `Retry-After`. |
 | **FORMAT** | Response body for row data: `json` (default, array of objects), `ndjson` (`application/x-ndjson`), `csv` (`text/csv`), `parquet` (`application/vnd.apache.parquet` file bytes, magic `PAR1`), `arrow` (Arrow IPC stream using the vendored nanoarrow encoder, `application/vnd.apache.arrow.stream`, magic `0xFFFFFFFF`). Explicit `ndjson`/`csv`/`parquet`/`arrow` win over `Accept`; default/`json` allows Accept negotiation (`application/x-ndjson`, `application/jsonl`, `text/csv`, `application/vnd.apache.parquet`, `application/parquet`, `application/vnd.apache.arrow.stream`, `application/vnd.apache.arrow.file`). `sse` sends [server-sent events](../guide/stream.md#events-from-a-route). `binary` sends one row’s `body` BLOB unchanged, with optional `content_type` (default `application/octet-stream`). It requires exactly one row and rejects invalid content types. Column modes `html`/`text` apply to other formats. |
 | **ENVELOPE** | JSON shape for `FORMAT json`: `array` (default, `[{…}]`) or `object` (exactly one row → `{…}`; 0 rows → `null` unless `EMPTY STATUS`; >1 rows → 500). Only valid with `FORMAT json`. OpenAPI advertises `type: object` when set. |

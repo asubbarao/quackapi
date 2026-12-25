@@ -1393,7 +1393,7 @@ void RunExecRow(ExecCall &call, idx_t i, ClientContext *parent) {
 		receipt = ExecReceipt(QuackapiExecSql(con, call.sqls[i], call.max_response_bytes, deadline, "body", "sql",
 		                                      cancelled, true, "selfdispatch"));
 	} catch (std::exception &e) {
-		receipt.request_error = e.what();
+		receipt.request_error = ErrorData(e).Message();
 	} catch (...) {
 		receipt.request_error = "unknown error during quackapi_selfdispatch";
 	}

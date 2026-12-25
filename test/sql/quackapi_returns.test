@@ -142,7 +142,7 @@ query I
 SELECT decode(body)::JSON -> '$.paths."/run".post.responses."200".content."application/json".schema.items'
 FROM quackapi_request('GET', '/openapi.json');
 ----
-{"type":"object","properties":{"total":{"type":"integer","format":"int64"}},"required":["total"]}
+{"type":"object","properties":{"total":{"type":["integer","null"],"format":"int64"}},"required":["total"]}
 
 query I
 SELECT decode(body)::JSON -> '$.paths."/people/{id}".get.responses."200".content."application/json".schema.required'

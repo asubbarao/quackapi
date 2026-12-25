@@ -7,6 +7,8 @@
 #include "quackapi_arrow.hpp"
 #include "quackapi_row_writer.hpp"
 
+#include <functional>
+
 namespace duckdb {
 
 //! An answer that is made and sent piece by piece. QuackapiHttpServer::SendInPieces is the one sender.
@@ -50,6 +52,10 @@ public:
 	const vector<LogicalType> &Types() const {
 		return rows.GetTypes();
 	}
+	//! Looks at the rows before they are written, and throws when they may not be sent.
+	void SetCheck(std::function<void(DataChunk &)> check_p) {
+		check = std::move(check_p);
+	}
 
 protected:
 	vector<string> DataNames() const;
@@ -71,6 +77,7 @@ protected:
 
 private:
 	QuackapiControlColumns control;
+	std::function<void(DataChunk &)> check;
 	bool started = false;
 	idx_t row_count = 0;
 };

@@ -6,7 +6,6 @@
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
@@ -56,13 +55,6 @@ string JsonPath(const vector<string> &path) {
 
 string Position(const char *prefix, idx_t number) {
 	return prefix + std::to_string(number);
-}
-
-bool HasJsonInside(const LogicalType &type) {
-	return TypeVisitor::Contains(type, [](const LogicalType &part) {
-		return part.IsJSONType() || part.id() == LogicalTypeId::MAP || part.id() == LogicalTypeId::ARRAY ||
-		       part.id() == LogicalTypeId::UNION;
-	});
 }
 
 //! Writes the SQL for the fields of an operation: one statement in which every list, however deep, is a CTE that reads
@@ -405,20 +397,6 @@ private:
 		return rows.name + "." + alias;
 	}
 
-	//! A column as it is answered.
-	Part ColumnPart(Rows &rows, idx_t column) {
-		Part part;
-		if (!HasJsonInside(Table(rows.table).shape.columns[column].type)) {
-			part.sql = Column(rows, column);
-			return part;
-		}
-		auto alias = Position("j", column);
-		rows.Need("CAST(to_json(" + Quoted(rows.table, column) + ") AS VARCHAR) AS " + alias);
-		part.sql = rows.name + "." + alias;
-		part.shape.kind = Shape::Kind::RAW_JSON;
-		return part;
-	}
-
 	static Part TypeName(const GraphqlSelected &selected) {
 		Part part;
 		part.sql = "'" + selected.parent + "'";
@@ -452,7 +430,9 @@ private:
 				parts.push_back(TypeName(field));
 				break;
 			case GraphqlFieldKind::COLUMN:
-				parts.push_back(ColumnPart(rows, field.field->index));
+				// The row writer turns every type into JSON, as it does for a route.
+				parts.emplace_back();
+				parts.back().sql = Column(rows, field.field->index);
 				break;
 			case GraphqlFieldKind::RELATION_AGGREGATE:
 				parts.push_back(RelationAggregate(field, rows, count));

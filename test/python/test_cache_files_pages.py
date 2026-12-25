@@ -159,7 +159,28 @@ def check_files(folder):
     check((response.status, response.read()) == (206, data[:10]), "If-Range that matches")
     response = get("/files/data.bin", {"Range": "bytes=0-9", "If-Range": '"old"'})
     check((response.status, response.read()) == (200, data), "If-Range of another version")
-    check(get("/files/data.bin", {"Range": "bytes=9000000-"}).status == 416, "range outside the file")
+    response = get("/files/data.bin", {"Range": "bytes=9000000-"})
+    check(response.status == 416, "range outside the file")
+    check(response.getheader("Content-Range") == "bytes */5000000", response.getheaders())
+    response = get("/files/data.bin", {"Range": "items=0-9"})
+    check((response.status, response.read()) == (200, data), "an unknown range unit")
+
+    # Only files have ranges. A route sends its whole answer, also after a write.
+    for text in ("bytes=100-", "bytes=0-1", "items=0-9", "nonsense"):
+        response = get("/bump", {"Range": text, "Content-Length": "0"}, "POST")
+        check(response.status == 200 and response.read().startswith(b'[{"n":'), (text, response.status))
+    check(get("/counter", method="HEAD").getheader("Accept-Ranges") is None, "HEAD offers ranges")
+
+    # An Accept header that cannot be read in full is no reason to refuse the request.
+    for text in (
+        "application/json,",
+        ",application/json",
+        "application/json,,text/csv",
+        "application/json;q=abc",
+        "json",
+    ):
+        response = get("/counter", {"Accept": text})
+        check(response.status == 200 and response.read().startswith(b'[{"n":'), (text, response.status))
     response = get("/files/data.bin", {"If-None-Match": etag})
     check((response.status, response.read()) == (304, b""), "304")
     response = get("/files/data.bin", method="HEAD")

@@ -27,8 +27,6 @@ struct QuackapiJsonShape {
 	enum class Kind : uint8_t {
 		//! By the value's type.
 		VALUE,
-		//! The value's text is JSON already.
-		RAW_JSON,
 		//! A STRUCT, or a LIST of them, written as an object with these names for its first fields.
 		OBJECT
 	};

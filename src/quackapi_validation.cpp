@@ -351,67 +351,6 @@ idx_t ParseIndex(const string &segment) {
 	return index;
 }
 
-string TransformScalarToOpenApi(const string &declared_type) {
-	string type = declared_type;
-	StringUtil::Trim(type);
-	type = StringUtil::Upper(type);
-	if (type == "BOOLEAN" || type == "BOOL") {
-		return "{\"type\":\"boolean\"}";
-	}
-	if (type == "TINYINT" || type == "SMALLINT" || type == "INTEGER" || type == "INT" || type == "UTINYINT" ||
-	    type == "USMALLINT") {
-		return "{\"type\":\"integer\",\"format\":\"int32\"}";
-	}
-	if (type == "BIGINT" || type == "UINTEGER") {
-		return "{\"type\":\"integer\",\"format\":\"int64\"}";
-	}
-	if (type == "HUGEINT" || type == "UBIGINT" || type == "UHUGEINT") {
-		return "{\"type\":\"integer\"}";
-	}
-	if (type == "FLOAT" || type == "REAL") {
-		return "{\"type\":\"number\",\"format\":\"float\"}";
-	}
-	if (type == "DOUBLE" || StringUtil::StartsWith(type, "DECIMAL") || StringUtil::StartsWith(type, "NUMERIC")) {
-		return "{\"type\":\"number\"}";
-	}
-	if (type == "DATE") {
-		return "{\"type\":\"string\",\"format\":\"date\"}";
-	}
-	if (StringUtil::StartsWith(type, "TIMESTAMP")) {
-		return "{\"type\":\"string\",\"format\":\"date-time\"}";
-	}
-	if (type == "UUID") {
-		return "{\"type\":\"string\",\"format\":\"uuid\"}";
-	}
-	if (type == "JSON" || type == "ANY" || type == "VARIANT") {
-		return "{}";
-	}
-	return "{\"type\":\"string\"}";
-}
-
-string TransformNodeToOpenApi(const JsonNode &node) {
-	switch (node.kind) {
-	case JsonNodeKind::STRING:
-		return TransformScalarToOpenApi(node.scalar);
-	case JsonNodeKind::ARRAY:
-		return "{\"type\":\"array\",\"items\":" +
-		       (node.children.empty() ? string("{}") : TransformNodeToOpenApi(node.children[0])) + "}";
-	case JsonNodeKind::OBJECT: {
-		string result = "{\"type\":\"object\",\"properties\":{";
-		for (idx_t i = 0; i < node.members.size(); i++) {
-			if (i > 0) {
-				result += ",";
-			}
-			result += "\"" + QuackapiJsonEscape(node.members[i].first) +
-			          "\":" + TransformNodeToOpenApi(node.members[i].second);
-		}
-		return result + "}}";
-	}
-	default:
-		return "{}";
-	}
-}
-
 bool TransformNodeHasVariant(const JsonNode &node) {
 	if (node.kind == JsonNodeKind::STRING) {
 		auto declared_type = node.scalar;
@@ -784,14 +723,6 @@ string QuackapiValidationBodyPointerLoc(const string &pointer, const string &jso
 		start = end + 1;
 	}
 	return result + "]";
-}
-
-string QuackapiDuckdbTransformToOpenApi(const string &body_type) {
-	JsonNode structure;
-	if (!JsonReader(body_type).ParseDocument(structure)) {
-		return "{}";
-	}
-	return TransformNodeToOpenApi(structure);
 }
 
 bool QuackapiDuckdbTransformHasVariant(const string &body_type) {

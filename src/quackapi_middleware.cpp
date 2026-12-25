@@ -119,7 +119,7 @@ bool IsClaimsParameter(const string &name, string &claim_key) {
 }
 
 bool IsValidHttpStatus(int32_t status) {
-	return status >= 100 && status <= 599;
+	return status >= 200 && status <= 599;
 }
 
 bool IsForbiddenResponseHeader(const string &name) {

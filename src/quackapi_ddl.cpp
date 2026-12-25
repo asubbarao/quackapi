@@ -3,6 +3,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -291,8 +292,9 @@ string RouteClauses::Status() {
 	if (token.empty()) {
 		return "Expected AS <select> after STATUS <n>";
 	}
-	if (!QuackapiParseWholeNumber(token, route.status) || route.status < 100 || route.status > 599) {
-		return "STATUS must be a valid HTTP status code";
+	// A client takes a 1xx for an interim answer and waits for the real one.
+	if (!QuackapiParseWholeNumber(token, route.status) || route.status < 200 || route.status > 599) {
+		return "STATUS must be an HTTP status from 200 to 599";
 	}
 	return string();
 }
@@ -388,8 +390,8 @@ string RouteClauses::Empty() {
 	if (token.empty()) {
 		return "EMPTY STATUS expects a valid HTTP status code";
 	}
-	if (!QuackapiParseWholeNumber(token, route.empty_status) || route.empty_status < 100 || route.empty_status > 599) {
-		return "EMPTY STATUS must be a valid HTTP status code";
+	if (!QuackapiParseWholeNumber(token, route.empty_status) || route.empty_status < 200 || route.empty_status > 599) {
+		return "EMPTY STATUS must be an HTTP status from 200 to 599";
 	}
 	// BODY BLOB, BODY ARROW and BODY TYPE are clauses of the route, not of EMPTY STATUS.
 	auto body = rest;
@@ -1166,6 +1168,10 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 	}
 	string exec_param;
 	QuackapiEnterExampleTenant(con, route.require_auth);
+	// Without the json extension the route can be created, and the extension loaded later.
+	if (!route.body_type.empty() && ExtensionHelper::TryAutoLoadExtension(*con.context, "json")) {
+		QuackapiBodySqlType(con, route.body_type); // throws for a type that does not exist
+	}
 	if (QuackapiScript::Is(route.handler_sql)) {
 		if (route.stream) {
 			throw InvalidInputException("A streamed answer needs a handler of one statement");
@@ -1199,7 +1205,8 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 			try {
 				con.ExtractStatements(route.handler_sql);
 			} catch (std::exception &ex) {
-				throw InvalidInputException("Invalid handler SQL for route \"%s\": %s", route.name, ex.what());
+				throw InvalidInputException("Invalid handler SQL for route \"%s\": %s", route.name,
+				                            ErrorData(ex).RawMessage());
 			}
 			return;
 		}
