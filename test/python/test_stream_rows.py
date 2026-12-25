@@ -34,6 +34,7 @@ CREATE ROUTE seen GET '/seen' AS SELECT count(*) AS n FROM seen;
 CREATE ROUTE elsewhere GET '/elsewhere' STATUS 303 WITH (stream := true) AS SELECT '/lines' AS location;
 CREATE ROUTE own_type GET '/own-type' FORMAT csv WITH (stream := true) AS
   SELECT {'Content-Type': 'text/x', 'Cache-Control': 'max-age=5'} AS response_headers, 1 AS a;
+CREATE ROUTE cookies GET '/cookies' AS SELECT 'a=1' AS set_cookie, 'b=2' AS set_cookie, 1 AS n;
 CREATE ROUTE large GET '/large' WITH (stream := true) AS SELECT repeat('a', 20000000) AS a;
 CREATE ROUTE promised GET '/promised' RETURNS (i BIGINT NOT NULL) WITH (stream := true) AS
   SELECT CASE WHEN $n::INTEGER = 1 THEN NULL ELSE 1::BIGINT END AS i;
@@ -145,6 +146,8 @@ def main():
         response = get("/own-type")
         check(response.headers.get_all("Content-Type") == ["text/x"], response.getheaders())
         check(response.headers.get_all("Cache-Control") == ["max-age=5"], response.getheaders())
+
+        check(get("/cookies").headers.get_all("Set-Cookie") == ["a=1", "b=2"], "a cookie from each column")
 
         # A cache must not hand the CSV of one client to another.
         check("Accept" not in get("/big?n=1").getheader("Vary", "").split(", "), "Vary on a route with one format")

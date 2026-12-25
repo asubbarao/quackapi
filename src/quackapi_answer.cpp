@@ -186,7 +186,7 @@ const char *ResponseModeContentType(ResponseMode mode) {
 }
 
 QuackapiControlColumns::QuackapiControlColumns(const vector<string> &names)
-    : location_col(names.size()), set_cookie_col(names.size()), status_col(names.size()), headers_col(names.size()) {
+    : location_col(names.size()), status_col(names.size()), headers_col(names.size()) {
 	for (idx_t col = 0; col < names.size(); col++) {
 		if (!IsControl(names[col])) {
 			data_columns.push_back(col);
@@ -201,7 +201,7 @@ QuackapiControlColumns::QuackapiControlColumns(const vector<string> &names)
 		} else if (lower == "response_headers") {
 			headers_col = col;
 		} else {
-			set_cookie_col = col;
+			set_cookie_cols.push_back(col);
 		}
 	}
 }
@@ -215,8 +215,8 @@ void QuackapiControlColumns::Read(const DataChunk &chunk, idx_t row) {
 			has_location = true;
 		}
 	}
-	if (set_cookie_col < count) {
-		auto value = chunk.GetValue(set_cookie_col, row);
+	for (auto col : set_cookie_cols) {
+		auto value = chunk.GetValue(col, row);
 		if (!value.IsNull()) {
 			headers.emplace_back("Set-Cookie", OneLine("set_cookie", value));
 		}

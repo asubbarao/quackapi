@@ -51,7 +51,7 @@ SELECT answer('/taken');
 ----
 {"id_1":1,"id":2,"id_2":3,"ID":4}
 
-# The two cookies are one control column each, not data.
+# The two cookies are one control column each, not data. Both are sent.
 statement ok
 CREATE ROUTE cookies GET '/cookies' AS SELECT 'a=1' AS set_cookie, 'b=2' AS set_cookie, 1 AS n;
 

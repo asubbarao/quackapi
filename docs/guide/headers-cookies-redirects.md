@@ -212,7 +212,7 @@ A column can set the status per answer. These columns set the answer and are lef
 | Column | Sets |
 |---|---|
 | `location` | the `Location` header |
-| `set_cookie` | a cookie; one per row when there are several |
+| `set_cookie` | a cookie; one for each row and each column of this name |
 | `response_status` | the status, instead of the route's `STATUS` |
 | `response_headers` | more headers, from a `MAP` or `STRUCT` of names and values |
 
