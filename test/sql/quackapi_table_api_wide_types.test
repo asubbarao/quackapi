@@ -82,3 +82,11 @@ ts	{"anyOf":[{"type":"array","items":{"type":"array","prefixItems":[{"type":"int
 m	{"anyOf":[{"type":"object","additionalProperties":{"type":"integer"}},{"type":"null"}]}
 u	{}
 j	{}
+
+statement ok
+CREATE ROUTE cells GET '/cells.csv' FORMAT csv AS SELECT ['a b', 'c'] AS l, ['a b', 'c']::VARCHAR[2] AS a, (1, 'a b')::TUPLE(INTEGER, VARCHAR) AS t;
+
+query I
+SELECT decode(body) = 'l,a,t' || chr(10) || '"[""a b"",""c""]","[""a b"",""c""]","[1,""a b""]"' || chr(10) FROM quackapi_request('GET', '/cells.csv');
+----
+true

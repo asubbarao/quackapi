@@ -675,8 +675,16 @@ struct QuackapiColumnWriter {
 namespace {
 
 bool IsCsvJsonCell(const LogicalType &type) {
-	return type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::STRUCT ||
-	       type.id() == LogicalTypeId::TUPLE || type.id() == LogicalTypeId::MAP;
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY:
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+	case LogicalTypeId::MAP:
+		return true;
+	default:
+		return false;
+	}
 }
 
 } // namespace

@@ -317,7 +317,7 @@ The [OpenAPI document](openapi.md) describes the same forms, and they are the sa
 | Integers, `DECIMAL`, `DOUBLE` | Number; NaN and infinity are `null` |
 | `JSON` | The value itself, not a string holding it |
 | `STRUCT`, `MAP` | Object; map keys that aren't strings are written as strings |
-| `LIST`, `ARRAY` | Array |
+| `LIST`, `ARRAY`, `TUPLE` | Array |
 | `UNION`, `VARIANT` | The JSON of the value it holds |
 | `TIMESTAMP` | `"2026-02-28T21:59:59.500000"`, with no fraction when it is zero |
 | `TIMESTAMPTZ` | The same in UTC, ending in `Z` |
@@ -325,7 +325,7 @@ The [OpenAPI document](openapi.md) describes the same forms, and they are the sa
 | Everything else | String, as DuckDB prints it |
 
 To send another form, return a string: `strftime(ts, '%d %b %Y')`, or `payload::VARCHAR` for JSON as text. `text`, `html`
-and top-level CSV values keep DuckDB's own text.
+and top-level CSV values keep DuckDB's own text, except that CSV writes lists, arrays, tuples, structs and maps as JSON.
 
 ## 404, 405, trailing slash
 

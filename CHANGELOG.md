@@ -228,6 +228,7 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - GraphQL describes `UHUGEINT` and `BIGNUM` columns as `BigInt`, `TIME_NS` as `Time` and `TIMESTAMPTZ_NS` as `Timestamp`.
   They were `String`.
 - `TUPLE` columns are sent as JSON arrays, `[4,"x"]`, and can be written that way. They were text, `"(4, x)"`.
+- CSV answers write `ARRAY` and `TUPLE` columns as JSON, as they do lists and structs.
 - The table API takes a `BIGNUM` as a JSON number. Only a string worked.
 - OpenAPI describes a table API's `JSON`, `MAP` and `UNION` columns as they are sent, not as strings, and says what the
   values of a `MAP` are.
