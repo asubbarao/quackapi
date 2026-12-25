@@ -5194,7 +5194,9 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 
 	if (!match.matched && !stream_match.matched && websocket_path) {
 		res.set_header("Upgrade", "websocket");
-		SetJson(res, 426, "{\"detail\":\"Upgrade Required: this path is a WebSocket stream\"}");
+		// For a client that did ask, but for another version (RFC 6455, 4.4).
+		res.set_header("Sec-WebSocket-Version", "13");
+		SetJson(res, 426, "{\"detail\":\"Upgrade Required: this path is a WebSocket stream, and takes version 13\"}");
 		finish();
 		return true;
 	}
