@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
-from test_write_conflicts import Shell, free_port, post
+from test_write_conflicts import CONFLICT, Shell, free_port, post
 
 
 def check(binary, extension, load_sqlite, handler_cache):
@@ -45,7 +45,7 @@ def check(binary, extension, load_sqlite, handler_cache):
                 sqlite.execute("BEGIN IMMEDIATE")
                 started = time.monotonic()
                 status, body = post(port, "/increment")
-                assert status == 409 and "database is locked" in body["detail"], (status, body)
+                assert (status, body) == (409, CONFLICT), (status, body)
                 assert 4 < time.monotonic() - started < 15
                 sqlite.execute("ROLLBACK")
                 assert post(port, "/increment")[0] == 200

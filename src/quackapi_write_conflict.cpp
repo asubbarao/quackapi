@@ -38,7 +38,7 @@ constexpr int64_t QUACKAPI_WRITE_CONFLICT_MAX_WAIT_US = 16000;
 constexpr idx_t QUACKAPI_DUPLICATE_KEY_RUNS = 3;
 //! Handlers take turns to run again, because of those that collide only one succeeds, and the others slow it down.
 //! None waits longer than this for its turn, so a slow handler does not hold up the rest.
-constexpr int64_t QUACKAPI_WRITE_CONFLICT_TURN_MS = 250;
+constexpr int64_t QUACKAPI_WRITE_CONFLICT_TURN_MS = 1000;
 
 //! Volatile only because each call gives a new value, or raises. Running them again has no effect outside the
 //! statement.
