@@ -2,6 +2,7 @@
 
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/main/connection.hpp"
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 
 #include <chrono>
@@ -13,7 +14,6 @@ class RE2;
 
 namespace duckdb {
 class ClientContext;
-class Connection;
 class QueryResult;
 class SQLStatement;
 
@@ -54,9 +54,37 @@ public:
 	//! Gives every waiting connection back to its extension's pool.
 	void CloseAll(ClientContext &context);
 
+	//! A SQLite file that is open between requests. DuckDB's SQLite extension opens the file for every DuckDB
+	//! transaction and closes it after, and a handle that was just opened has to read the file's whole schema before
+	//! its first statement: more work than a short statement itself. So `connection` stays in one DuckDB
+	//! transaction, which keeps the extension's handle open, and after each request's statement the handle is sent
+	//! COMMIT; BEGIN. That ends SQLite's own transaction, so a write is in the file before the response and no
+	//! snapshot or lock is held while it waits; the next statement reads the file as it is then. What is left is what
+	//! the extension expects to find when DuckDB's transaction ends.
+	struct File {
+		string database;
+		idx_t catalog = 0;
+		unique_ptr<Connection> connection;
+		Clock::time_point opened;
+		Clock::time_point given;
+	};
+	static constexpr idx_t MAX_FILES = 64;
+	//! The most recently used open file for that database. Those that waited longer than IDLE are closed, and so are
+	//! those of a database that had this name before.
+	bool TakeFile(const string &database, idx_t catalog, File &result);
+	//! Closes it instead when it is older than LIFETIME or there is no room.
+	void GiveFile(File file);
+	//! Closes every file that is waiting, and every one that is given later. A file holds a connection, which keeps the
+	//! database itself alive, so files belong to a server and are closed with it: the server keeps the database alive
+	//! anyway.
+	void CloseFiles();
+
 private:
 	std::mutex mutex;
 	vector<Kept> waiting;
+	vector<File> files;
+	//! After CloseFiles() nothing is kept: a request that was still running then closes its file itself.
+	bool files_closed = false;
 };
 
 //! A handler that is nothing but one Postgres, MySQL or SQLite statement:
@@ -120,7 +148,8 @@ struct QuackapiPostgresCall {
 	//! connection, succeeds on a new one.
 	//! `kept` is where the connection may wait for the next request, or nullptr to reset it after this one.
 	unique_ptr<QueryResult> TryExecute(Connection &con, const identifier_map_t<BoundParameterData> &values,
-	                                   QuackapiKeptConnections *kept = nullptr) const;
+	                                   QuackapiKeptConnections *kept = nullptr,
+	                                   QuackapiKeptConnections *files = nullptr) const;
 };
 
 } // namespace duckdb

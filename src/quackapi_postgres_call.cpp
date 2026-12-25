@@ -1,5 +1,6 @@
 #include "quackapi_postgres_call.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_tenant.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
@@ -672,13 +673,78 @@ void QuackapiKeptConnections::CloseAll(ClientContext &context) {
 	}
 }
 
+void QuackapiKeptConnections::CloseFiles() {
+	// Closed after the lock is released: closing a file rolls a DuckDB transaction back.
+	vector<File> closing;
+	std::lock_guard<std::mutex> guard(mutex);
+	closing.swap(files);
+	files_closed = true;
+}
+
+constexpr idx_t QuackapiKeptConnections::MAX_FILES;
+
+bool QuackapiKeptConnections::TakeFile(const string &database, idx_t catalog, File &result) {
+	const auto now = Clock::now();
+	// Closed after the lock is released: closing a file is work, and rolls a DuckDB transaction back.
+	vector<File> expired;
+	std::lock_guard<std::mutex> guard(mutex);
+	bool found = false;
+	for (idx_t i = files.size(); i-- > 0;) {
+		auto &entry = files[i];
+		const bool same = entry.database == database;
+		if (now - entry.given > IDLE || (same && entry.catalog != catalog)) {
+			expired.push_back(std::move(entry));
+			files.erase(files.begin() + NumericCast<int64_t>(i));
+		} else if (same && !found) {
+			result = std::move(entry);
+			files.erase(files.begin() + NumericCast<int64_t>(i));
+			found = true;
+		}
+	}
+	return found;
+}
+
+void QuackapiKeptConnections::GiveFile(File file) {
+	file.given = Clock::now();
+	if (file.given - file.opened > LIFETIME) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(mutex);
+	if (!files_closed && files.size() < MAX_FILES) {
+		files.push_back(std::move(file));
+	}
+}
+
+static bool KeepsSessions(ClientContext &context) {
+	Value keep_sessions;
+	return !context.TryGetCurrentSetting("quackapi_keep_database_sessions", keep_sessions) || keep_sessions.IsNull() ||
+	       BooleanValue::Get(keep_sessions);
+}
+
 unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
                                                          const identifier_map_t<BoundParameterData> &values,
-                                                         QuackapiKeptConnections *kept) const {
-	auto &context = *con.context;
-	auto &logger = Logger::Get(context);
+                                                         QuackapiKeptConnections *kept,
+                                                         QuackapiKeptConnections *files) const {
+	auto &request_context = *con.context;
+	auto &logger = Logger::Get(request_context);
 	// A transaction opened by middleware covers the handler too, and logs should show the handler's SQL.
 	const bool pooled = extension != "sqlite";
+	// A tenant's request stays on its own connection, which is the one that is held to the tenant's database.
+	QuackapiKeptConnections::File file;
+	if (!pooled && files && leaves_session_alone && KeepsSessions(request_context) && con.IsAutoCommit() &&
+	    !con.HasActiveTransaction() && QuackapiGetTenant(request_context).empty()) {
+		// The transaction of a waiting file still sees the database that had this name when it began, so the one
+		// that has it now is looked up outside of any transaction.
+		auto current = DatabaseManager::Get(request_context).GetDatabase(Identifier(database));
+		if (current && !files->TakeFile(database, current->GetCatalog().GetOid(), file)) {
+			file.database = database;
+			file.catalog = current->GetCatalog().GetOid();
+			file.connection = make_uniq<Connection>(*request_context.db);
+			file.connection->BeginTransaction();
+			file.opened = QuackapiKeptConnections::Clock::now();
+		}
+	}
+	auto &context = file.connection ? *file.connection->context : request_context;
 	if (pooled && kept && kept->Any() && !OnlyKeepsConnections(context, extension) && con.IsAutoCommit() &&
 	    !con.HasActiveTransaction()) {
 		// The pool has a hard limit now, and the connections that wait here count against it.
@@ -709,6 +775,12 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			    (pooled && !use_transaction && attached->IsReadOnly())) {
 				return;
 			}
+			if (file.connection) {
+				// Attached again since the lookup above: this request is planned, and the next one opens that file.
+				if (attached->GetCatalog().GetOid() != file.catalog) {
+					return;
+				}
+			}
 			named_argument_map_t named;
 			if (has_params) {
 				vector<Value> row;
@@ -731,11 +803,7 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 
 			unique_ptr<BorrowedConnection> connection;
 			if (pooled) {
-				Value keep_sessions;
-				const bool may_keep =
-				    leaves_session_alone &&
-				    (!context.TryGetCurrentSetting("quackapi_keep_database_sessions", keep_sessions) ||
-				     keep_sessions.IsNull() || BooleanValue::Get(keep_sessions));
+				const bool may_keep = leaves_session_alone && KeepsSessions(context);
 				connection = make_uniq<BorrowedConnection>(context, extension, database,
 				                                           attached->GetCatalog().GetOid(), may_keep ? kept : nullptr);
 				named["connection"] = connection->Id();
@@ -765,6 +833,12 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			if (connection) {
 				connection->Keep();
 			}
+			if (file.connection) {
+				PostgresFunctionCall release(context, postgres_query, database, "COMMIT; BEGIN",
+				                             named_argument_map_t());
+				release.Start();
+				release.Scan();
+			}
 			result = make_uniq<QueryResult>(StatementType::SELECT_STATEMENT, StatementProperties(), std::move(names),
 			                                std::move(rows), context.GetClientProperties());
 		});
@@ -773,6 +847,10 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			return nullptr;
 		}
 		return make_uniq<QueryResult>(ErrorData(ex));
+	}
+	// Only after an answer: after anything else the file is closed, which rolls back what was left open.
+	if (result && file.connection) {
+		files->GiveFile(std::move(file));
 	}
 	return result;
 }
