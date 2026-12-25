@@ -9,6 +9,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 ### Added
 
 - `CREATE QUEUE … WITH (keep = '168h')` deletes `done` and `dead` jobs after that time.
+- A running server keeps a SQLite file open between the requests of a route that is one `sqlite_query` call, so the
+  file's schema is not read again for every request. See [SQLite, MySQL and Parquet](docs/guide/sqlite-mysql-parquet.md).
 - A route that is one `postgres_query`, `mysql_query` or `sqlite_query` call skips DuckDB's planner also when its select
   list takes columns by pattern, as in `SELECT COLUMNS('^n')::BIGINT, COLUMNS('^t') FROM sqlite_query(...)`.
 - [GraphQL](docs/guide/graphql.md) reads related rows, filters, sorts, pages, counts and groups, and writes to tables that
@@ -183,6 +185,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   - Clients that upload slowly used up the threads that answer everyone else.
   - Cancelling a request that was still connecting to a dead address held up all other requests until it gave up.
   - Requests that waited for a `CACHE` answer which could not be kept ran one after the other.
+  - A WebSocket client that read slowly got long messages cut off, and nonsense after them.
   - Clients that lost their network kept their stream or WebSocket open for good.
   - `quackapi_cancel_request` and a stopping server did not interrupt the running query of a stream.
   - `quackapi_telemetry_flush` did not return while requests kept coming.

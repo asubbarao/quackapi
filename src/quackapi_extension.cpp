@@ -1288,8 +1288,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("quackapi_max_pending_requests", "Maximum open HTTP connections beyond one per worker",
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS));
 	config.AddExtensionOption("quackapi_keep_database_sessions",
-	                          "Let a handler that is one postgres_query or mysql_query call use the connection of "
-	                          "an earlier request as it is, without a reset in between",
+	                          "Let a handler that is one postgres_query, mysql_query or sqlite_query call use the "
+	                          "connection or the open file of an earlier request as it is, without a reset in between",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("quackapi_max_streams", "Maximum open SSE streams, WebSockets and streamed answers",
 	                          LogicalType::BIGINT, Value::BIGINT(1000));
