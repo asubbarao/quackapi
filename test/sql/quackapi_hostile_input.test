@@ -224,11 +224,11 @@ query II
 SELECT status, decode(body)
 FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":"[1, 2, 3]"}', headers := MAP {'Content-Type': 'application/json'});
 ----
-422	{"detail":[{"loc":["body","xy"],"msg":"Input should be a valid INTEGER[2]","type":"type_error"}]}
+422	{"detail":[{"loc":["body","xy"],"msg":"Input should be a valid list","type":"list_type"}]}
 
 query I
 SELECT status
-FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":"[1, 2]"}', headers := MAP {'Content-Type': 'application/json'});
+FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":[1, 2]}', headers := MAP {'Content-Type': 'application/json'});
 ----
 201
 
