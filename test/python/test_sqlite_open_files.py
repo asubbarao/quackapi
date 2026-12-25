@@ -9,6 +9,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -34,6 +35,8 @@ def check(binary, extension, load_sqlite, keep):
             sqlite.execute("PRAGMA journal_mode = WAL")
             sqlite.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)")
             sqlite.execute("INSERT INTO items VALUES (1, 10), (2, 0)")
+            sqlite.execute("CREATE TABLE numbers (n INTEGER)")
+            sqlite.executemany("INSERT INTO numbers VALUES (?)", [(n,) for n in range(400)])
             shell = Shell(
                 binary,
                 f"LOAD '{extension}'; {load_sqlite} ATTACH '{file}' AS shop (TYPE sqlite);"
@@ -44,6 +47,8 @@ def check(binary, extension, load_sqlite, keep):
                 "'UPDATE items SET n = n + 1 WHERE id = ?1 RETURNING n', params := row($id::BIGINT));"
                 "CREATE ROUTE again POST '/items/:id' AS SELECT * FROM sqlite_query('shop', "
                 "'INSERT INTO items VALUES (?1, 0) RETURNING id', params := row($id::BIGINT));"
+                "CREATE ROUTE slow GET '/slow' TIMEOUT 1 AS SELECT * FROM sqlite_query('shop', "
+                "'SELECT a.n FROM numbers a, numbers b, numbers c');"
                 f"FROM quackapi_serve({port}, access_log := false, http_client := 'httplib');"
                 f"FROM quackapi_wait({port}, 10000);",
             )
@@ -82,11 +87,39 @@ def check(binary, extension, load_sqlite, keep):
                     assert send(port, "GET", "/items/1", b"") == (200, [{"id": 1, "n": 11}])
                 assert sqlite.execute("SELECT count(*) FROM items").fetchone() == (2,)
 
+                # A deadline ends a statement on a kept file as it does any other.
+                for _ in range(3):
+                    started = time.monotonic()
+                    assert send(port, "GET", "/slow", b"")[0] == 504
+                    assert time.monotonic() - started < 3
+
+                # A new file that takes the place of the old one is read at once, as after a nightly export.
+                assert send(port, "GET", "/items/1", b"") == (200, [{"id": 1, "n": 11}])
+                replacement = Path(directory) / "replacement.sqlite"
+                with closing(sqlite3.connect(replacement, isolation_level=None)) as new:
+                    new.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)")
+                    new.execute("INSERT INTO items VALUES (1, 77)")
+                for suffix in ("-wal", "-shm"):
+                    Path(f"{file}{suffix}").unlink(missing_ok=True)
+                os.replace(replacement, file)
+                for _ in range(3):
+                    assert send(port, "GET", "/items/1", b"") == (200, [{"id": 1, "n": 77}])
+
                 # Another file attached under the name is the one that answers.
                 shell.run(f"DETACH shop; ATTACH '{other_file}' AS shop (TYPE sqlite);")
                 for _ in range(3):
                     assert send(port, "GET", "/items/1", b"") == (200, [{"id": 1, "n": -1}])
                 assert open_handles(shell, file) == 0
+
+                # Nobody has to ask for a detached file for it to be closed.
+                shell.run("DETACH shop;")
+                for _ in range(100):
+                    if open_handles(shell, other_file) == 0:
+                        break
+                    time.sleep(0.1)
+                assert open_handles(shell, other_file) == 0
+                shell.run(f"ATTACH '{other_file}' AS shop (TYPE sqlite);")
+                assert send(port, "GET", "/items/1", b"") == (200, [{"id": 1, "n": -1}])
 
                 # A stopped server holds no file open, and the database can go.
                 shell.run(f"FROM quackapi_stop({port});")

@@ -8172,7 +8172,7 @@ void QuackapiHttpServer::StopAccepting() {
 		server->stop();
 	}
 	// At once as well: the caller of quackapi_stop() may detach the database or remove the file next.
-	open_files.CloseFiles();
+	open_files.Close();
 	// At once, not when Close() joins them: the process may exit right after quackapi_stop().
 	if (job_runner) {
 		job_runner->RequestStop();

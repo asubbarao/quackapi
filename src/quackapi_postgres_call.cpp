@@ -36,6 +36,8 @@
 #include "quackapi_validation.hpp"
 #include "re2/re2.h"
 
+#include <sys/stat.h>
+
 namespace duckdb {
 
 static bool IsPlainFunction(const FunctionExpression &function, const char *name) {
@@ -469,7 +471,8 @@ public:
 		return sources.empty() ? names : selected_names;
 	}
 
-	unique_ptr<ColumnDataCollection> Scan() {
+	//! `request` is the context that a deadline or a client that went away interrupts. The call may run in another.
+	unique_ptr<ColumnDataCollection> Scan(const ClientContext &request) {
 		auto &result_types = sources.empty() ? types : selected_types;
 		auto rows = make_uniq<ColumnDataCollection>(Allocator::Get(context), result_types);
 		DataChunk chunk;
@@ -479,7 +482,7 @@ public:
 			selected.Initialize(Allocator::Get(context), selected_types);
 		}
 		while (true) {
-			if (context.IsInterrupted()) {
+			if (request.IsInterrupted()) {
 				throw InterruptException();
 			}
 			chunk.Reset();
@@ -673,45 +676,108 @@ void QuackapiKeptConnections::CloseAll(ClientContext &context) {
 	}
 }
 
-void QuackapiKeptConnections::CloseFiles() {
-	// Closed after the lock is released: closing a file rolls a DuckDB transaction back.
-	vector<File> closing;
-	std::lock_guard<std::mutex> guard(mutex);
-	closing.swap(files);
-	files_closed = true;
+constexpr idx_t QuackapiOpenFiles::MAX_FILES;
+constexpr std::chrono::seconds QuackapiOpenFiles::IDLE;
+constexpr std::chrono::seconds QuackapiOpenFiles::LIFETIME;
+
+static bool IdentifyFile(const string &path, QuackapiOpenFiles::Identity &identity) {
+	struct stat entry {};
+	if (stat(path.c_str(), &entry) != 0) {
+		return false;
+	}
+	identity = {static_cast<uint64_t>(entry.st_dev), static_cast<uint64_t>(entry.st_ino)};
+	return true;
 }
 
-constexpr idx_t QuackapiKeptConnections::MAX_FILES;
+QuackapiOpenFiles::~QuackapiOpenFiles() {
+	Close();
+}
 
-bool QuackapiKeptConnections::TakeFile(const string &database, idx_t catalog, File &result) {
-	const auto now = Clock::now();
-	// Closed after the lock is released: closing a file is work, and rolls a DuckDB transaction back.
-	vector<File> expired;
-	std::lock_guard<std::mutex> guard(mutex);
-	bool found = false;
-	for (idx_t i = files.size(); i-- > 0;) {
-		auto &entry = files[i];
-		const bool same = entry.database == database;
-		if (now - entry.given > IDLE || (same && entry.catalog != catalog)) {
-			expired.push_back(std::move(entry));
-			files.erase(files.begin() + NumericCast<int64_t>(i));
-		} else if (same && !found) {
-			result = std::move(entry);
-			files.erase(files.begin() + NumericCast<int64_t>(i));
-			found = true;
+QuackapiOpenFiles::File QuackapiOpenFiles::Take(DatabaseInstance &db, AttachedDatabase &attached,
+                                                const string &database) {
+	File result;
+	result.database = database;
+	result.catalog = attached.GetCatalog().GetOid();
+	if (!IdentifyFile(attached.GetCatalog().GetDBPath(), result.identity)) {
+		return result;
+	}
+	{
+		// Closed after the lock is released: closing a file rolls a DuckDB transaction back.
+		vector<File> outdated;
+		std::lock_guard<std::mutex> guard(mutex);
+		// The most recently used one first.
+		for (idx_t i = waiting.size(); i-- > 0;) {
+			auto &entry = waiting[i];
+			if (entry.database != database) {
+				continue;
+			}
+			const bool same = entry.catalog == result.catalog && entry.identity == result.identity;
+			if (same && result.connection) {
+				continue;
+			}
+			if (same) {
+				result = std::move(entry);
+			} else {
+				outdated.push_back(std::move(entry));
+			}
+			waiting.erase(waiting.begin() + NumericCast<int64_t>(i));
 		}
 	}
-	return found;
+	if (!result.connection) {
+		result.connection = make_uniq<Connection>(db);
+		result.connection->BeginTransaction();
+		result.opened = Clock::now();
+	}
+	return result;
 }
 
-void QuackapiKeptConnections::GiveFile(File file) {
+void QuackapiOpenFiles::Give(File file) {
 	file.given = Clock::now();
 	if (file.given - file.opened > LIFETIME) {
 		return;
 	}
 	std::lock_guard<std::mutex> guard(mutex);
-	if (!files_closed && files.size() < MAX_FILES) {
-		files.push_back(std::move(file));
+	if (closed || waiting.size() >= MAX_FILES) {
+		return;
+	}
+	if (!closer.joinable()) {
+		closer = std::thread([this]() { CloseIdle(); });
+	}
+	waiting.push_back(std::move(file));
+}
+
+void QuackapiOpenFiles::CloseIdle() {
+	std::unique_lock<std::mutex> guard(mutex);
+	while (!closed) {
+		wake.wait_for(guard, std::chrono::seconds(1));
+		vector<File> idle;
+		const auto now = Clock::now();
+		for (idx_t i = waiting.size(); i-- > 0;) {
+			if (now - waiting[i].given > IDLE) {
+				idle.push_back(std::move(waiting[i]));
+				waiting.erase(waiting.begin() + NumericCast<int64_t>(i));
+			}
+		}
+		if (!idle.empty()) {
+			guard.unlock();
+			idle.clear();
+			guard.lock();
+		}
+	}
+}
+
+void QuackapiOpenFiles::Close() {
+	vector<File> closing;
+	std::thread finished;
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		closed = true;
+		closing.swap(waiting);
+		finished.swap(closer);
+	}
+	wake.notify_all();
+	if (finished.joinable()) {
+		finished.join();
 	}
 }
 
@@ -724,24 +790,20 @@ static bool KeepsSessions(ClientContext &context) {
 unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
                                                          const identifier_map_t<BoundParameterData> &values,
                                                          QuackapiKeptConnections *kept,
-                                                         QuackapiKeptConnections *files) const {
+                                                         QuackapiOpenFiles *files) const {
 	auto &request_context = *con.context;
 	auto &logger = Logger::Get(request_context);
 	// A transaction opened by middleware covers the handler too, and logs should show the handler's SQL.
 	const bool pooled = extension != "sqlite";
 	// A tenant's request stays on its own connection, which is the one that is held to the tenant's database.
-	QuackapiKeptConnections::File file;
+	QuackapiOpenFiles::File file;
 	if (!pooled && files && leaves_session_alone && KeepsSessions(request_context) && con.IsAutoCommit() &&
 	    !con.HasActiveTransaction() && QuackapiGetTenant(request_context).empty()) {
 		// The transaction of a waiting file still sees the database that had this name when it began, so the one
 		// that has it now is looked up outside of any transaction.
 		auto current = DatabaseManager::Get(request_context).GetDatabase(Identifier(database));
-		if (current && !files->TakeFile(database, current->GetCatalog().GetOid(), file)) {
-			file.database = database;
-			file.catalog = current->GetCatalog().GetOid();
-			file.connection = make_uniq<Connection>(*request_context.db);
-			file.connection->BeginTransaction();
-			file.opened = QuackapiKeptConnections::Clock::now();
+		if (current && current->GetCatalog().GetCatalogType() == extension) {
+			file = files->Take(*request_context.db, *current, database);
 		}
 	}
 	auto &context = file.connection ? *file.connection->context : request_context;
@@ -775,11 +837,9 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			    (pooled && !use_transaction && attached->IsReadOnly())) {
 				return;
 			}
-			if (file.connection) {
+			if (file.connection && attached->GetCatalog().GetOid() != file.catalog) {
 				// Attached again since the lookup above: this request is planned, and the next one opens that file.
-				if (attached->GetCatalog().GetOid() != file.catalog) {
-					return;
-				}
+				return;
 			}
 			named_argument_map_t named;
 			if (has_params) {
@@ -825,7 +885,7 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 				names = call.Names();
 				started = true;
 				call.Start();
-				rows = call.Scan();
+				rows = call.Scan(request_context);
 			}
 			if (use_transaction) {
 				connection->Execute(postgres_execute, "COMMIT");
@@ -837,7 +897,7 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 				PostgresFunctionCall release(context, postgres_query, database, "COMMIT; BEGIN",
 				                             named_argument_map_t());
 				release.Start();
-				release.Scan();
+				release.Scan(request_context);
 			}
 			result = make_uniq<QueryResult>(StatementType::SELECT_STATEMENT, StatementProperties(), std::move(names),
 			                                std::move(rows), context.GetClientProperties());
@@ -850,7 +910,7 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 	}
 	// Only after an answer: after anything else the file is closed, which rolls back what was left open.
 	if (result && file.connection) {
-		files->GiveFile(std::move(file));
+		files->Give(std::move(file));
 	}
 	return result;
 }

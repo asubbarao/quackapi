@@ -38,8 +38,8 @@ A running server keeps the file open between the requests of such a route. DuckD
 opens the file for every request, and a file that was just opened has its whole schema read again before the first
 statement, which takes longer than a short statement does. Nothing is held while a file waits: each statement is
 its own SQLite transaction, a write is in the file before its response, and the next request reads what any other
-program wrote in between. A file that waited more than five seconds is closed and opened again by the next request. Files are
-also closed when the server stops, and after a statement that is not a single `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `VALUES` or `WITH`.
+program wrote in between. A file that waited about five seconds is closed, also when its database was
+detached. A new file that is moved to the same path is the one that the next request reads. Files are also closed when the server stops, and after a statement that is not a single `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `VALUES` or `WITH`.
 `SET GLOBAL quackapi_keep_database_sessions = false` opens the file for every request again.
 
 Attach the file once with `JOURNAL_MODE 'WAL'` so that readers and a writer do not block each other.
