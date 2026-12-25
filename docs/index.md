@@ -3,6 +3,9 @@
 New here? Start with the [quickstart](../README.md#quickstart), then the
 [orders example](../examples/orders/README.md), then the first guide below.
 
+Larger examples: an [online shop API](../examples/shop/README.md), a [team chat](../examples/chat/README.md) with web
+pages and live updates, and a [FastAPI app next to its port](../examples/from-fastapi/README.md).
+
 ## Guides
 
 **Build an API**

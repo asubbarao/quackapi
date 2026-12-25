@@ -1,0 +1,6 @@
+{% extends "base.html" %}{% block title %}Search{% endblock title %}
+{% block body %}<main><h1>Search</h1>
+<form><label>Words <input name="q" value="{{ q }}" maxlength="200"></label><button>Search</button></form>
+<ol id="hits">{% for h in hits %}<li><a href="/c/{{ h.channel_id }}">{{ h.channel }}</a> <b>{{ h.author }}</b> <span class="body">{{ h.html | safe }}</span></li>{% endfor %}</ol>
+{% if q and hits | length == 0 %}<p>Nothing found for “{{ q }}”.</p>{% endif %}
+<p><a href="/">Back to the channels</a></p></main>{% endblock body %}

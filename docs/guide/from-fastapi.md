@@ -66,4 +66,6 @@ of the app to a path below `/api` reaches the client as one below `/v1`.
 2. Move the routes that read and list data first. In SQL those are a few lines each.
 3. [List the routes and models](../from-fastapi.md) of the old app with `quack_from_routes` and `quack_from_models`,
    and use [the table of equivalents](../fastapi-parity.md#where-to-find-what) for the rest.
+   [A whole app and its port](../../examples/from-fastapi/README.md) shows what becomes of `Depends`, Pydantic models,
+   exception handlers and the data, and what stays different.
 4. Drop the mount when nothing reaches it: `FROM quackapi_requests()` shows what still does.

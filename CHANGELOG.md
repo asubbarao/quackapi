@@ -77,6 +77,8 @@ A second audit found these, also each with a test:
 
 ### Added
 
+- Three larger examples, tested on every change: [an online shop](examples/shop/README.md),
+  [a team chat](examples/chat/README.md) and [a FastAPI app next to its port](examples/from-fastapi/README.md).
 - `CREATE MIDDLEWARE … AFTER ALL` also runs for requests that were refused before the handler, such as 401, 403, 404
   and 429, so it can keep an audit log.
 - Middleware: `$path_json`, what the path captured. The names in `$headers_json` are in lower case now.

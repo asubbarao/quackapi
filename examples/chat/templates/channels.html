@@ -1,0 +1,11 @@
+{% extends "base.html" %}{% block title %}Channels{% endblock title %}
+{% block body %}{% include "nav.html" %}<main><h1>Channels</h1>
+<ul>{% for c in channels %}<li><a href="/c/{{ c.id }}">{{ c.name }}</a> {{ c.topic }}{% if not c.joined %}
+  <form method="post" action="/c/{{ c.id }}/join"><button>Join {{ c.name }}</button></form>{% endif %}</li>{% endfor %}</ul>
+<h2>New channel</h2>
+<form method="post" action="/channels">
+  <label>Name <input name="name" required pattern="[a-z0-9\-]{2,40}"></label>
+  <label>Topic <input name="topic" maxlength="200"></label>
+  <label><input type="checkbox" name="private" value="true"> Private</label>
+  <button>Create channel</button>
+</form></main>{% endblock body %}
