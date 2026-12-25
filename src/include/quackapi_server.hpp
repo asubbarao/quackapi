@@ -377,6 +377,10 @@ public:
 	void Drain();
 	//! Same handler path as the TCP server — for quackapi_request() tests.
 	void Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! /health and /healthz, unless a route of the user's has taken the path.
+	bool AnswersHealth(const quackapi_httplib::Request &req) const;
+	//! trusted_hosts and https_redirect. True when `res` holds the answer.
+	bool RefuseAtEdge(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) const;
 
 	const string &Host() const {
 		return host;

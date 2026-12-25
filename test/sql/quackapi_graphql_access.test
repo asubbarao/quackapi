@@ -314,6 +314,43 @@ SELECT status, body[:200] FROM (SELECT status, decode(body) AS body FROM quackap
 ----
 400	{"errors":[{"message":"The GraphQL document is longer than 64 KiB.","extensions":{"code":"QUERY_TOO_COMPLEX"}}]}
 
+# Every operation of a document is checked, so many operations over one large fragment add up.
+statement ok
+SET VARIABLE long = (SELECT 'fragment f on Query { ' || repeat('__typename ', 2000) || '} ' ||
+  string_agg('query q' || i || ' { ...f }', ' ') FROM range(200) t(i));
+
+query II
+SELECT status, contains(decode(body), 'The document takes too long to check') FROM (SELECT status, body FROM quackapi_request('POST', '/graphql',
+  json_object('query', getvariable('long'), 'operationName', 'q1')::VARCHAR));
+----
+200	true
+
+statement ok
+SET VARIABLE long = (SELECT 'fragment f on Query { ' || string_agg('a' || i || ': __typename @skip(if: $s)', ' ') || '} ' FROM range(1000) t(i));
+
+query II
+SELECT status, contains(decode(body), 'The document takes too long to check') FROM (SELECT status, body FROM quackapi_request('POST', '/graphql',
+  json_object('query', getvariable('long') || array_to_string(['query q' || i || '($s: Boolean!) { ...f }' FOR i IN range(500)], ' '),
+              'operationName', 'q1', 'variables', {'s': false})::VARCHAR));
+----
+200	true
+
+# Each use of a variable is a copy of its value.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', json_object('query',
+  'query q($s: String) {' || array_to_string(['a' || i || ': open_notes(where: {body: {eq: $s}}) { id }' FOR i IN range(90)], ' ') || '}',
+  'variables', {'s': repeat('x', 1000000)})::VARCHAR);
+----
+200	{"errors":[{"message":"The arguments of this query are too large, counting a variable each time it is used.","locations":[{"line":1,"column":3311}],"extensions":{"code":"QUERY_TOO_COMPLEX"}}]}
+
+# Introspection fields share the size limit of the answer.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/graphql', json_object('query',
+  '{ a: __type(name: "open_notes") { ...f } b: __type(name: "open_notes") { ...f } c: __type(name: "open_notes") { ...f } } ' ||
+  'fragment f on __Type { name fields { name description } }')::VARCHAR, max_response_bytes := 300);
+----
+200	{"errors":[{"message":"The answer is larger than this server allows.","locations":[{"line":1,"column":150}],"extensions":{"code":"QUERY_TOO_COMPLEX"}}],"data":null}
+
 # GraphQL over HTTP. A client that asks for the newer media type can tell a refused query from its status.
 query II
 SELECT status, headers['Content-Type'] FROM quackapi_request('POST', '/graphql', '{"query": "{ nope }"}');

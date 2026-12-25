@@ -1347,7 +1347,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// REST route auth verifier (independent of core quack RPC callbacks).
 	RegisterQuackapiVerifyAuthFunction(loader);
 	RegisterQuackapiLogin(loader);
-	RegisterQuackapiTenant(loader.GetDatabaseInstance());
+	RegisterQuackapiTenant(loader);
 	RegisterQuackapiPolicyGuard(loader.GetDatabaseInstance());
 
 	// CREATE STREAM + quackapi_streams() (SSE and WebSocket push).

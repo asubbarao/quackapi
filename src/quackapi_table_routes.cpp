@@ -264,6 +264,9 @@ Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const 
 	size_t index, count;
 	yyjson_val *member_name, *member;
 	yyjson_obj_foreach(root, index, count, member_name, member) {
+		if (issues.size() >= QUACKAPI_MAX_BODY_ISSUES) {
+			return assignments;
+		}
 		string name(yyjson_get_str(member_name), yyjson_get_len(member_name));
 		auto column = shape.Find(name);
 		if (!column) {
@@ -389,7 +392,8 @@ string Returning(ClientContext &context, const QuackapiTableShape &shape, const 
 }
 
 //! The row a write may touch: the one with this key, if the caller can see it. Overwriting a column that a mask hides
-//! from the caller fails, so a masked value that was read is never written back over the real one.
+//! from the caller fails, so a masked value that was read is never written back over the real one. A key that a mask
+//! hides finds no row, as when reading: trying keys would show which ones exist.
 string WriteCondition(const QuackapiTableApi &api, const QuackapiTablePolicy &policy, const Assignments &assignments) {
 	auto condition = KeyCondition(api);
 	if (!policy.row_filter.empty()) {
@@ -397,10 +401,15 @@ string WriteCondition(const QuackapiTableApi &api, const QuackapiTablePolicy &po
 	}
 	string unmasked;
 	for (auto &mask : policy.masks) {
+		// Compared as text, because a mask may answer '***' for a column that is not text.
+		auto is_visible =
+		    "(" + mask.second + ")::VARCHAR IS NOT DISTINCT FROM " + QuackapiQuoteIdentifier(mask.first) + "::VARCHAR";
+		if (StringUtil::CIEquals(mask.first, api.key)) {
+			condition += " AND " + is_visible;
+		}
 		for (auto &assignment : assignments) {
 			if (StringUtil::CIEquals(mask.first, assignment.first->name)) {
-				unmasked += (unmasked.empty() ? "(" : " AND (") + mask.second + ") IS NOT DISTINCT FROM " +
-				            QuackapiQuoteIdentifier(mask.first);
+				unmasked += (unmasked.empty() ? "" : " AND ") + is_visible;
 			}
 		}
 	}

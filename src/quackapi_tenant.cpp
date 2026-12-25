@@ -1,6 +1,8 @@
 #include "quackapi_tenant.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -13,7 +15,10 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "quackapi_clause.hpp"
@@ -52,6 +57,51 @@ void CheckTenant(PlannerExtensionInput &input, BoundStatement &) {
 	for (auto &entry : properties.modified_databases) {
 		check(entry.first);
 	}
+}
+
+//! What quackapi stores for everybody (the answers of jobs and of repeated requests, saved definitions), and
+//! DuckDB's lists of every database.
+bool HoldsOtherTenants(CatalogEntry &entry) {
+	return entry.internal || StringUtil::StartsWith(StringUtil::Lower(entry.name.GetIdentifierName()), "quackapi_") ||
+	       entry.ParentSchema().name == "_quackapi";
+}
+
+struct QueryTableInfo : public TableFunctionInfo {
+	explicit QueryTableInfo(table_function_bind_replace_t bind_p) : bind(bind_p) {
+	}
+	const table_function_bind_replace_t bind;
+};
+
+//! query_table() takes its names from the request. DuckDB opens one that is no table as a file, and a file can be
+//! another tenant's database.
+unique_ptr<TableRef> BindQueryTable(ClientContext &context, TableFunctionBindInput &input) {
+	auto result = input.info->Cast<QueryTableInfo>().bind(context, input);
+	if (QuackapiGetTenant(context).empty()) {
+		return result;
+	}
+	auto &binder = *input.binder;
+	ParsedExpressionIterator::EnumerateTableRefChildren(
+	    *result, [](unique_ptr<ParsedExpression> &) {},
+	    [&](TableRef &ref) {
+		    if (ref.type != TableReferenceType::BASE_TABLE) {
+			    return;
+		    }
+		    auto &table = ref.Cast<BaseTableRef>();
+		    auto &name = table.GetQualifiedName();
+		    if (binder.GetCTEBinding(BindingAlias(name.Schema(), table.Table()))) {
+			    return;
+		    }
+		    auto entry = binder.EntryRetriever().GetEntry(
+		        EntryLookupInfo(CatalogType::TABLE_ENTRY, binder.BindTableName(name)), OnEntryNotFound::RETURN_NULL);
+		    if (!entry) {
+			    throw CatalogException("Table with name %s does not exist", table.Table().GetIdentifierName());
+		    }
+		    if (HoldsOtherTenants(*entry)) {
+			    throw PermissionException("This request may not read %s, which is not one tenant's",
+			                              table.Table().GetIdentifierName());
+		    }
+	    });
+	return result;
 }
 
 } // namespace
@@ -120,10 +170,14 @@ string QuackapiSharedPrefix(Connection &connection) {
 	return QuackapiQuoteIdentifier(shared.GetIdentifierName()) + "." + DEFAULT_SCHEMA + ".";
 }
 
-void RegisterQuackapiTenant(DatabaseInstance &db) {
+void RegisterQuackapiTenant(ExtensionLoader &loader) {
 	PlannerExtension extension;
 	extension.post_bind_function = CheckTenant;
-	PlannerExtension::Register(DBConfig::GetConfig(db), std::move(extension));
+	PlannerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), std::move(extension));
+	loader.GetTableFunction("query_table").functions.ApplyToFunctions([](TableFunction &function) {
+		function.function_info = make_shared_ptr<QueryTableInfo>(function.bind_replace);
+		function.bind_replace = BindQueryTable;
+	});
 }
 
 } // namespace duckdb

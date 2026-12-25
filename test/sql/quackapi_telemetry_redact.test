@@ -57,6 +57,28 @@ WHERE query IS NOT NULL;
 ----
 token=[REDACTED]&q=x
 
+# Every name that a recording leaves out, and the header that an API key arrives in, whatever it is called.
+statement ok
+CREATE AUTH partner AS API_KEY (HEADER 'X-Partner');
+
+query I
+SELECT status
+FROM quackapi_request(
+  'GET',
+  '/redaction?pwd=abc&session=def&jwt=ghi&page=2',
+  headers := MAP {'X-Partner': 'partner-key'},
+  access_log := 'redaction_log',
+  log_headers := 'x-partner',
+  log_query := true
+);
+----
+200
+
+query II
+SELECT query, headers['x-partner'] FROM redaction_log WHERE query LIKE '%page%';
+----
+pwd=[REDACTED]&session=[REDACTED]&jwt=[REDACTED]&page=2	[REDACTED]
+
 query I
 SELECT status
 FROM quackapi_request(

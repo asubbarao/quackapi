@@ -130,3 +130,39 @@ query I
 SELECT decode(body).json_extract_string('$.errors[0].message') FROM quackapi_request('POST', '/graphql', encode('{"query":"mutation { add_order(id: 5, item: \"milk\") { item } }"}'), headers := MAP {'Content-Type': 'application/json'});
 ----
 Not authenticated
+
+# Policies on the tables of two tenants both hold for each tenant, whichever was bound first.
+statement ok
+CREATE ROUTE all_orders GET '/all-orders' REQUIRE staff AS SELECT id, item FROM orders ORDER BY id;
+
+statement ok
+CREATE ROW ACCESS POLICY any_id AS (id INTEGER) RETURNS BOOLEAN USING (id > 0);
+
+statement ok
+CREATE ROW ACCESS POLICY milk_only AS (item VARCHAR) RETURNS BOOLEAN USING (item = 'milk');
+
+statement ok
+CREATE MASKING POLICY hide_item ON VARCHAR USING ('***');
+
+statement ok
+ALTER TABLE tenant_acme.orders ADD ROW ACCESS POLICY any_id ON (id);
+
+statement ok
+ALTER TABLE tenant_globex.orders ADD ROW ACCESS POLICY milk_only ON (item);
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/all-orders', headers := getvariable('globex'));
+----
+200	[{"id":2,"item":"milk"},{"id":5,"item":"milk"}]
+
+foreach tenant acme globex
+
+statement ok
+ALTER TABLE tenant_{tenant}.orders MODIFY COLUMN item SET MASKING POLICY hide_item;
+
+endloop
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/all-orders', headers := getvariable('globex'));
+----
+200	[{"id":2,"item":"***"},{"id":5,"item":"***"}]

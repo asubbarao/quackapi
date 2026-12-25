@@ -87,7 +87,12 @@ string QuackapiCallerId(DatabaseInstance &db, const string &scheme, const Quacka
 	};
 	const auto subject = claim("sub");
 	if (!subject.empty()) {
-		return QuackapiHashParts({scheme, "subject", claim("iss"), subject, auth_result.tenant_database});
+		vector<string> caller {scheme, "subject", claim("iss"), subject, auth_result.tenant_database};
+		// Set by CREATE LOGIN: two providers can give two people the same sub.
+		if (!claim("login").empty()) {
+			caller.push_back(claim("login"));
+		}
+		return QuackapiHashParts(caller);
 	}
 	// Nothing names the caller, so only the same credential counts as the same caller.
 	QuackapiAuth auth;
