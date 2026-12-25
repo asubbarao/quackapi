@@ -150,3 +150,40 @@ query I
 SELECT decode(body) FROM quackapi_request('GET', '/nowhere');
 ----
 {"detail":"Not Found"}
+
+# ---------------------------------------------------------------------------
+# What middleware refuses gets the page too, unless the middleware wrote a body
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ERROR HANDLER FOR 401 AS SELECT '<h1>Sign in: ' || $detail || '</h1>' AS html;
+
+statement ok
+CREATE MIDDLEWARE gate BEFORE AS
+  SELECT CASE WHEN $path LIKE '%/thrown' THEN quackapi_error(401, 'Signed out') ELSE $path NOT LIKE '%/refused%' END AS allow,
+         CASE WHEN $path LIKE '%/refused%' THEN 401 END AS status,
+         CASE WHEN $path LIKE '%/refused/body' THEN 'my own' END AS body;
+
+statement ok
+CREATE ROUTE gated GET '/gated/{rest:path}' AS SELECT 1 AS n;
+
+statement ok
+CREATE STREAM gated_stream GET '/stream/{rest:path}' AS SELECT 1 AS n;
+
+foreach where gated stream
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/{where}/thrown');
+----
+401	<h1>Sign in: Signed out</h1>
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/{where}/refused');
+----
+401	<h1>Sign in: Request rejected by middleware</h1>
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/{where}/refused/body');
+----
+401	my own
+
+endloop

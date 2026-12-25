@@ -75,6 +75,10 @@ curl -N -X POST http://127.0.0.1:8000/count -H 'Content-Type: application/json' 
 # data: {"n":1}
 ```
 
+Each row is sent as soon as DuckDB has it, so a slow step does not hold back the rows before it. This needs DuckDB to
+have more than one thread; with `SET threads = 1` rows come in groups. DuckDB may also wait for all rows, for example
+when it sorts them.
+
 The connection ends with the last row. For rows that keep coming, use `CREATE STREAM` with an interval.
 
 ---
@@ -120,7 +124,9 @@ whole upstream response and does not forward its incremental output as SSE.
 
 `$last_id` is the `sse_id`, or `id`, of the last event the client got. A stream that filters on it sends each row once:
 every poll goes on from the event before, and a browser that reconnects sends the id back as `Last-Event-ID`. It is NULL until
-the first event, unless the client passes one.
+the first event, unless the client passes one as `?last_id=`. When a request has both, `Last-Event-ID` counts, because
+a browser reconnects to the same address. In a WebSocket every poll or message goes on in the same way; a client that
+reconnects passes `?last_id=` itself.
 
 A stream that has had nothing to send for 15 seconds sends an empty comment, which browsers ignore. It keeps proxies from
 closing the connection, and shows the server that a client is gone.
@@ -160,11 +166,13 @@ ws.onopen = () => ws.send('hello');
   404 (no WS stream at the path, even where a GET route or static file exists),
   401 (no valid credential where the stream has `REQUIRE`),
   403 (policy, a missing [scope](api-keys.md#scopes), or a browser `Origin` that is neither this server nor in `cors_origins`),
-  422 (a missing or invalid parameter), 503 (too many open sessions).
+  422 (a missing or invalid parameter), 503 (too many open sessions). A stream without `$message` runs its SELECT
+  before that too, so its first failure is an HTTP answer: what `quackapi_error` says, or 500.
   A plain HTTP request to a WS path gets 426.
 - Open SSE and WebSocket sessions do not use up the workers that answer requests. Up to `max_streams` (1,000 unless
   you set it) can be open at once. On Windows each holds a worker, and at most half of `worker_threads` can be open.
-- A failed SELECT closes with 1011 and the error as the reason, or `Internal Server Error` with `hide_errors`; going
+- Later, `quackapi_error(404, '…')` closes with 4000 plus the status, here 4404, and its text as the reason. Any other
+  failed SELECT closes with 1011 and the error as the reason, or `Internal Server Error` with `hide_errors`; going
   past `max_response_bytes` for the whole session closes with 1009.
 - `quackapi_stop` closes open sessions within 100 ms. A client that stops partway
   through a frame is dropped after the serve `read_timeout_sec`.
@@ -198,6 +206,22 @@ SELECT id, status FROM jobs WHERE owner = $claims_sub;
   ends, with `$status` 200 (SSE) or 101 (WebSocket) and the length of the session in `$elapsed_ms`.
 
 A stream without `REQUIRE` is public.
+
+---
+
+## Refuse from the SELECT
+
+`quackapi_error` works as [in a route](headers-cookies-redirects.md#errors-from-a-handler) until the first event is
+sent: the client gets the status. After that it ends the stream. An `EventSource` then reconnects, and gets the status.
+
+```sql
+CREATE STREAM job_events GET '/jobs/:id/log' WITH (interval = '500ms') AS
+SELECT CASE WHEN found THEN status ELSE quackapi_error(404, 'No such job') END AS status
+FROM (SELECT count(*) > 0 AS found, any_value(status) AS status FROM jobs WHERE id = $id::INTEGER);
+```
+
+To check something apart from the rows, use [`BEFORE` middleware](../MIDDLEWARE.md): it always runs, once, before the
+stream opens.
 
 ---
 

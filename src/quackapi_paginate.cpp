@@ -16,6 +16,7 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
@@ -179,6 +180,11 @@ void QuackapiPaginateHandler(Connection &con, QuackapiRoute &route) {
 	if (route.response_format == "parquet" || route.response_format == "arrow" || route.response_format == "arrows" ||
 	    route.response_format == "binary") {
 		throw InvalidInputException("PAGINATE needs FORMAT json, ndjson or csv");
+	}
+	if (QuackapiScript::Is(route.handler_sql)) {
+		throw InvalidInputException(
+		    "PAGINATE needs a handler that is one SELECT, not a $$ handler. A check that has to "
+		    "run first can go in a BEFORE middleware");
 	}
 	string exec_param;
 	if (QuackapiExecRouteParam(route.handler_sql, exec_param)) {

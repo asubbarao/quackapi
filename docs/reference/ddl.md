@@ -470,14 +470,15 @@ ALTER TABLE pol_users
 
 ```sql
 CREATE [OR REPLACE] MIDDLEWARE <name>
-  BEFORE|AFTER [GROUP <group>]
+  BEFORE | AFTER [ALL] [GROUP <group>]
   AS <select>;
 
 DROP MIDDLEWARE <name>;
 ```
 
 `BEFORE` runs after route matching and authentication and before an ordinary
-route handler or a stream. `AFTER` runs after the handler, or when the stream ends. Middleware returns an `allow`
+route handler or a stream. `AFTER` runs after the handler, or when the stream ends, and
+`AFTER ALL` also for requests that were refused before that, such as a 401 or 404. Middleware returns an `allow`
 boolean plus optional `status`, `body`, `header_name`, and `header_value`
 control columns. See [SQL middleware](../MIDDLEWARE.md) for limits and the
 execution paths that are intentionally separate.

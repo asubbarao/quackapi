@@ -560,3 +560,16 @@ query II
 SELECT headers['ETag'], headers['X-Cache'] FROM quackapi_request('GET', '/own_tag');
 ----
 "mine"	HIT
+
+statement error
+CREATE ROUTE steps GET '/steps' CACHE AS $$ SELECT 1 AS id; SELECT 2 AS id; $$;
+----
+not for a $$ handler. Say how old an answer may be instead
+
+statement ok
+CREATE ROUTE steps GET '/steps' CACHE TTL '1h' AS $$ LET made AS SELECT uuid() AS id; SELECT id FROM made; $$;
+
+query I
+SELECT (SELECT body FROM quackapi_request('GET', '/steps')) = (SELECT body FROM quackapi_request('GET', '/steps'));
+----
+true

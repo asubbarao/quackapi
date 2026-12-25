@@ -38,7 +38,7 @@ the saved use of API keys are the exception: their rows drop nothing else.
 
 `CREATE ROUTE` refuses plain `CACHE` when a change could go unnoticed, and says why. That is the case for `now()`,
 `random()` and similar functions, for files, for Postgres and other attached systems, and for functions like
-`quackapi_get`. Those routes need a TTL. `SET GLOBAL` is not noticed either; run `FROM quackapi_clear_cache();` after
+`quackapi_get`, and for a `$$` handler of several statements. Those routes need a TTL. `SET GLOBAL` is not noticed either; run `FROM quackapi_clear_cache();` after
 it.
 
 ## Who gets which answer

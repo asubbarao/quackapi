@@ -184,3 +184,34 @@ query I
 SELECT status FROM quackapi_request('GET', '/pets/1');
 ----
 200
+
+# The documented way to check first: DuckDB skips a check that is joined to no rows, but not a statement of its own.
+statement ok
+CREATE TABLE rooms (id INTEGER, private BOOLEAN);
+
+statement ok
+INSERT INTO rooms VALUES (1, false), (2, true);
+
+statement ok
+CREATE TABLE room_notes (room INTEGER, txt VARCHAR);
+
+statement ok
+CREATE ROUTE room_notes GET '/rooms/:room/notes' AS $$
+  LET allowed AS SELECT CASE WHEN EXISTS (FROM rooms WHERE id = $room::INTEGER AND NOT private)
+                             THEN true ELSE quackapi_error(404, 'No such room') END;
+  SELECT txt FROM room_notes WHERE room = $room::INTEGER;
+$$;
+
+foreach room 2 99
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/rooms/{room}/notes');
+----
+404	{"detail":"No such room"}
+
+endloop
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/rooms/1/notes');
+----
+200	[]

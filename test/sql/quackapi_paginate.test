@@ -298,3 +298,8 @@ SELECT decode(body) FROM quackapi_request('GET', '/letters?after=MTpB');
 
 statement ok
 RESET GLOBAL default_collation;
+
+statement error
+CREATE ROUTE steps GET '/steps' PAGINATE BY id AS $$ SELECT 1 AS id; SELECT 2 AS id; $$;
+----
+PAGINATE needs a handler that is one SELECT, not a $$ handler

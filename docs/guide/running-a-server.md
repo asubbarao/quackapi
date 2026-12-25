@@ -65,7 +65,7 @@ For a setting that makes every route faster on Linux, see [running the server fa
 | `trusted_hosts := 'api.example, *.api.example'` | Refuses requests for any other host name with 400 |
 | `https_redirect := true` | Sends visitors who came over `http://` to `https://`, as the proxy's `X-Forwarded-Proto` tells |
 | `security_headers := true` | Adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, and `Strict-Transport-Security` on HTTPS |
-| `hide_errors := true` | Sends `Internal Server Error` instead of the database's message |
+| `hide_errors := true` | Sends `Internal Server Error`, or a general text with a 409 or 422, instead of the database's message |
 
 A route, group, stream or mount can have its own list of sites: `CORS 'https://partner.example'`, `CORS '*'` or
 `CORS 'none'` on it, and `cors = '…'` in `CREATE GROUP`. The route's list wins over the group's, and that over the

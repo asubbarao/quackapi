@@ -60,11 +60,17 @@ protected:
 	}
 
 private:
+	//! The next rows. An event stream gets each as soon as there is one.
+	unique_ptr<DataChunk> Fetch();
+
 	shared_ptr<Connection> connection;
 
 protected:
 	QueryResultStream<> rows;
 	vector<string> names;
+
+	//! Whether the client waits for each row, rather than for the whole answer.
+	bool at_once = false;
 
 private:
 	QuackapiControlColumns control;

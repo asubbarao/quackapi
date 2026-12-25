@@ -1,6 +1,11 @@
 #include "quackapi_row_stream.hpp"
 
+#include "duckdb/parallel/task_scheduler.hpp"
+
 #include "quackapi_util.hpp"
+
+#include <chrono>
+#include <thread>
 
 namespace duckdb {
 
@@ -18,9 +23,36 @@ vector<string> QuackapiRowStream::DataNames() const {
 	return result;
 }
 
+unique_ptr<DataChunk> QuackapiRowStream::Fetch() {
+	// Fetch() helps to run the query, and comes back only after many chunks or the end. When DuckDB has threads of its
+	// own for that, this one can look for rows meanwhile.
+	auto &scheduler = TaskScheduler::GetScheduler(*connection->context);
+	if (!at_once || scheduler.NumberOfThreads() <= 1) {
+		return rows.Fetch();
+	}
+	static constexpr std::chrono::milliseconds PAUSE {2};
+	static constexpr std::chrono::milliseconds PATIENCE {200};
+	auto all_busy_since = std::chrono::steady_clock::now();
+	while (true) {
+		unique_ptr<DataChunk> chunk;
+		const auto state = rows.TryFetch(chunk);
+		if (chunk || IsTerminal(state)) {
+			return chunk;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (scheduler.GetNumberOfTasks() == 0) {
+			all_busy_since = now;
+		} else if (now - all_busy_since > PATIENCE) {
+			// Other queries keep every thread, so this one has to work itself.
+			return rows.Fetch();
+		}
+		std::this_thread::sleep_for(PAUSE);
+	}
+}
+
 bool QuackapiRowStream::Next(string &out) {
 	while (true) {
-		auto chunk = rows.Fetch();
+		auto chunk = Fetch();
 		if (rows.HasError()) {
 			rows.GetErrorObject().Throw();
 		}
@@ -48,6 +80,7 @@ QuackapiTextStream::QuackapiTextStream(shared_ptr<Connection> connection, const 
                                        identifier_map_t<BoundParameterData> &values, QuackapiRowFormat format_p)
     : QuackapiRowStream(std::move(connection), sql, values), format(format_p),
       writer(format, names, rows.GetTypes(), Control().DataColumns()) {
+	at_once = format == QuackapiRowFormat::EVENT;
 }
 
 const char *QuackapiTextStream::ContentType() const {

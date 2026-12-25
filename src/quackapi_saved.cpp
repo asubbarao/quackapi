@@ -479,7 +479,7 @@ const vector<string> &EnumNames(QuackapiStreamTransport) {
 	return names;
 }
 const vector<string> &EnumNames(QuackapiMiddlewarePhase) {
-	static const vector<string> names {"BEFORE", "AFTER"};
+	static const vector<string> names {"BEFORE", "AFTER", "AFTER ALL"};
 	return names;
 }
 

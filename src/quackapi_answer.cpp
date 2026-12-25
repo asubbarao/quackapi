@@ -91,7 +91,7 @@ string FieldBody(const string &column, const string &message, const string &type
 
 } // namespace
 
-bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer) {
+bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer, bool hide_message) {
 	auto &extra = error.ExtraInfo();
 	auto status = extra.find(STATUS_KEY);
 	if (status != extra.end()) {
@@ -117,7 +117,7 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer)
 	    StringUtil::Contains(lower, "violates foreign key constraint") ||
 	    StringUtil::Contains(lower, "violates exclusion constraint")) {
 		answer.status = 409;
-		answer.body = DetailBody(message);
+		answer.body = DetailBody(hide_message ? "This conflicts with data that is already there" : message);
 		return true;
 	}
 	if (constraint && StringUtil::Contains(lower, "not null constraint failed")) {
@@ -132,14 +132,14 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer)
 			column = dot == string::npos ? string() : message.substr(dot + 1);
 		}
 		answer.status = 422;
-		answer.body = FieldBody(column, message, "not_null");
+		answer.body = FieldBody(column, hide_message ? "Input should not be null" : message, "not_null");
 		return true;
 	}
 	if ((constraint && StringUtil::Contains(lower, "check constraint failed")) ||
 	    StringUtil::Contains(lower, "violates check constraint") ||
 	    StringUtil::Contains(lower, "violates not-null constraint")) {
 		answer.status = 422;
-		answer.body = FieldBody(string(), message, "constraint");
+		answer.body = FieldBody(string(), hide_message ? "A value is not allowed" : message, "constraint");
 		return true;
 	}
 	return false;
