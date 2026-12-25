@@ -1,0 +1,269 @@
+# name: test/sql/quackapi_graphql_messages.test
+# description: What GraphQL says about a document that is not valid, and which spellings of a text it reads
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE authors(id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, ok BOOLEAN);
+
+statement ok
+CREATE TABLE posts(id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES authors(id), title VARCHAR);
+
+statement ok
+INSERT INTO authors VALUES (1, 'Ada', true), (2, '😀', false);
+
+statement ok
+CREATE GRAPHQL FOR TABLE authors, posts WRITABLE;
+
+# Fragments
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { id } } fragment F on Nope { id }"}');
+----
+{"errors":[{"message":"Unknown type \"Nope\".","locations":[{"line":1,"column":20}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Fragment \"F\" is never used.","locations":[{"line":1,"column":20}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { ...F } } fragment F on Int { id }"}');
+----
+{"errors":[{"message":"Fragment \"F\" cannot condition on non composite type \"Int\".","locations":[{"line":1,"column":22}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Fragment \"F\" cannot be spread here as objects of type \"authors\" can never be of type \"Int\".","locations":[{"line":1,"column":13}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { id } } fragment F on authors { id }"}');
+----
+{"errors":[{"message":"Fragment \"F\" is never used.","locations":[{"line":1,"column":20}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"fragment F on authors { id }"}');
+----
+{"errors":[{"message":"The document has no operation.","locations":[{"line":1,"column":1}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Fragment \"F\" is never used.","locations":[{"line":1,"column":1}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { ...F } } fragment F on authors { id } fragment F on authors { id }"}');
+----
+{"errors":[{"message":"There can be only one fragment named \"F\".","locations":[{"line":1,"column":51}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { ...Nope } }"}');
+----
+{"errors":[{"message":"Unknown fragment \"Nope\".","locations":[{"line":1,"column":13}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { ...F } } fragment F on posts { id }"}');
+----
+{"errors":[{"message":"Fragment \"F\" cannot be spread here as objects of type \"authors\" can never be of type \"posts\".","locations":[{"line":1,"column":13}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { ... on Nope { id } } }"}');
+----
+{"errors":[{"message":"Unknown type \"Nope\".","locations":[{"line":1,"column":13}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { ...F } } fragment F on authors { ...G } fragment G on authors { ...F }"}');
+----
+{"errors":[{"message":"Cannot spread fragment \"F\" within itself.","locations":[{"line":1,"column":77}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+# Operations and variables
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { id } } query A { authors { id } }"}');
+----
+{"errors":[{"message":"This anonymous operation must be the only defined operation.","locations":[{"line":1,"column":1}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query A { authors { id } } query A { authors { id } }"}');
+----
+{"errors":[{"message":"There can be only one operation named \"A\".","locations":[{"line":1,"column":28}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query($a: Int) { authors { id } }"}');
+----
+{"errors":[{"message":"Variable \"$a\" is never used.","locations":[{"line":1,"column":7}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query($a: Int, $a: Int) { authors(limit: $a) { id } }"}');
+----
+{"errors":[{"message":"There can be only one variable named \"$a\".","locations":[{"line":1,"column":16}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query($a: authors) { authors { id } }"}');
+----
+{"errors":[{"message":"Variable \"$a\" cannot be non-input type \"authors\".","locations":[{"line":1,"column":7}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Variable \"$a\" is never used.","locations":[{"line":1,"column":7}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(limit: $a) { id } }"}');
+----
+{"errors":[{"message":"Variable \"$a\" is not defined.","locations":[{"line":1,"column":18}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query X { authors(limit: $a) { id } }"}');
+----
+{"errors":[{"message":"Variable \"$a\" is not defined by operation \"X\".","locations":[{"line":1,"column":26}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query($a: String) { authors(limit: $a) { id } }"}');
+----
+{"errors":[{"message":"Variable \"$a\" of type \"String\" used in position expecting type \"Int\".","locations":[{"line":1,"column":36}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query($a: Int) { authors_by_id(id: $a) { id } }"}');
+----
+{"errors":[{"message":"Variable \"$a\" of type \"Int\" used in position expecting type \"Int!\".","locations":[{"line":1,"column":36}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query($a: Int = 1) { authors_by_id(id: $a) { id } }"}');
+----
+{"data":{"authors_by_id":{"id":1}}}
+
+# Directives, arguments and fields
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors @nope { id } }"}');
+----
+{"errors":[{"message":"Unknown directive \"@nope\".","locations":[{"line":1,"column":11}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query @skip(if: true) { authors { id } }"}');
+----
+{"errors":[{"message":"Directive \"@skip\" may not be used on QUERY.","locations":[{"line":1,"column":7}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors @skip(if: true) @skip(if: false) { id } }"}');
+----
+{"errors":[{"message":"The directive \"@skip\" can only be used once at this location.","locations":[{"line":1,"column":27}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(limit: 1, limit: 2) { id } }"}');
+----
+{"errors":[{"message":"There can be only one argument named \"limit\".","locations":[{"line":1,"column":21}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {id: {eq: 1, eq: 2}}) { id } }"}');
+----
+{"errors":[{"message":"There can be only one input field named \"eq\".","locations":[{"line":1,"column":35}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { x: id x: name } }"}');
+----
+{"errors":[{"message":"Fields \"x\" conflict because \"id\" and \"name\" are different fields. Use different aliases on the fields to fetch both if this was intentional.","locations":[{"line":1,"column":19}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ x: authors(limit: 1) { id } x: authors(limit: 2) { id } }"}');
+----
+{"errors":[{"message":"Fields \"x\" conflict because they have differing arguments. Use different aliases on the fields to fetch both if this was intentional.","locations":[{"line":1,"column":31}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {id: {in: [1, null]}}) { id } }"}');
+----
+{"errors":[{"message":"Expected value of type \"Int!\", found null at \"id.in[1]\".","locations":[{"line":1,"column":32}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: [{id: {eq: 1}}]) { id } }"}');
+----
+{"errors":[{"message":"Expected value of type \"authors_filter\", found [{id: {eq: 1}}].","locations":[{"line":1,"column":18}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+# Texts: escapes, surrogate pairs and blocks
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"Ad\\u0061\"}}) { name } }"}');
+----
+{"data":{"authors":[{"name":"Ada"}]}}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"Ad\\u{61}\"}}) { name } }"}');
+----
+{"data":{"authors":[{"name":"Ada"}]}}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"\\\"\\\\\\/\\b\\f\\n\\r\\t\"}}) { name } }"}');
+----
+{"data":{"authors":[]}}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"\\uD83D\\uDE00\"}}) { name } }"}');
+----
+{"data":{"authors":[{"name":"😀"}]}}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"\\uD83D\"}}) { name } }"}');
+----
+{"errors":[{"message":"Syntax Error: Invalid Unicode escape sequence","locations":[{"line":1,"column":37}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"\\u{110000}\"}}) { name } }"}');
+----
+{"errors":[{"message":"Syntax Error: Invalid Unicode escape sequence","locations":[{"line":1,"column":41}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"\\u12\"}}) { name } }"}');
+----
+{"errors":[{"message":"Syntax Error: Invalid Unicode escape sequence","locations":[{"line":1,"column":35}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"\\q\"}}) { name } }"}');
+----
+{"errors":[{"message":"Syntax Error: Invalid character escape sequence","locations":[{"line":1,"column":32}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"\"\"Ada\"\"\"}}) { name } }"}');
+----
+{"data":{"authors":[{"name":"Ada"}]}}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"\"\"a \\\"\"\" b\"\"\"}}) { name } }"}');
+----
+{"data":{"authors":[]}}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"open}}) { name } }"}');
+----
+{"errors":[{"message":"Syntax Error: Unterminated string","locations":[{"line":1,"column":49}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(where: {name: {eq: \"\"\"open}}) { name } }"}');
+----
+{"errors":[{"message":"Syntax Error: Unterminated string","locations":[{"line":1,"column":51}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+# Numbers and characters
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(limit: 01) { id } }"}');
+----
+{"errors":[{"message":"Syntax Error: Invalid number, unexpected digit after 0","locations":[{"line":1,"column":18}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(limit: 1x) { id } }"}');
+----
+{"errors":[{"message":"Syntax Error: Invalid number","locations":[{"line":1,"column":19}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors(limit: -) { id } }"}');
+----
+{"errors":[{"message":"Syntax Error: Invalid number, expected a digit","locations":[{"line":1,"column":19}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors ? { id } }"}');
+----
+{"errors":[{"message":"Syntax Error: Unexpected character","locations":[{"line":1,"column":11}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors .. { id } }"}');
+----
+{"errors":[{"message":"Syntax Error: Unexpected character","locations":[{"line":1,"column":11}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { id } } \"x\""}');
+----
+{"errors":[{"message":"Syntax Error: Unexpected a string","locations":[{"line":1,"column":20}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { ... on } }"}');
+----
+{"errors":[{"message":"Syntax Error: Expected Name, found \"}\"","locations":[{"line":1,"column":20}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"{ authors { id }"}');
+----
+{"errors":[{"message":"Syntax Error: Expected Name, found end of document","locations":[{"line":1,"column":17}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
