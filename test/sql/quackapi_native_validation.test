@@ -309,7 +309,7 @@ Dropped route quoted_param
 
 # A field that BODY SCHEMA takes from another schema only comes from the checked body as well: not from the query, and
 # not from another spelling, which the schema knows nothing about. A field further down is not one of the body's.
-foreach schema {"allOf":[{"properties":{"age":{"type":"integer","maximum":10}}}]} {"$ref":"#/$defs/p","$defs":{"p":{"properties":{"age":{"type":"integer","maximum":10}}}}} {"anyOf":[{"$ref":"#"},{"then":{"properties":{"age":{"type":"integer","maximum":10}}}}]}
+foreach schema {"allOf":[{"properties":{"age":{"type":"integer","maximum":10}}}]} {"$ref":"#/$defs/p","$defs":{"p":{"properties":{"age":{"type":"integer","maximum":10}}}}} {"anyOf":[{"if":true,"then":{"properties":{"age":{"type":"integer","maximum":10}}}}]}
 
 statement ok
 CREATE OR REPLACE ROUTE combined_schema POST '/combined-schema' BODY SCHEMA '${schema}' PARAM age INTEGER DEFAULT 0

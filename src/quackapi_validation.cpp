@@ -552,8 +552,7 @@ struct ChangeableValues {
 
 	explicit ChangeableValues(const LogicalType &type) {
 		TypeVisitor::Contains(type, [&](const LogicalType &part) {
-			numbers = numbers || QuackapiIsWholeNumber(part) ||
-			          part.id() == LogicalTypeId::DECIMAL;
+			numbers = numbers || QuackapiIsWholeNumber(part) || part.id() == LogicalTypeId::DECIMAL;
 			dates = dates || part.id() == LogicalTypeId::DATE;
 			timestamps = timestamps || part.id() == LogicalTypeId::TIMESTAMP ||
 			             part.id() == LogicalTypeId::TIMESTAMP_SEC || part.id() == LogicalTypeId::TIMESTAMP_MS ||

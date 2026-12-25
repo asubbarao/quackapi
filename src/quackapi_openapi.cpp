@@ -1256,9 +1256,9 @@ private:
 				required.push_back(JsonString(field));
 			}
 		}
-		return RequestBodyOas(!required.empty() || UsesWholeBody(),
-		                      MediaTypeOas(uploads ? "multipart/form-data" : "application/json",
-		                                                      ObjectToOas(properties, required)));
+		return RequestBodyOas(
+		    !required.empty() || UsesWholeBody(),
+		    MediaTypeOas(uploads ? "multipart/form-data" : "application/json", ObjectToOas(properties, required)));
 	}
 
 	//! The answer of a request that went well.

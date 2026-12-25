@@ -389,8 +389,7 @@ void Fields(V &v, QuackapiStream &stream) {
 template <class V>
 void Fields(V &v, QuackapiStaticFolder &folder) {
 	auto &[name, prefix, directory, require_auth, require_scope, group_name, own, fallback, download, max_age_sec,
-	       cors] =
-	    folder;
+	       cors] = folder;
 	v.Field("name", name);
 	v.Field("prefix", prefix);
 	v.Field("directory", directory);

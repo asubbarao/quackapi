@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/common/string.hpp"
+#include "duckdb/common/vector.hpp"
 #include "yyjson.hpp"
 
 #include <memory>
@@ -17,5 +18,13 @@ string QuackapiWriteJson(duckdb_yyjson::yyjson_val *value);
 
 //! The text of a JSON string; empty for anything else.
 string QuackapiJsonString(duckdb_yyjson::yyjson_val *value);
+
+//! The schemas of a JSON Schema document that `schema` refers to or combines, so that they describe the same value.
+vector<duckdb_yyjson::yyjson_val *> QuackapiSchemasInPlace(duckdb_yyjson::yyjson_doc *document,
+                                                           duckdb_yyjson::yyjson_val *schema);
+
+//! Whether checking a value against this JSON Schema could come back to the same schema for the same value, and so
+//! never end: {"anyOf": [{"$ref": "#"}]}. A schema that refers to itself for a part of the value is fine.
+bool QuackapiSchemaNeverEnds(const string &schema);
 
 } // namespace duckdb
