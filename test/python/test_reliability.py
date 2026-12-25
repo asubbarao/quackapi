@@ -338,6 +338,28 @@ def test_silent_stream(start):
     app.close()
 
 
+def test_websocket_pieces(start):
+    """Frames that arrive byte by byte, and answers longer than what a slow reader has room for."""
+    app = start("CREATE STREAM echo WS '/echo' AS SELECT $message AS said, repeat('x', 8000000) AS padding;")
+    with open_websocket(app.port, "/echo") as client:
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        word = b"a" * 130
+        for byte in bytes([0x81, 0xFE, 0, 130, 0, 0, 0, 0]):
+            client.sendall(bytes([byte]))
+            time.sleep(0.02)
+        client.sendall(word)
+        # Long enough for the server to fill the connection's buffers.
+        time.sleep(1)
+        say(client, b"second")
+        with client.makefile("rb") as answers:
+            for said in (word, b"second"):
+                first, short = answers.read(2)
+                assert (first, short) == (0x81, 127), "the frame before this one was cut off"
+                message = answers.read(int.from_bytes(answers.read(8), "big"))
+                assert json.loads(message)["said"] == said.decode()
+    app.close()
+
+
 def listening(port):
     try:
         raw(port).close()
