@@ -244,6 +244,16 @@ struct QuackapiHttplibServer : quackapi_httplib::Server {
 		QuackapiServingScope serving(live);
 		quackapi_tls_sock = sock;
 		quackapi_tls_stream = &strm;
+		// However the request ends: an exception ends it too, and the thread serves others after it.
+		struct Leave {
+			~Leave() {
+				quackapi_tls_io_timeout_changed = false;
+				quackapi_tls_stream = nullptr;
+				quackapi_tls_sock = INVALID_SOCKET;
+				// A handshake that failed after preparation leaves its connection here.
+				quackapi_pending_ws.reset();
+			}
+		} leave;
 		auto ok = process_request(strm, remote_addr, remote_port, local_addr, local_port, close_connection,
 		                          connection_closed, [this](quackapi_httplib::Request &req) {
 			                          if (request_setup) {
@@ -253,13 +263,8 @@ struct QuackapiHttplibServer : quackapi_httplib::Server {
 		// Restore the serve defaults after handler+write when a per-route TIMEOUT
 		// raised them, so the next keep-alive request starts from the defaults.
 		if (quackapi_tls_io_timeout_changed) {
-			quackapi_tls_io_timeout_changed = false;
 			SetIoTimeouts(strm, sock, read_timeout_sec_, read_timeout_usec_, write_timeout_sec_, write_timeout_usec_);
 		}
-		quackapi_tls_stream = nullptr;
-		quackapi_tls_sock = INVALID_SOCKET;
-		// A handshake that failed after preparation leaves its connection here.
-		quackapi_pending_ws.reset();
 		return ok;
 	}
 
@@ -3038,7 +3043,6 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	if (!options.trace.endpoint.empty()) {
 		trace_sink = MakeQuackapiTraceSink(db, options.trace);
 	}
-	usage_saver = make_uniq<QuackapiUsageSaver>(db);
 	server = make_uniq<QuackapiHttplibServer>(live);
 	static_cast<QuackapiHttplibServer &>(*server).request_setup = [this](quackapi_httplib::Request &req) {
 		SetRequestPayloadLimit(req);
@@ -3060,6 +3064,7 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	QuackapiPoolLimits limits;
 	limits.workers = static_cast<size_t>(workers);
 	limits.max_workers = opts.worker_threads > 0 ? limits.workers : QUACKAPI_MAX_WORKER_THREADS;
+	limits.reserve = opts.worker_threads > 0 ? 0 : QUACKAPI_RESERVE_THREADS;
 	limits.max_pending = static_cast<size_t>(max_pending);
 	limits.max_streams = static_cast<size_t>(opts.max_streams);
 	stream_limit = limits.max_streams;
@@ -3177,6 +3182,8 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		throw IOException("quackapi: failed to bind to %s:%d (address in use, permission denied, or invalid host)",
 		                  host, port);
 	}
+	// After what can fail, because it is destroyed with a last write, which can wait for another one.
+	usage_saver = make_uniq<QuackapiUsageSaver>(db);
 	job_runner = make_uniq<QuackapiJobRunner>(
 	    db, static_cast<idx_t>(MaxValue<int64_t>(0, options.job_workers)),
 	    [this](const shared_ptr<DatabaseInstance> &job_db, const QuackapiRoute &route, const QuackapiAsyncJob &job,
@@ -3822,42 +3829,32 @@ void QuackapiHttpServer::MaybeCompressResponse(const quackapi_httplib::Request &
 	res.headers.erase("Content-Length");
 }
 
-// In-process sliding fixed-window rate limiter (no Redis). Keyed by
-// route name + client key + floor(now / window). thread-safe.
-// CREATE OR REPLACE / DROP of a route clears that route's buckets so a new
-// registration does not inherit a spent window from the prior definition.
+constexpr idx_t QuackapiState::MAX_RATE_LIMIT_CLIENTS;
+
+// In-process fixed-window rate limiter (no Redis): a client's window starts with its first request. CREATE OR REPLACE
+// and DROP of a route clear its counts, so that a new registration does not inherit a spent window.
 bool QuackapiState::AllowRateLimit(const string &route, const string &client, int limit, int per_sec,
                                    int &retry_after_sec) {
 	const auto now = std::chrono::steady_clock::now();
-	const string key = std::to_string(route.size()) + ":" + route + "|" + client;
-	retry_after_sec = std::max(1, per_sec);
 	std::lock_guard<std::mutex> guard(rate_limit_mutex);
-	auto found = rate_limit_entries.find(key);
-	if (found == rate_limit_entries.end()) {
-		if (rate_limit_entries.size() >= 100000) {
-			for (auto it = rate_limit_entries.begin(); it != rate_limit_entries.end();) {
-				if (it->second.expires <= now) {
-					it = rate_limit_entries.erase(it);
-				} else {
-					++it;
-				}
-			}
-		}
-		// Fail closed rather than retaining an unbounded number of live identities.
-		if (rate_limit_entries.size() >= 100000) {
-			return false;
-		}
-		RateLimitEntry entry;
-		entry.expires = now + std::chrono::seconds(per_sec);
-		found = rate_limit_entries.emplace(key, entry).first;
+	auto &buckets = rate_limits[route];
+	auto &waiting = buckets.by_expiry;
+	// Windows that are over, and the one that ends first when there is no room for another client. Refusing the new
+	// client instead would shut everybody out who comes after the first hundred thousand of a long window.
+	while (!waiting.empty() &&
+	       (waiting.begin()->first <= now || (buckets.clients.size() >= MAX_RATE_LIMIT_CLIENTS &&
+	                                          buckets.clients.find(client) == buckets.clients.end()))) {
+		buckets.clients.erase(waiting.begin()->second);
+		waiting.erase(waiting.begin());
+	}
+	auto found = buckets.clients.find(client);
+	if (found == buckets.clients.end()) {
+		found = buckets.clients.emplace(client, RateLimitEntry()).first;
+		found->second.place = waiting.emplace(now + std::chrono::seconds(per_sec), client);
 	}
 	auto &entry = found->second;
-	if (entry.expires <= now) {
-		entry.count = 0;
-		entry.expires = now + std::chrono::seconds(per_sec);
-	}
-	retry_after_sec =
-	    std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::seconds>(entry.expires - now).count() + 1);
+	const auto left = std::chrono::duration_cast<std::chrono::seconds>(entry.place->first - now).count();
+	retry_after_sec = NumericCast<int>(MaxValue<int64_t>(1, left + 1));
 	if (entry.count >= limit) {
 		return false;
 	}
@@ -3866,15 +3863,8 @@ bool QuackapiState::AllowRateLimit(const string &route, const string &client, in
 }
 
 void QuackapiState::ClearRouteRateLimit(const string &route) {
-	const string prefix = std::to_string(route.size()) + ":" + route + "|";
 	std::lock_guard<std::mutex> guard(rate_limit_mutex);
-	for (auto it = rate_limit_entries.begin(); it != rate_limit_entries.end();) {
-		if (StringUtil::StartsWith(it->first, prefix)) {
-			it = rate_limit_entries.erase(it);
-		} else {
-			++it;
-		}
-	}
+	rate_limits.erase(route);
 }
 
 static QuackapiQueryLookup QueryLookup(const quackapi_httplib::Request &req) {
@@ -3900,6 +3890,25 @@ static void SetAuthError(quackapi_httplib::Response &res, const QuackapiAuthResu
 	SetJson(res, auth.status, auth.body);
 }
 
+//! Who an address belongs to: an IPv4 address itself, and the first half of an IPv6 address. Every IPv6 customer has
+//! at least a /64, so a quota for each address would be no quota.
+static string QuackapiClientNetwork(const string &address) {
+	unsigned char bytes[16];
+	const auto text = address.substr(0, address.find('%'));
+	if (inet_pton(AF_INET6, text.c_str(), bytes) != 1) {
+		return address;
+	}
+	static const unsigned char MAPPED[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+	if (memcmp(bytes, MAPPED, sizeof(MAPPED)) == 0) {
+		return StringUtil::Format("%d.%d.%d.%d", bytes[12], bytes[13], bytes[14], bytes[15]);
+	}
+	string result;
+	for (idx_t i = 0; i < 8; i += 2) {
+		result += StringUtil::Format("%02x%02x:", bytes[i], bytes[i + 1]);
+	}
+	return result + ":/64";
+}
+
 static string RateLimitClientKey(DatabaseInstance &db, const quackapi_httplib::Request &req, const string &by,
                                  const QuackapiRoute &route, const QuackapiAuthResult &verified) {
 	if (by == "token" || by == "key") {
@@ -3918,8 +3927,7 @@ static string RateLimitClientKey(DatabaseInstance &db, const quackapi_httplib::R
 		}
 		// Fall back to IP when no credential presented.
 	}
-	string ip = req.remote_addr.empty() ? string("unknown") : req.remote_addr;
-	return "ip:" + ip;
+	return "ip:" + (req.remote_addr.empty() ? string("unknown") : QuackapiClientNetwork(req.remote_addr));
 }
 
 //! A browser's Origin must be allowed by cors_origins or be this server itself:
@@ -5759,6 +5767,22 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 	return false;
 }
 
+//! All workers hang, and so do earlier requests of this route. A database that accepts connections and never answers
+//! would otherwise take every thread, and with them the routes that don't need it. DuckDB's extensions wait for it
+//! where no interrupt reaches them.
+bool QuackapiHttpServer::RouteHangs(const string &route_name) {
+#ifdef QUACKAPI_EVENT_CONNECTIONS
+	auto http_server = static_cast<QuackapiHttplibServer *>(server.get());
+	if (!http_server || !http_server->connection_pool || !http_server->connection_pool->HeldUp()) {
+		return false;
+	}
+	return live.QueryRunsLonger(route_name, QuackapiConnectionPool::HELD_UP);
+#else
+	(void)route_name;
+	return false;
+#endif
+}
+
 //! Runs a matched route: authorization, parameters, the handler and its response.
 void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	auto &req = run.req;
@@ -5794,6 +5818,17 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	route_name = match.route->name;
 	route_path = match.route->pattern;
 	run.live_request.Matched(route_name, route_path);
+	if (RouteHangs(route_name)) {
+		res.set_header("Retry-After", "5");
+		SetJson(res, 503, "{\"detail\":\"This route does not respond at the moment\"}");
+		finish();
+		return;
+	}
+	if (!match.route->problem.empty()) {
+		SetInternalError(options, res, match.route->problem);
+		finish();
+		return;
+	}
 	// Public routes (require_auth empty) pass through unchanged.
 	// REST auth uses quackapi_verify_auth; core Quack RPC keeps its own hooks.
 	auto headers = CollectHeaders(req);
@@ -7635,6 +7670,24 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			return deadline.Expired() || deadline.Disconnected() || (server && !is_running.load());
 		};
 		unique_ptr<QueryResult> result;
+		// The error says Postgres never got past BEGIN. DuckDB may have run other parts of the handler by then,
+		// so only repeat one that has no other parts, or a method HTTP lets anyone repeat.
+		const auto attempted = QuackapiKeptConnections::Clock::now();
+		auto repeat_when_lost = [&](bool repeatable, const std::function<void()> &attempt) {
+			for (idx_t retry = 0; retry < MAX_LOST_CONNECTION_RETRIES && repeatable && result && result->HasError() &&
+			                      !stop_retrying() && LostIdlePostgresConnection(result->GetError());
+			     retry++) {
+				attempt();
+			}
+			// A column was renamed or dropped in the other database. DuckDB remembers its tables as they were.
+			if (repeatable && result && result->HasError() && !stop_retrying() &&
+			    StringUtil::Contains(result->GetError(), "Failed to prepare") &&
+			    StringUtil::Contains(result->GetError(), "does not exist") &&
+			    run.state->KeptConnections().ForgetTables(*run.db, attempted)) {
+				attempt();
+			}
+		};
+		const bool may_repeat = !run.in_transaction && (req.method == "GET" || req.method == "HEAD");
 		unique_ptr<QuackapiDirectResult> direct;
 		if (match.route->cache && AnswerFromCache(run, route)) {
 			finish();
@@ -7643,11 +7696,20 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		if (match.route->stream && server && req.method != "HEAD" && !exec_route) {
 			// The rows are read on a connection of their own, because they outlive this call.
 			transaction.Rollback();
-			try {
-				StreamRouteRows(run, route);
+			bool answered = false;
+			auto stream_rows = [&]() {
+				try {
+					StreamRouteRows(run, route);
+					answered = true;
+					result.reset();
+				} catch (std::exception &ex) {
+					result = make_uniq<QueryResult>(ErrorData(ex));
+				}
+			};
+			stream_rows();
+			repeat_when_lost(may_repeat, stream_rows);
+			if (answered) {
 				return true;
-			} catch (std::exception &ex) {
-				result = make_uniq<QueryResult>(ErrorData(ex));
 			}
 		} else if (exec_route) {
 			// The request's SQL is client input: any statement failure is a 422
@@ -7688,9 +7750,13 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			transaction.Rollback();
 			run.execution_path = QuackapiExecutionPath::PLANNED;
 			auto script = QuackapiScript::Parse(handler_sql);
-			result = QuackapiExecuteHandler(
-			    con, handler_sql, named_values, [&]() { return QuackapiRunScript(con, script, named_values); },
-			    [&]() { return run.in_transaction || stop_retrying(); });
+			auto run_script = [&]() {
+				result = QuackapiExecuteHandler(
+				    con, handler_sql, named_values, [&]() { return QuackapiRunScript(con, script, named_values); },
+				    [&]() { return run.in_transaction || stop_retrying(); });
+			};
+			run_script();
+			repeat_when_lost(may_repeat, run_script);
 		} else if (!route.table_read_back->empty()) {
 			run.execution_path = QuackapiExecutionPath::PLANNED;
 			result = QuackapiRunTableUpdate(con, handler_sql, *route.table_read_back, named_values,
@@ -7735,15 +7801,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			if (!result && !direct) {
 				plan_and_run();
 			}
-			// The error says Postgres never got past BEGIN. DuckDB may have run other parts of the handler by then,
-			// so only repeat one that has no other parts, or a method HTTP lets anyone repeat.
-			const bool repeatable =
-			    !direct && (signature->postgres_call || req.method == "GET" || req.method == "HEAD");
-			for (idx_t retry = 0; retry < MAX_LOST_CONNECTION_RETRIES && repeatable && result->HasError() &&
-			                      !stop_retrying() && LostIdlePostgresConnection(result->GetError());
-			     retry++) {
-				plan_and_run();
-			}
+			repeat_when_lost(!direct && (signature->postgres_call || may_repeat), plan_and_run);
 			if (result && result->HasError() && !QuackapiIsWriteConflict(result->GetErrorObject()) &&
 			    !deadline.Expired() && !deadline.Disconnected()) {
 				// Planning and execution now fail in one place. A handler that cannot be
@@ -7765,8 +7823,21 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			result = prepared->Execute(named_values);
 		} else {
 			run.execution_path = QuackapiExecutionPath::REPLANNED;
-			result = QuackapiExecuteHandler(
-			    con, handler_sql, named_values, [&]() { return prepared->Execute(named_values); }, stop_retrying);
+			auto run_prepared = [&]() {
+				result = QuackapiExecuteHandler(
+				    con, handler_sql, named_values, [&]() { return prepared->Execute(named_values); }, stop_retrying);
+			};
+			run_prepared();
+			repeat_when_lost(may_repeat, [&]() {
+				// Prepared again, because its tables may have changed.
+				auto again = con.Prepare(handler_sql);
+				if (again->HasError()) {
+					result = make_uniq<QueryResult>(again->GetErrorObject());
+					return;
+				}
+				prepared = std::move(again);
+				run_prepared();
+			});
 		}
 		if (result && result->HasError()) {
 			// Preserve the status mapping while returning DuckDB's diagnostic so clients can fix bad input.
@@ -8400,15 +8471,23 @@ void QuackapiHttpServer::ListenThread(QuackapiHttpServer *server) {
 	// the host process.
 	try {
 		server->server->listen_after_bind();
+		return;
+	} catch (const std::exception &ex) {
+		fprintf(stderr, "quackapi: port %d takes no more connections: %s\n", server->port, ex.what());
 	} catch (...) {
-		server->is_running.store(false);
+		fprintf(stderr, "quackapi: port %d takes no more connections\n", server->port);
 	}
+	server->is_running.store(false);
+	// Better a refused connection than one that nobody answers.
+	server->server->stop();
 }
 
 void QuackapiHttpServer::StopAccepting() {
 	// load/store: is_running is touched by ctor, listener, and stop threads.
 	// In-process (no TCP) servers never set is_running / have no Server object.
-	if (is_running.exchange(false) && server) {
+	is_running.store(false);
+	if (server) {
+		// Also when the listener has failed: the port is free after this.
 		server->stop();
 	}
 	// At once as well: the caller of quackapi_stop() may detach the database or remove the file next.

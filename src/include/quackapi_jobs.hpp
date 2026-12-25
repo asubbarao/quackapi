@@ -178,6 +178,15 @@ private:
 	bool Conclude(QuackapiJobLease &lease, const std::function<void()> &write, string &error);
 	//! Deletes what has been kept long enough.
 	void DeleteOld();
+	//! Looks after the connections to other databases (QuackapiKeptConnections::Tend).
+	struct Tending {
+		std::mutex mutex;
+		std::condition_variable changed;
+		std::atomic<bool> stopping {false};
+		bool ended = false;
+	};
+	static void TendConnections(std::shared_ptr<Tending> tending, weak_ptr<DatabaseInstance> database);
+	std::shared_ptr<Tending> tending;
 
 	const weak_ptr<DatabaseInstance> db_ptr;
 	const run_handler_t run_handler;

@@ -69,6 +69,8 @@ CREATE AUTH site AS JWT (SECRET 'only-in-memory');
 CREATE ROUTE items GET '/items' AS SELECT id FROM items;
 CREATE ROUTE private GET '/private' REQUIRE site AS SELECT 1 AS n;
 CREATE ROUTE broken GET '/broken' AS SELECT * FROM items;
+CREATE TYPE mood AS ENUM ('fine', 'poor');
+CREATE ROUTE moods GET '/moods' RETURNS (m mood) AS SELECT $m::mood AS m;
 FROM quackapi_save();
 """
         subprocess.run([binary, "-unsigned", "-bail", str(database), "-c", script], check=True, timeout=60)
@@ -104,9 +106,19 @@ FROM quackapi_save();
             "SELECT count(*) || ' routes' FROM quackapi_routes(); SELECT count(*) || ' saved' FROM quackapi_saved();"
         )
         assert changed.returncode == 0, changed.stderr
-        assert "4 routes" in changed.stdout and "4 saved" in changed.stdout, changed.stdout
+        assert "5 routes" in changed.stdout and "5 saved" in changed.stdout, changed.stdout
         for call in ("quackapi_save()", "quackapi_forget()"):
             assert "is open read-only" in read_only(f"FROM {call};").stderr
+
+        # A route that needs a type that is gone does not keep the others from coming back.
+        with server(binary, extension, database, ", restore := true") as (port, errors):
+            assert status(port, "/moods?m=fine") == (200, '[{"m":"fine"}]')
+        subprocess.run([binary, "-bail", str(database), "-c", "DROP TYPE mood"], check=True, timeout=60)
+        for _ in range(2):
+            with server(binary, extension, database, ", restore := true") as (port, errors):
+                assert status(port, "/items") == (200, '[{"id":1}]')
+                assert status(port, "/moods?m=fine")[0] == 500
+                assert 'restored route "moods", but' in errors and "mood" in errors, errors
 
         # The database is named after its file. A policy on a table outside main keeps protecting it under a new name.
         old, new = Path(directory) / "old_name.db", Path(directory) / "new_name.db"

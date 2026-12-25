@@ -77,6 +77,36 @@ bool ApplyQuackapiServeThreads(ClientContext &context, const string &threads) {
 }
 
 //! Fit the connection pools of attached Postgres databases to a server.
+//! How long a connection to another database is used before a new one takes its place: ten minutes.
+static constexpr const char *POOLED_LIFETIME_MILLIS = "600000";
+
+//! The lifetime alone; the rest of what TunePostgresPools does has no counterpart in MySQL's pool.
+static void TuneMySQLPools(Connection &con, vector<string> &applied) {
+	string err;
+	auto setting = con.Query("SELECT current_setting('mysql_pool_connection_max_lifetime_millis')");
+	if (setting->HasError() || setting->RowCount() != 1) {
+		return; // The mysql extension is not loaded.
+	}
+	if (setting->Fetch()->GetValue(0, 0).ToString() == "0") {
+		RunSet(con, string("SET GLOBAL mysql_pool_connection_max_lifetime_millis = ") + POOLED_LIFETIME_MILLIS, err);
+	}
+	auto pools =
+	    con.Query("SELECT catalog_name FROM mysql_configure_pool() WHERE coalesce(max_lifetime_millis, 0) = 0");
+	if (pools->HasError()) {
+		return;
+	}
+	auto rows = pools->Collection().GetRows();
+	for (idx_t row = 0; row < rows.size(); row++) {
+		const auto name = rows.GetValue(0, row).ToString();
+		if (RunSet(con,
+		           "FROM mysql_configure_pool(catalog_name := " + Value(name).ToSQLString() +
+		               ", max_lifetime_millis := " + POOLED_LIFETIME_MILLIS + ")",
+		           err)) {
+			applied.push_back("mysql pool " + name + " (WHY: follow the host name when it moves to another server)");
+		}
+	}
+}
+
 static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts, vector<string> &applied) {
 	string err;
 	const auto workers =
@@ -91,11 +121,15 @@ static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts,
 	// WHY: each request pinged Postgres with this query up to four times. A connection that died while idle shows
 	// at its first statement instead, where the request takes another connection.
 	const string pinged = "health_check_query = 'SELECT 1'";
+	// WHY: a busy connection was never replaced, so after a switch to another host under the same name the server went
+	// on reading the old one for as long as that ran.
+	const string forever = "coalesce(max_lifetime_millis, 0) = 0";
 
 	// Databases attached after this inherit the settings.
 	auto settings = con.Query("SELECT current_setting('pg_pool_acquire_mode') AS acquire_mode, "
 	                          "current_setting('pg_pool_max_connections') AS max_connections, "
-	                          "current_setting('pg_pool_health_check_query') AS health_check_query");
+	                          "current_setting('pg_pool_health_check_query') AS health_check_query, "
+	                          "current_setting('pg_pool_max_lifetime_millis') AS max_lifetime_millis");
 	if (settings->HasError() || settings->RowCount() != 1) {
 		return; // The postgres extension is not loaded.
 	}
@@ -107,8 +141,12 @@ static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts,
 	if (current->GetValue(2, 0).ToString() == "SELECT 1") {
 		RunSet(con, "SET GLOBAL pg_pool_health_check_query = ''", err);
 	}
+	if (current->GetValue(3, 0).ToString() == "0") {
+		RunSet(con, string("SET GLOBAL pg_pool_max_lifetime_millis = ") + POOLED_LIFETIME_MILLIS, err);
+	}
 
-	auto pools = con.Query("SELECT catalog_name, " + too_small + ", " + pinged + " FROM postgres_configure_pool()");
+	auto pools = con.Query("SELECT catalog_name, " + too_small + ", " + pinged + ", " + forever +
+	                       " FROM postgres_configure_pool()");
 	if (pools->HasError()) {
 		return;
 	}
@@ -121,6 +159,9 @@ static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts,
 		}
 		if (rows.GetValue(2, row).GetValue<bool>()) {
 			changes += ", health_check_query := ''";
+		}
+		if (rows.GetValue(3, row).GetValue<bool>()) {
+			changes += string(", max_lifetime_millis := ") + POOLED_LIFETIME_MILLIS;
 		}
 		if (changes.empty()) {
 			continue;
@@ -392,6 +433,7 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 	}
 
 	TunePostgresPools(con, opts, applied);
+	TuneMySQLPools(con, applied);
 	QuackapiKeepFreedMemory(applied);
 
 	// --- enable_http_metadata_cache ---
