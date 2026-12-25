@@ -550,3 +550,27 @@ query II
 SELECT status, decode(body)::JSON ->> '$.error.message' FROM quackapi_request('POST', '/mcp', '[]');
 ----
 400	A batch has from 1 to 100 messages
+
+# A list is sent as one value for each item, and a named type is described in place, since a tool's schema stands alone.
+statement ok
+CREATE TYPE coat AS ENUM ('fur', 'wool');
+
+statement ok
+CREATE ROUTE pick_coats GET '/pick-coats' MCP TOOL 'Picks coats' PARAM coats coat[] PARAM names VARCHAR[] DEFAULT NULL AS
+SELECT $coats AS coats, $names AS names;
+
+query II
+SELECT schema->'coats', schema->'names'
+FROM (SELECT unnest(json_extract(decode(body), '$.result.tools[*]')) AS tool
+      FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'))), (SELECT 1),
+     LATERAL (SELECT tool->'$.inputSchema.properties' AS schema)
+WHERE tool->>'name' = 'pick_coats';
+----
+{"type":"array","items":{"type":"string","enum":["fur","wool"],"title":"coat"}}	{"type":["array","null"],"items":{"type":"string"},"default":null}
+
+query I
+SELECT decode(body) LIKE '%[{\"coats\":[\"fur\",\"wool\"],\"names\":[\"a, b\"]}]%'
+FROM quackapi_request('POST', '/mcp', rpc('tools/call', json_object('name', 'pick_coats', 'arguments',
+  '{"coats": ["fur", "wool"], "names": ["a, b"]}'::JSON)));
+----
+true

@@ -44,7 +44,7 @@ extras__isnull	{"type":"boolean"}
 limit	{"type":"integer","minimum":1,"maximum":1000,"default":100}
 limit__eq	{"type":"integer"}
 model__contains	{"type":"string"}
-paint	{"type":"string","enum":["red","blue"]}
+paint	{"$ref":"#/components/schemas/paint"}
 paint__in	{"type":"string"}
 seats__gte	{"type":"integer"}
 sort	{"type":"string"}
@@ -66,12 +66,12 @@ FROM spec;
 query I
 SELECT json_extract(many, '$.post.requestBody.content."application/json".schema') FROM spec;
 ----
-{"type":"object","properties":{"id":{"type":"integer"},"model":{"type":"string"},"seats":{"type":"integer"},"paint":{"type":["string","null"],"enum":[null,"red","blue"]},"extras":{},"limit":{"type":["integer","null"]}},"required":["id","model"],"additionalProperties":false}
+{"type":"object","properties":{"id":{"type":"integer"},"model":{"type":"string"},"seats":{"type":"integer"},"paint":{"anyOf":[{"$ref":"#/components/schemas/paint"},{"type":"null"}]},"extras":{},"limit":{"type":["integer","null"]}},"required":["id","model"],"additionalProperties":false}
 
 query IIIII
 SELECT json_keys(many, '$.get.responses'), json_keys(many, '$.post.responses'), json_keys(one, '$.get.responses'), json_keys(one, '$.patch.responses'), json_keys(one, '$.delete.responses') FROM spec;
 ----
-[200, 422]	[201, 422, 403, 409]	[200, 422, 404]	[200, 422, 404, 403, 409]	[204, 422, 404, 403, 409]
+[200, 422]	[201, 422, 403, 409]	[200, 404, 422]	[200, 404, 422, 403, 409]	[204, 404, 422, 403, 409]
 
 query II
 SELECT json_extract_string(many, '$.get.responses.200.content."application/json".schema.type'), json_keys(one, '$.get.responses.200.content."application/json".schema.properties') FROM spec;

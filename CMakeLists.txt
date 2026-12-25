@@ -44,6 +44,7 @@ set(EXTENSION_SOURCES
     src/quackapi_direct_select.cpp
     src/quackapi_group.cpp
     src/quackapi_handler_cache.cpp
+    src/quackapi_handler_statuses.cpp
     src/quackapi_ddl.cpp
     src/quackapi_edge.cpp
     src/quackapi_returns.cpp

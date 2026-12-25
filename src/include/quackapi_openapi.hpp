@@ -33,9 +33,10 @@ struct QuackapiApiInfo {
 //! require_auth → security; CREATE AUTH kinds → components.securitySchemes.
 //! Built-in — not registered in quackapi_routes().
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info = {});
-//! The same document for the given routes only.
-string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes,
-                            const QuackapiApiInfo &info = {});
+//! The same document for the given routes only. `inline_types` writes user-defined types where they are used, with
+//! their name as the title, in place of a reference to components.schemas.
+string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes, const QuackapiApiInfo &info,
+                            bool inline_types);
 
 //! Swagger UI HTML shell that loads /openapi.json (CDN assets).
 string OpenApiDocsHtml(const QuackapiApiInfo &info);
