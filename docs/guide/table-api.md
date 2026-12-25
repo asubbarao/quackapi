@@ -137,8 +137,9 @@ curl -X POST localhost:8000/tasks -H 'Content-Type: application/json' -d '{"id":
 | 403 | a policy denies the write |
 
 Requests that change one row at the same time are retried until each has been applied, for up to five seconds. If you
-also change that table with your own `UPDATE` statements, end them with `RETURNING`: DuckDB can lose one of the two
-updates when only one side does.
+also change that table with your own `UPDATE` statements, end them with `RETURNING`, because DuckDB can lose one of the two
+updates when only one side does. If another table refers to this one, leave `RETURNING` out instead.
+[More on this](routes-and-params.md#when-requests-write-at-the-same-time).
 
 ## Policies
 

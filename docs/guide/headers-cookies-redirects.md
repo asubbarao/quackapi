@@ -252,7 +252,7 @@ A write that breaks a table's own rules answers without any of this:
 
 | The table says | Answer |
 |---|---|
-| `PRIMARY KEY`, `UNIQUE`, `REFERENCES` | **409** |
+| `PRIMARY KEY`, `UNIQUE`, `REFERENCES` | **409**, also for [`UPDATE … RETURNING`](routes-and-params.md#when-requests-write-at-the-same-time) of a row that another table refers to |
 | `NOT NULL` | **422** at `["body","<column>"]` |
 | `CHECK` | **422** at `["body"]` |
 

@@ -440,6 +440,8 @@ private:
 	void SendInPieces(struct QuackapiRequestRun &run, shared_ptr<class QuackapiBodySource> source,
 	                  shared_ptr<void> place, string first, bool more);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	//! Whether a handler that met a write conflict must not run again: no time, no client or no server is left.
+	bool StopsRetrying(const struct QuackapiRouteRun &route) const;
 	//! Runs a registered route for the protocols that offer routes under another shape.
 	QuackapiRouteCaller RouteCaller(DatabaseInstance &db, bool keep_refusals = false);
 

@@ -44,12 +44,17 @@ public:
 	//! Commits the open transaction of `con`, in which the handler ran, together with its answer. Throws when the
 	//! handler's transaction could not commit; nothing is kept then.
 	void Commit(Connection &con, DatabaseInstance &db, const QuackapiKeptAnswer &answer, int64_t keep_sec);
+	//! After Commit() threw: the handler's writes may have been committed, so it must not run again.
+	bool MayHaveCommitted() const {
+		return may_have_committed;
+	}
 
 private:
 	QuackapiState &state;
 	const string key;
 	const string fingerprint;
 	bool running = false;
+	bool may_have_committed = false;
 };
 
 } // namespace duckdb

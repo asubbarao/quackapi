@@ -4,6 +4,7 @@
 #include "quackapi_state.hpp"
 
 #include <chrono>
+#include <mutex>
 #include <random>
 #include <thread>
 
@@ -35,18 +36,31 @@ namespace {
 constexpr int64_t QUACKAPI_WRITE_CONFLICT_RETRY_MS = 5000;
 constexpr int64_t QUACKAPI_WRITE_CONFLICT_MAX_WAIT_US = 16000;
 constexpr idx_t QUACKAPI_DUPLICATE_KEY_RUNS = 3;
+//! Handlers take turns to run again, because of those that collide only one succeeds, and the others slow it down.
+//! None waits longer than this for its turn, so a slow handler does not hold up the rest.
+constexpr int64_t QUACKAPI_WRITE_CONFLICT_TURN_MS = 250;
 
 //! Volatile only because each call gives a new value, or raises. Running them again has no effect outside the
 //! statement.
 bool OnlyGeneratesValues(const string &function_name) {
-	static const char *const NAMES[] = {"random",  "uuid",    "gen_random_uuid", "uuidv4",        "uuidv7",
-	                                    "nextval", "currval", "error",           "quackapi_error"};
-	for (auto name : NAMES) {
-		if (StringUtil::CIEquals(function_name, name)) {
-			return true;
-		}
-	}
-	return false;
+	static const case_insensitive_set_t NAMES {"random",
+	                                           "uuid",
+	                                           "gen_random_uuid",
+	                                           "uuidv4",
+	                                           "uuidv7",
+	                                           "nextval",
+	                                           "currval",
+	                                           "error",
+	                                           "quackapi_error",
+	                                           "quackapi_sign_token",
+	                                           "quackapi_hash_password"};
+	return NAMES.count(function_name) > 0;
+}
+
+//! Table functions that only turn their arguments into rows, and do not say so with is_repeatable.
+bool OnlyReadsArguments(const string &function_name) {
+	static const case_insensitive_set_t NAMES {"unnest", "json_each", "json_tree"};
+	return NAMES.count(function_name) > 0;
 }
 
 bool ExpressionCanRunAgain(const Expression &expression) {
@@ -129,7 +143,8 @@ bool PlanCanRunAgain(LogicalOperator &op) {
 	case LogicalOperatorType::LOGICAL_GET: {
 		auto &get = op.Cast<LogicalGet>();
 		if (!get.GetTable() && (!get.function.is_repeatable || !get.function.is_repeatable(get.bind_data.get())) &&
-		    !(get.bind_data && QuackapiScansRequestBody(*get.bind_data))) {
+		    !(get.bind_data && QuackapiScansRequestBody(*get.bind_data)) &&
+		    !OnlyReadsArguments(get.function.GetName().GetIdentifierName())) {
 			return false;
 		}
 		break;
@@ -179,9 +194,8 @@ bool HandlesDuplicateKeys(LogicalOperator &op) {
 
 //! DuckDB checks the index for a key added after the statement's snapshot, but an upsert looks for the row in the
 //! snapshot. Two first upserts of one key can therefore end in this error, which the next run turns into an update.
-bool IsDuplicateKey(QueryResult &result) {
-	return result.HasError() && result.GetErrorType() == ExceptionType::CONSTRAINT &&
-	       StringUtil::Contains(result.GetError(), "Duplicate key");
+bool IsDuplicateKey(const ErrorData &error) {
+	return error.Type() == ExceptionType::CONSTRAINT && StringUtil::Contains(error.Message(), "Duplicate key");
 }
 
 //! An attached SQLite file has one writer. DuckDB reads the schema before it writes, and SQLite refuses to turn a
@@ -220,9 +234,18 @@ bool HandlerCanRunAgain(Connection &con, const string &sql, const identifier_map
 		if (!QuackapiScript::Is(sql)) {
 			return can_run_again(sql);
 		}
+		// The columns of a LET follow from the types that its parameters had.
+		vector<QuackapiParamSpec> params;
+		for (auto &value : values) {
+			QuackapiParamSpec param;
+			param.name = value.first.GetIdentifierName();
+			param.type = value.second.GetValue().type();
+			param.type_name = param.type.ToString();
+			params.push_back(std::move(param));
+		}
 		bool result = true;
 		QuackapiVisitScript(
-		    con, QuackapiScript::Parse(sql), {},
+		    con, QuackapiScript::Parse(sql), params,
 		    [&](const QuackapiScript::Step &, const string &step_sql) { result = result && can_run_again(step_sql); });
 		return result;
 	} catch (std::exception &) {
@@ -255,7 +278,10 @@ static unique_ptr<QueryResult> ExecuteAgainOnConflict(const std::function<unique
                                                       const std::function<bool(bool &)> &can_run_again,
                                                       const std::function<bool()> &stop) {
 	auto result = execute();
-	if (!QuackapiIsWriteConflict(result->GetErrorObject()) && !IsDuplicateKey(*result)) {
+	auto failed = [&](bool (*with)(const ErrorData &)) {
+		return result && result->HasError() && with(result->GetErrorObject());
+	};
+	if (!failed(QuackapiIsWriteConflict) && !failed(IsDuplicateKey)) {
 		return result;
 	}
 	bool handles_duplicate_keys = false;
@@ -265,8 +291,7 @@ static unique_ptr<QueryResult> ExecuteAgainOnConflict(const std::function<unique
 	// A key that is still a duplicate in later snapshots violates a constraint the upsert does not cover.
 	idx_t duplicate_key_runs = handles_duplicate_keys ? QUACKAPI_DUPLICATE_KEY_RUNS : 0;
 	auto lost_a_race = [&]() {
-		return QuackapiIsWriteConflict(result->GetErrorObject()) ||
-		       (IsDuplicateKey(*result) && duplicate_key_runs-- > 0);
+		return failed(QuackapiIsWriteConflict) || (failed(IsDuplicateKey) && duplicate_key_runs-- > 0);
 	};
 	const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(QUACKAPI_WRITE_CONFLICT_RETRY_MS);
 	std::minstd_rand random(std::random_device {}());
@@ -276,12 +301,14 @@ static unique_ptr<QueryResult> ExecuteAgainOnConflict(const std::function<unique
 		std::this_thread::sleep_for(
 		    std::chrono::microseconds(std::uniform_int_distribution<int64_t>(wait_us / 4, wait_us)(random)));
 		wait_us = MinValue<int64_t>(wait_us * 2, QUACKAPI_WRITE_CONFLICT_MAX_WAIT_US);
+		static std::timed_mutex turn;
+		std::unique_lock<std::timed_mutex> my_turn(turn, std::chrono::milliseconds(QUACKAPI_WRITE_CONFLICT_TURN_MS));
 		if (stop()) {
 			break;
 		}
 		auto next = execute();
 		// An interrupt from `stop` during this run says less than the conflict that preceded it.
-		if (next->HasError() && stop()) {
+		if (next && next->HasError() && stop()) {
 			break;
 		}
 		result = std::move(next);

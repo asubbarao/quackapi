@@ -35,6 +35,29 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/pets/9');
 ----
 404	{"detail":"No pet 9"}
 
+# DuckDB deletes and inserts the row for RETURNING, which the foreign key forbids. The answer says what to do instead.
+statement ok
+ALTER TABLE owners ADD COLUMN visits INTEGER DEFAULT 0;
+
+statement ok
+CREATE ROUTE visit POST '/owners/:id/visit' AS UPDATE owners SET visits = visits + 1 WHERE id = $id::INTEGER RETURNING visits;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/owners/1/visit');
+----
+409	{"detail":"Violates foreign key constraint because key \"owner: 1\" is still referenced by a foreign key in a different table. DuckDB refuses UPDATE ... RETURNING on such a row too: leave out RETURNING and SELECT the row in the next statement"}
+
+statement ok
+CREATE OR REPLACE ROUTE visit POST '/owners/:id/visit' ENVELOPE object AS $$
+  UPDATE owners SET visits = visits + 1 WHERE id = $id::INTEGER;
+  SELECT visits FROM owners WHERE id = $id::INTEGER;
+$$;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/owners/1/visit');
+----
+200	{"visits":1}
+
 # In a CASE, next to any type, with a structured detail and headers.
 statement ok
 CREATE ROUTE teapot GET '/teapot/:n' AS

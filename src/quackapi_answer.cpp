@@ -117,7 +117,14 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer)
 	    StringUtil::Contains(lower, "violates foreign key constraint") ||
 	    StringUtil::Contains(lower, "violates exclusion constraint")) {
 		answer.status = 409;
-		answer.body = DetailBody(message);
+		// DuckDB's last sentence sends the reader to its own documentation.
+		const auto hint = message.find(" If this is an unexpected constraint violation");
+		answer.body =
+		    DetailBody(hint == string::npos || !StringUtil::Contains(lower, "still referenced")
+		                   ? message
+		                   : message.substr(0, hint) +
+		                         " DuckDB refuses UPDATE ... RETURNING on such a row too: leave out RETURNING and "
+		                         "SELECT the row in the next statement");
 		return true;
 	}
 	if (constraint && StringUtil::Contains(lower, "not null constraint failed")) {

@@ -1073,7 +1073,8 @@ private:
 			    {{message, GraphqlLocation(), path, status == 409 ? GRAPHQL_CONFLICT : GRAPHQL_BAD_USER_INPUT}});
 		}
 		if (QuackapiIsWriteConflict(result.GetErrorObject())) {
-			throw GraphqlException({{result.GetError(), GraphqlLocation(), path, GRAPHQL_CONFLICT}});
+			throw GraphqlException(
+			    {{string(QUACKAPI_WRITE_CONFLICT_DETAIL) + ".", GraphqlLocation(), path, GRAPHQL_CONFLICT}});
 		}
 		if (execution.hide_errors) {
 			fprintf(stderr, "quackapi: internal error: %s\n", result.GetError().c_str());

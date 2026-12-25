@@ -2594,7 +2594,8 @@ bool SetHandlerError(quackapi_httplib::Response &res, const ErrorData &error) {
 
 void SetWriteConflict(quackapi_httplib::Response &res, const string &error) {
 	fprintf(stderr, "quackapi: write conflict → 409: %s\n", error.c_str());
-	SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(error) + "\"}");
+	res.set_header("Retry-After", "1");
+	SetJson(res, 409, "{\"detail\":\"" + string(QUACKAPI_WRITE_CONFLICT_DETAIL) + "\"}");
 }
 
 //! Collect request headers into a case-insensitive map (first value wins).
@@ -4469,6 +4470,9 @@ struct QuackapiRequestRun {
 	bool in_transaction = false;
 	//! The handler ran to its end, and the response holds its answer rather than an error.
 	bool handler_answered = false;
+	//! With in_transaction, for the caller to decide on another run: the handler, and the error it ended in.
+	vector<QuackapiRanStatement> ran;
+	ErrorData handler_error;
 };
 
 //! How long the SQL of this request may take: the route's TIMEOUT, or else the server's query_timeout_ms.
@@ -6117,6 +6121,10 @@ bool QuackapiHttpServer::ServeJob(QuackapiRequestRun &run, QuackapiRouteRun &rou
 	return true;
 }
 
+bool QuackapiHttpServer::StopsRetrying(const QuackapiRouteRun &route) const {
+	return route.deadline->Expired() || route.deadline->Disconnected() || (server && !is_running.load());
+}
+
 //! What makes two requests the same request, apart from their headers.
 static string RequestFingerprint(const quackapi_httplib::Request &req, const string &media) {
 	vector<string> parts {req.method, req.target, media, req.body};
@@ -6200,23 +6208,45 @@ bool QuackapiHttpServer::ServeIdempotentRoute(QuackapiRequestRun &run, QuackapiR
 		Connection &con;
 		void (*const finish_step)(void *);
 	};
-	{
+	const auto headers = res.headers;
+	const auto status = res.status;
+	auto clear_answer = [&]() {
+		res.headers = headers;
+		res.status = status;
+		res.body.clear();
+		run.handler_answered = false;
+		run.own_answer = false;
+	};
+	// The handler, its answer and the key are one transaction, so a conflict in any of them undoes all three.
+	auto run_and_commit = [&]() -> unique_ptr<QueryResult> {
+		clear_answer();
+		run.ran.clear();
+		run.handler_error = ErrorData();
 		OwnTransaction transaction(run, con);
 		CollectRouteParameters(run, route);
-		if (run.handler_answered && res.body.size() <= static_cast<size_t>(options.max_response_bytes)) {
-			try {
-				keyed.Commit(con, *run.db, KeepAnswer(res), definition.idempotency_keep_sec);
-				run.state->JobSignal()->Notify();
-			} catch (std::exception &ex) {
-				ErrorData failed(ex);
-				res.headers.clear();
-				if (QuackapiIsWriteConflict(failed)) {
-					SetJson(res, 409, "{\"detail\":\"" + QuackapiJsonEscape(failed.Message()) + "\"}");
-				} else {
-					SetInternalError(options, res, failed.Message());
-				}
-			}
+		if (run.handler_error.HasError()) {
+			return make_uniq<QueryResult>(run.handler_error);
 		}
+		if (!run.handler_answered || res.body.size() > static_cast<size_t>(options.max_response_bytes)) {
+			return nullptr;
+		}
+		try {
+			keyed.Commit(con, *run.db, KeepAnswer(res), definition.idempotency_keep_sec);
+			run.state->JobSignal()->Notify();
+		} catch (std::exception &ex) {
+			ErrorData failed(ex);
+			if (!keyed.MayHaveCommitted() && QuackapiIsWriteConflict(failed)) {
+				return make_uniq<QueryResult>(std::move(failed));
+			}
+			clear_answer();
+			SetInternalError(options, res, failed.Message());
+		}
+		return nullptr;
+	};
+	auto failed = QuackapiExecuteTransaction(con, run.ran, run_and_commit, [&]() { return StopsRetrying(route); });
+	if (failed && QuackapiIsWriteConflict(failed->GetErrorObject())) {
+		clear_answer();
+		SetWriteConflict(res, failed->GetError());
 	}
 	run.finish_step(run.finish_argument);
 	return true;
@@ -7632,7 +7662,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 	auto &transaction = *route.transaction;
 	{
 		auto stop_retrying = [&]() {
-			return deadline.Expired() || deadline.Disconnected() || (server && !is_running.load());
+			return StopsRetrying(route);
 		};
 		unique_ptr<QueryResult> result;
 		unique_ptr<QuackapiDirectResult> direct;
@@ -7688,9 +7718,12 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			transaction.Rollback();
 			run.execution_path = QuackapiExecutionPath::PLANNED;
 			auto script = QuackapiScript::Parse(handler_sql);
-			result = QuackapiExecuteHandler(
-			    con, handler_sql, named_values, [&]() { return QuackapiRunScript(con, script, named_values); },
-			    [&]() { return run.in_transaction || stop_retrying(); });
+			auto execute = [&]() {
+				return QuackapiRunScript(con, script, named_values);
+			};
+			result = run.in_transaction
+			             ? execute()
+			             : QuackapiExecuteHandler(con, handler_sql, named_values, execute, stop_retrying);
 		} else if (!route.table_read_back->empty()) {
 			run.execution_path = QuackapiExecutionPath::PLANNED;
 			result = QuackapiRunTableUpdate(con, handler_sql, *route.table_read_back, named_values,
@@ -7760,13 +7793,19 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				}
 			}
 		} else if (run.in_transaction) {
-			// A conflict has already spoiled the transaction, so a second run in it would only fail again.
+			// A conflict spoils the whole transaction, so running again is for the one who opened it.
 			run.execution_path = QuackapiExecutionPath::REPLANNED;
 			result = prepared->Execute(named_values);
 		} else {
 			run.execution_path = QuackapiExecutionPath::REPLANNED;
 			result = QuackapiExecuteHandler(
 			    con, handler_sql, named_values, [&]() { return prepared->Execute(named_values); }, stop_retrying);
+		}
+		if (run.in_transaction) {
+			run.ran = {{handler_sql, named_values}};
+			if (result && result->HasError()) {
+				run.handler_error = result->GetErrorObject();
+			}
 		}
 		if (result && result->HasError()) {
 			// Preserve the status mapping while returning DuckDB's diagnostic so clients can fix bad input.
@@ -7789,7 +7828,9 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			if (match.route->table_api && !write_conflict && QuackapiTableError(*result, table_status, table_error)) {
 				SetJson(res, table_status, std::move(table_error));
 			} else if (write_conflict) {
-				SetWriteConflict(res, err);
+				if (!run.in_transaction) {
+					SetWriteConflict(res, err);
+				}
 			} else if (SetHandlerError(res, result->GetErrorObject())) {
 				// Nothing left to do.
 			} else if (limit_neg) {
