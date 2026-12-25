@@ -132,3 +132,15 @@ SELECT status = 200
 FROM quackapi_selfdispatch('SELECT unnest([1, 2]) AS value');
 ----
 true
+
+# The answer can be kept in a LET, where the types in it become text.
+statement ok
+CREATE ROUTE kept POST '/kept' AS $$
+  LET r AS SELECT quackapi_selfdispatch('SELECT 42 AS n') AS r;
+  SELECT r.status, r.columns[1].name AS name, r.columns[1].type AS type, r.rows[1].n::INTEGER AS n FROM r;
+$$;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/kept');
+----
+200	[{"status":200,"name":"n","type":"INTEGER","n":42}]

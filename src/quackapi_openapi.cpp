@@ -16,6 +16,7 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 
 #include "quackapi_auth.hpp"
+#include "quackapi_jobs.hpp"
 #include "quackapi_row_writer.hpp"
 #include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
@@ -460,9 +461,12 @@ static string JobPaths(const string &security) {
 	       R"({"type":"object","properties":{"job_id":{"type":"string"},"route":{"type":"string"},)"
 	       R"("status":{"type":"string","enum":["queued","running","done","failed"]},"attempts":{"type":"integer"},)"
 	       R"("created_at":{"type":"string","format":"date-time"},"finished_at":{"type":["string","null"],"format":"date-time"},"status_url":{"type":"string"},)"
-	       R"("error":{"type":"string"},"response_status":{"type":"integer"},"result_url":{"type":"string"},)"
+	       R"("progress":{"type":"number"},"message":{"type":"string"},"error":{"type":"object"},"response_status":{"type":"integer"},"result_url":{"type":"string"},)"
 	       R"("result":{}}}}}})" +
-	       not_found + "},\"security\":" + security + "}}" +
+	       not_found + "},\"security\":" + security + "}," +
+	       R"("delete":{"operationId":"cancel_job","summary":"Cancels a background job that has not ended",)" +
+	       PARAMETER + R"(,"responses":{"200":{"description":"The job, which is now failed"},)" +
+	       ErrorResponseOas("409", "The job had ended") + not_found + "},\"security\":" + security + "}}" +
 	       string(
 	           R"(,"/jobs/{job_id}/result":{"get":{"operationId":"job_result","summary":"The answer of a background job",)") +
 	       PARAMETER + R"(,"responses":{"200":{"description":"The route's own answer, with its own status"},)" +
@@ -648,8 +652,9 @@ private:
 
 	//! Whether the handler gets this parameter from something other than what the client names.
 	bool IsInternal(const string &name) const {
-		if (IsClaimsParamName(name) || name == "request_id" || name == "trace_id" || name == "span_id" ||
-		    (!route.page_keys.empty() && QuackapiIsPageKeyParameter(name))) {
+		if (IsClaimsParamName(name) ||
+		    (!route.async_queue.empty() && !FindSpec(name) && QuackapiIsJobParameter(name)) || name == "request_id" ||
+		    name == "trace_id" || name == "span_id" || (!route.page_keys.empty() && QuackapiIsPageKeyParameter(name))) {
 			return true;
 		}
 		auto spec = FindSpec(name);

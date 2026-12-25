@@ -167,7 +167,11 @@ def test_async(app):
         refused = app.request("GET", address, headers=BOB)
         missing = app.request("GET", "/jobs/job_" + "0" * 32, headers=BOB)
         assert (refused.status, refused.body) == (missing.status, missing.body) == (404, b'{"detail":"Not Found"}')
-    assert app.request("DELETE", path, headers=ANN).status == 404
+    # Nobody else cancels it either, and what has ended cannot be cancelled.
+    assert app.request("DELETE", path).status == 401
+    assert app.request("DELETE", path, headers=BOB).status == 404
+    assert app.request("DELETE", path, headers=ANN).status == 409
+    assert app.request("DELETE", path + "/result", headers=ANN).status == 404
     assert app.request("GET", path + "/other", headers=ANN).status == 404
 
     # The handler's own status, headers and body, in the format that the client asked for.
@@ -211,7 +215,9 @@ def test_async_failures(app):
     path = app.request("POST", "/fails/503").headers["Location"]
     job = app.job(path)
     assert job["status"] == "failed" and job["attempts"] == 3 and job["response_status"] == 503, job
-    assert "try later" in job["error"], job
+    assert job["error"] == {"detail": "try later"}, job
+    listed = app.sql(f"SELECT route, status, attempts, error FROM quackapi_async_jobs() WHERE job_id = '{path[6:]}';")
+    assert listed == [{"route": "fails", "status": "failed", "attempts": 3, "error": "try later"}], listed
     assert app.request("GET", path + "/result").status == 503
     # A refusal is not.
     job = app.job(app.request("POST", "/fails/404").headers["Location"])
@@ -229,6 +235,39 @@ def test_async_failures(app):
     assert app.sql(f"SELECT quackapi_cancel_request('{path[6:]}') AS ok;") == [{"ok": True}]
     job = app.job(path)
     assert job["status"] == "failed" and job["attempts"] == 1 and job["response_status"] == 503, job
+    assert job["error"] == {"detail": "Job cancelled"}, job
+
+
+def test_cancel_and_progress(app):
+    """A job is cancelled in every state, tells how far it is, and knows its own id."""
+    # Running, by its caller.
+    path = app.request("POST", "/slow/unlimited").headers["Location"]
+    app.job(path, until=("running",))
+    cancelled = app.request("DELETE", path)
+    assert cancelled.status == 200 and cancelled.json()["status"] == "failed", cancelled
+    deadline = time.monotonic() + 5
+    while app.sql("SELECT count(*) AS n FROM quackapi_active_requests() WHERE route_name = 'slow_unlimited';")[0]["n"]:
+        assert time.monotonic() < deadline, "the handler still runs"
+        time.sleep(0.05)
+    # Waiting for its next try.
+    path = app.request("POST", "/fails-slowly").headers["Location"]
+    deadline = time.monotonic() + 10
+    while (job := app.request("GET", path).json())["status"] != "queued" or job["attempts"] != 1:
+        assert time.monotonic() < deadline, job
+        time.sleep(0.02)
+    assert app.sql(f"SELECT quackapi_cancel_request('{path[6:]}') AS ok;") == [{"ok": True}]
+    job = app.job(path)
+    assert job["attempts"] == 1 and job["error"] == {"detail": "Job cancelled"}, job
+    assert app.request("GET", path + "/result").status == 503
+
+    # A client cannot say which job this is.
+    path = app.request("POST", "/progress", {"job_id": "job_" + "0" * 32}).headers["Location"]
+    deadline = time.monotonic() + 10
+    while "progress" not in (job := app.request("GET", path).json()):
+        assert time.monotonic() < deadline and job["status"] in ("queued", "running"), job
+        time.sleep(0.02)
+    assert job["status"] == "running" and job["progress"] == 50.0 and job["message"] == "half", job
+    assert app.job(path)["result"] == [{"id": path[6:], "attempt": 1}]
 
 
 def test_policy(app):
@@ -330,6 +369,13 @@ CREATE ROUTE batch POST '/batch' ASYNC PARAM id INTEGER AS $$
 $$;
 CREATE ROUTE measure POST '/measure' ASYNC PARAM file UPLOAD AS SELECT octet_length($file.content) AS bytes, $file.filename AS name;
 CREATE ROUTE fails POST '/fails/:code' ASYNC AS SELECT quackapi_error($code::INTEGER, 'try later') AS e;
+CREATE QUEUE patient WITH (max_attempts = 5, backoff_base_seconds = 60);
+CREATE ROUTE fails_slowly POST '/fails-slowly' ASYNC (queue = patient) AS SELECT quackapi_error(503, 'try later') AS e;
+CREATE ROUTE progress POST '/progress' ASYNC AS $$
+  SELECT quackapi_job_progress($job_id, 50, 'half');
+  SELECT sleep_ms(1500);
+  SELECT $job_id AS id, $job_attempt AS attempt;
+$$;
 CREATE ROUTE slow_limited POST '/slow/limited' ASYNC (timeout = '1s') AS SELECT {SLOW.format(n=1000000)} AS n;
 CREATE ROUTE slow_unlimited POST '/slow/unlimited' ASYNC (timeout = '1h') AS SELECT {SLOW.format(n=1000000)} AS n;
 
@@ -529,7 +575,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as directory:
         app = start(Path(directory) / "app.db", SETUP)
-        for test in (test_async, test_async_failures, test_idempotency, test_other_database):
+        for test in (test_async, test_async_failures, test_cancel_and_progress, test_idempotency, test_other_database):
             test(app)
             print("ok", test.__name__)
         app.sql(POLICY)

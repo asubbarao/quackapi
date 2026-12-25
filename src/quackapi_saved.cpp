@@ -29,6 +29,7 @@
 #include "quackapi_api_keys.hpp"
 #include "quackapi_arrow.hpp"
 #include "quackapi_auth.hpp"
+#include "quackapi_jobs.hpp"
 #include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
@@ -300,8 +301,8 @@ void Fields(V &v, QuackapiRoute &route) {
 	       body_type, body_blob, body_arrow, body_columns, group_name, docs, stream, cache, cache_ttl_ms, page_keys,
 	       max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format, response_envelope,
 	       empty_status, empty_body, timeout_sec, schedule, table_api, mcp_description, async_queue, async_timeout_sec,
-	       async_keep_sec, idempotency_header, idempotency_required, idempotency_shared, idempotency_keep_sec, returns,
-	       cors, forbid_extra] = route;
+	       async_keep_sec, async_priority, idempotency_header, idempotency_required, idempotency_shared,
+	       idempotency_keep_sec, returns, cors, forbid_extra] = route;
 	auto &[summary, description, tags, deprecated, hidden, openapi] = docs;
 	v.Field("name", name);
 	v.Field("method", method);
@@ -346,6 +347,7 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("async_queue", async_queue);
 	v.Field("async_timeout_sec", async_timeout_sec);
 	v.Field("async_keep_sec", async_keep_sec);
+	v.Field("async_priority", async_priority);
 	v.Field("idempotency_header", idempotency_header);
 	v.Field("idempotency_required", idempotency_required);
 	v.Field("idempotency_shared", idempotency_shared);
@@ -1692,6 +1694,10 @@ vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
 	state.in_use = true;
 	state.read_only = table.ReadOnly();
 	state.include_secrets = format.include_secrets;
+	if (!state.read_only) {
+		// CREATE QUEUE and CREATE ROUTE ... ASYNC would have done it.
+		QuackapiUpgradeJobTables(db);
+	}
 	return DescribeDefinitions(db, table.GetConnection(), definitions);
 }
 

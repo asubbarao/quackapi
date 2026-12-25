@@ -20,6 +20,7 @@ namespace duckdb {
 
 class Connection;
 class QuackapiJobLease;
+struct QuackapiDelivery;
 
 //===--------------------------------------------------------------------===//
 // Incoming
@@ -45,6 +46,12 @@ struct QuackapiWebhookOutcome {
 	bool delivered = false;
 	bool retry = true;
 	string error;
+	//! What quackapi_webhook_attempts tells about it. Status 0: there was no answer.
+	string webhook;
+	string url;
+	int status = 0;
+	double duration_ms = 0;
+	string answer;
 };
 
 ParserExtension WebhookDdlParserExtension();
@@ -52,6 +59,11 @@ ParserExtension WebhookDdlParserExtension();
 void RegisterQuackapiWebhookFunctions(ExtensionLoader &loader);
 //! One attempt at sending the message of a claimed job.
 QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobLease &lease);
+//! Adds a row to quackapi_webhook_attempts.
+void QuackapiLogWebhookAttempt(DatabaseInstance &db, const QuackapiDelivery &delivery,
+                               const QuackapiWebhookOutcome &outcome);
+//! Deletes at most `limit` attempts of messages that are gone, and tells how many.
+idx_t QuackapiPurgeWebhookAttempts(Connection &con, idx_t limit);
 //! Deletes the messages of these webhooks' queues that ended a week ago.
 static constexpr int64_t QUACKAPI_KEEP_MESSAGES_SEC = 7 * 86400;
 

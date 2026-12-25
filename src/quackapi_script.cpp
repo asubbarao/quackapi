@@ -2,6 +2,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/prepared_statement.hpp"
@@ -67,13 +68,25 @@ void Check(QueryResult &result) {
 	}
 }
 
+//! A table column cannot hold a TYPE, which the answers of quackapi_get() and quackapi_selfdispatch() have inside. It
+//! is kept as the type's name; the appender casts.
+LogicalType LetColumnType(const LogicalType &type) {
+	// A bare parameter has no type while planning; as in every other place, it is then text.
+	const auto becomes_text = [](const LogicalType &part) {
+		return part.id() == LogicalTypeId::UNKNOWN || part.id() == LogicalTypeId::TYPE;
+	};
+	if (!TypeVisitor::Contains(type, becomes_text)) {
+		return type;
+	}
+	return TypeVisitor::VisitReplace(
+	    type, [&](const LogicalType &part) { return becomes_text(part) ? LogicalType(LogicalType::VARCHAR) : part; });
+}
+
 void CreateLetTable(Connection &con, const string &name, const vector<string> &names,
                     const vector<LogicalType> &types) {
 	string columns;
 	for (idx_t i = 0; i < names.size(); i++) {
-		// A bare parameter has no type while planning; as in every other place, it is then text.
-		auto &type = types[i].id() == LogicalTypeId::UNKNOWN ? LogicalType::VARCHAR : types[i];
-		columns += (i == 0 ? "" : ", ") + QuackapiQuoteIdentifier(names[i]) + " " + type.ToString();
+		columns += (i == 0 ? "" : ", ") + QuackapiQuoteIdentifier(names[i]) + " " + LetColumnType(types[i]).ToString();
 	}
 	Check(*con.Query("CREATE TEMP TABLE " + QuackapiQuoteIdentifier(name) + " (" + columns + ")"));
 }

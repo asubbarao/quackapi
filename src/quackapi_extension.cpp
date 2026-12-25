@@ -48,7 +48,9 @@
 #include "quackapi_from_x.hpp"
 #include "quackapi_graphql.hpp"
 #include "quackapi_http_fetch.hpp"
+#include "quackapi_jobs.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_route_call.hpp"
 #include "quackapi_queue.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_saved.hpp"
@@ -1373,6 +1375,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Backing store is the plain quackapi_jobs table; worker = compose cronjob.
 	RegisterQuackapiQueueFunctions(loader);
 	RegisterQuackapiWebhookFunctions(loader);
+	RegisterQuackapiJobFunctions(loader);
+	RegisterQuackapiRunRoute(loader);
 	RegisterQuackapiErrorFunction(loader);
 	RegisterQuackapiPasswordFunctions(loader);
 	QuackapiRegister(loader, GetQuackapiMiddlewaresFunction());

@@ -58,7 +58,7 @@ DROP ROUTE <name>;
 | **TIMEOUT** / **WITH (timeout_sec)** | How long the handler may run before the client gets a 504, and how long one socket read or write may take, in seconds (also `'30s'` / `'5m'` / `'1h'`, max 24h). Without it the server's `query_timeout_ms`, `read_timeout_sec` and `write_timeout_sec` apply, 30 seconds each. Synonyms: `TIMEOUT 180` or `WITH (timeout_sec := 180)`. |
 | **GROUP / IN GROUP** | Join group prefix + inherit auth/tags |
 | **MCP TOOL** | Offer the route to AI assistants at `POST /mcp`. The description is required. See [routes as tools](../guide/mcp-tools.md) |
-| **ASYNC** | Answer 202 with a job id at once and run the handler in the background. Status at `/jobs/<id>`, answer at `/jobs/<id>/result`. It can run more than once. See [background jobs](../guide/background-jobs.md) |
+| **ASYNC** | Answer 202 with a job id at once and run the handler in the background. Status at `/jobs/<id>`, answer at `/jobs/<id>/result`; `DELETE /jobs/<id>` cancels it. Options: `queue`, `timeout`, `keep`, `priority`. It can run more than once. See [background jobs](../guide/background-jobs.md) |
 | **IDEMPOTENT** | A repeated request with the same `Idempotency-Key` gets the first answer. `POST`, `PUT`, `PATCH`, `DELETE`; needs `REQUIRE` unless `shared_keys = true`. See [repeating a request safely](../guide/idempotency.md) |
 | **BODY SCHEMA** | Quoted JSON Schema string; the `json_schema` extension is loaded when the route is created (from [Query.Farm's repository](../guide/install.md#extensions-that-quackapi-can-use)); may appear before or after PARAM |
 | **BODY TYPE** | Quoted DuckDB `json_transform` structure; native typed body validation; may appear before or after PARAM |
@@ -364,7 +364,7 @@ DROP WEBHOOK <name>;
 ```
 
 The secret is 24 to 64 bytes in base64. Without `URL`, each message names its address. Send with
-`quackapi_send_webhook`. See [webhooks](../guide/webhooks.md#sending).
+`quackapi_send_webhook`. Attempts are listed in the table `quackapi_webhook_attempts`. See [webhooks](../guide/webhooks.md#sending).
 
 **Example:**
 
