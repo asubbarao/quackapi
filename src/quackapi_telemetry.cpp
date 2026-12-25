@@ -46,10 +46,6 @@ const char *QuackapiExecutionPathName(QuackapiExecutionPath path) {
 // Columns
 //===--------------------------------------------------------------------===//
 
-static Value TextOrNull(const string &text) {
-	return text.empty() ? Value() : Value(text);
-}
-
 template <QuackapiStage STAGE>
 static Value StageValue(const QuackapiRequestRecord &record) {
 	const auto ms = record.stages[STAGE];
@@ -95,11 +91,11 @@ const vector<QuackapiRequestColumn> &QuackapiRequestColumns() {
 	     }},
 	    {"route_name", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.route_name);
+		     return QuackapiTextOrNull(record.route_name);
 	     }},
 	    {"route_path", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.route_path);
+		     return QuackapiTextOrNull(record.route_path);
 	     }},
 	    {"status", LogicalType::INTEGER,
 	     [](const Record &record) {
@@ -133,27 +129,27 @@ const vector<QuackapiRequestColumn> &QuackapiRequestColumns() {
 	     }},
 	    {"http_version", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.http_version);
+		     return QuackapiTextOrNull(record.http_version);
 	     }},
 	    {"error_type", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.error_type);
+		     return QuackapiTextOrNull(record.error_type);
 	     }},
 	    {"error_message", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.error_message);
+		     return QuackapiTextOrNull(record.error_message);
 	     }},
 	    {"trace_id", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.trace_id);
+		     return QuackapiTextOrNull(record.trace_id);
 	     }},
 	    {"span_id", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.span_id);
+		     return QuackapiTextOrNull(record.span_id);
 	     }},
 	    {"parent_span_id", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.parent_span_id);
+		     return QuackapiTextOrNull(record.parent_span_id);
 	     }},
 	    {"sampled", LogicalType::BOOLEAN,
 	     [](const Record &record) {

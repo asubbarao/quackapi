@@ -1,7 +1,7 @@
 #include "quackapi_util.hpp"
 
 #include "duckdb/common/exception.hpp"
-#include "yyjson.hpp"
+#include "quackapi_yyjson.hpp"
 
 namespace duckdb {
 
@@ -46,6 +46,23 @@ string QuackapiMergeJson(const string &json, const string &patch) {
 		throw InternalException("Failed to write merged JSON");
 	}
 	return string(text.get(), length);
+}
+
+QuackapiJsonDocument QuackapiReadJson(const string &text) {
+	using namespace duckdb_yyjson; // NOLINT
+	return QuackapiJsonDocument(yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free);
+}
+
+string QuackapiWriteJson(duckdb_yyjson::yyjson_val *value) {
+	size_t size = 0;
+	std::unique_ptr<char, decltype(&free)> text(
+	    duckdb_yyjson::yyjson_val_write(value, duckdb_yyjson::YYJSON_WRITE_NOFLAG, &size), free);
+	return text ? string(text.get(), size) : string("null");
+}
+
+string QuackapiJsonString(duckdb_yyjson::yyjson_val *value) {
+	using namespace duckdb_yyjson; // NOLINT
+	return yyjson_is_str(value) ? string(yyjson_get_str(value), yyjson_get_len(value)) : string();
 }
 
 } // namespace duckdb

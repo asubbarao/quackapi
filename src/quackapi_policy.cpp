@@ -1346,15 +1346,6 @@ bool QuackapiGetTableWritePolicy(DatabaseInstance &db, const string &table_name,
 	return allowed;
 }
 
-bool HandlerTouchesPoliciedTable(DatabaseInstance &db, const string &handler_sql, const string &tenant_database) {
-	bool deny_unauthenticated = false;
-	string policy_error;
-	string rewritten;
-	RewriteHandlerWithPoliciesAst(db, handler_sql, false, deny_unauthenticated, policy_error, tenant_database,
-	                              rewritten);
-	return deny_unauthenticated || !policy_error.empty();
-}
-
 string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &handler_sql, bool authenticated,
                                   bool &deny_unauthenticated, string &policy_error, const string &tenant_database) {
 	string parsed_rewrite;

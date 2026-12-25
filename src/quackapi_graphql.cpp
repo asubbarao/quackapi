@@ -556,10 +556,6 @@ vector<vector<Value>> SnapshotGraphqlTableEntries(ClientContext &context, const 
 	return entries;
 }
 
-Value TextList(const vector<string> &items) {
-	return Value::LIST(LogicalType::VARCHAR, vector<Value>(items.begin(), items.end()));
-}
-
 } // namespace
 
 ParserExtension GraphqlDdlParserExtension() {
@@ -589,9 +585,9 @@ void RegisterQuackapiGraphql(ExtensionLoader &loader) {
 	                             [](const QuackapiGraphqlRelation &relation) -> vector<Value> {
 		                             return {Value(relation.name),
 		                                     Value(relation.table),
-		                                     TextList(relation.columns),
+		                                     QuackapiTextList(relation.columns),
 		                                     Value(relation.target),
-		                                     TextList(relation.target_columns),
+		                                     QuackapiTextList(relation.target_columns),
 		                                     relation.inverse.empty() ? Value() : Value(relation.inverse)};
 	                             }));
 	QuackapiRegister(
@@ -627,14 +623,14 @@ void RegisterQuackapiGraphql(ExtensionLoader &loader) {
 		                return {Value(route.name),
 		                        Value(route.method),
 		                        Value(route.path),
-		                        TextList(tables),
+		                        QuackapiTextList(tables),
 		                        route.require_auth.empty() ? Value() : Value(route.require_auth),
 		                        number(route.limit),
-		                        TextList(writable),
+		                        QuackapiTextList(writable),
 		                        number(route.max_depth),
 		                        number(route.max_rows),
 		                        route.introspection.empty() ? Value() : Value::BOOLEAN(route.introspection == "true"),
-		                        TextList(routes),
+		                        QuackapiTextList(routes),
 		                        route.require_scope.empty() ? Value() : Value(route.require_scope)};
 	                }));
 
