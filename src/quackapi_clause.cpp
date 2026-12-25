@@ -200,6 +200,15 @@ string QuackapiConsumeOptions(string &rest,
 	}
 }
 
+string QuackapiParseFlag(const string &key, const string &value, bool &flag) {
+	auto lower = StringUtil::Lower(value);
+	if (lower != "true" && lower != "false") {
+		return key + " must be true or false";
+	}
+	flag = lower == "true";
+	return string();
+}
+
 bool QuackapiParseDuration(const string &raw, const QuackapiDurationRule &rule, int64_t &milliseconds, string &error) {
 	const string noun = rule.noun;
 	auto text = QuackapiTrim(raw);

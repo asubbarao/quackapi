@@ -245,7 +245,8 @@ curl -X POST http://127.0.0.1:8000/photos -F photos=@cat.png -F photos=@dog.png
 ```
 
 A file has `filename`, `content_type`, `size` and `content`, a `BLOB` with the exact bytes. The name and type are what
-the client says, so do not trust them. `PARAM cover UPLOAD DEFAULT NULL` makes a file optional. `/docs` shows a file
+the client says, so do not trust them. `PARAM cover UPLOAD DEFAULT NULL` makes a file optional. A text value among the files of an
+`UPLOAD[]` is a 422. `/docs` shows a file
 picker for each.
 
 ---

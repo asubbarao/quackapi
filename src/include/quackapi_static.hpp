@@ -47,6 +47,10 @@ bool QuackapiStaticHasFile(const QuackapiStaticFolder &folder, const string &pat
 bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_httplib::Request &req,
                              quackapi_httplib::Response &res, idx_t max_body, bool in_memory, bool everyone);
 
+//! Answers the part of a 200 that a GET or HEAD asks for with Range: 206, or 416 when it is outside. Reads the ETag and
+//! Last-Modified that `res` already has. An answer that says itself what ranges it takes is left alone.
+void QuackapiServeRanges(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+
 //! Parser extension for CREATE [OR REPLACE] / DROP STATIC.
 ParserExtension StaticDdlParserExtension();
 //! quackapi_statics()

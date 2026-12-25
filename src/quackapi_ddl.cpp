@@ -271,9 +271,6 @@ string RouteClauses::Target() {
 	if (!QuackapiConsumeQuoted(rest, route.pattern)) {
 		return "Unterminated route pattern";
 	}
-	if (route.pattern.empty()) {
-		return "Route pattern must not be empty";
-	}
 	return string();
 }
 
@@ -949,8 +946,8 @@ string RouteClauses::Parse() {
 	if (route.response_envelope == "object" && route.response_format != "json") {
 		return "ENVELOPE object requires FORMAT json (default)";
 	}
-	// A grouped route may give a path relative to the group's prefix.
-	if (route.group_name.empty() && route.pattern[0] != '/') {
+	// A grouped route may give a path relative to the group's prefix, or '' for the prefix itself.
+	if (route.group_name.empty() && !StringUtil::StartsWith(route.pattern, "/")) {
 		return "Route pattern must start with '/'";
 	}
 

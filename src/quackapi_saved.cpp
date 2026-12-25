@@ -207,7 +207,8 @@ void Fields(V &v, QuackapiWebhook &webhook) {
 
 template <class V>
 void Fields(V &v, QuackapiMount &mount) {
-	auto &[name, path, target, require_auth, auth_optional, require_scope, cors] = mount;
+	auto &[name, path, target, require_auth, auth_optional, require_scope, cors, headers, headers_missing,
+	       forward_credential] = mount;
 	v.Field("name", name);
 	v.Field("path", path);
 	v.Field("target", target);
@@ -215,6 +216,9 @@ void Fields(V &v, QuackapiMount &mount) {
 	v.Field("auth_optional", auth_optional);
 	v.Field("require_scope", require_scope);
 	v.Field("cors", cors);
+	v.Secret("headers", headers);
+	v.Field("headers_missing", headers_missing);
+	v.Field("forward_credential", forward_credential);
 }
 
 template <class V>
@@ -1040,6 +1044,9 @@ vector<SavedRow> EncodeRows(Definitions &definitions, bool include_secrets, cons
 	for (auto &login : definitions.logins) {
 		login.secret_missing = login.secret_missing || (!include_secrets && !login.client_secret.empty());
 	}
+	for (auto &mount : definitions.mounts) {
+		mount.headers_missing = mount.headers_missing || (!include_secrets && !mount.headers.empty());
+	}
 	vector<SavedRow> rows;
 	rows.push_back({FORMAT_KIND, "", DefinitionWriter::Write(format, mode)});
 	ForEachKind(definitions, [&](const char *kind, auto &list) {
@@ -1638,6 +1645,9 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiStaticFolder
 	return AuthProblem(db, folder.require_auth);
 }
 string Problem(DatabaseInstance &db, Connection &, const QuackapiMount &mount) {
+	if (mount.headers_missing) {
+		return "its headers are not saved, so every request is refused until CREATE OR REPLACE MOUNT sets them again";
+	}
 	return AuthProblem(db, mount.require_auth);
 }
 string Problem(DatabaseInstance &, Connection &con, const QuackapiErrorHandler &handler) {
@@ -1773,6 +1783,11 @@ vector<vector<Value>> Save(ClientContext &context, const FunctionData &data) {
 	for (auto &login : definitions.logins) {
 		if (login.secret_missing) {
 			left_out += (left_out.empty() ? "" : ", ") + login.name;
+		}
+	}
+	for (auto &mount : definitions.mounts) {
+		if (mount.headers_missing) {
+			left_out += (left_out.empty() ? "" : ", ") + mount.name;
 		}
 	}
 	if (!left_out.empty()) {

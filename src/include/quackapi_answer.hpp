@@ -57,7 +57,7 @@ public:
 
 private:
 	idx_t location_col;
-	idx_t set_cookie_col;
+	vector<idx_t> set_cookie_cols;
 	idx_t status_col;
 	idx_t headers_col;
 	bool any = false;

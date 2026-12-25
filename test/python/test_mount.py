@@ -28,6 +28,11 @@ CREATE ROUTE inside GET '/legacy/inside' AS SELECT 'here' AS place;
 CREATE MOUNT rest AT '/' TO 'http://127.0.0.1:{BEHIND}';
 CREATE MOUNT legacy AT '/legacy' TO 'http://127.0.0.1:{BEHIND}/v1' CORS 'https://app.example.com';
 CREATE MOUNT private AT '/private' TO 'http://127.0.0.1:{BEHIND}' REQUIRE login;
+CREATE MOUNT asked AT '/asked' TO 'http://127.0.0.1:{BEHIND}' REQUIRE login WITH (forward_credential = true);
+CREATE AUTH anywhere AS API_KEY (QUERY 'key', COOKIE 'visit');
+SELECT * FROM quackapi_add_api_key('anywhere', 'k2', 'bob');
+CREATE MOUNT keyed AT '/keyed' TO 'http://127.0.0.1:{BEHIND}' REQUIRE anywhere
+  WITH (header = 'Authorization: Bearer own', header = 'X-Plan: a, b');
 CREATE MOUNT gone AT '/gone' TO 'http://127.0.0.1:{CLOSED}';
 """
 
@@ -66,6 +71,10 @@ class Behind(BaseHTTPRequestHandler):
         if path == "/v1/away":
             origin = f"http://127.0.0.1:{BEHIND}"
             return self.reply(307, b"", Location=f"{origin}/v1/items/?a=1", Access_Control_Allow_Origin="*")
+        if path == "/v1/to":
+            return self.reply(307, b"", Location=self.path.split("?", 1)[1])
+        if path == "/part":
+            return self.reply(206, b"56", Content_Range="bytes 5-6/10")
         if path in ("/events", "/cut"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -164,7 +173,18 @@ def checks():
 
     # A path in the address takes the place of the mount's own.
     check(json.loads(ask("GET", "/legacy/x?q=1")[1])["path"] == "/v1/x?q=1", "the prefix is replaced")
-    check(json.loads(ask("GET", "/legacy")[1])["path"] == "/v1/", "the mount's own path")
+    check(json.loads(ask("GET", "/legacy")[1])["path"] == "/v1", "the mount's own path")
+    check(json.loads(ask("GET", "/legacy/")[1])["path"] == "/v1/", "with a slash only when the client wrote one")
+    check(json.loads(ask("GET", "/legacy?a=1")[1])["path"] == "/v1?a=1", "and a query")
+    for behind, here in (
+        ("/v1", "/legacy"),
+        ("/v1?a=1", "/legacy?a=1"),
+        ("/v1/x?a=1", "/legacy/x?a=1"),
+        ("/v10", "/v10"),
+    ):
+        for origin in ("", f"http://127.0.0.1:{BEHIND}"):
+            sent = ask("GET", f"/legacy/to?{origin}{behind}")[0].headers["Location"]
+            check(sent == here or (behind == "/v10" and sent == origin + behind), f"{origin}{behind}: {sent}")
     check(json.loads(ask("GET", "/%6cegacy/x")[1])["path"] == "/v1/x", "an encoded prefix")
     check(json.loads(ask("GET", "/legacyx")[1])["path"] == "/legacyx", "only whole path segments count")
     for path in ("/legacy/../secret", "/legacy/%2e%2e/secret", "/legacy/..%2fsecret"):
@@ -187,6 +207,24 @@ def checks():
     check(json.loads(ask("GET", "/any//b")[1])["path"] == "/any//b", "other doubled slashes stay as they are")
     seen = json.loads(ask("GET", "/private/x", headers={"X-API-Key": "k1"})[1])
     check(seen["path"] == "/x" and seen["headers"]["x-auth-subject"] == "ada", seen)
+    check("x-api-key" not in seen["headers"], "the key that REQUIRE checked is not sent on")
+    own = {"X-API-Key": "k1", "Authorization": "Bearer the-apps-own", "Cookie": "theirs=1"}
+    sent = json.loads(ask("GET", "/private/x", headers=own)[1])["headers"]
+    check(sent["authorization"] == "Bearer the-apps-own" and sent["cookie"] == "theirs=1", sent)
+    sent = json.loads(ask("GET", "/private/x", headers={"Authorization": "Bearer k1"})[1])["headers"]
+    check(sent["x-auth-subject"] == "ada" and "authorization" not in sent, "also when it came as a bearer token")
+    check(json.loads(ask("GET", "/asked/x", headers=own)[1])["headers"]["x-api-key"] == "k1", "forward_credential")
+    seen = json.loads(ask("GET", "/keyed/x?a=1&key=k2&b=2", headers={"x_plan": "c", "Authorization": "mine"})[1])
+    sent = seen["headers"]
+    check(seen["path"] == "/x?a=1&b=2" and sent["x-auth-subject"] == "bob", seen)
+    check(sent["authorization"] == "Bearer own" and sent["x-plan"] == "a, b" and "x_plan" not in sent, sent)
+    seen = json.loads(ask("GET", "/keyed/x", headers={"Cookie": "a=1; visit=k2; b=2"})[1])
+    check(seen["path"] == "/x" and seen["headers"]["cookie"] == "a=1; b=2", seen)
+    check(json.loads(ask("GET", "/keyed/x?key=k2")[1])["path"] == "/x", "nothing left of the query")
+
+    response, body = ask("GET", "/part", headers={"Range": "bytes=5-6"})
+    check((response.status, body) == (206, b"56"), "a part that it cut itself")
+    check(response.headers.get_all("Content-Range") == ["bytes 5-6/10"], response.headers.items())
 
     response, body = ask("GET", "/teapot")
     check(

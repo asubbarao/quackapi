@@ -21,6 +21,21 @@ CREATE ROUTE essay POST '/essay' AS SELECT length($text) AS n;
 CREATE ROUTE typed POST '/typed' AS SELECT $name AS name;
 CREATE ROUTE files POST '/files' PARAM files UPLOAD[] AS
   SELECT f.filename AS name, f.size AS size, md5(f.content) AS sum FROM unnest($files) t(f);
+CREATE TABLE hits (n INTEGER);
+CREATE ROUTE add POST '/add' STATUS 201 AS INSERT INTO hits VALUES (1) RETURNING n;
+CREATE ROUTE own GET '/own' FORMAT binary AS
+  SELECT '56'::BLOB AS body, 206 AS response_status, {{'Content-Range': 'bytes 5-6/10'}} AS response_headers;
+CREATE ROUTE digits GET '/digits' FORMAT binary CACHE AS
+  SELECT '0123456789'::BLOB AS body, 'text/plain' AS content_type, {{'ETag': '"v1"'}} AS response_headers;
+CREATE ROUTE digits_none GET '/unranged' FORMAT binary AS
+  SELECT '0123456789'::BLOB AS body, {{'Accept-Ranges': 'none'}} AS response_headers;
+CREATE ROUTE long_text GET '/long' FORMAT binary AS
+  SELECT repeat('0123456789', 1000)::BLOB AS body, 'text/plain' AS content_type, {{'ETag': '"v1"'}} AS response_headers;
+CREATE ROUTE cookies POST '/cookies' ENVELOPE object AS
+  SELECT ['a=1', 'b=2'] AS set_cookie, 'c=3' AS set_cookie, {{'X-Many': ['1', '2']}} AS response_headers, true AS ok;
+CREATE ROUTE one_file POST '/one-file' PARAM d VARCHAR DEFAULT 'none' PARAM f UPLOAD DEFAULT NULL AS
+  SELECT $d AS d, $f.filename AS name;
+CREATE ERROR HANDLER FOR 414 AS SELECT 'handled ' || $status AS detail;
 CREATE STREAM ticks WS '/ticks' AS SELECT 1 AS n;
 CREATE AUTH staff AS API_KEY;
 CREATE STREAM room WS '/rooms/:room' AS SELECT $room AS room;
@@ -95,6 +110,87 @@ def requests_reach_the_handler():
         for i, content in enumerate(contents)
     ]
     check(status == 200 and sorted(json.loads(body), key=lambda f: f["name"]) == expected, f"files: {status} {body}")
+
+
+def ranges_are_for_answers_that_have_them():
+    def get(path, wanted, *more, method="GET"):
+        return send(OPEN, [f"{method} {path} HTTP/1.1", "Host: x", f"Range: {wanted}", *more])
+
+    status, headers, body = get("/own", "bytes=5-6")
+    check((status, body, headers["content-range"]) == (206, b"56", "bytes 5-6/10"), f"its own part: {status} {body}")
+    status, _, body = get("/add", "bytes=100-", method="POST")
+    check((status, body) == (201, b'[{"n":1}]'), f"not for POST: {status} {body}")
+    for wanted in ("bytes=20-", "lines=1-2", "bytes=5-2", "bytes=x-"):
+        check(get("/plain", wanted)[::2] == (200, b'[{"n":1}]'), f"{wanted} of rows")
+    for wanted in ("lines=1-2", "bytes=5-2", "bytes=x-"):
+        check(get("/digits", wanted)[::2] == (200, b"0123456789"), f"{wanted} is ignored")
+    # Twice: from the handler and from the cache.
+    for _ in range(2):
+        status, headers, body = get("/digits", "bytes=5-6")
+        check((status, body, headers["content-range"]) == (206, b"56", "bytes 5-6/10"), f"{status} {headers} {body}")
+    check(get("/digits", "bytes=5-6", 'If-Range: "v1"')[0] == 206, "If-Range that matches")
+    check(get("/digits", "bytes=5-6", 'If-Range: "v0"')[0] == 200, "If-Range of another version")
+    check(get("/digits", "bytes=5-6", 'If-None-Match: "v1"')[0] == 304, "a copy that is current")
+    status, headers, body = get("/digits", "bytes=20-")
+    check(status == 416 and headers["content-range"] == "bytes */10" and b'{"detail":"' in body, f"{headers} {body}")
+    check(get("/unranged", "bytes=5-6")[0] == 200, "the handler can say no")
+    status, headers, _ = send(OPEN, ["HEAD /plain HTTP/1.1", "Host: x"])
+    check(status == 200 and "accept-ranges" not in headers, "ranges are only promised where they are served")
+
+
+def a_compressed_answer_has_a_weak_etag():
+    status, headers, _ = send(OPEN, ["GET /long HTTP/1.1", "Host: x", "Accept-Encoding: gzip"])
+    check(headers.get("content-encoding") == "gzip" and headers["etag"] == 'W/"v1"', headers)
+    check("accept-ranges" not in headers, headers)
+    status, headers, _ = send(OPEN, ["GET /long HTTP/1.1", "Host: x", "Accept-Encoding: gzip", 'If-None-Match: W/"v1"'])
+    check(status == 304, status)
+    check(send(OPEN, ["GET /long HTTP/1.1", "Host: x"])[1]["etag"] == '"v1"', "the plain one keeps its own")
+
+
+def a_list_sends_a_header_for_each_element():
+    with socket.create_connection(("127.0.0.1", OPEN), timeout=20) as client:
+        client.sendall(b"POST /cookies HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        answer = b""
+        while chunk := client.recv(65536):
+            answer += chunk
+    lines = answer.decode().split("\r\n")
+    for line in ("Set-Cookie: a=1", "Set-Cookie: b=2", "Set-Cookie: c=3", "X-Many: 1", "X-Many: 2", '{"ok":true}'):
+        check(line in lines, f"{line}: {lines}")
+
+
+def refused_requests_say_why():
+    status, headers, body = send(OPEN, ["GET /plain HTTP/9.9", "Host: x"])
+    check((status, body) == (400, b'{"detail":"The request could not be read"}'), f"{status} {body}")
+    check(headers["content-type"] == "application/json" and headers["x-request-id"], headers)
+    status, _, body = send(OPEN, [f"GET /plain?{'x' * 9000} HTTP/1.1", "Host: x"])
+    check((status, body) == (414, b'{"detail":"handled 414"}'), f"an error handler sees it: {status} {body}")
+    status, headers, body = send(HIDDEN, ["GET /plain HTTP/9.9", "Host: x"])
+    check(status == 400 and headers["content-type"] == "application/problem+json", f"{headers} {body}")
+
+
+def forms_are_read_as_browsers_write_them():
+    def post(path, body):
+        head = [f"POST {path} HTTP/1.1", "Host: x", "Content-Type: multipart/form-data; boundary=b"]
+        return send(OPEN, head, body)[::2]
+
+    check(post("/one-file", b"--b--\r\n") == (200, b'[{"d":"none","name":null}]'), "a form without fields")
+    check(post("/files", b"--b--\r\n")[0] == 422, "which has no files")
+    check(post("/one-file", b"no form at all") == (400, b'{"detail":"The form could not be read"}'), "no form")
+    for sent, name in (
+        (b'filename="report;v2.csv"', b"report;v2.csv"),
+        (b'filename="a=b.csv"', b"a=b.csv"),
+        (b'filename="a\\"b;c.csv"', b'a\\"b;c.csv'),
+        (b'filename="C:\\dir\\a.csv"', b"C:\\\\dir\\\\a.csv"),
+        (b"filename=plain.csv", b"plain.csv"),
+        (b"filename=\"x\"; filename*=UTF-8''a%3Bb.csv", b"a;b.csv"),
+    ):
+        part = b'--b\r\nContent-Disposition: form-data; name="f"; ' + sent + b"\r\n\r\nx\r\n--b--\r\n"
+        status, body = post("/one-file", part)
+        check((status, body) == (200, b'[{"d":"none","name":"' + name + b'"}]'), f"{sent}: {status} {body}")
+    mixed = b'--b\r\nContent-Disposition: form-data; name="files"; filename="a"\r\n\r\nx\r\n'
+    mixed += b'--b\r\nContent-Disposition: form-data; name="files"\r\n\r\nnotafile\r\n--b--\r\n'
+    status, body = post("/files", mixed)
+    check(status == 422 and b'["body","files"]' in body, f"a text among the files: {status} {body}")
 
 
 def a_body_needs_its_content_type():
@@ -186,7 +282,8 @@ def main():
 SELECT * FROM quackapi_serve({OPEN}, http_client := 'httplib', access_log := false);
 SELECT * FROM quackapi_serve({CLOSED}, http_client := 'httplib', access_log := false, static_dir := '{folder}',
   trusted_hosts := 'api.example', security_headers := true, strict_content_type := false);
-SELECT * FROM quackapi_serve({HIDDEN}, http_client := 'httplib', access_log := false, hide_errors := true);
+SELECT * FROM quackapi_serve({HIDDEN}, http_client := 'httplib', access_log := false, hide_errors := true,
+  error_format := 'problem');
 """
         with subprocess.Popen([DUCKDB, "-unsigned"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True) as db:
             try:
@@ -196,6 +293,11 @@ SELECT * FROM quackapi_serve({HIDDEN}, http_client := 'httplib', access_log := f
                 wait(db, CLOSED)
                 wait(db, HIDDEN)
                 requests_reach_the_handler()
+                ranges_are_for_answers_that_have_them()
+                a_compressed_answer_has_a_weak_etag()
+                a_list_sends_a_header_for_each_element()
+                refused_requests_say_why()
+                forms_are_read_as_browsers_write_them()
                 a_body_needs_its_content_type()
                 nothing_gets_past_the_host_check()
                 the_more_specific_websocket_answers()

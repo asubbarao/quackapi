@@ -191,15 +191,44 @@ bool NotModified(const quackapi_httplib::Request &req, const string &etag, time_
 }
 
 //! Whether the ranges asked for are of this version of the file.
-bool RangeIsCurrent(const quackapi_httplib::Request &req, const string &etag, const string &modified) {
+bool RangeIsCurrent(const quackapi_httplib::Request &req, const quackapi_httplib::Response &res) {
 	if (!req.has_header("If-Range")) {
 		return true;
 	}
 	auto wanted = req.get_header_value("If-Range");
-	return (wanted == etag && !StringUtil::StartsWith(etag, "W/")) || wanted == modified;
+	return !wanted.empty() && !StringUtil::StartsWith(wanted, "W/") &&
+	       (wanted == res.get_header_value("ETag") || wanted == res.get_header_value("Last-Modified"));
 }
 
 } // namespace
+
+void QuackapiServeRanges(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+	if (res.status != 200 || res.has_header("Accept-Ranges") || res.has_header("Content-Encoding") ||
+	    (req.method != "GET" && req.method != "HEAD")) {
+		return;
+	}
+	res.set_header("Accept-Ranges", "bytes");
+	if (req.ranges.empty() || !RangeIsCurrent(req, res)) {
+		return;
+	}
+	res.status = 206;
+	quackapi_httplib::Request ranges;
+	ranges.ranges = req.ranges;
+	if (!quackapi_httplib::detail::range_error(ranges, res)) {
+		res.serve_ranges = true;
+		return;
+	}
+	const auto size = res.content_length_ ? res.content_length_ : res.body.size();
+	for (auto &name : {"ETag", "Last-Modified", "Cache-Control", "Content-Disposition"}) {
+		res.headers.erase(name);
+	}
+	res.content_provider_ = nullptr;
+	res.content_length_ = 0;
+	res.status = 416;
+	res.set_header("Content-Range", "bytes */" + std::to_string(size));
+	res.set_content("{\"detail\":\"Range not satisfiable: there are " + std::to_string(size) + " bytes\"}",
+	                "application/json");
+}
 
 string QuackapiStaticDirectory(const string &path) {
 	string resolved;
@@ -283,7 +312,6 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 	const auto modified = static_cast<time_t>(modified_micros / 1000000);
 	const auto modified_text = quackapi_httplib::detail::file_mtime_to_http_date(modified);
 
-	res.set_header("Accept-Ranges", "bytes");
 	res.set_header("X-Content-Type-Options", "nosniff");
 	if (status == 200) {
 		res.set_header("ETag", etag);
@@ -305,8 +333,7 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 		res.status = 304;
 		return true;
 	}
-	// httplib cuts the ranges out of a 206 and answers 416 for one outside the file.
-	res.status = status == 200 && !req.ranges.empty() && RangeIsCurrent(req, etag, modified_text) ? 206 : status;
+	res.status = status;
 	if (load || size == 0) {
 		string body(size, '\0');
 		try {
@@ -317,6 +344,7 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 			return false;
 		}
 		res.set_content(std::move(body), type);
+		QuackapiServeRanges(req, res);
 		return true;
 	}
 	auto buffer = make_shared_ptr<string>();
@@ -334,6 +362,7 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 		    }
 		    return sink.write(buffer->data(), buffer->size());
 	    });
+	QuackapiServeRanges(req, res);
 	return true;
 }
 
@@ -355,15 +384,6 @@ struct StaticStatement {
 	}
 	string Apply(ClientContext &context);
 };
-
-string ParseFlag(const string &key, const string &value, bool &flag) {
-	auto lower = StringUtil::Lower(value);
-	if (lower != "true" && lower != "false") {
-		return key + " must be true or false";
-	}
-	flag = lower == "true";
-	return string();
-}
 
 //! <name> '<prefix>' FROM '<directory>' [REQUIRE <auth>] [SCOPE '<scopes>'] [GROUP <name>]
 //! [WITH (fallback = true, download = true, max_age = '1h')]
@@ -404,10 +424,10 @@ string ParseStatic(string &rest, QuackapiStaticFolder &folder) {
 		} else if (QuackapiConsumeKeyword(rest, "WITH")) {
 			auto error = QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
 				if (key == "fallback") {
-					return ParseFlag(key, value, folder.fallback);
+					return QuackapiParseFlag(key, value, folder.fallback);
 				}
 				if (key == "download") {
-					return ParseFlag(key, value, folder.download);
+					return QuackapiParseFlag(key, value, folder.download);
 				}
 				if (key == "max_age") {
 					static const QuackapiDurationRule RULE {"max_age", "max_age must not be negative", false,

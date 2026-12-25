@@ -349,7 +349,7 @@ SELECT name, pattern, transport, interval_ms FROM quackapi_streams();
 
 | | |
 |--|--|
-| **Returns** | `name`, `path`, `target`, `require_auth`, `auth_optional`, `cors`, `require_scope` |
+| **Returns** | `name`, `path`, `target`, `require_auth`, `auth_optional`, `cors`, `require_scope`, `headers` (the names only), `forward_credential` |
 
 ---
 

@@ -10,8 +10,11 @@
 // matching ".*" without a regex, memchr/memcpy in the multipart parser,
 // reading every X-Forwarded-For line, one allocation for an uploaded file, a
 // suffix range longer than the body, finishing answers in pieces when the
-// server stops, and in open_stream honoring set_decompress(false) and waiting
-// for data with a limit.
+// server stops, in open_stream honoring set_decompress(false) and waiting
+// for data with a limit, cutting ranges only out of answers that ask for it
+// (Response::serve_ranges), ignoring a Range that is not valid or not for GET
+// or HEAD, the error handler running only for requests that no handler
+// answered, quoted strings in Content-Disposition, and forms without fields.
 
 //
 //  httplib.h
@@ -1828,6 +1831,8 @@ struct Response {
   Headers trailers;
   std::string body;
   std::string location; // Redirect location
+  // quackapi: cut the ranges that the request asks for out of this 206.
+  bool serve_ranges = false;
 
   // User-defined context — set by pre-routing/pre-request handlers and read
   // by route handlers to pass arbitrary data (e.g. decoded auth tokens).
@@ -8758,28 +8763,39 @@ inline bool parse_multipart_boundary(const std::string &content_type,
   return !boundary.empty();
 }
 
+// quackapi: reads quoted strings as such. Splitting at every ';' and '=' cut
+// file names that have one. Only \" and \\ are escapes: some clients send a
+// Windows path as it is.
 inline void parse_disposition_params(const std::string &s, Params &params) {
-  std::set<std::string> cache;
-  split(s.data(), s.data() + s.size(), ';', [&](const char *b, const char *e) {
-    std::string kv(b, e);
-    if (cache.find(kv) != cache.end()) { return; }
-    cache.insert(kv);
-
-    std::string key;
+  size_t i = 0;
+  while (i < s.size()) {
+    const auto name_end = (std::min)(s.find_first_of("=;", i), s.size());
+    const auto key = trim_copy(s.substr(i, name_end - i));
+    i = name_end;
     std::string val;
-    split(b, e, '=', [&](const char *b2, const char *e2) {
-      if (key.empty()) {
-        key.assign(b2, e2);
+    if (i < s.size() && s[i] == '=') {
+      i++;
+      while (i < s.size() && is_space_or_tab(s[i])) { i++; }
+      if (i < s.size() && s[i] == '"') {
+        for (i++; i < s.size() && s[i] != '"'; i++) {
+          if (s[i] == '\\' && i + 1 < s.size() &&
+              (s[i + 1] == '"' || s[i + 1] == '\\')) {
+            i++;
+          }
+          val += s[i];
+        }
+        i = (std::min)(s.find(';', i), s.size());
       } else {
-        val.assign(b2, e2);
+        const auto end = (std::min)(s.find(';', i), s.size());
+        val = trim_copy(s.substr(i, end - i));
+        i = end;
       }
-    });
-
-    if (!key.empty()) {
-      params.emplace(trim_double_quotes_copy((key)),
-                     trim_double_quotes_copy((val)));
     }
-  });
+    i++; // the ';'
+    if (!key.empty() && params.find(key) == params.end()) {
+      params.emplace(key, val);
+    }
+  }
 }
 
 #ifdef CPPHTTPLIB_NO_EXCEPTIONS
@@ -8945,7 +8961,11 @@ public:
       switch (state_) {
       case 0: { // Initial boundary
         auto pos = buf_find(dash_boundary_crlf_);
-        if (pos == buf_size()) { return true; }
+        if (pos == buf_size()) {
+          // quackapi: a form without fields is only its last boundary.
+          if (buf_start_with(dash_ + boundary_ + dash_)) { is_valid_ = true; }
+          return true;
+        }
         buf_erase(pos + dash_boundary_crlf_.size());
         state_ = 1;
         break;
@@ -12668,7 +12688,8 @@ inline bool Server::write_response_core(Stream &strm, bool close_connection,
   assert(res.status != -1);
   const auto handled = need_apply_ranges;
 
-  if (400 <= res.status && error_handler_ &&
+  // quackapi: only when no handler answered.
+  if (400 <= res.status && !handled && error_handler_ &&
       error_handler_(req, res) == HandlerResponse::Handled) {
     need_apply_ranges = true;
   }
@@ -12699,10 +12720,6 @@ inline bool Server::write_response_core(Stream &strm, bool close_connection,
   if (res.body.empty() && !res.content_length_ && !res.content_provider_ &&
       !res.has_header("Content-Length")) {
     res.set_header("Content-Length", "0");
-  }
-
-  if (req.method == "HEAD" && !res.has_header("Accept-Ranges")) {
-    res.set_header("Accept-Ranges", "bytes");
   }
 
   if (post_routing_handler_) { post_routing_handler_(req, res); }
@@ -13688,14 +13705,13 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     }
   }
 
-  if (req.has_header("Range")) {
-    const auto &range_header_value = req.get_header_value("Range");
-    if (!detail::parse_range_header(range_header_value, req.ranges)) {
-      connection_closed = true;
-      res.status = StatusCode::RangeNotSatisfiable_416;
-      output_error_log(Error::InvalidRangeHeader, &req);
-      return write_response(strm, close_connection, req, res);
-    }
+  // quackapi: a Range that is not valid, in another unit or for another method
+  // is ignored (RFC 9110, 14.2).
+  if (req.has_header("Range") &&
+      ((req.method != "GET" && req.method != "HEAD") ||
+       !detail::parse_range_header(req.get_header_value("Range"),
+                                   req.ranges))) {
+    req.ranges.clear();
   }
 
   if (setup_request) { setup_request(req); }
@@ -13847,6 +13863,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
 #endif
   auto ret = false;
   if (routed) {
+    // quackapi: any other answer is sent as the handler made it.
+    if (!res.serve_ranges) { req.ranges.clear(); }
     if (res.status == -1) {
       res.status = req.ranges.empty() ? StatusCode::OK_200
                                       : StatusCode::PartialContent_206;

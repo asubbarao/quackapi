@@ -45,6 +45,62 @@ CREATE AUTH site AS API_KEY;
 statement ok
 CREATE MOUNT app AT '/app' TO 'http://127.0.0.1:9' REQUIRE site SCOPE 'app:read' CORS 'https://app.example.com';
 
+# The headers for the other server may be secrets.
+statement ok
+CREATE MOUNT keyed AT '/keyed' TO 'http://127.0.0.1:9' WITH (header = 'Authorization: Bearer hush');
+
+query I
+SELECT status LIKE '%Not saved: the secret of keyed' FROM quackapi_save();
+----
+true
+
+query I
+SELECT count(*) FROM quackapi_saved() WHERE definition LIKE '%hush%';
+----
+0
+
+restart
+
+query II
+SELECT name, problem FROM quackapi_restore() WHERE problem IS NOT NULL;
+----
+keyed	its headers are not saved, so every request is refused until CREATE OR REPLACE MOUNT sets them again
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/keyed/x');
+----
+503	{"detail":"The headers for the server behind this path were not saved"}
+
+statement ok
+CREATE OR REPLACE MOUNT keyed AT '/keyed' TO 'http://127.0.0.1:9' WITH (header = 'Authorization: Bearer hush');
+
+statement ok
+FROM quackapi_save(include_secrets := true);
+
+# They are not shown even then.
+query I
+SELECT count(*) FROM quackapi_saved() WHERE definition LIKE '%hush%';
+----
+0
+
+restart
+
+query I
+SELECT count(*) FROM quackapi_restore() WHERE problem IS NOT NULL;
+----
+0
+
+query I
+SELECT status FROM quackapi_request('GET', '/keyed/x');
+----
+502
+
+statement ok
+DROP MOUNT keyed;
+
+statement ok
+FROM quackapi_save(include_secrets := false);
+
 statement ok
 CREATE ERROR HANDLER FOR 404 AS SELECT 'nothing here' AS text;
 

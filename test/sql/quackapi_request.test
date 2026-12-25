@@ -82,3 +82,40 @@ query I
 SELECT status FROM quackapi_request('DELETE', '/hello');
 ----
 405
+
+# $query_string is the query as the client wrote it.
+statement ok
+CREATE ROUTE moved GET '/moved' STATUS 308 AS
+SELECT concat_ws('?', '/new', nullif($query_string, '')) AS location;
+
+query II
+SELECT status, headers['Location'] FROM quackapi_request('GET', '/moved?limit=5&q=a%20b&query_string=x');
+----
+308	/new?limit=5&q=a%20b&query_string=x
+
+query I
+SELECT headers['Location'] FROM quackapi_request('GET', '/moved');
+----
+/new
+
+query I
+SELECT decode(body) LIKE '%"name":"query_string"%' FROM quackapi_request('GET', '/openapi.json');
+----
+false
+
+# A parameter that the route has itself comes first.
+statement ok
+CREATE ROUTE own_query_string GET '/own-query-string' PARAM query_string INTEGER AS SELECT $query_string AS q;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/own-query-string?query_string=7');
+----
+[{"q":7}]
+
+statement ok
+CREATE ROUTE path_query_string GET '/path/:query_string' AS SELECT $query_string AS q;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/path/here?a=1');
+----
+[{"q":"here"}]

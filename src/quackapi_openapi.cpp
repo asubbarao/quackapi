@@ -653,7 +653,7 @@ private:
 			return true;
 		}
 		auto spec = FindSpec(name);
-		return spec && spec->hidden;
+		return spec ? spec->hidden : name == "query_string" && !ListContains(path_params, name);
 	}
 
 	bool IsWholeBody(const string &name) const {

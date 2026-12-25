@@ -8,6 +8,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/planner/planner.hpp"
@@ -176,9 +177,8 @@ void QuackapiPaginateHandler(Connection &con, QuackapiRoute &route) {
 	if (route.stream) {
 		throw InvalidInputException("PAGINATE cannot be used with stream := true");
 	}
-	if (route.response_format == "parquet" || route.response_format == "arrow" || route.response_format == "arrows" ||
-	    route.response_format == "binary") {
-		throw InvalidInputException("PAGINATE needs FORMAT json, ndjson or csv");
+	if (route.response_format == "binary") {
+		throw InvalidInputException("PAGINATE cannot be used with FORMAT binary, which answers one row");
 	}
 	string exec_param;
 	if (QuackapiExecRouteParam(route.handler_sql, exec_param)) {
@@ -318,6 +318,50 @@ bool QuackapiDecodeCursor(const string &cursor, idx_t count, vector<Value> &keys
 		pos += 1 + length;
 	}
 	return pos == plain.size() && keys.size() == count;
+}
+
+QuackapiPageCut::QuackapiPageCut(vector<idx_t> columns_p, idx_t page_rows)
+    : columns(std::move(columns_p)), left(page_rows) {
+}
+
+vector<Value> QuackapiPageCut::KeysAt(DataChunk &chunk, idx_t row) const {
+	vector<Value> keys;
+	for (auto col : columns) {
+		keys.push_back(chunk.GetValue(col, row));
+	}
+	return keys;
+}
+
+idx_t QuackapiPageCut::Take(DataChunk &chunk) {
+	const auto count = chunk.size();
+	if (columns.empty() || !cursor.empty()) {
+		return columns.empty() ? count : 0;
+	}
+	const auto taken = MinValue(count, left);
+	left -= taken;
+	if (left == 0 && taken > 0) {
+		last_keys = KeysAt(chunk, taken - 1);
+	}
+	if (taken < count) {
+		const auto next_keys = KeysAt(chunk, taken);
+		bool same = true;
+		for (idx_t i = 0; i < next_keys.size(); i++) {
+			same = same && Value::NotDistinctFrom(next_keys[i], last_keys[i]);
+		}
+		if (same) {
+			throw InvalidInputException("PAGINATE BY needs columns that no two rows have the same values in, and two "
+			                            "rows have the same. Add a unique column, such as an id, to the end");
+		}
+		cursor = QuackapiEncodeCursor(last_keys);
+	}
+	return taken;
+}
+
+void QuackapiPageCut::Cut(DataChunk &chunk) {
+	const auto taken = Take(chunk);
+	if (taken < chunk.size()) {
+		chunk.Slice(0, taken);
+	}
 }
 
 string QuackapiNextPageLink(const string &target, const string &cursor) {

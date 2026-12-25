@@ -502,7 +502,8 @@ of the failed request. See [your own error pages](../guide/headers-cookies-redir
 
 ```sql
 CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
-  [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>'];
+  [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>']
+  [WITH (header = '<name>: <value>' [, …], forward_credential = true)];
 
 DROP MOUNT <name>;
 ```
