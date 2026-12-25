@@ -61,6 +61,8 @@
 #include "quackapi_graphql.hpp"
 #include "quackapi_idempotency.hpp"
 #include "quackapi_jobs.hpp"
+#include "quackapi_route_call.hpp"
+#include "quackapi_yyjson.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_policy.hpp"
@@ -3409,6 +3411,31 @@ void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const 
 	}
 }
 
+string QuackapiRunRoute(DatabaseInstance &db, const QuackapiRouteCall &route, const string &arguments,
+                        const QuackapiServeOptions &options) {
+	const auto &name = route.route.name;
+	auto document = QuackapiReadJson(arguments.empty() ? "{}" : arguments);
+	auto values = document ? duckdb_yyjson::yyjson_doc_get_root(document.get()) : nullptr;
+	if (!duckdb_yyjson::yyjson_is_obj(values)) {
+		throw InvalidInputException("quackapi_run_route: the parameters must be a JSON object");
+	}
+	QuackapiHttpServer server(db, "127.0.0.1", 0, options, /*bind_and_listen=*/false);
+	quackapi_httplib::Request req;
+	req.version = "HTTP/1.1";
+	req.remote_addr = "127.0.0.1";
+	req.local_addr = "127.0.0.1";
+	quackapi_httplib::Response res;
+	string error;
+	if (!server.RouteCaller(db).Call(route, values, req, res, error)) {
+		throw InvalidInputException("Route \"%s\": %s", name, error);
+	}
+	if (res.status >= 400) {
+		throw InvalidInputException("Route \"%s\" answered %d: %s", name, res.status,
+		                            QuackapiValidUtf8(QuackapiErrorDetail(res.body)));
+	}
+	return QuackapiValidUtf8(res.body);
+}
+
 void QuackapiSendRecorded(DatabaseInstance &db, const QuackapiServeOptions &options, int &status, string &answer_type,
                           string &answer, string &location) {
 	auto &recorded = *options.replay->recorded;
@@ -5052,11 +5079,12 @@ bool QuackapiHttpServer::ServeGraphql(QuackapiRequestRun &run) {
 	return finish();
 }
 
-//! True when the request asks for the job of an ASYNC route, which then goes through ServeRoute.
+//! True when the request asks for the job of an ASYNC route or cancels it, which then goes through ServeRoute.
 bool QuackapiHttpServer::MatchJob(QuackapiRequestRun &run) {
 	string id;
-	if ((run.req.method != "GET" && run.req.method != "HEAD") ||
-	    !QuackapiParseJobPath(run.req.path, id, run.job_result_only)) {
+	const bool cancels = run.req.method == "DELETE";
+	if ((!cancels && run.req.method != "GET" && run.req.method != "HEAD") ||
+	    !QuackapiParseJobPath(run.req.path, id, run.job_result_only) || (cancels && run.job_result_only)) {
 		return false;
 	}
 	auto job = make_uniq<QuackapiAsyncJobStatus>();
@@ -5075,7 +5103,7 @@ bool QuackapiHttpServer::MatchJob(QuackapiRequestRun &run) {
 	run.match.matched = true;
 	auto &route = run.match.OwnRoute();
 	route.name = job->route;
-	route.method = "GET";
+	route.method = cancels ? "DELETE" : "GET";
 	route.pattern = run.job_result_only ? "/jobs/:id/result" : "/jobs/:id";
 	route.handler_sql = "SELECT 1";
 	route.require_auth = job->auth_scheme;
@@ -5883,7 +5911,8 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	// REST auth uses quackapi_verify_auth; core Quack RPC keeps its own hooks.
 	auto headers = CollectHeaders(req);
 	QuackapiAuthResult auth_result;
-	const bool rate_limited = !options.replay && match.route->rate_limit_n > 0 && match.route->rate_limit_per_sec > 0;
+	const bool rate_limited =
+	    !options.replay && !options.run_as && match.route->rate_limit_n > 0 && match.route->rate_limit_per_sec > 0;
 	const string limit_by = match.route->rate_limit_by.empty() ? string("ip") : match.route->rate_limit_by;
 	auto within_rate_limit = [&]() {
 		int retry_after = match.route->rate_limit_per_sec;
@@ -5910,6 +5939,9 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 	if (options.replay && options.replay->recorded->signed_in) {
 		// The recording has no credentials, only whom they stood for.
 		auth_result = QuackapiAcceptRecordedClaims(*db, match.route->require_auth, options.replay->recorded->claims);
+	} else if (options.run_as) {
+		auth_result = QuackapiAcceptRecordedClaims(*db, match.route->require_auth, *options.run_as);
+		auth_result.anonymous = options.run_as->empty();
 	} else {
 		auth_result =
 		    Authenticate(*db, match.route->require_auth, req, headers, match.route->cors, match.route->auth_optional);
@@ -5919,7 +5951,9 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 		finish();
 		return;
 	}
-	if (!QuackapiAuthorize(auth_result, match.route->require_scope, match.route->name)) {
+	// SQL that calls a route itself needs no scope, and is not charged to a key.
+	if (options.run_as ? !auth_result.ok
+	                   : !QuackapiAuthorize(auth_result, match.route->require_scope, match.route->name)) {
 		SetAuthError(res, auth_result);
 		finish();
 		return;
@@ -6174,7 +6208,8 @@ static void GiveKeptAnswer(quackapi_httplib::Response &res, QuackapiKeptAnswer a
 	res.body = std::move(answer.body);
 }
 
-//! GET /jobs/<id> tells how the job is doing, GET /jobs/<id>/result gives the handler's own answer.
+//! GET /jobs/<id> tells how the job is doing, GET /jobs/<id>/result gives the handler's own answer, and
+//! DELETE /jobs/<id> cancels the job.
 bool QuackapiHttpServer::ServeJob(QuackapiRequestRun &run, QuackapiRouteRun &route) {
 	auto &res = run.res;
 	auto &job = *run.job;
@@ -6182,7 +6217,13 @@ bool QuackapiHttpServer::ServeJob(QuackapiRequestRun &run, QuackapiRouteRun &rou
 	    job.caller) {
 		// The same answer as for a job that does not exist.
 		SetJson(res, 404, "{\"detail\":\"Not Found\"}");
+	} else if (run.req.method == "DELETE" && !QuackapiCancelAsyncJob(*run.db, job.id)) {
+		SetJson(res, 409, "{\"detail\":\"The job has already ended\"}");
 	} else {
+		if (run.req.method == "DELETE") {
+			Connection con(*run.db);
+			QuackapiFindAsyncJob(con, string(job.id), job);
+		}
 		const bool pending = job.state == "queued" || job.state == "running";
 		res.set_header("Cache-Control", "no-store");
 		if (pending) {
@@ -6233,10 +6274,11 @@ bool QuackapiHttpServer::ServeIdempotentRoute(QuackapiRequestRun &run, QuackapiR
 	}
 	auto client_key = QuackapiTrim(req.get_header_value(header));
 	QuackapiAuth scheme;
-	if (run.state->GetAuth(definition.require_auth, scheme) && scheme.kind == QuackapiAuthKind::HMAC &&
-	    StringUtil::CIEquals(header, scheme.header) && scheme.signature_style != QuackapiSignatureStyle::STANDARD) {
-		// A signature in hex counts in either case, so a repeated message must not get a new key by changing it.
-		client_key = StringUtil::Lower(client_key);
+	if (!route.auth_result->signed_hash.empty() && run.state->GetAuth(definition.require_auth, scheme) &&
+	    StringUtil::CIEquals(header, scheme.header)) {
+		// One signature can be written in many ways: hex in either case, or a list with more entries. What it signs
+		// cannot change, so a repeated message must not get a new key by writing the header differently.
+		client_key = route.auth_result->signed_hash;
 	}
 	if (count != 1 || client_key.empty() || client_key.size() > 255) {
 		return answer_with(400, "This request needs one " + header + " header of 1 to 255 characters");
@@ -6334,6 +6376,7 @@ bool QuackapiHttpServer::SubmitJob(QuackapiRequestRun &run, QuackapiRouteRun &ro
 	}
 	job.accept = QuackapiValidUtf8(run.req.get_header_value("Accept"));
 	job.keep_sec = definition.async_keep_sec;
+	job.priority = definition.async_priority;
 	if (run.in_transaction) {
 		QuackapiSubmitAsyncJob(con, queue, job);
 	} else {
@@ -6459,10 +6502,15 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 					auto argument = std::find_if(
 					    job.arguments.begin(), job.arguments.end(),
 					    [&](const std::pair<string, Value> &entry) { return StringUtil::CIEquals(entry.first, name); });
-					if (argument == job.arguments.end()) {
+					if (argument != job.arguments.end()) {
+						value = argument->second;
+					} else if (StringUtil::CIEquals(name, "job_id")) {
+						value = Value(job.id);
+					} else if (StringUtil::CIEquals(name, "job_attempt")) {
+						value = Value::INTEGER(lease.delivery.attempt);
+					} else {
 						throw InvalidInputException("the route now needs $%s, which this job was not given", name);
 					}
-					value = argument->second;
 				}
 				named_values[entry.first] = BoundParameterData(std::move(value));
 			}
@@ -7083,6 +7131,11 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			}
 
 			const QuackapiParamSpec *spec = FindParamSpec(match.route->params, param_name);
+			if (!match.route->async_queue.empty() && !spec && QuackapiIsJobParameter(param_name) &&
+			    !IsPathParam(match.route->pattern, param_name)) {
+				// The worker knows it, and a client cannot choose it.
+				continue;
+			}
 			auto type_it = expected_types.find(param_name);
 			LogicalType expected = LogicalType::UNKNOWN;
 			if (type_it != expected_types.end()) {

@@ -56,6 +56,12 @@ CREATE ROUTE standard POST '/standard' REQUIRE standard IDEMPOTENT (header = 'we
 CREATE ROUTE stripe POST '/stripe' REQUIRE stripe AS SELECT $claims_sub AS sender, $body AS body;
 CREATE ROUTE github POST '/github' REQUIRE github AS SELECT $claims_sub AS sender, $body AS body;
 CREATE ROUTE slack POST '/slack' REQUIRE slack AS SELECT $claims_sub AS sender, $command AS command;
+CREATE ROUTE github_once POST '/github-once' REQUIRE github
+  IDEMPOTENT (header = 'X-Hub-Signature-256', required = true) AS SELECT uuid() AS id;
+CREATE ROUTE stripe_once POST '/stripe-once' REQUIRE stripe
+  IDEMPOTENT (header = 'Stripe-Signature', required = true) AS SELECT uuid() AS id;
+CREATE ROUTE standard_once POST '/standard-once' REQUIRE standard
+  IDEMPOTENT (header = 'webhook-signature', required = true) AS SELECT uuid() AS id;
 CREATE ROUTE upload POST '/upload' REQUIRE github AS SELECT 1 AS n;
 """
 
@@ -103,6 +109,20 @@ def test_incoming(app):
     # Nobody can use up another sender's id without its secret.
     assert post("/standard", standard(body, b"x" * 32, id="msg_9")).status == 401
     assert post("/standard", standard(body, id="msg_9")).status == 200
+
+    # The signature as the key: a repeat stays a repeat however the header is written.
+    hub, paid = github(body)["X-Hub-Signature-256"], stripe(body)["Stripe-Signature"]
+    signed = {"webhook-id": "msg_list", "webhook-timestamp": str(now)}
+    listed = standard(body, id="msg_list", at=now)["webhook-signature"]
+    for path, name, more, first, repeats in (
+        ("/github-once", "X-Hub-Signature-256", {}, hub, ["sha256=" + hub[7:].upper()]),
+        ("/stripe-once", "Stripe-Signature", {}, paid, [paid + ",v1=00", paid + ",x=1", paid.replace(",", ", ")]),
+        ("/standard-once", "webhook-signature", signed, listed, ["v1,AAAA " + listed, listed + " v1a,x"]),
+    ):
+        assert "Idempotent-Replayed" not in post(path, {**more, name: first}).headers
+        for repeat in repeats:
+            again = post(path, {**more, name: repeat})
+            assert again.status == 200 and again.headers["Idempotent-Replayed"] == "true", (path, repeat, again)
 
     # A multipart body has been taken apart, so nothing can vouch for it, least of all an empty body's signature.
     form = b'--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--b--\r\n'
@@ -244,6 +264,29 @@ def test_outgoing(app, base):
         ((headers, body, _),) = Receiver.messages[f"/customer/{customer}"]
         verify(headers, body, keys[-1])
     assert len({KEY, *keys}) == 3
+
+    # Two customers who entered the same address, kept apart by the ID of their endpoint.
+    url, keys = f"{base}/shared", []
+    for customer in ("a", "b"):
+        call = f"'customers', '{url}', '{customer}'"
+        job = app.sql(f"SELECT quackapi_send_webhook('customers', '{{}}', '{url}', '{customer}') AS job;")[0]["job"]
+        assert settled(app, job)["status"] == "done"
+        secret = app.sql(f"SELECT quackapi_webhook_secret({call}) AS s;")[0]["s"]
+        keys.append(base64.b64decode(secret.removeprefix("whsec_")))
+        headers, body, _ = Receiver.messages["/shared"][-1]
+        verify(headers, body, keys[-1])
+    assert len(set(keys)) == 2
+
+    # Every attempt can be looked up.
+    attempts = app.sql(
+        "SELECT attempt, status, error, duration_ms >= 0 AS timed, age(sent_at, make_timestamp(epoch_us(now()))) "
+        "< INTERVAL 5 MINUTE AS recent FROM quackapi_webhook_attempts WHERE webhook = 'flaky' ORDER BY attempt;"
+    )
+    assert [(row["attempt"], row["status"]) for row in attempts] == [(1, 500), (2, 302), (3, 429), (4, 200)], attempts
+    assert "answered 500" in attempts[0]["error"] and attempts[3]["error"] is None, attempts
+    assert all(row["timed"] and row["recent"] for row in attempts), attempts
+    closed = app.sql("SELECT status, error FROM quackapi_webhook_attempts WHERE webhook = 'closed' LIMIT 1;")
+    assert closed[0]["status"] is None and "no answer" in closed[0]["error"], closed
 
     # In a transaction of the caller's own: the message goes out when, and only when, it commits.
     row = """INSERT INTO quackapi_jobs (id, queue, payload, max_attempts, visible_at, created_at, updated_at)

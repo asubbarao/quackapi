@@ -1,6 +1,7 @@
 #include "quackapi_jobs.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -10,14 +11,21 @@
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 
 #include "quackapi_clause.hpp"
 #include "quackapi_idempotency.hpp"
+#include "quackapi_listing.hpp"
+#include "quackapi_live.hpp"
+#include "quackapi_server.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_webhook.hpp"
+#include "quackapi_yyjson.hpp"
+
+using namespace duckdb_yyjson; // NOLINT
 
 namespace duckdb {
 
@@ -173,13 +181,7 @@ void UnpackRequest(const Value &packed, QuackapiAsyncJob &job) {
 	}
 }
 
-} // namespace
-
-void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route) {
-	QuackapiQueue queue;
-	queue.name = route.async_queue;
-	QuackapiEnsureQueue(db, queue);
-	Connection con(db);
+void EnsureAsyncJobsTable(Connection &con) {
 	Checked(con.Query("CREATE TABLE IF NOT EXISTS quackapi_async_jobs ("
 	                  "id VARCHAR PRIMARY KEY, "
 	                  "job_id BIGINT NOT NULL, "
@@ -195,39 +197,77 @@ void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route)
 	                  "keep_seconds BIGINT NOT NULL, "
 	                  "status INTEGER, "
 	                  "headers STRUCT(\"name\" VARCHAR, \"value\" VARCHAR)[], "
-	                  "body BLOB)"));
+	                  "body BLOB, "
+	                  "subject VARCHAR, "
+	                  "progress DOUBLE, "
+	                  "progress_message VARCHAR)"));
+	for (auto &column : {"subject VARCHAR", "progress DOUBLE", "progress_message VARCHAR"}) {
+		Checked(con.Query(string("ALTER TABLE quackapi_async_jobs ADD COLUMN IF NOT EXISTS ") + column));
+	}
+}
+
+} // namespace
+
+void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route) {
+	QuackapiQueue queue;
+	queue.name = route.async_queue;
+	QuackapiEnsureQueue(db, queue);
+	Connection con(db);
+	EnsureAsyncJobsTable(con);
+}
+
+void QuackapiUpgradeJobTables(DatabaseInstance &db) {
+	QuackapiUpgradeJobsTable(db);
+	Connection con(db);
+	auto table = con.TableInfo("quackapi_async_jobs");
+	if (table && std::none_of(table->columns.begin(), table->columns.end(), [](const ColumnDefinition &column) {
+		    return column.GetName() == Identifier("progress_message");
+	    })) {
+		EnsureAsyncJobsTable(con);
+	}
+}
+
+bool QuackapiIsJobParameter(const string &name) {
+	return StringUtil::CIEquals(name, "job_id") || StringUtil::CIEquals(name, "job_attempt");
 }
 
 void QuackapiSubmitAsyncJob(Connection &con, const QuackapiQueue &queue, QuackapiAsyncJob &job) {
 	job.id = JOB_ID_PREFIX + QuackapiSecureRandomHex(JOB_ID_RANDOM_BYTES);
-	const auto job_id = QuackapiInsertJob(con, queue, job.id);
+	const auto job_id = QuackapiInsertJob(con, queue, job.id, job.priority);
+	const auto subject = job.claims.find("sub");
 	Checked(
 	    con.Query("INSERT INTO " + QuackapiSharedPrefix(con) +
 	                  "quackapi_async_jobs "
-	                  "(id, job_id, route, auth_scheme, caller, authenticated, tenant, request, accept, keep_seconds) "
-	                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+	                  "(id, job_id, route, auth_scheme, caller, authenticated, tenant, request, accept, keep_seconds, "
+	                  "subject) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 	              Value(job.id), Value::BIGINT(job_id), Value(job.route), Value(job.auth_scheme), Value(job.caller),
 	              Value::BOOLEAN(job.authenticated), Value(job.tenant), PackRequest(job), Value(job.accept),
-	              Value::BIGINT(job.keep_sec)));
+	              Value::BIGINT(job.keep_sec),
+	              subject == job.claims.end() ? Value(LogicalType::VARCHAR) : Value(subject->second)));
+}
+
+bool QuackapiIsJobId(const string &id) {
+	const auto prefix = strlen(JOB_ID_PREFIX);
+	return id.size() == prefix + 2 * JOB_ID_RANDOM_BYTES && StringUtil::StartsWith(id, JOB_ID_PREFIX) &&
+	       id.find_first_not_of("0123456789abcdef", prefix) == string::npos;
 }
 
 bool QuackapiParseJobPath(const string &path, string &id, bool &result_only) {
 	static const string PREFIX = "/jobs/";
-	const auto id_size = strlen(JOB_ID_PREFIX) + 2 * JOB_ID_RANDOM_BYTES;
-	if (!StringUtil::StartsWith(path, PREFIX + JOB_ID_PREFIX) || path.size() < PREFIX.size() + id_size) {
+	if (!StringUtil::StartsWith(path, PREFIX)) {
 		return false;
 	}
-	id = path.substr(PREFIX.size(), id_size);
-	const auto rest = path.substr(PREFIX.size() + id_size);
+	const auto end = MinValue<idx_t>(path.find('/', PREFIX.size()), path.size());
+	id = path.substr(PREFIX.size(), end - PREFIX.size());
+	const auto rest = path.substr(end);
 	result_only = rest == "/result";
-	return (rest.empty() || result_only) &&
-	       id.find_first_not_of("0123456789abcdef", strlen(JOB_ID_PREFIX)) == string::npos;
+	return (rest.empty() || result_only) && QuackapiIsJobId(id);
 }
 
 bool QuackapiFindAsyncJob(Connection &con, const string &id, QuackapiAsyncJobStatus &job) {
 	auto result = Checked(con.Query("SELECT a.route, a.auth_scheme, a.caller, a.status, a.headers, a.body, j.status, "
 	                                "j.attempts, j.last_error, j.created_at, j.updated_at, "
-	                                "j.visible_at <= " QUACKAPI_UTC_NOW " "
+	                                "j.visible_at <= " QUACKAPI_UTC_NOW ", a.progress, a.progress_message "
 	                                "FROM quackapi_async_jobs a JOIN quackapi_jobs j ON j.id = a.job_id WHERE a.id = ?",
 	                                Value(id)));
 	if (result->RowCount() == 0) {
@@ -252,8 +292,60 @@ bool QuackapiFindAsyncJob(Connection &con, const string &id, QuackapiAsyncJobSta
 	job.attempts = get(7).GetValue<int64_t>();
 	job.last_error = get(8).IsNull() ? string() : get(8).GetValue<string>();
 	job.created_at = get(9);
+	job.progress = get(12);
+	job.progress_message = get(13);
 	job.finished_at = state == "done" || state == "dead" ? get(10) : Value();
 	return true;
+}
+
+namespace {
+
+constexpr const char *JOB_CANCELLED = "{\"detail\":\"Job cancelled\"}";
+
+//! What is kept of a failure is the body of an error answer, or a plain message when there was no answer.
+string ErrorJson(const string &error) {
+	auto document = QuackapiReadJson(error);
+	return document && yyjson_is_obj(yyjson_doc_get_root(document.get()))
+	           ? error
+	           : "{\"detail\":\"" + QuackapiJsonEscape(error) + "\"}";
+}
+
+//! The message in it, for a person.
+Value PlainError(const Value &error) {
+	if (error.IsNull()) {
+		return error;
+	}
+	auto document = QuackapiReadJson(StringValue::Get(error));
+	auto detail = document ? yyjson_obj_get(yyjson_doc_get_root(document.get()), "detail") : nullptr;
+	return yyjson_is_str(detail) ? Value(QuackapiJsonString(detail)) : error;
+}
+
+} // namespace
+
+bool QuackapiCancelAsyncJob(DatabaseInstance &db, const string &id) {
+	Connection con(db);
+	if (!con.TableInfo("quackapi_async_jobs")) {
+		return false;
+	}
+	auto found = Checked(con.Query("SELECT job_id FROM quackapi_async_jobs WHERE id = ?", Value(id)));
+	if (found->RowCount() == 0) {
+		return false;
+	}
+	QuackapiKeptAnswer answer;
+	answer.status = 503;
+	answer.headers = {{"Content-Type", "application/json"}};
+	const bool cancelled = QuackapiCancelJob(
+	    db, found->Collection().GetValue(0, 0).GetValue<int64_t>(), JOB_CANCELLED, [&](Connection &own) {
+		    Checked(own.Query(
+		        "UPDATE quackapi_async_jobs SET request = NULL, status = ?, headers = ?, body = ? WHERE id = ?",
+		        Value::INTEGER(answer.status), answer.HeadersValue(), Value::BLOB_RAW(string(JOB_CANCELLED)),
+		        Value(id)));
+	    });
+	if (cancelled) {
+		// From here on, whatever a running handler answers is void. This stops it as well.
+		QuackapiState::Get(db).ForEachServer([&](QuackapiHttpServer &server) { server.Live().Cancel(id); });
+	}
+	return cancelled;
 }
 
 string QuackapiAsyncJobJson(const QuackapiAsyncJobStatus &job, idx_t max_answer_bytes) {
@@ -267,8 +359,14 @@ string QuackapiAsyncJobJson(const QuackapiAsyncJobStatus &job, idx_t max_answer_
 	string json = "{\"job_id\":" + text(job.id) + ",\"route\":" + text(job.route) + ",\"status\":" + text(job.state) +
 	              ",\"attempts\":" + std::to_string(job.attempts) + ",\"created_at\":" + time(job.created_at) +
 	              ",\"finished_at\":" + time(job.finished_at) + ",\"status_url\":" + text(address);
+	if (!job.progress.IsNull()) {
+		json += ",\"progress\":" + job.progress.ToString();
+	}
+	if (!job.progress_message.IsNull()) {
+		json += ",\"message\":" + text(StringValue::Get(job.progress_message));
+	}
 	if (job.state == "failed") {
-		json += ",\"error\":" + text(job.last_error);
+		json += ",\"error\":" + ErrorJson(job.last_error);
 	}
 	if (job.answer.status != 0) {
 		json += ",\"response_status\":" + std::to_string(job.answer.status) +
@@ -518,6 +616,8 @@ void QuackapiJobRunner::DeleteOld() {
 					return QuackapiPurgeQueue(con, webhook.queue, keep_sec, PURGE_ROWS, QUACKAPI_IS_WEBHOOK_MESSAGE);
 				});
 			}
+			purge("quackapi_webhook_attempts",
+			      [](Connection &con) { return QuackapiPurgeWebhookAttempts(con, PURGE_ROWS); });
 			for (auto &queue : state.SnapshotQueues()) {
 				if (queue.keep_sec > 0) {
 					purge("quackapi_jobs", [&](Connection &con) {
@@ -688,7 +788,8 @@ bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 			                                "tenant "
 			                                "FROM quackapi_async_jobs WHERE job_id = ?",
 			                                Value::BIGINT(lease->delivery.job_id)));
-			if (stored->RowCount() == 0) {
+			// Also when it was cancelled a moment ago.
+			if (stored->RowCount() == 0 || stored->Collection().GetValue(5, 0).IsNull()) {
 				throw InvalidInputException("the job's request is missing");
 			}
 			auto get = [&](idx_t column) {
@@ -774,6 +875,12 @@ bool QuackapiJobRunner::SendWebhook(const shared_ptr<DatabaseInstance> &db) {
 			outcome.error = ErrorData(ex).RawMessage();
 		}
 		const LeaseEnd end {*this, lease};
+		try {
+			QuackapiLogWebhookAttempt(*db, lease->delivery, outcome);
+		} catch (const std::exception &ex) {
+			// The message counts, not its log.
+			fprintf(stderr, "quackapi: could not log a webhook attempt: %s\n", ex.what());
+		}
 		string error;
 		Conclude(
 		    *lease,
@@ -790,6 +897,97 @@ bool QuackapiJobRunner::SendWebhook(const shared_ptr<DatabaseInstance> &db) {
 		return true;
 	}
 	return false;
+}
+
+//===--------------------------------------------------------------------===//
+// SQL functions
+//===--------------------------------------------------------------------===//
+
+namespace {
+
+vector<vector<Value>> ListAsyncJobs(ClientContext &context, const vector<Value> &) {
+	vector<vector<Value>> jobs;
+	QuackapiUpgradeJobTables(*context.db);
+	Connection con(*context.db);
+	if (!HasTable(con, "quackapi_async_jobs")) {
+		return jobs;
+	}
+	auto result = Checked(
+	    con.Query("SELECT a.id, a.route, a.subject, CASE WHEN j.status = 'pending' OR (j.status = 'running' AND "
+	              "j.visible_at <= " QUACKAPI_UTC_NOW ") THEN 'queued' WHEN j.status = 'dead' THEN 'failed' "
+	              "ELSE j.status END, j.attempts, j.max_attempts, j.last_error, a.progress, "
+	              "a.progress_message, j.created_at, CASE WHEN j.status IN ('done', 'dead') THEN j.updated_at "
+	              "END, j.queue, j.id FROM quackapi_async_jobs a JOIN quackapi_jobs j ON j.id = a.job_id "
+	              "ORDER BY j.id"));
+	for (idx_t row = 0; row < result->RowCount(); row++) {
+		vector<Value> job;
+		for (idx_t column = 0; column < result->ColumnCount(); column++) {
+			job.push_back(result->Collection().GetValue(column, row));
+		}
+		job[6] = PlainError(job[6]);
+		jobs.push_back(std::move(job));
+	}
+	return jobs;
+}
+
+//! job_progress(job_id, percent [, message]). Commits by itself, because nobody sees the handler's own transaction.
+void JobProgressScalar(DataChunk &args, ExpressionState &state, Vector &result) {
+	Connection con(*state.GetContext().db);
+	const bool has_table = HasTable(con, "quackapi_async_jobs");
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto id = args.data[0].GetValue(row);
+		auto percent = args.data[1].GetValue(row);
+		auto message = args.ColumnCount() > 2 ? args.data[2].GetValue(row) : Value(LogicalType::VARCHAR);
+		if (id.IsNull() || percent.IsNull()) {
+			result.SetValue(row, Value(LogicalType::BOOLEAN));
+			continue;
+		}
+		const auto value = percent.GetValue<double>();
+		if (!(value >= 0 && value <= 100)) {
+			throw InvalidInputException("quackapi_job_progress: the progress must be between 0 and 100");
+		}
+		// The request is cleared when the job ends, and then its progress stays as it is.
+		const bool stored =
+		    has_table && Checked(con.Query("UPDATE quackapi_async_jobs SET progress = ?, progress_message = ? "
+		                                   "WHERE id = ? AND request IS NOT NULL RETURNING 1",
+		                                   Value::DOUBLE(value), message, id))
+		                         ->RowCount() > 0;
+		result.SetValue(row, Value::BOOLEAN(stored));
+	}
+}
+
+} // namespace
+
+void RegisterQuackapiJobFunctions(ExtensionLoader &loader) {
+	QuackapiRegister(loader, QuackapiListing<vector<Value>>::Function("quackapi_async_jobs", {},
+	                                                                  {{"job_id", LogicalType::VARCHAR},
+	                                                                   {"route", LogicalType::VARCHAR},
+	                                                                   {"subject", LogicalType::VARCHAR},
+	                                                                   {"status", LogicalType::VARCHAR},
+	                                                                   {"attempts", LogicalType::INTEGER},
+	                                                                   {"max_attempts", LogicalType::INTEGER},
+	                                                                   {"error", LogicalType::VARCHAR},
+	                                                                   {"progress", LogicalType::DOUBLE},
+	                                                                   {"message", LogicalType::VARCHAR},
+	                                                                   {"created_at", LogicalType::TIMESTAMP},
+	                                                                   {"finished_at", LogicalType::TIMESTAMP},
+	                                                                   {"queue", LogicalType::VARCHAR},
+	                                                                   {"queue_job_id", LogicalType::BIGINT}},
+	                                                                  ListAsyncJobs,
+	                                                                  [](const vector<Value> &job) { return job; }));
+	ScalarFunctionSet progress("quackapi_job_progress");
+	for (bool with_message : {false, true}) {
+		vector<LogicalType> arguments {LogicalType::VARCHAR, LogicalType::DOUBLE};
+		if (with_message) {
+			arguments.push_back(LogicalType::VARCHAR);
+		}
+		ScalarFunction function("quackapi_job_progress", std::move(arguments), LogicalType::BOOLEAN, JobProgressScalar);
+		function.SetVolatile();
+		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		progress.AddFunction(function);
+	}
+	RegisterFallible(loader, progress);
 }
 
 } // namespace duckdb

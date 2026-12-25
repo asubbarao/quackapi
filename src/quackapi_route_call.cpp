@@ -1,11 +1,18 @@
 #include "quackapi_route_call.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 
+#include <algorithm>
+
 #include "quackapi_graphql.hpp"
+#include "quackapi_limits.hpp"
+#include "quackapi_listing.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_param.hpp"
+#include "quackapi_server.hpp"
 #include "quackapi_util.hpp"
 
 #include "httplib.hpp"
@@ -289,6 +296,103 @@ bool QuackapiRouteCaller::Call(const QuackapiRouteCall &route, yyjson_val *argum
 	}
 	handle_request(call, answer);
 	return true;
+}
+
+//===--------------------------------------------------------------------===//
+// quackapi_run_route(name [, params [, claims]])
+//===--------------------------------------------------------------------===//
+
+namespace {
+
+//! The limits of the request that this runs in, or else the session's settings.
+QuackapiServeOptions RunOptions(ClientContext &context) {
+	QuackapiServeOptions options;
+	options.access_log = false;
+	options.compression = QuackapiCompressionMode::OFF;
+	const auto nesting = QuackapiGetNesting(context);
+	if (nesting.AtLimit()) {
+		throw InvalidInputException("quackapi_run_route nested past quackapi_max_nesting_depth (%lld)",
+		                            nesting.max_depth);
+	}
+	options.nesting = nesting.Inner();
+	if (!QuackapiGetServingBudget(context, options.query_timeout_ms, options.max_response_bytes)) {
+		auto read = [&](const char *name, int64_t &target) {
+			Value setting;
+			if (context.TryGetCurrentSetting(name, setting) && !setting.IsNull() && setting.GetValue<int64_t>() > 0) {
+				target = setting.GetValue<int64_t>();
+			}
+		};
+		read("quackapi_query_timeout_ms", options.query_timeout_ms);
+		read("quackapi_max_response_bytes", options.max_response_bytes);
+	}
+	return options;
+}
+
+//! Claims as a token would give them: text as it is, anything else as JSON.
+unordered_map<string, string> ReadClaims(const Value &json) {
+	unordered_map<string, string> claims;
+	if (json.IsNull()) {
+		return claims;
+	}
+	auto document = QuackapiReadJson(StringValue::Get(json));
+	auto root = document ? yyjson_doc_get_root(document.get()) : nullptr;
+	if (!yyjson_is_obj(root)) {
+		throw InvalidInputException("quackapi_run_route: the claims must be a JSON object");
+	}
+	size_t index, count;
+	yyjson_val *key, *value;
+	yyjson_obj_foreach(root, index, count, key, value) {
+		if (!yyjson_is_null(value)) {
+			claims[QuackapiJsonString(key)] = WireText(value);
+		}
+	}
+	return claims;
+}
+
+void RunRouteScalar(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &context = state.GetContext();
+	auto &db = *context.db;
+	auto options = RunOptions(context);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	QuackapiRouteCall route;
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto name = args.data[0].GetValue(row);
+		if (name.IsNull()) {
+			result.SetValue(row, Value(LogicalType::VARCHAR));
+			continue;
+		}
+		if (!StringUtil::CIEquals(route.route.name, StringValue::Get(name))) {
+			const auto routes = QuackapiState::Get(db).LiveRoutes();
+			auto found = std::find_if(routes->begin(), routes->end(), [&](const QuackapiRoute &entry) {
+				return StringUtil::CIEquals(entry.name, StringValue::Get(name));
+			});
+			if (found == routes->end()) {
+				throw InvalidInputException("Route \"%s\" does not exist", StringValue::Get(name));
+			}
+			route = QuackapiDescribeRoute(db, *found);
+		}
+		auto params = args.ColumnCount() > 1 ? args.data[1].GetValue(row) : Value();
+		const auto claims = ReadClaims(args.ColumnCount() > 2 ? args.data[2].GetValue(row) : Value());
+		options.run_as = &claims;
+		result.SetValue(
+		    row, Value(QuackapiRunRoute(db, route, params.IsNull() ? string() : StringValue::Get(params), options)));
+	}
+}
+
+} // namespace
+
+void RegisterQuackapiRunRoute(ExtensionLoader &loader) {
+	ScalarFunctionSet functions("quackapi_run_route");
+	for (idx_t count = 1; count <= 3; count++) {
+		// JSON casts to VARCHAR by itself.
+		ScalarFunction function("quackapi_run_route", vector<LogicalType>(count, LogicalType::VARCHAR),
+		                        LogicalType::VARCHAR, RunRouteScalar);
+		function.SetVolatile();
+		// NULL for the parameters means none.
+		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		functions.AddFunction(function);
+	}
+	RegisterFallible(loader, functions);
 }
 
 } // namespace duckdb

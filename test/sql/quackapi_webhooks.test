@@ -81,6 +81,32 @@ SELECT quackapi_webhook_secret('customers', 'https://a.example.com/') LIKE 'whse
 ----
 true	false
 
+# That secret never changes, or messages to customers who have it would be refused.
+query I
+SELECT quackapi_webhook_secret('customers', 'https://a.example.com/');
+----
+whsec_Uvz2Z+cGtqnCps5bw1+CXuUO3vaZkCijTpaxzSeVZho=
+
+# An address is not a secret, so an endpoint ID keeps two customers with the same address apart.
+query I
+SELECT count(DISTINCT secret) FROM (SELECT unnest([
+    quackapi_webhook_secret('customers', 'https://a.example.com/'),
+    quackapi_webhook_secret('customers', 'https://a.example.com/', 'acme'),
+    quackapi_webhook_secret('customers', 'https://a.example.com/', 'globex'),
+    quackapi_webhook_secret('customers', 'https://b.example.com/', 'acme')]) AS secret);
+----
+4
+
+statement error
+SELECT quackapi_webhook_secret('customers', 'https://a.example.com/', '');
+----
+The endpoint ID must not be empty
+
+query I
+SELECT quackapi_webhook_secret('customers', 'https://a.example.com/', NULL);
+----
+NULL
+
 # ---------------------------------------------------------------------------
 # CREATE AUTH … HMAC
 # ---------------------------------------------------------------------------

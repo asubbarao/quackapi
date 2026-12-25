@@ -62,6 +62,8 @@ struct QuackapiAuthResult {
 	bool from_cookie = false;
 	//! The credential is a password that a browser remembers and also sends for other sites' pages.
 	bool from_password = false;
+	//! HMAC: a hash of what the signature covers. The same for every way to write the signature of one message.
+	string signed_hash;
 	//! Nobody signed in: `ok` because sign-in is optional or not asked for.
 	bool anonymous = false;
 	//! The caller's own database, for a scheme with TENANT_CLAIM. Everything the request runs must go through

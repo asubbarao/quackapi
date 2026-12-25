@@ -363,6 +363,8 @@ struct QuackapiRoute {
 	//! How long the job may run, and how long it and its answer are kept once it has ended.
 	int64_t async_timeout_sec = 3600;
 	int64_t async_keep_sec = 86400;
+	//! Which of a queue's waiting jobs runs first.
+	int32_t async_priority = 0;
 	//! IDEMPOTENT: the request header with the key. Empty = the route runs every request.
 	string idempotency_header;
 	//! A request without a key gets 400 instead of running unprotected.

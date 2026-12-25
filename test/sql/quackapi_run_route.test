@@ -1,0 +1,98 @@
+# name: test/sql/quackapi_run_route.test
+# description: quackapi_run_route: a route run by name, without a sign-in, that fails when its answer is an error
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+CREATE TABLE ran (day VARCHAR, who VARCHAR);
+
+statement ok
+CREATE ROUTE refresh POST '/refresh/:day' REQUIRE keys SCOPE 'admin' RATE LIMIT 1 PER 3600 AS
+INSERT INTO ran VALUES ($day, $claims_sub) RETURNING day, who;
+
+query I
+SELECT status FROM quackapi_request('POST', '/refresh/mon');
+----
+401
+
+query I
+SELECT quackapi_run_route('refresh', '{"day": "mon"}');
+----
+[{"day":"mon","who":null}]
+
+query I
+SELECT quackapi_run_route('refresh', {'day': 'tue'}::JSON, '{"sub": "cron"}');
+----
+[{"day":"tue","who":"cron"}]
+
+query I
+SELECT quackapi_run_route(NULL);
+----
+NULL
+
+statement error
+SELECT quackapi_run_route('missing');
+----
+Route "missing" does not exist
+
+statement error
+SELECT quackapi_run_route('refresh');
+----
+Missing required argument "day"
+
+statement error
+SELECT quackapi_run_route('refresh', '[1]');
+----
+the parameters must be a JSON object
+
+# An error answer is an error, so that a scheduler records a failed run.
+statement ok
+CREATE ROUTE broken GET '/broken' PARAM code INTEGER AS SELECT quackapi_error($code, 'no luck');
+
+statement error
+SELECT quackapi_run_route('broken', '{"code": 404}');
+----
+Route "broken" answered 404: no luck
+
+statement error
+SELECT quackapi_run_route('broken', '{"code": "x"}');
+----
+Route "broken" answered 422
+
+# Row policies see the claims that were passed, and without any nobody is signed in.
+statement ok
+CREATE TABLE notes AS SELECT * FROM (VALUES ('ann', 1), ('bob', 2)) t(owner, secret);
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE notes ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+CREATE ROUTE mine GET '/mine' REQUIRE keys AS SELECT secret FROM notes;
+
+statement error
+SELECT quackapi_run_route('mine');
+----
+Route "mine" answered 403
+
+query I
+SELECT quackapi_run_route('mine', NULL, '{"sub": "ann"}');
+----
+[{"secret":1}]
+
+# It counts as nesting, so a route that runs itself ends.
+statement ok
+CREATE ROUTE loop GET '/loop' AS SELECT quackapi_run_route('loop') AS again;
+
+statement error
+SELECT quackapi_run_route('loop');
+----
+nested past quackapi_max_nesting_depth

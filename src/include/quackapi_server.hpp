@@ -42,6 +42,7 @@ class QueryResult;
 class ClientContext;
 class Connection;
 class DatabaseInstance;
+struct QuackapiRouteCall;
 struct QuackapiRouteCaller;
 class QuackapiQueryDeadline;
 struct QuackapiReplayedRequest;
@@ -106,6 +107,8 @@ struct QuackapiTraceOptions {
 struct QuackapiServeOptions {
 	//! Set only for quackapi_request, whose handler runs inside the caller's query.
 	QuackapiNesting nesting;
+	//! Set only for quackapi_run_route: the claims to run with, in place of a sign-in. Without any, nobody signed in.
+	const unordered_map<string, string> *run_as = nullptr;
 	//! Set only for a request that quackapi_replay() sends.
 	QuackapiReplayedRequest *replay = nullptr;
 	string static_dir;
@@ -378,6 +381,8 @@ public:
 	void Drain();
 	//! Same handler path as the TCP server — for quackapi_request() tests.
 	void Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! Calls routes by name through the same handler path.
+	QuackapiRouteCaller RouteCaller(DatabaseInstance &db, bool keep_refusals = false);
 	//! /health and /healthz, unless a route of the user's has taken the path.
 	bool AnswersHealth(const quackapi_httplib::Request &req) const;
 	//! trusted_hosts and https_redirect. True when `res` holds the answer.
@@ -441,7 +446,6 @@ private:
 	                  shared_ptr<void> place, string first, bool more);
 	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	//! Runs a registered route for the protocols that offer routes under another shape.
-	QuackapiRouteCaller RouteCaller(DatabaseInstance &db, bool keep_refusals = false);
 
 	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
 	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
@@ -533,6 +537,11 @@ void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const 
 //! Sends the recorded request in options.replay through the same handler path, signed in as it was.
 void QuackapiSendRecorded(DatabaseInstance &db, const QuackapiServeOptions &options, int &status, string &answer_type,
                           string &answer, string &location);
+
+//! Runs the route with these JSON arguments ("" = none) for options.run_as, and returns its answer. Throws when that is
+//! an error.
+string QuackapiRunRoute(DatabaseInstance &db, const QuackapiRouteCall &route, const string &arguments,
+                        const QuackapiServeOptions &options);
 
 //! What an exec route (`AS $sql`) with default STATUS/FORMAT/ENVELOPE answers for one SQL text.
 struct QuackapiExecResponse {

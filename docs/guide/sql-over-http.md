@@ -38,6 +38,9 @@ loopback or behind `REQUIRE`.
 
 ## `quackapi_selfdispatch(sql)`: the exec route without HTTP
 
+Do not write `SELECT unnest(quackapi_selfdispatch(…))`: DuckDB copies the call for every field of the receipt, so **the SQL runs
+nine times**. `FROM quackapi_selfdispatch(…)` has the same columns and runs it once.
+
 `quackapi_selfdispatch(sql)` returns the receipt `quackapi_post` gives for
 `POST {"sql": sql}` to an exec route — same `STRUCT(status, reason, body,
 headers, error, reused_connection, body_blob, columns, rows)`, same status codes and bodies — but runs the

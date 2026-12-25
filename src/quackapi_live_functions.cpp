@@ -6,6 +6,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "quackapi_jobs.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_live.hpp"
 #include "quackapi_state.hpp"
@@ -89,6 +90,10 @@ static vector<LiveRow> RouteStatsRows(ClientContext &context, const vector<Value
 static void CancelRequestExec(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &quackapi = QuackapiState::Get(*state.GetContext().db);
 	UnaryExecutor::Execute<string_t, bool>(args.data[0], result, args.size(), [&](string_t request_id) {
+		if (QuackapiIsJobId(request_id.GetString())) {
+			// Also when it is waiting, and then no server knows of it.
+			return QuackapiCancelAsyncJob(*state.GetContext().db, request_id.GetString());
+		}
 		bool cancelled = false;
 		quackapi.ForEachServer(
 		    [&](QuackapiHttpServer &server) { cancelled = server.Live().Cancel(request_id.GetString()) || cancelled; });

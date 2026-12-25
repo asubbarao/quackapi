@@ -823,7 +823,7 @@ string ParseOptionFlag(const string &key, const string &value, bool &flag) {
 
 constexpr int64_t MAX_KEEP_SEC = 366 * 86400;
 
-//! ASYNC [(queue = <name>, timeout = '1h', keep = '24h')]
+//! ASYNC [(queue = <name>, timeout = '1h', keep = '24h', priority = 5)]
 string RouteClauses::Async() {
 	if (!route.async_queue.empty()) {
 		return "ASYNC specified more than once";
@@ -843,7 +843,14 @@ string RouteClauses::Async() {
 		if (key == "keep") {
 			return ParseOptionSeconds(key, value, MAX_KEEP_SEC, route.async_keep_sec);
 		}
-		return "Unknown ASYNC option \"" + key + "\" — expected queue, timeout or keep";
+		if (key == "priority") {
+			const auto digits = value.substr(value[0] == '-' ? 1 : 0);
+			route.async_priority = atoi(value.c_str());
+			return digits.empty() || digits.size() > 6 || digits.find_first_not_of("0123456789") != string::npos
+			           ? "priority must be a whole number of at most 6 digits"
+			           : string();
+		}
+		return "Unknown ASYNC option \"" + key + "\" — expected queue, timeout, keep or priority";
 	});
 }
 

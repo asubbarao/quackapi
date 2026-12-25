@@ -45,7 +45,9 @@ CREATE ROUTE partner_hook POST '/hooks/partner' REQUIRE partner
 
 **GitHub signs no time**, so a copied message stays valid for as long as the secret does. Its delivery id is not
 signed either, and someone who repeats the message can change it. Use the signature as the key:
-`IDEMPOTENT (header = 'X-Hub-Signature-256', required = true, keep = '720h')`.
+`IDEMPOTENT (header = 'X-Hub-Signature-256', required = true, keep = '720h')`. For the signature header of the route's
+scheme, `IDEMPOTENT` compares what was signed and not how the header is written, so a repeat with other upper and lower
+case is still a repeat. If you store the signature yourself, store `lower(…)` of it.
 
 If the work is slow, add [`ASYNC`](background-jobs.md): senders give up after a few seconds.
 
@@ -95,6 +97,14 @@ WHERE queue = 'webhooks' AND status = 'dead';
 
 Finished and dead messages are deleted after 7 days, or after the `keep` of their [queue](queue.md).
 
+Every attempt is a row of the table `quackapi_webhook_attempts`, for as long as its message is kept:
+
+```sql
+SELECT sent_at, attempt, status, duration_ms, error, answer FROM quackapi_webhook_attempts WHERE job_id = 7;
+```
+
+`status` is `NULL` when there was no answer, and `answer` has its first 500 bytes. `sent_at` is UTC.
+
 ### In the same transaction as your data
 
 `quackapi_send_webhook` stores the message at once, even if the statement around it fails later. To send a message
@@ -110,19 +120,27 @@ FROM (SELECT make_timestamp(epoch_us(now())) AS t);
 COMMIT;
 ```
 
+For a webhook without `URL`, the address goes into the same object: `{"webhook": "customer_events", "url":
+"https://…", "endpoint": "ep_7", "payload": …}`. `endpoint` is the ID explained below; leave it out if you use none.
+
 The times in this table are UTC. `now()::TIMESTAMP` would be in the session's time zone, and the message late or early.
 
 ### Addresses that your customers choose
 
-Leave out `URL` and pass one for each message. Each address gets its own secret, made from the webhook's, so one
-customer cannot sign messages for another:
+Leave out `URL`, and pass an address and an ID of your own for each message. The secret is made from the webhook's
+secret, the address and the ID:
 
 ```sql
 CREATE WEBHOOK customer_events SECRET 'whsec_…';
 
-SELECT quackapi_webhook_secret('customer_events', 'https://customer.example.com/in');   -- show this to the customer
-SELECT quackapi_send_webhook('customer_events', '{"type": "ping"}', 'https://customer.example.com/in');
+-- 'ep_7' is the ID of this customer's endpoint in your own table. Show the secret to the customer.
+SELECT quackapi_webhook_secret('customer_events', 'https://customer.example.com/in', 'ep_7');
+SELECT quackapi_send_webhook('customer_events', '{"type": "ping"}', 'https://customer.example.com/in', 'ep_7');
 ```
+
+**Always pass the ID when customers enter addresses themselves**, and never let a customer choose it. Without it the
+secret depends on the address alone: a customer who enters another customer's address is shown the same secret, and can
+sign messages for them. A new ID gives one endpoint a new secret.
 
 ### Internal addresses are refused
 
