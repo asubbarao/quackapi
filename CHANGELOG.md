@@ -127,9 +127,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   If you insert jobs yourself, write `make_timestamp(epoch_us(now()))` instead of `now()::TIMESTAMP`. If your sessions
   were not in UTC, make the jobs that wait from before due once:
   `UPDATE quackapi_jobs SET visible_at = make_timestamp(epoch_us(now())) WHERE status IN ('pending', 'running')`.
-- An open event stream or WebSocket ends when its stream or its auth scheme is replaced or dropped, or a policy on its tables
-  changes. The
-  client reconnects and gets what holds now. It used to go on under the old rules.
+- An open event stream or WebSocket ends when its stream or its auth scheme is replaced or dropped, or a policy on its
+  tables changes. The client reconnects and gets what holds now. It used to go on under the old rules.
 - An event stream that is silent for 15 seconds sends an empty comment, so that proxies keep the connection.
 - **`TIMEOUT` on a route also limits its SQL**, whether that is shorter or longer than the server's `query_timeout_ms`.
   A route with `TIMEOUT '3m'` was still stopped after the server's 30 seconds ([#122]).
@@ -180,7 +179,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Fixed
 
-- **Long runs under load.** These were found by keeping servers busy for hours:
+- **Long runs under load.** These were found by reading the code for it and by keeping servers busy:
   - Clients that upload slowly used up the threads that answer everyone else.
   - Cancelling a request that was still connecting to a dead address held up all other requests until it gave up.
   - Requests that waited for a `CACHE` answer which could not be kept ran one after the other.
