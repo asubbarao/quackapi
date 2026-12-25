@@ -68,12 +68,16 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $http_host;
     }
 }
 ```
 
 - `client_max_body_size` is nginx's own limit, 1 MB unless you set it. Keep it equal to `max_request_bytes`.
 - `Host`, `Upgrade` and `Connection` are needed for [WebSockets](stream.md#websocket).
+- `X-Forwarded-Proto` is what `https_redirect` reads, and a [mount](from-fastapi.md) passes it on with
+  `X-Forwarded-Host`. Without these two lines nginx lets through whatever the visitor put in them.
 - nginx closes a stream that sends nothing for 60 seconds. If yours can be quiet for longer, raise
   `proxy_read_timeout`.
 

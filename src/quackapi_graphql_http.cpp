@@ -320,12 +320,15 @@ bool GraphqlAllowsAll(ClientContext &context) {
 	return !value.IsNull() && value.GetValue<bool>();
 }
 
+//! Without quackapi's own tables: they hold answers that were meant for one caller, and queued work.
 vector<string> GraphqlAllTables(ClientContext &context) {
 	Connection con(*context.db);
-	auto result = con.Query("SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND "
-	                        "schema_name = 'main' AND NOT internal AND NOT temporary UNION ALL "
-	                        "SELECT view_name FROM duckdb_views() WHERE database_name = current_database() AND "
-	                        "schema_name = 'main' AND NOT internal AND NOT temporary ORDER BY 1");
+	auto result =
+	    con.Query("SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND "
+	              "schema_name = 'main' AND NOT internal AND NOT temporary AND "
+	              "table_name NOT IN ('quackapi_async_jobs', 'quackapi_idempotency_keys', 'quackapi_jobs') UNION ALL "
+	              "SELECT view_name FROM duckdb_views() WHERE database_name = current_database() AND "
+	              "schema_name = 'main' AND NOT internal AND NOT temporary ORDER BY 1");
 	if (result->HasError()) {
 		result->GetErrorObject().Throw();
 	}

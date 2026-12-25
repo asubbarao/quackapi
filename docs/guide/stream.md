@@ -161,8 +161,8 @@ ws.onopen = () => ws.send('hello');
   A plain HTTP request to a WS path gets 426.
 - Open SSE and WebSocket sessions do not use up the workers that answer requests. Up to `max_streams` (1,000 unless
   you set it) can be open at once. On Windows each holds a worker, and at most half of `worker_threads` can be open.
-- A failed SELECT closes with 1011 and the error as the reason; going past
-  `max_response_bytes` for the whole session closes with 1009.
+- A failed SELECT closes with 1011 and the error as the reason, or `Internal Server Error` with `hide_errors`; going
+  past `max_response_bytes` for the whole session closes with 1009.
 - `quackapi_stop` closes open sessions within 100 ms. A client that stops partway
   through a frame is dropped after the serve `read_timeout_sec`.
 - The access log gets one row when each session ends: status 101 for WebSocket, 200 for SSE.
@@ -200,6 +200,8 @@ A stream without `REQUIRE` is public.
 
 - Streams are **not** listed in `quackapi_routes()` — use `quackapi_streams()`.
 - Path must start with `/`.
+- Of two streams that match, the one that says more about the path wins, as with routes: `/events/admin` over
+  `/events/:topic`.
 - Ordinary routes win over an SSE stream on the same path; a WebSocket upgrade only ever reaches WS streams.
 
 ```sql

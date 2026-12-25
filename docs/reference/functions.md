@@ -622,7 +622,8 @@ Scalar. A salted PBKDF2-SHA256 hash in Django's `pbkdf2_sha256` format, 600,000 
 
 ### `quackapi_verify_password(password, hash)`
 
-Scalar. `true` when the password made the hash. A hash that is NULL or malformed gives `false`.
+Scalar. `true` when the password made the hash. `NULL` when the hash is `NULL`, after as long as a wrong password takes.
+A malformed hash is an error.
 
 ---
 

@@ -78,33 +78,63 @@ constexpr const char *SECRET_QUERY_NAMES[] = {"key", "code"};
 constexpr const char *SECRET_TEXT[] = {"password", "passwd", "secret",  "token",
                                        "api_key",  "apikey", "api-key", "credential"};
 
-//! Counts are numbers under names such as max_tokens; a PIN is a number too.
+constexpr const char *COUNT_WORDS[] = {"count", "limit", "max", "min", "total", "usage", "used", "remaining"};
+
+//! Counts are numbers under names such as max_tokens; a PIN is a number too, and so can be a login token.
 bool IsCountName(const string &name) {
-	return StringUtil::Contains(Compact(name), "token");
+	const auto compact = Compact(name);
+	if (StringUtil::Contains(compact, "tokens")) {
+		return true;
+	}
+	const auto words = Words(name);
+	return StringUtil::Contains(compact, "token") &&
+	       std::any_of(words.begin(), words.end(), [](const string &word) { return OneOf(word, COUNT_WORDS); });
 }
 
-bool LooksLikeJwt(const string &value) {
-	return StringUtil::StartsWith(value, "eyJ") && std::count(value.begin(), value.end(), '.') == 2 &&
-	       value.find(' ') == string::npos;
+//! Whether a JWT, "Bearer x" or an address with a password in it stands anywhere in `text`.
+bool HoldsSecret(const string &text) {
+	auto token_at = [&](idx_t start) {
+		const auto end =
+		    text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.", start);
+		return text.substr(start, MinValue<idx_t>(end, text.size()) - start);
+	};
+	for (auto at = text.find("eyJ"); at != string::npos; at = text.find("eyJ", at)) {
+		auto token = token_at(at);
+		at += token.size();
+		// The dot that ends a sentence.
+		while (token.back() == '.') {
+			token.pop_back();
+		}
+		if (std::count(token.begin(), token.end(), '.') == 2) {
+			return true;
+		}
+	}
+	for (auto at = text.find("://"); at != string::npos; at = text.find("://", at + 3)) {
+		const auto start = at + 3;
+		const auto end = MinValue<idx_t>(text.find_first_of("/?# \t\r\n\"'<>", start), text.size());
+		const auto authority = text.substr(start, end - start);
+		const auto user_end = authority.rfind('@');
+		if (user_end != string::npos && authority.find(':') < user_end) {
+			return true;
+		}
+	}
+	const auto lower = StringUtil::Lower(text);
+	for (auto at = lower.find("bearer "); at != string::npos; at = lower.find("bearer ", at + 7)) {
+		// Not the word in a sentence.
+		const auto token = token_at(at + 7);
+		if (token.size() >= 8 && token.find_first_of("0123456789") != string::npos) {
+			return true;
+		}
+	}
+	return false;
 }
 
-//! A value that is a credential whatever its name: a JWT, an Authorization value, a URL with a password in it.
+//! A value that is a credential whatever its name.
 bool LooksSecret(const string &value) {
-	if (LooksLikeJwt(value)) {
-		return true;
-	}
 	const auto lower = StringUtil::Lower(value.substr(0, 7));
-	if (StringUtil::StartsWith(lower, "bearer ") ||
-	    (StringUtil::StartsWith(lower, "basic ") && value.size() > 6 && value.find(' ', 6) == string::npos)) {
-		return true;
-	}
-	const auto scheme = value.find("://");
-	if (scheme == string::npos) {
-		return false;
-	}
-	const auto authority = value.substr(scheme + 3, value.find_first_of("/?# ", scheme + 3) - (scheme + 3));
-	const auto at = authority.rfind('@');
-	return at != string::npos && authority.find(':') < at;
+	return StringUtil::StartsWith(lower, "bearer ") ||
+	       (StringUtil::StartsWith(lower, "basic ") && value.size() > 6 && value.find(' ', 6) == string::npos) ||
+	       HoldsSecret(value);
 }
 
 string Media(const string &content_type) {
@@ -205,7 +235,7 @@ bool QuackapiRedactor::Mentions(const string &text) const {
 			return true;
 		}
 	}
-	return ContainsOneOf(StringUtil::Lower(text), SECRET_TEXT);
+	return ContainsOneOf(StringUtil::Lower(text), SECRET_TEXT) || HoldsSecret(text);
 }
 
 bool QuackapiRedactor::Json(const string &text, const string &where, string &result) {
@@ -278,18 +308,23 @@ bool QuackapiRedactor::Json(const string &text, const string &where, string &res
 	return true;
 }
 
-string QuackapiRedactor::Pairs(const string &text, const string &where) {
+string QuackapiRedactor::Pairs(const string &text, const string &where, const string &key_name) {
 	vector<string> pairs;
 	for (auto &pair : StringUtil::Split(text, '&')) {
 		const auto equals = pair.find('=');
 		const auto name = quackapi_httplib::decode_query_component(pair.substr(0, equals), true);
 		const auto value =
 		    equals == string::npos ? string() : quackapi_httplib::decode_query_component(pair.substr(equals + 1), true);
-		if (!value.empty() && (IsSecretName(name) || LooksSecret(value) ||
-		                       (where == "query" && OneOf(StringUtil::Lower(name), SECRET_QUERY_NAMES)))) {
+		string nested;
+		if (!value.empty() &&
+		    (IsSecretName(name) || LooksSecret(value) || (!key_name.empty() && StringUtil::CIEquals(name, key_name)) ||
+		     (where != "body" && OneOf(StringUtil::Lower(name), SECRET_QUERY_NAMES)))) {
 			Remember(value);
 			LeaveOut(where, QuackapiValidUtf8(name));
 			pairs.push_back(pair.substr(0, equals) + "=" + quackapi_httplib::encode_query_component(QUACKAPI_LEFT_OUT));
+		} else if (!value.empty() && (value[0] == '{' || value[0] == '[') && Json(value, where, nested) &&
+		           StringUtil::Contains(nested, QUACKAPI_LEFT_OUT)) {
+			pairs.push_back(pair.substr(0, equals) + "=" + quackapi_httplib::encode_query_component(nested));
 		} else {
 			pairs.push_back(pair);
 		}
@@ -333,7 +368,7 @@ bool QuackapiRedactAnswer(QuackapiRedactor &redactor, const string &answer_type,
 		for (auto &column : StringUtil::Split(answer.substr(0, answer.find('\n')), ',')) {
 			secret_column = secret_column || redactor.IsSecretName(column);
 		}
-		if (!secret_column && redactor.Scrub(answer) == answer) {
+		if (!secret_column && redactor.Scrub(answer) == answer && !HoldsSecret(answer)) {
 			result = answer;
 			return true;
 		}
@@ -455,13 +490,30 @@ void RedactHeaders(QuackapiRedactor &redactor, const QuackapiExchange &exchange,
 			continue;
 		}
 		if (redactor.IsSecretName(wire) || redactor.IsSecretName(param.name) ||
-		    StringUtil::CIEquals(wire, exchange.auth_header)) {
+		    StringUtil::CIEquals(wire, exchange.auth_header) || LooksSecret(header->second)) {
 			redactor.Remember(header->second);
 			redactor.LeaveOut("parameter", param.name);
 		} else {
 			kept[wire] = QuackapiValidUtf8(header->second);
 		}
 	}
+}
+
+//! A redirect can carry a code in its query, a token in its fragment and a password before its host.
+string RedactLocation(QuackapiRedactor &redactor, const string &location) {
+	auto end = MinValue<idx_t>(location.find_first_of("?#"), location.size());
+	auto result = location.substr(0, end);
+	if (LooksSecret(result)) {
+		redactor.LeaveOut("answer", "location");
+		return QUACKAPI_LEFT_OUT;
+	}
+	result = redactor.Scrub(result);
+	while (end < location.size()) {
+		const auto start = end;
+		end = location[start] == '?' ? MinValue<idx_t>(location.find('#', start), location.size()) : location.size();
+		result += location[start] + redactor.Pairs(location.substr(start + 1, end - start - 1), "answer");
+	}
+	return result;
 }
 
 //! False when secrets in the body cannot be found.
@@ -514,8 +566,10 @@ void QuackapiRecorder::Record(const QuackapiExchange &exchange) {
 				recorded.claims[claim.first] = claim.second;
 			}
 		}
+		redactor.Pairs(exchange.query, "query", exchange.auth_query);
+		RedactPath(redactor, exchange);
 		keep = RedactBody(redactor, exchange, recorded.body);
-		recorded.query = QuackapiValidUtf8(redactor.Pairs(exchange.query, "query"));
+		recorded.query = QuackapiValidUtf8(redactor.Pairs(exchange.query, "query", exchange.auth_query));
 		recorded.path = RedactPath(redactor, exchange);
 		keep = keep && !redactor.TooMany();
 	}
@@ -536,14 +590,7 @@ void QuackapiRecorder::Record(const QuackapiExchange &exchange) {
 	recorded.answer_type = QuackapiValidUtf8(exchange.answer_type);
 	recorded.answer_bytes = NumericCast<int64_t>(exchange.answer.size());
 	recorded.duration_ms = exchange.duration_ms;
-	if (!exchange.location.empty()) {
-		const auto question = exchange.location.find('?');
-		recorded.location = QuackapiValidUtf8(redactor.Scrub(exchange.location.substr(0, question)));
-		if (question != string::npos) {
-			recorded.location +=
-			    "?" + QuackapiValidUtf8(redactor.Pairs(exchange.location.substr(question + 1), "answer"));
-		}
-	}
+	recorded.location = QuackapiValidUtf8(RedactLocation(redactor, exchange.location));
 	string answer;
 	if (QuackapiRedactAnswer(redactor, recorded.answer_type, exchange.answer, answer)) {
 		recorded.answer_sha256 = QuackapiAnswerHash(answer);

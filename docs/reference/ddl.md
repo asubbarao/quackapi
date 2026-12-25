@@ -292,6 +292,7 @@ CREATE GRAPHQL FOR TABLE users, posts WRITABLE (CREATE, UPDATE);
 ```
 
 `SET GLOBAL quackapi_graphql_allow_all = true` opens every table in `main` to every caller, for reading.
+Quackapi's own tables, which hold job results and other stored answers, stay out.
 
 ### CREATE GRAPHQL RELATION
 

@@ -7,6 +7,9 @@ namespace duckdb {
 
 class ClientContext;
 
+//! A large body that is wrong throughout gets an answer of a readable size.
+constexpr idx_t QUACKAPI_MAX_BODY_ISSUES = 100;
+
 //! One FastAPI-compatible request-validation issue. loc_json is deliberately a
 //! JSON array so body paths may contain array indexes as numbers.
 struct QuackapiValidationIssue {

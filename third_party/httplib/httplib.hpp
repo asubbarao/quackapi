@@ -13669,14 +13669,28 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
 
   if (setup_request) { setup_request(req); }
 
-  // quackapi: reject known oversized bodies before acknowledging Expect: 100-continue
-  // or allocating the request body. Chunked bodies remain bounded while streamed.
-  if (req.has_header("Content-Length") && req.payload_max_length > 0 &&
-      req.get_header_value_u64("Content-Length") > req.payload_max_length) {
-    connection_closed = true;
-    res.status = StatusCode::PayloadTooLarge_413;
-    output_error_log(Error::ExceedMaxPayloadSize, &req);
-    return write_response(strm, close_connection, req, res);
+  // quackapi: a Content-Length that is not a valid number leaves body framing
+  // ambiguous (RFC 9112 6.3). For a method that expects no body the reader never
+  // runs, so without this the declared bytes would be read as the next request on
+  // a kept-alive connection (request smuggling). Reject and close, as the body
+  // reader already does. Then reject a known-oversized body before acknowledging
+  // Expect: 100-continue or allocating it. Chunked bodies remain bounded while streamed.
+  if (req.has_header("Content-Length")) {
+    bool invalid_content_length = false;
+    const auto declared_length = detail::get_header_value_u64(
+        req.headers, "Content-Length", 0, 0, invalid_content_length);
+    if (invalid_content_length) {
+      connection_closed = true;
+      res.status = StatusCode::BadRequest_400;
+      output_error_log(Error::InvalidHeaders, &req);
+      return write_response(strm, close_connection, req, res);
+    }
+    if (req.payload_max_length > 0 && declared_length > req.payload_max_length) {
+      connection_closed = true;
+      res.status = StatusCode::PayloadTooLarge_413;
+      output_error_log(Error::ExceedMaxPayloadSize, &req);
+      return write_response(strm, close_connection, req, res);
+    }
   }
 
   if (req.get_header_value("Expect") == "100-continue") {
@@ -14841,6 +14855,8 @@ inline void ClientImpl::setup_redirect_client(ClientType &client) {
   client.set_connection_timeout(connection_timeout_sec_);
   client.set_read_timeout(read_timeout_sec_, read_timeout_usec_);
   client.set_write_timeout(write_timeout_sec_, write_timeout_usec_);
+  // The time limit is for the whole request: req.start_time_ stays the same.
+  client.set_max_timeout(max_timeout_msec_);
   client.set_keep_alive(keep_alive_);
   client.set_follow_location(
       true); // Enable redirects to handle multi-step redirects
@@ -15343,7 +15359,7 @@ inline bool ClientImpl::process_request(Stream &strm, Request &req,
       req.method != "CONNECT") {
     auto redirect = 300 < res.status && res.status < 400 &&
                     res.status != StatusCode::NotModified_304 &&
-                    follow_location_;
+                    follow_location_ && res.has_header("Location");
 
     if (req.response_handler && !redirect) {
       if (!req.response_handler(res)) {

@@ -247,6 +247,17 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/with-schema', '{"n":
 ----
 200	[{"n":1}]
 
+# The schema's fields come from the body alone, under the name the schema gives them.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/with-schema?n=100', '{"n":1}');
+----
+200	[{"n":1}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/with-schema', '{"n":1,"N":100}');
+----
+200	[{"n":1}]
+
 query I
 DROP ROUTE with_schema;
 ----

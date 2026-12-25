@@ -3,6 +3,7 @@
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/unordered_set.hpp"
 
+#include <atomic>
 #include <mutex>
 
 namespace duckdb {
@@ -17,11 +18,15 @@ void RegisterQuackapiPasswordFunctions(ExtensionLoader &loader);
 class QuackapiPasswordChecker {
 public:
 	QuackapiPasswordChecker();
-	//! Throws when `hash` was not made by quackapi_hash_password. An empty hash is an unknown user: false, after as
-	//! long as a wrong password takes, so that nobody can find out which names exist.
+	//! Throws when `hash` was not made by quackapi_hash_password or Django. An empty hash is an unknown user. Every
+	//! refusal takes as long as the slowest hash seen, so that nobody can find out which names exist.
+	bool Verify(const string &password, const string &hash);
+	//! The same, but quick for a password that was accepted before.
 	bool Check(const string &password, const string &hash);
 
 private:
+	//! Rounds of the slowest hash seen.
+	std::atomic<uint32_t> slowest {0};
 	std::mutex lock;
 	string digest_key;
 	unordered_set<string> accepted;

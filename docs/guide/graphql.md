@@ -208,6 +208,8 @@ fields of a request together:
 | Conditions in filters | 1,000 | |
 | Fields | 5,000 | |
 | Fragments inside fragments | 50 | |
+| Fields and variables, added up over every operation in the document | 200,000 | |
+| Arguments, counting a variable each time it is used | 64 MiB, and twice the variables sent | |
 | Mutations in one request | 100 | |
 | Length of the query text | 64 KiB | |
 
@@ -215,8 +217,8 @@ fields of a request together:
 of route fields are not counted; the route decides how many it has. The server's
 [limits on time and size](../RESOURCE_LIMITS.md) apply as well.
 
-`introspection = false`, or `SET GLOBAL quackapi_graphql_introspection = false`, hides the schema from everyone. It
-does not protect data. Use `REQUIRE` and policies for that.
+`introspection = false`, or `SET GLOBAL quackapi_graphql_introspection = false`, hides the schema from everyone, and
+errors no longer suggest names. It does not protect data. Use `REQUIRE` and policies for that.
 
 ## Over HTTP
 

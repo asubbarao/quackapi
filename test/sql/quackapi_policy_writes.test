@@ -1229,3 +1229,58 @@ query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/pw_116', headers := MAP {'X-API-Key': 'alice-key'});
 ----
 200	[{"email":"***"}]
+
+# A key that a mask hides cannot be used to find a row for a write: guessing would show the value. The caller who sees
+# the key can use it.
+statement ok
+CREATE TABLE masked_key (email VARCHAR PRIMARY KEY, note VARCHAR);
+
+statement ok
+INSERT INTO masked_key VALUES ('a@example.com', 'one'), ('b@example.com', 'two');
+
+statement ok
+CREATE MASKING POLICY pw_own_email ON VARCHAR USING (CASE WHEN $claims_sub = 'alice' THEN val ELSE '***' END);
+
+statement ok
+ALTER TABLE masked_key MODIFY COLUMN email SET MASKING POLICY pw_own_email;
+
+statement ok
+CREATE API FOR TABLE masked_key AT '/pw-keys' KEY 'email' WRITABLE REQUIRE policy_key;
+
+statement ok
+SELECT * FROM quackapi_add_api_key('policy_key', 'bob-key', 'bob');
+
+query I
+SELECT status FROM quackapi_request('GET', '/pw-keys/a@example.com', headers := MAP {'X-API-Key': 'bob-key'});
+----
+404
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/pw-keys/a@example.com', '{"note":"bob"}', headers := MAP {'X-API-Key': 'bob-key'});
+----
+404
+
+query I
+SELECT status FROM quackapi_request('PUT', '/pw-keys/a@example.com', '{"note":"bob"}', headers := MAP {'X-API-Key': 'bob-key'});
+----
+404
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw-keys/a@example.com', headers := MAP {'X-API-Key': 'bob-key'});
+----
+404
+
+query I
+SELECT status FROM quackapi_request('PATCH', '/pw-keys/a@example.com', '{"note":"alice"}', headers := MAP {'X-API-Key': 'alice-key'});
+----
+200
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/pw-keys/b@example.com', headers := MAP {'X-API-Key': 'alice-key'});
+----
+204
+
+query II
+FROM masked_key;
+----
+a@example.com	alice

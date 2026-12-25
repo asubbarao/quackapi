@@ -72,6 +72,8 @@ struct QuackapiExchange {
 	double duration_ms;
 	//! The header that carries the key or token of the route's sign-in.
 	string auth_header;
+	//! The query parameter that carries it.
+	string auth_query;
 };
 
 //! Takes secrets out of one request and its answer. Values found under a secret name are remembered, so that a copy of
@@ -86,8 +88,8 @@ public:
 	bool TooMany() const;
 	//! `where` names the part in left_out: "body", "answer". False when the text is not JSON.
 	bool Json(const string &text, const string &where, string &result);
-	//! name=value&name=value, percent-encoded.
-	string Pairs(const string &text, const string &where);
+	//! name=value&name=value, percent-encoded. `key_name` is the parameter that carries the API key, if one does.
+	string Pairs(const string &text, const string &where, const string &key_name = string());
 	//! Remembered values only.
 	string Scrub(string text) const;
 	//! Any text or bytes: whether it holds a remembered value or talks about secrets.

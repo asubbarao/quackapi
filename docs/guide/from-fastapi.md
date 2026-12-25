@@ -34,7 +34,8 @@ FROM quackapi_mounts();
 `AT '/v1' TO 'http://127.0.0.1:9000/api'` sends `/v1/books?page=2` to `/api/books?page=2`.
 
 - A route or stream of yours always wins. A mount gets what none of them answers, also another method of the same path.
-  When several mounts fit, the longest path wins. `/health`, `/docs` and the other
+  When several mounts fit, the longest path wins, and `//private/x` gets past none of them: it is a 404 when there is a
+  mount at `/private`. `/health`, `/docs` and the other
   [built-in addresses](../reference/functions.md#built-in-http-paths-not-functions) stay quackapi's.
 - Next to a [folder of files](static-files.md), the longer path wins too. On the same path, the folder answers for the
   files it has and the mount gets the rest.

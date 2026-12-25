@@ -44,7 +44,7 @@ bool QuackapiOriginListed(const string &origins, const string &origin);
 void QuackapiCheckEdgeOptions(const QuackapiEdgeOptions &options, const string &cors_origins);
 
 //! Refuses an unknown host or redirects to https. True when `res` holds the answer.
-bool QuackapiRefuseAtEdge(const QuackapiEdgeOptions &options, bool health_routes, const quackapi_httplib::Request &req,
+bool QuackapiRefuseAtEdge(const QuackapiEdgeOptions &options, const quackapi_httplib::Request &req,
                           quackapi_httplib::Response &res);
 //! Reads the quoted list after CORS: origins, or 'none'. Returns an error, or an empty string.
 string QuackapiParseCors(string &rest, string &cors);

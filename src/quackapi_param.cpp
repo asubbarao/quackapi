@@ -138,7 +138,8 @@ void QuackapiResolveParams(ClientContext &context, vector<QuackapiParamSpec> &pa
 			}
 		}
 		if (!param.pattern.empty()) {
-			param.regex = make_shared_ptr<duckdb_re2::Regex>(param.pattern);
+			// DuckDB's wrapper ignores case unless told otherwise.
+			param.regex = make_shared_ptr<duckdb_re2::Regex>("(?-i)" + param.pattern);
 			if (!param.regex->GetRegex().ok()) {
 				throw InvalidInputException("PARAM %s: invalid PATTERN: %s", param.name,
 				                            param.regex->GetRegex().error());
