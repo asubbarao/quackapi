@@ -166,6 +166,8 @@ def send(table):
 - **All or nothing.** The rows are one statement, so a bad row undoes the insert.
 - **Limits.** The [body size limit](#body-size-limit) counts the bytes sent, and again the bytes after decompression
   (ZSTD and LZ4 both work).
+- **Encodings.** Dictionary and run-end encoded columns of simple values work, also inside structs. Encoded values in
+  lists, and encoded lists or structs, are a 422, as are more than 4,096 columns and nested fields.
 - `$name` parameters come from the path, query, headers and login as always. Authentication and rate limits come before
   the body is read as Arrow, and a [row policy](policies.md) covers what the handler reads.
 

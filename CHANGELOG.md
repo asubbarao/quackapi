@@ -8,7 +8,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Security
 
-An audit of the whole server. Each hole was tried out before it was closed, and each has a test ([#126]).
+An audit of the whole server. Each hole was tried out before it was closed, and each has a test ([#128]).
 
 - **Row policies**: errors and column statistics no longer reveal rows that a policy hides, such as a failed cast that
   quoted another customer's value. With a database per tenant, the policies on several tenants' tables all apply, not
@@ -22,6 +22,9 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - **Requests**: an invalid `Content-Length` is a 400 and closes the connection, so that nothing can be hidden behind it.
   Thousands of body fields whose names share a hash no longer keep a worker busy, and validation answers list at most
   100 problems.
+- **Arrow bodies**: some encodings that DuckDB can't read, such as a dictionary of structs, ended the process or made it
+  refuse every query until a restart. So did a batch that lied about its NULLs, and a few bytes could stand for billions
+  of rows. All are a 422 now.
 - **Body checks**: a field that `BODY TYPE` or `BODY SCHEMA` describes only comes from the checked body, not from a
   query value or another spelling. Numeric limits refuse `NaN`.
 - **Sign-in**: users of different `CREATE LOGIN` providers with the same `sub` no longer share idempotent answers, jobs
@@ -169,6 +172,9 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - An open event stream or WebSocket ends when its stream or its auth scheme is replaced or dropped, or a policy on its
   tables changes. The client reconnects and gets what holds now. It used to go on under the old rules.
 - An event stream that is silent for 15 seconds sends an empty comment, so that proxies keep the connection.
+  accept `ABC`; write `(?i)` in front to keep that ([#128]).
+- `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#128]).
+- In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#128]).
 - **`TIMEOUT` on a route also limits its SQL**, whether that is shorter or longer than the server's `query_timeout_ms`.
   A route with `TIMEOUT '3m'` was still stopped after the server's 30 seconds ([#122]).
 - **A table or column that a policy protects can't be renamed** until the policy is taken off. The rename used to work,
@@ -360,6 +366,7 @@ DuckDB 1.5.4.
 [#107]: https://github.com/asubbarao/quackapi/pull/107
 [#98]: https://github.com/asubbarao/quackapi/pull/98
 [#122]: https://github.com/asubbarao/quackapi/pull/122
+[#128]: https://github.com/asubbarao/quackapi/pull/128
 [#111]: https://github.com/asubbarao/quackapi/pull/111
 [#94]: https://github.com/asubbarao/quackapi/pull/94
 [#93]: https://github.com/asubbarao/quackapi/pull/93
