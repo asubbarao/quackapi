@@ -23,8 +23,8 @@ Route typed_cart: POST /typed-cart
 query II
 SELECT status,
        contains(decode(body), '"items":{"type":"array"') AND
-       contains(decode(body), '"sku":{"type":"string"') AND
-       contains(decode(body), '"qty":{"type":"integer"') AND
+       contains(decode(body), '"sku":{"type":["string","null"]') AND
+       contains(decode(body), '"qty":{"type":["integer","null"]') AND
        contains(decode(body), '"x-duckdb-json-transform"')
 FROM quackapi_request('GET', '/openapi.json');
 ----
@@ -100,7 +100,7 @@ CREATE ROUTE moves POST '/moves'
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/moves', '{"moves":[{"stock_id":1,"change":1},{"stock_id":"x","change":1}]}');
 ----
-422	{"detail":[{"loc":["body","moves",1,"stock_id"],"msg":"Input should be a valid INTEGER","type":"type_error"}]}
+422	{"detail":[{"loc":["body","moves",1,"stock_id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/moves', '{"moves":[{"stock_id":1,"change":1},{"stock_id":1}]}');
@@ -110,7 +110,7 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/moves', '{"moves":[{
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/moves', '{"moves":3}');
 ----
-422	{"detail":[{"loc":["body","moves"],"msg":"Input should be a valid list","type":"type_error"}]}
+422	{"detail":[{"loc":["body","moves"],"msg":"Input should be a valid list","type":"list_type"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/moves', '{"moves":');
@@ -121,7 +121,7 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/moves', '{"moves":')
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/moves', '{"moves":[{"stock_id":1,"change":1,"note":"a"},{"stock_id":1,"change":[]}]}');
 ----
-422	{"detail":[{"loc":["body","moves",1,"change"],"msg":"Input should be a valid INTEGER","type":"type_error"}]}
+422	{"detail":[{"loc":["body","moves",1,"change"],"msg":"Input should be a valid integer","type":"int_type"}]}
 
 # Any row of a long list is found.
 statement ok
@@ -139,12 +139,12 @@ CREATE ROUTE sql_leaves POST '/sql-leaves' BODY TYPE '{"days":"STRUCT(d DATE)[]"
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/sql-leaves', '{"days":[{"d":"2026-01-01"},{"d":"2026-13-01"}],"pair":[1,2]}');
 ----
-422	{"detail":[{"loc":["body","days",1,"d"],"msg":"Input should be a valid DATE","type":"type_error"}]}
+422	{"detail":[{"loc":["body","days",1,"d"],"msg":"Input should be a valid date or datetime, month value is outside expected range of 1-12","type":"date_from_datetime_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/sql-leaves', '{"days":[],"pair":[1,2,3]}');
 ----
-422	{"detail":[{"loc":["body","pair"],"msg":"Expected array of size 2, but got '[1,2,3]' with size 3","type":"type_error"}]}
+422	{"detail":[{"loc":["body","pair"],"msg":"List should have at most 2 items after validation, not 3","type":"too_long"}]}
 
 statement ok
 CREATE ROUTE variant_rows POST '/variant-rows' BODY TYPE '{"rows":[{"amount":"DECIMAL(9,2)","extra":"VARIANT"}]}' AS SELECT 1 AS n;
@@ -152,7 +152,7 @@ CREATE ROUTE variant_rows POST '/variant-rows' BODY TYPE '{"rows":[{"amount":"DE
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/variant-rows', '{"rows":[{"amount":1.5,"extra":{}},{"amount":"k","extra":[]}]}');
 ----
-422	{"detail":[{"loc":["body","rows",1,"amount"],"msg":"Failed to cast value to decimal: \"k\"","type":"type_error"}]}
+422	{"detail":[{"loc":["body","rows",1,"amount"],"msg":"Input should be a valid decimal","type":"decimal_parsing"}]}
 
 statement ok
 DROP ROUTE moves;
@@ -242,7 +242,7 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/nullable-body', '{"o
 200	[{"optional":null}]
 
 query II
-SELECT status, contains(decode(body), '"type":"type_error"')
+SELECT status, contains(decode(body), '"type":"int_parsing"')
 FROM quackapi_request('POST', '/nullable-body', '{"optional":"null"}');
 ----
 422	true

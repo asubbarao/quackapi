@@ -691,11 +691,9 @@ def test_http_and_docs():
     )
     flows = [s["flows"]["password"]["tokenUrl"] for s in api["components"]["securitySchemes"].values() if "flows" in s]
     check("Authorize asks /auth/login", flows, ["/auth/login"])
-    check(
-        "sort values",
-        next(p for p in api["paths"]["/products"]["get"]["parameters"] if p["name"] == "sort")["schema"]["enum"],
-        ["name", "-name", "price", "-price", "newest"],
-    )
+    sort = next(p for p in api["paths"]["/products"]["get"]["parameters"] if p["name"] == "sort")["schema"]
+    kinds = api["components"]["schemas"][sort["$ref"].rsplit("/", 1)[1]]["enum"]
+    check("sort values", kinds, ["name", "-name", "price", "-price", "newest"])
 
 
 def test_rate_limit():

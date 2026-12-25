@@ -34,6 +34,10 @@ CREATE [OR REPLACE] MIDDLEWARE name BEFORE | AFTER [ALL] [GROUP group_name] AS s
 DROP MIDDLEWARE name;
 ```
 
+`CREATE MIDDLEWARE` refuses a group that does not exist, a parameter that no request brings, and SQL that answers with
+something else than the columns above. `allow` is the only one that has to be there. A statement that returns no rows,
+such as an `INSERT` without `RETURNING`, lets the request pass.
+
 Middleware names and group names use letters, digits, `_`, and `-`. Definitions
 are database-scoped, survive separately-loaded extension copies in the same
 database, and disappear when that database closes. Inspect the active
@@ -107,7 +111,8 @@ Output is deliberately bounded: 64 definitions per database, 16 KiB SQL per
 definition, 64 returned rows per invocation, 8 KiB per response header, and a
 1 MiB blocking body. Invalid control types, duplicate control columns, unsafe
 header names, CR/LF header values, hop-by-hop headers, SQL errors, policy
-rewrite failures, and deadline expiry fail closed with a sanitized response.
+rewrite failures, and deadline expiry fail closed with a sanitized response. The
+server's stderr says which middleware failed and why.
 Middleware SQL uses the same row-access and masking-policy rewrite as route
 SQL. Authentication always runs before middleware, so a middleware cannot
 bypass a route's auth requirement or manufacture claims.

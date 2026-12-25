@@ -153,6 +153,9 @@ private:
 //! Parser extension for CREATE [OR REPLACE] / DROP MIDDLEWARE.
 ParserExtension MiddlewareDdlParserExtension();
 
+//! Why every request through a middleware with this SQL would fail, or an empty string. Runs nothing.
+string QuackapiMiddlewareProblem(Connection &con, const string &handler_sql);
+
 //! Introspection: name, phase, group_name, handler_sql, registration_order.
 TableFunction GetQuackapiMiddlewaresFunction();
 

@@ -58,6 +58,7 @@ public:
 
 private:
 	idx_t location_col;
+	//! A cookie, or a list of them, per column and row
 	vector<idx_t> set_cookie_cols;
 	idx_t status_col;
 	idx_t headers_col;

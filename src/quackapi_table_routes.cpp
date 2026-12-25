@@ -19,11 +19,13 @@
 #include "duckdb/parser/parser.hpp"
 #include "yyjson.hpp"
 
+#include "quackapi_answer.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_table_shape.hpp"
 #include "quackapi_tenant.hpp"
+#include "quackapi_type_issue.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 #include "quackapi_write_conflict.hpp"
@@ -85,16 +87,43 @@ void AddParameters(QuackapiTablePlan &plan, const QuackapiTableParameters &param
 	}
 }
 
-string KeyCondition(const QuackapiTableApi &api) {
+//! What tells two keys apart. Unique indexes compare bytes, but `=` follows the collation of a text column, or
+//! default_collation, and could then find several rows.
+string KeyColumn(ClientContext &context, const QuackapiTableShape &shape, const QuackapiTableApi &api) {
+	auto name = QuackapiQuoteIdentifier(api.key);
+	auto key = shape.FindKey(api.key);
+	if (!key || key->type.id() != LogicalTypeId::VARCHAR || key->type.IsJSONType()) {
+		return name;
+	}
+	Value collation;
+	const bool collated =
+	    !StringType::GetCollation(key->type).empty() ||
+	    (context.TryGetCurrentSetting("default_collation", collation) && !collation.ToString().empty());
+	return collated ? name + " COLLATE \"binary\"" : name;
+}
+
+//! Two keys that the collation makes equal need an order too.
+string KeyOrder(ClientContext &context, const QuackapiTableShape &shape, const QuackapiTableApi &api) {
+	auto name = QuackapiQuoteIdentifier(api.key);
+	auto column = KeyColumn(context, shape, api);
+	return column == name ? name : name + ", " + column;
+}
+
+string KeyCondition(ClientContext &context, const QuackapiTableShape &shape, const QuackapiTableApi &api) {
 	auto &parameter = api.key_parameter.empty() ? api.key : api.key_parameter;
 	const bool plain = std::all_of(parameter.begin(), parameter.end(),
 	                               [](char c) { return StringUtil::CharacterIsAlphaNumeric(c) || c == '_'; }) &&
 	                   !StringUtil::CharacterIsDigit(parameter[0]);
-	return QuackapiQuoteIdentifier(api.key) + " = $" + (plain ? parameter : QuackapiQuoteIdentifier(parameter));
+	return KeyColumn(context, shape, api) + " = $" + (plain ? parameter : QuackapiQuoteIdentifier(parameter));
 }
 
-string SelectByKey(const QuackapiTableApi &api) {
-	return "SELECT * FROM " + QuackapiQuoteIdentifier(api.table) + " WHERE " + KeyCondition(api);
+//! Whether "the rows after this key" names each of the others once. Nothing says it of a view.
+bool CanPageByKey(const QuackapiTableShape &shape, const QuackapiTableColumn *key) {
+	return key && QuackapiHasOrder(key->type) && (shape.is_view || shape.key_is_unique);
+}
+
+string SelectByKey(ClientContext &context, const QuackapiTableShape &shape, const QuackapiTableApi &api) {
+	return "SELECT * FROM " + QuackapiQuoteIdentifier(api.table) + " WHERE " + KeyCondition(context, shape, api);
 }
 
 void PlanList(ClientContext &context, const QuackapiTableApi &api, const QuackapiTableShape &shape,
@@ -129,8 +158,13 @@ void PlanList(ClientContext &context, const QuackapiTableApi &api, const Quackap
 		}
 	}
 	const bool key_order = order.empty() || (order.size() == 1 && sorted_by_key);
+	const auto key_name = QuackapiQuoteIdentifier(api.key);
+	const auto key_column = KeyColumn(context, shape, api);
+	const bool collated = key_column != key_name;
 	if (!sorted_by_key) {
-		order.push_back(QuackapiQuoteIdentifier(api.key));
+		order.push_back(KeyOrder(context, shape, api));
+	} else if (collated) {
+		order.push_back(key_column + (key_descending ? " DESC" : ""));
 	}
 
 	for (auto &entry : request.query) {
@@ -138,15 +172,28 @@ void PlanList(ClientContext &context, const QuackapiTableApi &api, const Quackap
 		auto &text = entry.second;
 		if (name == "after" && key && QuackapiHasOrder(key->type)) {
 			auto problem = QuackapiCheckValue(context, key->type, text);
-			if (!key_order) {
+			if (!CanPageByKey(shape, key)) {
+				problem = {"after needs a key without duplicates, and \"" + key->name +
+				               "\" is not a primary key or unique; page with offset",
+				           "value_error"};
+			} else if (!key_order) {
 				problem = {"after pages by the key; sort by the key alone, or page with offset", "value_error"};
 			}
 			if (!problem.message.empty()) {
 				add_issue(name, problem);
 				continue;
 			}
-			conditions.push_back(QuackapiQuoteIdentifier(api.key) + (key_descending ? " < " : " > ") +
-			                     parameters.AddTyped(key->type, text));
+			const string beyond = key_descending ? " < " : " > ";
+			const auto last = parameters.AddTyped(key->type, text);
+			auto condition = key_name + beyond + last;
+			if (collated) {
+				condition += " OR (" + key_name + " = " + last + " AND " + key_column + beyond + last + ")";
+			}
+			if (!shape.is_view && !key->not_null) {
+				// A unique column may still hold NULLs, and they sort last.
+				condition += " OR " + key_name + " IS NULL";
+			}
+			conditions.push_back("(" + condition + ")");
 			continue;
 		}
 		if (IsPagingName(name) && name != "after") {
@@ -178,6 +225,7 @@ struct BodyField {
 	string text;
 	bool is_json = false;
 	bool kind_matches = true;
+	QuackapiInputKind kind = QuackapiInputKind::OTHER;
 };
 
 string WriteJson(yyjson_val *value) {
@@ -192,28 +240,15 @@ string WriteJson(yyjson_val *value) {
 
 BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 	BodyField field;
+	field.kind = yyjson_is_str(value)   ? QuackapiInputKind::TEXT
+	             : yyjson_is_raw(value) ? QuackapiInputKind::NUMBER
+	                                    : QuackapiInputKind::OTHER;
 	if (yyjson_is_null(value)) {
 		field.is_null = true;
 		return field;
 	}
 	if (QuackapiIsJsonShaped(type)) {
 		field.is_json = true;
-		if (yyjson_is_str(value) && type.id() != LogicalTypeId::VARIANT) {
-			// Responses show JSON, MAP and ARRAY columns as text. Take that text back for what it says, so that a row
-			// which was read can be written again.
-			string text(yyjson_get_str(value), yyjson_get_len(value));
-			if (type.id() == LogicalTypeId::MAP || type.id() == LogicalTypeId::ARRAY) {
-				field.text = std::move(text);
-				field.is_json = false;
-				return field;
-			}
-			std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> document(
-			    yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free);
-			if (type.IsJSONType() && document) {
-				field.text = std::move(text);
-				return field;
-			}
-		}
 		field.text = WriteJson(value);
 		if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY ||
 		    type.id() == LogicalTypeId::TUPLE) {
@@ -304,16 +339,17 @@ Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const 
 		auto field = ReadBodyField(found->second, column.type);
 		if (field.is_null) {
 			if (column.not_null || is_key) {
-				issues.push_back({location, "Input should not be null", "type_error"});
+				issues.push_back(QuackapiTypeIssue(location, column.type, field.kind));
 			} else {
 				assignments.emplace_back(&column, "NULL");
 			}
 			continue;
 		}
-		auto problem = field.kind_matches ? QuackapiCheckValue(context, column.type, field.text, field.is_json)
-		                                  : QuackapiTypeProblem(column.type);
-		if (!problem.message.empty()) {
-			issues.push_back({location, problem.message, problem.type});
+		if (!field.kind_matches) {
+			issues.push_back(QuackapiTypeIssue(location, column.type, field.kind, field.text));
+			continue;
+		}
+		if (!QuackapiReadStored(context, column.type, field.text, field.kind, field.is_json, location, issues)) {
 			continue;
 		}
 		if (is_key && !create) {
@@ -322,7 +358,8 @@ Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const 
 					continue;
 				}
 				// A path that is not a valid key is reported where the path is bound.
-				auto in_path = Value(path_param.second).TryCastAs(context, column.type, nullptr, true);
+				auto in_path = Value(QuackapiCastableText(column.type, path_param.second))
+				                   .TryCastAs(context, column.type, nullptr, true);
 				auto in_body = Value(field.text).TryCastAs(context, column.type, nullptr, true);
 				if (in_path && in_body && *in_path != *in_body) {
 					issues.push_back({location, "The key cannot be changed; it must match the path", "value_error"});
@@ -396,8 +433,9 @@ string Returning(ClientContext &context, const QuackapiTableShape &shape, const 
 //! The row a write may touch: the one with this key, if the caller can see it. Overwriting a column that a mask hides
 //! from the caller fails, so a masked value that was read is never written back over the real one. A key that a mask
 //! hides finds no row, as when reading: trying keys would show which ones exist.
-string WriteCondition(const QuackapiTableApi &api, const QuackapiTablePolicy &policy, const Assignments &assignments) {
-	auto condition = KeyCondition(api);
+string WriteCondition(ClientContext &context, const QuackapiTableApi &api, const QuackapiTableShape &shape,
+                      const QuackapiTablePolicy &policy, const Assignments &assignments) {
+	auto condition = KeyCondition(context, shape, api);
 	if (!policy.row_filter.empty()) {
 		condition += " AND (" + policy.row_filter + ")";
 	}
@@ -427,8 +465,8 @@ string WriteSql(ClientContext &context, const QuackapiTableApi &api, const Quack
                 const unordered_map<string, string> &claims) {
 	auto table = QuackapiQuoteIdentifier(api.table);
 	if (api.operation == QuackapiTableOperation::REMOVE) {
-		return "DELETE FROM " + table + " WHERE " + WriteCondition(api, policy, assignments) + " RETURNING " +
-		       QuackapiQuoteIdentifier(api.key);
+		return "DELETE FROM " + table + " WHERE " + WriteCondition(context, api, shape, policy, assignments) +
+		       " RETURNING " + QuackapiQuoteIdentifier(api.key);
 	}
 	vector<string> names, values, pairs;
 	for (auto &assignment : assignments) {
@@ -443,7 +481,7 @@ string WriteSql(ClientContext &context, const QuackapiTableApi &api, const Quack
 		return "INSERT INTO " + table + row + Returning(context, shape, policy, claims);
 	}
 	return "UPDATE " + table + " SET " + StringUtil::Join(pairs, ", ") + " WHERE " +
-	       WriteCondition(api, policy, assignments) +
+	       WriteCondition(context, api, shape, policy, assignments) +
 	       (shape.is_referenced ? string() : Returning(context, shape, policy, claims));
 }
 
@@ -461,7 +499,7 @@ string ExampleWriteSql(ClientContext &context, const QuackapiTableApi &api, cons
 		}
 	}
 	if (assignments.empty() && api.operation != QuackapiTableOperation::REMOVE) {
-		return SelectByKey(api);
+		return SelectByKey(context, shape, api);
 	}
 	return WriteSql(context, api, shape, QuackapiTablePolicy(), assignments, {});
 }
@@ -524,17 +562,7 @@ vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &tab
 	try {
 		con.context->RunFunctionInTransaction([&]() { shape = QuackapiReadTable(*con.context, table, key); });
 	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		if (error.Type() != ExceptionType::CATALOG) {
-			throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", table, error.Message());
-		}
-		// The routes find the table by its bare name, on a connection of their own.
-		const auto view = table.substr(table.rfind('.') + 1);
-		throw InvalidInputException("CREATE API FOR TABLE: there is no table \"%s\" in the main schema of the database "
-		                            "that this session has open. For one of an attached database or another schema, "
-		                            "make a view to read it: CREATE VIEW %s AS FROM <database>.%s; CREATE API FOR "
-		                            "TABLE %s",
-		                            table, view, view, view);
+		throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", table, ErrorData(ex).Message());
 	}
 	auto key_column = shape.FindKey(key);
 	if (!key_column) {
@@ -579,7 +607,7 @@ vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &tab
 			route.response_envelope = "array";
 			route.empty_status = 0;
 			route.handler_sql = "SELECT * FROM " + QuackapiQuoteIdentifier(table) + " ORDER BY " +
-			                    QuackapiQuoteIdentifier(key) + " LIMIT $limit OFFSET $offset";
+			                    KeyOrder(*con.context, shape, *api) + " LIMIT $limit OFFSET $offset";
 			auto limit = PagingParam("limit", "INTEGER", "100", 1);
 			limit.has_le = true;
 			limit.le = Value::INTEGER(1000);
@@ -588,7 +616,7 @@ vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &tab
 		}
 		case QuackapiTableOperation::GET:
 			route.name = table + "_get";
-			route.handler_sql = SelectByKey(*api);
+			route.handler_sql = SelectByKey(*con.context, shape, *api);
 			break;
 		case QuackapiTableOperation::CREATE:
 			route.name = table + "_create";
@@ -668,7 +696,7 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 				AddParameters(plan, parameters);
 				if (assignments.empty() && api.operation != QuackapiTableOperation::CREATE) {
 					// Nothing to change: answer with the row as it is.
-					plan.sql = SelectByKey(api);
+					plan.sql = SelectByKey(context, shape, api);
 					rewrite = true;
 					return;
 				}
@@ -676,7 +704,7 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 			plan.sql = WriteSql(context, api, shape, policy, assignments, request.claims);
 			if (shape.is_referenced &&
 			    (api.operation == QuackapiTableOperation::REPLACE || api.operation == QuackapiTableOperation::UPDATE)) {
-				plan.read_back_sql = SelectByKey(api);
+				plan.read_back_sql = SelectByKey(context, shape, api);
 			}
 		});
 		if (!issues.empty()) {
@@ -736,23 +764,6 @@ unique_ptr<QueryResult> QuackapiRunTableWrite(Connection &con, const string &sql
 	return row;
 }
 
-unique_ptr<QueryResult> QuackapiRunTableUpdate(Connection &con, const string &sql, const string &read_back_sql,
-                                               const identifier_map_t<BoundParameterData> &values,
-                                               const unordered_map<string, string> &claims,
-                                               const std::function<bool()> &stop) {
-	auto execute = [&]() -> unique_ptr<QueryResult> {
-		con.BeginTransaction();
-		auto row = QuackapiRunTableWrite(con, sql, read_back_sql, values, claims);
-		if (row->HasError()) {
-			con.Rollback();
-			return row;
-		}
-		auto committed = con.Query("COMMIT");
-		return committed->HasError() ? unique_ptr<QueryResult>(std::move(committed)) : std::move(row);
-	};
-	return QuackapiExecuteHandler(con, sql, values, execute, stop);
-}
-
 bool QuackapiTableError(QueryResult &result, int &status, string &body) {
 	auto error = QuackapiWithoutSql(result.GetError());
 	if (StringUtil::Contains(error, POLICY_DENIED)) {
@@ -763,18 +774,14 @@ bool QuackapiTableError(QueryResult &result, int &status, string &body) {
 	if (result.GetErrorType() != ExceptionType::CONSTRAINT) {
 		return false;
 	}
-	const string prefix = "Constraint Error: ";
-	if (StringUtil::StartsWith(error, prefix)) {
-		error = error.substr(prefix.size());
-	}
-	auto lower = StringUtil::Lower(error);
-	if (StringUtil::Contains(lower, "check constraint") || StringUtil::Contains(lower, "not null constraint")) {
-		status = 422;
-		body = QuackapiValidationErrorsJson({{"[\"body\"]", error, "value_error"}});
+	// The same answer as for a route that writes the row itself.
+	QuackapiErrorAnswer answer;
+	if (QuackapiAnswerForError(result.GetErrorObject(), answer)) {
+		status = answer.status;
+		body = std::move(answer.body);
 	} else {
-		// A taken unique value, or a row that a foreign key ties to another table.
 		status = 409;
-		body = Detail(error);
+		body = Detail(result.GetErrorObject().RawMessage());
 	}
 	return true;
 }
@@ -824,7 +831,7 @@ QuackapiTableDescription QuackapiDescribeTableRoute(Connection &con, const Quack
 		sort.type = LogicalType::VARCHAR;
 		sort.description = "Comma-separated columns; - before a name sorts it descending";
 		description.query.push_back(std::move(sort));
-		if (key && QuackapiHasOrder(key->type)) {
+		if (CanPageByKey(shape, key)) {
 			QuackapiTableField after;
 			after.name = "after";
 			after.type = key->type;

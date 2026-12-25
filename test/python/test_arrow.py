@@ -298,9 +298,9 @@ def refusals():
     refused("/load", stream_bytes(pa.table({"id": [1], "price": [1]})), 422, '["body", "name"]')
     refused("/load", stream_bytes(pa.table({"id": [1], "price": [1]})), 422, '["body", "added"]')
     # A value or a type that does not fit a declared column, or the handler's own SQL.
-    refused("/load-big", stream_bytes(pa.table({"i": ["one"], "name": ["x"]})), 422, "type_error")
-    refused("/load-big", stream_bytes(pa.table({"i": [[1]], "name": ["x"]})), 422, "type_error")
-    refused("/shown?least=1", stream_bytes(pa.table({"j": [1]})), 422, "type_error")
+    refused("/load-big", stream_bytes(pa.table({"i": ["one"], "name": ["x"]})), 422, "value_error")
+    refused("/load-big", stream_bytes(pa.table({"i": [[1]], "name": ["x"]})), 422, "value_error")
+    refused("/shown?least=1", stream_bytes(pa.table({"j": [1]})), 422, "value_error")
     # Text that is not UTF-8 and times outside a day would break whoever reads the table later.
     wrong_text = pa.Array.from_buffers(pa.binary(), 1, pa.array([b"\xff\xfe"]).buffers()).view(pa.string())
     refused("/anything", stream_bytes(pa.table({"i": wrong_text})), 422, "UTF-8")

@@ -159,7 +159,7 @@ FROM ask('mutation { delete_users(id: 1) { id } }');
 query II
 FROM ask('mutation { create_users(input: {email: "f@x", joined: "someday"}) { id } }');
 ----
-200	{"errors":[{"message":"Input should be a valid DATE at [\"body\",\"joined\"].","locations":[{"line":1,"column":12}],"path":["create_users"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+200	{"errors":[{"message":"Input should be a valid date or datetime, input is too short at [\"body\",\"joined\"].","locations":[{"line":1,"column":12}],"path":["create_users"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
 
 # What the schema refuses.
 query II

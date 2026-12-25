@@ -54,7 +54,8 @@ void AppendJsonString(const char *data, idx_t size, string &out) {
 }
 
 void AppendCsvField(const char *data, idx_t size, string &out) {
-	bool quote = false;
+	// NULL is written as nothing, so an empty string needs quotes to be told from it, as in DuckDB's own COPY.
+	bool quote = size == 0;
 	for (idx_t i = 0; i < size && !quote; i++) {
 		quote = data[i] == '"' || data[i] == ',' || data[i] == '\n' || data[i] == '\r';
 	}
@@ -305,16 +306,15 @@ struct QuackapiColumnWriter {
 		ARRAY,
 		MAP,
 		STRUCT,
+		//! row(...): a STRUCT without field names, written as an array
+		TUPLE,
 		//! VARIANT and UNION: every row can have its own type, so go through Value
-		VALUE,
-		RAW_JSON
+		VALUE
 	};
 
 	explicit QuackapiColumnWriter(const LogicalType &type, const QuackapiJsonShape &shape) : kind(KindOf(type)) {
 		null_text = shape.null_text;
-		if (shape.kind == QuackapiJsonShape::Kind::RAW_JSON && kind != Kind::ALWAYS_NULL) {
-			kind = Kind::RAW_JSON;
-		} else if (shape.kind == QuackapiJsonShape::Kind::OBJECT && kind == Kind::LIST) {
+		if (shape.kind == QuackapiJsonShape::Kind::OBJECT && kind == Kind::LIST) {
 			auto item = shape;
 			item.null_text = "null";
 			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type), item));
@@ -352,15 +352,13 @@ struct QuackapiColumnWriter {
 			// A map is a list of {key, value} structs.
 			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
 		} else if (kind == Kind::STRUCT) {
-			// A tuple is a struct without names, and an array in JSON.
-			is_tuple = type.id() == LogicalTypeId::TUPLE;
 			for (auto &child : StructType::GetChildTypes(type)) {
-				if (is_tuple) {
-					child_prefixes.push_back(children.empty() ? "[" : ",");
-					children.push_back(make_uniq<QuackapiColumnWriter>(child.second));
-					continue;
-				}
 				AddField(child.first.GetIdentifierName(), make_uniq<QuackapiColumnWriter>(child.second));
+			}
+		} else if (kind == Kind::TUPLE) {
+			for (auto &child : StructType::GetChildTypes(type)) {
+				child_prefixes.push_back(children.empty() ? "[" : ",");
+				children.push_back(make_uniq<QuackapiColumnWriter>(child.second));
 			}
 		}
 	}
@@ -431,8 +429,9 @@ struct QuackapiColumnWriter {
 		case LogicalTypeId::MAP:
 			return Kind::MAP;
 		case LogicalTypeId::STRUCT:
-		case LogicalTypeId::TUPLE:
 			return Kind::STRUCT;
+		case LogicalTypeId::TUPLE:
+			return Kind::TUPLE;
 		case LogicalTypeId::VARIANT:
 		case LogicalTypeId::UNION:
 			return Kind::VALUE;
@@ -475,7 +474,7 @@ struct QuackapiColumnWriter {
 			text->ToUnifiedFormat(text_format);
 		} else if (kind == Kind::LIST || kind == Kind::MAP || kind == Kind::ARRAY) {
 			SetListChild(input, count);
-		} else if (kind == Kind::STRUCT) {
+		} else if (kind == Kind::STRUCT || kind == Kind::TUPLE) {
 			is_constant = input.GetVectorType() == VectorType::CONSTANT_VECTOR;
 			auto &entries = StructVector::GetEntries(input);
 			for (idx_t i = 0; i < children.size(); i++) {
@@ -547,9 +546,6 @@ struct QuackapiColumnWriter {
 		}
 		auto index = format.sel->get_index(row);
 		switch (kind) {
-		case Kind::RAW_JSON:
-			out.append(Text(row).GetData(), Text(row).GetSize());
-			break;
 		case Kind::BOOLEAN:
 			out += UnifiedVectorFormat::GetData<bool>(format)[index] ? "true" : "false";
 			break;
@@ -631,14 +627,15 @@ struct QuackapiColumnWriter {
 			break;
 		}
 		case Kind::STRUCT:
+		case Kind::TUPLE:
 			if (children.empty()) {
-				out += is_tuple ? '[' : '{';
+				out += kind == Kind::STRUCT ? '{' : '[';
 			}
 			for (idx_t i = 0; i < children.size(); i++) {
 				out += child_prefixes[i];
 				children[i]->AppendJson(is_constant ? 0 : row, out);
 			}
-			out += is_tuple ? ']' : '}';
+			out += kind == Kind::STRUCT ? '}' : ']';
 			break;
 		default: {
 			auto &value = Text(row);
@@ -684,7 +681,6 @@ struct QuackapiColumnWriter {
 	//! Null for an ARRAY, whose entries all have array_size children
 	const list_entry_t *list_entries = nullptr;
 	idx_t array_size = 0;
-	bool is_tuple = false;
 	string key_json;
 	vector<list_entry_t> compact_entries;
 	unique_ptr<Vector> compact_child;

@@ -1,0 +1,185 @@
+# name: test/sql/quackapi_api_docs_errors.test
+# description: The API description lists the errors that a client of a route meets, as the server answers them
+# group: [sql]
+
+require quackapi
+
+require json
+
+# The answers of a route: status, headers and the name of the body's schema.
+statement ok
+CREATE MACRO answers(path, method) AS
+  (SELECT list_transform(
+     json_transform(json_extract(decode(body), '$.paths."' || path || '".' || method || '.responses'),
+                    '"MAP(VARCHAR, JSON)"')::MAP(VARCHAR, JSON).map_entries(),
+     lambda e: concat_ws(' ', e.key, nullif(json_keys(e.value, '$.headers')::VARCHAR, '[]'),
+                         split_part(json_extract_string(e.value, '$.content.*.schema."$ref"')[1], '/', 4)))
+   FROM quackapi_request('GET', '/openapi.json'));
+
+statement ok
+CREATE MACRO describes(path, method, code) AS
+  (SELECT json_extract_string(decode(body), '$.paths."' || path || '".' || method || '.responses."' || code || '".description')
+   FROM quackapi_request('GET', '/openapi.json'));
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('keys', 'plain-key', 'ann');
+
+# A route without input, sign-in or limits has one answer.
+statement ok
+CREATE ROUTE plain GET '/plain' AS SELECT 1 AS x;
+
+query I
+SELECT unnest(answers('/plain', 'get'));
+----
+200
+
+statement ok
+CREATE ROUTE scoped GET '/scoped' REQUIRE keys SCOPE 'orders:read' RATE LIMIT 2 PER 60 AS SELECT 1 AS x;
+
+query I
+SELECT unnest(answers('/scoped', 'get'));
+----
+200
+401 [WWW-Authenticate] HTTPError
+403 [WWW-Authenticate] HTTPError
+429 [Retry-After] HTTPError
+
+query III
+SELECT describes('/scoped', 'get', 401), describes('/scoped', 'get', 403), describes('/scoped', 'get', 429);
+----
+Not signed in, or the credential is refused	Needs the scope orders:read	More than 2 requests in 60 seconds
+
+# And that is what the server answers.
+query III
+SELECT status, decode(body), map_extract_value(headers, 'WWW-Authenticate') FROM quackapi_request('GET', '/scoped');
+----
+401	{"detail":"Not authenticated"}	ApiKey
+
+query III
+SELECT status, decode(body), map_extract_value(headers, 'WWW-Authenticate')
+FROM quackapi_request('GET', '/scoped', headers := MAP {'X-API-Key': 'plain-key'});
+----
+403	{"detail":"Not enough permissions"}	Bearer scope="orders:read"
+
+query III
+SELECT status, decode(body), map_extract_value(headers, 'Retry-After')::INTEGER > 0 FROM quackapi_request('GET', '/scoped');
+----
+429	{"detail":"Rate limit exceeded"}	true
+
+# A quota belongs to a key, so it is described once a key of the scheme has one.
+statement ok
+CREATE ROUTE mine GET '/mine' REQUIRE keys AS SELECT 1 AS x;
+
+query I
+SELECT list_transform(answers('/mine', 'get'), lambda a: a[1:3]);
+----
+[200, 401]
+
+statement ok
+FROM quackapi_add_api_key('keys', 'small-key', 'bob', quota := 1, quota_per := 'day');
+
+query II
+SELECT list_transform(answers('/mine', 'get'), lambda a: a[1:3]), describes('/mine', 'get', 429);
+----
+[200, 401, 429]	The API key's quota is used up
+
+# What the handler answers itself, as far as its SQL spells it out. Not a comment or a text that looks like it.
+statement ok
+CREATE ROUTE refuse GET '/refuse/:id' AS
+  SELECT CASE $id WHEN '1' THEN 'it''s here' /* quackapi_error(499, 'no') */
+    WHEN '2' THEN 'quackapi_error(498, ''no'')'
+    WHEN '3' THEN quackapi_error(410, {'was': 'here'}) ELSE quackapi_error(404, 'There isn''t one') END AS t;
+
+query III
+SELECT answers('/refuse/{id}', 'get'), describes('/refuse/{id}', 'get', 404), describes('/refuse/{id}', 'get', 410);
+----
+[200, 410, 404 HTTPError, 422 HTTPValidationError]	There isn't one	Refused by the handler
+
+statement ok
+CREATE ROUTE refuse_any GET '/refuse-any/:s' AS SELECT quackapi_error($s::INTEGER, 'no') AS t;
+
+query I
+SELECT answers('/refuse-any/{s}', 'get');
+----
+[200, default, 422 HTTPValidationError]
+
+statement ok
+CREATE ROUTE steps POST '/steps' PARAM a INTEGER AS $$
+  LET found AS SELECT $a AS a WHERE $a > 1;
+  SELECT CASE WHEN count(*) = 0 THEN quackapi_error(402, 'Pay first') END AS ok FROM found $$;
+
+query I
+SELECT answers('/steps', 'post');
+----
+[200, 402 HTTPError, 422 HTTPValidationError]
+
+# The column response_status. The rows are the body, whatever the status.
+statement ok
+CREATE ROUTE chooses GET '/chooses' AS
+  SELECT 1 AS x, CASE WHEN random() > 2 THEN 202 WHEN random() > 2 THEN NULL ELSE 404 END AS response_status;
+
+query II
+SELECT answers('/chooses', 'get'),
+  (SELECT json_extract(decode(body), '$.paths."/chooses".get.responses.404.content') =
+          json_extract(decode(body), '$.paths."/chooses".get.responses.200.content') FROM quackapi_request('GET', '/openapi.json'));
+----
+[200, 202, 404]	true
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/chooses');
+----
+404	[{"x":1}]
+
+statement ok
+CREATE ROUTE forwards GET '/forwards' AS SELECT 303 AS response_status, '/plain' AS location;
+
+statement ok
+CREATE ROUTE computes GET '/computes' AS SELECT 1 AS x, 200 + 4 AS response_status;
+
+query II
+SELECT answers('/forwards', 'get'), answers('/computes', 'get');
+----
+[200, 303]	[200, default]
+
+# Writes, repeated requests, pages and limits.
+statement ok
+CREATE TABLE t (a INTEGER PRIMARY KEY);
+
+statement ok
+CREATE ROUTE add POST '/add' IDEMPOTENT (shared_keys = true) WITH (max_request_bytes := 1000) PARAM a INTEGER AS
+  INSERT INTO t VALUES ($a) RETURNING a;
+
+statement ok
+CREATE ROUTE pages GET '/pages' PAGINATE BY a AS SELECT a FROM t;
+
+query II
+SELECT answers('/add', 'post'), answers('/pages', 'get');
+----
+[200, 413 HTTPError, 422, '409 [Retry-After] HTTPError', 400 HTTPError]	['200 [Link]', 422 HTTPValidationError]
+
+# An error handler writes a body of its own.
+statement ok
+CREATE ERROR HANDLER FOR 404 AS SELECT 'Lost' AS oops;
+
+query I
+SELECT answers('/refuse/{id}', 'get');
+----
+[200, 410, 404, 422 HTTPValidationError]
+
+# operationId is unique, also with routes called like the built-in ones.
+statement ok
+CREATE ROUTE job_status POST '/work' ASYNC REQUIRE keys AS SELECT 1 AS x;
+
+query II
+SELECT len(ids), len(list_distinct(ids))
+FROM (SELECT json_extract_string(decode(body), '$.paths.*.*.operationId') AS ids FROM quackapi_request('GET', '/openapi.json'));
+----
+15	15
+
+query II
+SELECT answers('/work', 'post'), answers('/jobs/{job_id}', 'get');
+----
+['202 [Location]', '401 [WWW-Authenticate] HTTPError', '429 [Retry-After] HTTPError']	[200, '401 [WWW-Authenticate] HTTPError', 404]

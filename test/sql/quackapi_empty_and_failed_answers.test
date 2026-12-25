@@ -1,0 +1,127 @@
+# name: test/sql/quackapi_empty_and_failed_answers.test
+# description: Answers without rows, over the byte limit and past the deadline, in every format; requests without SQL to a route that runs its callers
+# group: [sql]
+
+require quackapi
+
+require json
+
+require parquet
+
+statement ok
+CREATE ROUTE none GET '/none' AS SELECT 1 AS a WHERE false;
+
+statement ok
+CREATE ROUTE gone GET '/gone' FORMAT PARQUET EMPTY STATUS 404 AS SELECT 1 AS a WHERE false;
+
+statement ok
+CREATE ROUTE big GET '/big' AS SELECT i, repeat('x', 1000) AS s FROM range(100) t(i);
+
+statement ok
+CREATE ROUTE slow GET '/slow' AS SELECT sum(a.range * b.range) AS s FROM range(1000000) a, range(1000000) b;
+
+statement ok
+CREATE ROUTE run POST '/run' PARAM sql VARCHAR AS $sql;
+
+# No rows
+
+query III
+SELECT status, content_type, octet_length(body) > 0 FROM quackapi_request('GET', '/none', headers := MAP{'Accept': 'application/vnd.apache.parquet'});
+----
+200	application/vnd.apache.parquet	true
+
+query III
+SELECT status, content_type, octet_length(body) > 0 FROM quackapi_request('GET', '/none', headers := MAP{'Accept': 'application/vnd.apache.arrow.stream'});
+----
+200	application/vnd.apache.arrow.stream	true
+
+query III
+SELECT status, content_type, octet_length(body) > 0 FROM quackapi_request('GET', '/none', headers := MAP{'Accept': 'text/csv'});
+----
+200	text/csv; charset=utf-8	true
+
+query III
+SELECT status, content_type, octet_length(body) > 0 FROM quackapi_request('GET', '/none', headers := MAP{'Accept': 'application/json'});
+----
+200	application/json	true
+
+query III
+SELECT status, content_type, decode(body) FROM quackapi_request('GET', '/gone');
+----
+404	application/json	{"detail":"Not Found"}
+
+# Over the limit
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/big', max_response_bytes := 1000, headers := MAP{'Accept': 'application/vnd.apache.parquet'});
+----
+507	{"detail":"Response exceeds configured byte limit"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/big', max_response_bytes := 1000, headers := MAP{'Accept': 'application/vnd.apache.arrow.stream'});
+----
+507	{"detail":"Response exceeds configured byte limit"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/big', max_response_bytes := 1000, headers := MAP{'Accept': 'text/csv'});
+----
+507	{"detail":"Response exceeds configured byte limit"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/big', max_response_bytes := 1000, headers := MAP{'Accept': 'application/json'});
+----
+507	{"detail":"Response exceeds configured byte limit"}
+
+# Past the deadline
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/slow', query_timeout_ms := 200, headers := MAP{'Accept': 'application/vnd.apache.parquet'});
+----
+504	{"detail":"Query execution deadline exceeded"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/slow', query_timeout_ms := 200, headers := MAP{'Accept': 'application/vnd.apache.arrow.stream'});
+----
+504	{"detail":"Query execution deadline exceeded"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/slow', query_timeout_ms := 200, headers := MAP{'Accept': 'application/json'});
+----
+504	{"detail":"Query execution deadline exceeded"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":"SELECT sum(a.range * b.range) AS s FROM range(1000000) a, range(1000000) b"}', query_timeout_ms := 200);
+----
+504	{"detail":"Query execution deadline exceeded"}
+
+# SQL that is missing, empty or of a statement without rows
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{}');
+----
+422	{"detail":[{"loc":["body","sql"],"msg":"Field required","type":"missing"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":null}');
+----
+422	{"detail":[{"loc":["body","sql"],"msg":"Input should be a valid string","type":"string_type"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":""}');
+----
+422	{"detail":[{"loc":["body","sql"],"msg":"No statement to execute","type":"value_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":";"}');
+----
+422	{"detail":[{"loc":["body","sql"],"msg":"No statement to execute","type":"value_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":"BEGIN"}');
+----
+200	[]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":"SELECT 1 AS a; SELECT 2 AS b"}');
+----
+200	[{"b":2}]

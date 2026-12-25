@@ -199,7 +199,10 @@ string ApplyRouteOption(QuackapiGraphqlRoute &route, const string &key, const st
 
 //! <name> POST '<path>' FROM <tables> [REQUIRE <auth>] [SCOPE '<scopes>'] [LIMIT <n>] [WITH (...)]
 string ParseGraphqlRoute(string &rest, QuackapiGraphqlRoute &route) {
-	route.name = QuackapiConsumeToken(rest);
+	auto error = QuackapiConsumeName(rest, "CREATE GRAPHQL ROUTE", route.name);
+	if (!error.empty()) {
+		return error;
+	}
 	if (rest.empty()) {
 		return "CREATE GRAPHQL ROUTE <name> POST '<path>' FROM <table> [, …]";
 	}
@@ -220,12 +223,17 @@ string ParseGraphqlRoute(string &rest, QuackapiGraphqlRoute &route) {
 	    QuackapiStartsWithKeyword(rest, "LIMIT") || QuackapiStartsWithKeyword(rest, "WITH")) {
 		return "CREATE GRAPHQL ROUTE: expected at least one table name";
 	}
-	auto error = ParseTableList(rest, Listed::BOTH, true, route.tables);
+	error = ParseTableList(rest, Listed::BOTH, true, route.tables);
+	QuackapiClausesSeen seen;
 	while (error.empty() && !rest.empty()) {
+		error = seen.Repeats(rest);
+		if (!error.empty()) {
+			return error;
+		}
 		if (QuackapiConsumeKeyword(rest, "REQUIRE")) {
-			route.require_auth = QuackapiConsumeToken(rest);
-			if (route.require_auth.empty()) {
-				return "REQUIRE expects an auth name";
+			error = QuackapiConsumeName(rest, "REQUIRE", route.require_auth);
+			if (!error.empty()) {
+				return error;
 			}
 		} else if (QuackapiConsumeKeyword(rest, "SCOPE")) {
 			error = QuackapiConsumeScopes(rest, route.require_scope);
@@ -273,7 +281,10 @@ bool ParseColumnsOf(string &rest, string &table, vector<string> &columns) {
 
 //! <name> ON <table> (<columns>) REFERENCES <table> (<columns>) [INVERSE <name>]
 string ParseRelation(string &rest, QuackapiGraphqlRelation &relation) {
-	relation.name = QuackapiConsumeToken(rest);
+	auto error = QuackapiConsumeName(rest, "CREATE GRAPHQL RELATION", relation.name);
+	if (!error.empty()) {
+		return error;
+	}
 	if (!QuackapiConsumeKeyword(rest, "ON") || !ParseColumnsOf(rest, relation.table, relation.columns) ||
 	    !QuackapiConsumeKeyword(rest, "REFERENCES") ||
 	    !ParseColumnsOf(rest, relation.target, relation.target_columns)) {
@@ -283,7 +294,10 @@ string ParseRelation(string &rest, QuackapiGraphqlRelation &relation) {
 		return "CREATE GRAPHQL RELATION: both sides need the same number of columns";
 	}
 	if (QuackapiConsumeKeyword(rest, "INVERSE")) {
-		relation.inverse = QuackapiConsumeToken(rest);
+		error = QuackapiConsumeName(rest, "INVERSE", relation.inverse);
+		if (!error.empty()) {
+			return error;
+		}
 	}
 	for (auto &name : {relation.name, relation.inverse}) {
 		if (!name.empty() && (!GraphqlIsName(name) || StringUtil::StartsWith(name, "__"))) {
@@ -303,14 +317,16 @@ ParserExtensionParseResult GraphqlDdlParse(ParserExtensionInfo *, const string &
 		error = rest.empty() ? string() : "DROP GRAPHQL ALL takes no arguments";
 	} else if (QuackapiConsumePrefix(rest, "DROP GRAPHQL ROUTE")) {
 		statement.action = Action::DROP_ROUTE;
-		statement.route.name = rest;
-		error = QuackapiIsSingleName(rest) ? string() : "DROP GRAPHQL ROUTE expects a single route name";
+		error = QuackapiConsumeLastName(rest, "DROP GRAPHQL ROUTE", statement.route.name);
 	} else if (QuackapiConsumeCreate(rest, "GRAPHQL ROUTE", statement.or_replace)) {
 		statement.action = Action::CREATE_ROUTE;
 		error = ParseGraphqlRoute(rest, statement.route);
 	} else if (QuackapiConsumePrefix(rest, "DROP GRAPHQL RELATION")) {
 		statement.action = Action::DROP_RELATION;
-		statement.relation.name = QuackapiConsumeToken(rest);
+		error = QuackapiConsumeName(rest, "DROP GRAPHQL RELATION", statement.relation.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
+		}
 		if (!QuackapiConsumeKeyword(rest, "ON") || !ConsumeTableName(rest, statement.relation.table) || !rest.empty()) {
 			error = "DROP GRAPHQL RELATION <name> ON <table>";
 		}
@@ -355,11 +371,13 @@ void CheckTables(Connection &con, const string &statement, vector<QuackapiGraphq
 	const auto routes = QuackapiState::Get(*con.context->db).LiveRoutes();
 	for (auto &table : tables) {
 		if (table.is_route) {
-			auto route = std::find_if(routes->begin(), routes->end(),
-			                          [&](const QuackapiRoute &candidate) { return candidate.name == table.name; });
+			auto route = std::find_if(routes->begin(), routes->end(), [&](const QuackapiRoute &candidate) {
+				return StringUtil::CIEquals(candidate.name, table.name);
+			});
 			if (route == routes->end()) {
 				throw InvalidInputException("%s: route \"%s\" does not exist", statement, table.name);
 			}
+			table.name = route->name;
 			auto problem = QuackapiRouteCallError(*route, "a GraphQL answer");
 			if (!problem.empty()) {
 				throw InvalidInputException("%s: route \"%s\" cannot be a GraphQL field: %s", statement, table.name,

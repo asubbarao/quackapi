@@ -1,0 +1,227 @@
+# name: test/sql/quackapi_param_syntax.test
+# description: Mistakes in PARAM, paths and numbers are found when the statement runs, not by clients
+# group: [sql]
+
+require quackapi
+
+require json
+
+# A DEFAULT is a value of the parameter's type.
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x INTEGER DEFAULT 'abc' AS SELECT $x AS x;
+----
+PARAM x: DEFAULT 'abc' is not a valid INTEGER
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x DATE DEFAULT '2020-13-01' AS SELECT $x AS x;
+----
+not a valid DATE
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x DATE DEFAULT current_date AS SELECT $x AS x;
+----
+a literal, not an expression
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x DATE DEFAULT today() AS SELECT $x AS x;
+----
+one literal, not an expression
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x DATE DEFAULT DATE '2020-01-01' AS SELECT $x AS x;
+----
+one literal, not an expression
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x INTEGER DEFAULT 1+1 AS SELECT $x AS x;
+----
+one literal, not an expression
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x INTEGER[] DEFAULT [1,2] AS SELECT $x AS x;
+----
+in quotes
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x ENUM('a','b') DEFAULT 'c' AS SELECT $x AS x;
+----
+DEFAULT 'c' is not a valid
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x DATE GE 1 AS SELECT $x AS x;
+----
+PARAM x is a DATE, and GE compares numbers
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x DATE[] LT 1 AS SELECT $x AS x;
+----
+and LT compares numbers
+
+statement ok
+CREATE ROUTE defaults GET '/defaults' PARAM a INTEGER DEFAULT -5 PARAM b DOUBLE DEFAULT 1e3 PARAM c DECIMAL(4,2) DEFAULT 1.5 PARAM d INTEGER[] DEFAULT '[1,2]' AS SELECT $a AS a, $b AS b, $c AS c, $d AS d;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/defaults');
+----
+200	[{"a":-5,"b":1000.0,"c":1.50,"d":[1,2]}]
+
+# Names and commas.
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x, PARAM y AS SELECT 1 AS a;
+----
+not a comma
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x INTEGER, PARAM y AS SELECT 1 AS a;
+----
+not a comma
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM x INTEGER DEFAULT 5, PARAM y AS SELECT 1 AS a;
+----
+not a comma
+
+statement error
+CREATE ROUTE bad GET '/bad' PARAM $x INTEGER AS SELECT 1 AS a;
+----
+without the $
+
+# Types of more than one word.
+statement ok
+CREATE ROUTE words GET '/words' RETURNS (t TIMESTAMP WITH TIME ZONE, d DOUBLE PRECISION) PARAM t TIMESTAMP WITH TIME ZONE PARAM d DOUBLE PRECISION DEFAULT 1 WITH (timeout_sec := 5) AS SELECT $t AS t, $d AS d;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/words?t=2026-01-01T00:00:00Z');
+----
+200	[{"t":"2026-01-01T00:00:00Z","d":1.0}]
+
+# A path that can never work.
+statement error
+CREATE ROUTE bad GET '/i/{a:int}' AS SELECT 1 AS a;
+----
+write {a} and PARAM a INTEGER
+
+statement error
+CREATE ROUTE bad GET '/x/{a}/{a}' AS SELECT 1 AS a;
+----
+two parameters called {a}
+
+statement error
+CREATE ROUTE bad GET '/x/{a}/:A' AS SELECT 1 AS a;
+----
+two parameters
+
+statement error
+CREATE ROUTE bad GET '/x/{a}.json' AS SELECT 1 AS a;
+----
+whole segment
+
+statement error
+CREATE ROUTE bad GET '/x/{a' AS SELECT 1 AS a;
+----
+whole segment
+
+statement error
+CREATE ROUTE bad GET '/x/{a}-{b}' AS SELECT 1 AS a;
+----
+whole segment
+
+statement error
+CREATE ROUTE bad GET '/x/{}' AS SELECT 1 AS a;
+----
+whole segment
+
+statement error
+CREATE ROUTE bad GET '/x/:' AS SELECT 1 AS a;
+----
+whole segment
+
+statement error
+CREATE ROUTE bad GET '/x?a=1' AS SELECT 1 AS a;
+----
+before
+
+statement error
+CREATE STREAM bad GET '/s/{b:path}/c' AS SELECT $b AS a;
+----
+must come last
+
+statement error
+CREATE GROUP bad PREFIX '/g/{b:path}';
+----
+must come last
+
+statement ok
+CREATE GROUP shops PREFIX '/shops/{shop}';
+
+statement error
+CREATE ROUTE bad GET '/x/:shop' GROUP shops AS SELECT 1 AS a;
+----
+two parameters called {shop}
+
+statement ok
+CREATE ROUTE colon GET '/items:batch' AS SELECT 1 AS a;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/items:batch');
+----
+200	[{"a":1}]
+
+# Whole numbers.
+statement error
+CREATE ROUTE bad GET '/bad' STATUS 200.9 AS SELECT 1 AS a;
+----
+STATUS must be a valid HTTP status code
+
+statement error
+CREATE ROUTE bad GET '/bad' EMPTY STATUS 404.5 AS SELECT 1 AS a;
+----
+EMPTY STATUS must be a valid HTTP status code
+
+statement error
+CREATE ROUTE bad GET '/bad' RATE LIMIT 99999999999 PER 1 AS SELECT 1 AS a;
+----
+positive integer
+
+statement error
+CREATE QUEUE bad WITH (max_attempts = 3.7);
+----
+max_attempts must be between 1 and 1000
+
+# Names in double quotes. A DEFAULT in them is the text that the bare word would be.
+statement ok
+CREATE ROUTE quoted GET '/quoted' PARAM "x" INTEGER PARAM y VARCHAR QUERY "the-y" DEFAULT "hello ""you""" AS SELECT $x AS x, $y AS y;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/quoted?x=3');
+----
+200	[{"x":3,"y":"hello \"you\""}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/quoted?x=3&the-y=z');
+----
+200	[{"x":3,"y":"z"}]
+
+# A body that a DELETE declares is described as a body, not as query parameters too.
+statement ok
+CREATE ROUTE remove_typed DELETE '/typed' BODY TYPE '{"a":"INTEGER"}' MCP TOOL 'Removes a' AS SELECT $a AS a;
+
+statement ok
+CREATE ROUTE remove_raw DELETE '/raw' AS SELECT $body AS body;
+
+query IIII
+SELECT doc->'$.paths."/typed".delete.parameters',
+       doc->'$.paths."/typed".delete.requestBody.content."application/json".schema.properties.a.type',
+       doc->'$.paths."/raw".delete.parameters',
+       doc->'$.paths."/raw".delete.requestBody.content."application/json".schema'
+FROM (SELECT decode(body)::JSON AS doc FROM quackapi_request('GET', '/openapi.json'));
+----
+[]	"integer"	[]	{}
+
+query I
+SELECT decode(body)::JSON->>'$.result.content[0].text'
+FROM quackapi_request('POST', '/mcp',
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remove_typed","arguments":{"body":{"a":4}}}}',
+  headers := MAP {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'});
+----
+[{"a":4}]

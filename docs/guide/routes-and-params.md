@@ -61,7 +61,7 @@ curl http://127.0.0.1:8000/items/42
 # [{"id":42}]
 
 curl http://127.0.0.1:8000/items/abc
-# {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer","type":"type_error"}]}
+# {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 # HTTP 422
 ```
 
@@ -72,6 +72,9 @@ is refused with 404 before the handler sees it.
 CREATE ROUTE files GET '/files/{name:path}' AS SELECT $name AS name;
 -- GET /files/2026/report.pdf → [{"name":"2026/report.pdf"}]
 ```
+
+A path parameter is a whole segment: `/items/{id}`, not `/items/{id}.json` or `/items/{id:int}`. Give it a type with a
+cast or with [`PARAM`](#param-types-defaults-constraints). `CREATE ROUTE` refuses a path that could never work.
 
 When more than one pattern fits, the one that says more about the path wins, whichever was created first:
 `/users/me` before `/users/:id`, and `/users/:id` before `/{rest:path}`.
@@ -131,7 +134,7 @@ LIMIT $limit::INTEGER;
 | `?q=a` (no limit) | **200** — default `10` applies |
 | `?q=a&limit=2` | **200** — two rows max |
 | `?q=a&limit=101` | **422** `less_than_equal` |
-| `?q=a&limit=abc` | **422** `type_error` |
+| `?q=a&limit=abc` | **422** `int_parsing` |
 | `?q=a&limit=1.5` | **422** (strict int — no silent float) |
 | `?q=a&limit=1e2` | **422** (scientific notation rejected for int) |
 | `?q=a&limit=-1` | **200** `[]` (SQL LIMIT, never a 500) |
@@ -158,7 +161,10 @@ PARAM <name> [<type>] [HEADER|COOKIE|QUERY [wire-name]]
 ```
 
 The type is any DuckDB type: `INTEGER`, `DATE`, `TIMESTAMPTZ`, `UUID`, `DECIMAL(10, 2)`, an `ENUM` you created,
-a list such as `VARCHAR[]`, or a `STRUCT`.
+a list such as `VARCHAR[]`, a `STRUCT`, or `JSON` for any JSON value.
+
+A `DEFAULT` is a literal, in quotes when it is a list or an object, and `CREATE ROUTE` checks that it fits the type. The
+rules below are not applied to it, so `DEFAULT '' MIN_LENGTH 3` is a search text that may be left out.
 
 ```sql
 CREATE TYPE genre AS ENUM ('fiction', 'science', 'poetry');
@@ -177,6 +183,16 @@ AS SELECT $genre AS genre, $since AS since, $isbn AS isbn;
 | `?since=2026-02-31` | **422**: there is no such date |
 | `?isbn=12` | **422** `string_pattern_mismatch` |
 
+A `PARAM` that the handler does not use is still checked and described in `/openapi.json`, like an argument that a FastAPI
+function ignores.
+
+A value is never changed to make it fit. A `DECIMAL(10, 2)` refuses `1.255`, a `DATE` refuses a time other than midnight,
+and an `INTEGER` refuses `1.5`, also inside a list or a `STRUCT` in a JSON body. A `TIMESTAMP` with an offset is converted
+to UTC: `10:20+05:00` arrives as `05:20`. A `BOOLEAN` also takes `on` and `off`, because `on` is what a browser sends for a
+ticked checkbox.
+
+A `STRUCT` in a JSON body may leave out fields, which are then `NULL`, and fields that the type does not have are ignored.
+
 All mistakes in a request come back in one answer, in the order the parameters are declared.
 
 Constraints:
@@ -190,7 +206,10 @@ Constraints:
 | `MIN_LENGTH n` / `MAX_LENGTH n` | string length |
 | `MULTIPLE_OF n` | `multiple_of` |
 | `MIN_ITEMS n` / `MAX_ITEMS n` | number of values in a list → `too_short`, `too_long` |
-| `PATTERN 'regex'` | the text matches → `string_pattern_mismatch`. RE2 syntax; write `^…$` to match all of it |
+| `PATTERN 'regex'` | the text matches → `string_pattern_mismatch`. RE2 syntax; write `^…$` to match all of it, and `(?i)` in front to ignore upper and lower case |
+
+`GE`, `GT`, `LE`, `LT` and `MULTIPLE_OF` compare numbers, so a `DATE` cannot have them. On a list, every rule but
+`MIN_ITEMS` and `MAX_ITEMS` holds for each element.
 
 For a list, every limit but `MIN_ITEMS` and `MAX_ITEMS` holds for each value.
 
@@ -288,7 +307,7 @@ Every client input failure uses the same envelope:
     {
       "loc": ["path" | "query" | "header" | "cookie" | "body", "<name>"],
       "msg": "human-readable message",
-      "type": "type_error | less_than_equal | missing | …"
+      "type": "int_parsing | less_than_equal | missing | …"
     }
   ]
 }
@@ -302,7 +321,8 @@ Every client input failure uses the same envelope:
 | `cookie` | Cookie |
 | `body` | JSON / form / multipart / schema |
 
-This matches FastAPI’s `RequestValidationError` shape so existing client code often just works.
+This matches FastAPI’s `RequestValidationError` shape, with the `type` and `msg` of Pydantic 2, so existing client code
+often just works. [Every type](../PYDANTIC_PARITY.md#error-types) is in the notes on Pydantic.
 
 ---
 
@@ -312,7 +332,7 @@ Path and query integers reject floats and scientific notation:
 
 ```sh
 curl http://127.0.0.1:8000/items/1.5
-# {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer","type":"type_error"}]}
+# {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 # HTTP 422
 ```
 
@@ -355,7 +375,7 @@ The [OpenAPI document](openapi.md) describes the same forms, and they are the sa
 | Integers, `DECIMAL`, `DOUBLE` | Number; NaN and infinity are `null` |
 | `JSON` | The value itself, not a string holding it |
 | `STRUCT`, `MAP` | Object; map keys that aren't strings are written as strings |
-| `LIST`, `ARRAY`, `TUPLE` | Array |
+| `LIST`, `ARRAY`, `TUPLE` (`row(…)`) | Array |
 | `UNION`, `VARIANT` | The JSON of the value it holds |
 | `TIMESTAMP` | `"2026-02-28T21:59:59.500000"`, with no fraction when it is zero |
 | `TIMESTAMPTZ` | The same in UTC, ending in `Z` |
@@ -363,7 +383,11 @@ The [OpenAPI document](openapi.md) describes the same forms, and they are the sa
 | Everything else | String, as DuckDB prints it |
 
 To send another form, return a string: `strftime(ts, '%d %b %Y')`, or `payload::VARCHAR` for JSON as text. `text`, `html`
-and top-level CSV values keep DuckDB's own text, except that CSV writes lists, arrays, tuples, structs and maps as JSON.
+and top-level CSV values keep DuckDB's own text; lists, arrays, tuples, structs and maps in CSV are JSON. As in DuckDB's own CSV files,
+NULL is an empty field and an empty string is `""`.
+
+Two columns with the same name get the names that `CREATE TABLE AS` would give them, `id` and `id_1`, because most
+readers of JSON keep only one value per name.
 
 ## 404, 405, trailing slash
 

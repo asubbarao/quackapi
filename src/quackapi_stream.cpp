@@ -10,6 +10,7 @@
 
 #include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
+#include "quackapi_ddl.hpp"
 #include "quackapi_edge.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
@@ -56,8 +57,12 @@ string ParseStreamOptions(string &rest, QuackapiStream &stream) {
 
 //! Reads REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>', CORS '<origins>' and [IN] GROUP <group>, in any order. Returns
 //! an error, or "".
-string ParseStreamAccess(string &rest, QuackapiStream &stream) {
+string ParseStreamAccess(string &rest, QuackapiStream &stream, QuackapiClausesSeen &seen) {
 	while (true) {
+		auto repeated = seen.Repeats(rest);
+		if (!repeated.empty()) {
+			return repeated;
+		}
 		if (QuackapiConsumeKeyword(rest, "SCOPE")) {
 			auto error = QuackapiConsumeScopes(rest, stream.require_scope);
 			if (!error.empty()) {
@@ -78,14 +83,10 @@ string ParseStreamAccess(string &rest, QuackapiStream &stream) {
 		}
 		const string keyword = require ? "REQUIRE" : "GROUP";
 		auto &target = require ? stream.require_auth : stream.group_name;
-		auto value = QuackapiConsumeToken(rest);
-		if (value.empty() || StringUtil::CIEquals(value, "AS")) {
-			return keyword + " expects a name";
+		auto error = QuackapiConsumeName(rest, keyword, target);
+		if (!error.empty()) {
+			return error;
 		}
-		if (!target.empty()) {
-			return keyword + " specified more than once";
-		}
-		target = value;
 		if (require) {
 			stream.auth_optional = QuackapiConsumeKeyword(rest, "OPTIONAL");
 		}
@@ -103,11 +104,11 @@ ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &q
 	StreamStatement statement;
 	auto &stream = statement.stream;
 	if (QuackapiConsumePrefix(rest, "DROP STREAM")) {
-		if (!QuackapiIsSingleName(rest)) {
-			return ParserExtensionParseResult("DROP STREAM expects a single stream name");
+		auto error = QuackapiConsumeLastName(rest, "DROP STREAM", stream.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		statement.drop = true;
-		stream.name = rest;
 		return QuackapiStatement<StreamStatement>::Parsed(std::move(statement));
 	}
 	if (!QuackapiConsumeCreate(rest, "STREAM", statement.or_replace)) {
@@ -115,7 +116,10 @@ ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &q
 	}
 
 	// <name> <METHOD>
-	stream.name = QuackapiConsumeToken(rest);
+	auto name_error = QuackapiConsumeName(rest, "CREATE STREAM", stream.name);
+	if (!name_error.empty()) {
+		return ParserExtensionParseResult(name_error);
+	}
 	if (rest.empty()) {
 		return ParserExtensionParseResult("CREATE STREAM <name> GET | WS '<path>' AS <select>");
 	}
@@ -144,7 +148,11 @@ ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &q
 		return ParserExtensionParseResult("Expected quoted '<path>' after " + method);
 	}
 	// A stream in a group may leave the slash out, as a route may; checked again at CREATE.
-	auto access_error = ParseStreamAccess(rest, stream);
+	if (stream.pattern.empty()) {
+		return ParserExtensionParseResult("Stream path must start with '/'");
+	}
+	QuackapiClausesSeen seen;
+	auto access_error = ParseStreamAccess(rest, stream, seen);
 	if (!access_error.empty()) {
 		return ParserExtensionParseResult(access_error);
 	}
@@ -153,12 +161,15 @@ ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &q
 		if (!error.empty()) {
 			return ParserExtensionParseResult(error);
 		}
+		access_error = ParseStreamAccess(rest, stream, seen);
+		if (!access_error.empty()) {
+			return ParserExtensionParseResult(access_error);
+		}
 	}
-	access_error = ParseStreamAccess(rest, stream);
-	if (!access_error.empty()) {
-		return ParserExtensionParseResult(access_error);
+	if (!QuackapiConsumeKeyword(rest, "AS")) {
+		return ParserExtensionParseResult(QuackapiUnexpectedClause(rest, "CREATE STREAM"));
 	}
-	if (!QuackapiConsumeKeyword(rest, "AS") || rest.empty()) {
+	if (rest.empty()) {
 		return ParserExtensionParseResult("Expected AS <select> in CREATE STREAM");
 	}
 	stream.handler_sql = rest;
@@ -174,23 +185,11 @@ string StreamStatement::Apply(ClientContext &context) {
 		return StringUtil::Format("Dropped stream %s", stream.name);
 	}
 	if (!stream.group_name.empty()) {
-		QuackapiGroup group;
-		if (!state.GetGroup(stream.group_name, group)) {
-			throw InvalidInputException("Group \"%s\" does not exist", stream.group_name);
-		}
-		stream.pattern = QuackapiJoinGroupPrefix(group.prefix, stream.pattern);
-		if (stream.require_auth.empty()) {
-			stream.require_auth = group.require_auth;
-		}
-		if (StringUtil::CIEquals(stream.require_auth, group.require_auth)) {
-			stream.require_scope = QuackapiNormalizeScopes(stream.require_scope + " " + group.require_scope);
-		}
-		if (stream.cors.empty()) {
-			stream.cors = group.cors;
-		}
-	} else if (!StringUtil::StartsWith(stream.pattern, "/")) {
+		QuackapiJoinGroup(state, stream);
+	} else if (stream.pattern[0] != '/') {
 		throw InvalidInputException("Stream path must start with '/'");
 	}
+	QuackapiCheckPath(stream.pattern);
 	Connection con(*context.db);
 	QuackapiEnterExampleTenant(con, stream.require_auth);
 	auto prepared = con.Prepare(stream.handler_sql);

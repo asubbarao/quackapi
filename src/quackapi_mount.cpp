@@ -225,33 +225,50 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 		return "TO expects an http:// address without a query, such as 'http://127.0.0.1:8001'. For https, put a proxy "
 		       "in between";
 	}
+	const auto authority = host.substr(0, host.find('/'));
+	const auto colon = authority.rfind(':');
+	if (colon != string::npos && authority.find(']', colon) == string::npos) {
+		const auto port = authority.substr(colon + 1);
+		int32_t number = 0;
+		if (!QuackapiParseWholeNumber(port, number) || number < 1 || number > 65535) {
+			return "TO: \"" + port + "\" is not a port. It must be between 1 and 65535";
+		}
+	}
+	QuackapiClausesSeen seen;
 	while (!rest.empty()) {
-		if (mount.require_auth.empty() && QuackapiConsumeKeyword(rest, "REQUIRE")) {
-			mount.require_auth = QuackapiConsumeToken(rest);
-			if (mount.require_auth.empty()) {
-				return "REQUIRE expects an auth name";
+		auto repeated = seen.Repeats(rest);
+		if (!repeated.empty()) {
+			return repeated;
+		}
+		if (QuackapiConsumeKeyword(rest, "REQUIRE")) {
+			auto error = QuackapiConsumeName(rest, "REQUIRE", mount.require_auth);
+			if (!error.empty()) {
+				return error;
 			}
 			mount.auth_optional = QuackapiConsumeKeyword(rest, "OPTIONAL");
-		} else if (mount.require_scope.empty() && QuackapiConsumeKeyword(rest, "SCOPE")) {
+		} else if (QuackapiConsumeKeyword(rest, "SCOPE")) {
 			auto error = QuackapiConsumeScopes(rest, mount.require_scope);
 			if (!error.empty()) {
 				return error;
 			}
-		} else if (mount.cors.empty() && QuackapiConsumeKeyword(rest, "CORS")) {
+		} else if (QuackapiConsumeKeyword(rest, "CORS")) {
 			auto error = QuackapiParseCors(rest, mount.cors);
 			if (!error.empty()) {
 				return error;
 			}
 		} else if (QuackapiConsumeKeyword(rest, "WITH")) {
-			auto error = QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
-				if (key == "header") {
-					return AddHeader(value, mount.headers);
-				}
-				if (key == "forward_credential") {
-					return QuackapiParseFlag(key, value, mount.forward_credential);
-				}
-				return "Unknown MOUNT option \"" + key + "\", expected header or forward_credential";
-			});
+			auto error = QuackapiConsumeOptions(
+			    rest,
+			    [&](const string &key, const string &value) -> string {
+				    if (key == "header") {
+					    return AddHeader(value, mount.headers);
+				    }
+				    if (key == "forward_credential") {
+					    return QuackapiParseFlag(key, value, mount.forward_credential);
+				    }
+				    return "Unknown MOUNT option \"" + key + "\", expected header or forward_credential";
+			    },
+			    "header");
 			if (!error.empty()) {
 				return error;
 			}
@@ -272,18 +289,20 @@ ParserExtensionParseResult MountParse(ParserExtensionInfo *, const string &query
 	auto rest = QuackapiTrim(query);
 	MountStatement statement;
 	if (QuackapiConsumePrefix(rest, "DROP MOUNT")) {
-		if (!QuackapiIsSingleName(rest)) {
-			return ParserExtensionParseResult("DROP MOUNT expects a single name");
+		auto error = QuackapiConsumeLastName(rest, "DROP MOUNT", statement.mount.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		statement.drop = true;
-		statement.mount.name = rest;
 		return QuackapiStatement<MountStatement>::Parsed(std::move(statement));
 	}
 	if (!QuackapiConsumeCreate(rest, "MOUNT", statement.or_replace)) {
 		return ParserExtensionParseResult();
 	}
-	statement.mount.name = QuackapiConsumeToken(rest);
-	auto error = ParseMount(rest, statement.mount);
+	auto error = QuackapiConsumeName(rest, "CREATE MOUNT", statement.mount.name);
+	if (error.empty()) {
+		error = ParseMount(rest, statement.mount);
+	}
 	if (!error.empty()) {
 		return ParserExtensionParseResult(error);
 	}

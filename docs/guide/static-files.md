@@ -41,7 +41,9 @@ an address.
 
 ## What the server does for you
 
-- **Ranges.** `Range` requests get a 206, so videos can seek and downloads can resume. `If-Range` works too.
+- **Ranges.** `Range` requests get a 206, so videos can seek and downloads can resume. `If-Range` works with
+  the date of `Last-Modified`, and with the `ETag` of a large file; that of a small one is weak, which `If-Range` may
+  not use.
 - **Copies.** Each file has an `ETag` and `Last-Modified`, and a browser whose copy is current gets a 304.
 - **Compression** of text files, see [compression](compression.md).
 - **Large files** are read while they are sent.

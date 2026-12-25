@@ -68,7 +68,14 @@ bool BuildRequest(const QuackapiRouteCall &tool, yyjson_val *arguments, quackapi
 			}
 			case QuackapiArgumentPlace::QUERY_STRING:
 				// A query string has no null; leaving the parameter out means the same.
-				if (!yyjson_is_null(value)) {
+				if (yyjson_is_arr(value) && argument->IsList()) {
+					// A query string repeats the name for each value of a list.
+					size_t item_index, item_count;
+					yyjson_val *item;
+					yyjson_arr_foreach(value, item_index, item_count, item) {
+						call.params.emplace(argument->wire_name, WireText(item));
+					}
+				} else if (!yyjson_is_null(value)) {
 					call.params.emplace(argument->wire_name, WireText(value));
 				}
 				break;
@@ -82,7 +89,7 @@ bool BuildRequest(const QuackapiRouteCall &tool, yyjson_val *arguments, quackapi
 			}
 		}
 	}
-	if (QuackapiMethodHasBody(tool.route.method)) {
+	if (QuackapiMethodHasBody(tool.route.method) || !call.body.empty()) {
 		if (call.body.empty()) {
 			call.body = "{" + body_fields + "}";
 		}
@@ -157,6 +164,11 @@ string SchemaWithNotes(yyjson_val *schema, yyjson_val *parameter) {
 
 } // namespace
 
+bool QuackapiRouteArgument::IsList() const {
+	return StringUtil::StartsWith(schema, "{\"type\":\"array\"") ||
+	       StringUtil::StartsWith(schema, "{\"type\":[\"array\"");
+}
+
 string QuackapiRouteCall::ArgumentNames() const {
 	vector<string> names;
 	for (auto &argument : arguments) {
@@ -177,7 +189,7 @@ const QuackapiRouteArgument *QuackapiRouteCall::Find(const string &name) const {
 QuackapiRouteCall QuackapiDescribeRoute(DatabaseInstance &db, const QuackapiRoute &route) {
 	QuackapiRouteCall call;
 	call.route = route;
-	auto document = QuackapiReadJson(BuildOpenApiDocument(db, vector<QuackapiRoute> {route}));
+	auto document = QuackapiReadJson(BuildOpenApiDocument(db, vector<QuackapiRoute> {route}, QuackapiApiInfo(), true));
 	auto paths = yyjson_obj_get(yyjson_doc_get_root(document.get()), "paths");
 	auto path_item = yyjson_obj_iter_get_val(yyjson_obj_iter_with(paths).cur);
 	auto operation = yyjson_obj_get(path_item, StringUtil::Lower(route.method).c_str());

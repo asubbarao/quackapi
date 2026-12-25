@@ -4433,6 +4433,9 @@ private:
 
   void start_heartbeat();
   bool send_frame(Opcode op, const char *data, size_t len, bool fin = true);
+  // quackapi: both end the session, so they return Fail for read() to pass on.
+  ReadResult refuse(CloseStatus status);
+  ReadResult answer_close(const std::string &payload);
 
   Stream &strm_;
   duckdb::unique_ptr<Stream> owned_strm_;
@@ -4588,6 +4591,7 @@ bool is_valid_utf8(const std::string &s);
 
 bool read_websocket_frame(Stream &strm, Opcode &opcode, std::string &payload,
                           bool &fin, bool expect_masked, size_t max_len,
+                          CloseStatus *refusal = nullptr,
                           const std::chrono::steady_clock::time_point *by = nullptr);
 
 } // namespace impl
@@ -5519,9 +5523,12 @@ inline bool write_websocket_frame(Stream &strm, ws::Opcode opcode,
 namespace ws {
 namespace impl {
 
+// quackapi: `refusal` is set when it was not the connection that failed, but a
+// frame that must be answered with this Close code.
 inline bool read_websocket_frame(Stream &strm, Opcode &opcode,
                                  std::string &payload, bool &fin,
                                  bool expect_masked, size_t max_len,
+                                 CloseStatus *refusal,
                                  const std::chrono::steady_clock::time_point *by) {
   // quackapi: `by`, when given, is for the whole frame. A peer that sends one
   // byte at a time would otherwise get a new timeout for each.
@@ -5545,6 +5552,10 @@ inline bool read_websocket_frame(Stream &strm, Opcode &opcode,
     }
     return true;
   };
+  auto refuse = [&](CloseStatus status) {
+    if (refusal) { *refusal = status; }
+    return false;
+  };
   // Read first 2 bytes
   uint8_t header[2];
   if (!read_all(header, 2)) { return false; }
@@ -5552,7 +5563,7 @@ inline bool read_websocket_frame(Stream &strm, Opcode &opcode,
   fin = (header[0] & 0x80) != 0;
 
   // RSV1, RSV2, RSV3 must be 0 when no extension is negotiated
-  if (header[0] & 0x70) { return false; }
+  if (header[0] & 0x70) { return refuse(CloseStatus::ProtocolError); }
 
   opcode = static_cast<Opcode>(header[0] & 0x0F);
   bool masked = (header[1] & 0x80) != 0;
@@ -5562,11 +5573,11 @@ inline bool read_websocket_frame(Stream &strm, Opcode &opcode,
   // MUST have a payload length of 125 bytes or less
   bool is_control = (static_cast<uint8_t>(opcode) & 0x08) != 0;
   if (is_control) {
-    if (!fin) { return false; }
-    if (payload_len > 125) { return false; }
+    if (!fin) { return refuse(CloseStatus::ProtocolError); }
+    if (payload_len > 125) { return refuse(CloseStatus::ProtocolError); }
   }
 
-  if (masked != expect_masked) { return false; }
+  if (masked != expect_masked) { return refuse(CloseStatus::ProtocolError); }
 
   // Extended payload length
   if (payload_len == 126) {
@@ -5577,14 +5588,14 @@ inline bool read_websocket_frame(Stream &strm, Opcode &opcode,
     uint8_t ext[8];
     if (!read_all(ext, 8)) { return false; }
     // RFC 6455 Section 5.2: the most significant bit MUST be 0
-    if (ext[0] & 0x80) { return false; }
+    if (ext[0] & 0x80) { return refuse(CloseStatus::ProtocolError); }
     payload_len = 0;
     for (int i = 0; i < 8; i++) {
       payload_len = (payload_len << 8) | ext[i];
     }
   }
 
-  if (payload_len > max_len) { return false; }
+  if (payload_len > max_len) { return refuse(CloseStatus::MessageTooBig); }
 
   // Read mask key if present
   uint8_t mask_key[4] = {0};
@@ -8991,6 +9002,12 @@ public:
     while (buf_size() > 0) {
       switch (state_) {
       case 0: { // Initial boundary
+        // quackapi: a form without any part is the closing boundary alone.
+        if (buf_start_with(dash_ + boundary_ + dash_)) {
+          is_valid_ = true;
+          buf_erase(buf_size());
+          return true;
+        }
         auto pos = buf_find(dash_boundary_crlf_);
         if (pos == buf_size()) {
           // quackapi: a form without fields is only its last boundary.
@@ -9529,7 +9546,11 @@ inline void coalesce_ranges(Ranges &ranges, size_t content_length) {
 }
 
 inline bool range_error(Request &req, Response &res) {
-  if (!req.ranges.empty() && 200 <= res.status && res.status < 300) {
+  // quackapi: the server behind a mounted path has cut the range already
+  if (res.has_header("Content-Range")) { req.ranges.clear(); }
+
+  // quackapi: only a 206 is cut into ranges; every other answer is sent whole
+  if (!req.ranges.empty() && res.status == StatusCode::PartialContent_206) {
     if (res.body.empty() && res.content_provider_ && res.content_length_ == 0) {
       req.ranges.clear();
       if (res.status == StatusCode::PartialContent_206) {
@@ -13758,15 +13779,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   req.local_addr = local_addr;
   req.local_port = local_port;
 
-  if (req.has_header("Accept")) {
-    const auto &accept_header = req.get_header_value("Accept");
-    if (!detail::parse_accept_header(accept_header, req.accept_content_types)) {
-      connection_closed = true;
-      res.status = StatusCode::BadRequest_400;
-      output_error_log(Error::HTTPParsing, &req);
-      return write_response(strm, close_connection, req, res);
-    }
-  }
+  // quackapi: Accept is not read here. The server picks the format itself, and what it cannot read asks for nothing.
 
   // quackapi: a Range that is not valid, in another unit or for another method
   // is ignored (RFC 9110, 14.2).
@@ -13955,6 +13968,10 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     if (file_open_error) {
       ret = write_response(strm, close_connection, req, res);
     } else if (detail::range_error(req, res)) {
+      // quackapi: tell the client how much there is (RFC 9110, 15.5.17)
+      const auto whole =
+          res.content_length_ ? res.content_length_ : res.body.size();
+      res.set_header("Content-Range", "bytes */" + std::to_string(whole));
       res.body.clear();
       res.content_length_ = 0;
       res.content_provider_ = nullptr;
@@ -15387,6 +15404,12 @@ inline bool ClientImpl::process_request(Stream &strm, Request &req,
   // Send request (skip body if using Expect: 100-continue)
   auto write_request_success =
       write_request(strm, req, close_connection, error, expect_100_continue);
+
+  // quackapi: refused headers are found before anything is sent, so there is
+  // no response to wait for.
+  if (!write_request_success && error == Error::InvalidHeaders) {
+    return false;
+  }
 
 #ifdef CPPHTTPLIB_SSL_ENABLED
   if (is_ssl() && !expect_100_continue) {
@@ -21687,6 +21710,53 @@ inline bool WebSocket::send_frame(Opcode op, const char *data, size_t len,
   return detail::write_websocket_frame(strm_, op, data, len, fin, !is_server_);
 }
 
+// quackapi: closes on a frame that must not be read any further.
+inline ReadResult WebSocket::refuse(CloseStatus status) {
+  if (closed_.exchange(true)) { return Fail; }
+  ping_cv_.notify_all();
+  const auto code = static_cast<uint16_t>(status);
+  const char payload[] = {static_cast<char>((code >> 8) & 0xFF),
+                          static_cast<char>(code & 0xFF)};
+  {
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    detail::write_websocket_frame(strm_, Opcode::Close, payload,
+                                  sizeof(payload), true, !is_server_);
+  }
+  // Closing a socket with unread bytes resets it, and the peer may then never
+  // see the Close frame. So take what still arrives, for a limited time.
+  const auto until =
+      std::chrono::steady_clock::now() +
+      std::chrono::seconds(CPPHTTPLIB_WEBSOCKET_CLOSE_TIMEOUT_SECOND);
+  strm_.set_read_timeout(1, 0);
+  std::vector<char> rest(CPPHTTPLIB_RECV_BUFSIZ);
+  while (std::chrono::steady_clock::now() < until &&
+         strm_.read(rest.data(), rest.size()) > 0) {}
+  return Fail;
+}
+
+// quackapi: answers the peer's Close with the same one, unless it is one that
+// no peer may send (RFC 6455, 5.5.1 and 7.4.1).
+inline ReadResult WebSocket::answer_close(const std::string &payload) {
+  if (payload.size() == 1) { return refuse(CloseStatus::ProtocolError); }
+  if (payload.size() >= 2) {
+    const auto code = (static_cast<uint8_t>(payload[0]) << 8) |
+                      static_cast<uint8_t>(payload[1]);
+    const bool known = (code >= 1000 && code <= 1003) ||
+                       (code >= 1007 && code <= 1014) ||
+                       (code >= 3000 && code <= 4999);
+    if (!known) { return refuse(CloseStatus::ProtocolError); }
+    if (!impl::is_valid_utf8(payload.substr(2))) {
+      return refuse(CloseStatus::InvalidPayload);
+    }
+  }
+  if (!closed_.exchange(true)) {
+    std::lock_guard<std::mutex> lock(write_mutex_);
+    detail::write_websocket_frame(strm_, Opcode::Close, payload.data(),
+                                  payload.size(), true, !is_server_);
+  }
+  return Fail;
+}
+
 inline ReadResult WebSocket::read(std::string &msg) {
   reading_ = true;
   auto stop_reading = detail::scope_exit([this]() { reading_ = false; });
@@ -21703,8 +21773,11 @@ inline ReadResult WebSocket::read(std::string &msg) {
       return Timeout;
     }
 
+    auto refusal = CloseStatus::Abnormal;
     if (!impl::read_websocket_frame(strm_, opcode, payload, fin, is_server_,
-                                    CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH)) {
+                                    CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH,
+                                    &refusal)) {
+      if (refusal != CloseStatus::Abnormal) { return refuse(refusal); }
       closed_ = true;
       return Fail;
     }
@@ -21721,15 +21794,7 @@ inline ReadResult WebSocket::read(std::string &msg) {
       unacked_pings_ = 0;
       continue;
     }
-    case Opcode::Close: {
-      if (!closed_.exchange(true)) {
-        // Echo close frame back
-        std::lock_guard<std::mutex> lock(write_mutex_);
-        detail::write_websocket_frame(strm_, Opcode::Close, payload.data(),
-                                      payload.size(), true, !is_server_);
-      }
-      return Fail;
-    }
+    case Opcode::Close: return answer_close(payload);
     case Opcode::Text:
     case Opcode::Binary: {
       auto result = opcode == Opcode::Text ? Text : Binary;
@@ -21743,7 +21808,8 @@ inline ReadResult WebSocket::read(std::string &msg) {
           bool cont_fin;
           if (!impl::read_websocket_frame(
                   strm_, cont_opcode, cont_payload, cont_fin, is_server_,
-                  CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH)) {
+                  CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH, &refusal)) {
+            if (refusal != CloseStatus::Abnormal) { return refuse(refusal); }
             closed_ = true;
             return Fail;
           }
@@ -21760,23 +21826,15 @@ inline ReadResult WebSocket::read(std::string &msg) {
             continue;
           }
           if (cont_opcode == Opcode::Close) {
-            if (!closed_.exchange(true)) {
-              std::lock_guard<std::mutex> lock(write_mutex_);
-              detail::write_websocket_frame(
-                  strm_, Opcode::Close, cont_payload.data(),
-                  cont_payload.size(), true, !is_server_);
-            }
-            return Fail;
+            return answer_close(cont_payload);
           }
           // RFC 6455: continuation frames must use opcode 0x0
           if (cont_opcode != Opcode::Continuation) {
-            closed_ = true;
-            return Fail;
+            return refuse(CloseStatus::ProtocolError);
           }
           msg += cont_payload;
           if (msg.size() > CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH) {
-            closed_ = true;
-            return Fail;
+            return refuse(CloseStatus::MessageTooBig);
           }
           if (cont_fin) { break; }
         }
@@ -21788,7 +21846,7 @@ inline ReadResult WebSocket::read(std::string &msg) {
       }
       return result;
     }
-    default: closed_ = true; return Fail;
+    default: return refuse(CloseStatus::ProtocolError);
     }
   }
   return Fail;
@@ -21831,7 +21889,7 @@ inline void WebSocket::close(CloseStatus status, const std::string &reason) {
       std::chrono::seconds{CPPHTTPLIB_WEBSOCKET_CLOSE_TIMEOUT_SECOND};
   while (std::chrono::steady_clock::now() < close_by &&
          impl::read_websocket_frame(strm_, op, resp, fin, is_server_, 125,
-                                    &close_by)) {
+                                    nullptr, &close_by)) {
     if (op == Opcode::Close) { break; }
   }
 }

@@ -107,7 +107,7 @@ FROM ask('{ posts(where: {score: {eq: null}}) { id } }');
 query II
 FROM ask('{ users(where: {mood: {eq: sad}, joined: {gt: "2025-12-31"}}) { id } bad: users(where: {joined: {gt: "soon"}}) { id } }');
 ----
-200	{"errors":[{"message":"Input should be a valid DATE, to compare with \"joined\".","locations":[{"line":1,"column":102}],"path":["bad"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
+200	{"errors":[{"message":"Input should be a valid date or datetime, input is too short, to compare with \"joined\".","locations":[{"line":1,"column":102}],"path":["bad"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}
 
 query II
 FROM ask('{ users(where: {name: {eq: "x'' OR 1=1 --"}}) { id } }');

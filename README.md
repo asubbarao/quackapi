@@ -31,7 +31,7 @@ curl http://127.0.0.1:8000/items/21
 # [{"id":21,"doubled":42}]
 
 curl http://127.0.0.1:8000/items/abc
-# {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer","type":"type_error"}]}
+# {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 ```
 
 The last request is refused with status 422, because `$id::INTEGER` says that `id` is a whole number.

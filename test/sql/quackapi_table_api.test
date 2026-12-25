@@ -160,7 +160,7 @@ SELECT status FROM quackapi_request('GET', '/v2/versioned');
 ----
 200
 
-# A table of an attached database needs a view, which the error writes out.
+# A table of an attached database needs a view.
 statement ok
 ATTACH ':memory:' AS chinook;
 
@@ -170,7 +170,7 @@ CREATE TABLE chinook.artist AS SELECT 1 AS id, 'AC/DC' AS name;
 statement error
 CREATE API FOR TABLE chinook.artist;
 ----
-CREATE VIEW artist AS FROM <database>.artist; CREATE API FOR TABLE artist
+For a table elsewhere, make a view of it in main
 
 statement ok
 CREATE VIEW artist AS FROM chinook.artist;
@@ -182,3 +182,59 @@ query I
 SELECT decode(body) FROM quackapi_request('GET', '/artist?name=AC%2FDC');
 ----
 [{"id":1,"name":"AC/DC"}]
+
+# --- Names that something else has ------------------------------------------------------
+
+statement ok
+CREATE TABLE Taken(id INTEGER PRIMARY KEY);
+
+statement ok
+CREATE ROUTE taken_list GET '/mine' AS SELECT 'mine' AS v;
+
+statement error
+CREATE OR REPLACE API FOR TABLE taken;
+----
+needs the route name "Taken_list", which another route has: GET /mine
+
+query I
+SELECT status FROM quackapi_request('GET', '/mine');
+----
+200
+
+statement ok
+DROP ROUTE taken_list;
+
+# The name in the catalog counts, however the statement spells it.
+query I
+CREATE API FOR TABLE TAKEN;
+----
+API for Taken: GET /Taken, GET /Taken/:id
+
+statement error
+CREATE API FOR TABLE taken;
+----
+already has an API, with GET /Taken, and can have only one
+
+statement ok
+CREATE OR REPLACE API FOR TABLE taken;
+
+query I
+DROP API FOR TABLE TaKeN;
+----
+Dropped API for TaKeN: 2 routes
+
+statement ok
+CREATE SCHEMA elsewhere;
+
+statement ok
+CREATE TABLE elsewhere.things(id INTEGER PRIMARY KEY);
+
+statement error
+CREATE API FOR TABLE elsewhere.things;
+----
+works on tables and views of the schema main
+
+statement error
+CREATE API FOR TABLE "elsewhere"."things";
+----
+works on tables and views of the schema main

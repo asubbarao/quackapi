@@ -813,7 +813,10 @@ every field, so **it runs once per field**. Use the table form, `FROM quackapi_p
 ### `quackapi_post(url, body[, content_type[, headers]], response_format := 'raw', timeout_ms := …)`
 
 Both scalar and table forms return `status, reason, body, headers, error,
-reused_connection, body_blob, columns, rows`. `body_blob` preserves exact bytes;
+reused_connection, body_blob, columns, rows`. The table form, `FROM
+quackapi_post(…)`, takes `content_type` and `headers` only by name. Without
+`content_type`, a `Content-Type` among the `headers` counts, or else
+`application/json`. `body_blob` preserves exact bytes;
 `body` is NULL for invalid UTF-8. `columns` is NULL unless `response_format`
 requests native decoding, and is then a `LIST<STRUCT(name VARCHAR, type TYPE)>`
 with DuckDB's native logical types (for example, display a type as text with
@@ -846,7 +849,8 @@ FROM quackapi_post('https://api.example.com/jobs', '{"run":true}',
 Outbound GET with the same pooled client, deadlines, receipt shape, and
 native decoding as `quackapi_post`. Both scalar and table forms return
 `status, reason, body, headers, error, reused_connection, body_blob,
-columns, rows`. GETs share the POST connection pool: the pool is keyed by
+columns, rows`. The table form, `FROM quackapi_get(…)`, takes `headers` only by
+name. GETs share the POST connection pool: the pool is keyed by
 origin, not method, so a poll loop GETting and a handler POSTing to the
 same upstream reuse connections instead of each paying the un-pooled
 setup. There is no body parameter — a GET with a body is refused by

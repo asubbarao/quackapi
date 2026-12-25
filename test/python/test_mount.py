@@ -71,6 +71,8 @@ class Behind(BaseHTTPRequestHandler):
             return self.reply(200, BIG, Content_Type="application/octet-stream")
         if path == "/gzip":
             return self.reply(200, gzip.compress(b"packed"), Content_Type="text/plain", Content_Encoding="gzip")
+        if path == "/part":
+            return self.reply(206, b"xy", Content_Type="text/plain", Content_Range="bytes 100-101/200")
         if path == "/teapot":
             return self.reply(418, b"short and stout", Content_Type="text/plain", X_Pot="full")
         if path == "/v1/away":
@@ -78,8 +80,6 @@ class Behind(BaseHTTPRequestHandler):
             return self.reply(307, b"", Location=f"{origin}/v1/items/?a=1", Access_Control_Allow_Origin="*")
         if path == "/v1/to":
             return self.reply(307, b"", Location=self.path.split("?", 1)[1])
-        if path == "/part":
-            return self.reply(206, b"56", Content_Range="bytes 5-6/10")
         if path in ("/events", "/cut"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -244,16 +244,15 @@ def checks():
     check(seen["path"] == "/x" and seen["headers"]["cookie"] == "a=1; b=2", seen)
     check(json.loads(ask("GET", "/keyed/x?key=k2")[1])["path"] == "/x", "nothing left of the query")
 
-    response, body = ask("GET", "/part", headers={"Range": "bytes=5-6"})
-    check((response.status, body) == (206, b"56"), "a part that it cut itself")
-    check(response.headers.get_all("Content-Range") == ["bytes 5-6/10"], response.headers.items())
-
     response, body = ask("GET", "/teapot")
     check(
         (response.status, body, response.headers["X-Pot"]) == (418, b"short and stout", "full"), "its errors are kept"
     )
     response, body = ask("GET", "/gzip")
     check(gzip.decompress(body) == b"packed" and response.headers["Content-Encoding"] == "gzip", "encoded answers")
+    response, body = ask("GET", "/part", headers={"Range": "bytes=100-101"})
+    part = (response.status, body, response.headers["Content-Range"])
+    check(part == (206, b"xy", "bytes 100-101/200"), f"a part of a file: {part}")
     response, body = ask("GET", "/big")
     check(body == BIG and response.headers["Content-Length"] == str(len(BIG)), "a long answer")
 

@@ -54,14 +54,14 @@ query II
 SELECT allowed(headers), headers['Vary'] FROM quackapi_request('GET', '/plain', headers := ask('https://app.example'),
   cors_origins := 'https://app.example, https://b.example');
 ----
-https://app.example	Origin
+https://app.example	Accept, Origin
 
 # A cache must not give this answer to a page that may read it, so it varies too.
 query II
 SELECT allowed(headers), headers['Vary'] FROM quackapi_request('GET', '/plain', headers := ask('https://evil.example'),
   cors_origins := 'https://app.example');
 ----
-NULL	Origin
+NULL	Accept, Origin
 
 query I
 SELECT allowed(headers) FROM quackapi_request('GET', '/open', headers := ask('https://anyone.example'));
@@ -309,7 +309,7 @@ SELECT status, decode(body) LIKE '%annzz%' FROM quackapi_request('GET', '/hidden
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/hidden-cast/zz', hide_errors := true);
 ----
-422	{"detail":[{"loc":["path","n"],"msg":"Input should be a valid value","type":"type_error"}]}
+422	{"detail":[{"loc":["path","n"],"msg":"Input should be a valid value for this field","type":"value_error"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/hidden-add', '{"age":1}', hide_errors := true);
@@ -319,7 +319,7 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/hidden-add', '{"age"
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/hidden-add', '{"age":200}', hide_errors := true);
 ----
-422	{"detail":[{"loc":["body"],"msg":"A value is not allowed","type":"constraint"}]}
+422	{"detail":[{"loc":["body"],"msg":"A value is not allowed","type":"value_error"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/hidden-add', '{}', hide_errors := true);

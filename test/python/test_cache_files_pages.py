@@ -164,6 +164,25 @@ def check_files(folder):
     check(response.getheader("Content-Range") == "bytes */5000000", response.getheaders())
     check(b"Range not satisfiable" in response.read() and not response.getheader("ETag"), "it says why")
     check(get("/files/data.bin", {"Range": "bytes=5-2"}).status == 200, "a range that makes no sense is ignored")
+    response = get("/files/data.bin", {"Range": "items=0-9"})
+    check((response.status, response.read()) == (200, data), "an unknown range unit")
+
+    # Only files have ranges. A route sends its whole answer, also after a write.
+    for text in ("bytes=100-", "bytes=0-1", "items=0-9", "nonsense"):
+        response = get("/bump", {"Range": text, "Content-Length": "0"}, "POST")
+        check(response.status == 200 and response.read().startswith(b'[{"n":'), (text, response.status))
+    check(get("/counter", method="HEAD").getheader("Accept-Ranges") is None, "HEAD offers ranges")
+
+    # An Accept header that cannot be read in full is no reason to refuse the request.
+    for text in (
+        "application/json,",
+        ",application/json",
+        "application/json,,text/csv",
+        "application/json;q=abc",
+        "json",
+    ):
+        response = get("/counter", {"Accept": text})
+        check(response.status == 200 and response.read().startswith(b'[{"n":'), (text, response.status))
     response = get("/files/data.bin", {"If-None-Match": etag})
     check((response.status, response.read()) == (304, b""), "304")
     response = get("/files/data.bin", method="HEAD")

@@ -87,7 +87,7 @@ CREATE AUTH bad AS JWT (SECRET 's', LEEWAY 301);
 statement error
 CREATE AUTH bad AS JWT (SECRET 's', COLOUR 'red');
 ----
-JWT options
+JWT has no option COLOUR
 
 # Keys travel over https, or stay on this machine
 foreach address http://login.example/keys http://localhost.evil.example/keys http://127.0.0.1.evil.example/keys http://127.0.0.1@evil.example/keys https://user:pw@login.example/keys ftp://login.example/keys file:///etc/keys login.example/keys https:///keys

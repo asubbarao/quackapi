@@ -14,22 +14,42 @@
 #include "duckdb/main/database.hpp"
 
 #include "quackapi_auth.hpp"
+#include "quackapi_ddl.hpp"
 #include "quackapi_http_fetch.hpp"
 #include "quackapi_server.hpp"
 
 namespace duckdb {
+
+static thread_local bool exact_names = false;
+
+QuackapiExactNames::QuackapiExactNames() {
+	exact_names = true;
+}
+
+QuackapiExactNames::~QuackapiExactNames() {
+	exact_names = false;
+}
+
+bool QuackapiSameName(const string &left, const string &right) {
+	return exact_names ? left == right : StringUtil::CIEquals(left, right);
+}
 
 namespace {
 
 // Every noun a statement creates is kept in a vector of entries with a `name`. The caller holds
 // the mutex of the vector it passes.
 
+//! The exact name first: a restored file can hold names that differ only in case.
 template <class ENTRY>
 typename vector<ENTRY>::iterator FindNamed(vector<ENTRY> &entries, const string &name) {
-	return std::find_if(entries.begin(), entries.end(), [&](const ENTRY &entry) { return entry.name == name; });
+	auto exact = std::find_if(entries.begin(), entries.end(), [&](const ENTRY &entry) { return entry.name == name; });
+	return exact != entries.end() ? exact : std::find_if(entries.begin(), entries.end(), [&](const ENTRY &entry) {
+		return QuackapiSameName(entry.name, name);
+	});
 }
 
-//! Adds an entry, or replaces the one with its name. `noun` is as in CREATE OR REPLACE <noun>.
+//! Adds an entry, or replaces the one with its name, which keeps its spelling: jobs, bindings and usage go by it.
+//! `noun` is as in CREATE OR REPLACE <noun>.
 template <class ENTRY>
 void PutNamed(vector<ENTRY> &entries, const ENTRY &entry, bool or_replace, const char *title, const char *noun) {
 	auto existing = FindNamed(entries, entry.name);
@@ -40,7 +60,9 @@ void PutNamed(vector<ENTRY> &entries, const ENTRY &entry, bool or_replace, const
 	if (!or_replace) {
 		throw InvalidInputException("%s \"%s\" already exists — use CREATE OR REPLACE %s", title, entry.name, noun);
 	}
+	auto name = existing->name;
 	*existing = entry;
+	existing->name = std::move(name);
 }
 
 template <class ENTRY>
@@ -167,7 +189,18 @@ void QuackapiState::AddTableApi(const string &table, const vector<QuackapiRoute>
 			    "takes its place. For a second one next to it, make a view of the table or write the routes yourself",
 			    table, existing->method, existing->pattern);
 		}
-		AddRoutesInternal(std::move(proposed), new_routes, or_replace);
+		// OR REPLACE replaces the table's own routes, which are gone by now, and never another one.
+		for (auto &route : new_routes) {
+			auto other = FindNamed(proposed, route.name);
+			if (other == proposed.end()) {
+				continue;
+			}
+			throw InvalidInputException(
+			    "The API for table \"%s\" needs the route name \"%s\", which another route has: "
+			    "%s %s. Drop that route, or create it under another name",
+			    table, route.name, other->method, other->pattern);
+		}
+		AddRoutesInternal(std::move(proposed), new_routes, false);
 	}
 	TellServers(dropped, new_routes);
 }
@@ -184,7 +217,11 @@ idx_t QuackapiState::DropTableApi(const string &table) {
 }
 
 //! Without a credential there is nothing that could have a scope.
-static void CheckOptional(const char *kind, const string &name, bool auth_optional, const string &require_scope) {
+static void CheckAccess(const char *kind, const string &name, bool auth_optional, const string &require_auth,
+                        const string &require_scope) {
+	if (require_auth.empty() && !require_scope.empty()) {
+		throw InvalidInputException("%s \"%s\": SCOPE needs REQUIRE <auth>, or a group that has one", kind, name);
+	}
 	if (auth_optional && !require_scope.empty()) {
 		throw InvalidInputException("%s \"%s\": SCOPE asks for a credential, so sign-in cannot be OPTIONAL", kind,
 		                            name);
@@ -196,22 +233,53 @@ static bool IsBuiltInRoute(const QuackapiRoute &route) {
 	return StringUtil::StartsWith(route.name, "__quackapi_");
 }
 
+//! Throws when another definition than `own` has the path of `entry`.
+static void CheckPathIsFree(const vector<QuackapiRoute> &routes, const QuackapiRoute &route, const QuackapiRoute *own) {
+	for (auto &other : routes) {
+		if (&other != own && other.method == route.method && other.pattern == route.pattern) {
+			throw InvalidInputException("Route path \"%s %s\" already used by route \"%s\"", route.method,
+			                            route.pattern, other.name);
+		}
+	}
+}
+static void CheckPathIsFree(const vector<QuackapiRoute> &routes, const QuackapiRoute &route) {
+	CheckPathIsFree(routes, route, &route);
+}
+static void CheckPathIsFree(const vector<QuackapiStream> &streams, const QuackapiStream &stream) {
+	for (auto &other : streams) {
+		if (&other != &stream && other.method == stream.method && other.pattern == stream.pattern) {
+			throw InvalidInputException("Stream path \"%s %s\" already used by stream \"%s\"", stream.method,
+			                            stream.pattern, other.name);
+		}
+	}
+}
+static void CheckPathIsFree(const vector<QuackapiStaticFolder> &folders, const QuackapiStaticFolder &folder) {
+	for (auto &other : folders) {
+		if (&other != &folder && other.prefix == folder.prefix) {
+			throw InvalidInputException("Static folder \"%s\" already serves %s", other.name, other.prefix);
+		}
+	}
+}
+
+static void LongestPrefixFirst(vector<QuackapiStaticFolder> &folders) {
+	std::sort(folders.begin(), folders.end(), [](const QuackapiStaticFolder &left, const QuackapiStaticFolder &right) {
+		return left.prefix.size() > right.prefix.size();
+	});
+}
+
 //! Called with routes_mutex held. No route becomes visible on failure.
 void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes,
                                       bool or_replace) {
 	for (const auto &route : new_routes) {
+		CheckAccess("Route", route.name, route.auth_optional, route.require_auth, route.require_scope);
 		if (IsBuiltInRoute(route) && route.name != "__quackapi_health" && route.name != "__quackapi_healthz") {
 			// It would give way to other routes and be left out when definitions are saved.
 			throw InvalidInputException("Route \"%s\": names that start with __quackapi_ are reserved", route.name);
 		}
-		if (route.require_auth.empty() && !route.require_scope.empty()) {
-			throw InvalidInputException("Route \"%s\": SCOPE needs REQUIRE <auth>, or a group that has one",
-			                            route.name);
-		}
-		CheckOptional("Route", route.name, route.auth_optional, route.require_scope);
 		// A built-in route gives way to one of the user's, whichever comes first.
 		auto same_path = [&](const QuackapiRoute &other) {
-			return other.name != route.name && other.method == route.method && other.pattern == route.pattern;
+			return !QuackapiSameName(other.name, route.name) && other.method == route.method &&
+			       other.pattern == route.pattern;
 		};
 		if (IsBuiltInRoute(route)) {
 			if (std::any_of(proposed.begin(), proposed.end(), same_path)) {
@@ -223,44 +291,36 @@ void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vect
 			                   [&](const QuackapiRoute &other) { return IsBuiltInRoute(other) && same_path(other); }),
 			    proposed.end());
 		}
-		auto existing = proposed.end();
-		for (auto it = proposed.begin(); it != proposed.end(); ++it) {
-			if (it->name == route.name) {
-				existing = it;
-				if (!or_replace) {
-					throw InvalidInputException("Route \"%s\" already exists — use CREATE OR REPLACE ROUTE",
-					                            route.name);
-				}
-			} else if (it->method == route.method && it->pattern == route.pattern) {
-				throw InvalidInputException("Route path \"%s %s\" already used by route \"%s\"", route.method,
-				                            route.pattern, it->name);
-			}
-		}
-		if (existing == proposed.end()) {
-			proposed.push_back(route);
-		} else {
-			*existing = route;
-		}
+		auto existing = FindNamed(proposed, route.name);
+		CheckPathIsFree(proposed, route, existing == proposed.end() ? nullptr : &*existing);
+		PutNamed(proposed, route, or_replace, "Route", "ROUTE");
 	}
 	routes = std::move(proposed);
 	PublishRoutes();
 	for (const auto &route : new_routes) {
-		ClearRouteRateLimit(route.name);
-		response_cache.Clear(route.name);
+		auto existing = FindNamed(routes, route.name);
+		if (existing != routes.end()) {
+			ClearRouteRateLimit(existing->name);
+			response_cache.Clear(existing->name);
+		}
 	}
 }
 
 bool QuackapiState::DropRoute(const string &name) {
+	string dropped;
 	{
 		std::lock_guard<std::mutex> lock(routes_mutex);
-		if (!DropNamed(routes, name)) {
+		auto existing = FindNamed(routes, name);
+		if (existing == routes.end()) {
 			return false;
 		}
+		dropped = existing->name;
+		routes.erase(existing);
 		PublishRoutes();
-		ClearRouteRateLimit(name);
-		response_cache.Clear(name);
+		ClearRouteRateLimit(dropped);
+		response_cache.Clear(dropped);
 	}
-	TellServers({name}, {});
+	TellServers({dropped}, {});
 	return true;
 }
 
@@ -278,19 +338,11 @@ shared_ptr<const vector<QuackapiRoute>> QuackapiState::LiveRoutes() {
 }
 
 void QuackapiState::AddStream(const QuackapiStream &stream, bool or_replace) {
-	if (!stream.require_scope.empty() && stream.require_auth.empty()) {
-		throw InvalidInputException("Stream \"%s\": SCOPE needs REQUIRE <auth>", stream.name);
-	}
-	CheckOptional("Stream", stream.name, stream.auth_optional, stream.require_scope);
+	CheckAccess("Stream", stream.name, stream.auth_optional, stream.require_auth, stream.require_scope);
 	std::lock_guard<std::mutex> lock(streams_mutex);
 	auto proposed = streams;
 	PutNamed(proposed, stream, or_replace, "Stream", "STREAM");
-	for (auto &other : proposed) {
-		if (other.name != stream.name && other.method == stream.method && other.pattern == stream.pattern) {
-			throw InvalidInputException("Stream path \"%s %s\" already used by stream \"%s\"", stream.method,
-			                            stream.pattern, other.name);
-		}
-	}
+	CheckPathIsFree(proposed, *FindNamed(proposed, stream.name));
 	streams = std::move(proposed);
 	PublishStreams();
 }
@@ -318,10 +370,7 @@ shared_ptr<const vector<QuackapiStream>> QuackapiState::LiveStreams() {
 }
 
 void QuackapiState::AddMount(const QuackapiMount &mount, bool or_replace) {
-	if (!mount.require_scope.empty() && mount.require_auth.empty()) {
-		throw InvalidInputException("Mount \"%s\": SCOPE needs REQUIRE <auth>", mount.name);
-	}
-	CheckOptional("Mount", mount.name, mount.auth_optional, mount.require_scope);
+	CheckAccess("Mount", mount.name, mount.auth_optional, mount.require_auth, mount.require_scope);
 	std::lock_guard<std::mutex> lock(mounts_mutex);
 	for (auto &other : mounts) {
 		if (other.path == mount.path && !StringUtil::CIEquals(other.name, mount.name)) {
@@ -401,20 +450,12 @@ vector<QuackapiErrorHandler> QuackapiState::SnapshotErrorHandlers() {
 }
 
 void QuackapiState::AddStatic(const QuackapiStaticFolder &folder, bool or_replace) {
-	if (!folder.require_scope.empty() && folder.require_auth.empty()) {
-		throw InvalidInputException("Static folder \"%s\": SCOPE needs REQUIRE <auth>", folder.name);
-	}
+	CheckAccess("Static folder", folder.name, false, folder.require_auth, folder.require_scope);
 	std::lock_guard<std::mutex> lock(statics_mutex);
 	auto folders = *live_statics;
 	PutNamed(folders, folder, or_replace, "Static folder", "STATIC");
-	for (auto &other : folders) {
-		if (other.name != folder.name && other.prefix == folder.prefix) {
-			throw InvalidInputException("Static folder \"%s\" already serves %s", other.name, other.prefix);
-		}
-	}
-	std::sort(folders.begin(), folders.end(), [](const QuackapiStaticFolder &left, const QuackapiStaticFolder &right) {
-		return left.prefix.size() > right.prefix.size();
-	});
+	CheckPathIsFree(folders, *FindNamed(folders, folder.name));
+	LongestPrefixFirst(folders);
 	closed_statics.erase(folder.name);
 	live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(folders));
 }
@@ -459,9 +500,116 @@ vector<QuackapiHook> QuackapiState::SnapshotHooks() {
 	return hooks;
 }
 
-void QuackapiState::AddGroup(const QuackapiGroup &group, bool or_replace) {
-	std::lock_guard<std::mutex> lock(groups_mutex);
-	PutNamed(groups, group, or_replace, "Group", "GROUP");
+//! Gives `group` to its members among `members` and returns their names. `check` throws when a member cannot be what
+//! the group makes of it. `before` is the group until now, if there was one; members that do not know what they
+//! declared themselves can stay as they are when nothing changes.
+template <class MEMBER, class CHECK>
+static vector<string> RegroupMembers(const QuackapiGroup &group, const QuackapiGroup *before, vector<MEMBER> &members,
+                                     vector<string> &unknown, CHECK check) {
+	const bool same = before && before->prefix == group.prefix && before->require_auth == group.require_auth &&
+	                  before->require_scope == group.require_scope && before->cors == group.cors &&
+	                  before->tags == group.tags;
+	vector<string> names;
+	for (auto &member : members) {
+		if (!StringUtil::CIEquals(member.group_name, group.name)) {
+			continue;
+		}
+		if (member.own.path.empty()) {
+			if (!same) {
+				unknown.push_back(member.name);
+			}
+			continue;
+		}
+		names.push_back(member.name);
+		try {
+			QuackapiApplyGroup(group, member);
+			check(member);
+		} catch (std::exception &ex) {
+			throw InvalidInputException("Group \"%s\" cannot be this, because of \"%s\" in it: %s", group.name,
+			                            member.name, ErrorData(ex).RawMessage());
+		}
+	}
+	return names;
+}
+
+void QuackapiState::AddGroup(DatabaseInstance &db, const QuackapiGroup &group, bool or_replace) {
+	std::scoped_lock lock(groups_mutex, routes_mutex, streams_mutex, statics_mutex);
+	auto new_groups = groups;
+	PutNamed(new_groups, group, or_replace, "Group", "GROUP");
+	auto old_group = FindNamed(groups, group.name);
+	const auto before = old_group == groups.end() ? nullptr : &*old_group;
+	auto &after = *FindNamed(new_groups, group.name);
+
+	auto new_routes = routes;
+	auto new_streams = streams;
+	auto new_statics = *live_statics;
+	vector<string> unknown;
+	auto changed_routes = RegroupMembers(after, before, new_routes, unknown, [&](const QuackapiRoute &route) {
+		CheckAccess("Route", route.name, route.auth_optional, route.require_auth, route.require_scope);
+		QuackapiCheckRouteAccess(db, route);
+	});
+	auto changed_streams = RegroupMembers(after, before, new_streams, unknown, [&](const QuackapiStream &stream) {
+		CheckAccess("Stream", stream.name, stream.auth_optional, stream.require_auth, stream.require_scope);
+		QuackapiCheckPath(stream.pattern);
+	});
+	auto changed_statics = RegroupMembers(after, before, new_statics, unknown, [&](const QuackapiStaticFolder &folder) {
+		CheckAccess("Static folder", folder.name, false, folder.require_auth, folder.require_scope);
+	});
+	if (!unknown.empty()) {
+		throw InvalidInputException(
+		    "Group \"%s\" cannot change while these are in it, because they were saved by a "
+		    "version that did not keep what they declared themselves: %s. Create them again, or "
+		    "drop them, first",
+		    after.name, StringUtil::Join(unknown, ", "));
+	}
+	// Once all of them have moved, as they may swap places.
+	for (auto &name : changed_routes) {
+		auto &route = *FindNamed(new_routes, name);
+		new_routes.erase(
+		    std::remove_if(new_routes.begin(), new_routes.end(),
+		                   [&, method = route.method, pattern = route.pattern](const QuackapiRoute &other) {
+			                   return IsBuiltInRoute(other) && other.method == method && other.pattern == pattern;
+		                   }),
+		    new_routes.end());
+		CheckPathIsFree(new_routes, *FindNamed(new_routes, name));
+	}
+	for (auto &name : changed_streams) {
+		CheckPathIsFree(new_streams, *FindNamed(new_streams, name));
+	}
+	for (auto &name : changed_statics) {
+		CheckPathIsFree(new_statics, *FindNamed(new_statics, name));
+	}
+	groups = std::move(new_groups);
+	if (!changed_routes.empty()) {
+		routes = std::move(new_routes);
+		PublishRoutes();
+		for (auto &name : changed_routes) {
+			response_cache.Clear(name);
+		}
+	}
+	if (!changed_streams.empty()) {
+		streams = std::move(new_streams);
+		PublishStreams();
+	}
+	if (!changed_statics.empty()) {
+		LongestPrefixFirst(new_statics);
+		live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(new_statics));
+	}
+}
+
+vector<string> QuackapiState::GroupMembers(const string &group_name) {
+	vector<string> names;
+	auto add = [&](const auto &members) {
+		for (auto &member : members) {
+			if (StringUtil::CIEquals(member.group_name, group_name)) {
+				names.push_back(member.name);
+			}
+		}
+	};
+	add(*LiveRoutes());
+	add(*LiveStreams());
+	add(*LiveStatics());
+	return names;
 }
 
 bool QuackapiState::DropGroup(const string &name) {
@@ -830,13 +978,12 @@ void QuackapiState::AddRowAccessPolicy(const QuackapiRowAccessPolicy &policy, bo
 		throw InvalidInputException("Policy name \"%s\" is already used by a masking policy", policy.name);
 	}
 	for (auto &binding : row_access_bindings) {
-		if (StringUtil::CIEquals(binding.policy_name, policy.name) &&
+		if (or_replace && QuackapiSameName(binding.policy_name, policy.name) &&
 		    binding.columns.size() != policy.arg_columns.size()) {
-			throw InvalidInputException(
-			    "Row access policy \"%s\" protects %s with %llu column(s). Take it off that table "
-			    "before giving it %llu",
-			    policy.name, binding.table_name, (unsigned long long)binding.columns.size(),
-			    (unsigned long long)policy.arg_columns.size());
+			throw InvalidInputException("Row access policy \"%s\" is bound to %d column(s) of \"%s\", so it cannot be "
+			                            "replaced by one with %d: ALTER TABLE ... DROP ROW ACCESS POLICY first",
+			                            policy.name, binding.columns.size(), binding.table_name,
+			                            policy.arg_columns.size());
 		}
 	}
 	PutNamed(row_access_policies, policy, or_replace, "Row access policy", "ROW ACCESS POLICY");
@@ -844,10 +991,13 @@ void QuackapiState::AddRowAccessPolicy(const QuackapiRowAccessPolicy &policy, bo
 
 bool QuackapiState::DropRowAccessPolicy(const string &name) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	if (!DropNamed(row_access_policies, name)) {
+	auto existing = FindNamed(row_access_policies, name);
+	if (existing == row_access_policies.end()) {
 		return false;
 	}
-	DropBindingsOf(row_access_bindings, name);
+	const auto dropped = existing->name;
+	row_access_policies.erase(existing);
+	DropBindingsOf(row_access_bindings, dropped);
 	return true;
 }
 
@@ -872,10 +1022,13 @@ void QuackapiState::AddMaskingPolicy(const QuackapiMaskingPolicy &policy, bool o
 
 bool QuackapiState::DropMaskingPolicy(const string &name) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	if (!DropNamed(masking_policies, name)) {
+	auto existing = FindNamed(masking_policies, name);
+	if (existing == masking_policies.end()) {
 		return false;
 	}
-	DropBindingsOf(masking_bindings, name);
+	const auto dropped = existing->name;
+	masking_policies.erase(existing);
+	DropBindingsOf(masking_bindings, dropped);
 	return true;
 }
 
@@ -903,8 +1056,9 @@ void QuackapiState::BindRowAccessPolicy(const QuackapiRowAccessBinding &binding,
 	// One RAP per table (replace same policy name, or or_replace any).
 	for (auto it = row_access_bindings.begin(); it != row_access_bindings.end(); ++it) {
 		if (StringUtil::Lower(it->table_name) == StringUtil::Lower(binding.table_name)) {
-			if (it->policy_name == binding.policy_name || or_replace) {
+			if (it->policy_name == pol->name || or_replace) {
 				*it = binding;
+				it->policy_name = pol->name;
 				return;
 			}
 			throw InvalidInputException(
@@ -913,13 +1067,14 @@ void QuackapiState::BindRowAccessPolicy(const QuackapiRowAccessBinding &binding,
 		}
 	}
 	row_access_bindings.push_back(binding);
+	row_access_bindings.back().policy_name = pol->name;
 }
 
 bool QuackapiState::UnbindRowAccessPolicy(const string &table_name, const string &policy_name) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
 	for (auto it = row_access_bindings.begin(); it != row_access_bindings.end(); ++it) {
 		if (StringUtil::Lower(it->table_name) == StringUtil::Lower(table_name) &&
-		    (policy_name.empty() || it->policy_name == policy_name)) {
+		    (policy_name.empty() || QuackapiSameName(it->policy_name, policy_name))) {
 			row_access_bindings.erase(it);
 			return true;
 		}
@@ -934,21 +1089,24 @@ vector<QuackapiRowAccessBinding> QuackapiState::SnapshotRowAccessBindings() {
 
 void QuackapiState::BindMaskingPolicy(const QuackapiMaskingBinding &binding, bool or_replace) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
-	if (FindNamed(masking_policies, binding.policy_name) == masking_policies.end()) {
+	auto policy = FindNamed(masking_policies, binding.policy_name);
+	if (policy == masking_policies.end()) {
 		throw InvalidInputException("Masking policy \"%s\" does not exist", binding.policy_name);
 	}
 	for (auto it = masking_bindings.begin(); it != masking_bindings.end(); ++it) {
 		if (StringUtil::Lower(it->table_name) == StringUtil::Lower(binding.table_name) &&
 		    StringUtil::Lower(it->column_name) == StringUtil::Lower(binding.column_name)) {
-			if (!or_replace && it->policy_name != binding.policy_name) {
+			if (!or_replace && it->policy_name != policy->name) {
 				throw InvalidInputException("Column \"%s\".\"%s\" already has masking policy \"%s\"",
 				                            binding.table_name, binding.column_name, it->policy_name);
 			}
 			*it = binding;
+			it->policy_name = policy->name;
 			return;
 		}
 	}
 	masking_bindings.push_back(binding);
+	masking_bindings.back().policy_name = policy->name;
 }
 
 bool QuackapiState::UnbindMaskingPolicy(const string &table_name, const string &column_name) {
@@ -971,7 +1129,7 @@ vector<QuackapiMaskingBinding> QuackapiState::SnapshotMaskingBindings() {
 void QuackapiState::AddGraphqlTable(const QuackapiGraphqlTable &table, bool or_replace) {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
 	for (auto &existing : graphql_tables) {
-		if (existing.name == table.name && existing.is_route == table.is_route) {
+		if (QuackapiSameName(existing.name, table.name) && existing.is_route == table.is_route) {
 			if (!or_replace) {
 				const string kind = table.is_route ? "route" : "table";
 				throw InvalidInputException(
@@ -988,7 +1146,7 @@ void QuackapiState::AddGraphqlTable(const QuackapiGraphqlTable &table, bool or_r
 bool QuackapiState::DropGraphqlTable(const string &name, bool is_route) {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
 	for (auto it = graphql_tables.begin(); it != graphql_tables.end(); ++it) {
-		if (it->name == name && it->is_route == is_route) {
+		if (QuackapiSameName(it->name, name) && it->is_route == is_route) {
 			graphql_tables.erase(it);
 			return true;
 		}
@@ -1080,7 +1238,7 @@ void QuackapiState::AddGraphqlRoute(const QuackapiGraphqlRoute &route_in, bool o
 
 	std::lock_guard<std::mutex> lock(graphql_mutex);
 	for (auto &existing : graphql_routes) {
-		if (existing.name == route.name) {
+		if (QuackapiSameName(existing.name, route.name)) {
 			continue; // handled below by name match
 		}
 		if (existing.path == route.path) {

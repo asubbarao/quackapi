@@ -60,6 +60,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Routes as GraphQL fields | [GraphQL](guide/graphql.md#routes-as-fields) | `quackapi_graphql_route_fields.test` |
 | `/openapi.json`, `/docs`, `/redoc` | [OpenAPI](guide/openapi.md) | `quackapi_openapi_contract_regression.test` |
 | Summaries, tags, limits and body fields in the API description | [OpenAPI](guide/openapi.md) | `quackapi_api_docs.test` |
+| The errors of each route and named types in the API description | [OpenAPI](guide/openapi.md#errors) | `quackapi_api_docs_errors.test` |
 | Hidden routes, extra OpenAPI, other addresses and assets for the docs pages | [OpenAPI](guide/openapi.md#move-or-change-the-pages) | `quackapi_api_extras.test` |
 | CORS per route, trusted hosts, HTTPS redirect, security headers, hidden errors | [Running a server](guide/running-a-server.md#which-sites-and-hosts-may-use-it) | `quackapi_edge.test`, `test/python/test_web_edge.py` |
 | Many open streams and slow queries without holding up other requests | [Running a server](guide/running-a-server.md) | `test/python/test_many_connections.py` |

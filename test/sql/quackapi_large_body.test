@@ -66,27 +66,27 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"12"}'
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"1.5"}');
 ----
-422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"  1.5 "}');
 ----
-422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":".5"}');
 ----
-422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"1e2"}');
 ----
-422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"+7.0"}');
 ----
-422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"-3"}');
@@ -96,22 +96,22 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"-3"}'
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"abc"}');
 ----
-422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"abc1.5"}');
 ----
-422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"0x10"}');
 ----
-422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"1_000.5"}');
 ----
-422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 # Long plain text is not number-like, whatever it holds further in.
 query II
@@ -122,7 +122,7 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/text', '{"v":"' || r
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/text', '{"v":"1.5"}');
 ----
-422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/text', '{"v":"1.5 apples"}');

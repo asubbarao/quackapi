@@ -129,6 +129,67 @@ SELECT count(*) FROM quackapi_routes();
 ----
 0
 
+# Members of a group are saved with what they said themselves, so a later replace of the group still reaches them.
+statement ok
+FROM quackapi_forget();
+
+statement ok
+CREATE GROUP v1 PREFIX '/v1' REQUIRE keys;
+
+statement ok
+CREATE ROUTE member GET '/member' GROUP v1 AS SELECT 1 AS n;
+
+statement ok
+FROM quackapi_save();
+
+restart
+
+statement ok
+FROM quackapi_restore();
+
+statement ok
+CREATE OR REPLACE GROUP v1 PREFIX '/v2';
+
+query IT
+SELECT pattern, require_auth FROM quackapi_routes() WHERE name = 'member';
+----
+/v2/member	(empty)
+
+# An older version kept only the result, where the path of the member cannot be told from the prefix.
+statement ok
+FROM quackapi_save(replace := true);
+
+statement ok
+UPDATE _quackapi.definitions
+SET definition = '{"name":"member","method":"GET","pattern":"/v2/member","handler_sql":"SELECT 1 AS n","group_name":"v1"}'
+WHERE kind = 'route' AND name = 'member';
+
+restart
+
+statement ok
+FROM quackapi_restore();
+
+statement error
+CREATE OR REPLACE GROUP v1 PREFIX '/v3';
+----
+member
+
+statement ok
+CREATE OR REPLACE GROUP v1 PREFIX '/v2';
+
+statement ok
+CREATE OR REPLACE ROUTE member GET '/member' GROUP v1 AS SELECT 1 AS n;
+
+statement ok
+CREATE OR REPLACE GROUP v1 PREFIX '/v3';
+
+query I
+SELECT pattern FROM quackapi_routes() WHERE name = 'member';
+----
+/v3/member
+
+restart
+
 # An object of another shape under the same name is not read as saved definitions.
 statement ok
 DROP TABLE _quackapi.definitions;

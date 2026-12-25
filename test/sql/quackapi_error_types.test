@@ -1,0 +1,153 @@
+# name: test/sql/quackapi_error_types.test
+# description: A value of the wrong type is named with the error type and the message of Pydantic 2
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TYPE article_state AS ENUM ('draft', 'published', 'archived');
+
+statement ok
+CREATE ROUTE every_type POST '/every-type'
+  PARAM i INTEGER PARAM u UINTEGER PARAM f DOUBLE PARAM b BOOLEAN PARAM s VARCHAR PARAM d DATE PARAM ts TIMESTAMP
+  PARAM t TIME PARAM iv INTERVAL PARAM id UUID PARAM de DECIMAL(5, 2) PARAM e article_state PARAM l INTEGER[]
+  PARAM o STRUCT(x INTEGER) PARAM m MAP(VARCHAR, INTEGER) PARAM bits BIT
+AS SELECT $i AS i, $u AS u, $f AS f, $b AS b, $s AS s, $d AS d, $ts AS ts, $t AS t, $iv AS iv, $id AS id, $de AS de,
+  $e AS e, $l AS l, $o AS o, $m AS m, $bits AS bits;
+
+statement ok
+CREATE MACRO problems(sent) AS TABLE
+SELECT unnest(from_json(decode(body)->'detail', '[{"loc":"JSON","type":"VARCHAR","msg":"VARCHAR"}]'), recursive := true)
+FROM quackapi_request('POST', '/every-type', sent);
+
+query III
+SELECT loc, type, msg FROM problems('{"i":"abc","u":"-1","f":"abc","b":"abc","s":"x","d":"2026-02-30","ts":"2026-13-01",
+  "t":"25:00:00","iv":"soon","id":"not-a-uuid","de":"abc","e":"nope","l":"x","o":5,"m":"x","bits":"2"}');
+----
+["body","i"]	int_parsing	Input should be a valid integer, unable to parse string as an integer
+["body","u"]	greater_than_equal	Input should be greater than or equal to 0
+["body","f"]	float_parsing	Input should be a valid number, unable to parse string as a number
+["body","b"]	bool_parsing	Input should be a valid boolean, unable to interpret input
+["body","d"]	date_from_datetime_parsing	Input should be a valid date or datetime, day value is outside expected range
+["body","ts"]	datetime_from_date_parsing	Input should be a valid datetime or date, month value is outside expected range of 1-12
+["body","t"]	time_parsing	Input should be in a valid time format, hour value is outside expected range of 0-23
+["body","iv"]	time_delta_parsing	Input should be a valid timedelta
+["body","id"]	uuid_parsing	Input should be a valid UUID, invalid character: found `n` at 1
+["body","de"]	decimal_parsing	Input should be a valid decimal
+["body","e"]	enum	Input should be 'draft', 'published' or 'archived'
+["body","l"]	list_type	Input should be a valid list
+["body","o"]	model_attributes_type	Input should be a valid dictionary or object to extract fields from
+["body","m"]	dict_type	Input should be a valid dictionary
+["body","bits"]	value_error	Input should be a string of the digits 0 and 1
+
+# JSON null, and values of another kind.
+query III
+SELECT loc, type, msg FROM problems('{"i":null,"u":1.5,"f":[],"b":1.5,"s":null,"d":true,"ts":{"a":1},"t":5,"iv":null,
+  "id":5,"de":null,"e":null,"l":[1,"x",[],1.5],"o":{"x":null},"m":{"a":"x"},"bits":"1"}');
+----
+["body","i"]	int_type	Input should be a valid integer
+["body","u"]	int_from_float	Input should be a valid integer, got a number with a fractional part
+["body","f"]	float_type	Input should be a valid number
+["body","b"]	bool_type	Input should be a valid boolean
+["body","s"]	string_type	Input should be a valid string
+["body","d"]	date_type	Input should be a valid date
+["body","ts"]	datetime_type	Input should be a valid datetime
+["body","t"]	time_type	Input should be a valid time
+["body","iv"]	time_delta_type	Input should be a valid timedelta
+["body","id"]	uuid_type	UUID input should be a string, bytes or UUID object
+["body","de"]	decimal_type	Decimal input should be an integer, float, string or Decimal object
+["body","e"]	enum	Input should be 'draft', 'published' or 'archived'
+["body","l",1]	int_parsing	Input should be a valid integer, unable to parse string as an integer
+["body","l",2]	int_type	Input should be a valid integer
+["body","l",3]	int_from_float	Input should be a valid integer, got a number with a fractional part
+["body","m","a"]	int_parsing	Input should be a valid integer, unable to parse string as an integer
+
+# Values beyond what the type holds. 5.0 is a whole number.
+query III
+SELECT loc, type, msg FROM problems('{"i":3000000000,"u":5.0,"f":1,"b":true,"s":"x","d":"2026-2","ts":"2026-02-01T25:00:00",
+  "t":"10:00:61","iv":"1 day","id":"6fa459ea-ee8a-3ca4-894e-db77e160355","de":12345,"e":"draft","l":[],"o":{},"m":{},
+  "bits":"1"}');
+----
+["body","i"]	less_than_equal	Input should be less than or equal to 2147483647
+["body","d"]	date_from_datetime_parsing	Input should be a valid date or datetime, input is too short
+["body","ts"]	datetime_from_date_parsing	Input should be a valid datetime or date, unexpected extra characters at the end of the input
+["body","t"]	time_parsing	Input should be in a valid time format, second value is outside expected range of 0-59
+["body","id"]	uuid_parsing	Input should be a valid UUID, invalid group length in group 4: expected 12, found 11
+["body","de"]	decimal_whole_digits	Decimal input should have no more than 3 digits before the decimal point
+
+# A cast in the handler finds the same mistake when it runs. Its SQL is not shown.
+statement ok
+CREATE ROUTE cast_late GET '/cast-late' PARAM x VARCHAR AS SELECT trim($x)::DECIMAL(4, 2) + 1 AS y;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/cast-late?x=abc');
+----
+422	{"detail":[{"loc":["query","x"],"msg":"Input should be a valid decimal","type":"decimal_parsing"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/cast-late?x=100000', hide_errors := true);
+----
+422	{"detail":[{"loc":["query","x"],"msg":"Decimal input should have no more than 4 digits in total","type":"decimal_max_digits"}]}
+
+# Nothing at all, and a body that the handler reads as JSON by itself.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/cast-late?x=');
+----
+422	{"detail":[{"loc":["query","x"],"msg":"Input should be a valid decimal","type":"decimal_parsing"}]}
+
+statement ok
+CREATE ROUTE raw_json POST '/raw-json' AS SELECT json_extract_string($body::VARCHAR, '$.n')::INTEGER AS n;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/raw-json', '{"n":1');
+----
+422	{"detail":[{"loc":["body"],"msg":"Input should be valid JSON","type":"json_invalid"}]}
+
+query III
+SELECT status, decode(body)->>'$.detail[0].loc', decode(body)->>'$.detail[0].type' FROM quackapi_request('POST', '/raw-json', '{"n":"abc"}');
+----
+422	["body"]	value_error
+
+statement ok
+CREATE ROUTE year_of GET '/year-of' PARAM x VARCHAR AS SELECT strptime($x, '%Y') AS y;
+
+query III
+SELECT status, contains(decode(body), 'LINE'), contains(decode(body), 'specifier') FROM quackapi_request('GET', '/year-of?x=abc');
+----
+422	false	true
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/year-of?x=abc', hide_errors := true);
+----
+422	{"detail":[{"loc":["query","x"],"msg":"Input should be a valid value for this field","type":"value_error"}]}
+
+# A failure that has nothing to do with what the client sent is not the client's.
+statement ok
+CREATE ROUTE own_mistake GET '/own-mistake' PARAM n INTEGER DEFAULT 1 AS SELECT ('abc' || range)::INTEGER AS y FROM range(2) LIMIT $n;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/own-mistake?n=1', hide_errors := true);
+----
+500	{"detail":"Internal Server Error"}
+
+# A rule of the table is one type, whoever writes the row.
+statement ok
+CREATE TABLE stocked (id INTEGER PRIMARY KEY, n INTEGER CHECK (n > 0));
+
+statement ok
+CREATE API FOR TABLE stocked WRITABLE;
+
+statement ok
+CREATE ROUTE stock_it POST '/stock-it' PARAM n INTEGER AS INSERT INTO stocked VALUES (1, $n) RETURNING n;
+
+query III
+SELECT status, decode(body)->>'$.detail[0].type', decode(body)->>'$.detail[0].loc' FROM quackapi_request('POST', '/stock-it', '{"n":0}');
+----
+422	value_error	["body"]
+
+query III
+SELECT status, decode(body)->>'$.detail[0].type', decode(body)->>'$.detail[0].loc' FROM quackapi_request('POST', '/stocked', '{"id":1,"n":0}');
+----
+422	value_error	["body"]

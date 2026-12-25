@@ -125,16 +125,16 @@ string ParseVisibilityTimeout(const string &value, int32_t &seconds) {
 
 string ApplyQueueOption(QuackapiQueue &queue, const string &key, const string &value) {
 	if (key == "max_attempts") {
-		queue.max_attempts = atoi(value.c_str());
-		return queue.max_attempts < 1 || queue.max_attempts > 1000 ? "max_attempts must be between 1 and 1000"
-		                                                           : string();
+		const bool valid = QuackapiParseWholeNumber(value, queue.max_attempts);
+		return !valid || queue.max_attempts < 1 || queue.max_attempts > 1000 ? "max_attempts must be between 1 and 1000"
+		                                                                     : string();
 	}
 	if (key == "visibility_timeout" || key == "visibility_timeout_sec") {
 		return ParseVisibilityTimeout(value, queue.visibility_timeout_sec);
 	}
 	if (key == "backoff_base_seconds" || key == "backoff_base") {
-		queue.backoff_base_sec = atoi(value.c_str());
-		return queue.backoff_base_sec < 0 || queue.backoff_base_sec > 3600
+		const bool valid = QuackapiParseWholeNumber(value, queue.backoff_base_sec);
+		return !valid || queue.backoff_base_sec < 0 || queue.backoff_base_sec > 3600
 		           ? "backoff_base_seconds must be between 0 and 3600"
 		           : string();
 	}
@@ -162,17 +162,20 @@ ParserExtensionParseResult QueueDdlParse(ParserExtensionInfo *, const string &qu
 	QueueStatement statement;
 	auto &queue = statement.queue;
 	if (QuackapiConsumePrefix(rest, "DROP QUEUE")) {
-		if (!QuackapiIsSingleName(rest)) {
-			return ParserExtensionParseResult("DROP QUEUE expects a single queue name");
+		auto error = QuackapiConsumeLastName(rest, "DROP QUEUE", queue.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		statement.drop = true;
-		queue.name = rest;
 		return QuackapiStatement<QueueStatement>::Parsed(std::move(statement));
 	}
 	if (!QuackapiConsumeCreate(rest, "QUEUE", statement.or_replace)) {
 		return ParserExtensionParseResult();
 	}
-	queue.name = QuackapiConsumeToken(rest);
+	auto name_error = QuackapiConsumeName(rest, "CREATE QUEUE", queue.name);
+	if (!name_error.empty()) {
+		return ParserExtensionParseResult(name_error);
+	}
 	if (!QuackapiIsDashedName(queue.name)) {
 		return ParserExtensionParseResult("Queue name must be an identifier ([A-Za-z0-9_-]+)");
 	}
@@ -211,6 +214,7 @@ string QueueStatement::Apply(ClientContext &context) {
 // Lookup helper
 //===--------------------------------------------------------------------===//
 
+//! Its name is the one it was created with, which is how its jobs are stored.
 QuackapiQueue RequireQueue(DatabaseInstance &db, const string &name) {
 	QuackapiQueue q;
 	if (!QuackapiState::Get(db).GetQueue(name, q)) {
@@ -219,11 +223,8 @@ QuackapiQueue RequireQueue(DatabaseInstance &db, const string &name) {
 	return q;
 }
 
-//! Its options under the name the caller wrote, which is how the caller's jobs are stored.
 QuackapiQueue RequireQueue(DatabaseInstance &db, const Value &name) {
-	auto queue = RequireQueue(db, StringValue::Get(name));
-	queue.name = StringValue::Get(name);
-	return queue;
+	return RequireQueue(db, StringValue::Get(name));
 }
 
 //===--------------------------------------------------------------------===//
@@ -259,7 +260,7 @@ int64_t EnqueueJob(DatabaseInstance &db, const string &queue_name, const string 
 		throw InvalidInputException("quackapi_enqueue: max_attempts must be >= 1");
 	}
 	Connection con(db);
-	return InsertJob(con, queue_name, payload_json, max_att, priority);
+	return InsertJob(con, q.name, payload_json, max_att, priority);
 }
 
 //===--------------------------------------------------------------------===//
@@ -364,8 +365,8 @@ vector<vector<Value>> DequeueJobs(ClientContext &context, const vector<Value> &a
 	std::lock_guard<std::mutex> claim_lock(QuackapiState::Get(*context.db).DequeueClaimMutex());
 
 	Connection con(*context.db);
-	RecoverExpiredJobs(con, queue_name);
-	auto res = ClaimPendingJobs(con, queue_name, q.visibility_timeout_sec, n);
+	RecoverExpiredJobs(con, q.name);
+	auto res = ClaimPendingJobs(con, q.name, q.visibility_timeout_sec, n);
 	vector<vector<Value>> jobs;
 	for (idx_t row = 0; row < res->RowCount(); row++) {
 		vector<Value> job;

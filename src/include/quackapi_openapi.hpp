@@ -41,9 +41,10 @@ struct QuackapiApiInfo {
 //! require_auth → security; CREATE AUTH kinds → components.securitySchemes.
 //! Built-in — not registered in quackapi_routes().
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info = {});
-//! The same document for the given routes only.
-string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes,
-                            const QuackapiApiInfo &info = {});
+//! The same document for the given routes only. `inline_types` writes user-defined types where they are used, with
+//! their name as the title, in place of a reference to components.schemas.
+string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes, const QuackapiApiInfo &info,
+                            bool inline_types);
 
 //! Descriptions of all routes. Making one plans every handler, and anyone may ask for one, so it is kept until a
 //! route, an auth scheme or a catalog changes. What no catalog records, such as the columns of a file, is noticed

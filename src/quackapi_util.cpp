@@ -1,5 +1,6 @@
 #include "quackapi_util.hpp"
 
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/numeric_utils.hpp"
@@ -7,6 +8,9 @@
 #include "duckdb/common/serializer/write_stream.hpp"
 #include "duckdb/parser/parser.hpp"
 
+#include "quackapi_answer.hpp"
+
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -410,6 +414,95 @@ bool QuackapiPathCapture(const string &segment, string &name, bool &rest) {
 		rest = true;
 	}
 	return true;
+}
+
+bool QuackapiIsParameterName(const string &name) {
+	for (auto c : name) {
+		if (!StringUtil::CharacterIsAlphaNumeric(c) && c != '_') {
+			return false;
+		}
+	}
+	return !name.empty() && !StringUtil::CharacterIsDigit(name[0]);
+}
+
+//! What to write instead of a capture with a type, as other frameworks have it.
+static string TypedCaptureMessage(const string &name) {
+	static const case_insensitive_map_t<string> TYPES = {
+	    {"int", "INTEGER"}, {"float", "DOUBLE"}, {"str", "VARCHAR"}, {"uuid", "UUID"}};
+	const auto colon = name.find(':');
+	const auto type = TYPES.find(name.substr(colon + 1));
+	const auto bare = name.substr(0, colon);
+	return "{" + name + "} is not supported: write {" + bare + "} and PARAM " + bare + " " +
+	       (type == TYPES.end() ? "with a DuckDB type" : type->second);
+}
+
+bool QuackapiCheckPath(const string &pattern) {
+	if (pattern.find_first_of("?#") != string::npos) {
+		throw InvalidInputException("A path ends before '?' and '#'; the handler reads a query parameter as $name: %s",
+		                            pattern);
+	}
+	case_insensitive_set_t names;
+	bool rest = false;
+	for (auto &segment : StringUtil::Split(pattern, '/')) {
+		if (segment.empty()) {
+			continue;
+		}
+		if (rest) {
+			throw InvalidInputException("{name:path} takes the rest of the path, so it must come last: %s", pattern);
+		}
+		string name;
+		if (!QuackapiPathCapture(segment, name, rest)) {
+			if (segment.find_first_of("{}") != string::npos) {
+				throw InvalidInputException("A path parameter is a whole segment, as in /items/{id} or /items/:id: %s",
+				                            pattern);
+			}
+			continue;
+		}
+		const auto colon = name.find(':');
+		if (colon != string::npos && QuackapiIsParameterName(name.substr(0, colon))) {
+			throw InvalidInputException("%s", TypedCaptureMessage(name));
+		}
+		if (!QuackapiIsParameterName(name)) {
+			throw InvalidInputException("A path parameter is a whole segment with a name of letters, digits and _, as "
+			                            "in /items/{id} or /items/:id: %s",
+			                            pattern);
+		}
+		if (!names.insert(name).second) {
+			throw InvalidInputException("The path has two parameters called {%s}: %s", name, pattern);
+		}
+	}
+	return !names.empty();
+}
+
+vector<string> QuackapiNames(const vector<Identifier> &names) {
+	vector<string> result;
+	result.reserve(names.size());
+	for (auto &identifier : names) {
+		auto &name = identifier.GetIdentifierName();
+		auto unique = name;
+		// "a" and "A" are two keys in JSON, so both keep their name. A control column is not part of the answer.
+		for (idx_t i = 1; std::find(result.begin(), result.end(), unique) != result.end(); i++) {
+			if (QuackapiControlColumns::IsControl(name)) {
+				break;
+			}
+			unique = name + "_" + std::to_string(i);
+		}
+		result.push_back(std::move(unique));
+	}
+	return result;
+}
+
+string QuackapiEscapeAddress(const string &address) {
+	string result;
+	for (auto c : address) {
+		const auto byte = static_cast<unsigned char>(c);
+		if (byte <= 0x20 || byte >= 0x7f || strchr("\"<>\\^`{|}", c)) {
+			result += StringUtil::Format("%%%02X", static_cast<int>(byte));
+		} else {
+			result += c;
+		}
+	}
+	return result;
 }
 
 } // namespace duckdb

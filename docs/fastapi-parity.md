@@ -166,7 +166,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `lifespan` | [`CREATE HOOK … ON START` and `ON STOP`](guide/hooks.md) |
 | `TestClient` | `quackapi_request('GET', '/x')`, called from SQL |
 | `/openapi.json`, `/docs`, `/redoc` | the same addresses |
-| 422 errors | the same `{"detail":[{"loc","msg","type"}]}` shape |
+| 422 errors | the same `{"detail":[{"loc","msg","type"}]}` shape, with [the same types and messages](PYDANTIC_PARITY.md#error-types) |
 
 What has no equivalent, such as HTTPS, is under
 [not built](FEATURE_STATUS.md#not-built).

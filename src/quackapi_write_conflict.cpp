@@ -291,8 +291,19 @@ static unique_ptr<QueryResult> ExecuteAgainOnConflict(const std::function<unique
 	}
 	// A key that is still a duplicate in later snapshots violates a constraint the upsert does not cover.
 	idx_t duplicate_key_runs = handles_duplicate_keys ? QUACKAPI_DUPLICATE_KEY_RUNS : 0;
+	string duplicate;
 	auto lost_a_race = [&]() {
-		return failed(QuackapiIsWriteConflict) || (failed(IsDuplicateKey) && duplicate_key_runs-- > 0);
+		if (failed(QuackapiIsWriteConflict)) {
+			return true;
+		}
+		if (!failed(IsDuplicateKey)) {
+			return false;
+		}
+		// A handler can look for a free key, such as max(id) + 1, and lose it to another request. With the newer
+		// snapshot it finds another one. The same key twice in a row is a real duplicate.
+		const auto previous = std::move(duplicate);
+		duplicate = result->GetError();
+		return duplicate != previous || (duplicate_key_runs > 0 && duplicate_key_runs-- > 0);
 	};
 	const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(QUACKAPI_WRITE_CONFLICT_RETRY_MS);
 	std::minstd_rand random(std::random_device {}());

@@ -414,7 +414,7 @@ query III
 SELECT kind, name, detail FROM quackapi_check() WHERE status = 'broken' AND name IN ('copy_note', 'notes', '404') ORDER BY ALL;
 ----
 route	copy_note	Binder Error: table "notes" has 3 columns but 2 values were supplied
-route	notes	answers other columns than its RETURNS declares
+route	notes	answers other columns or types than its RETURNS declares
 
 query II
 SELECT kind, status FROM quackapi_check() WHERE name = 'password';

@@ -83,9 +83,7 @@ The class `Explained` in the test checks both answers of each one.
 1. **Other checks come before the token.** `/articles/feed?limit=0` without a token is a 401 in FastAPI and a 422 here,
    because `PARAM` and `BODY TYPE` are checked before the handler, and the handler reads the token. `REQUIRE` comes
    before both, so a port with `Bearer` tokens does not have this difference.
-2. **Some messages have other words.** `?limit=x` says "Input should be a valid integer" without
-   ", unable to parse string as an integer", and `{"user": null}` does not mention a dictionary. Status and field are
-   the same.
+2. **One message has other words.** For `{"user": null}` it does not mention a dictionary. Status and field are the same.
 3. **Whole numbers are strict.** FastAPI takes `limit=1.0`, `limit=1_0` and a space in front. Here they are a 422.
 4. **A number beyond 64 bits** is a 422 here, and a 500 in the original.
 5. **`HEAD` works** on every `GET` route. FastAPI answers 405.

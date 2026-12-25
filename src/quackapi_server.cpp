@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -81,6 +82,7 @@
 #include "quackapi_state.hpp"
 #include "quackapi_telemetry.hpp"
 #include "quackapi_trace.hpp"
+#include "quackapi_type_issue.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
@@ -92,7 +94,6 @@
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 #include "quackapi_write_conflict.hpp"
-#include "quackapi_body_error.hpp"
 
 using namespace duckdb_yyjson; // NOLINT
 
@@ -748,6 +749,12 @@ bool IsMultipartMediaType(const string &media) {
 	return StringUtil::StartsWith(media, "multipart/form-data");
 }
 
+//! A DELETE may carry its values in a body too. Unless the route declares a body, the API description has them in the
+//! query, where every client can put them.
+bool ReadsBody(const string &method) {
+	return QuackapiMethodHasBody(method) || method == "DELETE";
+}
+
 //! application/x-www-form-urlencoded → key/value map (last wins). Names a client chooses go into trees: it could pick
 //! thousands that share one hash, and every lookup in a hash map would then read them all.
 void ParseFormUrlEncoded(const string &body, case_insensitive_tree_t<string> &out) {
@@ -1196,22 +1203,22 @@ bool TryTransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const Q
 	}
 }
 
-//! The 422 for a body that doesn't fit `type`, naming the part that is wrong. Without such a part (the body does
-//! convert after all, or `type` is unknown) it is `message` about the whole body.
-string TypedBodyErrorJson(const QuackapiJsonConvert &convert, const string &raw_body, const LogicalType &type,
-                          const string &message) {
-	QuackapiValidationIssue error;
-	if (type.id() != LogicalTypeId::INVALID && QuackapiFindBodyError(convert, raw_body, type, error)) {
-		return QuackapiValidationErrorsJson({error});
+//! The 422 for a body that doesn't fit `type`, naming the parts that are wrong. Without such a part it is `message`
+//! about the whole body.
+string TypedBodyErrorJson(const string &raw_body, const LogicalType &type, const string &message) {
+	JsonDocument document(yyjson_read(raw_body.data(), raw_body.size(), QUACKAPI_JSON_READ_FLAGS), yyjson_doc_free);
+	if (!document) {
+		return ValidationErrorJsonBody("JSON decode error", "json_invalid");
 	}
-	return ValidationErrorJsonBody(message, "type_error");
+	auto issues = QuackapiNestedIssues(raw_body, type, "[\"body\"]", true);
+	return issues.empty() ? ValidationErrorJsonBody(message, "value_error") : QuackapiValidationErrorsJson(issues);
 }
 
 //! Run DuckDB's native JSON transform in strict mode. This is deliberately
 //! independent of the optional json_schema extension: a BODY TYPE declaration
 //! is a DuckDB type structure and validates/coerces through the engine itself.
-bool TransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const QuackapiCatalogStamp &stamp,
-                        const string &body_type, const string &raw_body, Value &out, string &err_json) {
+bool ReadTypedBody(Connection &con, QuackapiHandlerCache &cache, const QuackapiCatalogStamp &stamp,
+                   const string &body_type, const string &raw_body, Value &out, string &err_json) {
 	if (TryTransformTypedBody(con, cache, stamp, body_type, raw_body, out)) {
 		return true;
 	}
@@ -1231,6 +1238,12 @@ bool TransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const Quac
 		if (!issues.empty()) {
 			err_json = QuackapiValidationErrorsJson(issues);
 			return false;
+		}
+		// Every value is right, but DuckDB may not read it the way the client wrote it: "on", or a time that ends in Z.
+		auto fitted = raw_body;
+		if (QuackapiFitJson(fitted, type, QuackapiJsonFields::DROP_UNKNOWN) &&
+		    TryTransformTypedBody(con, cache, stamp, body_type, fitted, out)) {
+			return true;
 		}
 	} catch (std::exception &) {
 		// DuckDB's own message below says what is wrong.
@@ -1266,19 +1279,24 @@ bool TransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const Quac
 			}
 		}
 	}
-	LogicalType type;
-	auto typed_null = con.Query("SELECT json_transform('null'::JSON, ?::JSON)", Value(body_type));
-	if (!typed_null->HasError()) {
-		type = typed_null->GetTypes()[0];
-	}
-	auto convert = [&](const string &json, const LogicalType &part_type) {
-		// A type's name in quotes is a structure too.
-		const string structure = "\"" + QuackapiJsonEscape(part_type.ToString()) + "\"";
-		auto part = con.Query("SELECT json_transform_strict(?::JSON, ?::JSON)", Value(json), Value(structure));
-		return part->HasError() ? QuackapiWithoutSql(part->GetErrorObject().RawMessage()) : string();
-	};
-	err_json = TypedBodyErrorJson(convert, raw_body, type, msg);
+	err_json = ValidationErrorJsonBody(QuackapiWithoutSql(msg), "value_error");
 	return false;
+}
+
+//! The body as its BODY TYPE. A value that DuckDB's transform would change without a word is refused, or read again as
+//! what it means.
+bool TransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const QuackapiCatalogStamp &stamp,
+                        const string &body_type, const string &raw_body, Value &out, string &err_json) {
+	if (!ReadTypedBody(con, cache, stamp, body_type, raw_body, out, err_json)) {
+		return false;
+	}
+	vector<QuackapiValidationIssue> issues;
+	auto fitted = raw_body;
+	if (!QuackapiCheckJsonValues(fitted, out.type(), "[\"body\"]", QuackapiJsonFields::DROP_UNKNOWN, issues)) {
+		err_json = QuackapiValidationErrorsJson(issues);
+		return false;
+	}
+	return fitted == raw_body || ReadTypedBody(con, cache, stamp, body_type, fitted, out, err_json);
 }
 
 //! Resolve a BODY TYPE containing VARIANT by transforming through JSON leaves.
@@ -1323,47 +1341,35 @@ bool TransformVariantTypedBody(Connection &con, const string &body_type, const s
 	LogicalType target_type;
 	string type_error;
 	if (!ResolveVariantTypedBodyTypes(con, body_type, intermediate_type, target_type, type_error)) {
-		err_json = ValidationErrorJsonBody(type_error, "type_error");
+		err_json = ValidationErrorJsonBody(type_error, "value_error");
 		return false;
 	}
-	try {
-		auto json_value = Value(raw_body).CastAs(*con.context, LogicalType::JSON());
+	auto body = raw_body;
+	vector<QuackapiValidationIssue> issues;
+	if (!QuackapiCheckJsonValues(body, intermediate_type, "[\"body\"]", QuackapiJsonFields::DROP_UNKNOWN, issues)) {
+		err_json = QuackapiValidationErrorsJson(issues);
+		return false;
+	}
+	auto transform = [&]() {
+		auto json_value = Value(body).CastAs(*con.context, LogicalType::JSON());
 		auto intermediate_value = QuackapiCastJson(*con.context, json_value, intermediate_type, true);
 		out = QuackapiCastJson(*con.context, intermediate_value, target_type, true);
+	};
+	try {
+		try {
+			transform();
+		} catch (std::exception &) {
+			// The cast refuses fields that the type does not have. Without them it says what else is wrong.
+			if (!QuackapiFitJson(body, intermediate_type, QuackapiJsonFields::DROP_UNKNOWN)) {
+				throw;
+			}
+			transform();
+		}
 		return true;
 	} catch (std::exception &ex) {
-		auto convert = [&](const string &json, const LogicalType &part_type) {
-			try {
-				QuackapiCastJson(*con.context, Value(json).CastAs(*con.context, LogicalType::JSON()), part_type, true);
-				return string();
-			} catch (std::exception &part_ex) {
-				return QuackapiWithoutSql(ErrorData(part_ex).RawMessage());
-			}
-		};
-		err_json = TypedBodyErrorJson(convert, raw_body, intermediate_type, ErrorData(ex).RawMessage());
+		err_json = TypedBodyErrorJson(body, intermediate_type, QuackapiWithoutSql(ErrorData(ex).RawMessage()));
 		return false;
 	}
-}
-
-//! FastAPI/Pydantic strict int: only optional leading '-' and digits — no
-//! floats ("1.5"), scientific ("1e2"), hex ("0x10"), or surrounding spaces.
-bool IsStrictIntegerString(const string &s, bool allow_negative) {
-	if (s.empty()) {
-		return false;
-	}
-	idx_t i = 0;
-	if (s[0] == '-') {
-		if (!allow_negative || s.size() == 1) {
-			return false;
-		}
-		i = 1;
-	}
-	for (; i < s.size(); i++) {
-		if (s[i] < '0' || s[i] > '9') {
-			return false;
-		}
-	}
-	return true;
 }
 
 bool IsNumericType(const LogicalType &type) {
@@ -1414,7 +1420,7 @@ bool IsMultipleOf(const Value &value, const Value &factor) {
 	const auto number = value.GetValue<double>();
 	const auto step = factor.GetValue<double>();
 	const auto rest = std::fabs(std::fmod(number, step));
-	const auto tolerance = std::fabs(number) / 1e9;
+	const auto tolerance = std::fabs(number) * 4 * std::numeric_limits<double>::epsilon();
 	return std::isfinite(number) && (rest <= tolerance || std::fabs(rest - step) <= tolerance);
 }
 
@@ -1454,6 +1460,12 @@ bool AtLeast(const Value &left, const Value &right) {
 	return ValueOperations::GreaterThanEquals(left, right);
 }
 
+//! ["query","tag"] -> ["query","tag",1]
+string ElementLoc(string loc_json, idx_t index) {
+	loc_json.insert(loc_json.size() - 1, "," + std::to_string(index));
+	return loc_json;
+}
+
 bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, const Value &bound, string &msg,
                            string &err_type, bool native_variant = false) {
 	// The binder validates UTF-8 before calling this function. Count code points,
@@ -1467,7 +1479,7 @@ bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, con
 	if ((spec.has_min_length || spec.has_max_length) && native_variant && !bound.IsNull() &&
 	    bound.type().id() != LogicalTypeId::VARCHAR) {
 		msg = "Input should be a valid string";
-		err_type = "type_error";
+		err_type = "string_type";
 		return false;
 	}
 	if (spec.has_min_length && character_count < spec.min_length) {
@@ -1501,7 +1513,7 @@ bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, con
 		numeric = bound.DefaultCastAs(LogicalType::TINYINT);
 	} else if (!IsNumericType(bound.type()) && native_variant) {
 		msg = "Input should be a valid number";
-		err_type = "type_error";
+		err_type = "float_type";
 		return false;
 	} else if (!IsNumericType(bound.type())) {
 		try {
@@ -1519,8 +1531,8 @@ bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, con
 			}
 			numeric = literal.ToValue();
 		} catch (...) {
-			msg = "Input should be a valid number";
-			err_type = "type_error";
+			msg = "Input should be a valid number, unable to parse string as a number";
+			err_type = "float_parsing";
 			return false;
 		}
 	}
@@ -1569,19 +1581,36 @@ bool CheckItemCount(const QuackapiParamSpec &spec, idx_t count, string &msg, str
 		return true;
 	}
 	const auto limit = too_short ? spec.min_items : spec.max_items;
-	msg = StringUtil::Format("List should have at %s %llu item%s after validation, not %llu",
-	                         too_short ? "least" : "most", (unsigned long long)limit, limit == 1 ? "" : "s",
-	                         (unsigned long long)count);
-	err_type = too_short ? "too_short" : "too_long";
+	auto issue = QuackapiItemCountIssue(string(), too_short, limit, count);
+	msg = std::move(issue.message);
+	err_type = std::move(issue.type);
 	return false;
+}
+
+//! Every rule of a PARAM but MIN_ITEMS and MAX_ITEMS holds for each element of a list. An issue names the position:
+//! ["body","tags",1].
+void CheckElements(const QuackapiParamSpec &spec, const Value &list, const string &loc_json,
+                   vector<QuackapiValidationIssue> &issues) {
+	if (!spec.has_ge && !spec.has_gt && !spec.has_le && !spec.has_lt && !spec.has_multiple_of && !spec.has_min_length &&
+	    !spec.has_max_length && !spec.regex) {
+		return;
+	}
+	auto &children =
+	    list.type().id() == LogicalTypeId::LIST ? ListValue::GetChildren(list) : ArrayValue::GetChildren(list);
+	for (idx_t i = 0; i < children.size(); i++) {
+		string message, error_type;
+		if (!children[i].IsNull() &&
+		    !CheckParamConstraints(spec, children[i].ToString(), children[i], message, error_type)) {
+			issues.push_back({ElementLoc(loc_json, i), message, error_type});
+		}
+	}
 }
 
 //! False for text that is not UTF-8, and for JSON nested deeper than a JSON body may be: a handler that reads it as a
 //! VARIANT would overflow the stack. Other text may hold as many brackets as it likes.
-bool CheckText(const string &raw, string &message, string &error_type) {
+bool CheckText(const string &raw, QuackapiValidationIssue &issue) {
 	if (!QuackapiIsValidUtf8(raw)) {
-		message = "Input should be valid UTF-8 text";
-		error_type = "type_error";
+		issue = QuackapiUnicodeIssue(issue.loc_json);
 		return false;
 	}
 	const auto start = raw.find_first_not_of(" \t\r\n");
@@ -1590,50 +1619,22 @@ bool CheckText(const string &raw, string &message, string &error_type) {
 	    !JsonDocument(yyjson_read(raw.data(), raw.size(), QUACKAPI_JSON_READ_FLAGS), yyjson_doc_free)) {
 		return true;
 	}
-	message = NestingMessage();
-	error_type = "json_invalid";
+	issue = {issue.loc_json, NestingMessage(), "json_invalid"};
 	return false;
 }
 
-//! Bind a raw string (or default) into a BoundParameterData, applying strict
-//! integer rules. On failure sets 422 body pieces via out params.
+//! Binds one text value of a stream or a WebSocket message. When it is false, `err_json` is the 422.
 bool BindParamValue(const string &raw, const LogicalType &expected, const string &loc_kind, const string &param_name,
-                    BoundParameterData &out, string &err_json, bool known_valid_text = false) {
-	// Strict integers: reject non-digit forms before DuckDB TryCast rounds them.
-	if (QuackapiIsWholeNumber(expected)) {
-		if (!IsStrictIntegerString(raw, !expected.IsUnsigned())) {
-			err_json = ValidationErrorJson(loc_kind, param_name, "Input should be a valid integer", "type_error");
-			return false;
-		}
+                    BoundParameterData &out, string &err_json) {
+	QuackapiValidationIssue issue;
+	Value value;
+	if (CheckText(raw, issue) && QuackapiCastText(raw, expected, value, issue)) {
+		out = BoundParameterData(std::move(value));
+		return true;
 	}
-	string text_error, error_type;
-	if (!known_valid_text && !CheckText(raw, text_error, error_type)) {
-		err_json = ValidationErrorJson(loc_kind, param_name, text_error, error_type);
-		return false;
-	}
-	Value raw_value(raw);
-	if (expected.id() != LogicalTypeId::VARCHAR && expected.id() != LogicalTypeId::UNKNOWN) {
-		Value casted;
-		string cast_error;
-		if (!QuackapiTryCast(raw_value, expected, casted, &cast_error)) {
-			err_json = ValidationErrorJson(loc_kind, param_name, QuackapiTypeMessage(expected), "type_error");
-			return false;
-		}
-		out = BoundParameterData(casted);
-	} else {
-		// No concrete type from the planner — still reject non-strict ints when
-		// the raw string looks like a broken integer (contains '.' or 'e'/'E' or
-		// spaces) only if it is otherwise "almost" an int? Leave as VARCHAR;
-		// execute-time cast will convert. But for mixed $limit::INTEGER where
-		// type is UNKNOWN, we still want strict rejection of "1.5"/"1e2".
-		// Heuristic: if the string is non-empty and not a strict integer AND
-		// contains only number-like chars (digits, ., e, E, +, -), try strict
-		// int fail when it fails IsStrictIntegerString but would TryCast to int.
-		// Safer approach used below in HandleRequest for UNKNOWN types with
-		// PARAM type_name INTEGER, and a pre-check for number-like non-integers.
-		out = BoundParameterData(raw_value);
-	}
-	return true;
+	issue.loc_json = ValidationLocJson(loc_kind, param_name);
+	err_json = QuackapiValidationErrorsJson({issue});
+	return false;
 }
 
 //! Every value a form body gives one field, in order.
@@ -1679,28 +1680,23 @@ vector<string> RepeatedParamValues(const quackapi_httplib::Request &req, const s
 
 //! Casts and checks each value of a list parameter. An issue names the position: ["query", "tag", 1].
 bool BindParamList(const QuackapiParamSpec *spec, const vector<string> &values, const LogicalType &type,
-                   const string &loc_kind, const string &name, Value &out, vector<QuackapiValidationIssue> &issues) {
+                   const string &loc_json, Value &out, vector<QuackapiValidationIssue> &issues) {
 	auto &child = ListType::GetChildType(type);
 	vector<Value> children;
 	const auto issues_before = issues.size();
 	for (idx_t i = 0; i < values.size() && issues.size() < issues_before + QUACKAPI_MAX_BODY_ISSUES; i++) {
 		auto fail = [&](const string &message, const string &error_type) {
-			auto loc = ValidationLocJson(loc_kind, name);
-			loc.insert(loc.size() - 1, "," + std::to_string(i));
-			issues.push_back({loc, message, error_type});
+			issues.push_back({ElementLoc(loc_json, i), message, error_type});
 		};
-		string message, error_type;
-		if (!CheckText(values[i], message, error_type)) {
-			fail(message, error_type);
-			continue;
-		}
-		if (QuackapiIsWholeNumber(child) && !IsStrictIntegerString(values[i], !child.IsUnsigned())) {
-			fail("Input should be a valid integer", "type_error");
-			continue;
-		}
 		Value value;
-		if (!QuackapiTryCast(Value(values[i]), child, value, &message)) {
-			fail(QuackapiTypeMessage(child), "type_error");
+		QuackapiValidationIssue issue {ElementLoc(loc_json, i), "", ""};
+		if (!CheckText(values[i], issue)) {
+			issues.push_back(std::move(issue));
+			continue;
+		}
+		string message, error_type;
+		if (!QuackapiCastText(values[i], child, value, issue)) {
+			fail(issue.message, issue.type);
 		} else if (spec && !CheckParamConstraints(*spec, values[i], value, message, error_type)) {
 			fail(message, error_type);
 		} else {
@@ -1709,29 +1705,9 @@ bool BindParamList(const QuackapiParamSpec *spec, const vector<string> &values, 
 	}
 	string count_message, count_type;
 	if (issues.size() == issues_before && spec && !CheckItemCount(*spec, children.size(), count_message, count_type)) {
-		issues.push_back({ValidationLocJson(loc_kind, name), count_message, count_type});
+		issues.push_back({loc_json, count_message, count_type});
 	}
 	out = Value::LIST(child, std::move(children));
-	return issues.size() == issues_before;
-}
-
-//! The same checks for a list that came as one value, such as a JSON array.
-bool CheckParamList(const QuackapiParamSpec &spec, const Value &list, const string &loc_kind, const string &name,
-                    vector<QuackapiValidationIssue> &issues) {
-	auto &children = ListValue::GetChildren(list);
-	const auto issues_before = issues.size();
-	string message, error_type;
-	for (idx_t i = 0; i < children.size() && issues.size() < issues_before + QUACKAPI_MAX_BODY_ISSUES; i++) {
-		if (!children[i].IsNull() &&
-		    !CheckParamConstraints(spec, children[i].ToString(), children[i], message, error_type)) {
-			auto loc = ValidationLocJson(loc_kind, name);
-			loc.insert(loc.size() - 1, "," + std::to_string(i));
-			issues.push_back({loc, message, error_type});
-		}
-	}
-	if (issues.size() == issues_before && !CheckItemCount(spec, children.size(), message, error_type)) {
-		issues.push_back({ValidationLocJson(loc_kind, name), message, error_type});
-	}
 	return issues.size() == issues_before;
 }
 
@@ -1745,6 +1721,7 @@ Value UploadValue(const LogicalType &type, const quackapi_httplib::FormData &fil
 bool BindUpload(const quackapi_httplib::Request &req, const QuackapiParamSpec &spec, Value &out,
                 QuackapiValidationIssue &issue) {
 	auto &wire_name = spec.external_name.empty() ? spec.name : spec.external_name;
+	issue.loc_json = ValidationLocJson("body", wire_name);
 	const bool many = spec.type.id() == LogicalTypeId::LIST;
 	const auto type = many ? ListType::GetChildType(spec.type) : spec.type;
 	vector<Value> files;
@@ -1753,21 +1730,21 @@ bool BindUpload(const quackapi_httplib::Request &req, const QuackapiParamSpec &s
 			continue;
 		}
 		if (!Value::StringIsValid(entry.second.filename) || !Value::StringIsValid(entry.second.content_type)) {
-			issue = {ValidationLocJson("body", spec.name), "Input should be valid UTF-8 text", "type_error"};
+			issue = QuackapiUnicodeIssue(issue.loc_json);
 			return false;
 		}
 		files.push_back(UploadValue(type, entry.second));
 	}
 	if (files.empty()) {
 		if (req.form.has_field(wire_name)) {
-			issue = {ValidationLocJson("body", spec.name), "Input should be an uploaded file", "value_error"};
+			issue = {issue.loc_json, "Input should be an uploaded file", "value_error"};
 			return false;
 		}
 		if (spec.has_default) {
 			out = Value(spec.type);
 			return true;
 		}
-		issue = {ValidationLocJson("body", spec.name), "Field required", "missing"};
+		issue = {issue.loc_json, "Field required", "missing"};
 		return false;
 	}
 	if (many && req.form.has_field(wire_name)) {
@@ -1780,7 +1757,6 @@ bool BindUpload(const quackapi_httplib::Request &req, const QuackapiParamSpec &s
 		out = std::move(files.back());
 		return true;
 	}
-	issue.loc_json = ValidationLocJson("body", spec.name);
 	if (!CheckItemCount(spec, files.size(), issue.message, issue.type)) {
 		return false;
 	}
@@ -1824,7 +1800,7 @@ bool ValidateRequestSql(Connection &con, const string &sql, string &error) {
 		}
 		return true;
 	} catch (std::exception &ex) {
-		error = ex.what();
+		error = ErrorData(ex).Message();
 		return false;
 	} catch (...) {
 		error = "unknown SQL validation error";
@@ -1931,7 +1907,8 @@ bool ResolveTypedBodySqlType(Connection &con, const string &body_type, string &s
 	}
 	auto result = con.Query("SELECT typeof(json_transform(?::JSON, ?::JSON))", Value(sample), Value(body_type));
 	if (result->HasError()) {
-		error = result->GetError();
+		// Without the line of SQL, which is not the author's.
+		error = QuackapiWithoutSql(result->GetErrorObject().RawMessage());
 		return false;
 	}
 	auto chunk = result->Fetch();
@@ -1987,9 +1964,18 @@ string RewriteTypedBodyParameter(const string &sql, const string &sql_type) {
 	return rewritten;
 }
 
-//! True when the $name in sql[begin, end) is cast to text where it stands, and to nothing else after that:
-//! $q::VARCHAR or CAST($q AS VARCHAR). False when in doubt, which keeps the stricter check of its value.
-bool IsCastToText(const string &sql, idx_t begin, idx_t end) {
+enum class TextUse : uint8_t {
+	//! The planner knows better, or nobody does.
+	OTHER,
+	//! Read as text: $q::VARCHAR, CAST($q AS VARCHAR), $q || '%'.
+	TEXT,
+	//! Cast to text and then to something else, $q::VARCHAR::INTEGER. The planner says VARCHAR and yet it may be
+	//! rounded.
+	TEXT_THEN_CAST
+};
+
+//! How the $name in sql[begin, end) is used where it stands. OTHER when in doubt.
+TextUse FindTextUse(const string &sql, idx_t begin, idx_t end) {
 	auto skip_spaces = [&sql](idx_t at) {
 		while (at < sql.size() && StringUtil::CharacterIsSpace(sql[at])) {
 			at++;
@@ -2003,12 +1989,15 @@ bool IsCastToText(const string &sql, idx_t begin, idx_t end) {
 		return at;
 	};
 	auto at = skip_spaces(end);
+	if (sql.compare(at, 2, "||") == 0) {
+		return TextUse::TEXT;
+	}
 	const bool standard_cast = StringUtil::CIEquals(sql.substr(at, word_end(at) - at), "as");
 	if (standard_cast) {
 		auto before = sql.substr(0, begin);
 		StringUtil::RTrim(before);
 		if (before.empty() || before.back() != '(') {
-			return false;
+			return TextUse::OTHER;
 		}
 		before.pop_back();
 		StringUtil::RTrim(before);
@@ -2017,25 +2006,30 @@ bool IsCastToText(const string &sql, idx_t begin, idx_t end) {
 			word--;
 		}
 		if (!StringUtil::CIEquals(before.substr(word), "cast")) {
-			return false;
+			return TextUse::OTHER;
 		}
 	} else if (sql.compare(at, 2, "::") != 0) {
-		return false;
+		auto before = sql.substr(0, begin);
+		StringUtil::RTrim(before);
+		return StringUtil::EndsWith(before, "||") ? TextUse::TEXT : TextUse::OTHER;
 	}
 	at = skip_spaces(at + 2);
 	const auto type_end = word_end(at);
 	const auto type = StringUtil::Upper(sql.substr(at, type_end - at));
 	if (type != "VARCHAR" && type != "TEXT" && type != "STRING") {
-		return false;
+		return TextUse::OTHER;
 	}
 	at = skip_spaces(type_end);
 	if (standard_cast) {
 		if (at >= sql.size() || sql[at] != ')') {
-			return false;
+			return TextUse::OTHER;
 		}
 		at = skip_spaces(at + 1);
 	}
-	return at >= sql.size() || (sql[at] != '[' && sql[at] != '(' && sql.compare(at, 2, "::") != 0);
+	if (sql.compare(MinValue(at, sql.size()), 2, "::") == 0) {
+		return TextUse::TEXT_THEN_CAST;
+	}
+	return at < sql.size() && (sql[at] == '[' || sql[at] == '(') ? TextUse::OTHER : TextUse::TEXT;
 }
 
 QuackapiHandlerNames DollarNames(const string &sql) {
@@ -2056,7 +2050,11 @@ QuackapiHandlerNames DollarNames(const string &sql) {
 			j++;
 		}
 		auto name = sql.substr(i + 1, j - (i + 1));
-		(IsCastToText(sql, i, j) ? names.text : other_uses).insert(name);
+		const auto use = FindTextUse(sql, i, j);
+		(use == TextUse::TEXT ? names.text : other_uses).insert(name);
+		if (use == TextUse::TEXT_THEN_CAST) {
+			names.text_then_cast.insert(name);
+		}
 		names.all.push_back(std::move(name));
 		i = j - 1;
 	}
@@ -2412,7 +2410,7 @@ double ParseAcceptQ(const string &token) {
 //! When route FORMAT is default/json, honor Accept for ndjson/csv/parquet/arrow/json.
 //! Explicit route FORMAT (ndjson|csv|parquet|arrow) always wins.
 static BodyFormat NegotiateBodyFormat(const QuackapiRoute &route, const quackapi_httplib::Request &req) {
-	auto route_fmt = StringUtil::Lower(route.response_format.empty() ? "json" : route.response_format);
+	auto route_fmt = StringUtil::Lower(route.response_format);
 	if (route_fmt == "ndjson" || route_fmt == "csv" || route_fmt == "parquet" || route_fmt == "arrow" ||
 	    route_fmt == "arrows" || route_fmt == "binary" || route_fmt == "sse") {
 		return ParseBodyFormatToken(route_fmt);
@@ -2426,6 +2424,7 @@ static BodyFormat NegotiateBodyFormat(const QuackapiRoute &route, const quackapi
 	BodyFormat best = BodyFormat::JSON;
 	double best_q = -1.0;
 	bool saw_recognized = false;
+	bool best_is_wildcard = false;
 	auto tokens = StringUtil::Split(it->second, ',');
 	for (auto &tok : tokens) {
 		auto t = QuackapiTrim(tok);
@@ -2442,22 +2441,21 @@ static BodyFormat NegotiateBodyFormat(const QuackapiRoute &route, const quackapi
 		if (!MediaTypeToBodyFormat(media, f)) {
 			continue;
 		}
-		// Prefer more specific non-wildcard when q ties: ndjson/csv/parquet/arrow over */* json.
-		bool better = !saw_recognized || q > best_q;
-		if (!better && q == best_q) {
-			// Prefer non-json when client listed it at same q after json — first highest wins
-			// unless current best is from */* and this is concrete.
-			if (best == BodyFormat::JSON && f != BodyFormat::JSON) {
-				better = true;
-			}
-		}
-		if (better) {
+		// The first of the highest q wins, but one that names a format wins over */*.
+		const bool wildcard = media == "*/*";
+		if (!saw_recognized || q > best_q || (q == best_q && best_is_wildcard && !wildcard)) {
 			best = f;
 			best_q = q;
+			best_is_wildcard = wildcard;
 			saw_recognized = true;
 		}
 	}
 	return saw_recognized ? best : BodyFormat::JSON;
+}
+
+//! Whether the client's Accept has a say in the format. A cache in between must then keep one answer per Accept.
+static bool AcceptPicksFormat(const QuackapiRoute &route) {
+	return route.response_format.empty() || StringUtil::CIEquals(route.response_format, "json");
 }
 
 BodyFormat ResolveBodyFormat(const QuackapiRoute &route, const quackapi_httplib::Request &req) {
@@ -2577,7 +2575,8 @@ struct ParquetRequestStopped {};
 ParquetResponseData SerializeResultParquet(Connection &con, QueryResult &result, const vector<string> &names,
                                            const vector<LogicalType> &types, QuackapiControlColumns &control,
                                            QuackapiPageCut &page, idx_t max_response_bytes,
-                                           const std::function<bool()> &stop) {
+                                           const std::function<bool()> &stop,
+                                           const std::function<void(DataChunk &)> &check) {
 	auto &data_cols = control.DataColumns();
 	if (data_cols.empty()) {
 		throw InvalidInputException("parquet serialize: no data columns");
@@ -2606,6 +2605,7 @@ ParquetResponseData SerializeResultParquet(Connection &con, QueryResult &result,
 			if (chunk->size() == 0) {
 				continue;
 			}
+			check(*chunk);
 			output.row_count += chunk->size();
 			for (idx_t row = 0; control.Any() && row < chunk->size(); row++) {
 				control.Read(*chunk, row);
@@ -2941,9 +2941,9 @@ QuackapiExecResponse QuackapiExecResult(QueryResult &result, idx_t max_response_
 	} catch (const QuackapiTypedRowsTooLarge &) {
 		return ExecJsonResponse(507, "{\"detail\":\"Native typed rows exceed configured byte limit\"}");
 	} catch (std::exception &ex) {
-		fprintf(stderr, "quackapi: internal error: %s\n", ex.what());
-		out =
-		    ExecJsonResponse(500, "{\"detail\":\"" + QuackapiJsonEscape(QuackapiWithoutConnection(ex.what())) + "\"}");
+		fprintf(stderr, "quackapi: internal error: %s\n", ErrorData(ex).Message().c_str());
+		out = ExecJsonResponse(500, "{\"detail\":\"" +
+		                                QuackapiJsonEscape(QuackapiWithoutConnection(ErrorData(ex).Message())) + "\"}");
 	}
 	if (out.body.size() > max_response_bytes) {
 		return ExecJsonResponse(507, "{\"detail\":\"Response exceeds configured byte limit\"}");
@@ -2967,9 +2967,9 @@ static QuackapiExecResponse ExecSqlResponse(Connection &con, const string &sql, 
 		}
 		return QuackapiExecResult(*result, max_response_bytes, collect_typed_rows);
 	} catch (std::exception &ex) {
-		fprintf(stderr, "quackapi: internal error: %s\n", ex.what());
-		return ExecJsonResponse(500,
-		                        "{\"detail\":\"" + QuackapiJsonEscape(QuackapiWithoutConnection(ex.what())) + "\"}");
+		fprintf(stderr, "quackapi: internal error: %s\n", ErrorData(ex).Message().c_str());
+		return ExecJsonResponse(
+		    500, "{\"detail\":\"" + QuackapiJsonEscape(QuackapiWithoutConnection(ErrorData(ex).Message())) + "\"}");
 	}
 }
 
@@ -3964,7 +3964,7 @@ void QuackapiHttpServer::MaybeCompressResponse(const quackapi_httplib::Request &
 	// This response was eligible for negotiation, even when the client selects
 	// identity. Keep caches from sharing the identity representation with an
 	// encoded representation.
-	res.set_header("Vary", "Accept-Encoding");
+	QuackapiAddVary(res, "Accept-Encoding");
 	auto encoding = NegotiateContentEncoding(req, compression);
 	if (encoding == NegotiatedEncoding::IDENTITY) {
 		return;
@@ -4249,7 +4249,7 @@ void QuackapiHttpServer::CloseStream(DatabaseInstance &db, QuackapiStreamAccess 
 		ExecuteQuackapiMiddleware(con, db, QuackapiMiddlewarePhase::AFTER, context->group_name, *context,
 		                          access.authenticated, access.auth.claims);
 	} catch (std::exception &ex) {
-		fprintf(stderr, "quackapi stream: AFTER middleware failed: %s\n", ex.what());
+		fprintf(stderr, "quackapi stream: AFTER middleware failed: %s\n", ErrorData(ex).Message().c_str());
 	}
 }
 
@@ -4766,6 +4766,8 @@ struct QuackapiRequestRun {
 	//! With in_transaction, for the caller to decide on another run: the handler, and the error it ended in.
 	vector<QuackapiRanStatement> ran;
 	ErrorData handler_error;
+	//! What the handler changed is committed, so the answer may no longer turn into an error.
+	bool committed = false;
 };
 
 //! How long the SQL of this request may take: the route's TIMEOUT, or else the server's query_timeout_ms.
@@ -4774,6 +4776,41 @@ static int64_t QueryTimeoutMs(const QuackapiRequestRun &run, const QuackapiServe
 	           ? static_cast<int64_t>(run.match.route->timeout_sec) * 1000
 	           : options.query_timeout_ms;
 }
+
+static bool TimeIsUp(const QuackapiRequestRun &run, const QuackapiServeOptions &options) {
+	return std::chrono::steady_clock::now() - run.t0 >= std::chrono::milliseconds(QueryTimeoutMs(run, options));
+}
+
+//! Whether the client will get the answer the handler made, and not an error in its place. Asked before a commit.
+static bool AnswerWillBeSent(const QuackapiRequestRun &run, const QuackapiServeOptions &options) {
+	return run.handler_answered && run.res.body.size() <= static_cast<size_t>(options.max_response_bytes) &&
+	       !TimeIsUp(run, options);
+}
+
+//! A transaction around the handler and the making of its answer. Rolled back unless it was committed.
+struct QuackapiHandlerTransaction {
+	QuackapiHandlerTransaction(QuackapiRequestRun &run, Connection &con)
+	    : run(run), con(con), finish_step(run.finish_step) {
+		con.BeginTransaction();
+		run.in_transaction = true;
+		// The response is finished after the transaction has ended.
+		run.finish_step = [](void *) {
+		};
+	}
+	~QuackapiHandlerTransaction() {
+		run.finish_step = finish_step;
+		run.in_transaction = false;
+		if (con.HasActiveTransaction()) {
+			con.Query("ROLLBACK");
+		}
+	}
+	QuackapiHandlerTransaction(const QuackapiHandlerTransaction &) = delete;
+	QuackapiHandlerTransaction &operator=(const QuackapiHandlerTransaction &) = delete;
+
+	QuackapiRequestRun &run;
+	Connection &con;
+	void (*const finish_step)(void *);
+};
 
 //! Keeps the request and its answer when quackapi_record() asked for them.
 static void RecordExchange(const QuackapiRequestRun &run) {
@@ -4820,7 +4857,7 @@ struct QuackapiRouteRun {
 	string *handler_sql = nullptr;
 	string *exec_param = nullptr;
 	const bool *exec_route = nullptr;
-	//! Set for a generated update that cannot return its row. See QuackapiRunTableUpdate.
+	//! Set for a generated update that cannot return its row. See QuackapiRunTableWrite.
 	string *table_read_back = nullptr;
 	Connection *con = nullptr;
 	QuackapiQueryDeadline *deadline = nullptr;
@@ -4848,6 +4885,8 @@ struct QuackapiRouteRun {
 	//! Exactly one of the two answers the request.
 	unique_ptr<QueryResult> *result = nullptr;
 	unique_ptr<QuackapiDirectResult> *direct = nullptr;
+	//! AnswerThenCommit has written the response.
+	bool answered = false;
 };
 
 //! Lets CREATE ERROR HANDLER replace the body and status of a failure. Its other headers stay. False: nothing changed.
@@ -4986,8 +5025,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		if (live_request.Cancelled() && (res.status < 200 || res.status >= 400)) {
 			SetJson(res, 503, "{\"detail\":\"Request cancelled\"}");
 		}
-		if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() >=
-		    (current_run ? QueryTimeoutMs(*current_run, options) : options.query_timeout_ms)) {
+		if (current_run
+		        ? !current_run->committed && TimeIsUp(*current_run, options)
+		        : std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(options.query_timeout_ms)) {
 			res.headers.erase("Content-Encoding");
 			SetJson(res, 504, "{\"detail\":\"Query execution deadline exceeded\"}");
 		} else if (res.body.size() > static_cast<size_t>(options.max_response_bytes)) {
@@ -5483,7 +5523,7 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 				auto doc = QuackapiOpenApiDocument(*db, options.api_info);
 				SetJson(res, 200, doc);
 			} catch (std::exception &ex) {
-				SetInternalError(options, res, ex.what());
+				SetInternalError(options, res, ErrorData(ex).Message());
 			} catch (...) {
 				SetInternalError(options, res, "openapi generation failed");
 			}
@@ -5726,7 +5766,9 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 
 	if (!match.matched && !stream_match.matched && websocket_path) {
 		res.set_header("Upgrade", "websocket");
-		SetJson(res, 426, "{\"detail\":\"Upgrade Required: this path is a WebSocket stream\"}");
+		// For a client that did ask, but for another version (RFC 6455, 4.4).
+		res.set_header("Sec-WebSocket-Version", "13");
+		SetJson(res, 426, "{\"detail\":\"Upgrade Required: this path is a WebSocket stream, and takes version 13\"}");
 		finish();
 		return true;
 	}
@@ -6079,7 +6121,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 					    }
 					    return true;
 				    } catch (std::exception &ex) {
-					    fprintf(stderr, "quackapi stream provider exception: %s\n", ex.what());
+					    fprintf(stderr, "quackapi stream provider exception: %s\n", ErrorData(ex).Message().c_str());
 					    state->closed = true;
 					    return false;
 				    } catch (...) {
@@ -6587,25 +6629,6 @@ bool QuackapiHttpServer::ServeIdempotentRoute(QuackapiRequestRun &run, QuackapiR
 		                            ". Check whether the change was made before using a new key");
 	}
 
-	struct OwnTransaction {
-		OwnTransaction(QuackapiRequestRun &run, Connection &con) : run(run), con(con), finish_step(run.finish_step) {
-			con.BeginTransaction();
-			run.in_transaction = true;
-			// The response is finished after the transaction has ended.
-			run.finish_step = [](void *) {
-			};
-		}
-		~OwnTransaction() {
-			run.finish_step = finish_step;
-			run.in_transaction = false;
-			if (con.HasActiveTransaction()) {
-				con.Query("ROLLBACK");
-			}
-		}
-		QuackapiRequestRun &run;
-		Connection &con;
-		void (*const finish_step)(void *);
-	};
 	const auto headers = res.headers;
 	const auto status = res.status;
 	auto clear_answer = [&]() {
@@ -6620,16 +6643,17 @@ bool QuackapiHttpServer::ServeIdempotentRoute(QuackapiRequestRun &run, QuackapiR
 		clear_answer();
 		run.ran.clear();
 		run.handler_error = ErrorData();
-		OwnTransaction transaction(run, con);
+		QuackapiHandlerTransaction transaction(run, con);
 		CollectRouteParameters(run, route);
 		if (run.handler_error.HasError()) {
 			return make_uniq<QueryResult>(run.handler_error);
 		}
-		if (!run.handler_answered || res.body.size() > static_cast<size_t>(options.max_response_bytes)) {
+		if (!AnswerWillBeSent(run, options)) {
 			return nullptr;
 		}
 		try {
 			keyed.Commit(con, *run.db, KeepAnswer(res), definition.idempotency_keep_sec);
+			run.committed = true;
 			run.state->JobSignal()->Notify();
 		} catch (std::exception &ex) {
 			ErrorData failed(ex);
@@ -7023,9 +7047,9 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 			}
 		}
 
-		// ---- REQUEST BODY BINDING (POST/PUT/PATCH) ----
+		// ---- REQUEST BODY BINDING (POST/PUT/PATCH/DELETE) ----
 		// Bind body values before preparing the DuckDB handler.
-		bool body_method = QuackapiMethodHasBody(req.method);
+		bool body_method = ReadsBody(req.method);
 		const bool body_type_has_variant =
 		    !match.route->body_type.empty() && QuackapiDuckdbTransformHasVariant(match.route->body_type);
 		// What this request may reuse from earlier ones: only what was described under this catalog.
@@ -7046,15 +7070,10 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 			// The names depend on the handler's text alone, so it is read once, not for every request.
 			route.names = qa_state.HandlerCache().ParameterNames(
 			    script ? QuackapiScript::Body(handler_sql) : handler_sql, DollarNames);
-			for (auto &pname : route.names->all) {
-				if (StringUtil::Lower(pname) == "body") {
-					has_body_named = true;
-					needs_body_fields = true;
-					continue;
-				}
+			auto look_for = [&](const string &pname, const QuackapiParamSpec *ps) {
 				string ck;
 				if (IsClaimsParam(pname, ck)) {
-					continue;
+					return;
 				}
 				auto known = provided.find(pname);
 				if (known != provided.end()) {
@@ -7063,14 +7082,13 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 						needs_body_fields = true;
 						needs_json_field_extraction = true;
 					}
-					continue;
+					return;
 				}
 				if (IsPathParam(match.route->pattern, pname)) {
-					continue;
+					return;
 				}
-				const QuackapiParamSpec *ps = FindParamSpec(match.route->params, pname);
 				if (ps && (ps->source == QuackapiParamSource::HEADER || ps->source == QuackapiParamSource::COOKIE)) {
-					continue;
+					return;
 				}
 				if (ps && ps->has_default) {
 					// Defaults make the member optional when absent, but a supplied JSON
@@ -7078,13 +7096,40 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 					// This flag is consumed only inside the JSON-body branch below, so it
 					// must not depend on request media detection at scan time.
 					needs_json_field_extraction = true;
-					continue;
+					return;
 				}
 				needs_body_fields = true;
 				needs_json_field_extraction = true;
+			};
+			for (auto &pname : route.names->all) {
+				auto spec = FindParamSpec(match.route->params, pname);
+				if (!spec && StringUtil::CIEquals(pname, "body")) {
+					has_body_named = true;
+					needs_body_fields = true;
+					continue;
+				}
+				look_for(pname, spec);
+			}
+			if (!match.route->table_api) {
+				// Also those that the handler does not use: they are checked all the same.
+				for (auto &spec : match.route->params) {
+					look_for(spec.name, &spec);
+				}
 			}
 		}
 
+		// $body is the body as it was sent, also when that has a field called body. A path or query value wins.
+		auto provide_whole_body = [&]() {
+			if (!has_body_named || req.body.empty()) {
+				return false;
+			}
+			auto existing = provided.find("body");
+			if (existing != provided.end() && existing->second.first != "body") {
+				return false;
+			}
+			provided["body"] = {"body", req.body};
+			return true;
+		};
 		if (match.route->body_blob) {
 			if (media != "application/octet-stream") {
 				SetJson(
@@ -7149,10 +7194,9 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 							}
 						}
 					}
-					// $body binds the raw JSON payload.
-					if (has_body_named && provided.find("body") == provided.end()) {
-						provided["body"] = {"body", req.body};
+					if (provide_whole_body()) {
 						json_body_values["body"] = req.body;
+						explicit_json_nulls.erase("body");
 					}
 				}
 			} else if (form_ct || multipart_ct) {
@@ -7171,17 +7215,20 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 							provided[kv.first] = {"body", kv.second};
 						}
 					}
-					if (has_body_named && provided.find("body") == provided.end()) {
-						provided["body"] = {"body", req.body};
-					}
+					provide_whole_body();
 				} else {
+					// Path and query values win. Of two parts with one name it is the last, as for any other form.
+					auto takes_part = [&](const string &name) {
+						auto existing = provided.find(name);
+						return existing == provided.end() || existing->second.first == "body";
+					};
 					for (auto &kv : req.form.fields) {
-						if (provided.find(kv.first) == provided.end()) {
+						if (takes_part(kv.first)) {
 							provided[kv.first] = {"body", kv.second.content};
 						}
 					}
 					for (auto &kv : req.form.files) {
-						if (provided.find(kv.first) == provided.end()) {
+						if (takes_part(kv.first)) {
 							if (StringUtil::CIEquals(kv.first, "sql")) {
 								provided[kv.first] = {"body", kv.second.content};
 							} else {
@@ -7190,16 +7237,18 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 								uploaded[kv.first] = &kv.second.content;
 							}
 						}
+					}
+					// After all contents, so that a file's name wins over another file in a field called
+					// <field>_filename.
+					for (auto &kv : req.form.files) {
 						string fname_key = kv.first + "_filename";
 						provided[fname_key] = {"body", kv.second.filename};
 						uploaded.erase(fname_key);
-						if (provided.find("filename") == provided.end()) {
+						if (takes_part("filename") && !req.form.has_field("filename")) {
 							provided["filename"] = {"body", kv.second.filename};
 						}
 					}
-					if (has_body_named && provided.find("body") == provided.end()) {
-						provided["body"] = {"body", req.body};
-					}
+					provide_whole_body();
 				}
 			} else if (media.empty() && !req.body.empty() && needs_body_fields) {
 				// A page of another site can send such a request without asking first (CORS), so its body is not read.
@@ -7332,7 +7381,7 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 					SetWriteConflict(res, prepared->GetError());
 				} else if (ArrowBodyDoesNotFit(con, *match.route, handler_sql)) {
 					SetJson(res, 422,
-					        ValidationErrorJsonBody(ValueErrorText(options, prepared->GetError()), "type_error"));
+					        ValidationErrorJsonBody(ValueErrorText(options, prepared->GetError()), "value_error"));
 				} else {
 					SetInternalError(options, res, prepared->GetError());
 				}
@@ -7359,14 +7408,131 @@ bool QuackapiHttpServer::PrepareRouteHandler(QuackapiRequestRun &run, QuackapiRo
 	}
 }
 
-//! Checks each provided value against its parameter and binds it; answers 422 with every issue found.
+//! The type that DuckDB could not turn a text into, from its message. INVALID when that does not say.
+static LogicalType RefusedType(const string &message) {
+	static const vector<pair<string, LogicalType>> NAMES = {
+	    {"INT8", LogicalType::TINYINT},     {"INT16", LogicalType::SMALLINT},  {"INT32", LogicalType::INTEGER},
+	    {"INT64", LogicalType::BIGINT},     {"INT128", LogicalType::HUGEINT},  {"UINT8", LogicalType::UTINYINT},
+	    {"UINT16", LogicalType::USMALLINT}, {"UINT32", LogicalType::UINTEGER}, {"UINT64", LogicalType::UBIGINT},
+	    {"UINT128", LogicalType::UHUGEINT}, {"BOOL", LogicalType::BOOLEAN},    {"FLOAT", LogicalType::FLOAT},
+	    {"DOUBLE", LogicalType::DOUBLE}};
+	const auto lower = StringUtil::Lower(message);
+	if (StringUtil::Contains(lower, "timestamp field")) {
+		return LogicalType::TIMESTAMP;
+	}
+	if (StringUtil::Contains(lower, "date field")) {
+		return LogicalType::DATE;
+	}
+	if (StringUtil::Contains(lower, "time field")) {
+		return LogicalType::TIME;
+	}
+	for (const string before : {"' to ", "\" to ", "\" to type "}) {
+		auto start = message.rfind(before);
+		if (start == string::npos) {
+			continue;
+		}
+		start += before.size();
+		auto name = message.substr(start, message.find_first_of(" \n!:", start) - start);
+		for (auto &entry : NAMES) {
+			if (name == entry.first) {
+				return entry.second;
+			}
+		}
+		int width, scale;
+		if (sscanf(name.c_str(), "DECIMAL(%d,%d)", &width, &scale) == 2 && width >= 1 &&
+		    width <= Decimal::MAX_WIDTH_DECIMAL && scale >= 0 && scale <= width) {
+			return LogicalType::DECIMAL(NumericCast<uint8_t>(width), NumericCast<uint8_t>(scale));
+		}
+		if (name == "UUID" || name == "INT128/UUID") {
+			return LogicalType::UUID;
+		}
+	}
+	return LogicalType::INVALID;
+}
+
+//! What a message says of a value: nothing, that it plays a part, or that it is the value that was refused.
+enum class QuackapiMention : uint8_t { NONE, PART, WHOLE };
+
+//! The message quotes the value, or part of it, or has it as a word of its own.
+static QuackapiMention MentionOf(const string &message, const string &value) {
+	const auto text = QuackapiTrim(value);
+	if (text.empty()) {
+		const bool quoted =
+		    StringUtil::Contains(message, "'" + value + "'") || StringUtil::Contains(message, "\"" + value + "\"");
+		return quoted ? QuackapiMention::WHOLE : QuackapiMention::NONE;
+	}
+	for (const char quote : {'\'', '"'}) {
+		const auto open = message.find(quote);
+		const auto close = message.rfind(quote);
+		if (open == string::npos || close <= open + 1) {
+			continue;
+		}
+		const auto quoted = StringUtil::Lower(message.substr(open + 1, close - open - 1));
+		const auto lower = StringUtil::Lower(text);
+		if (quoted == lower) {
+			return QuackapiMention::WHOLE;
+		}
+		if (StringUtil::Contains(quoted, lower) || StringUtil::Contains(lower, quoted)) {
+			return QuackapiMention::PART;
+		}
+	}
+	for (auto at = message.find(text); at != string::npos; at = message.find(text, at + 1)) {
+		const auto end = at + text.size();
+		if ((at == 0 || !StringUtil::CharacterIsAlphaNumeric(message[at - 1])) &&
+		    (end == message.size() || !StringUtil::CharacterIsAlphaNumeric(message[end]))) {
+			return QuackapiMention::PART;
+		}
+	}
+	return QuackapiMention::NONE;
+}
+
+//! The parameter whose value made the handler fail, and what is wrong with it. False when the error is about none.
+//! The SQL is the author's, so no message shows it.
+static bool FindRefusedValue(const ErrorData &error, const QuackapiRoute &route,
+                             const case_insensitive_map_t<std::pair<string, const string *>> &bound_raw,
+                             bool hide_errors, QuackapiValidationIssue &issue) {
+	const auto message = QuackapiWithoutSql(error.Message());
+	string name;
+	const std::pair<string, const string *> *refused = nullptr;
+	for (auto &entry : bound_raw) {
+		auto &raw = *entry.second.second;
+		if ((!refused || raw.size() > refused->second->size() ||
+		     (raw.size() == refused->second->size() && entry.first < name)) &&
+		    MentionOf(message, raw) != QuackapiMention::NONE) {
+			name = entry.first;
+			refused = &entry.second;
+		}
+	}
+	if (!refused) {
+		return false;
+	}
+	auto spec = FindParamSpec(route.params, name);
+	if (spec && refused->first != "path" && !spec->external_name.empty()) {
+		name = spec->external_name;
+	}
+	const bool whole_body = !spec && refused->first == "body" && StringUtil::CIEquals(name, "body");
+	const auto loc_json = whole_body ? "[\"body\"]" : ValidationLocJson(refused->first, name);
+	const bool whole = MentionOf(message, *refused->second) == QuackapiMention::WHOLE;
+	const auto type = StringUtil::Contains(message, "Malformed JSON") ? LogicalType::JSON()
+	                  : whole                                         ? RefusedType(message)
+	                                                                  : LogicalType(LogicalTypeId::INVALID);
+	if (type.id() != LogicalTypeId::INVALID) {
+		issue = QuackapiTypeIssue(loc_json, type, QuackapiInputKind::TEXT, *refused->second);
+	} else if (hide_errors) {
+		issue = {loc_json, "Input should be a valid value for this field", "value_error"};
+	} else {
+		issue = {loc_json, message, "value_error"};
+	}
+	return true;
+}
+
 //! WITH (extra := 'forbid'): one issue for each query parameter and body field that nothing reads.
 static void FindExtraInputs(const quackapi_httplib::Request &req, const QuackapiRouteRun &run,
                             const QuackapiRoute &route, const identifier_map_t<idx_t> &named_parameters,
                             const string &credential_parameter, vector<QuackapiValidationIssue> &issues) {
 	case_insensitive_set_t read;
 	read.insert(credential_parameter);
-	bool whole_body = !route.body_schema.empty();
+	bool uses_whole_body = false;
 	for (auto &entry : named_parameters) {
 		auto &name = entry.first.GetIdentifierName();
 		auto spec = FindParamSpec(route.params, name);
@@ -7374,8 +7540,18 @@ static void FindExtraInputs(const quackapi_httplib::Request &req, const Quackapi
 		                    spec->source != QuackapiParamSource::COOKIE && !spec->external_name.empty()
 		                ? spec->external_name
 		                : name);
-		whole_body = whole_body || StringUtil::CIEquals(name, "body");
+		uses_whole_body = uses_whole_body || (!spec && StringUtil::CIEquals(name, "body"));
 	}
+	// A handler that reads all of $body may use any field of it, unless the route says which fields there are.
+	bool declares_fields = false;
+	for (auto &spec : route.params) {
+		if (spec.source == QuackapiParamSource::HEADER || spec.source == QuackapiParamSource::COOKIE) {
+			continue;
+		}
+		read.insert(ParamWireName(spec));
+		declares_fields = declares_fields || (spec.external_name.empty() && !IsPathParam(route.pattern, spec.name));
+	}
+	bool whole_body = !route.body_schema.empty() || (uses_whole_body && !declares_fields);
 	if (*run.has_validated_typed_body && run.validated_typed_body->type().id() == LogicalTypeId::STRUCT) {
 		// BODY TYPE says which fields there are.
 		whole_body = false;
@@ -7412,6 +7588,7 @@ static void FindExtraInputs(const quackapi_httplib::Request &req, const Quackapi
 	issues.insert(issues.end(), found.begin(), found.end());
 }
 
+//! Checks each provided value against its parameter and binds it; answers 422 with every issue found.
 bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRouteRun &route) {
 	run.stages.Enter(QuackapiStage::BIND);
 	auto &req = run.req;
@@ -7453,8 +7630,24 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 		// name -> (loc, raw). The raw text belongs to `provided` or to the route, which both outlive this.
 		case_insensitive_map_t<std::pair<string, const string *>> bound_raw;
 
+		const bool is_form =
+		    IsFormUrlEncodedMediaType(media) || IsMultipartMediaType(media) || req.is_multipart_form_data();
+
+		vector<std::reference_wrapper<const string>> names;
+		names.reserve(named_parameters.size() + match.route->params.size());
 		for (auto &entry : named_parameters) {
-			auto &param_name = entry.first.GetIdentifierName();
+			names.push_back(entry.first.GetIdentifierName());
+		}
+		// A PARAM that the handler does not use is checked like the others, but cannot be bound.
+		const auto used_names = names.size();
+		if (!match.route->table_api) {
+			for (auto &spec : match.route->params) {
+				if (named_parameters.find(Identifier(spec.name)) == named_parameters.end()) {
+					names.push_back(spec.name);
+				}
+			}
+		}
+		for (const string &param_name : names) {
 			if (match.route->body_blob && StringUtil::CIEquals(param_name, "body")) {
 				// No text cast, UTF-8 check or escape decoding. Reserved binding wins
 				// over path/query/header names, including for a zero-byte request.
@@ -7481,6 +7674,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				// The worker knows it, and a client cannot choose it.
 				continue;
 			}
+			const bool is_whole_body = !spec && StringUtil::CIEquals(param_name, "body");
 			auto type_it = expected_types.find(param_name);
 			LogicalType expected = LogicalType::UNKNOWN;
 			if (type_it != expected_types.end()) {
@@ -7535,6 +7729,17 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				// an invented query location.
 				loc_kind = "body";
 			}
+			// A browser sends a form's blank input as an empty value. Only text can be meant to be empty.
+			if (it != provided.end() && it->second.first == "body" && it->second.second.empty() && spec &&
+			    spec->has_default && is_form && expected.id() != LogicalTypeId::VARCHAR && !uploaded.count(it->first)) {
+				it = provided.end();
+			}
+			// An error names the parameter as the client knows it, not by its name in the SQL.
+			auto loc_json = [&]() {
+				return ValidationLocJson(loc_kind, spec && loc_kind != "path" && !spec->external_name.empty()
+				                                       ? spec->external_name
+				                                       : param_name);
+			};
 			// The value stays where it is, in `provided` or in the route's declaration: it can be a whole upload.
 			const string *raw_source = nullptr;
 			bool from_default = false;
@@ -7560,7 +7765,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					}
 					// Defaults keep the declared source loc for error shape.
 				} else {
-					validation_issues.push_back({ValidationLocJson(loc_kind, param_name), "Field required", "missing"});
+					validation_issues.push_back(
+					    {is_whole_body && body_method ? "[\"body\"]" : loc_json(), "Field required", "missing"});
 					continue;
 				}
 			} else {
@@ -7568,15 +7774,15 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				if (explicit_json_nulls.find(param_name) != explicit_json_nulls.end()) {
 					// A missing field reaches the default branch above. JSON null reaches
 					// here; an unconstrained VARIANT includes null in its value domain.
+					// null is a JSON value too.
 					const bool variant_nullable =
-					    expected.id() == LogicalTypeId::VARIANT &&
+					    (expected.id() == LogicalTypeId::VARIANT || expected.IsJSONType()) &&
 					    !(spec && (spec->has_ge || spec->has_gt || spec->has_le || spec->has_lt ||
 					               spec->has_min_length || spec->has_max_length));
 					bool null_allowed = (loc_kind == "body" && !match.route->body_schema.empty()) ||
 					                    (spec && spec->has_default && spec->default_is_null) || variant_nullable;
 					if (!null_allowed) {
-						validation_issues.push_back(
-						    {ValidationLocJson(loc_kind, param_name), QuackapiTypeMessage(expected), "type_error"});
+						validation_issues.push_back(QuackapiTypeIssue(loc_json(), expected, QuackapiInputKind::OTHER));
 						continue;
 					}
 					named_values[Identifier(param_name)] =
@@ -7588,6 +7794,12 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				raw_source = from_file ? file->second : &it->second.second;
 			}
 			const string &raw = *raw_source;
+			// A field of a JSON body can be a number, true or a list, though `raw` is always text.
+			auto input_kind = [&]() {
+				auto json_it = loc_kind == "body" ? json_body_values.find(param_name) : json_body_values.end();
+				// An empty one stands for a string without escapes (see TryExtractFlatJsonObject).
+				return json_it == json_body_values.end() ? QuackapiInputKind::TEXT : QuackapiJsonKind(json_it->second);
+			};
 
 			if (loc_kind == "body" && has_validated_typed_body && !body_type_has_variant &&
 			    !StringUtil::CIEquals(param_name, "body") &&
@@ -7623,10 +7835,11 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				const auto wire_name = spec ? ParamWireName(*spec) : param_name;
 				auto values = RepeatedParamValues(req, wire_name, loc_kind, IsFormUrlEncodedMediaType(*route.media),
 				                                  IsMultipartMediaType(*route.media) || req.is_multipart_form_data());
-				// One value may also spell out the whole list: ?ids=[1,2].
-				if (!values.empty() && (values.size() > 1 || !StringUtil::StartsWith(values[0], "["))) {
+				// One value may also spell out the whole list: ?ids=[1,2]. Text may start with a bracket of its own.
+				if (!values.empty() && (values.size() > 1 || !StringUtil::StartsWith(values[0], "[") ||
+				                        ListType::GetChildType(expected).id() == LogicalTypeId::VARCHAR)) {
 					Value list;
-					if (BindParamList(spec, values, expected, loc_kind, param_name, list, validation_issues)) {
+					if (BindParamList(spec, values, expected, loc_json(), list, validation_issues)) {
 						named_values[Identifier(param_name)] = BoundParameterData(std::move(list));
 					}
 					continue;
@@ -7642,33 +7855,28 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			auto token = json_body_values.find(param_name);
 			// The body as a whole was checked before, but not the JSON that a string in it holds. Empty: such a string.
 			const bool checked = token != json_body_values.end() && !token->second.empty() && token->second[0] != '"';
-			string text_error, text_error_type;
-			if (!checked && !CheckText(raw, text_error, text_error_type)) {
-				validation_issues.push_back({ValidationLocJson(loc_kind, param_name), text_error, text_error_type});
+			QuackapiValidationIssue text_issue {loc_json(), "", ""};
+			if (!checked && !CheckText(raw, text_issue)) {
+				validation_issues.push_back(std::move(text_issue));
 				continue;
 			}
 
-			// Strict integral check even when type is UNKNOWN: if the raw value
-			// is number-like but not a strict integer, and a cast-to-int would
-			// succeed via DuckDB rounding (1.5→2, 1e2→100), reject now.
-			// When expected is integral we always require ^-?[0-9]+$.
-			// When expected is UNKNOWN, apply the same if raw fails strict int
-			// but DefaultTryCastAs to INTEGER succeeds (the FastAPI gap).
-			if (QuackapiIsWholeNumber(expected)) {
-				if (!IsStrictIntegerString(raw, !expected.IsUnsigned())) {
-					validation_issues.push_back(
-					    {ValidationLocJson(loc_kind, param_name), "Input should be a valid integer", "type_error"});
-					continue;
-				}
-			} else if (!is_exec_sql && !from_file && !route.names->text.count(param_name) &&
-			           (expected.id() == LogicalTypeId::UNKNOWN || expected.id() == LogicalTypeId::VARCHAR) &&
-			           !(spec && !spec->type_name.empty())) {
+			// A parameter without a type of its own is bound as text, and `$x::VARCHAR::INTEGER` or a use that the
+			// planner could not type may still round it: refuse 1.5 and 1e2 here. The planner's VARCHAR is otherwise to
+			// be believed, and any text is a value of a text column.
+			if (!is_exec_sql && !from_file && !route.names->text.count(param_name) &&
+			    (expected.id() == LogicalTypeId::UNKNOWN ||
+			     (expected.id() == LogicalTypeId::VARCHAR && !expected.IsJSONType() &&
+			      route.names->text_then_cast.count(param_name))) &&
+			    !(spec && !spec->type_name.empty())) {
 				// If raw is not a strict integer but DuckDB would accept it as
 				// INTEGER (float/scientific/hex-ish), reject so execute-time
 				// `$param::INTEGER` cannot round. Plain non-numeric strings
 				// ("abc") still reach execute and become 422 with the real name.
 				// A value that is only ever read as text, or the contents of a file, may well say "1.5".
-				if (!raw.empty() && !IsStrictIntegerString(raw, true)) {
+				// The 5.0 of a JSON body is a whole number, as in FastAPI.
+				if (!raw.empty() && !QuackapiIsWholeNumber(raw) &&
+				    !(input_kind() == QuackapiInputKind::NUMBER && QuackapiIsWholeValue(raw))) {
 					// Only number-like non-integers (a digit and a non-digit) are rejected, so look
 					// for those first: the cast below copies the value, which may be a whole upload.
 					// Pure text like "abc" fails the cast anyway and is left for later.
@@ -7698,7 +7906,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					if (has_digit && has_non_digit &&
 					    QuackapiTryCast(Value(raw), LogicalType::INTEGER, as_int, &cerr)) {
 						validation_issues.push_back(
-						    {ValidationLocJson(loc_kind, param_name), "Input should be a valid integer", "type_error"});
+						    QuackapiTypeIssue(loc_json(), LogicalType::INTEGER, input_kind(), raw));
 						continue;
 					}
 				}
@@ -7730,7 +7938,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					if (!QuackapiTryCast(typed_body, expected, casted, &cast_error)) {
 						SetJson(res, 422,
 						        ValidationErrorJson("body", "body", "BODY TYPE does not match handler parameter type",
-						                            "type_error"));
+						                            "value_error"));
 						finish();
 						return true;
 					}
@@ -7740,9 +7948,6 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				continue;
 			}
 
-			BoundParameterData bound;
-			bool bound_from_raw = false;
-			string err_json;
 			bool has_native_variant = false;
 			if (expected.id() == LogicalTypeId::VARIANT && loc_kind == "body") {
 				auto json_it = json_body_values.find(param_name);
@@ -7750,8 +7955,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					if (!json_variant_extension_loaded) {
 						auto load = con.Query("LOAD json");
 						if (load->HasError()) {
-							validation_issues.push_back(
-							    {ValidationLocJson(loc_kind, param_name), "JSON extension unavailable", "value_error"});
+							validation_issues.push_back({loc_json(), "JSON extension unavailable", "value_error"});
 							continue;
 						}
 						json_variant_extension_loaded = true;
@@ -7763,8 +7967,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 						native_variant = QuackapiCastJson(*con.context, json_value, LogicalType::VARIANT(), false);
 						has_native_variant = true;
 					} catch (std::exception &) {
-						validation_issues.push_back(
-						    {ValidationLocJson(loc_kind, param_name), "Input should be valid JSON", "json_invalid"});
+						validation_issues.push_back({loc_json(), "Input should be valid JSON", "json_invalid"});
 						continue;
 					}
 				}
@@ -7777,87 +7980,82 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 						native_variant = Value(raw).CastAs(*con.context, LogicalType::VARIANT());
 						has_native_variant = true;
 					} catch (std::exception &) {
-						validation_issues.push_back(
-						    {ValidationLocJson(loc_kind, param_name), "Input should be a valid VARIANT", "type_error"});
+						validation_issues.push_back(QuackapiTypeIssue(loc_json(), expected, input_kind(), raw));
 						continue;
 					}
 				}
 			}
-			Value from_json;
-			if (expected.IsNested() && loc_kind == "body" && !has_native_variant) {
-				// Read a nested value as the JSON it is. DuckDB's text form of a list or struct has other escapes.
-				auto json_it = json_body_values.find(param_name);
-				if (json_it != json_body_values.end()) {
-					try {
-						from_json = QuackapiCastJson(*con.context,
-						                             Value(json_it->second).CastAs(*con.context, LogicalType::JSON()),
-						                             expected, false);
-					} catch (std::exception &) {
-						// The plain cast below reports it.
+			Value value;
+			if (has_native_variant) {
+				value = native_variant;
+			} else {
+				auto json_it = loc_kind == "body" ? json_body_values.find(param_name) : json_body_values.end();
+				const bool in_json = json_it != json_body_values.end();
+				// Empty stands for a string without escapes (see TryExtractFlatJsonObject).
+				const bool json_string = in_json && (json_it->second.empty() || json_it->second[0] == '"');
+				QuackapiValidationIssue issue;
+				if (expected.IsJSONType() && in_json && !is_whole_body) {
+					// The token itself, so that "12" stays a string and 12 a number.
+					value = Value(json_it->second.empty() ? "\"" + raw + "\"" : json_it->second).WithType(expected);
+				} else if (expected.IsJSONType() && is_whole_body) {
+					// The whole body can be large, and whatever reads it says when it is not JSON.
+					value = Value(raw);
+				} else if (expected.IsNested() && in_json && !json_string) {
+					// Read a nested value as the JSON it is. DuckDB's text form of a list or struct has other escapes.
+					if (!QuackapiReadJson(*con.context, std::move(json_it->second), expected, loc_json(), value,
+					                      validation_issues)) {
+						continue;
+					}
+				} else if (from_default && !QuackapiCastText(raw, expected, value, issue)) {
+					// CREATE ROUTE checks a default, but not one that was saved by an older version.
+					if (!QuackapiTryCast(Value(raw), expected, value)) {
+						validation_issues.push_back({loc_json(), issue.message, issue.type});
+						continue;
+					}
+				} else if (!from_default) {
+					// ?ids=[1,2.5] spells a list out as JSON does.
+					vector<QuackapiValidationIssue> nested;
+					if (expected.IsNested()) {
+						nested = QuackapiNestedIssues(raw, expected, loc_json(), false);
+					}
+					if (nested.empty() && !QuackapiCastText(raw, expected, value, issue, input_kind())) {
+						nested.push_back({loc_json(), issue.message, issue.type});
+					}
+					if (!nested.empty()) {
+						validation_issues.insert(validation_issues.end(), nested.begin(), nested.end());
+						continue;
 					}
 				}
 			}
-			if (!from_json.IsNull()) {
-				bound = BoundParameterData(from_json);
-			} else if (has_native_variant) {
-				bound = BoundParameterData(native_variant);
-			} else if ((bound_from_raw = BindParamValue(raw, expected, loc_kind, param_name, bound, err_json, true)) ==
-			           false) {
-				auto loc = ValidationLocJson(loc_kind, param_name);
-				vector<QuackapiValidationIssue> nested;
-				if (expected.IsNested() && loc_kind == "body") {
-					nested = QuackapiNestedIssues(raw, expected, loc, false);
-				}
-				if (nested.empty()) {
-					nested.push_back({loc, QuackapiTypeMessage(expected), "type_error"});
-				}
-				for (auto &issue : nested) {
-					validation_issues.push_back(std::move(issue));
-				}
-				continue;
-			}
 
-			// Constraint checks (LE/GE/…/min_length) — FastAPI Query(le=…) shape.
+			// GE, MIN_LENGTH, PATTERN and the others. A default is the author's own value, as in FastAPI:
+			// DEFAULT '' MIN_LENGTH 3 is an optional search text.
 			if (spec && !from_default) {
-				// For defaults we still apply constraints (default must be valid);
-				// for request values always apply.
-			}
-			if (spec && expected.id() == LogicalTypeId::LIST) {
-				Value list = from_json;
-				if (list.IsNull()) {
-					QuackapiTryCast(Value(raw), expected, list);
+				const auto issues_before = validation_issues.size();
+				string message, error_type;
+				if (value.type().id() == LogicalTypeId::LIST || value.type().id() == LogicalTypeId::ARRAY) {
+					if (value.type().id() == LogicalTypeId::LIST &&
+					    !CheckItemCount(*spec, ListValue::GetChildren(value).size(), message, error_type)) {
+						validation_issues.push_back({loc_json(), message, error_type});
+					} else {
+						CheckElements(*spec, value, loc_json(), validation_issues);
+					}
+				} else if (!CheckParamConstraints(*spec, raw,
+				                                  has_native_variant ? VariantValue::GetValue(native_variant) : value,
+				                                  message, error_type, has_native_variant)) {
+					validation_issues.push_back({loc_json(), message, error_type});
 				}
-				if (!list.IsNull() && !CheckParamList(*spec, list, loc_kind, param_name, validation_issues)) {
-					continue;
-				}
-			} else if (spec) {
-				string cmsg, ctype;
-				// bound.value may be accessed via BoundParameterData — use the Value we stored.
-				// BoundParameterData holds Value in .value in DuckDB — check API.
-				// We re-cast from raw for constraint checking to avoid depending on
-				// BoundParameterData layout:
-				Value constraint_val;
-				if (expected.id() == LogicalTypeId::VARIANT && has_native_variant) {
-					constraint_val = VariantValue::GetValue(native_variant);
-				} else if (!bound_from_raw && expected.id() != LogicalTypeId::UNKNOWN &&
-				           expected.id() != LogicalTypeId::VARCHAR) {
-					string cerr;
-					QuackapiTryCast(Value(raw), expected, constraint_val, &cerr);
-				} else {
-					// BindParamValue has just made this cast, or bound the text as it is.
-					// Bound as text already, and a Value shares its text when copied.
-					constraint_val = bound.GetValue();
-				}
-				if (!CheckParamConstraints(*spec, raw, constraint_val, cmsg, ctype,
-				                           expected.id() == LogicalTypeId::VARIANT)) {
-					validation_issues.push_back({ValidationLocJson(loc_kind, param_name), cmsg, ctype});
+				if (validation_issues.size() > issues_before) {
 					continue;
 				}
 			}
 
-			named_values[Identifier(param_name)] = bound;
+			named_values[Identifier(param_name)] = BoundParameterData(std::move(value));
 			bound_raw[param_name] = {loc_kind, raw_source};
-			(void)from_default;
+		}
+		for (idx_t i = used_names; i < names.size(); i++) {
+			named_values.erase(Identifier(names[i].get()));
+			bound_raw.erase(names[i].get());
 		}
 		if (match.route->forbid_extra) {
 			FindExtraInputs(req, route, *match.route, named_parameters,
@@ -7868,7 +8066,11 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			auto position = [&](const QuackapiValidationIssue &issue) {
 				idx_t index = 0;
 				for (auto &param : match.route->params) {
-					if (StringUtil::Contains(issue.loc_json, ",\"" + QuackapiJsonEscape(param.name) + "\"")) {
+					auto named = [&](const string &name) {
+						return !name.empty() &&
+						       StringUtil::Contains(issue.loc_json, ",\"" + QuackapiJsonEscape(name) + "\"");
+					};
+					if (named(param.name) || named(param.external_name)) {
 						break;
 					}
 					index++;
@@ -7974,9 +8176,6 @@ static void SetCacheHeaders(quackapi_httplib::Response &res, const QuackapiRoute
 	if (!res.has_header("Cache-Control")) {
 		// Browsers and proxies may keep it, but ask each time; the answer to that is a short 304.
 		res.set_header("Cache-Control", route.require_auth.empty() ? "no-cache" : "private, no-cache");
-	}
-	if (route.response_format == "json") {
-		res.set_header("Vary", "Accept");
 	}
 }
 
@@ -8096,6 +8295,44 @@ bool QuackapiHttpServer::AnswerFromCache(QuackapiRequestRun &run, QuackapiRouteR
 	return false;
 }
 
+static bool ChangesData(StatementType type) {
+	return type == StatementType::INSERT_STATEMENT || type == StatementType::UPDATE_STATEMENT ||
+	       type == StatementType::DELETE_STATEMENT || type == StatementType::MERGE_INTO_STATEMENT;
+}
+
+//! Runs a handler that changes data, writes the response, and only then commits, so that an answer that cannot be made
+//! or sent undoes the change. An error in the result comes from the handler or the commit, and nothing is written.
+unique_ptr<QueryResult> QuackapiHttpServer::AnswerThenCommit(QuackapiRequestRun &run, QuackapiRouteRun &route,
+                                                             const std::function<unique_ptr<QueryResult>()> &execute) {
+	auto &res = run.res;
+	run.stages.Enter(QuackapiStage::EXECUTE);
+	QuackapiHandlerTransaction transaction(run, *route.con);
+	auto result = execute();
+	if (result->HasError()) {
+		return result;
+	}
+	unique_ptr<QuackapiDirectResult> direct;
+	route.result = &result;
+	route.direct = &direct;
+	const auto headers = res.headers;
+	WriteRouteResponse(run, route);
+	if (AnswerWillBeSent(run, options)) {
+		try {
+			route.con->Commit();
+			run.committed = true;
+		} catch (std::exception &ex) {
+			// Another run may still succeed, so the response has to be as it was.
+			res.headers = headers;
+			res.body.clear();
+			run.handler_answered = false;
+			run.own_answer = false;
+			return make_uniq<QueryResult>(ErrorData(ex));
+		}
+	}
+	route.answered = true;
+	return result;
+}
+
 //! Runs the handler.
 bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRouteRun &route) {
 	run.stages.Enter(QuackapiStage::EXECUTE);
@@ -8121,6 +8358,16 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		auto stop_retrying = [&]() {
 			return StopsRetrying(route);
 		};
+		auto run_handler = [&](bool changes_data, const std::function<unique_ptr<QueryResult>()> &execute) {
+			if (!changes_data || run.in_transaction) {
+				// A conflict has already spoiled a transaction of the caller, so a second run in it would only fail
+				// again.
+				return QuackapiExecuteHandler(con, handler_sql, named_values, execute,
+				                              [&]() { return run.in_transaction || stop_retrying(); });
+			}
+			return QuackapiExecuteHandler(
+			    con, handler_sql, named_values, [&]() { return AnswerThenCommit(run, route, execute); }, stop_retrying);
+		};
 		unique_ptr<QueryResult> result;
 		// The error says Postgres never got past BEGIN. DuckDB may have run other parts of the handler by then,
 		// so only repeat one that has no other parts, or a method HTTP lets anyone repeat.
@@ -8145,7 +8392,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			finish();
 			return true;
 		}
-		if (match.route->stream && server && req.method != "HEAD" && !exec_route) {
+		if (match.route->stream && server && !exec_route) {
 			// The rows are read on a connection of their own, because they outlive this call.
 			transaction.Rollback();
 			bool answered = false;
@@ -8169,8 +8416,8 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			auto sql_it = bound_raw.find(exec_param);
 			if (sql_it == bound_raw.end()) {
 				SetJson(res, 422,
-				        ValidationErrorJson(QuackapiMethodHasBody(req.method) ? "body" : "query", exec_param,
-				                            "Field required", "missing"));
+				        ValidationErrorJson(ReadsBody(req.method) ? "body" : "query", exec_param, "Field required",
+				                            "missing"));
 				finish();
 				return true;
 			}
@@ -8182,6 +8429,9 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				    sql_it->second.first, exec_param, [&deadline]() { return deadline.Disconnected(); });
 				rows_out = NumericCast<int64_t>(response.rows);
 				ApplyExecResponse(res, std::move(response));
+				if (AcceptPicksFormat(*match.route)) {
+					QuackapiAddVary(res, "Accept");
+				}
 				finish();
 				return true;
 			}
@@ -8203,19 +8453,17 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			run.execution_path = QuackapiExecutionPath::PLANNED;
 			auto script = QuackapiScript::Parse(handler_sql);
 			auto run_script = [&]() {
-				auto execute = [&]() {
-					return QuackapiRunScript(con, script, named_values);
-				};
-				result = run.in_transaction
-				             ? execute()
-				             : QuackapiExecuteHandler(con, handler_sql, named_values, execute, stop_retrying);
+				result =
+				    run_handler(script.changes_data, [&]() { return QuackapiRunScript(con, script, named_values); });
 			};
 			run_script();
 			repeat_when_lost(may_repeat, run_script);
 		} else if (!route.table_read_back->empty()) {
 			run.execution_path = QuackapiExecutionPath::PLANNED;
-			result = QuackapiRunTableUpdate(con, handler_sql, *route.table_read_back, named_values,
-			                                route.auth_result->claims, stop_retrying);
+			result = run_handler(true, [&]() {
+				return QuackapiRunTableWrite(con, handler_sql, *route.table_read_back, named_values,
+				                             route.auth_result->claims);
+			});
 		} else if (signature) {
 			auto execute = [&]() {
 				QueryParameters parameters;
@@ -8224,7 +8472,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			};
 			auto plan_and_run = [&]() {
 				run.execution_path = QuackapiExecutionPath::PLANNED;
-				result = QuackapiExecuteHandler(con, handler_sql, named_values, execute, stop_retrying);
+				result = run_handler(ChangesData(signature->statement->type), execute);
 			};
 			// The columnar formats serialize a whole query result.
 			if (signature->direct && body_format != BodyFormat::ARROW && body_format != BodyFormat::PARQUET) {
@@ -8265,7 +8513,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				if (recheck->HasError()) {
 					if (ArrowBodyDoesNotFit(con, *match.route, handler_sql)) {
 						SetJson(res, 422,
-						        ValidationErrorJsonBody(ValueErrorText(options, recheck->GetError()), "type_error"));
+						        ValidationErrorJsonBody(ValueErrorText(options, recheck->GetError()), "value_error"));
 					} else {
 						SetInternalError(options, res, recheck->GetError());
 					}
@@ -8273,15 +8521,11 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 					return true;
 				}
 			}
-		} else if (run.in_transaction) {
-			// A conflict spoils the whole transaction, so running again is for the one who opened it.
-			run.execution_path = QuackapiExecutionPath::REPLANNED;
-			result = prepared->Execute(named_values);
 		} else {
 			run.execution_path = QuackapiExecutionPath::REPLANNED;
 			auto run_prepared = [&]() {
-				result = QuackapiExecuteHandler(
-				    con, handler_sql, named_values, [&]() { return prepared->Execute(named_values); }, stop_retrying);
+				result = run_handler(ChangesData(prepared->GetStatementType()),
+				                     [&]() -> unique_ptr<QueryResult> { return prepared->Execute(named_values); });
 			};
 			run_prepared();
 			repeat_when_lost(may_repeat, [&]() {
@@ -8294,6 +8538,10 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				prepared = std::move(again);
 				run_prepared();
 			});
+		}
+		if (route.answered) {
+			finish();
+			return true;
 		}
 		if (run.in_transaction) {
 			run.ran = {{handler_sql, named_values}};
@@ -8335,61 +8583,21 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				// FastAPI returns [] for limit=-1 without ge constraint; never 500.
 				fprintf(stderr, "quackapi: client limit/offset negative → []: %s\n", err.c_str());
 				SetJson(res, 200, "[]");
-			} else if (conversion) {
-				fprintf(stderr, "quackapi: param conversion at execute: %s\n", err.c_str());
-				if (match.route->body_arrow) {
-					// The parameters were converted before the handler ran, so this is a value in the body.
-					SetJson(res, 422, ValidationErrorJsonBody(ValueErrorText(options, err), "type_error"));
-					finish();
-					return true;
-				}
-				string loc_kind = "query";
-				string pname = "_";
-				// Recover param name: match raw bound value against the error text.
-				idx_t best_len = 0;
-				for (auto &kv : bound_raw) {
-					auto &raw = *kv.second.second;
-					if (raw.empty()) {
-						continue;
-					}
-					if (StringUtil::Contains(err, raw) && raw.size() >= best_len) {
-						best_len = raw.size();
-						pname = kv.first;
-						loc_kind = kv.second.first;
-					}
-				}
-				// Fallback: single non-claims bound param.
-				if (pname == "_" && bound_raw.size() == 1) {
-					pname = bound_raw.begin()->first;
-					loc_kind = bound_raw.begin()->second.first;
-				}
-				SetJson(res, 422, ValidationErrorJson(loc_kind, pname, ValueErrorText(options, err), "type_error"));
-			} else if (StringUtil::Contains(err_lower, "invalid input") ||
+			} else if (conversion && match.route->body_arrow) {
+				// The parameters were converted before the handler ran, so this is a value in the body.
+				fprintf(stderr, "quackapi: body conversion at execute: %s\n", err.c_str());
+				SetJson(res, 422, ValidationErrorJsonBody(ValueErrorText(options, err), "value_error"));
+			} else if (conversion || StringUtil::Contains(err_lower, "invalid input") ||
 			           StringUtil::Contains(err_lower, "binder error") ||
 			           StringUtil::Contains(err_lower, "out of range")) {
-				// Likely client-driven; prefer 422 over Internal Server Error.
-				fprintf(stderr, "quackapi: client-input execute error → 422: %s\n", err.c_str());
-				string loc_kind = "query";
-				string pname = "_";
-				idx_t best_len = 0;
-				for (auto &kv : bound_raw) {
-					auto &raw = *kv.second.second;
-					if (!raw.empty() && StringUtil::Contains(err, raw) && raw.size() >= best_len) {
-						best_len = raw.size();
-						pname = kv.first;
-						loc_kind = kv.second.first;
-					}
-				}
-				if (pname == "_") {
-					// No bound client value is implicated in the error (e.g. the
-					// handler raised error() deliberately): the client cannot be
-					// blamed, so this is a handler bug → 500, not a 422 with a
-					// fabricated param location.
-					fprintf(stderr, "quackapi: handler error (no client value implicated) → 500: %s\n", err.c_str());
-					SetInternalError(options, res, err);
+				QuackapiValidationIssue issue;
+				if (FindRefusedValue(result->GetErrorObject(), *match.route, bound_raw, options.edge.hide_errors,
+				                     issue)) {
+					fprintf(stderr, "quackapi: client input refused at execute: %s\n", err.c_str());
+					SetJson(res, 422, QuackapiValidationErrorsJson({issue}));
 				} else {
-					SetJson(res, 422,
-					        ValidationErrorJson(loc_kind, pname, ValueErrorText(options, err), "value_error"));
+					// No value of the client is part of the failure, so it is the handler's own.
+					SetInternalError(options, res, err);
 				}
 			} else {
 				SetInternalError(options, res, err);
@@ -8433,6 +8641,7 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	string first;
 	shared_ptr<QuackapiRowStream> rows;
 	bool more;
+	bool bodyless = false;
 	{
 		if (*route.body_format == BodyFormat::SSE) {
 			// Joins and filters would hold a few rows back to send more at a time.
@@ -8451,25 +8660,52 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 			                                                            : QuackapiRowFormat::JSON_OBJECT;
 			rows = make_shared_ptr<QuackapiTextStream>(stream_con, *route.handler_sql, *route.named_values, format);
 		}
-		if (!match.route->returns.empty() && !QuackapiAnswersReturns(match.route->returns, rows->Names())) {
+		if (!match.route->returns.empty() &&
+		    !QuackapiAnswersReturns(match.route->returns, {rows->Names(), rows->Types()})) {
 			throw InvalidInputException("Route %s no longer answers the columns its RETURNS declares",
 			                            match.route->name);
 		}
+		rows->SetCheck([returns = match.route->returns, columns = rows->Control().DataColumns()](DataChunk &chunk) {
+			QuackapiCheckNotNull(returns, columns, chunk);
+		});
 		more = rows->Next(first);
+		const auto status = rows->Control().Status(match.route->status);
+		if (rows->Control().DataColumns().empty() || status == 204 || status == 304) {
+			// An answer without a body. The handler still runs to its end, for what it writes.
+			while (more) {
+				first.clear();
+				more = rows->Next(first);
+			}
+			bodyless = true;
+		}
 	}
+	run.rows_out = NumericCast<int64_t>(rows->RowCount());
 	if (rows->RowCount() == 0 && match.route->empty_status != 0) {
 		SetJson(res, match.route->empty_status, EmptyResultBody(*match.route));
 		finish();
 		return;
 	}
 	res.status = rows->Control().Status(match.route->status);
-	if (*route.body_format == BodyFormat::SSE) {
-		res.set_header("Cache-Control", "no-cache");
-		// Tells nginx to pass each event on at once.
-		res.set_header("X-Accel-Buffering", "no");
-	}
 	for (auto &header : rows->Control().Headers()) {
 		res.set_header(header.first, header.second);
+	}
+	if (bodyless) {
+		run.handler_answered = true;
+		run.own_answer = rows->Control().Status(0) != 0;
+		finish();
+		return;
+	}
+	if (*route.body_format == BodyFormat::SSE) {
+		if (!res.has_header("Cache-Control")) {
+			res.set_header("Cache-Control", "no-cache");
+		}
+		// Tells nginx to pass each event on at once.
+		if (!res.has_header("X-Accel-Buffering")) {
+			res.set_header("X-Accel-Buffering", "no");
+		}
+	}
+	if (AcceptPicksFormat(*match.route)) {
+		QuackapiAddVary(res, "Accept");
 	}
 	SendInPieces(run, std::move(rows), std::move(place), std::move(first), more);
 }
@@ -8506,12 +8742,15 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 	ApplyCorsHeaders(req, res, run.route_cors);
 	res.set_header("X-Request-ID", request_id);
 	shared_ptr<StreamCompressor> compressor;
-	const string content_type = source->ContentType();
+	// set_chunked_content_provider adds the header, whether or not the handler has set it.
+	const string content_type =
+	    res.has_header("Content-Type") ? res.get_header_value("Content-Type") : source->ContentType();
+	res.headers.erase("Content-Type");
 	// How long the answer will be is not known while there is more of it.
 	// Events are small and have to arrive at once, and some proxies hold back compressed ones.
 	if (compression != QuackapiCompressionMode::OFF && (more || first.size() >= compression_min_bytes) &&
 	    content_type != "text/event-stream" && !res.has_header("Content-Encoding")) {
-		res.set_header("Vary", "Accept-Encoding");
+		QuackapiAddVary(res, "Accept-Encoding");
 		auto encoding = NegotiateContentEncoding(req, compression);
 		if (encoding != NegotiatedEncoding::IDENTITY) {
 			compressor = make_shared_ptr<StreamCompressor>(encoding);
@@ -8553,7 +8792,7 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 				    piece = compressor->Add(piece, !more);
 			    }
 		    } catch (std::exception &ex) {
-			    fprintf(stderr, "quackapi: streamed answer failed: %s\n", ex.what());
+			    fprintf(stderr, "quackapi: streamed answer failed: %s\n", ErrorData(ex).Message().c_str());
 			    return false;
 		    }
 		    if (!piece.empty() && !sink.write(piece.data(), piece.size())) {
@@ -8606,7 +8845,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 	{
 		auto names = QuackapiNames(direct ? direct->names : result->GetNames());
 		const auto &types = direct ? direct->types : result->GetTypes();
-		if (!match.route->returns.empty() && !QuackapiAnswersReturns(match.route->returns, names)) {
+		if (!match.route->returns.empty() && !QuackapiAnswersReturns(match.route->returns, {names, types})) {
 			SetInternalError(options, res,
 			                 "Route " + match.route->name + " no longer answers the columns its RETURNS declares");
 			finish();
@@ -8660,10 +8899,16 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 				res.set_header("Link", QuackapiNextPageLink(req.target, page.NextCursor()));
 			}
 		};
+		// A page or a text is sent as it is, whatever Accept says.
+		const bool negotiated = AcceptPicksFormat(*match.route);
+		if (negotiated && mode == ResponseMode::JSON) {
+			QuackapiAddVary(res, "Accept");
+		}
 		if (body_format == BodyFormat::ARROW && mode == ResponseMode::JSON && !data_cols.empty()) {
 			idx_t row_count = 0;
 			auto visit = [&](DataChunk &chunk) {
 				page.Cut(chunk);
+				QuackapiCheckNotNull(match.route->returns, data_cols, chunk);
 				for (idx_t row = 0; control.Any() && row < chunk.size(); row++) {
 					control.Read(chunk, row);
 				}
@@ -8690,13 +8935,14 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 			return true;
 		}
 
-		if (body_format == BodyFormat::PARQUET && !data_cols.empty()) {
+		if (body_format == BodyFormat::PARQUET && !(negotiated && mode != ResponseMode::JSON) && !data_cols.empty()) {
 			ParquetResponseData parquet;
 			try {
-				parquet = SerializeResultParquet(con, *result, names, result->GetTypes(), control, page,
-				                                 NumericCast<idx_t>(options.max_response_bytes), [&deadline]() {
-					                                 return deadline.Expired() || deadline.Disconnected();
-				                                 });
+				parquet = SerializeResultParquet(
+				    con, *result, names, result->GetTypes(), control, page,
+				    NumericCast<idx_t>(options.max_response_bytes),
+				    [&deadline]() { return deadline.Expired() || deadline.Disconnected(); },
+				    [&](DataChunk &chunk) { QuackapiCheckNotNull(match.route->returns, data_cols, chunk); });
 			} catch (const ResponseTooLarge &) {
 				SetJson(res, 507, "{\"detail\":\"Response exceeds configured byte limit\"}");
 				finish();
@@ -8766,6 +9012,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 			if (!chunk || chunk->size() == 0) {
 				break;
 			}
+			QuackapiCheckNotNull(match.route->returns, data_cols, *chunk);
 			if (!binary && !data_cols.empty()) {
 				writer.SetChunk(*chunk);
 			}

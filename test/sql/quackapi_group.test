@@ -149,6 +149,113 @@ SELECT status FROM quackapi_request('GET', '/api/v1/admin');
 ----
 401
 
+# ---------------------------------------------------------------------------
+# CREATE OR REPLACE GROUP reaches everything in the group
+# ---------------------------------------------------------------------------
+statement ok
+CREATE GROUP "shop-v1" PREFIX '/v1';
+
+statement ok
+CREATE ROUTE shop_open GET '/open' GROUP "shop-v1" AS SELECT 'open' AS v;
+
+statement ok
+CREATE ROUTE shop_own GET '/own' GROUP "SHOP-V1" REQUIRE other AS SELECT 'own' AS v;
+
+statement ok
+CREATE STREAM shop_live GET '/live' GROUP "shop-v1" AS SELECT 1 AS n;
+
+statement ok
+CREATE STATIC shop_files '/files' FROM '{TEST_DIR}' GROUP "shop-v1";
+
+query I
+SELECT status FROM quackapi_request('GET', '/v1/open');
+----
+200
+
+query I
+CREATE OR REPLACE GROUP "Shop-V1" PREFIX '/v2' REQUIRE api CORS 'https://a.test';
+----
+Group Shop-V1: /v2
+
+query II
+SELECT name, pattern FROM quackapi_routes() WHERE starts_with(name, 'shop_') ORDER BY name;
+----
+shop_open	/v2/open
+shop_own	/v2/own
+
+query I
+SELECT status FROM quackapi_request('GET', '/v1/open');
+----
+404
+
+query I
+SELECT status FROM quackapi_request('GET', '/v2/open');
+----
+401
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/v2/open', headers := MAP {'X-API-Key': 'group-api-key'});
+----
+200	[{"v":"open"}]
+
+# What a member says itself still wins.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/v2/own', headers := MAP {'X-Other-Key': 'route-other-key'});
+----
+200	[{"v":"own"}]
+
+query I
+SELECT status FROM quackapi_request('GET', '/v2/own', headers := MAP {'X-API-Key': 'group-api-key'});
+----
+401
+
+query III
+SELECT name, pattern, require_auth FROM quackapi_streams();
+----
+shop_live	/v2/live	api
+
+query III
+SELECT name, prefix, require_auth FROM quackapi_statics();
+----
+shop_files	/v2/files	api
+
+# A replace that would put two routes on one path changes nothing.
+statement ok
+CREATE ROUTE in_the_way GET '/v3/open' AS SELECT 1 AS n;
+
+statement error
+CREATE OR REPLACE GROUP "shop-v1" PREFIX '/v3';
+----
+/v3/open
+
+query I
+SELECT pattern FROM quackapi_routes() WHERE name = 'shop_open';
+----
+/v2/open
+
+# Without the group its members stay as they are, and the message says which they are.
+query I
+DROP GROUP "SHOP-V1";
+----
+Dropped group SHOP-V1. What was in it keeps its path and sign-in: shop_open, shop_own, shop_live, shop_files
+
+query I
+SELECT status FROM quackapi_request('GET', '/v2/open');
+----
+401
+
+# The new prefix has to go with the path of a stream too.
+statement ok
+CREATE GROUP moving PREFIX '/moving';
+
+statement ok
+CREATE STREAM in_moving GET '/events/{shop}' GROUP moving AS SELECT $shop AS shop;
+
+statement error
+CREATE OR REPLACE GROUP moving PREFIX '/{shop}';
+----
+Group "moving" cannot be this, because of "in_moving" in it: The path has two parameters called {shop}: /{shop}/events/{shop}
+
 # An option that did nothing.
 statement error
 CREATE GROUP guarded WITH (prefix = '/guarded', policy = own_rows);

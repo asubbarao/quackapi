@@ -61,6 +61,7 @@
 #include "quackapi_tenant.hpp"
 #include "quackapi_table_api.hpp"
 #include "quackapi_trace.hpp"
+#include "quackapi_untyped_parameters.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_webhook.hpp"
 
@@ -531,6 +532,15 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	ReadNamed(input, "keep_alive_timeout_sec", bind_data->keep_alive_timeout_sec);
 	ReadNamed(input, "read_timeout_sec", bind_data->read_timeout_sec);
 	ReadNamed(input, "write_timeout_sec", bind_data->write_timeout_sec);
+	for (auto &setting : {std::make_pair("worker_threads", bind_data->worker_threads),
+	                      std::make_pair("keep_alive_max_count", bind_data->keep_alive_max_count),
+	                      std::make_pair("keep_alive_timeout_sec", bind_data->keep_alive_timeout_sec),
+	                      std::make_pair("read_timeout_sec", bind_data->read_timeout_sec),
+	                      std::make_pair("write_timeout_sec", bind_data->write_timeout_sec)}) {
+		if (setting.second < 0) {
+			throw InvalidInputException("quackapi_serve: %s must not be negative", setting.first);
+		}
+	}
 	auto comp_entry = input.named_parameters.find("compression");
 	if (comp_entry != input.named_parameters.end() && !comp_entry->second.IsNull() &&
 	    comp_entry->second.type().id() == LogicalTypeId::BOOLEAN) {
@@ -592,8 +602,8 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	ReadNamed(input, "restore", bind_data->restore);
 	// Last, so that a call refused above changes nothing. ServeExec would be too late: it runs on a worker this
 	// resizes.
-	if (!bind_data->threads.empty() && !ApplyQuackapiServeThreads(context, bind_data->threads)) {
-		bind_data->threads.clear();
+	if (!bind_data->threads.empty()) {
+		ApplyQuackapiServeThreads(context, bind_data->threads);
 	}
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("listen_url");
@@ -1371,6 +1381,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterQuackapiVerifyAuthFunction(loader);
 	RegisterQuackapiLogin(loader);
 	RegisterQuackapiTenant(loader);
+	RegisterQuackapiUntypedParameters(loader.GetDatabaseInstance());
 	RegisterQuackapiPolicyGuard(loader);
 
 	// CREATE STREAM + quackapi_streams() (SSE and WebSocket push).

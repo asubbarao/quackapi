@@ -1,0 +1,487 @@
+# name: test/sql/quackapi_statement_messages.test
+# description: What CREATE and DROP say about queues, streams, static folders, hooks, webhooks, logins, auth schemes and mounts that they refuse
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE QUEUE q;
+
+statement ok
+CREATE STREAM s GET '/s' AS SELECT 1 AS a;
+
+statement ok
+CREATE HOOK h ON START AS SELECT 1;
+
+statement ok
+CREATE AUTH a AS API_KEY;
+
+# Queues
+
+statement error
+CREATE QUEUE x WITH (visibility_timeout='x');
+----
+visibility_timeout: duration must start with a number
+
+statement error
+CREATE QUEUE x WITH (nope=1);
+----
+Unknown QUEUE option "nope" — expected max_attempts, visibility_timeout, backoff_base_seconds
+
+statement error
+CREATE QUEUE x WITH (max_attempts=0);
+----
+max_attempts must be between 1 and 1000
+
+statement error
+CREATE QUEUE x extra;
+----
+Expected WITH (...) after queue name, or end of statement
+
+statement error
+CREATE QUEUE x WITH (max_attempts=1) extra;
+----
+Unexpected tokens after WITH options
+
+statement error
+CREATE QUEUE q;
+----
+Queue "q" already exists — use CREATE OR REPLACE QUEUE
+
+statement error
+SELECT quackapi_enqueue('nope', '{}');
+----
+Queue "nope" does not exist — CREATE QUEUE first
+
+statement error
+SELECT * FROM quackapi_dequeue('q', 0);
+----
+quackapi_dequeue: n must be >= 1
+
+statement error
+SELECT * FROM quackapi_dequeue('q', 1001);
+----
+quackapi_dequeue: n max is 1000
+
+statement error
+SELECT * FROM quackapi_dequeue('nope');
+----
+Queue "nope" does not exist — CREATE QUEUE first
+
+statement error
+DROP QUEUE a b;
+----
+DROP QUEUE expects a single name, but "b" follows it
+
+statement error
+DROP QUEUE nope;
+----
+Queue "nope" does not exist
+
+# A dropped queue is gone
+
+statement ok
+DROP QUEUE q;
+
+statement error
+DROP QUEUE q;
+----
+Queue "q" does not exist
+
+# Streams
+
+statement error
+CREATE STREAM x;
+----
+CREATE STREAM <name> GET | WS '<path>' AS <select>
+
+statement error
+CREATE STREAM x POST '/x' AS SELECT 1;
+----
+CREATE STREAM supports GET (Server-Sent Events) or WS (WebSocket). Unknown method "POST"
+
+statement error
+CREATE STREAM x GET /x AS SELECT 1;
+----
+Expected quoted '<path>' after GET
+
+statement error
+CREATE STREAM x GET 'x' AS SELECT 1;
+----
+Stream path must start with '/'
+
+statement error
+CREATE STREAM x GET '/x' WITH (nope=1) AS SELECT 1;
+----
+Unknown STREAM option "nope" — expected interval
+
+statement error
+CREATE STREAM x GET '/x' WITH (interval='x') AS SELECT 1;
+----
+interval: interval must start with a number
+
+statement error
+CREATE STREAM x GET '/x' CORS nope AS SELECT 1;
+----
+CORS expects a quoted list of origins, or 'none'
+
+statement error
+CREATE STREAM x GET '/x' REQUIRE;
+----
+REQUIRE expects a name
+
+statement error
+CREATE STREAM x GET '/x';
+----
+Expected AS <select> in CREATE STREAM
+
+statement error
+CREATE STREAM x GET '/s' AS SELECT 1 AS a;
+----
+Stream path "GET /s" already used by stream "s"
+
+statement error
+DROP STREAM a b;
+----
+DROP STREAM expects a single name, but "b" follows it
+
+statement error
+DROP STREAM nope;
+----
+Stream "nope" does not exist
+
+# Static folders
+
+statement error
+CREATE STATIC f '/f';
+----
+Expected CREATE STATIC <name> '/prefix' FROM '<directory>'
+
+statement error
+CREATE STATIC f 'f' FROM '.';
+----
+The prefix of a static folder must start with '/'
+
+statement error
+CREATE STATIC f '/f/:id' FROM '.';
+----
+The prefix of a static folder is a plain path, such as '/assets'
+
+statement error
+CREATE STATIC f '/f' FROM '/nope/dir';
+----
+quackapi: "/nope/dir" is not a directory
+
+statement error
+CREATE STATIC f '/f' FROM '.' REQUIRE;
+----
+REQUIRE expects a name
+
+statement error
+CREATE STATIC f '/f' FROM '.' SCOPE 'a';
+----
+Static folder "f": SCOPE needs REQUIRE <auth>
+
+statement error
+CREATE STATIC f '/f' FROM '.' GROUP;
+----
+GROUP expects a name
+
+statement error
+CREATE STATIC f '/f' FROM '.' GROUP nope;
+----
+Group "nope" does not exist
+
+statement error
+CREATE STATIC f '/f' FROM '.' WITH (nope=1);
+----
+Unknown STATIC option "nope" — expected fallback, download or max_age
+
+statement error
+CREATE STATIC f '/f' FROM '.' WITH (fallback=5);
+----
+fallback must be true or false
+
+statement error
+CREATE STATIC f '/f' FROM '.' WITH (max_age='x');
+----
+max_age must start with a number
+
+statement error
+CREATE STATIC f '/f' FROM '.' extra;
+----
+Unexpected "extra" — expected REQUIRE, SCOPE, GROUP or WITH
+
+statement error
+DROP STATIC a b;
+----
+DROP STATIC expects a single name
+
+statement error
+DROP STATIC nope;
+----
+Static folder "nope" does not exist
+
+# Hooks
+
+statement error
+CREATE HOOK x;
+----
+Expected CREATE HOOK <name> ON START|STOP AS <statement>
+
+statement error
+CREATE HOOK x ON NOPE AS SELECT 1;
+----
+Expected CREATE HOOK <name> ON START|STOP AS <statement>
+
+statement error
+CREATE HOOK h ON START AS SELECT 1;
+----
+Hook "h" already exists — use CREATE OR REPLACE HOOK
+
+statement error
+DROP HOOK a b;
+----
+DROP HOOK expects a single name, but "b" follows it
+
+statement error
+DROP HOOK nope;
+----
+Hook "nope" does not exist
+
+# Webhooks
+
+statement error
+CREATE WEBHOOK w;
+----
+CREATE WEBHOOK <name> [URL '<address>'] SECRET 'whsec_...' [WITH (...)]
+
+statement error
+CREATE WEBHOOK w URL x SECRET 'a';
+----
+URL expects a quoted address
+
+statement error
+CREATE WEBHOOK w URL 'https://h/x' SECRET 'abc';
+----
+The SECRET of a webhook must be whsec_ followed by 24 to 64 random bytes in base64, for example from: openssl rand -base64 32
+
+statement error
+CREATE WEBHOOK w URL 'https://h/x' SECRET 'whsec_MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0' extra;
+----
+Expected WITH (...) after the secret, or end of statement
+
+statement error
+CREATE WEBHOOK w URL 'https://h/x' SECRET 'whsec_MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0' WITH (nope=1);
+----
+Unknown WEBHOOK option "nope" — expected timeout, queue, allow_http, allow_private_addresses
+
+statement error
+CREATE WEBHOOK w URL 'https://h/x' SECRET 'whsec_MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0' WITH (allow_http=5);
+----
+allow_http must be true or false
+
+statement error
+CREATE WEBHOOK w URL 'https://h/x' SECRET 'whsec_MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0' WITH (timeout=x);
+----
+timeout: duration must start with a number
+
+statement error
+CREATE WEBHOOK w URL 'https://h/x' SECRET 'whsec_MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0' WITH (timeout='900s');
+----
+timeout must be between 1 and 300 seconds
+
+statement error
+CREATE WEBHOOK w URL 'http://h/x' SECRET 'whsec_MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0';
+----
+a webhook address must start with https:// (allow_http permits http://)
+
+statement error
+CREATE WEBHOOK w URL 'https://u:p@h/x' SECRET 'whsec_MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0';
+----
+a webhook address must look like https://host.example/path, without a user name or password
+
+statement error
+SELECT quackapi_send_webhook('nope', '{}');
+----
+Webhook "nope" does not exist — CREATE WEBHOOK first
+
+statement error
+DROP WEBHOOK a b;
+----
+DROP WEBHOOK expects a single name, but "b" follows it
+
+statement error
+DROP WEBHOOK nope;
+----
+Webhook "nope" does not exist
+
+# Logins
+
+statement error
+CREATE LOGIN l;
+----
+Expected AT '<path>' after the login name
+
+statement error
+CREATE LOGIN l AT 'login' (ISSUER 'https://i', CLIENT_ID 'c');
+----
+CREATE LOGIN: AT expects a plain path such as '/login'
+
+statement error
+CREATE LOGIN l AT '/login';
+----
+Expected ( ISSUER '<iss>', CLIENT_ID '<id>', ... ) after the path
+
+statement error
+CREATE LOGIN l AT '/login' (ISSUER 'https://i');
+----
+LOGIN requires ISSUER, CLIENT_ID, CALLBACK and SESSION; missing CLIENT_ID
+
+statement error
+CREATE LOGIN l AT '/login' (NOPE 'x');
+----
+LOGIN has no option NOPE; it has CLIENT_SECRET, ISSUER, CLIENT_ID, CALLBACK, SCOPE, CLAIMS, RETURN_TO, SESSION, ALGORITHM, EXPIRES
+
+statement error
+DROP LOGIN a b;
+----
+DROP LOGIN expects a single name, but "b" follows it
+
+statement error
+DROP LOGIN nope;
+----
+Login "nope" does not exist
+
+# Auth schemes
+
+statement error
+CREATE AUTH x;
+----
+CREATE AUTH <name> AS API_KEY | BASIC (...) | JWT (...) | HMAC (...)
+
+statement error
+CREATE AUTH x AS NOPE;
+----
+Unknown AUTH kind — expected API_KEY, BASIC, JWT or HMAC
+
+statement error
+CREATE AUTH x AS JWT;
+----
+JWT requires ( SECRET '<secret>' ) or ( JWKS '<address>', ... )
+
+statement error
+CREATE AUTH x AS JWT (SECRET 5);
+----
+SECRET expects a quoted string
+
+statement error
+CREATE AUTH x AS JWT (SECRET '01234567890123456789012345678901', REFRESH 5);
+----
+REFRESH applies to JWKS only
+
+statement error
+CREATE AUTH x AS JWT (SECRET '01234567890123456789012345678901', LEEWAY 301);
+----
+LEEWAY expects 0 to 300 seconds
+
+statement error
+CREATE AUTH x AS JWT (SECRET '01234567890123456789012345678901', NOPE 'x');
+----
+JWT has no option NOPE; it has SECRET, JWKS, ISSUER, AUDIENCE, AUDIENCE_CLAIM, COOKIE, TENANT_CLAIM, SCOPE, TOKEN_URL, ALGORITHM, LEEWAY, REFRESH
+
+statement error
+CREATE AUTH x AS JWT (SECRET '01234567890123456789012345678901') extra;
+----
+Unexpected tokens after JWT options
+
+statement error
+CREATE AUTH x AS HMAC (SECRET 'x', STYLE nope);
+----
+STYLE must be standard, stripe, github or slack
+
+statement error
+CREATE AUTH x AS HMAC (STYLE github, SECRET 'x', HEADER '');
+----
+HEADER expects a quoted string that is not empty
+
+statement error
+CREATE AUTH x AS HMAC (STYLE github, SECRET 'x', PREVIOUS_SECRET '');
+----
+PREVIOUS_SECRET must not be empty
+
+statement error
+DROP AUTH a b;
+----
+DROP AUTH expects a single name, but "b" follows it
+
+statement error
+DROP AUTH nope;
+----
+Auth "nope" does not exist
+
+# Mounts
+
+statement error
+CREATE MOUNT m;
+----
+CREATE MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
+
+statement error
+CREATE MOUNT m AT '/m';
+----
+Expected TO 'http://<host>[:<port>][/<path>]' after AT
+
+statement error
+CREATE MOUNT m AT '/m' TO 'https://x';
+----
+TO expects an http:// address without a query, such as 'http://127.0.0.1:8001'. For https, put a proxy in between
+
+statement error
+CREATE MOUNT m AT '/m/' TO 'http://x';
+----
+AT expects a path such as '/legacy', without parameters or a slash at the end
+
+statement error
+CREATE MOUNT m AT '/m' TO 'http://x' REQUIRE;
+----
+REQUIRE expects a name
+
+statement error
+CREATE MOUNT m AT '/m' TO 'http://x' NOPE;
+----
+Unexpected token in CREATE MOUNT, expected REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>' or CORS '<origins>'
+
+statement error
+DROP MOUNT a b;
+----
+DROP MOUNT expects a single name
+
+statement error
+DROP MOUNT nope;
+----
+Mount "nope" does not exist
+
+# Handlers of several statements
+
+statement error
+CREATE ROUTE r GET '/r' AS $$ SELECT 1 AS a; $$ extra;
+----
+Invalid handler SQL for route "r": Expected nothing after the closing $$ of the handler
+
+statement error
+CREATE ROUTE r GET '/r' AS $$ LET ; SELECT 1 AS a; $$;
+----
+Invalid handler SQL for route "r": Expected LET <name> AS <statement>
+
+statement error
+CREATE ROUTE r GET '/r' AS $$ $$;
+----
+Invalid handler SQL for route "r": There is no statement between the dollar quotes
+
+statement error
+CREATE ROUTE r GET '/r' AS $$ LET x AS SELECT 1 AS a; $$;
+----
+Invalid handler SQL for route "r": The last statement is the answer, so it cannot be a LET

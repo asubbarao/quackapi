@@ -58,10 +58,10 @@ statement ok
 CREATE MIDDLEWARE first_mw BEFORE AS SELECT true AS allow, 'X-First' AS header_name, 'it''s "quoted"' AS header_value;
 
 statement ok
-CREATE MIDDLEWARE second_mw AFTER GROUP v1 AS SELECT true AS allow;
+CREATE GROUP v1 WITH (prefix='/api/v1', auth=site, tags='items,v1');
 
 statement ok
-CREATE GROUP v1 WITH (prefix='/api/v1', auth=site, tags='items,v1');
+CREATE MIDDLEWARE second_mw AFTER GROUP v1 AS SELECT true AS allow;
 
 statement ok
 CREATE QUEUE mail WITH (max_attempts=5, visibility_timeout='2m', backoff_base_seconds=7);

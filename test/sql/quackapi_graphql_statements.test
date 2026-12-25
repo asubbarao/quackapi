@@ -1,0 +1,165 @@
+# name: test/sql/quackapi_graphql_statements.test
+# description: What the GraphQL statements refuse, and what they say
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE authors(id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+CREATE TABLE posts(id INTEGER PRIMARY KEY, author_id INTEGER, title VARCHAR);
+
+statement ok
+CREATE GRAPHQL FOR TABLE authors;
+
+statement ok
+CREATE GRAPHQL RELATION writer ON posts (author_id) REFERENCES authors (id) INVERSE articles;
+
+# Tables
+
+statement error
+CREATE GRAPHQL FOR TABLE posts,;
+----
+CREATE GRAPHQL FOR TABLE: trailing comma in the list
+
+statement error
+CREATE GRAPHQL FOR ROUTE 'x';
+----
+CREATE GRAPHQL FOR ROUTE: invalid route name — use a bare identifier or "quoted""ident"
+
+statement error
+CREATE GRAPHQL FOR TABLE posts WRITABLE (NOPE);
+----
+CREATE GRAPHQL FOR TABLE: WRITABLE expects nothing, or any of (CREATE, UPDATE, DELETE)
+
+statement error
+DROP GRAPHQL FOR TABLE nope;
+----
+DROP GRAPHQL FOR TABLE: no matching registered tables
+
+statement error
+DROP GRAPHQL ALL extra;
+----
+DROP GRAPHQL ALL takes no arguments
+
+# Relations
+
+statement error
+CREATE GRAPHQL RELATION r;
+----
+CREATE GRAPHQL RELATION <name> ON <table> (<columns>) REFERENCES <table> (<columns>) [INVERSE <name>]
+
+statement error
+CREATE GRAPHQL RELATION r ON posts (author_id) REFERENCES authors (id, name);
+----
+CREATE GRAPHQL RELATION: both sides need the same number of columns
+
+statement error
+CREATE GRAPHQL RELATION r ON posts (nope) REFERENCES authors (id);
+----
+CREATE GRAPHQL RELATION: "posts" has no column "nope"
+
+statement error
+CREATE GRAPHQL RELATION r ON posts (title) REFERENCES authors (id);
+----
+CREATE GRAPHQL RELATION: "title" is a VARCHAR and "id" is a INTEGER, which are never equal
+
+statement error
+CREATE GRAPHQL RELATION writer ON posts (author_id) REFERENCES authors (id);
+----
+GraphQL relation "writer" on "posts" already exists — use CREATE OR REPLACE GRAPHQL RELATION
+
+statement error
+DROP GRAPHQL RELATION writer;
+----
+DROP GRAPHQL RELATION <name> ON <table>
+
+statement error
+DROP GRAPHQL RELATION nope ON posts;
+----
+GraphQL relation "nope" on "posts" does not exist
+
+# Replacing a relation
+
+statement ok
+CREATE OR REPLACE GRAPHQL RELATION writer ON posts (author_id) REFERENCES authors (id) INVERSE texts;
+
+query III
+SELECT name, table_name, inverse FROM quackapi_graphql_relations();
+----
+writer	posts	texts
+
+# Routes
+
+statement error
+CREATE GRAPHQL ROUTE g GET '/g' FROM authors;
+----
+CREATE GRAPHQL ROUTE only supports POST (got GET); GET is served as well
+
+statement error
+CREATE GRAPHQL ROUTE g POST /g FROM authors;
+----
+Expected quoted '<path>' after POST
+
+statement error
+CREATE GRAPHQL ROUTE g POST 'g' FROM authors;
+----
+GraphQL route path must be absolute (start with '/')
+
+statement error
+CREATE GRAPHQL ROUTE g POST '/g';
+----
+Expected FROM <table> [, …] after path
+
+statement error
+CREATE GRAPHQL ROUTE g POST '/g' FROM;
+----
+CREATE GRAPHQL ROUTE: expected at least one table name
+
+statement error
+CREATE GRAPHQL ROUTE g POST '/g' FROM authors REQUIRE;
+----
+REQUIRE expects a name
+
+statement error
+CREATE GRAPHQL ROUTE g POST '/g' FROM authors REQUIRE nope;
+----
+CREATE GRAPHQL ROUTE: auth scheme "nope" does not exist
+
+statement error
+CREATE GRAPHQL ROUTE g POST '/g' FROM authors LIMIT 0;
+----
+LIMIT must be between 1 and 100000
+
+statement error
+CREATE GRAPHQL ROUTE g POST '/g' FROM authors LIMIT 5 extra;
+----
+Unexpected trailing content after GRAPHQL ROUTE: extra
+
+statement error
+CREATE GRAPHQL ROUTE g POST '/g' FROM authors WITH (nope = 1);
+----
+CREATE GRAPHQL ROUTE: unknown option "nope"; the options are max_depth, max_rows and introspection
+
+statement error
+CREATE GRAPHQL ROUTE g POST '/g' FROM authors WITH (max_depth = 0);
+----
+CREATE GRAPHQL ROUTE: max_depth must be between 1 and 100
+
+statement error
+CREATE GRAPHQL ROUTE g POST '/g' FROM authors WITH (introspection = maybe);
+----
+CREATE GRAPHQL ROUTE: introspection must be true or false
+
+statement error
+CREATE GRAPHQL ROUTE g POST '/graphql' FROM authors;
+----
+CREATE GRAPHQL ROUTE path "/graphql" is reserved for the built-in GraphQL endpoint
+
+statement error
+DROP GRAPHQL ROUTE nope;
+----
+GraphQL route "nope" does not exist

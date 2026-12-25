@@ -44,6 +44,7 @@ set(EXTENSION_SOURCES
     src/quackapi_direct_select.cpp
     src/quackapi_group.cpp
     src/quackapi_handler_cache.cpp
+    src/quackapi_handler_statuses.cpp
     src/quackapi_ddl.cpp
     src/quackapi_edge.cpp
     src/quackapi_returns.cpp
@@ -53,6 +54,7 @@ set(EXTENSION_SOURCES
     src/quackapi_jwt.cpp
     src/quackapi_login.cpp
     src/quackapi_tenant.cpp
+    src/quackapi_untyped_parameters.cpp
     src/quackapi_clause.cpp
     src/quackapi_hook.cpp
     src/quackapi_http_fetch.cpp
@@ -68,6 +70,7 @@ set(EXTENSION_SOURCES
     src/quackapi_table_shape.cpp
     src/quackapi_telemetry.cpp
     src/quackapi_trace.cpp
+    src/quackapi_type_issue.cpp
     src/quackapi_openapi.cpp
     src/quackapi_param.cpp
     src/quackapi_password.cpp
@@ -100,7 +103,6 @@ set(EXTENSION_SOURCES
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_util.cpp
-    src/quackapi_body_error.cpp
     src/quackapi_write_conflict.cpp
     src/quackapi_response_cache.cpp
     src/quackapi_row_stream.cpp

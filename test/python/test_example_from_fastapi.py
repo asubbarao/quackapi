@@ -460,15 +460,8 @@ class Explained(Case):
         # What the macros check comes after the token on both sides.
         self.same(401, "POST", "/api/articles", {"article": {}})
 
-    def test_2_words_of_two_messages(self):
-        words = "Input should be a valid integer"
-        comment = f"/api/articles/{self.article(self.user, 'Words')['slug']}/comments/x"
-        for method, path, field in (
-            ("GET", "/api/articles?limit=x", "limit"),
-            ("DELETE", comment, "comment_id"),
-        ):
-            self.differs(method, path, self.error(422, field, f"{words}, unable to parse string as an integer"),
-                         self.error(422, field, words), user=self.user)  # fmt: skip
+    def test_2_words_of_a_message(self):
+        self.same(422, "GET", "/api/articles?limit=x")
         for server in (fastapi, quack):
             status, answer, _ = server.call("PUT", "/api/user", {"user": None}, self.user)
             self.assertEqual((422, ["user"]), (status, list(answer["errors"])))
@@ -477,12 +470,12 @@ class Explained(Case):
         for number in ("1.0", "%201", "1_0"):
             path = f"/api/articles?author=nobody&limit={number}"
             self.differs("GET", path, (200, {"articles": [], "articlesCount": 0}),
-                         self.error(422, "limit", "Input should be a valid integer"))  # fmt: skip
+                         self.error(422, "limit", "Input should be a valid integer, unable to parse string as an integer"))  # fmt: skip
 
     def test_4_numbers_beyond_64_bits(self):
         path = "/api/articles?offset=99999999999999999999"
         self.differs("GET", path, (500, "Internal Server Error"),
-                     self.error(422, "offset", "Input should be a valid BIGINT"))  # fmt: skip
+                     self.error(422, "offset", "Input should be less than or equal to 9223372036854775807"))  # fmt: skip
 
     def test_5_head_works(self):
         self.differs("HEAD", "/api/tags", (405, None), (200, None))

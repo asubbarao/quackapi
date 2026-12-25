@@ -15,6 +15,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/unordered_set.hpp"
+#include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/function/replacement_scan.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -66,6 +67,8 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_dependencies.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_middleware.hpp"
+#include "quackapi_param.hpp"
 #include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -73,6 +76,24 @@
 #include "quackapi_util.hpp"
 
 namespace duckdb {
+
+string QuackapiPolicyRequestParameter(const string &expression) {
+	string found;
+	QuackapiReplaceParameters(expression, [&](const string &parameter) {
+		if (found.empty() && !StringUtil::StartsWith(StringUtil::Lower(parameter), "claims_")) {
+			found = "$" + parameter;
+		}
+		return string();
+	});
+	if (found.empty()) {
+		for (auto &token : Parser::Tokenize(expression)) {
+			if (expression[token.start] == '?') {
+				return "?";
+			}
+		}
+	}
+	return found;
+}
 
 namespace {
 
@@ -84,99 +105,34 @@ bool IsIdentChar(char c) {
 	return StringUtil::CharacterIsAlpha(c) || StringUtil::CharacterIsDigit(c) || c == '_';
 }
 
-//! Parse "col [TYPE], col [TYPE], ..." into names + optional types.
-bool ParseColList(const string &inner, vector<string> &names, vector<string> &types, string &err) {
-	names.clear();
-	types.clear();
-	string s = QuackapiTrim(inner);
-	if (s.empty()) {
-		err = "column list must not be empty";
-		return false;
-	}
-	idx_t i = 0;
-	while (i < s.size()) {
-		while (i < s.size() && (StringUtil::CharacterIsSpace(s[i]) || s[i] == ',')) {
-			i++;
-		}
-		if (i >= s.size()) {
-			break;
-		}
-		if (!IsIdentStart(s[i])) {
-			err = "expected column name in list";
-			return false;
-		}
-		idx_t start = i;
-		i++;
-		while (i < s.size() && IsIdentChar(s[i])) {
-			i++;
-		}
-		string col = s.substr(start, i - start);
-		while (i < s.size() && StringUtil::CharacterIsSpace(s[i])) {
-			i++;
-		}
-		string typ;
-		if (i < s.size() && IsIdentStart(s[i])) {
-			idx_t ts = i;
-			i++;
-			while (i < s.size() && IsIdentChar(s[i])) {
-				i++;
-			}
-			typ = QuackapiCanonicalTypeName(StringUtil::Upper(s.substr(ts, i - ts)));
-		}
-		names.push_back(col);
-		types.push_back(typ);
-	}
-	if (names.empty()) {
-		err = "column list must not be empty";
-		return false;
-	}
-	return true;
+//! Takes the type off the front of `rest`: any that DuckDB has. Empty when there is none.
+string PolicyType(string &rest) {
+	auto type = QuackapiTakeParamType(rest);
+	const bool plain = std::all_of(type.begin(), type.end(), IsIdentChar);
+	return plain ? QuackapiCanonicalTypeName(StringUtil::Upper(type)) : type;
 }
 
-//! Replace whole-word identifier `val` with `replacement` (masking policy body).
-string SubstituteValPlaceholder(const string &expr, const string &replacement) {
-	string out;
-	out.reserve(expr.size() + 8);
-	bool in_str = false;
-	for (idx_t i = 0; i < expr.size();) {
-		char c = expr[i];
-		if (in_str) {
-			out += c;
-			if (c == '\'') {
-				if (i + 1 < expr.size() && expr[i + 1] == '\'') {
-					out += expr[i + 1];
-					i += 2;
-					continue;
-				}
-				in_str = false;
-			}
-			i++;
-			continue;
+//! <column> [<type>] [, ...]. Returns an error message, or an empty string.
+string ParseColList(string list, vector<string> &names, vector<string> &types) {
+	case_insensitive_set_t seen;
+	while (true) {
+		string name;
+		if (!QuackapiConsumeIdentifier(list, name)) {
+			return "expected a column name";
 		}
-		if (c == '\'') {
-			in_str = true;
-			out += c;
-			i++;
-			continue;
+		if (!seen.insert(name).second) {
+			return "column \"" + name + "\" is there twice";
 		}
-		if (IsIdentStart(c)) {
-			idx_t j = i + 1;
-			while (j < expr.size() && IsIdentChar(expr[j])) {
-				j++;
-			}
-			string tok = expr.substr(i, j - i);
-			if (StringUtil::Lower(tok) == "val") {
-				out += replacement;
-			} else {
-				out += tok;
-			}
-			i = j;
-			continue;
+		names.push_back(name);
+		types.push_back(PolicyType(list));
+		if (list.empty()) {
+			return string();
 		}
-		out += c;
-		i++;
+		if (list[0] != ',') {
+			return "expected a comma, not \"" + list + "\"";
+		}
+		list = QuackapiTrim(list.substr(1));
 	}
-	return out;
 }
 
 // `physical_relation` is built from parsed catalog/schema/table identifiers. It
@@ -197,6 +153,82 @@ string BuildSecureSubqueryQuoted(const string &physical_relation, const string &
 	}
 	// REPLACE keeps each column in its place, which CSV files, UNION and INSERT ... SELECT * go by.
 	return "SELECT * REPLACE (" + QuackapiJoinNames(replacements) + ") FROM " + physical_relation + where_sql;
+}
+
+//! Replace a policy signature argument without touching SQL string literals.
+string ReplacePolicyIdentifiers(const string &expr, const vector<string> &from, const vector<string> &to) {
+	string out;
+	bool in_str = false;
+	for (idx_t i = 0; i < expr.size();) {
+		if (in_str) {
+			out += expr[i];
+			if (expr[i] == '\'') {
+				if (i + 1 < expr.size() && expr[i + 1] == '\'') {
+					out += expr[i + 1];
+					i += 2;
+					continue;
+				}
+				in_str = false;
+			}
+			i++;
+			continue;
+		}
+		if (expr[i] == '\'') {
+			in_str = true;
+			out += expr[i++];
+			continue;
+		}
+		if (expr[i] == '"') {
+			idx_t begin = i++;
+			string token;
+			while (i < expr.size()) {
+				if (expr[i] == '"') {
+					if (i + 1 < expr.size() && expr[i + 1] == '"') {
+						token += '"';
+						i += 2;
+						continue;
+					}
+					i++;
+					break;
+				}
+				token += expr[i++];
+			}
+			bool replaced = false;
+			for (idx_t j = 0; j < from.size() && j < to.size(); j++) {
+				if (StringUtil::CIEquals(token, from[j])) {
+					out += QuackapiQuoteIdentifier(to[j]);
+					replaced = true;
+					break;
+				}
+			}
+			if (!replaced) {
+				out += expr.substr(begin, i - begin);
+			}
+			continue;
+		}
+		if (IsIdentStart(expr[i])) {
+			idx_t end = i + 1;
+			while (end < expr.size() && IsIdentChar(expr[end])) {
+				end++;
+			}
+			auto token = expr.substr(i, end - i);
+			bool replaced = false;
+			for (idx_t j = 0; j < from.size() && j < to.size(); j++) {
+				if (StringUtil::CIEquals(token, from[j])) {
+					out += QuackapiQuoteIdentifier(to[j]);
+					replaced = true;
+					break;
+				}
+			}
+			if (!replaced) {
+				out += token;
+			}
+			i = end;
+			continue;
+		}
+		out += expr[i++];
+	}
+	return out;
 }
 
 //===--------------------------------------------------------------------===//
@@ -256,7 +288,10 @@ string ParseUsing(string &rest, const string &after, string &expression) {
 
 //! <name> AS (<cols>) RETURNS BOOLEAN USING (<expr>)
 string ParseCreateRowPolicy(string &rest, PolicyStatement &statement) {
-	statement.name = QuackapiConsumeToken(rest);
+	auto error = QuackapiConsumeName(rest, "CREATE ROW ACCESS POLICY", statement.name);
+	if (!error.empty()) {
+		return error;
+	}
 	if (rest.empty()) {
 		return "CREATE ROW ACCESS POLICY <name> AS (<cols>) RETURNS BOOLEAN USING (<expr>)";
 	}
@@ -264,14 +299,14 @@ string ParseCreateRowPolicy(string &rest, PolicyStatement &statement) {
 	if (!QuackapiConsumeKeyword(rest, "AS") || !QuackapiConsumeParens(rest, columns)) {
 		return "Expected AS (<cols>) after policy name";
 	}
-	string error;
-	if (!ParseColList(columns, statement.arg_columns, statement.arg_types, error)) {
+	error = ParseColList(columns, statement.arg_columns, statement.arg_types);
+	if (!error.empty()) {
 		return "ROW ACCESS POLICY AS (...): " + error;
 	}
 	if (!QuackapiConsumeKeyword(rest, "RETURNS")) {
 		return "Expected RETURNS BOOLEAN after AS (...)";
 	}
-	if (!QuackapiConsumeKeyword(rest, "BOOLEAN")) {
+	if (!QuackapiConsumeKeyword(rest, "BOOLEAN") && !QuackapiConsumeKeyword(rest, "BOOL")) {
 		return "ROW ACCESS POLICY must RETURNS BOOLEAN";
 	}
 	return ParseUsing(rest, "RETURNS BOOLEAN", statement.expression);
@@ -279,15 +314,18 @@ string ParseCreateRowPolicy(string &rest, PolicyStatement &statement) {
 
 //! <name> ON <type> USING (<expr>)
 string ParseCreateMaskingPolicy(string &rest, PolicyStatement &statement) {
-	statement.name = QuackapiConsumeToken(rest);
+	auto error = QuackapiConsumeName(rest, "CREATE MASKING POLICY", statement.name);
+	if (!error.empty()) {
+		return error;
+	}
 	if (rest.empty()) {
 		return "CREATE MASKING POLICY <name> ON <type> USING (<expr>)";
 	}
 	if (!QuackapiConsumeKeyword(rest, "ON")) {
 		return "Expected ON <type> after masking policy name";
 	}
-	statement.value_type = QuackapiCanonicalTypeName(StringUtil::Upper(QuackapiConsumeToken(rest)));
-	if (rest.empty()) {
+	statement.value_type = PolicyType(rest);
+	if (statement.value_type.empty() || rest.empty()) {
 		return "Expected ON <type> USING (<expr>)";
 	}
 	return ParseUsing(rest, "ON <type>", statement.expression);
@@ -317,31 +355,22 @@ ParserExtensionParseResult ParseAlterTable(string rest) {
 	rest = QuackapiTrim(rest.substr(name_end));
 
 	PolicyStatement statement;
+	string error;
 	statement.table_name = table.ToString();
 	if (QuackapiConsumePrefix(rest, "DROP ROW ACCESS POLICY")) {
-		if (!QuackapiIsSingleName(rest)) {
-			return ParserExtensionParseResult("ALTER TABLE … DROP ROW ACCESS POLICY expects a policy name");
-		}
 		statement.action = PolicyAction::UNBIND_ROW;
-		statement.name = rest;
-		return PolicyParsed(std::move(statement));
+		error = QuackapiConsumeLastName(rest, "ALTER TABLE … DROP ROW ACCESS POLICY", statement.name);
+		return error.empty() ? PolicyParsed(std::move(statement)) : ParserExtensionParseResult(error);
 	}
 	if (QuackapiConsumePrefix(rest, "MODIFY COLUMN") || QuackapiConsumePrefix(rest, "ALTER COLUMN")) {
-		if (rest[0] == '"') {
-			return ParserExtensionParseResult("Quoted column names in SET MASKING POLICY not yet supported");
-		}
-		statement.column_name = QuackapiConsumeToken(rest);
-		if (!std::all_of(statement.column_name.begin(), statement.column_name.end(), IsIdentChar)) {
+		if (!QuackapiConsumeIdentifier(rest, statement.column_name)) {
 			return ParserExtensionParseResult();
 		}
-		if (QuackapiConsumePrefix(rest, "SET MASKING POLICY")) {
-			if (!QuackapiIsSingleName(rest)) {
-				return ParserExtensionParseResult("SET MASKING POLICY expects a policy name");
-			}
+		if (QuackapiConsumeKeyword(rest, "SET MASKING POLICY")) {
 			statement.action = PolicyAction::BIND_MASK;
 			statement.or_replace = true; // SET replaces
-			statement.name = rest;
-			return PolicyParsed(std::move(statement));
+			error = QuackapiConsumeLastName(rest, "SET MASKING POLICY", statement.name);
+			return error.empty() ? PolicyParsed(std::move(statement)) : ParserExtensionParseResult(error);
 		}
 		if (QuackapiConsumeKeyword(rest, "UNSET MASKING POLICY") ||
 		    QuackapiConsumeKeyword(rest, "DROP MASKING POLICY")) {
@@ -355,13 +384,16 @@ ParserExtensionParseResult ParseAlterTable(string rest) {
 		return ParserExtensionParseResult();
 	}
 	statement.action = PolicyAction::BIND_ROW;
-	statement.name = QuackapiConsumeToken(rest);
+	error = QuackapiConsumeName(rest, "ADD ROW ACCESS POLICY", statement.name);
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
+	}
 	string columns;
 	if (!QuackapiConsumeKeyword(rest, "ON") || !QuackapiConsumeParens(rest, columns)) {
 		return ParserExtensionParseResult("Expected ON (<cols>) after policy name");
 	}
-	string error;
-	if (!ParseColList(columns, statement.arg_columns, statement.arg_types, error)) {
+	error = ParseColList(columns, statement.arg_columns, statement.arg_types);
+	if (!error.empty()) {
 		return ParserExtensionParseResult("ON (...): " + error);
 	}
 	if (!rest.empty()) {
@@ -380,12 +412,10 @@ ParserExtensionParseResult PolicyDdlParse(ParserExtensionInfo *, const string &q
 	string error;
 	if (QuackapiConsumePrefix(rest, "DROP ROW ACCESS POLICY")) {
 		statement.action = PolicyAction::DROP_ROW;
-		statement.name = rest;
-		error = QuackapiIsSingleName(rest) ? string() : "DROP ROW ACCESS POLICY expects a single policy name";
+		error = QuackapiConsumeLastName(rest, "DROP ROW ACCESS POLICY", statement.name);
 	} else if (QuackapiConsumePrefix(rest, "DROP MASKING POLICY")) {
 		statement.action = PolicyAction::DROP_MASK;
-		statement.name = rest;
-		error = QuackapiIsSingleName(rest) ? string() : "DROP MASKING POLICY expects a single policy name";
+		error = QuackapiConsumeLastName(rest, "DROP MASKING POLICY", statement.name);
 	} else if (QuackapiConsumeCreate(rest, "ROW ACCESS POLICY", statement.or_replace)) {
 		statement.action = PolicyAction::CREATE_ROW;
 		error = ParseCreateRowPolicy(rest, statement);
@@ -457,16 +487,156 @@ string BindAndDescribe(ClientContext &context, const string &message, const std:
 	                       : message + ". These now answer 403, see quackapi_check(): " + QuackapiJoinNames(stopped);
 }
 
+//! What a policy is bound to: the table, with the columns under the names the catalog has. Throws when either does not
+//! exist, because a policy on a misspelled name would leave the real table open.
+TableCatalogEntry &BoundTable(ClientContext &context, const string &table_name, vector<string> &columns) {
+	QualifiedName name;
+	string error;
+	optional_ptr<CatalogEntry> entry;
+	if (QualifiedName::TryParse(table_name, name, error)) {
+		entry = LookupAsBinder(context, CatalogType::TABLE_ENTRY, name);
+	}
+	if (!entry) {
+		throw InvalidInputException("Table \"%s\" does not exist", table_name);
+	}
+	if (entry->type != CatalogType::TABLE_ENTRY) {
+		throw InvalidInputException("\"%s\" is a view. A policy belongs to a table that a view reads", table_name);
+	}
+	auto &table = entry->Cast<TableCatalogEntry>();
+	for (auto &column : columns) {
+		if (!table.ColumnExists(Identifier(column))) {
+			throw InvalidInputException("Table \"%s\" has no column \"%s\"", table_name, column);
+		}
+		column = table.GetColumn(Identifier(column)).Name().GetIdentifierName();
+	}
+	return table;
+}
+
+//! Plans the query that a request would run on a table with this policy. `columns` are SQL expressions for its columns.
+//! Everything a handler could trip over is found here: syntax, names, types.
+void CheckPolicy(ClientContext &context, const string &title, const vector<string> &columns, const string &row_filter,
+                 const vector<std::pair<string, string>> &masks) {
+	auto with_claims = [&](const string &expression) {
+		return QuackapiReplaceParameters(expression, [](const string &) { return "CAST(NULL AS VARCHAR)"; });
+	};
+	auto masked = masks;
+	for (auto &mask : masked) {
+		mask.second = with_claims(mask.second);
+	}
+	const auto relation = "(SELECT " + StringUtil::Join(columns, ", ") + ")";
+	Connection con(*context.db);
+	auto check = [&](const string &sql) {
+		auto prepared = con.Prepare(sql);
+		if (prepared->HasError()) {
+			throw InvalidInputException("%s: %s", title, prepared->GetErrorObject().RawMessage());
+		}
+		return prepared;
+	};
+	check(BuildSecureSubqueryQuoted(relation, with_claims(row_filter), masked));
+	if (row_filter.empty()) {
+		return;
+	}
+	const auto type = check("SELECT (" + with_claims(row_filter) + ") FROM " + relation)->GetTypes()[0];
+	if (type.id() != LogicalTypeId::BOOLEAN && type.id() != LogicalTypeId::SQLNULL) {
+		throw InvalidInputException("%s: USING has to be a BOOLEAN, and this is a %s", title, type.ToString());
+	}
+}
+
+string TypedNull(const string &type, const string &column) {
+	return "CAST(NULL AS " + type + ") AS " + QuackapiQuoteIdentifier(column);
+}
+
+void CheckNewPolicy(ClientContext &context, const string &title, const string &expression, const vector<string> &names,
+                    const vector<string> &types, bool mask) {
+	auto parameter = QuackapiPolicyRequestParameter(expression);
+	if (!parameter.empty()) {
+		throw InvalidInputException("%s can use its columns and $claims_*, not %s, which a request could set", title,
+		                            parameter);
+	}
+	vector<string> columns;
+	for (idx_t i = 0; i < names.size(); i++) {
+		if (types[i].empty()) {
+			// Only the table it is bound to says what its columns are.
+			Parser::GetBuiltinParser().ParseExpressionList(expression);
+			return;
+		}
+		TransformStringToLogicalType(types[i], context);
+		columns.push_back(TypedNull(types[i], names[i]));
+	}
+	if (mask) {
+		CheckPolicy(context, title, columns, string(), {{names[0], expression}});
+	} else {
+		CheckPolicy(context, title, columns, expression, {});
+	}
+}
+
+//! A policy written for one type and bound to another fails or lies only once a request comes.
+void CheckColumnType(ClientContext &context, const string &title, const TableCatalogEntry &table, const string &column,
+                     const string &declared) {
+	if (declared.empty()) {
+		return;
+	}
+	auto &type = table.GetColumn(Identifier(column)).Type();
+	auto wanted = TransformStringToLogicalType(declared, context);
+	if ((type.IsNumeric() && wanted.IsNumeric()) || CastFunctionSet::ImplicitCastCost(context, type, wanted) >= 0) {
+		return;
+	}
+	throw InvalidInputException("%s is for %s columns, and \"%s\" of \"%s\" is %s", title, declared, column,
+	                            table.name.GetIdentifierName(), type.ToString());
+}
+
+//! Every column of the table, as something to plan a policy on. The table itself may be new in this transaction, which
+//! no other connection sees.
+vector<string> ColumnsOf(const TableCatalogEntry &table) {
+	vector<string> columns;
+	for (auto &column : table.GetColumns().Logical()) {
+		columns.push_back(TypedNull(column.Type().ToString(), column.Name().GetIdentifierName()));
+	}
+	return columns;
+}
+
+void CheckRowBinding(ClientContext &context, const QuackapiRowAccessPolicy &policy, const string &table_name,
+                     vector<string> &columns) {
+	const auto title = "Row access policy \"" + policy.name + "\"";
+	auto &table = BoundTable(context, table_name, columns);
+	if (policy.arg_columns.size() != columns.size()) {
+		return; // BindRowAccessPolicy refuses it
+	}
+	for (idx_t i = 0; i < columns.size(); i++) {
+		// Claims are text, so comparing a number with one as text is common, and works.
+		if (!StringUtil::CIEquals(policy.arg_types[i], "VARCHAR")) {
+			CheckColumnType(context, title, table, columns[i], policy.arg_types[i]);
+		}
+	}
+	CheckPolicy(context, title + " on \"" + table_name + "\"", ColumnsOf(table),
+	            ReplacePolicyIdentifiers(policy.expression, policy.arg_columns, columns), {});
+}
+
+void CheckMaskBinding(ClientContext &context, const QuackapiMaskingPolicy &policy, const string &table_name,
+                      string &column) {
+	const auto title = "Masking policy \"" + policy.name + "\"";
+	vector<string> columns {column};
+	auto &table = BoundTable(context, table_name, columns);
+	column = columns[0];
+	CheckColumnType(context, title, table, column, policy.value_type);
+	CheckPolicy(context, title + " on \"" + table_name + "\"", ColumnsOf(table), string(),
+	            {{column, ReplacePolicyIdentifiers(policy.expression, {"val"}, columns)}});
+}
+
 string PolicyStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
 	if (!table_name.empty()) {
 		table_name = PolicyTableName(context, table_name);
 	}
 	switch (action) {
-	case Action::CREATE_ROW:
-		state.AddRowAccessPolicy({name, arg_columns, arg_types, expression}, or_replace);
+	case Action::CREATE_ROW: {
+		CheckNewPolicy(context, "Row access policy \"" + name + "\"", expression, arg_columns, arg_types, false);
+		const QuackapiRowAccessPolicy policy {name, arg_columns, arg_types, expression};
+		state.AddRowAccessPolicy(policy, or_replace);
 		return StringUtil::Format("Row access policy %s", name);
+	}
 	case Action::CREATE_MASK:
+		CheckNewPolicy(context, "Masking policy \"" + name + "\"", expression, {"val"}, {value_type}, true);
 		state.AddMaskingPolicy({name, value_type, expression}, or_replace);
 		return StringUtil::Format("Masking policy %s ON %s", name, value_type);
 	case Action::DROP_ROW:
@@ -479,21 +649,31 @@ string PolicyStatement::Apply(ClientContext &context) {
 			throw InvalidInputException("Masking policy \"%s\" does not exist", name);
 		}
 		return StringUtil::Format("Dropped masking policy %s", name);
-	case Action::BIND_ROW:
+	case Action::BIND_ROW: {
+		QuackapiRowAccessPolicy policy;
+		if (state.GetRowAccessPolicy(name, policy)) {
+			CheckRowBinding(context, policy, table_name, arg_columns);
+		}
 		return BindAndDescribe(context, StringUtil::Format("Bound row access policy %s on %s", name, table_name),
 		                       [&]() {
 			                       state.BindRowAccessPolicy({table_name, name, arg_columns}, or_replace);
 		                       });
+	}
 	case Action::UNBIND_ROW:
 		if (!state.UnbindRowAccessPolicy(table_name, name)) {
 			throw InvalidInputException("Table \"%s\" has no row access policy \"%s\"", table_name, name);
 		}
 		return StringUtil::Format("Dropped row access policy %s from %s", name, table_name);
-	case Action::BIND_MASK:
+	case Action::BIND_MASK: {
+		QuackapiMaskingPolicy policy;
+		if (state.GetMaskingPolicy(name, policy)) {
+			CheckMaskBinding(context, policy, table_name, column_name);
+		}
 		return BindAndDescribe(
 		    context, StringUtil::Format("Set masking policy %s on %s.%s", name, table_name, column_name), [&]() {
 			    state.BindMaskingPolicy({table_name, column_name, name}, or_replace);
 		    });
+	}
 	case Action::UNBIND_MASK:
 		if (!state.UnbindMaskingPolicy(table_name, column_name)) {
 			throw InvalidInputException("Column \"%s\".\"%s\" has no masking policy", table_name, column_name);
@@ -579,82 +759,6 @@ string QuotePolicyTableIdentity(const PolicyTableIdentity &identity) {
 		result += (result.empty() ? "" : ".") + QuackapiQuoteIdentifier(part.GetIdentifierName());
 	}
 	return result;
-}
-
-//! Replace a policy signature argument without touching SQL string literals.
-string ReplacePolicyIdentifiers(const string &expr, const vector<string> &from, const vector<string> &to) {
-	string out;
-	bool in_str = false;
-	for (idx_t i = 0; i < expr.size();) {
-		if (in_str) {
-			out += expr[i];
-			if (expr[i] == '\'') {
-				if (i + 1 < expr.size() && expr[i + 1] == '\'') {
-					out += expr[i + 1];
-					i += 2;
-					continue;
-				}
-				in_str = false;
-			}
-			i++;
-			continue;
-		}
-		if (expr[i] == '\'') {
-			in_str = true;
-			out += expr[i++];
-			continue;
-		}
-		if (expr[i] == '"') {
-			idx_t begin = i++;
-			string token;
-			while (i < expr.size()) {
-				if (expr[i] == '"') {
-					if (i + 1 < expr.size() && expr[i + 1] == '"') {
-						token += '"';
-						i += 2;
-						continue;
-					}
-					i++;
-					break;
-				}
-				token += expr[i++];
-			}
-			bool replaced = false;
-			for (idx_t j = 0; j < from.size() && j < to.size(); j++) {
-				if (SameCatalogIdentifier(token, from[j])) {
-					out += QuackapiQuoteIdentifier(to[j]);
-					replaced = true;
-					break;
-				}
-			}
-			if (!replaced) {
-				out += expr.substr(begin, i - begin);
-			}
-			continue;
-		}
-		if (IsIdentStart(expr[i])) {
-			idx_t end = i + 1;
-			while (end < expr.size() && IsIdentChar(expr[end])) {
-				end++;
-			}
-			auto token = expr.substr(i, end - i);
-			bool replaced = false;
-			for (idx_t j = 0; j < from.size() && j < to.size(); j++) {
-				if (SameCatalogIdentifier(token, from[j])) {
-					out += QuackapiQuoteIdentifier(to[j]);
-					replaced = true;
-					break;
-				}
-			}
-			if (!replaced) {
-				out += token;
-			}
-			i = end;
-			continue;
-		}
-		out += expr[i++];
-	}
-	return out;
 }
 
 struct PolicyRewriteContext {
@@ -837,6 +941,15 @@ bool RewritePolicySelect(SelectStatement &statement, PolicyRewriteContext &ctx) 
 	return RewritePolicyQueryNode(*statement.node, ctx);
 }
 
+//! CREATE refuses a policy that a request could steer, but a database file can hold one from before it did.
+bool CanUse(PolicyRewriteContext &ctx, const string &name, const string &expression) {
+	auto parameter = QuackapiPolicyRequestParameter(expression);
+	if (!parameter.empty()) {
+		ctx.Reject("policy \"" + name + "\" uses " + parameter + ", which a request could set");
+	}
+	return parameter.empty();
+}
+
 //! The policies bound to one table. False when the request has to be refused; `ctx` then says why.
 bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &identity, QuackapiTablePolicy &policy) {
 	// Several bindings can protect one table: with a database per tenant, each tenant's table may carry its own.
@@ -871,6 +984,9 @@ bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &ident
 			ctx.Reject("row-access policy binding references a missing policy");
 			return false;
 		}
+		if (!CanUse(ctx, rap.name, rap.expression)) {
+			return false;
+		}
 		auto filter = "(" + ReplacePolicyIdentifiers(rap.expression, rap.arg_columns, binding.columns) + ")";
 		policy.row_filter += (policy.row_filter.empty() ? "" : " AND ") + filter;
 	}
@@ -881,9 +997,11 @@ bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &ident
 			ctx.Reject("masking policy binding references a missing policy");
 			return false;
 		}
-		std::pair<string, string> masked(
-		    binding.column_name,
-		    SubstituteValPlaceholder(mask.expression, QuackapiQuoteIdentifier(binding.column_name)));
+		if (!CanUse(ctx, mask.name, mask.expression)) {
+			return false;
+		}
+		std::pair<string, string> masked(binding.column_name,
+		                                 ReplacePolicyIdentifiers(mask.expression, {"val"}, {binding.column_name}));
 		if (std::find(policy.masks.begin(), policy.masks.end(), masked) == policy.masks.end()) {
 			policy.masks.push_back(std::move(masked));
 		}

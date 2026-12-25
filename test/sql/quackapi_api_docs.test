@@ -37,7 +37,7 @@ SELECT op->'$.parameters[*].name' FROM operation;
 query I
 SELECT op->'$.requestBody.content."application/json".schema' FROM operation;
 ----
-{"type":"object","properties":{"size":{"type":"string","enum":["s","m"]},"code":{"type":"string","pattern":"^[A-Z]+$"},"colors":{"type":"array","items":{"type":"string"}}},"required":["size","code"]}
+{"type":"object","properties":{"size":{"$ref":"#/components/schemas/size"},"code":{"type":"string","pattern":"^[A-Z]+$"},"colors":{"type":["array","null"],"items":{"type":"string"},"default":null}},"required":["size","code"]}
 
 query I
 SELECT json_keys(op->'$.responses."200".content."application/json".schema.items.properties') FROM operation;

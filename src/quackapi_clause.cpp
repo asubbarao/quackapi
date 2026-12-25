@@ -1,9 +1,17 @@
 #include "quackapi_clause.hpp"
 
+#include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/parser/literal.hpp"
+#include "duckdb/parser/parser.hpp"
 
+#include "quackapi_param.hpp"
 #include "quackapi_util.hpp"
+
+#include <cstring>
 
 namespace duckdb {
 
@@ -52,10 +60,6 @@ string QuackapiConsumeToken(string &rest) {
 	return token;
 }
 
-bool QuackapiIsSingleName(const string &text) {
-	return !text.empty() && text.find(' ') == string::npos;
-}
-
 bool QuackapiIsDashedName(const string &text) {
 	for (auto c : text) {
 		if (!StringUtil::CharacterIsAlphaNumeric(c) && c != '_' && c != '-') {
@@ -85,8 +89,71 @@ static bool ReadDelimited(const string &text, idx_t start, char quote, string &o
 	return false;
 }
 
+static bool IsWordChar(char c) {
+	return StringUtil::CharacterIsAlphaNumeric(c) || c == '_';
+}
+
+idx_t QuackapiSkipLiteral(const string &text, idx_t start) {
+	string ignored;
+	idx_t end;
+	if (text[start] == '\'' || text[start] == '"') {
+		return ReadDelimited(text, start, text[start], ignored, end) ? end : text.size();
+	}
+	if (start > 0 && (IsWordChar(text[start - 1]) || text[start - 1] == '$')) {
+		return start;
+	}
+	if ((text[start] == 'e' || text[start] == 'E') && start + 1 < text.size() && text[start + 1] == '\'') {
+		for (end = start + 2; end < text.size(); end++) {
+			if (text[end] == '\\') {
+				end++;
+			} else if (text[end] == '\'' && (end + 1 >= text.size() || text[end + 1] != '\'')) {
+				return end + 1;
+			} else if (text[end] == '\'') {
+				end++;
+			}
+		}
+		return text.size();
+	}
+	if (text[start] != '$') {
+		return start;
+	}
+	// $$ or $tag$. A parameter, $name or $1, has no second dollar sign.
+	idx_t tag_end = start + 1;
+	while (tag_end < text.size() && IsWordChar(text[tag_end])) {
+		tag_end++;
+	}
+	if (tag_end >= text.size() || text[tag_end] != '$' || StringUtil::CharacterIsDigit(text[start + 1])) {
+		return start;
+	}
+	auto tag = text.substr(start, tag_end + 1 - start);
+	auto close = text.find(tag, tag_end + 1);
+	return close == string::npos ? text.size() : close + tag.size();
+}
+
 bool QuackapiReadQuoted(const string &text, idx_t start, string &out, idx_t &end) {
-	return ReadDelimited(text, start, '\'', out, end);
+	if (start >= text.size() || text[start] == '"') {
+		return false;
+	}
+	if (text[start] == '\'') {
+		return ReadDelimited(text, start, '\'', out, end);
+	}
+	auto literal_end = QuackapiSkipLiteral(text, start);
+	if (literal_end == start) {
+		return false;
+	}
+	// E'...' and $$...$$ mean what they mean to DuckDB.
+	try {
+		auto parser = Parser::GetBuiltinParser();
+		auto expression = parser.ParseSingleExpression(text.substr(start, literal_end - start));
+		if (expression->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		out = expression->Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+	} catch (std::exception &) {
+		return false;
+	}
+	end = literal_end;
+	return true;
 }
 
 bool QuackapiConsumeQuoted(string &rest, string &out) {
@@ -122,17 +189,76 @@ bool QuackapiConsumeIdentifier(string &rest, string &out) {
 	return true;
 }
 
+string QuackapiConsumeName(string &rest, const string &clause, string &name) {
+	const auto expected = clause + " expects a name";
+	for (auto keywords : {"IF NOT EXISTS", "IF EXISTS"}) {
+		if (QuackapiStartsWithKeyword(rest, keywords)) {
+			return StringUtil::StartsWith(clause, "CREATE")
+			           ? clause + " IF NOT EXISTS is not supported: CREATE OR REPLACE runs again without an error"
+			           : clause + " IF EXISTS is not supported";
+		}
+	}
+	const bool quoted = StringUtil::StartsWith(rest, "\"");
+	if (!QuackapiConsumeIdentifier(rest, name) || (!quoted && StringUtil::CIEquals(name, "AS"))) {
+		return expected;
+	}
+	if (StringUtil::StartsWith(rest, "-")) {
+		return expected + ", and one with a dash needs double quotes, as in \"" + name + "-...\"";
+	}
+	return string();
+}
+
+string QuackapiConsumeLastName(string &rest, const string &clause, string &name) {
+	auto error = QuackapiConsumeName(rest, clause, name);
+	return error.empty() && !rest.empty() ? clause + " expects a single name, but \"" + rest + "\" follows it" : error;
+}
+
+string QuackapiClausesSeen::Repeats(const string &rest) {
+	idx_t end = 0;
+	while (end < rest.size() && IsWordChar(rest[end])) {
+		end++;
+	}
+	auto clause = StringUtil::Upper(rest.substr(0, end));
+	for (auto name : {"IN GROUP", "READ SCOPE", "WRITE SCOPE", "RATE LIMIT", "MCP TOOL"}) {
+		if (QuackapiStartsWithKeyword(rest, name)) {
+			clause = StringUtil::EndsWith(name, "GROUP") ? "GROUP" : name;
+		}
+	}
+	return clause.empty() || seen.insert(clause).second ? string() : clause + " specified more than once";
+}
+
+string QuackapiUnexpectedClause(const string &rest, const string &statement) {
+	if (rest.empty()) {
+		return "Expected AS <select> in " + statement;
+	}
+	auto literal_end = QuackapiSkipLiteral(rest, 0);
+	auto word = rest.substr(0, literal_end > 0 ? literal_end : QuackapiTokenLength(rest));
+	return "Unexpected " + (literal_end > 0 ? word : "\"" + word + "\"") + " in " + statement +
+	       ": expected a clause or AS <select>";
+}
+
+bool QuackapiIsHttpToken(const string &name) {
+	for (unsigned char c : name) {
+		if (c <= ' ' || c >= 0x7f || strchr("()<>@,;:\\\"/[]?={}", c)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool QuackapiParseWholeNumber(const string &text, int32_t &number) {
+	return QuackapiIsWholeNumber(text) && TryCast::Operation<string_t, int32_t>(string_t(text), number);
+}
+
 bool QuackapiConsumeParens(string &rest, string &inner) {
 	if (rest.empty() || rest[0] != '(') {
 		return false;
 	}
 	idx_t depth = 0;
-	bool quoted = false;
 	for (idx_t i = 0; i < rest.size(); i++) {
-		if (rest[i] == '\'') {
-			quoted = !quoted;
-		} else if (quoted) {
-			continue;
+		auto literal_end = QuackapiSkipLiteral(rest, i);
+		if (literal_end > i) {
+			i = literal_end - 1;
 		} else if (rest[i] == '(') {
 			depth++;
 		} else if (rest[i] == ')' && --depth == 0) {
@@ -144,14 +270,16 @@ bool QuackapiConsumeParens(string &rest, string &inner) {
 	return false;
 }
 
-string QuackapiConsumeOptions(string &rest,
-                              const std::function<string(const string &key, const string &value)> &apply) {
+string QuackapiConsumeOptions(string &rest, const std::function<string(const string &key, const string &value)> &apply,
+                              const string &repeatable) {
 	string options;
 	if (!QuackapiConsumeParens(rest, options)) {
 		return "WITH expects a parenthesized option list";
 	}
 
 	idx_t pos = 0;
+	case_insensitive_set_t seen;
+	string previous;
 	auto skip_space = [&]() {
 		while (pos < options.size() && StringUtil::CharacterIsSpace(options[pos])) {
 			pos++;
@@ -180,22 +308,35 @@ string QuackapiConsumeOptions(string &rest,
 			pos++;
 		}
 		if (pos >= options.size() || options[pos] != '=') {
-			return "WITH options: expected key=value (got key \"" + key + "\")";
+			if (key.empty() || StringUtil::CharacterIsDigit(key[0]) || !IsWordChar(key[0])) {
+				// What follows a value that is not one word, such as 3x or a-b, which reads as 3 x and a - b.
+				return "WITH options: the value of \"" + previous + "\" goes on after its first word; put it in quotes";
+			}
+			return "WITH options: expected key=value (got key \"" + key + "\"" +
+			       (previous.empty() ? ")" : " after the value of \"" + previous + "\")");
 		}
+		if (!seen.insert(key).second && key != repeatable) {
+			return key + " specified more than once";
+		}
+		previous = key;
 		pos++;
 		skip_space();
 		if (pos >= options.size()) {
 			return "WITH options: missing value for \"" + key + "\"";
 		}
 		string value;
-		if (options[pos] != '\'') {
-			value = read_until(",");
-			if (value == "-") { // DuckDB hands over -5 as two tokens
-				skip_space();
-				value += read_until(",");
-			}
-		} else if (!QuackapiReadQuoted(options, pos, value, pos)) {
+		if (options[pos] == '"' ? ReadDelimited(options, pos, '"', value, pos)
+		                        : QuackapiReadQuoted(options, pos, value, pos)) {
+			// 'text' or a "name".
+		} else if (options[pos] == '\'' || options[pos] == '"') {
 			return "Unterminated quoted value for \"" + key + "\"";
+		} else if (options[pos] == '-' || options[pos] == '+') {
+			// A sign is a token of its own, with a space after it.
+			value = options.substr(pos++, 1);
+			skip_space();
+			value += read_until(",");
+		} else {
+			value = read_until(",");
 		}
 		auto error = apply(key, value);
 		if (!error.empty()) {

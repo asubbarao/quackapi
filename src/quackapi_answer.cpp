@@ -20,6 +20,15 @@ constexpr const char *BODY_KEY = "quackapi_body";
 //! An error keeps its details in an unordered map, so header names carry their position.
 constexpr const char *HEADER_KEY = "quackapi_header_";
 
+//! httplib drops a header with a line break without a word, so a sign-in would lose its cookie.
+string OneLine(const char *column, const Value &value) {
+	auto text = value.ToString();
+	if (text.find_first_of("\r\n") != string::npos) {
+		throw InvalidInputException("quackapi: the column %s must not have a line break in it", column);
+	}
+	return text;
+}
+
 //! A list gives the header once for each element. NULL leaves it out.
 void AddHeader(const string &name, const Value &value, vector<std::pair<string, string>> &headers) {
 	if (value.IsNull()) {
@@ -169,7 +178,7 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer,
 	    StringUtil::Contains(lower, "violates check constraint") ||
 	    StringUtil::Contains(lower, "violates not-null constraint")) {
 		answer.status = 422;
-		answer.body = FieldBody(string(), hide_message ? "A value is not allowed" : message, "constraint");
+		answer.body = FieldBody(string(), hide_message ? "A value is not allowed" : message, "value_error");
 		return true;
 	}
 	return false;
@@ -232,7 +241,7 @@ void QuackapiControlColumns::Read(const DataChunk &chunk, idx_t row) {
 	if (location_col < count && !has_location) {
 		auto value = chunk.GetValue(location_col, row);
 		if (!value.IsNull() && !value.ToString().empty()) {
-			headers.emplace_back("Location", value.ToString());
+			headers.emplace_back("Location", QuackapiEscapeAddress(OneLine("location", value)));
 			has_location = true;
 		}
 	}

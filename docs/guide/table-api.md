@@ -67,6 +67,8 @@ A table can have one generated API. For a second version next to it, make a view
 CREATE API FOR TABLE documents_v2 AT '/documents' KEY 'doc_id' GROUP v2;`. A view does it for a table of an attached
 database too: `CREATE VIEW artist AS FROM shop.artist; CREATE API FOR TABLE artist;`. An API on a view only reads.
 
+A text key that is empty or holds a `/` cannot be used in a path. Such rows are only in the list.
+
 **A `WRITABLE` API without `REQUIRE` or a group that has a login can be written to by anyone who can reach the
 server.**
 
@@ -88,8 +90,9 @@ GET /tasks?status=open&due__lt=2027-01-01&title__contains=docs
 | `col__icontains=x` | contains x in any case |
 | `col__isnull=true` or `false` | is, or is not, `NULL` |
 
-A column called `limit`, `offset`, `sort` or `after` is filtered with `__eq`, as in `limit__eq=5`. List, struct, map
-and JSON columns take only `isnull`.
+A column called `limit`, `offset`, `sort` or `after` is filtered with `__eq`, as in `limit__eq=5`. `BOOLEAN` and `ENUM`
+columns cannot be compared with greater or less. List, struct, map, JSON, `UNION`, `BLOB`, `BIT`, `INTERVAL` and
+`BIGNUM` columns take only `isnull`.
 
 A parameter that is not a filter answers 422 and names it, so a misspelled filter does not quietly return every row.
 Names are looked up among the table's columns and values are always bound, so neither can carry SQL.
@@ -108,6 +111,9 @@ Prefer `after` for reading a whole table: pass the key of the last row you got. 
 when others are added or removed meanwhile, and later pages cost no more than the first. It follows the key's order,
 so it works with no `sort`, with `sort=id` and with `sort=-id`. With another sort, use `offset`.
 
+`after` needs a key that no two rows share. On a table whose key is not a primary key or unique it answers 422, because
+it would skip rows. quackapi cannot tell for a view, so give a view a key without duplicates and without `NULL`s.
+
 ## Request bodies
 
 A body is one JSON object with column names as keys. Every problem is reported at once, in the same shape as
@@ -120,19 +126,23 @@ curl -X POST localhost:8000/tasks -H 'Content-Type: application/json' -d '{"id":
 ```json
 {"detail":[
   {"loc":["body","colour"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"},
-  {"loc":["body","id"],"msg":"Input should be a valid integer","type":"type_error"},
+  {"loc":["body","id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"},
   {"loc":["body","title"],"msg":"Field required","type":"missing"},
-  {"loc":["body","due"],"msg":"Input should be a valid DATE","type":"type_error"}
+  {"loc":["body","due"],"msg":"Input should be a valid date or datetime, input is too short","type":"date_from_datetime_parsing"}
 ]}
 ```
 
 - A column is required when it is `NOT NULL` or the key and has no default. `POST` can leave out a key with a default,
   such as `DEFAULT nextval('ids')`.
-- The key cannot be changed. `PUT` and `PATCH` may repeat it in the body if it matches the path.
+- The key cannot be changed. `PUT` and `PATCH` may repeat it in the body if it matches the path. A text key is matched
+  letter for letter, also when its column has a collation such as `NOCASE`.
 - Generated columns cannot be written.
-- Numbers keep every digit, so a `DECIMAL` or `HUGEINT` arrives exactly as sent.
-- What a `GET` answers can be sent back in a `PUT`. The exceptions are a `UNION` column, written as
-  `{"tag": value}`, and a `BIGNUM` inside a list or struct, which DuckDB cannot read from JSON.
+- Values are stored as sent: numbers keep every digit, and text in a `JSON` column stays text, so `"123"` is stored as
+  the string, not as a number. A value that the column cannot hold exactly is a 422: `1.255` for a `DECIMAL(10,2)`, or a
+  time other than midnight for a `DATE`. A `TIMESTAMP` sent with an offset is stored in UTC.
+- What a `GET` answers can be sent back in a `PUT`. The exceptions are a `UNION` column, written as `{"tag": value}`,
+  a `BIGNUM` inside a list or struct, which DuckDB cannot read from JSON, and generated columns, which have to be left
+  out.
 
 | Answer | When |
 |--------|------|
