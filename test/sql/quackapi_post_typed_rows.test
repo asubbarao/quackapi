@@ -58,6 +58,9 @@ SELECT 1::INTEGER AS empty_i, 1.25::DECIMAL(6, 2) AS empty_d WHERE false;
 statement ok
 CREATE ROUTE post_bigrows POST '/post-bigrows' AS SELECT range AS n FROM range(10000);
 
+statement ok
+CREATE ROUTE big_failure GET '/big-failure' AS SELECT repeat('x', 100000) AS text, 500 AS response_status;
+
 query I
 SELECT * FROM quackapi_serve(29500, host := '127.0.0.1', access_log := false);
 ----
@@ -263,6 +266,12 @@ SELECT r.status = 200 AND r.error IS NOT NULL AND r.rows IS NULL
 FROM (SELECT quackapi_post('http://127.0.0.1:29500/post-bigrows', '') AS r);
 ----
 true
+
+# ... and to every status: an upstream that fails can send as much as one that does not.
+query III
+SELECT status, error, octet_length(body_blob) FROM quackapi_get('http://127.0.0.1:29500/big-failure');
+----
+500	response body exceeds quackapi_max_response_bytes	0
 
 statement ok
 RESET quackapi_max_response_bytes;

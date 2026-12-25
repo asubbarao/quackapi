@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 DUCKDB, EXTENSION = sys.argv[1], str(Path(sys.argv[2]).resolve())
-OPEN, CLOSED = 18961, 18962
+OPEN, CLOSED, HIDDEN = 18961, 18962, 18963
 
 SETUP = f"""
 LOAD '{EXTENSION}';
@@ -22,6 +22,11 @@ CREATE ROUTE typed POST '/typed' AS SELECT $name AS name;
 CREATE ROUTE files POST '/files' PARAM files UPLOAD[] AS
   SELECT f.filename AS name, f.size AS size, md5(f.content) AS sum FROM unnest($files) t(f);
 CREATE STREAM ticks WS '/ticks' AS SELECT 1 AS n;
+CREATE AUTH staff AS API_KEY;
+CREATE STREAM room WS '/rooms/:room' AS SELECT $room AS room;
+CREATE STREAM staff_room WS '/rooms/staff' REQUIRE staff AS SELECT 'staff' AS room;
+CREATE STREAM boom WS '/boom' AS
+  SELECT CASE WHEN $message::VARCHAR = 'x' THEN error('leak /etc/secret') ELSE 'ok' END AS n;
 """
 
 
@@ -101,25 +106,77 @@ def a_body_needs_its_content_type():
     check(status == 200, f"with Content-Type: {status}")
 
 
+def upgrade_request(path, host):
+    lines = [
+        f"GET {path} HTTP/1.1",
+        "Upgrade: websocket",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        f"Host: {host}",
+        "Connection: Upgrade",
+    ]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode()
+
+
+def upgrade(port, path, host):
+    with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
+        client.sendall(upgrade_request(path, host))
+        return int(client.recv(100).split()[1])
+
+
+def the_more_specific_websocket_answers():
+    check(upgrade(OPEN, "/rooms/lobby", "x") == 101, "a public WebSocket")
+    check(upgrade(OPEN, "/rooms/staff", "x") == 401, "a WebSocket with REQUIRE beside a public pattern")
+
+
 def nothing_gets_past_the_host_check():
     for path in ("/plain", "/page.html", "/docs", "/nowhere"):
         status, headers, _ = send(CLOSED, [f"GET {path} HTTP/1.1", "Host: evil.example"])
         check(status == 400, f"{path} with another host: {status}")
         check(headers.get("x-content-type-options") == "nosniff", f"{path}: security headers on a refusal")
-    websocket = [
-        "GET /ticks HTTP/1.1",
-        "Upgrade: websocket",
-        "Sec-WebSocket-Version: 13",
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-    ]
-    lines = [line for line in websocket] + ["Host: evil.example"]
-    with socket.create_connection(("127.0.0.1", CLOSED), timeout=20) as client:
-        client.sendall(("\r\n".join(lines + ["Connection: Upgrade"]) + "\r\n\r\n").encode())
-        check(client.recv(100).split()[1] == b"400", "a WebSocket with another host")
+    check(upgrade(CLOSED, "/ticks", "evil.example") == 400, "a WebSocket with another host")
     status, headers, body = send(CLOSED, ["GET /page.html HTTP/1.1", "Host: api.example"])
     check((status, body) == (200, b"<p>hi</p>"), f"static file: {status} {body}")
     check(headers.get("x-frame-options") == "DENY", "security headers on a static file")
     check(send(CLOSED, ["GET /health HTTP/1.1", "Host: 10.0.0.1"])[0] == 200, "a health check by address")
+
+
+def an_invalid_content_length_is_refused():
+    # Otherwise what it announces as a body would be read as the next request.
+    smuggled = b"GET /plain HTTP/1.1\r\nHost: x\r\n\r\n"
+    for value in (b"+5", b"-5", b"5 5", b"0x5", b"", b"9" * 40):
+        with socket.create_connection(("127.0.0.1", OPEN), timeout=20) as client:
+            client.sendall(b"GET /plain HTTP/1.1\r\nHost: x\r\nContent-Length: " + value + b"\r\n\r\n" + smuggled)
+            answer = b""
+            while chunk := client.recv(65536):
+                answer += chunk
+        check(answer.split()[1] == b"400", f"Content-Length {value!r} is refused: {answer[:40]}")
+        check(answer.count(b"HTTP/1.1 ") == 1, f"Content-Length {value!r} smuggled a second request: {answer[:80]}")
+
+
+def websocket_close_reason(port, path, text):
+    """Send one masked text message and return everything the server sends until it hangs up."""
+    mask = b"\x01\x02\x03\x04"
+    frame = bytes([0x81, 0x80 | len(text)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(text))
+    with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
+        client.sendall(upgrade_request(path, "x"))
+        answer = b""
+        while b"\r\n\r\n" not in answer:
+            answer += client.recv(1)
+        client.sendall(frame)
+        answer = b""
+        # A close frame: two bytes of header, two of status, then the reason.
+        while len(answer) < 2 or len(answer) < 2 + answer[1]:
+            chunk = client.recv(500)
+            check(chunk, f"{path} closed without a reason: {answer!r}")
+            answer += chunk
+        return answer[4 : 2 + answer[1]].decode()
+
+
+def a_websocket_error_honours_hide_errors():
+    check("leak /etc/secret" in websocket_close_reason(OPEN, "/boom", b"x"), "the error, unless it is hidden")
+    reason = websocket_close_reason(HIDDEN, "/boom", b"x")
+    check(reason == "Internal Server Error", f"hide_errors on a WebSocket: {reason}")
 
 
 def main():
@@ -129,6 +186,7 @@ def main():
 SELECT * FROM quackapi_serve({OPEN}, http_client := 'httplib', access_log := false);
 SELECT * FROM quackapi_serve({CLOSED}, http_client := 'httplib', access_log := false, static_dir := '{folder}',
   trusted_hosts := 'api.example', security_headers := true, strict_content_type := false);
+SELECT * FROM quackapi_serve({HIDDEN}, http_client := 'httplib', access_log := false, hide_errors := true);
 """
         with subprocess.Popen([DUCKDB, "-unsigned"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True) as db:
             try:
@@ -136,9 +194,13 @@ SELECT * FROM quackapi_serve({CLOSED}, http_client := 'httplib', access_log := f
                 db.stdin.flush()
                 wait(db, OPEN)
                 wait(db, CLOSED)
+                wait(db, HIDDEN)
                 requests_reach_the_handler()
                 a_body_needs_its_content_type()
                 nothing_gets_past_the_host_check()
+                the_more_specific_websocket_answers()
+                an_invalid_content_length_is_refused()
+                a_websocket_error_honours_hide_errors()
             finally:
                 db.kill()
     print("Web edge: ok")

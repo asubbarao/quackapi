@@ -292,6 +292,7 @@ CREATE GRAPHQL FOR TABLE users, posts WRITABLE (CREATE, UPDATE);
 ```
 
 `SET GLOBAL quackapi_graphql_allow_all = true` opens every table in `main` to every caller, for reading.
+Quackapi's own tables, which hold job results and other stored answers, stay out.
 
 ### CREATE GRAPHQL RELATION
 
@@ -342,7 +343,8 @@ CREATE [OR REPLACE] QUEUE <name>
   [WITH (
      max_attempts=<n>,                 -- default 3; range 1..1000
      visibility_timeout='30s'|30,      -- s/m/h suffix or seconds
-     backoff_base_seconds=<n>          -- default 2; 0 = immediate
+     backoff_base_seconds=<n>,         -- default 2; 0 = immediate
+     keep='168h'                       -- delete done and dead jobs after this time; default: never
   )];
 
 DROP QUEUE <name>;

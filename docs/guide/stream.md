@@ -122,6 +122,9 @@ whole upstream response and does not forward its incremental output as SSE.
 every poll goes on from the event before, and a browser that reconnects sends the id back as `Last-Event-ID`. It is NULL until
 the first event, unless the client passes one.
 
+A stream that has had nothing to send for 15 seconds sends an empty comment, which browsers ignore. It keeps proxies from
+closing the connection, and shows the server that a client is gone.
+
 ```sql
 CREATE STREAM new_orders GET '/orders/new' WITH (interval='250ms') AS
 SELECT id, item, total FROM orders WHERE id > coalesce($last_id::BIGINT, 0) ORDER BY id;
@@ -161,8 +164,8 @@ ws.onopen = () => ws.send('hello');
   A plain HTTP request to a WS path gets 426.
 - Open SSE and WebSocket sessions do not use up the workers that answer requests. Up to `max_streams` (1,000 unless
   you set it) can be open at once. On Windows each holds a worker, and at most half of `worker_threads` can be open.
-- A failed SELECT closes with 1011 and the error as the reason; going past
-  `max_response_bytes` for the whole session closes with 1009.
+- A failed SELECT closes with 1011 and the error as the reason, or `Internal Server Error` with `hide_errors`; going
+  past `max_response_bytes` for the whole session closes with 1009.
 - `quackapi_stop` closes open sessions within 100 ms. A client that stops partway
   through a frame is dropped after the serve `read_timeout_sec`.
 - The access log gets one row when each session ends: status 101 for WebSocket, 200 for SSE.
@@ -184,6 +187,8 @@ SELECT id, status FROM jobs WHERE owner = $claims_sub;
 - The credential is checked before anything runs. Without a valid one the answer is 401, for a WebSocket too.
 - A browser's `EventSource` and `WebSocket` cannot send an `Authorization` header. Give the scheme a
   [cookie](auth.md#your-own-sessions).
+- When the stream or its auth scheme is replaced or dropped, or a policy on its tables changes, open connections end: SSE closes, a
+  WebSocket closes with 1012. The client reconnects and gets what holds now.
 - When the token or API key that opened a stream expires, or the key is revoked, the stream ends: SSE closes, a
   WebSocket closes with 1008 `token expired` or `API key expired or revoked`. The client signs in again and reconnects.
 - Opening a stream counts as one request of an [API key](api-keys.md)'s quota, however long it stays open.
@@ -200,6 +205,8 @@ A stream without `REQUIRE` is public.
 
 - Streams are **not** listed in `quackapi_routes()` — use `quackapi_streams()`.
 - Path must start with `/`.
+- Of two streams that match, the one that says more about the path wins, as with routes: `/events/admin` over
+  `/events/:topic`.
 - Ordinary routes win over an SSE stream on the same path; a WebSocket upgrade only ever reaches WS streams.
 
 ```sql

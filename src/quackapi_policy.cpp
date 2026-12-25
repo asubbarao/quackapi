@@ -15,6 +15,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -38,7 +39,11 @@
 #include "duckdb/parser/parsed_data/alter_database_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/expression_barrier.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 
 #include "quackapi_clause.hpp"
@@ -161,7 +166,10 @@ string SubstituteValPlaceholder(const string &expr, const string &replacement) {
 // quoted identifier cannot silently target a different object.
 string BuildSecureSubqueryQuoted(const string &physical_relation, const string &where_expr_or_empty,
                                  const vector<std::pair<string, string>> &masked_cols) {
-	auto where_sql = where_expr_or_empty.empty() ? string() : " WHERE (" + where_expr_or_empty + ")";
+	// The barrier marks the filter for SecurePolicies. It covers masks too: only rows that all pass a filter show
+	// their statistics.
+	auto where_sql =
+	    " WHERE __internal_barrier((" + (where_expr_or_empty.empty() ? "true" : where_expr_or_empty) + ")::BOOLEAN)";
 	if (masked_cols.empty()) {
 		return "SELECT * FROM " + physical_relation + where_sql;
 	}
@@ -782,12 +790,12 @@ bool RewritePolicySelect(SelectStatement &statement, PolicyRewriteContext &ctx) 
 
 //! The policies bound to one table. False when the request has to be refused; `ctx` then says why.
 bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &identity, QuackapiTablePolicy &policy) {
-	const QuackapiRowAccessBinding *rap_binding = nullptr;
+	// Several bindings can protect one table: with a database per tenant, each tenant's table may carry its own.
+	vector<reference<const QuackapiRowAccessBinding>> filters;
 	vector<reference<const QuackapiMaskingBinding>> masks;
 	for (auto &binding : ctx.rap_bindings) {
 		if (ctx.Protects(binding.table_name, identity)) {
-			rap_binding = &binding;
-			break;
+			filters.push_back(binding);
 		}
 	}
 	for (auto &binding : ctx.mask_bindings) {
@@ -798,7 +806,7 @@ bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &ident
 	if (!ctx.error.empty()) {
 		return false;
 	}
-	if (!rap_binding && masks.empty()) {
+	if (filters.empty() && masks.empty()) {
 		return true;
 	}
 	policy.bound = true;
@@ -807,13 +815,15 @@ bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &ident
 		return false;
 	}
 	auto &state = QuackapiState::Get(ctx.db);
-	if (rap_binding) {
+	for (auto &entry : filters) {
+		auto &binding = entry.get();
 		QuackapiRowAccessPolicy rap;
-		if (!state.GetRowAccessPolicy(rap_binding->policy_name, rap)) {
+		if (!state.GetRowAccessPolicy(binding.policy_name, rap)) {
 			ctx.Reject("row-access policy binding references a missing policy");
 			return false;
 		}
-		policy.row_filter = ReplacePolicyIdentifiers(rap.expression, rap.arg_columns, rap_binding->columns);
+		auto filter = "(" + ReplacePolicyIdentifiers(rap.expression, rap.arg_columns, binding.columns) + ")";
+		policy.row_filter += (policy.row_filter.empty() ? "" : " AND ") + filter;
 	}
 	for (auto &entry : masks) {
 		auto &binding = entry.get();
@@ -822,9 +832,12 @@ bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &ident
 			ctx.Reject("masking policy binding references a missing policy");
 			return false;
 		}
-		policy.masks.emplace_back(
+		std::pair<string, string> masked(
 		    binding.column_name,
 		    SubstituteValPlaceholder(mask.expression, QuackapiQuoteIdentifier(binding.column_name)));
+		if (std::find(policy.masks.begin(), policy.masks.end(), masked) == policy.masks.end()) {
+			policy.masks.push_back(std::move(masked));
+		}
 	}
 	return true;
 }
@@ -1346,15 +1359,6 @@ bool QuackapiGetTableWritePolicy(DatabaseInstance &db, const string &table_name,
 	return allowed;
 }
 
-bool HandlerTouchesPoliciedTable(DatabaseInstance &db, const string &handler_sql, const string &tenant_database) {
-	bool deny_unauthenticated = false;
-	string policy_error;
-	string rewritten;
-	RewriteHandlerWithPoliciesAst(db, handler_sql, false, deny_unauthenticated, policy_error, tenant_database,
-	                              rewritten);
-	return deny_unauthenticated || !policy_error.empty();
-}
-
 string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &handler_sql, bool authenticated,
                                   bool &deny_unauthenticated, string &policy_error, const string &tenant_database) {
 	string parsed_rewrite;
@@ -1445,12 +1449,37 @@ void CheckRename(PlannerExtensionInput &input, BoundStatement &statement) {
 	}
 }
 
+//! DuckDB may run the conditions of a handler before the filter of a policy, and an error in one of them quotes the
+//! value that it failed on. So each protected table becomes a secure view: what can throw then only sees the rows
+//! that passed the filter, and everything else is still pushed down to the scan.
+void SecurePolicies(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	for (auto &child : plan->children) {
+		SecurePolicies(input, child);
+	}
+	if (plan->type != LogicalOperatorType::LOGICAL_PROJECTION ||
+	    plan->children[0]->type != LogicalOperatorType::LOGICAL_FILTER) {
+		return;
+	}
+	auto &conditions = plan->children[0]->expressions;
+	if (conditions.size() != 1 || !ExpressionBarrier::IsBarrier(*conditions[0])) {
+		return;
+	}
+	auto condition = std::move(conditions[0]->Cast<BoundFunctionExpression>().GetChildrenMutable()[0]);
+	conditions[0] = std::move(condition);
+	LogicalFilter::SplitPredicates(conditions);
+	plan = make_uniq<LogicalSecureView>("policy", std::move(plan));
+}
+
 } // namespace
 
 void RegisterQuackapiPolicyGuard(DatabaseInstance &db) {
+	auto &config = DBConfig::GetConfig(db);
 	PlannerExtension extension;
 	extension.post_bind_function = CheckRename;
-	PlannerExtension::Register(DBConfig::GetConfig(db), std::move(extension));
+	PlannerExtension::Register(config, std::move(extension));
+	OptimizerExtension optimizer;
+	optimizer.pre_optimize_function = SecurePolicies;
+	OptimizerExtension::Register(config, std::move(optimizer));
 }
 
 ParserExtension PolicyDdlParserExtension() {

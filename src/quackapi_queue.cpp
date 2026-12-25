@@ -136,12 +136,24 @@ string ApplyQueueOption(QuackapiQueue &queue, const string &key, const string &v
 		           ? "backoff_base_seconds must be between 0 and 3600"
 		           : string();
 	}
-	return "Unknown QUEUE option \"" + key + "\" — expected max_attempts, visibility_timeout, backoff_base_seconds";
+	if (key == "keep") {
+		static const QuackapiDurationRule RULE {"duration", "keep must be at least 1 second", false, 86400LL * 365};
+		int64_t milliseconds = 0;
+		string error;
+		if (!QuackapiParseDuration(value, RULE, milliseconds, error)) {
+			return "keep: " + error;
+		}
+		queue.keep_sec = milliseconds / 1000;
+		return queue.keep_sec < 1 ? "keep must be at least 1 second" : string();
+	}
+	return "Unknown QUEUE option \"" + key +
+	       "\" — expected max_attempts, visibility_timeout, backoff_base_seconds, keep";
 }
 
 //! Grammar:
 //!   CREATE [OR REPLACE] QUEUE <name>
-//!     [WITH ( max_attempts=<n> , visibility_timeout='30s'|30 , backoff_base_seconds=<n> )]
+//!     [WITH ( max_attempts=<n> , visibility_timeout='30s'|30 , backoff_base_seconds=<n> ,
+//!            keep='168h' )]
 //!   DROP QUEUE <name>
 ParserExtensionParseResult QueueDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -222,8 +234,8 @@ int64_t InsertJob(Connection &con, const string &queue_name, const string &paylo
 	string sql =
 	    StringUtil::Format("INSERT INTO %squackapi_jobs "
 	                       "(id, queue, payload, status, attempts, max_attempts, visible_at, created_at, updated_at) "
-	                       "SELECT nextval(%s), %s, %s, 'pending', 0, %d, "
-	                       "now()::TIMESTAMP, now()::TIMESTAMP, now()::TIMESTAMP "
+	                       "SELECT nextval(%s), %s, %s, 'pending', 0, %d, " QUACKAPI_UTC_NOW ", " QUACKAPI_UTC_NOW
+	                       ", " QUACKAPI_UTC_NOW " "
 	                       "RETURNING id",
 	                       shared, QuackapiQuoteLiteral(shared + "quackapi_job_seq"), QuackapiQuoteLiteral(queue_name),
 	                       QuackapiQuoteLiteral(payload_json), max_att);
@@ -258,8 +270,8 @@ void RecoverExpiredJobs(Connection &con, const string &queue_name) {
 	// path. Dead-letter it before claiming so an upgrade cannot create attempt
 	// max_attempts + 1.
 	string exhausted_pending_sql =
-	    StringUtil::Format("UPDATE quackapi_jobs SET status = 'dead', visible_at = now()::TIMESTAMP, "
-	                       "updated_at = now()::TIMESTAMP, worker_id = NULL, "
+	    StringUtil::Format("UPDATE quackapi_jobs SET status = 'dead', visible_at = " QUACKAPI_UTC_NOW ", "
+	                       "updated_at = " QUACKAPI_UTC_NOW ", worker_id = NULL, "
 	                       "last_error = COALESCE(last_error, 'attempt limit reached before delivery') "
 	                       "WHERE queue = %s AND status = 'pending' AND attempts >= max_attempts",
 	                       QuackapiQuoteLiteral(queue_name));
@@ -269,20 +281,21 @@ void RecoverExpiredJobs(Connection &con, const string &queue_name) {
 	// A timed-out final delivery is terminal. Other timed-out deliveries become
 	// pending atomically with the state transition and can be claimed below.
 	string exhausted_running_sql =
-	    StringUtil::Format("UPDATE quackapi_jobs SET status = 'dead', visible_at = now()::TIMESTAMP, "
-	                       "updated_at = now()::TIMESTAMP, worker_id = NULL, "
+	    StringUtil::Format("UPDATE quackapi_jobs SET status = 'dead', visible_at = " QUACKAPI_UTC_NOW ", "
+	                       "updated_at = " QUACKAPI_UTC_NOW ", worker_id = NULL, "
 	                       "last_error = 'visibility lease expired after maximum attempts' "
 	                       "WHERE queue = %s AND status = 'running' "
-	                       "AND visible_at <= now()::TIMESTAMP AND attempts >= max_attempts",
+	                       "AND visible_at <= " QUACKAPI_UTC_NOW " AND attempts >= max_attempts",
 	                       QuackapiQuoteLiteral(queue_name));
 	auto exhausted_running = con.Query(exhausted_running_sql);
 	CheckQuery(exhausted_running, "dequeue exhausted-running sweep");
 
-	string retry_sql = StringUtil::Format("UPDATE quackapi_jobs SET status = 'pending', visible_at = now()::TIMESTAMP, "
-	                                      "updated_at = now()::TIMESTAMP, worker_id = NULL "
-	                                      "WHERE queue = %s AND status = 'running' "
-	                                      "AND visible_at <= now()::TIMESTAMP AND attempts < max_attempts",
-	                                      QuackapiQuoteLiteral(queue_name));
+	string retry_sql =
+	    StringUtil::Format("UPDATE quackapi_jobs SET status = 'pending', visible_at = " QUACKAPI_UTC_NOW ", "
+	                       "updated_at = " QUACKAPI_UTC_NOW ", worker_id = NULL "
+	                       "WHERE queue = %s AND status = 'running' "
+	                       "AND visible_at <= " QUACKAPI_UTC_NOW " AND attempts < max_attempts",
+	                       QuackapiQuoteLiteral(queue_name));
 	auto retry = con.Query(retry_sql);
 	CheckQuery(retry, "dequeue expiry sweep");
 }
@@ -295,15 +308,15 @@ unique_ptr<QueryResult> ClaimPendingJobs(Connection &con, const string &queue_na
 	                       "status = 'running', "
 	                       "attempts = attempts + 1, "
 	                       "delivery_generation = delivery_generation + 1, "
-	                       "visible_at = now()::TIMESTAMP + to_seconds(%d), "
-	                       "updated_at = now()::TIMESTAMP, "
+	                       "visible_at = " QUACKAPI_UTC_NOW " + to_seconds(%d), "
+	                       "updated_at = " QUACKAPI_UTC_NOW ", "
 	                       "worker_id = NULL "
 	                       "WHERE id IN ("
 	                       "  SELECT id FROM quackapi_jobs "
 	                       "  WHERE queue = %s "
 	                       "    AND status = 'pending' "
 	                       "    AND attempts < max_attempts "
-	                       "    AND visible_at <= now()::TIMESTAMP "
+	                       "    AND visible_at <= " QUACKAPI_UTC_NOW " "
 	                       "    AND (%s) "
 	                       "  ORDER BY id LIMIT %d"
 	                       ") "
@@ -380,12 +393,21 @@ TableFunction DequeueFunction(vector<LogicalType> arguments) {
 // quackapi_ack(queue, job_id, delivery_generation) → BOOLEAN
 //===--------------------------------------------------------------------===//
 
-//! The delivery is still this worker's: not finished, not claimed again, and its lease has not run out.
-string HeldDelivery(const string &queue_name, int64_t job_id, int64_t delivery_generation) {
-	return StringUtil::Format("WHERE id = %lld AND queue = %s AND status = 'running' "
-	                          "AND delivery_generation = %lld AND visible_at > now()::TIMESTAMP ",
+//! Until when a worker holds the job it claimed.
+enum class HoldsUntil : uint8_t {
+	//! The end of its lease, as the SQL functions promise.
+	LEASE_ENDS,
+	//! Somebody else takes the job. For quackapi's own workers: after the machine slept or its clock was set, their
+	//! lease has run out, but as long as nobody noticed there is no reason to do the work twice.
+	TAKEN_OVER
+};
+
+//! The delivery is still this worker's: not finished and not claimed again.
+string HeldDelivery(const string &queue_name, int64_t job_id, int64_t delivery_generation, HoldsUntil until) {
+	return StringUtil::Format("WHERE id = %lld AND queue = %s AND status = 'running' AND delivery_generation = %lld%s ",
 	                          static_cast<long long>(job_id), QuackapiQuoteLiteral(queue_name),
-	                          static_cast<long long>(delivery_generation));
+	                          static_cast<long long>(delivery_generation),
+	                          until == HoldsUntil::LEASE_ENDS ? " AND visible_at > " QUACKAPI_UTC_NOW : "");
 }
 
 //! Runs `sql`, an UPDATE ... RETURNING of one held delivery, and `also` in one transaction. False, and nothing
@@ -408,12 +430,13 @@ bool ChangeDelivery(Connection &con, const string &sql, const string &what,
 }
 
 bool AckJob(DatabaseInstance &db, const string &queue_name, int64_t job_id, int64_t delivery_generation,
-            const quackapi_delivery_step_t &also = nullptr) {
+            HoldsUntil until = HoldsUntil::LEASE_ENDS, const quackapi_delivery_step_t &also = nullptr) {
 	std::lock_guard<std::mutex> lock(QuackapiState::Get(db).DequeueClaimMutex());
 	Connection con(db);
 	return ChangeDelivery(con,
-	                      "UPDATE quackapi_jobs SET status = 'done', updated_at = now()::TIMESTAMP, worker_id = NULL " +
-	                          HeldDelivery(queue_name, job_id, delivery_generation) + "RETURNING id",
+	                      "UPDATE quackapi_jobs SET status = 'done', updated_at = " QUACKAPI_UTC_NOW
+	                      ", worker_id = NULL " +
+	                          HeldDelivery(queue_name, job_id, delivery_generation, until) + "RETURNING id",
 	                      "ack", also);
 }
 
@@ -423,14 +446,15 @@ bool AckJob(DatabaseInstance &db, const string &queue_name, int64_t job_id, int6
 
 //! `also` runs only when the job is dead. A negative `delay_sec` uses the queue's backoff.
 string NackJob(DatabaseInstance &db, const QuackapiQueue &q, int64_t job_id, int64_t delivery_generation, bool requeue,
-               const string &error, int32_t delay_sec = -1, const quackapi_delivery_step_t &also = nullptr) {
+               const string &error, HoldsUntil until = HoldsUntil::LEASE_ENDS, int32_t delay_sec = -1,
+               const quackapi_delivery_step_t &also = nullptr) {
 	auto &qa = QuackapiState::Get(db);
 	std::lock_guard<std::mutex> lock(qa.DequeueClaimMutex());
 
 	// The shared delivery lock keeps this read and conditional transition one
 	// queue operation. The generation + unexpired-lease predicate is repeated in
 	// the UPDATE so the ownership proof remains explicit in the SQL itself.
-	const auto held = HeldDelivery(q.name, job_id, delivery_generation);
+	const auto held = HeldDelivery(q.name, job_id, delivery_generation, until);
 	Connection con(db);
 	auto read = con.Query("SELECT attempts, max_attempts FROM quackapi_jobs " + held);
 	CheckQuery(read, "nack read");
@@ -449,8 +473,8 @@ string NackJob(DatabaseInstance &db, const QuackapiQueue &q, int64_t job_id, int
 	}
 	const string status = to_dead ? "dead" : "pending";
 	auto sql = StringUtil::Format("UPDATE quackapi_jobs SET status = '%s', "
-	                              "visible_at = now()::TIMESTAMP + to_seconds(%d), "
-	                              "last_error = %s, updated_at = now()::TIMESTAMP, worker_id = NULL ",
+	                              "visible_at = " QUACKAPI_UTC_NOW " + to_seconds(%d), "
+	                              "last_error = %s, updated_at = " QUACKAPI_UTC_NOW ", worker_id = NULL ",
 	                              status, to_dead ? 0 : backoff, QuackapiQuoteLiteral(error.empty() ? "nack" : error)) +
 	           held + "RETURNING id";
 	return ChangeDelivery(con, sql, "nack", to_dead ? also : nullptr) ? status : "stale";
@@ -460,14 +484,16 @@ string NackJob(DatabaseInstance &db, const QuackapiQueue &q, int64_t job_id, int
 // quackapi_renew(queue, job_id, delivery_generation) → BOOLEAN
 //===--------------------------------------------------------------------===//
 
-bool RenewJob(DatabaseInstance &db, const QuackapiQueue &q, int64_t job_id, int64_t delivery_generation) {
+bool RenewJob(DatabaseInstance &db, const QuackapiQueue &q, int64_t job_id, int64_t delivery_generation,
+              HoldsUntil until = HoldsUntil::LEASE_ENDS) {
 	std::lock_guard<std::mutex> lock(QuackapiState::Get(db).DequeueClaimMutex());
 	Connection con(db);
 	return ChangeDelivery(con,
-	                      StringUtil::Format("UPDATE quackapi_jobs SET visible_at = now()::TIMESTAMP + to_seconds(%d), "
-	                                         "updated_at = now()::TIMESTAMP ",
+	                      StringUtil::Format("UPDATE quackapi_jobs SET visible_at = " QUACKAPI_UTC_NOW
+	                                         " + to_seconds(%d), "
+	                                         "updated_at = " QUACKAPI_UTC_NOW " ",
 	                                         q.visibility_timeout_sec) +
-	                          HeldDelivery(q.name, job_id, delivery_generation) + "RETURNING id",
+	                          HeldDelivery(q.name, job_id, delivery_generation, until) + "RETURNING id",
 	                      "renew");
 }
 
@@ -552,13 +578,13 @@ vector<QueueEntry> SnapshotQueueEntries(ClientContext &context, const vector<Val
 	// depth = claimable (pending OR running with expired lease)
 	// in_flight = running with active lease
 	// dead = dead
-	auto res =
-	    con.Query("SELECT queue, "
-	              "count(*) FILTER (WHERE status = 'pending' OR "
-	              "  (status = 'running' AND visible_at <= now()::TIMESTAMP))::BIGINT AS depth, "
-	              "count(*) FILTER (WHERE status = 'running' AND visible_at > now()::TIMESTAMP)::BIGINT AS in_flight, "
-	              "count(*) FILTER (WHERE status = 'dead')::BIGINT AS dead "
-	              "FROM quackapi_jobs GROUP BY queue");
+	auto res = con.Query("SELECT queue, "
+	                     "count(*) FILTER (WHERE status = 'pending' OR "
+	                     "  (status = 'running' AND visible_at <= " QUACKAPI_UTC_NOW "))::BIGINT AS depth, "
+	                     "count(*) FILTER (WHERE status = 'running' AND visible_at > " QUACKAPI_UTC_NOW
+	                     ")::BIGINT AS in_flight, "
+	                     "count(*) FILTER (WHERE status = 'dead')::BIGINT AS dead "
+	                     "FROM quackapi_jobs GROUP BY queue");
 	if (res->HasError()) {
 		return entries;
 	}
@@ -600,7 +626,7 @@ bool QuackapiClaimJob(DatabaseInstance &db, const QuackapiQueue &queue, const st
 	Connection con(db);
 	// Most polls find nothing: look before taking the lock and writing.
 	auto due = con.Query("SELECT 1 FROM quackapi_jobs WHERE queue = " + QuackapiQuoteLiteral(queue.name) +
-	                     " AND status IN ('pending', 'running') AND visible_at <= now()::TIMESTAMP LIMIT 1");
+	                     " AND status IN ('pending', 'running') AND visible_at <= " QUACKAPI_UTC_NOW " LIMIT 1");
 	CheckQuery(due, "poll");
 	if (due->RowCount() == 0) {
 		return false;
@@ -615,20 +641,46 @@ bool QuackapiClaimJob(DatabaseInstance &db, const QuackapiQueue &queue, const st
 	delivery.job_id = res->Collection().GetValue(0, 0).GetValue<int64_t>();
 	delivery.payload = res->Collection().GetValue(2, 0).GetValue<string>();
 	delivery.generation = res->Collection().GetValue(8, 0).GetValue<int64_t>();
+	delivery.max_attempts = res->Collection().GetValue(5, 0).GetValue<int32_t>();
 	return true;
 }
 
 bool QuackapiFinishJob(DatabaseInstance &db, const QuackapiDelivery &delivery, const quackapi_delivery_step_t &also) {
-	return AckJob(db, delivery.queue.name, delivery.job_id, delivery.generation, also);
+	return AckJob(db, delivery.queue.name, delivery.job_id, delivery.generation, HoldsUntil::TAKEN_OVER, also);
 }
 
 string QuackapiFailJob(DatabaseInstance &db, const QuackapiDelivery &delivery, bool retry, const string &error,
                        int32_t delay_sec, const quackapi_delivery_step_t &when_dead) {
-	return NackJob(db, delivery.queue, delivery.job_id, delivery.generation, retry, error, delay_sec, when_dead);
+	return NackJob(db, delivery.queue, delivery.job_id, delivery.generation, retry, error, HoldsUntil::TAKEN_OVER,
+	               delay_sec, when_dead);
+}
+
+string QuackapiReturnJob(DatabaseInstance &db, const QuackapiDelivery &delivery) {
+	std::lock_guard<std::mutex> lock(QuackapiState::Get(db).DequeueClaimMutex());
+	Connection con(db);
+	const bool held = ChangeDelivery(
+	    con,
+	    "UPDATE quackapi_jobs SET status = 'pending', attempts = attempts - 1, visible_at = " QUACKAPI_UTC_NOW
+	    ", updated_at = " QUACKAPI_UTC_NOW ", worker_id = NULL " +
+	        HeldDelivery(delivery.queue.name, delivery.job_id, delivery.generation, HoldsUntil::TAKEN_OVER) +
+	        "RETURNING id",
+	    "return");
+	return held ? "pending" : "stale";
+}
+
+idx_t QuackapiPurgeQueue(Connection &con, const string &queue, int64_t keep_sec, idx_t limit, const string &condition) {
+	auto result = con.Query(StringUtil::Format(
+	    "DELETE FROM quackapi_jobs WHERE id IN (SELECT id FROM quackapi_jobs WHERE queue = %s "
+	    "AND status IN ('done', 'dead') AND (%s) AND updated_at <= " QUACKAPI_UTC_NOW " - to_seconds(%lld) LIMIT %llu) "
+	    "RETURNING 1",
+	    QuackapiQuoteLiteral(queue), condition, static_cast<long long>(keep_sec),
+	    static_cast<unsigned long long>(limit)));
+	CheckQuery(result, "purge");
+	return result->RowCount();
 }
 
 bool QuackapiRenewJob(DatabaseInstance &db, const QuackapiDelivery &delivery) {
-	return RenewJob(db, delivery.queue, delivery.job_id, delivery.generation);
+	return RenewJob(db, delivery.queue, delivery.job_id, delivery.generation, HoldsUntil::TAKEN_OVER);
 }
 
 //===--------------------------------------------------------------------===//

@@ -485,10 +485,6 @@ string StaticStatement::Apply(ClientContext &context) {
 	return StringUtil::Format("Static folder %s: %s from %s", folder.name, folder.prefix, folder.directory);
 }
 
-Value TextOrNull(const string &text) {
-	return text.empty() ? Value(LogicalType::VARCHAR) : Value(text);
-}
-
 } // namespace
 
 ParserExtension StaticDdlParserExtension() {
@@ -512,12 +508,12 @@ TableFunction GetQuackapiStaticsFunction() {
 		    return {Value(folder.name),
 		            Value(folder.prefix),
 		            Value(folder.directory),
-		            TextOrNull(folder.require_auth),
-		            TextOrNull(folder.group_name),
+		            QuackapiTextOrNull(folder.require_auth),
+		            QuackapiTextOrNull(folder.group_name),
 		            Value::BOOLEAN(folder.fallback),
 		            Value::BOOLEAN(folder.download),
 		            Value::BIGINT(folder.max_age_sec),
-		            TextOrNull(folder.require_scope)};
+		            QuackapiTextOrNull(folder.require_scope)};
 	    });
 }
 

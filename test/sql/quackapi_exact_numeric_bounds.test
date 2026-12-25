@@ -100,3 +100,22 @@ SELECT contains(decode(body), '"minimum":9007199254740993'),
 FROM quackapi_request('GET', '/openapi.json');
 ----
 true	true
+
+# NaN is above no limit and below none.
+statement ok
+CREATE ROUTE not_nan POST '/not-nan' PARAM x DOUBLE GE 1 AS SELECT $x AS x;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/not-nan', '{"x":"nan"}');
+----
+422	{"detail":[{"loc":["body","x"],"msg":"Input should be a finite number","type":"finite_number"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/not-nan?x=-NaN');
+----
+422	{"detail":[{"loc":["query","x"],"msg":"Input should be a finite number","type":"finite_number"}]}
+
+query I
+SELECT status FROM quackapi_request('POST', '/not-nan', '{"x":1}');
+----
+200

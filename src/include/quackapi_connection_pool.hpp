@@ -91,6 +91,9 @@ public:
 
 	//! Called by a worker whose request became a stream: it no longer counts as one of the workers.
 	static void CurrentRequestStreams();
+	//! Called by a worker when it starts to read a request body, and when it has all of it. A client that takes long to
+	//! send one holds its thread, but not the place of a worker.
+	static void CurrentRequestReceives(bool receiving);
 
 	bool enqueue(std::function<void()> fn) override;
 	//! Answers the requests that already arrived, then joins the workers and closes the rest.
@@ -108,11 +111,18 @@ private:
 		//! steady_clock ticks since it took its request. 0 = waiting for one.
 		std::atomic<int64_t> busy_since {0};
 		std::atomic<bool> streaming {false};
+		std::atomic<bool> receiving {false};
 		//! Set when a resting worker is put back to work. Guarded by staff_mutex.
 		bool recalled = false;
+		//! The memory releases this thread took part in; see QuackapiReturnThreadMemory. Only the thread reads it.
+		uint64_t memory_releases = 0;
+		//! Has read a body that took long to arrive, and waits for its turn. Guarded by staff_mutex.
+		bool waiting = false;
 	};
 
 	void Work(Worker &self);
+	//! Waits until one more thread may work on a request, after `self` has read a body that took long to arrive.
+	void TakePlace(Worker &self);
 	//! Starts the threads that are missing, and joins the ones that left.
 	void Staff();
 	//! True when there are more threads than needed and this one is to end.

@@ -14,7 +14,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "yyjson.hpp"
+#include "quackapi_yyjson.hpp"
 
 #include "quackapi_dependencies.hpp"
 #include "quackapi_limits.hpp"
@@ -34,21 +34,9 @@ namespace {
 // Comparing two answers
 //===--------------------------------------------------------------------===//
 
-using JsonDocument = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
-
-JsonDocument ReadJson(const string &text) {
-	return JsonDocument(yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free);
-}
-
-string JsonText(yyjson_val *value) {
-	size_t size = 0;
-	std::unique_ptr<char, decltype(&free)> text(yyjson_val_write(value, YYJSON_WRITE_NOFLAG, &size), free);
-	return text ? string(text.get(), size) : string();
-}
-
 string ShortJson(yyjson_val *value) {
 	constexpr idx_t MAX_LENGTH = 60;
-	auto text = JsonText(value);
+	auto text = QuackapiWriteJson(value);
 	if (text.size() <= MAX_LENGTH) {
 		return text;
 	}
@@ -84,7 +72,7 @@ public:
 			yyjson_arr_foreach(before, index, count, old_item) {
 				Compare(old_item, yyjson_arr_get(after, index), path + "[" + std::to_string(index) + "]");
 			}
-		} else if (JsonText(before) != JsonText(after)) {
+		} else if (QuackapiWriteJson(before) != QuackapiWriteJson(after)) {
 			Add(path + " is " + ShortJson(after) + ", was " + ShortJson(before));
 		}
 	}
@@ -143,7 +131,7 @@ bool SameItems(yyjson_val *before, yyjson_val *after) {
 		size_t index, count;
 		yyjson_val *item;
 		yyjson_arr_foreach(array, index, count, item) {
-			items.push_back(JsonText(item));
+			items.push_back(QuackapiWriteJson(item));
 		}
 		std::sort(items.begin(), items.end());
 		return items;
@@ -529,8 +517,8 @@ Verdict CompareAnswers(const ReplayBindData &bind_data, const QuackapiRecordedRe
 	if (!recorded.has_answer) {
 		return {"changed", "the answer differs; it was too large to record, so there are no details"};
 	}
-	auto before = ReadJson(recorded.answer);
-	auto after = ReadJson(body);
+	auto before = QuackapiReadJson(recorded.answer);
+	auto after = QuackapiReadJson(body);
 	if (!before || !after) {
 		return {"changed", "the text differs"};
 	}

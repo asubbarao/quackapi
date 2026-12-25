@@ -61,7 +61,8 @@ never builds SQL from an HTTP value. Both phases may use `$request_id`,
 `$headers_json`, `$query_json`, `$body`, and verified `$claims_<claim>` values.
 `AFTER` also receives `$status` and `$elapsed_ms`. Unknown parameters fail the
 request rather than reading an undeclared request value. Missing optional
-values and missing claims bind as SQL `NULL`.
+values and missing claims bind as SQL `NULL`. `$path` is decoded and has one
+slash between segments, as routes are matched.
 
 Rows returned from middleware must have an `allow BOOLEAN` column. `allow =
 false` stops the lifecycle and returns `status INTEGER` (default 403) and

@@ -51,8 +51,4 @@ bool QuackapiGetTableReadPolicy(DatabaseInstance &db, const string &table_name, 
 bool QuackapiGetTableWritePolicy(DatabaseInstance &db, const string &table_name, TriggerEventType event,
                                  bool authenticated, const string &tenant_database, QuackapiTablePolicy &policy);
 
-//! True when parsed handler SQL references a policy-bound table or an indirect
-//! source that must be rejected while policies are active.
-bool HandlerTouchesPoliciedTable(DatabaseInstance &db, const string &handler_sql, const string &tenant_database);
-
 } // namespace duckdb

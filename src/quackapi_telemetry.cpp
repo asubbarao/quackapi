@@ -46,10 +46,6 @@ const char *QuackapiExecutionPathName(QuackapiExecutionPath path) {
 // Columns
 //===--------------------------------------------------------------------===//
 
-static Value TextOrNull(const string &text) {
-	return text.empty() ? Value() : Value(text);
-}
-
 template <QuackapiStage STAGE>
 static Value StageValue(const QuackapiRequestRecord &record) {
 	const auto ms = record.stages[STAGE];
@@ -95,11 +91,11 @@ const vector<QuackapiRequestColumn> &QuackapiRequestColumns() {
 	     }},
 	    {"route_name", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.route_name);
+		     return QuackapiTextOrNull(record.route_name);
 	     }},
 	    {"route_path", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.route_path);
+		     return QuackapiTextOrNull(record.route_path);
 	     }},
 	    {"status", LogicalType::INTEGER,
 	     [](const Record &record) {
@@ -133,27 +129,27 @@ const vector<QuackapiRequestColumn> &QuackapiRequestColumns() {
 	     }},
 	    {"http_version", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.http_version);
+		     return QuackapiTextOrNull(record.http_version);
 	     }},
 	    {"error_type", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.error_type);
+		     return QuackapiTextOrNull(record.error_type);
 	     }},
 	    {"error_message", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.error_message);
+		     return QuackapiTextOrNull(record.error_message);
 	     }},
 	    {"trace_id", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.trace_id);
+		     return QuackapiTextOrNull(record.trace_id);
 	     }},
 	    {"span_id", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.span_id);
+		     return QuackapiTextOrNull(record.span_id);
 	     }},
 	    {"parent_span_id", LogicalType::VARCHAR,
 	     [](const Record &record) {
-		     return TextOrNull(record.parent_span_id);
+		     return QuackapiTextOrNull(record.parent_span_id);
 	     }},
 	    {"sampled", LogicalType::BOOLEAN,
 	     [](const Record &record) {
@@ -211,7 +207,8 @@ public:
 		last_export_ticks.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 	}
 
-	void FlushPending() override {
+	std::function<void()> PendingFlush() override {
+		return nullptr;
 	}
 
 	void Flush() override {
@@ -274,6 +271,7 @@ struct BatchQueue {
 			const bool paused = failed && std::chrono::steady_clock::now() < retry_at;
 			if (!paused && pending.size() < CAPACITY) {
 				pending.push_back(entry);
+				accepted++;
 				if (pending.size() >= BATCH) {
 					condition.notify_one();
 				}
@@ -298,12 +296,14 @@ struct BatchQueue {
 
 	void FlushPending() {
 		std::unique_lock<std::mutex> lock(mutex);
-		if (stopping || (pending.empty() && !exporting)) {
+		// Only what is here now: under load the queue may never be empty.
+		const auto last = accepted;
+		if (stopping || handled >= last) {
 			return;
 		}
-		flush_requested = true;
-		condition.notify_one();
-		condition.wait(lock, [&] { return !flush_requested && !exporting; });
+		flush_until = std::max(flush_until, last);
+		condition.notify_all();
+		condition.wait(lock, [&] { return handled >= last; });
 	}
 
 	void Stop() {
@@ -333,19 +333,14 @@ struct BatchQueue {
 			{
 				std::unique_lock<std::mutex> lock(mutex);
 				condition.wait_for(lock, std::chrono::seconds(1),
-				                   [&] { return stopping || flush_requested || pending.size() >= BATCH; });
+				                   [&] { return stopping || flush_until > handled || pending.size() >= BATCH; });
 				batch.swap(pending);
 				if (batch.empty()) {
-					if (flush_requested) {
-						flush_requested = false;
-						condition.notify_all();
-					}
 					if (stopping) {
 						return;
 					}
 					continue;
 				}
-				exporting = true;
 				paused = failed && std::chrono::steady_clock::now() < retry_at;
 			}
 			if (paused || !TryExport(batch)) {
@@ -357,10 +352,7 @@ struct BatchQueue {
 				dropped += lost;
 			}
 			std::lock_guard<std::mutex> lock(mutex);
-			exporting = false;
-			if (flush_requested && pending.empty()) {
-				flush_requested = false;
-			}
+			handled += batch.size();
 			condition.notify_all();
 		}
 	}
@@ -404,8 +396,10 @@ private:
 	std::condition_variable condition;
 	vector<QuackapiRequestRecord> pending;
 	bool stopping = false;
-	bool flush_requested = false;
-	bool exporting = false;
+	//! Counted from the start: requests put in the queue, taken out and dealt with, and wanted by a flush.
+	idx_t accepted = 0;
+	idx_t handled = 0;
+	idx_t flush_until = 0;
 	bool failed = false;
 	std::chrono::steady_clock::time_point retry_at;
 	int64_t retry_delay_seconds = 1;
@@ -433,8 +427,11 @@ public:
 		}
 	}
 
-	void FlushPending() override {
-		queue->FlushPending();
+	std::function<void()> PendingFlush() override {
+		auto shared = queue;
+		return [shared]() {
+			shared->FlushPending();
+		};
 	}
 
 	void Flush() override {

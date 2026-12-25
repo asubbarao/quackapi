@@ -8,11 +8,12 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/blob.hpp"
-#include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
+#include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 
 #include "mbedtls/constant_time.h"
@@ -115,13 +116,13 @@ string HashPassword(const string &password) {
 	       Blob::ToBase64(string_t(const_char_ptr_cast(digest.data()), digest.size()));
 }
 
-bool VerifyPassword(const string &password, const string &hash) {
+bool VerifyPassword(const string &password, const string &hash, uint32_t &iterations) {
 	auto parts = StringUtil::Split(hash, '$');
 	if (parts.size() != 4 || parts[0] != ALGORITHM || parts[1].empty() || parts[1].size() > 8 ||
 	    parts[1].find_first_not_of("0123456789") != string::npos) {
 		throw InvalidInputException("quackapi_verify_password expects a hash from quackapi_hash_password()");
 	}
-	auto iterations = static_cast<uint32_t>(std::stoul(parts[1]));
+	iterations = static_cast<uint32_t>(std::stoul(parts[1]));
 	if (iterations == 0 || iterations > MAX_ITERATIONS) {
 		throw InvalidInputException("quackapi_verify_password expects 1 to %d iterations", MAX_ITERATIONS);
 	}
@@ -139,10 +140,22 @@ void HashPasswordFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
-void VerifyPasswordFunction(DataChunk &args, ExpressionState &, Vector &result) {
-	BinaryExecutor::Execute<string_t, string_t, bool>(
-	    args.data[0], args.data[1], result, args.size(),
-	    [&](string_t password, string_t hash) { return VerifyPassword(password.GetString(), hash.GetString()); });
+//! A NULL hash gives NULL, but only after as long as a wrong password takes: a sign-in route gets one for a name
+//! that does not exist.
+void VerifyPasswordFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &checker = QuackapiState::Get(*state.GetContext().db).passwords;
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto password = args.GetValue(0, row);
+		auto hash = args.GetValue(1, row);
+		Value matches(LogicalType::BOOLEAN);
+		if (!password.IsNull()) {
+			const bool verified =
+			    checker.Verify(StringValue::Get(password), hash.IsNull() ? "" : StringValue::Get(hash));
+			matches = hash.IsNull() ? matches : Value::BOOLEAN(verified);
+		}
+		result.SetValue(row, matches);
+	}
 }
 
 } // namespace
@@ -154,12 +167,27 @@ QuackapiPasswordChecker::QuackapiPasswordChecker() {
 	}
 }
 
+bool QuackapiPasswordChecker::Verify(const string &password, const string &hash) {
+	uint32_t spent = 0;
+	// Django writes '!' and random text for an account without a password.
+	if (!hash.empty() && hash[0] != '!') {
+		const bool matches = VerifyPassword(password, hash, spent);
+		if (spent > slowest) {
+			slowest = spent;
+		}
+		if (matches) {
+			return true;
+		}
+	}
+	const uint32_t full = MaxValue<uint32_t>(slowest, ITERATIONS);
+	if (spent < full) {
+		Pbkdf2(password, "unknown", full - spent);
+	}
+	return false;
+}
+
 bool QuackapiPasswordChecker::Check(const string &password, const string &hash) {
 	static constexpr idx_t MAX_REMEMBERED = 10000;
-	if (hash.empty()) {
-		VerifyPassword(password, StringUtil::Format("%s$%d$unknown$none", ALGORITHM, ITERATIONS));
-		return false;
-	}
 	// A hash never holds a line break, so the two cannot run into each other.
 	const auto digest = QuackapiHmacSha256(digest_key, hash + "\n" + password);
 	{
@@ -168,7 +196,7 @@ bool QuackapiPasswordChecker::Check(const string &password, const string &hash) 
 			return true;
 		}
 	}
-	if (!VerifyPassword(password, hash)) {
+	if (!Verify(password, hash)) {
 		return false;
 	}
 	std::lock_guard<std::mutex> guard(lock);
@@ -185,6 +213,7 @@ void RegisterQuackapiPasswordFunctions(ExtensionLoader &loader) {
 	QuackapiRegister(loader, hash);
 	ScalarFunction verify("quackapi_verify_password", {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                      LogicalType::BOOLEAN, VerifyPasswordFunction);
+	verify.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	RegisterFallible(loader, verify);
 }
 

@@ -9,7 +9,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/query_result.hpp"
-#include "yyjson.hpp"
+#include "quackapi_yyjson.hpp"
 
 #include "quackapi_graphql_execute.hpp"
 #include "quackapi_handler_cache.hpp"
@@ -29,8 +29,6 @@ constexpr const char *RESPONSE_TYPE = "application/graphql-response+json";
 constexpr idx_t MAX_DOCUMENT_BYTES = 64 * 1024;
 //! Converting JSON recurses.
 constexpr idx_t MAX_VARIABLE_NESTING = 100;
-
-using JsonDocument = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
 
 struct GraphqlParameters {
 	string query;
@@ -75,11 +73,11 @@ GraphqlValue FromJson(yyjson_val *json) {
 	return value;
 }
 
-JsonDocument ParseJson(const string &text, const char *what) {
+QuackapiJsonDocument ParseJson(const string &text, const char *what) {
 	if (QuackapiJsonNestingExceeds(text, MAX_VARIABLE_NESTING)) {
 		BadRequest(string(what) + " is nested too deeply.");
 	}
-	JsonDocument document(yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free);
+	auto document = QuackapiReadJson(text);
 	if (!document) {
 		BadRequest(string(what) + " is not valid JSON.");
 	}
@@ -322,12 +320,15 @@ bool GraphqlAllowsAll(ClientContext &context) {
 	return !value.IsNull() && value.GetValue<bool>();
 }
 
+//! Without quackapi's own tables: they hold answers that were meant for one caller, and queued work.
 vector<string> GraphqlAllTables(ClientContext &context) {
 	Connection con(*context.db);
-	auto result = con.Query("SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND "
-	                        "schema_name = 'main' AND NOT internal AND NOT temporary UNION ALL "
-	                        "SELECT view_name FROM duckdb_views() WHERE database_name = current_database() AND "
-	                        "schema_name = 'main' AND NOT internal AND NOT temporary ORDER BY 1");
+	auto result =
+	    con.Query("SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND "
+	              "schema_name = 'main' AND NOT internal AND NOT temporary AND "
+	              "table_name NOT IN ('quackapi_async_jobs', 'quackapi_idempotency_keys', 'quackapi_jobs') UNION ALL "
+	              "SELECT view_name FROM duckdb_views() WHERE database_name = current_database() AND "
+	              "schema_name = 'main' AND NOT internal AND NOT temporary ORDER BY 1");
 	if (result->HasError()) {
 		result->GetErrorObject().Throw();
 	}
@@ -349,6 +350,9 @@ GraphqlHttpResponse GraphqlServe(DatabaseInstance &db, const QuackapiGraphqlRout
 	QuackapiSetNesting(con, request.nesting);
 	QuackapiEnterTenant(con, request.tenant_database);
 	QuackapiQueryDeadline deadline(con, request.query_timeout_ms);
+	if (request.querying) {
+		request.querying(deadline);
+	}
 	if (resource != GraphqlResource::ENDPOINT) {
 		return ServeSchema(con, endpoint, resource, request);
 	}

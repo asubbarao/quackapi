@@ -53,6 +53,6 @@ void RegisterQuackapiWebhookFunctions(ExtensionLoader &loader);
 //! One attempt at sending the message of a claimed job.
 QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobLease &lease);
 //! Deletes the messages of these webhooks' queues that ended a week ago.
-void QuackapiPurgeWebhookMessages(Connection &con, const vector<QuackapiWebhook> &webhooks);
+static constexpr int64_t QUACKAPI_KEEP_MESSAGES_SEC = 7 * 86400;
 
 } // namespace duckdb

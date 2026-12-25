@@ -262,6 +262,8 @@ def check_forged_callbacks():
     refused("a person who says no", answer, "basic", "answered access_denied", browser)
     answer = browser.get(f"{url.path}?{urlencode({'error': 'x' + chr(10) + 'forged', 'state': query['state']})}")
     refused("a line break in the error", answer, "basic", "answered x?forged", browser)
+    answer = browser.get(f"{url.path}?{urlencode({'error': 'x' * 99 + 'é', 'state': query['state']})}")
+    refused("a long error cut inside a character", answer, "basic", "answered xxx", browser)
     browser = Browser()
     url = urlsplit(browser.to_callback("/login/iss"))
     query = {name: value for name, value in parse_qsl(url.query) if name != "iss"}

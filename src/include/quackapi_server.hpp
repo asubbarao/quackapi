@@ -23,6 +23,7 @@
 #include "quackapi_limits.hpp"
 #include "quackapi_stages.hpp"
 #include "quackapi_openapi.hpp"
+#include "quackapi_postgres_call.hpp"
 #include "quackapi_saved.hpp"
 #include "quackapi_util.hpp"
 
@@ -268,7 +269,8 @@ public:
 	virtual ~QuackapiTelemetrySink() = default;
 
 	virtual void Enqueue(const QuackapiRequestRecord &record) = 0;
-	virtual void FlushPending() = 0;
+	//! Waits until the requests so far are exported. It may outlive the sink. Empty when nothing ever waits.
+	virtual std::function<void()> PendingFlush() = 0;
 	virtual void Flush() = 0;
 	virtual QuackapiTelemetryStatus Status() const = 0;
 };
@@ -376,6 +378,10 @@ public:
 	void Drain();
 	//! Same handler path as the TCP server — for quackapi_request() tests.
 	void Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! /health and /healthz, unless a route of the user's has taken the path.
+	bool AnswersHealth(const quackapi_httplib::Request &req) const;
+	//! trusted_hosts and https_redirect. True when `res` holds the answer.
+	bool RefuseAtEdge(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) const;
 
 	const string &Host() const {
 		return host;
@@ -398,8 +404,8 @@ public:
 	QuackapiServerLoad Load();
 	//! Keep per-sink counters queryable without exposing sink ownership to the registry.
 	std::vector<QuackapiTelemetryStatus> SnapshotTelemetryStatus() const;
-	//! Flush queued telemetry without stopping the server.
-	void FlushTelemetryPending();
+	//! Calls that wait until the requests so far are exported. They may outlive the server; some are empty.
+	std::vector<std::function<void()>> PendingTelemetryFlushes() const;
 	//! Compatibility counter used by /healthz.
 	idx_t AccessLogOverflowCount() const;
 
@@ -485,6 +491,8 @@ private:
 	idx_t compression_min_bytes = 1024;
 	unique_ptr<quackapi_httplib::Server> server;
 	std::vector<std::thread> listen_threads;
+	//! SQLite files that requests of this server leave open for the next request.
+	QuackapiOpenFiles open_files;
 	std::atomic<bool> is_running {false};
 	std::atomic<idx_t> open_streams {0};
 	idx_t stream_limit = 1;

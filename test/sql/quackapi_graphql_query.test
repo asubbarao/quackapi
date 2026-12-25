@@ -331,5 +331,11 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/graphql/schema.graphq
 ----
 404	{"detail":"Introspection is switched off for this API"}
 
+# A misspelt name gets no help either.
+query II
+FROM ask('{ psts { id } }');
+----
+200	{"errors":[{"message":"Cannot query field \"psts\" on type \"Query\".","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
 statement ok
 RESET GLOBAL quackapi_graphql_introspection;

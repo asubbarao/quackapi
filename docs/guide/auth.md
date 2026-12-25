@@ -90,6 +90,8 @@ curl -u ada:love:lace http://127.0.0.1:8000/reports
 - Checking a hash is slow on purpose, so an accepted password is remembered, in memory and not in readable form, until
   the hash in the table changes. Deleting a user or changing the hash takes effect on the next request.
 - An unknown name takes as long to refuse as a wrong password.
+- Put a [`RATE LIMIT`](../reference/ddl.md) on the route. Counted by address, the default, it refuses further guesses
+  before the password is checked.
 - The password travels with every request, so use [HTTPS](https.md).
 
 ---
@@ -319,6 +321,10 @@ behind such a scheme, and a handler must not pass request values to functions th
 `read_csv($path)` or `query($text)`. Functions that list metadata, such as `duckdb_tables()`, still show the names in
 every database, so keep them out of these routes.
 
+`query_table($name)` takes the names of tables and views only: no files, none of DuckDB's own lists, and none of
+quackapi's own tables, which hold the kept answers of every tenant. A caller can still name any shared table there, such
+as one that you made for the access log.
+
 ---
 
 ## Passwords
@@ -332,10 +338,14 @@ CREATE TABLE users (name VARCHAR PRIMARY KEY, password VARCHAR NOT NULL);
 INSERT INTO users VALUES ('ann', quackapi_hash_password('correct horse'));
 
 CREATE ROUTE sign_in POST '/sign-in' ENVELOPE object AS
-SELECT coalesce(
-  (SELECT 'welcome ' || name FROM users WHERE name = $name AND quackapi_verify_password($password, password)),
-  quackapi_error(401, 'Wrong name or password')) AS message;
+SELECT CASE WHEN quackapi_verify_password($password, (SELECT password FROM users WHERE name = $name))
+            THEN 'welcome ' || $name
+            ELSE quackapi_error(401, 'Wrong name or password') END AS message;
 ```
+
+Look the hash up inside the call, as here. For a name that does not exist it is then `NULL`, which takes as long to
+refuse as a wrong password. With `WHERE name = $name AND quackapi_verify_password(...)` the quick answer would show
+which names exist.
 
 Send passwords in the body, never in the URL, and put a [`RATE LIMIT`](../reference/ddl.md) on the route: a hash is
 slow on purpose, for you as well as for someone guessing.
@@ -355,10 +365,9 @@ CREATE AUTH session AS JWT ( SECRET 'at least 32 random bytes, not this', TOKEN_
 
 CREATE ROUTE token POST '/token' ENVELOPE object RATE LIMIT 5 PER 60
   PARAM username VARCHAR PARAM password VARCHAR AS
-SELECT coalesce(
-    (SELECT quackapi_sign_token('session', {'sub': name}::JSON, 3600) FROM members
-     WHERE name = $username AND quackapi_verify_password($password, password)),
-    quackapi_error(401, 'Wrong name or password')) AS access_token,
+SELECT CASE WHEN quackapi_verify_password($password, (SELECT password FROM members WHERE name = $username))
+            THEN quackapi_sign_token('session', {'sub': $username}::JSON, 3600)
+            ELSE quackapi_error(401, 'Wrong name or password') END AS access_token,
   'bearer' AS token_type;
 ```
 

@@ -304,3 +304,86 @@ query II
 SELECT answer, answer_sha256 FROM quackapi_recorded();
 ----
 NULL	NULL
+
+statement ok
+FROM quackapi_record_stop();
+
+# Places that a secret can also be in: an API key's own query parameter, text, a redirect, a declared header, a number
+# under the name token, JSON inside a query, and a body that repeats what the query called a token.
+statement ok
+CREATE AUTH members AS API_KEY (QUERY 'member');
+
+statement ok
+SELECT * FROM quackapi_add_api_key('members', 'leak-1-member', 'ann');
+
+statement ok
+CREATE ROUTE member GET '/member' REQUIRE members AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE issue GET '/issue' AS SELECT 'eyJleak2.eyJzdWIiOiJhIn0.c2ln' AS text;
+
+statement ok
+CREATE ROUTE explain GET '/explain' AS
+SELECT 'see http://a.example, then postgres://bob:leak-3@db/x' AS note, 'send Bearer leak-4-abcdef.' AS how, 'The bearer certificates of http://a.example:80 cost 5' AS plain;
+
+statement ok
+CREATE ROUTE to_code GET '/to-code' STATUS 302 AS SELECT 'https://app.example/cb?code=leak-5&page=2#access_token=leak-6&x=1' AS location;
+
+statement ok
+CREATE ROUTE to_user GET '/to-user' STATUS 302 AS SELECT 'https://bob:leak-7@app.example/cb' AS location;
+
+statement ok
+CREATE ROUTE relay GET '/relay' PARAM upstream HEADER AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE verify POST '/verify' AS SELECT $token::INTEGER AS login_token, 7 AS token_count;
+
+statement ok
+FROM quackapi_record();
+
+statement ok
+FROM quackapi_request('GET', '/member?member=leak-1-member');
+
+statement ok
+FROM quackapi_request('GET', '/issue');
+
+statement ok
+FROM quackapi_request('GET', '/explain');
+
+statement ok
+FROM quackapi_request('GET', '/to-code');
+
+statement ok
+FROM quackapi_request('GET', '/to-user');
+
+statement ok
+FROM quackapi_request('GET', '/relay', headers := MAP {'Upstream': 'Bearer leak-8'});
+
+statement ok
+FROM quackapi_request('POST', '/verify', '{"token": 48392017}');
+
+statement ok
+FROM quackapi_request('GET', '/find?q=%7B%22password%22%3A%22leak-9%22%2C%22size%22%3A1%7D');
+
+statement ok
+CREATE ROUTE find_copy POST '/find-copy' AS SELECT $note AS note;
+
+statement ok
+FROM quackapi_request('POST', '/find-copy?token=leak-10', '{"note": "leak-10"}');
+
+query I
+SELECT route FROM quackapi_recorded() AS r WHERE regexp_matches(r::VARCHAR, 'leak|48392017') ORDER BY route;
+----
+
+query IIIII
+SELECT route, query, body, answer, location FROM quackapi_recorded() ORDER BY id;
+----
+member	member=%5Bleft+out%5D	NULL	[{"n":1}]	NULL
+issue	NULL	NULL	NULL	NULL
+explain	NULL	NULL	[{"note":"[left out]","how":"[left out]","plain":"The bearer certificates of http://a.example:80 cost 5"}]	NULL
+to_code	NULL	NULL	(empty)	https://app.example/cb?code=%5Bleft+out%5D&page=2#access_token=%5Bleft+out%5D&x=1
+to_user	NULL	NULL	(empty)	[left out]
+relay	NULL	NULL	[{"n":1}]	NULL
+verify	NULL	{"token":"[left out]"}	[{"login_token":"[left out]","token_count":7}]	NULL
+find	q=%7B%22password%22:%22%5Bleft+out%5D%22,%22size%22:1%7D	NULL	[{"q":"{\"password\":\"[left out]\",\"size\":1}"}]	NULL
+find_copy	token=%5Bleft+out%5D	{"note":"[left out]"}	[{"note":"[left out]"}]	NULL

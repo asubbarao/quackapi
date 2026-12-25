@@ -115,3 +115,64 @@ query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/regression-column-names', headers := MAP {'X-API-Key': 'regression-secret'});
 ----
 200	[{"x":1,"z":1}]
+
+# A condition of the handler that fails on a hidden row does not see that row, however DuckDB orders the join.
+statement ok
+CREATE TABLE regression_notes (id INTEGER, owner VARCHAR, note VARCHAR, amount INTEGER);
+
+statement ok
+INSERT INTO regression_notes VALUES (1, 'alice', '5', 10), (2, 'bob', 'hidden-note', 777777);
+
+statement ok
+CREATE TABLE regression_other (id INTEGER, k INTEGER);
+
+statement ok
+INSERT INTO regression_other VALUES (1, 5), (2, 5);
+
+statement ok
+CREATE ROW ACCESS POLICY regression_owner AS (o VARCHAR) RETURNS BOOLEAN USING (o IN ($claims_sub, 'everyone'));
+
+statement ok
+ALTER TABLE regression_notes ADD ROW ACCESS POLICY regression_owner ON (owner);
+
+statement ok
+CREATE ROUTE regression_cast GET '/regression-cast' REQUIRE regression_key AS SELECT n.id FROM regression_notes n JOIN regression_other o USING (id) WHERE n.note::INTEGER = 5;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-cast', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"id":1}]
+
+statement ok
+CREATE ROUTE regression_cast_lateral GET '/regression-cast-lateral' REQUIRE regression_key AS SELECT o.id, (SELECT max(n.note::INTEGER) FROM regression_notes n JOIN regression_other p USING (id) WHERE n.id = o.id AND n.note::INTEGER = p.k) AS note FROM regression_other o ORDER BY o.id;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-cast-lateral', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"id":1,"note":5},{"id":2,"note":null}]
+
+# Nor do the statistics of a column tell what is in the hidden rows, or behind a mask.
+statement ok
+CREATE ROUTE regression_stats GET '/regression-stats' REQUIRE regression_key AS SELECT contains(stats(amount)::VARCHAR, '777777') AS hidden FROM regression_notes;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-stats', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"hidden":false}]
+
+statement ok
+CREATE TABLE regression_salaries AS SELECT 424242 AS salary;
+
+statement ok
+CREATE MASKING POLICY regression_hide ON INTEGER USING (CASE WHEN $claims_sub = 'boss' THEN val ELSE 0 END);
+
+statement ok
+ALTER TABLE regression_salaries MODIFY COLUMN salary SET MASKING POLICY regression_hide;
+
+statement ok
+CREATE ROUTE regression_mask_stats GET '/regression-mask-stats' REQUIRE regression_key AS SELECT salary, contains(stats(salary)::VARCHAR, '424242') AS hidden FROM regression_salaries;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-mask-stats', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"salary":0,"hidden":false}]

@@ -19,7 +19,7 @@
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_write_conflict.hpp"
-#include "yyjson.hpp"
+#include "quackapi_yyjson.hpp"
 
 namespace duckdb {
 
@@ -36,19 +36,7 @@ constexpr idx_t MAX_MUTATIONS = 100;
 constexpr idx_t MAX_ROUTE_CALLS = 20;
 
 using Shape = QuackapiJsonShape;
-using JsonDocument = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
-
 //! Numbers stay as written, so that a DECIMAL keeps every digit.
-JsonDocument ReadJson(const string &text) {
-	return {yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free};
-}
-
-string WriteJson(yyjson_val *value) {
-	size_t size = 0;
-	std::unique_ptr<char, decltype(&free)> text(yyjson_val_write(value, YYJSON_WRITE_NOFLAG, &size), free);
-	return text ? string(text.get(), size) : string("null");
-}
-
 //! A SQL expression and how its value is written.
 struct Part {
 	string sql;
@@ -807,12 +795,14 @@ public:
 		con.context->RunFunctionInTransaction([&]() {
 			QueryPlanner planner(*con.context, schema, execution);
 			vector<string> expressions;
+			idx_t bytes_left = execution.max_response_bytes;
 			for (idx_t i = 0; i < fields.size(); i++) {
 				auto &field = fields[i];
 				if (field.field->kind == GraphqlFieldKind::TYPENAME) {
 					answers[i] = GraphqlQuoteJson(field.parent);
 				} else if (field.field->kind == GraphqlFieldKind::INTROSPECTION) {
-					answers[i] = GraphqlIntrospect(schema, field, execution.max_response_bytes);
+					answers[i] = GraphqlIntrospect(schema, field, bytes_left);
+					bytes_left -= MinValue<idx_t>(bytes_left, answers[i].size());
 				} else if (field.field->kind != GraphqlFieldKind::ROUTE) {
 					positions.push_back(i);
 					parts.push_back(planner.Root(field));
@@ -952,7 +942,7 @@ private:
 			}
 		}
 		body += "}";
-		auto arguments = ReadJson(body);
+		auto arguments = QuackapiReadJson(body);
 		auto answer = execution.call_route(route.call, yyjson_doc_get_root(arguments.get()));
 		if (!answer.error.empty()) {
 			return fail(answer.error, GRAPHQL_BAD_USER_INPUT);
@@ -970,7 +960,7 @@ private:
 		if (type.BaseName() == "String") {
 			return GraphqlQuoteJson(answer.body);
 		}
-		auto json = ReadJson(answer.body);
+		auto json = QuackapiReadJson(answer.body);
 		if (!json) {
 			return type.BaseName() == "JSON" ? GraphqlQuoteJson(answer.body)
 			                                 : fail("The route did not answer with JSON.", GRAPHQL_EXECUTION_FAILED);
@@ -985,7 +975,7 @@ private:
 		size_t index, count;
 		yyjson_val *item;
 		if (field.selections.empty()) {
-			out += WriteJson(json);
+			out += QuackapiWriteJson(json);
 			return;
 		}
 		if (yyjson_is_arr(json)) {
@@ -1012,14 +1002,14 @@ private:
 			}
 			auto &column = route.columns[selected.field->index];
 			auto value = yyjson_obj_getn(json, column.data(), column.size());
-			out += value ? WriteJson(value) : "null";
+			out += value ? QuackapiWriteJson(value) : "null";
 		}
 		out += "}";
 	}
 
 	//! What a refusal says: its "detail", which is a text or a list of problems.
 	static string RouteProblem(const GraphqlRouteAnswer &answer) {
-		auto json = ReadJson(answer.body);
+		auto json = QuackapiReadJson(answer.body);
 		auto detail = yyjson_obj_get(yyjson_doc_get_root(json.get()), "detail");
 		if (yyjson_is_str(detail)) {
 			return string(yyjson_get_str(detail), yyjson_get_len(detail));
@@ -1031,7 +1021,7 @@ private:
 			auto text = yyjson_obj_get(issue, "msg");
 			if (yyjson_is_str(text)) {
 				message += (message.empty() ? "" : "; ") + string(yyjson_get_str(text)) + " at " +
-				           WriteJson(yyjson_obj_get(issue, "loc"));
+				           QuackapiWriteJson(yyjson_obj_get(issue, "loc"));
 			}
 		}
 		return message.empty() ? "The route answered with HTTP " + std::to_string(answer.status) + "." : message + ".";

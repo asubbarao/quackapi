@@ -24,6 +24,7 @@ CREATE QUEUE default WITH (
 | `max_attempts` | 3 | After this many claims, nack → `dead` |
 | `visibility_timeout` | 30s | Lease length while `running` (`'30s'`, `'5m'`, or bare seconds) |
 | `backoff_base_seconds` | 2 | Nack delay ≈ base^attempts (`0` = immediate) |
+| `keep` | for good | How long `done` and `dead` jobs stay in the table, for example `'168h'`. A running server deletes older ones every minute. [`ASYNC`](background-jobs.md) jobs follow their route's `keep` instead, and [webhook messages](webhooks.md) go after 7 days unless their queue says otherwise |
 
 ```sql
 SELECT name, depth, in_flight, dead,
@@ -186,11 +187,12 @@ INSERT INTO quackapi_jobs
   (id, queue, payload, status, attempts, max_attempts, visible_at, created_at, updated_at)
 VALUES
   (nextval('quackapi_job_seq'), 'default', '{"order_id":42}', 'pending', 0, 3,
-   now()::TIMESTAMP, now()::TIMESTAMP, now()::TIMESTAMP);
+   make_timestamp(epoch_us(now())), make_timestamp(epoch_us(now())), make_timestamp(epoch_us(now())));
 COMMIT;
 ```
 
-Use the queue's configured `max_attempts` for the inserted row. A rollback
+All times in `quackapi_jobs` are UTC, whatever the session's time zone. `make_timestamp(epoch_us(now()))` is the current
+time in UTC, and `now()::TIMESTAMP` is not. Use the queue's configured `max_attempts` for the inserted row. A rollback
 removes both rows, though sequence IDs may have gaps. The queue must already
 exist and the caller must use the durable job schema shown above; unlike
 `quackapi_enqueue`, this direct insert does not validate the queue name.

@@ -271,3 +271,147 @@ SELECT name, header, query_param, cookie, token_url FROM quackapi_auths() ORDER 
 link	NULL	pass	pass_cookie	NULL
 login	Authorization	NULL	session	/token
 staff	Authorization	NULL	NULL	NULL
+
+# ---------------------------------------------------------------------------
+# What a stranger can learn or get around
+# ---------------------------------------------------------------------------
+
+# Django stores '!' and random text for an account without a password. It is refused like a name that does not exist.
+statement ok
+INSERT INTO users VALUES ('sso', '!Kx2vJqkR7f', 'guest');
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/me',
+  headers := MAP {'Authorization': 'Basic ' || base64('sso:x'::BLOB)});
+----
+401	{"detail":"Invalid authentication credentials"}
+
+# A refusal takes as long for a hash with fewer or more rounds as for a name that does not exist.
+statement ok
+INSERT INTO users VALUES ('old', 'pbkdf2_sha256$1000$salt$YywoEuRtRgQQK6dhjp1tfS+BKPYma0oDJk0qBGC33LM=', 'guest'),
+  ('new', 'pbkdf2_sha256$1200000$salt$YywoEuRtRgQQK6dhjp1tfS+BKPYma0oDJk0qBGC33LM=', 'guest');
+
+statement ok
+CREATE TABLE marks (who VARCHAR, attempt INTEGER, moment TIMESTAMPTZ);
+
+# Three times, because a busy machine can make any one of them slow.
+loop attempt 0 3
+
+foreach user old new nobody sso
+
+statement ok
+INSERT INTO marks VALUES ('{user}', {attempt}, now());
+
+query I
+SELECT (quackapi_verify_auth('staff', '{user}:wrong')).ok;
+----
+false
+
+statement ok
+INSERT INTO marks VALUES ('{user}', {attempt}, now());
+
+endloop
+
+endloop
+
+statement ok
+CREATE TABLE spent AS SELECT who, min(ms) AS ms
+  FROM (SELECT who, attempt, epoch_ms(max(moment)) - epoch_ms(min(moment)) AS ms FROM marks GROUP BY ALL) GROUP BY who;
+
+query I
+SELECT who FROM spent WHERE who <> 'old' AND ms < (SELECT max(ms) FROM spent) / 2;
+----
+
+query I
+SELECT (SELECT ms FROM spent WHERE who = 'old') > (SELECT ms FROM spent WHERE who = 'new') / 15;
+----
+true
+
+# Guesses over a RATE LIMIT are refused before the password is looked at: checking one is slow, and a quick answer
+# would show that it was right.
+statement ok
+CREATE SEQUENCE looked_up;
+
+statement ok
+CREATE AUTH counted AS BASIC (SELECT password_hash FROM users WHERE name = $username AND nextval('looked_up') > 0);
+
+statement ok
+CREATE ROUTE guarded GET '/guarded' REQUIRE counted RATE LIMIT 2 PER 600 AS SELECT 1 AS n;
+
+loop i 0 2
+
+query I
+SELECT status FROM quackapi_request('GET', '/guarded', headers := MAP {'Authorization': 'Basic ' || base64('ada:guess'::BLOB)});
+----
+401
+
+endloop
+
+loop i 0 2
+
+query I
+SELECT status FROM quackapi_request('GET', '/guarded', headers := MAP {'Authorization': 'Basic ' || base64('ada:guess'::BLOB)});
+----
+429
+
+endloop
+
+query I
+SELECT currval('looked_up');
+----
+2
+
+# One token has one spelling. Others would each get a rate limit of their own.
+statement ok
+CREATE ROUTE scarce GET '/scarce' REQUIRE login RATE LIMIT 1 PER 600 BY token AS SELECT 1 AS n;
+
+statement ok
+SET VARIABLE token = (SELECT quackapi_sign_token('login', '{"role":"guest"}', 600));
+
+query I
+SELECT status FROM quackapi_request('GET', '/scarce', headers := MAP {'Authorization': 'Bearer ' || getvariable('token')});
+----
+200
+
+query I
+SELECT status FROM quackapi_request('GET', '/scarce', headers := MAP {'Authorization': 'Bearer ' || getvariable('token')});
+----
+429
+
+query I
+SELECT status FROM quackapi_request('GET', '/scarce', headers := MAP {'Authorization': 'Bearer ' || getvariable('token') || '='});
+----
+401
+
+# The last of 43 characters has two bits that no byte uses.
+query I
+SELECT count(*) FROM unnest(string_split('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_', '')) t(letter)
+WHERE (quackapi_verify_auth('login', getvariable('token')[:-2] || letter)).ok;
+----
+1
+
+# The same sub at two providers is two people: neither gets the other's answer or shares a rate limit.
+statement ok
+CREATE SEQUENCE orders;
+
+statement ok
+CREATE ROUTE order_once POST '/order-once' REQUIRE login IDEMPOTENT AS SELECT $claims_login AS login, nextval('orders') AS n;
+
+statement ok
+CREATE ROUTE per_person GET '/per-person' REQUIRE login RATE LIMIT 1 PER 600 BY token AS SELECT 1 AS n;
+
+foreach provider google github
+
+query II
+SELECT status, decode(body)->>'$[0].login' = '{provider}' FROM quackapi_request('POST', '/order-once', headers := MAP {'Idempotency-Key': 'k1',
+  'Authorization': 'Bearer ' || quackapi_sign_token('login', '{"sub":"1001","login":"{provider}"}', 60)});
+----
+200	true
+
+query I
+SELECT status FROM quackapi_request('GET', '/per-person', headers := MAP {
+  'Authorization': 'Bearer ' || quackapi_sign_token('login', '{"sub":"1001","login":"{provider}"}', 60)});
+----
+200
+
+endloop

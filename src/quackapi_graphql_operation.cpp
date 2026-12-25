@@ -17,6 +17,10 @@ constexpr idx_t MAX_SELECTED_FIELDS = 5000;
 constexpr idx_t MAX_INTROSPECTION_DEPTH = 25;
 constexpr idx_t MAX_MERGE_DEPTH = 200;
 constexpr idx_t MAX_FRAGMENT_DEPTH = 50;
+//! Fields, uses of variables and values compared, over every operation of the document.
+constexpr idx_t MAX_CHECKS = 200000;
+//! Beside the variables that were sent, which may be used twice in full.
+constexpr idx_t MAX_ARGUMENT_BYTES = idx_t(64) * 1024 * 1024;
 constexpr double MAX_EXACT_DOUBLE = 9007199254740992.0;
 
 string Quote(const string &text) {
@@ -56,6 +60,46 @@ bool FitsInt(const string &text) {
 	auto number = std::strtoll(text.c_str(), nullptr, 10);
 	return number >= NumericLimits<int32_t>::Minimum() && number <= NumericLimits<int32_t>::Maximum();
 }
+
+idx_t SizeOf(const GraphqlValue &value) {
+	idx_t size = sizeof(value) + value.text.size();
+	for (auto &item : value.items) {
+		size += SizeOf(item);
+	}
+	for (auto &field : value.fields) {
+		size += field.first.size() + SizeOf(field.second);
+	}
+	return size;
+}
+
+//! What preparing one request may cost. Fragments and variables let a short document ask for a lot of it.
+class PrepareBudget {
+public:
+	explicit PrepareBudget(const GraphqlValue &sent_variables)
+	    : argument_bytes(MAX_ARGUMENT_BYTES + 2 * SizeOf(sent_variables)) {
+	}
+
+	void Check(GraphqlLocation location, idx_t count = 1) {
+		if (count > checks) {
+			throw GraphqlException("The document takes too long to check. Send fewer operations, or shorter ones.",
+			                       location, GRAPHQL_TOO_COMPLEX);
+		}
+		checks -= count;
+	}
+
+	void Copy(GraphqlLocation location, idx_t bytes) {
+		if (bytes > argument_bytes) {
+			throw GraphqlException(
+			    "The arguments of this query are too large, counting a variable each time it is used.", location,
+			    GRAPHQL_TOO_COMPLEX);
+		}
+		argument_bytes -= bytes;
+	}
+
+private:
+	idx_t checks = MAX_CHECKS;
+	idx_t argument_bytes;
+};
 
 struct VariableUse {
 	string name;
@@ -193,8 +237,9 @@ private:
 
 class DocumentValidator {
 public:
-	DocumentValidator(const GraphqlSchema &schema_p, const GraphqlDocument &document_p)
-	    : schema(schema_p), document(document_p),
+	DocumentValidator(const GraphqlSchema &schema_p, const GraphqlDocument &document_p, const GraphqlLimits &limits_p,
+	                  PrepareBudget &budget_p)
+	    : schema(schema_p), document(document_p), limits(limits_p), budget(budget_p),
 	      report([this](string message, GraphqlLocation location) { Report(std::move(message), location); }) {
 	}
 
@@ -283,10 +328,12 @@ private:
 			auto next = todo.back();
 			todo.pop_back();
 			for (auto &use : next->variables) {
+				budget.Check(use.location);
 				CheckVariableUse(operation, use);
 				used_variables.insert(use.name);
 			}
 			for (auto spread : next->fragments) {
+				budget.Check(spread->location);
 				if (reached.insert(spread->name).second) {
 					todo.push_back(&uses[spread->name]);
 				}
@@ -431,7 +478,10 @@ private:
 		return false;
 	}
 
-	static string Suggestion(const GraphqlType &type, const string &name) {
+	string Suggestion(const GraphqlType &type, const string &name) const {
+		if (!limits.introspection) {
+			return string();
+		}
 		idx_t best = 3;
 		string result;
 		for (auto &field : type.fields) {
@@ -520,6 +570,8 @@ private:
 
 	const GraphqlSchema &schema;
 	const GraphqlDocument &document;
+	const GraphqlLimits &limits;
+	PrepareBudget &budget;
 	const std::function<void(string, GraphqlLocation)> report;
 	vector<GraphqlError> errors;
 	unordered_map<string, Uses> uses;
@@ -530,8 +582,8 @@ private:
 class FieldCollector {
 public:
 	FieldCollector(const GraphqlSchema &schema_p, const GraphqlDocument &document_p, const GraphqlLimits &limits_p,
-	               const unordered_map<string, GraphqlValue> *variables_p)
-	    : schema(schema_p), document(document_p), limits(limits_p), variables(variables_p) {
+	               PrepareBudget &budget_p, const unordered_map<string, GraphqlValue> *variables_p)
+	    : schema(schema_p), document(document_p), limits(limits_p), budget(budget_p), variables(variables_p) {
 	}
 
 	//! Without variables: only checks that fields with the same response key can be merged, whatever @skip says.
@@ -598,6 +650,7 @@ private:
 
 	void AddSelections(const GraphqlType &type, const vector<GraphqlSelection> &selections, Groups &groups) {
 		for (auto &selection : selections) {
+			budget.Check(selection.location);
 			if (++visited > MAX_SELECTED_FIELDS) {
 				throw GraphqlException("The query selects more than " + std::to_string(MAX_SELECTED_FIELDS) +
 				                           " fields, counting fragments each time they are used.",
@@ -640,7 +693,8 @@ private:
 		}
 	}
 
-	static bool SameValue(const GraphqlValue &a, const GraphqlValue &b) {
+	bool SameValue(const GraphqlValue &a, const GraphqlValue &b) const {
+		budget.Check(b.location);
 		if (a.kind != b.kind || a.text != b.text || a.items.size() != b.items.size() ||
 		    a.fields.size() != b.fields.size()) {
 			return false;
@@ -650,13 +704,21 @@ private:
 				return false;
 			}
 		}
-		return std::all_of(a.fields.begin(), a.fields.end(), [&](const std::pair<string, GraphqlValue> &field) {
-			auto other = b.Find(field.first);
-			return other && SameValue(field.second, *other);
-		});
+		for (idx_t i = 0; i < a.fields.size(); i++) {
+			auto &field = a.fields[i];
+			auto other = &b.fields[i].second;
+			if (b.fields[i].first != field.first) {
+				budget.Check(b.location, b.fields.size());
+				other = b.Find(field.first);
+			}
+			if (!other || !SameValue(field.second, *other)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
-	static bool SameArguments(const vector<GraphqlArgument> &a, const vector<GraphqlArgument> &b) {
+	bool SameArguments(const vector<GraphqlArgument> &a, const vector<GraphqlArgument> &b) const {
 		return a.size() == b.size() && std::all_of(a.begin(), a.end(), [&](const GraphqlArgument &argument) {
 			       return std::any_of(b.begin(), b.end(), [&](const GraphqlArgument &other) {
 				       return other.name == argument.name && SameValue(argument.value, other.value);
@@ -705,6 +767,7 @@ public:
 			if (variable == variables->end()) {
 				return false;
 			}
+			budget.Copy(value.location, SizeOf(variable->second));
 			result = variable->second;
 			result.location = value.location;
 			if (result.IsNull() && type.non_null) {
@@ -713,7 +776,12 @@ public:
 			}
 			return true;
 		}
-		result = value;
+		// Without the contents, which are coerced one by one.
+		budget.Copy(value.location, sizeof(value) + value.text.size());
+		result.kind = value.kind;
+		result.text = value.text;
+		result.location = value.location;
+		result.from_json = value.from_json;
 		if (value.IsNull()) {
 			return true;
 		}
@@ -747,8 +815,6 @@ public:
 private:
 	void CoerceContents(const GraphqlValue &value, const GraphqlType &named, GraphqlValue &result) const {
 		static const GraphqlTypeRef ANYTHING = GraphqlTypeRef::Named("JSON");
-		result.fields.clear();
-		result.items.clear();
 		for (auto &item : value.items) {
 			result.items.emplace_back();
 			Coerce(item, ANYTHING, result.items.back());
@@ -770,6 +836,7 @@ private:
 	const GraphqlSchema &schema;
 	const GraphqlDocument &document;
 	const GraphqlLimits &limits;
+	PrepareBudget &budget;
 	const unordered_map<string, GraphqlValue> *variables;
 	idx_t visited = 0;
 };
@@ -794,9 +861,19 @@ unordered_map<string, GraphqlValue> CoerceVariables(const GraphqlSchema &schema,
                                                     const GraphqlDefinition &operation, const GraphqlValue &sent) {
 	unordered_map<string, GraphqlValue> result;
 	vector<GraphqlError> errors;
+	unordered_map<string, const GraphqlValue *> values;
+	for (auto &variable : operation.variables) {
+		values[variable.name] = nullptr;
+	}
+	for (auto &field : sent.fields) {
+		auto entry = values.find(field.first);
+		if (entry != values.end() && !entry->second) {
+			entry->second = &field.second;
+		}
+	}
 	for (auto &variable : operation.variables) {
 		auto name = Quote("$" + variable.name);
-		auto value = sent.Find(variable.name);
+		auto value = values[variable.name];
 		if (!value) {
 			if (variable.has_default) {
 				collector.Coerce(variable.default_value, variable.type, result[variable.name]);
@@ -839,13 +916,15 @@ const GraphqlValue *GraphqlSelected::Argument(const string &name) const {
 GraphqlOperation GraphqlPrepareOperation(const GraphqlSchema &schema, const GraphqlDocument &document,
                                          const string &operation_name, const GraphqlValue &sent_variables,
                                          const GraphqlLimits &limits) {
-	DocumentValidator(schema, document).Validate();
+	PrepareBudget budget(sent_variables);
+	DocumentValidator(schema, document, limits, budget).Validate();
 	for (auto &definition : document.operations) {
-		FieldCollector(schema, document, limits, nullptr).Collect(*schema.Root(definition.kind), definition.selections);
+		FieldCollector(schema, document, limits, budget, nullptr)
+		    .Collect(*schema.Root(definition.kind), definition.selections);
 	}
 	auto &definition = PickOperation(document, operation_name);
 	unordered_map<string, GraphqlValue> variables;
-	FieldCollector collector(schema, document, limits, &variables);
+	FieldCollector collector(schema, document, limits, budget, &variables);
 	variables = CoerceVariables(schema, collector, definition, sent_variables);
 	GraphqlOperation operation;
 	operation.is_mutation = definition.kind == "mutation";

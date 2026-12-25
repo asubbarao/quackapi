@@ -133,8 +133,48 @@ class Receiver(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def do_GET(self):
+        if self.path == "/away":
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{self.server.server_port}/drip")
+            self.end_headers()
+            return
+        if self.path == "/bytes":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Bytes: a\xffb\r\nContent-Length: 2\r\n\r\nhi")
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", "100")
+        self.end_headers()
+        try:
+            for _ in range(25):
+                self.wfile.write(b"x")
+                self.wfile.flush()
+                time.sleep(0.2)
+        except OSError:
+            pass
+
     def log_message(self, *_):
         pass
+
+
+def test_calls(app, port):
+    """quackapi_get against a server that means no good, and with a header value that a client could have sent."""
+    base = f"http://127.0.0.1:{port}"
+    rows = app.sql(
+        f"SELECT status, decode(body_blob) AS body, headers['X-Bytes'] AS b FROM quackapi_get('{base}/bytes');"
+    )
+    assert rows == [{"status": 200, "body": "hi", "b": "a?b"}], rows
+    started = time.monotonic()
+    evil = "MAP {'X-Name': 'a' || chr(13) || chr(10) || 'X-Admin: yes'}"
+    row = app.sql(f"SELECT error FROM quackapi_get('{base}/bytes', headers := {evil}, timeout_ms := 3000);")[0]
+    assert row["error"] == "Invalid headers" and time.monotonic() - started < 1.5, (row, time.monotonic() - started)
+
+
+def test_slow_redirect(app, port):
+    """A time limit covers the whole call, also when a redirect leads to another server that sends a byte now and then."""
+    started = time.monotonic()
+    row = app.sql(f"SELECT status, error FROM quackapi_get('http://127.0.0.1:{port}/away', timeout_ms := 1000);")[0]
+    assert row["status"] == 0 and row["error"] and time.monotonic() - started < 3, (row, time.monotonic() - started)
 
 
 def verify(headers, body, key):
@@ -207,7 +247,7 @@ def test_outgoing(app, base):
 
     # In a transaction of the caller's own: the message goes out when, and only when, it commits.
     row = """INSERT INTO quackapi_jobs (id, queue, payload, max_attempts, visible_at, created_at, updated_at)
-             SELECT 900000{n}, 'fast', '{{"webhook":"ok","payload":{n}}}', 5, t, t, t FROM (SELECT now()::TIMESTAMP AS t);"""
+             SELECT 900000{n}, 'fast', '{{"webhook":"ok","payload":{n}}}', 5, t, t, t FROM (SELECT make_timestamp(epoch_us(now())) AS t);"""
     app.sql("BEGIN;" + row.format(n=1) + "ROLLBACK;")
     app.sql("BEGIN;" + row.format(n=2))
     count = len(Receiver.messages["/ok"])
@@ -315,7 +355,7 @@ CREATE WEBHOOK crash URL '{base}/crash' SECRET '{SECRET}' WITH (queue = fast, {L
     app.sql("DROP WEBHOOK crash;")
     app.sql(
         """INSERT INTO quackapi_jobs (id, queue, payload, max_attempts, visible_at, created_at, updated_at)
-               SELECT 77, 'fast', '{"webhook":"crash","payload":77}', 5, t, t, t FROM (SELECT now()::TIMESTAMP AS t);"""
+               SELECT 77, 'fast', '{"webhook":"crash","payload":77}', 5, t, t, t FROM (SELECT make_timestamp(epoch_us(now())) AS t);"""
     )
     time.sleep(1.3)
     assert app.sql("SELECT status, attempts FROM quackapi_jobs WHERE id = 77;") == [
@@ -346,6 +386,10 @@ def main():
         app.sql("CREATE QUEUE fast WITH (max_attempts = 5, visibility_timeout = '5s', backoff_base_seconds = 0);")
         test_outgoing(app, base)
         print("ok test_outgoing")
+        test_calls(app, port)
+        print("ok test_calls")
+        test_slow_redirect(app, port)
+        print("ok test_slow_redirect")
         test_internal_addresses(app, port)
         print("ok test_internal_addresses")
         app.close()

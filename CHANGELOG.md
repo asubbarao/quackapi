@@ -6,8 +6,44 @@ What changed for people who use quackapi, newest first. Numbers in brackets are 
 
 In this repository, but not in version 0.2.0. To use these, [build from source](docs/guide/install.md#from-source).
 
+### Security
+
+An audit of the whole server. Each hole was tried out before it was closed, and each has a test ([#128]).
+
+- **Row policies**: errors and column statistics no longer reveal rows that a policy hides, such as a failed cast that
+  quoted another customer's value. With a database per tenant, the policies on several tenants' tables all apply, not
+  only the first.
+- **Masking policies**: a caller who sees a table API's key masked can no longer write by guessing it.
+- **Tenants**: `query_table($name)` no longer reads files, DuckDB's lists of databases, or quackapi's own tables.
+- **Streams**: the most specific one answers, as with routes. A public `/ev/:topic` used to answer for `/ev/admin`,
+  which had `REQUIRE`.
+- **Mounts**: another spelling of a path, such as `//private/x` or `/./private/x`, no longer gets past a mount's
+  `REQUIRE`. `X_Auth_Subject` and other underscore spellings of the headers that quackapi sets are dropped.
+- **Requests**: an invalid `Content-Length` is a 400 and closes the connection, so that nothing can be hidden behind it.
+  Thousands of body fields whose names share a hash no longer keep a worker busy, and validation answers list at most
+  100 problems.
+- **Arrow bodies**: some encodings that DuckDB can't read, such as a dictionary of structs, ended the process or made it
+  refuse every query until a restart. So did a batch that lied about its NULLs, and a few bytes could stand for billions
+  of rows. All are a 422 now.
+- **Body checks**: a field that `BODY TYPE` or `BODY SCHEMA` describes only comes from the checked body, not from a
+  query value or another spelling. Numeric limits refuse `NaN`.
+- **Sign-in**: users of different `CREATE LOGIN` providers with the same `sub` no longer share idempotent answers, jobs
+  or rate limits. Refusing a password takes equally long whether or not the user exists, and a `RATE LIMIT` by address
+  refuses `BASIC` guesses before the password is checked. A JWT signature has one accepted spelling.
+- **Webhooks**: `IDEMPOTENT` on a signature in hex ignores letter case, so a repeated message stays a repeat.
+- **GraphQL**: a request is limited in how much there is to check and in the size of its arguments. With introspection
+  off, errors suggest no names. `quackapi_graphql_allow_all` leaves out quackapi's own tables.
+- **Middleware**: `AFTER` middleware can refuse a streamed answer with an empty body.
+- **Outgoing calls** keep their time and size limits across redirects and error answers.
+- **Recordings and the access log** leave out secrets in more places: API keys in the query, tokens inside text, and
+  redirects.
+- `hide_errors` also covers the close reason of WebSockets, and `trusted_hosts` a `/health` route of your own.
+
 ### Added
 
+- A running server keeps a SQLite file open between the requests of a route that is one `sqlite_query` call, so the
+  file's schema is not read again for every request. See [SQLite, MySQL and Parquet](docs/guide/sqlite-mysql-parquet.md).
+- `CREATE QUEUE … WITH (keep = '168h')` deletes `done` and `dead` jobs after that time.
 - A route that is one `postgres_query`, `mysql_query` or `sqlite_query` call skips DuckDB's planner also when its select
   list takes columns by pattern, as in `SELECT COLUMNS('^n')::BIGINT, COLUMNS('^t') FROM sqlite_query(...)`.
 - [GraphQL](docs/guide/graphql.md) reads related rows, filters, sorts, pages, counts and groups, and writes to tables that
@@ -122,6 +158,23 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Changed
 
+- A server hands memory back to the system two seconds after requests or answers of a megabyte or more stop coming.
+  It used to keep it for as long as it ran: 1.1 GB after 32 clients had each fetched a 12 MB answer, now 90 MB.
+  See [Performance](docs/guide/performance.md#memory-after-large-requests).
+- **`PATTERN` tells upper and lower case apart**, as RE2 and Pydantic do. `PATTERN '^[a-z]+$'` used to
+  accept `ABC`; write `(?i)` in front to keep that ([#126]).
+- `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#126]).
+- In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#126]).
+- Times in `quackapi_jobs` are UTC. They were in the session's time zone, so jobs were late or early after that changed.
+  If you insert jobs yourself, write `make_timestamp(epoch_us(now()))` instead of `now()::TIMESTAMP`. If your sessions
+  were not in UTC, make the jobs that wait from before due once:
+  `UPDATE quackapi_jobs SET visible_at = make_timestamp(epoch_us(now())) WHERE status IN ('pending', 'running')`.
+- An open event stream or WebSocket ends when its stream or its auth scheme is replaced or dropped, or a policy on its
+  tables changes. The client reconnects and gets what holds now. It used to go on under the old rules.
+- An event stream that is silent for 15 seconds sends an empty comment, so that proxies keep the connection.
+  accept `ABC`; write `(?i)` in front to keep that ([#128]).
+- `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#128]).
+- In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#128]).
 - **`TIMEOUT` on a route also limits its SQL**, whether that is shorter or longer than the server's `query_timeout_ms`.
   A route with `TIMEOUT '3m'` was still stopped after the server's 30 seconds ([#122]).
 - **A table or column that a policy protects can't be renamed** until the policy is taken off. The rename used to work,
@@ -171,6 +224,32 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Fixed
 
+- A NULL port or start option, such as `quackapi_serve(health_routes := NULL)`, is refused. It used to end the whole
+  DuckDB session with an internal error.
+- **Long runs under load.** These were found by reading the code for it and by keeping servers busy:
+  - Clients that upload slowly used up the threads that answer everyone else.
+  - Cancelling a request that was still connecting to a dead address held up all other requests until it gave up.
+  - Requests that waited for a `CACHE` answer which could not be kept ran one after the other.
+  - A WebSocket client that read slowly got long messages cut off, and nonsense after them.
+  - A large upload through a `CREATE MOUNT` was cut off when the other server read slowly, and then waited for in vain.
+  - A download of several ranges could lose a few bytes when the client read slowly.
+  - A body with an invalid `Content-Length`, or one sent with a refused WebSocket request, was read as the next request.
+  - Clients that lost their network kept their stream or WebSocket open for good.
+  - `quackapi_cancel_request` and a stopping server did not interrupt the running query of a stream.
+  - `quackapi_telemetry_flush` did not return while requests kept coming.
+  - When DuckDB gives up on its database file, as it can after a full disk, it refuses every query until the file is
+    opened again. A `block := true` server now ends then, so that whatever started it can start it again, and `/health`
+    answers 503. It used to answer 500 to everything, with `/health` still fine.
+  - After a `block := true` server had ended, the process ignored SIGTERM and Ctrl-C.
+- **Background jobs**:
+  - Old jobs, answers and idempotency keys are deleted in small steps, also with `job_workers := 0` and after the route
+    that made them is gone.
+  - Stopping a server no longer uses up an attempt of the jobs it interrupts.
+  - A job whose answer can't be stored for a moment, because of a write conflict or a full disk, waits for that
+    and is not run again.
+  - Jobs wait while the database of their tenant is detached. They used to fail.
+- A request with an idempotency key whose commit another DuckDB database refused can be repeated with that key.
+- The API docs left out a route whose path differs from another's only in upper and lower case.
 - `quackapi_save()` stored webhooks, GraphQL tables and GraphQL relations under each other's names, so
   `quackapi_saved()` listed them wrongly. If you saved any of the three with a build from before this change, create them
   again and run `quackapi_save(replace := true)` ([#122]).
@@ -291,6 +370,7 @@ DuckDB 1.5.4.
 [#107]: https://github.com/asubbarao/quackapi/pull/107
 [#98]: https://github.com/asubbarao/quackapi/pull/98
 [#122]: https://github.com/asubbarao/quackapi/pull/122
+[#128]: https://github.com/asubbarao/quackapi/pull/128
 [#111]: https://github.com/asubbarao/quackapi/pull/111
 [#94]: https://github.com/asubbarao/quackapi/pull/94
 [#93]: https://github.com/asubbarao/quackapi/pull/93

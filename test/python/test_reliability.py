@@ -1,0 +1,612 @@
+"""What a server that runs for months must survive: clients that hang or vanish, callers that wait for a dead address,
+no more file descriptors, definitions that change under an open stream, and being stopped in the middle of things.
+
+Usage: python test/python/test_reliability.py DUCKDB_BINARY QUACKAPI_EXTENSION [TEST...]
+"""
+
+import base64
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import resource
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from test_background_jobs import SLOW, App, free_port
+
+
+def until(condition, what, seconds=15):
+    deadline = time.monotonic() + seconds
+    while not (value := condition()):
+        assert time.monotonic() < deadline, what
+        time.sleep(0.05)
+    return value
+
+
+def raw(port, data=b"", timeout=15):
+    client = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    client.sendall(data)
+    return client
+
+
+def read_until(client, wanted, seconds=15):
+    client.settimeout(seconds)
+    got = b""
+    while wanted not in got:
+        piece = client.recv(65536)
+        assert piece, f"closed after {got[-300:]!r}"
+        got += piece
+    return got
+
+
+def ended(client, seconds):
+    """Whether the server ends the answer or the connection in time, whatever it still sends."""
+    client.settimeout(seconds)
+    deadline = time.monotonic() + seconds
+    got = b""
+    try:
+        while time.monotonic() < deadline:
+            piece = client.recv(65536)
+            got = (got + piece)[-5:]
+            if not piece or got == b"0\r\n\r\n":
+                return True
+    except TimeoutError:
+        pass
+    except ConnectionError:
+        return True
+    return False
+
+
+def open_events(port, path="/events", headers=""):
+    client = raw(port, f"GET {path} HTTP/1.1\r\nHost: x\r\n{headers}\r\n".encode())
+    assert b" 200 " in read_until(client, b"\r\n\r\n")
+    return client
+
+
+def open_websocket(port, path):
+    client = raw(
+        port,
+        f"GET {path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(b'0' * 16).decode()}\r\n\r\n".encode(),
+    )
+    assert b" 101 " in read_until(client, b"\r\n\r\n")
+    return client
+
+
+def say(client, word):
+    client.sendall(bytes([0x81, 0x80 | len(word), 0, 0, 0, 0]) + word)
+
+
+class DeadAddress:
+    """An address where connecting neither succeeds nor fails, as behind a firewall that drops everything."""
+
+    def __enter__(self):
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(0)
+        self.port = self.listener.getsockname()[1]
+        self.waiting = []
+        for _ in range(4):
+            client = socket.socket()
+            client.setblocking(False)
+            client.connect_ex(("127.0.0.1", self.port))
+            self.waiting.append(client)
+        time.sleep(0.1)
+        return self
+
+    def __exit__(self, *_):
+        for client in (*self.waiting, self.listener):
+            client.close()
+
+
+def test_dead_address(start):
+    """A request that is cancelled while it connects to a dead address holds nobody else up."""
+    with DeadAddress() as dead:
+        app = start(
+            f"""
+CREATE ROUTE quick GET '/quick' AS SELECT 1 AS n;
+CREATE ROUTE dead GET '/dead' AS
+  SELECT * FROM quackapi_get('http://127.0.0.1:{dead.port}/');
+CREATE ROUTE endless GET '/endless' WITH (timeout='1s') AS SELECT {SLOW.format(n=1000000)} AS n;
+"""
+        )
+        with ThreadPoolExecutor(8) as pool:
+            waiting = [pool.submit(app.request, "GET", "/dead") for _ in range(4)]
+            time.sleep(0.5)
+            app.sql("SELECT quackapi_cancel_request(request_id) FROM quackapi_active_requests();")
+            slowest = 0
+            end = time.monotonic() + 3
+            while time.monotonic() < end:
+                started = time.monotonic()
+                assert app.request("GET", "/quick").status == 200
+                slowest = max(slowest, time.monotonic() - started)
+            assert slowest < 1, f"a quick request took {slowest:.1f} s"
+            started = time.monotonic()
+            assert app.request("GET", "/endless").status in (503, 504)
+            assert time.monotonic() - started < 3, "the time limit came late"
+            assert [answer.result().status for answer in waiting] == [503] * 4
+        app.close()
+
+
+def test_slow_uploads(start):
+    """Clients that send their body slowly do not use up the threads that answer everyone else."""
+    app = start(
+        "CREATE ROUTE put POST '/put' BODY BLOB AS SELECT octet_length($body) AS n, sleep_ms(200) IS NULL AS slept;"
+        "CREATE ROUTE quick GET '/quick' AS SELECT 1 AS n;",
+        ", worker_threads := 2",
+    )
+    head = b"POST /put HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\n\r\n"
+    clients = [raw(app.port, head + b"x" * 10) for _ in range(20)]
+    time.sleep(0.5)
+    for _ in range(10):
+        started = time.monotonic()
+        assert app.request("GET", "/quick").status == 200
+        assert time.monotonic() - started < 1.5
+    started = time.monotonic()
+    for client in clients:
+        client.sendall(b"x" * 990)
+    for client in clients:
+        assert b'"n":1000' in read_until(client, b"}]")
+        client.close()
+    # Two workers are two workers, however many bodies arrive at once.
+    assert time.monotonic() - started > 1.9, "more requests than workers ran at the same time"
+    app.close()
+
+
+def test_no_file_descriptors(start):
+    """With no descriptor left the server refuses what it must, and goes on as soon as there are some again."""
+    app = start("CREATE ROUTE quick GET '/quick' AS SELECT 1 AS n;")
+    assert app.request("GET", "/quick").status == 200
+    used = len(os.listdir(f"/proc/{app.process.pid}/fd"))
+    limits = resource.prlimit(app.process.pid, resource.RLIMIT_NOFILE)
+    resource.prlimit(app.process.pid, resource.RLIMIT_NOFILE, (used + 5, limits[1]))
+    clients = [raw(app.port) for _ in range(60)]
+    time.sleep(1)
+    for client in clients:
+        client.close()
+    resource.prlimit(app.process.pid, resource.RLIMIT_NOFILE, limits)
+
+    def answers():
+        try:
+            return app.request("GET", "/quick").status == 200
+        except OSError:
+            return False
+
+    until(answers, "the server stopped taking connections")
+    app.close()
+
+
+def test_uncacheable_answers(start):
+    """Requests that waited for an answer which cannot be kept run side by side, not one after the other."""
+    app = start(
+        "CREATE ROUTE sleepy GET '/sleepy' CACHE TTL '30s' AS SELECT sleep_ms(500) IS NULL AS done, 503 AS response_status;"
+    )
+    with ThreadPoolExecutor(12) as pool:
+        started = time.monotonic()
+        answers = list(pool.map(lambda _: app.request("GET", "/sleepy").status, range(12)))
+        took = time.monotonic() - started
+    assert answers == [503] * 12, answers
+    assert took < 4, f"12 requests of half a second took {took:.1f} s"
+    app.close()
+
+
+class Collector(BaseHTTPRequestHandler):
+    """Takes traces, but needs a while."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        time.sleep(0.2)
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+def test_flush_under_load(start):
+    """quackapi_telemetry_flush waits for what is there, not until nobody asks anything any more."""
+    collector = ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=collector.serve_forever, daemon=True).start()
+    app = start("CREATE ROUTE quick GET '/quick' AS SELECT 1 AS n;")
+    port = free_port()
+    app.run(
+        f"FROM quackapi_serve({port}, access_log := false, http_client := 'httplib', otlp_endpoint := 'http://127.0.0.1:{collector.server_port}');"
+    )
+    done = threading.Event()
+
+    def ask():
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        while not done.is_set():
+            connection.request("GET", "/quick")
+            connection.getresponse().read()
+        connection.close()
+
+    threads = [threading.Thread(target=ask) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    time.sleep(0.5)
+    timer = threading.Timer(12, done.set)
+    timer.start()
+    try:
+        started = time.monotonic()
+        app.sql(f"FROM quackapi_telemetry_flush({port});")
+        assert time.monotonic() - started < 8
+    finally:
+        timer.cancel()
+        done.set()
+        for thread in threads:
+            thread.join()
+    app.close()
+
+
+def test_stop_ends_streams(start):
+    """A stop interrupts the query of a stream when the time to drain is over."""
+    for path, setup in (
+        (
+            "/rows",
+            f"CREATE ROUTE rows GET '/rows' FORMAT csv WITH (stream := true) AS SELECT i, {SLOW.format(n=1000000)} AS n FROM range(9) t(i);",
+        ),
+        (
+            "/events",
+            f"CREATE STREAM events GET '/events' WITH (interval='100ms') AS SELECT {SLOW.format(n=1000000)} AS n;",
+        ),
+    ):
+        app = start(setup, ", drain_timeout_sec := 1")
+        with raw(app.port, f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode()):
+            time.sleep(1)
+            started = time.monotonic()
+            app.close()
+            assert time.monotonic() - started < 10, f"{path} held the stop up"
+
+
+def test_cancel_stream(start):
+    """quackapi_cancel_request reaches the query of a stream while that query computes."""
+    app = start(
+        "CREATE STREAM events GET '/events' WITH (interval='100ms') AS "
+        "SELECT 1 AS id, sum(sin(i)) AS n FROM range(if($last_id::BIGINT IS NULL, 1, 100000000000)) t(i);"
+        "CREATE STREAM echo WS '/echo' AS "
+        f"SELECT CASE WHEN $message = 'slow' THEN {SLOW.format(n=1000000)} ELSE 0 END AS n;"
+    )
+    events, echo = open_events(app.port), open_websocket(app.port, "/echo")
+    say(echo, b"slow")
+    time.sleep(1)
+    app.sql("SELECT quackapi_cancel_request(request_id) FROM quackapi_active_requests();")
+    assert ended(events, 5), "a cancelled stream goes on"
+    read_until(echo, b"\x88", 5)
+    echo.close()
+    app.close()
+
+
+def test_streams_follow_definitions(start):
+    """An open stream ends when it is replaced or dropped, or when a policy on its table changes."""
+    app = start(
+        """
+CREATE TABLE notes AS SELECT 'ann' AS owner, 'x' AS note;
+CREATE STREAM events GET '/events' WITH (interval='100ms') AS SELECT note FROM notes;
+CREATE STREAM other GET '/other' WITH (interval='100ms') AS SELECT 1 AS n;
+CREATE STREAM echo WS '/echo' AS SELECT upper($message) AS said;
+CREATE AUTH people AS JWT (SECRET 'a-secret-of-at-least-32-random-bytes');
+CREATE STREAM secret GET '/secret' REQUIRE people WITH (interval='100ms') AS SELECT 1 AS n;
+CREATE ROW ACCESS POLICY nobody AS (owner VARCHAR) RETURNS BOOLEAN USING (false);
+"""
+    )
+    events, other, echo = open_events(app.port), open_events(app.port, "/other"), open_websocket(app.port, "/echo")
+    say(echo, b"hi")
+    assert b"HI" in read_until(echo, b"}")
+    app.sql("ALTER TABLE notes ADD ROW ACCESS POLICY nobody ON (owner);")
+    assert ended(events, 5), "the stream goes on past the new policy"
+    app.sql("CREATE OR REPLACE STREAM echo WS '/echo' AS SELECT lower($message) AS said;")
+    say(echo, b"Hi")
+    assert b"\x03\xf4" in read_until(echo, b"\x03\xf4")
+    with open_websocket(app.port, "/echo") as again:
+        say(again, b"Hi")
+        assert b'"hi"' in read_until(again, b"}")
+        # Also without another message.
+        app.sql("DROP STREAM echo;")
+        read_until(again, b"\x03\xf4", 5)
+    bearer = token({"sub": "ann"}, "a-secret-of-at-least-32-random-bytes")
+    secret = open_events(app.port, "/secret", f"Authorization: Bearer {bearer}\r\n")
+    app.sql("CREATE OR REPLACE AUTH people AS JWT (SECRET 'another-secret-of-at-least-32-bytes');")
+    assert ended(secret, 5), "the stream goes on after its secret was changed"
+    assert not ended(other, 0.5), "a change to another stream ended this one"
+    echo.close()
+    app.sql("DROP STREAM other;")
+    assert ended(other, 5), "the dropped stream goes on"
+    app.close()
+
+
+def test_silent_stream(start):
+    """A stream without events says something every 15 seconds, and a client that hangs is not kept for good."""
+    app = start(
+        "CREATE STREAM events GET '/events' WITH (interval='100ms') AS SELECT 1 AS n WHERE false;"
+        "CREATE STREAM rare GET '/rare' WITH (interval='60s') AS SELECT 1 AS n;"
+    )
+    with open_events(app.port) as client, open_events(app.port, "/rare") as rare:
+        read_until(client, b":\n\n", 25)
+        read_until(rare, b":\n\n", 5)
+    app.close()
+
+
+def test_websocket_pieces(start):
+    """Frames that arrive byte by byte, and answers longer than what a slow reader has room for."""
+    app = start("CREATE STREAM echo WS '/echo' AS SELECT $message AS said, repeat('x', 8000000) AS padding;")
+    with open_websocket(app.port, "/echo") as client:
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        word = b"a" * 130
+        for byte in bytes([0x81, 0xFE, 0, 130, 0, 0, 0, 0]):
+            client.sendall(bytes([byte]))
+            time.sleep(0.02)
+        client.sendall(word)
+        # Long enough for the server to fill the connection's buffers.
+        time.sleep(1)
+        say(client, b"second")
+        with client.makefile("rb") as answers:
+            for said in (word, b"second"):
+                first, short = answers.read(2)
+                assert (first, short) == (0x81, 127), "the frame before this one was cut off"
+                message = answers.read(int.from_bytes(answers.read(8), "big"))
+                assert json.loads(message)["said"] == said.decode()
+    app.close()
+
+
+def test_slow_readers(start):
+    """What does not fit into a connection's buffer at once arrives all the same, in both directions."""
+    behind = socket.create_server(("127.0.0.1", 0))
+    received = []
+
+    def answer_after_a_while():
+        client, _ = behind.accept()
+        with client:
+            # Meanwhile the sender's buffer fills up.
+            time.sleep(1)
+            head, _, body = read_until(client, b"\r\n\r\n").partition(b"\r\n\r\n")
+            while len(body) < 8_000_000 and (piece := client.recv(1 << 20)):
+                body += piece
+            received.append((head, body))
+            client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+    threading.Thread(target=answer_after_a_while, daemon=True).start()
+    with tempfile.TemporaryDirectory() as folder:
+        content = os.urandom(9_000_000)
+        Path(folder, "data.bin").write_bytes(content)
+        app = start(
+            f"CREATE MOUNT behind AT '/behind' TO 'http://127.0.0.1:{behind.getsockname()[1]}';"
+            f"CREATE STATIC files '/files' FROM '{folder}';"
+        )
+        upload = os.urandom(1000) * 8000
+        client = http.client.HTTPConnection("127.0.0.1", app.port, timeout=20)
+        client.request("POST", "/behind/x", upload, {"X-Long": "y" * 4000})
+        response = client.getresponse()
+        assert (response.status, response.read()) == (200, b"ok")
+        assert b"X-Long: " + b"y" * 4000 in received[0][0] and received[0][1] == upload, "the upload was cut off"
+
+        # Many separators, so that some of them meet a full buffer.
+        ranges = [(first, first + 19_900) for first in range(0, 9_000_000, 20_000)]
+        wanted = ",".join(f"{first}-{last}" for first, last in ranges)
+        request = f"GET /files/data.bin HTTP/1.1\r\nHost: x\r\nRange: bytes={wanted}\r\n\r\n"
+        with raw(app.port, request.encode()) as client:
+            time.sleep(1)
+            head, _, body = read_until(client, b"\r\n\r\n").partition(b"\r\n\r\n")
+            length = int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0])
+            while len(body) < length:
+                piece = client.recv(20_000)
+                assert piece, "the answer is shorter than it said"
+                body += piece
+            assert b" 206 " in head, head
+            for (first, last), part in zip(ranges, body.split(b"Content-Range: ")[1:], strict=True):
+                assert part.partition(b"\r\n\r\n")[2].startswith(content[first : last + 1]), first
+        app.close()
+    behind.close()
+
+
+def test_body_is_no_request(start):
+    """A body that the server does not read ends the connection. It is never taken for the next request."""
+    app = start("CREATE ROUTE secret GET '/secret' AS SELECT 'second' AS answer;")
+    hidden = "GET /secret HTTP/1.1\r\nHost: x\r\n\r\n"
+    upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
+    upgrade += base64.b64encode(b"0" * 16).decode() + "\r\n"
+    for headers in (f"Content-Length: {len(hidden)}, {len(hidden)}\r\n", f"{upgrade}Content-Length: {len(hidden)}\r\n"):
+        with raw(app.port, f"GET /none HTTP/1.1\r\nHost: x\r\n{headers}\r\n{hidden}".encode()) as client:
+            client.settimeout(2)
+            got = b""
+            try:
+                while piece := client.recv(65536):
+                    got += piece
+            except (TimeoutError, ConnectionError):
+                pass
+            assert got.startswith(b"HTTP/1.1 4") and got.count(b"HTTP/1.1 ") == 1, got
+    app.close()
+
+
+def listening(port):
+    try:
+        raw(port).close()
+        return True
+    except OSError:
+        return False
+
+
+def test_signals(start):
+    """A stop signal ends a blocking server, and one that comes when no query waits for a server ends the process."""
+    port = free_port()
+    options = "access_log := false, http_client := 'httplib'"
+    app = start("CREATE ROUTE quick GET '/quick' AS SELECT 1 AS n;")
+    app.process.stdin.write(f"FROM quackapi_serve({port}, {options}, block := true);\n.print 'over'\n")
+    app.process.stdin.flush()
+
+    until(lambda: listening(port), "the blocking server did not start")
+    app.process.send_signal(signal.SIGTERM)
+    while "over" not in app.process.stdout.readline():
+        pass
+    app.close()
+
+    app = start(
+        "CREATE ROUTE quick GET '/quick' AS SELECT 1 AS n; CREATE ROUTE stop POST '/stop' AS FROM quackapi_stop();"
+    )
+    blocking = free_port()
+    app.process.stdin.write(f"FROM quackapi_serve({blocking}, {options}, block := true);\n.print 'over'\n")
+    app.process.stdin.flush()
+    until(lambda: listening(blocking), "the blocking server did not start")
+    connection = http.client.HTTPConnection("127.0.0.1", blocking, timeout=15)
+    connection.request("POST", "/stop")
+    connection.getresponse().read()
+    while "over" not in app.process.stdout.readline():
+        pass
+    app.process.send_signal(signal.SIGTERM)
+    assert app.process.wait(timeout=20) == -signal.SIGTERM, "the signal was swallowed"
+
+
+def test_full_disk(start, binary):
+    """When DuckDB gives the database up, a blocking server ends, so that whatever started it can start it again."""
+    with tempfile.TemporaryDirectory() as folder:
+        database, port = Path(folder) / "full.db", free_port()
+        setup = """SET checkpoint_threshold = '1MB'; CREATE TABLE IF NOT EXISTS notes (id INTEGER, note VARCHAR);
+CREATE ROUTE add POST '/add' AS INSERT INTO notes VALUES ($id::INTEGER, $note) RETURNING id;
+CREATE ROUTE count GET '/count' AS SELECT count(*) AS n FROM notes;"""
+        serve = f"FROM quackapi_serve({port}, access_log := false, http_client := 'httplib', block := {{}});"
+        # A write past the limit then fails as on a full disk, and does not end the process.
+        server = subprocess.Popen(
+            ["sh", "-c", "trap '' XFSZ; exec \"$0\" \"$@\"", binary, "-unsigned", "-no-agent", "-bail", str(database)]
+            + ["-c", setup + serve.format("true")],
+            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            text=True,
+        )
+        until(lambda: listening(port), "the server did not start")
+        resource.prlimit(server.pid, resource.RLIMIT_FSIZE, (3_000_000, resource.RLIM_INFINITY))
+        confirmed = 0
+        statuses = []
+        while len(statuses) < 500 and statuses[-3:] != [500] * 3:
+            note = base64.b64encode(os.urandom(45_000)).decode()
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                connection.request(
+                    "POST", "/add", json.dumps({"id": 1, "note": note}), {"Content-Type": "application/json"}
+                )
+                statuses.append(connection.getresponse().status)
+            except OSError:
+                break
+            finally:
+                connection.close()
+            confirmed += statuses[-1] == 200
+        _, messages = server.communicate(timeout=20)
+        assert server.returncode == 1 and "open the database again" in messages, (server.returncode, messages[-2000:])
+        app = start(setup, database=database)
+        found = app.request("GET", "/count").json()[0]["n"]
+        assert confirmed and found in (confirmed, confirmed + 1), (confirmed, found)
+        app.close()
+
+
+def token(claims, secret):
+    def encode(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    signed = encode(b'{"alg":"HS256","typ":"JWT"}') + "." + encode(json.dumps(claims).encode())
+    return signed + "." + encode(hmac.new(secret.encode(), signed.encode(), hashlib.sha256).digest())
+
+
+def test_database_goes_away(start):
+    """What needs a detached database fails or waits, everything else goes on, and all is well when it is back."""
+    secret = "a-secret-of-at-least-32-random-bytes"
+    user = {"Authorization": "Bearer " + token({"sub": "ann", "org": "acme"}, secret)}
+    with tempfile.TemporaryDirectory() as folder:
+        attach = f"ATTACH '{folder}/acme.db' AS tenant_acme;"
+        setup = f"""CREATE TABLE IF NOT EXISTS notes (n INTEGER);
+CREATE AUTH people AS JWT (SECRET '{secret}', TENANT_CLAIM 'org');
+CREATE ROUTE quick GET '/quick' AS SELECT 1 AS n;
+CREATE ROUTE count GET '/count' REQUIRE people AS SELECT count(*) AS n FROM notes;
+CREATE ROUTE cached GET '/cached' CACHE AS SELECT count(*) AS n FROM tenant_acme.notes;
+CREATE ROUTE job POST '/job' REQUIRE people ASYNC AS INSERT INTO notes VALUES (1) RETURNING n;"""
+        database = Path(folder) / "main.db"
+        create = f"{attach} CREATE TABLE tenant_acme.notes (n INTEGER);"
+        app = start(create + setup, ", job_workers := 0", database)
+        assert app.request("GET", "/cached").json() == [{"n": 0}]
+        assert app.request("POST", "/job", headers=user).status == 202
+        app.sql("DETACH tenant_acme;")
+        assert app.request("GET", "/count", headers=user).status == 403
+        assert app.request("GET", "/cached").status == 500
+        assert app.request("GET", "/quick").status == 200
+        app.sql(attach)
+        assert app.request("GET", "/count", headers=user).json() == [{"n": 0}]
+        app.close()
+
+        # A process that works on jobs, but has not attached the tenant's database yet.
+        other = "ATTACH ':memory:' AS tenant_other; CREATE TABLE tenant_other.notes (n INTEGER);"
+        app = start(other + setup.replace("CREATE ROUTE cached", "-- CREATE ROUTE cached"), database=database)
+        time.sleep(1.5)
+        query = "SELECT status, attempts FROM quackapi_jobs;"
+        assert app.sql(query) == [{"status": "pending", "attempts": 0}], app.sql(query)
+        app.sql(attach)
+        until(lambda: app.sql(query) == [{"status": "done", "attempts": 1}], "the job did not run")
+        assert app.request("GET", "/count", headers=user).json() == [{"n": 1}]
+        app.close()
+
+
+def test_start_and_stop(start):
+    """Starting and stopping leaves nothing behind."""
+    app = start(
+        "CREATE ROUTE quick GET '/quick' AS SELECT 1 AS n; CREATE ROUTE job POST '/job' ASYNC AS SELECT 1 AS n;"
+    )
+
+    def size():
+        status = Path(f"/proc/{app.process.pid}/status").read_text()
+        threads = int(status.split("Threads:")[1].split()[0])
+        return len(os.listdir(f"/proc/{app.process.pid}/fd")), threads
+
+    port = free_port()
+    before = after = None
+    for number in range(60):
+        app.serve(port)
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        connection.request("GET", "/quick")
+        assert connection.getresponse().read() == b'[{"n":1}]'
+        app.sql(f"FROM quackapi_stop({port});")
+        connection.close()
+        if number == 9:
+            before = size()
+    after = until(lambda: (now := size()) <= before and now or None, f"{before} grew to {size()}", 10)
+    assert after[0] <= before[0] and after[1] <= before[1], (before, after)
+    app.close()
+
+
+def main():
+    binary, extension = (str(Path(argument).resolve()) for argument in sys.argv[1:3])
+    failed = 0
+    with tempfile.TemporaryDirectory():
+        running = []
+
+        def start(setup, options="", database=None):
+            running.append(App(binary, extension, database or ":memory:", setup, options))
+            return running[-1]
+
+        for name, test in list(globals().items()):
+            if not name.startswith("test_") or (sys.argv[3:] and name not in sys.argv[3:]):
+                continue
+            started = time.monotonic()
+            try:
+                test(*[start, binary][: test.__code__.co_argcount])
+                print("ok", name, f"{time.monotonic() - started:.1f} s", flush=True)
+            except Exception:  # noqa: BLE001 - the others are run all the same
+                failed += 1
+                traceback.print_exc()
+                print("FAILED", name, flush=True)
+            for app in running:
+                if app.process.poll() is None:
+                    app.kill()
+            running.clear()
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()

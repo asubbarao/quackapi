@@ -9,7 +9,7 @@
 #include "quackapi_util.hpp"
 
 #include "httplib.hpp"
-#include "yyjson.hpp"
+#include "quackapi_yyjson.hpp"
 
 using namespace duckdb_yyjson; // NOLINT
 
@@ -17,34 +17,14 @@ namespace duckdb {
 
 namespace {
 
-using JsonDoc = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
-
 //! Numbers stay as the text the client sent, so a DECIMAL or a 64-bit ID reaches the route unchanged.
-JsonDoc ReadJson(const string &text) {
-	return JsonDoc(yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free);
-}
-
-string WriteJson(yyjson_val *value) {
-	size_t size = 0;
-	std::unique_ptr<char, decltype(&free)> text(yyjson_val_write(value, YYJSON_WRITE_NOFLAG, &size), free);
-	return text ? string(text.get(), size) : string("null");
-}
-
 string Quote(const string &text) {
 	return "\"" + QuackapiJsonEscape(text) + "\"";
 }
 
-string StringOf(yyjson_val *value) {
-	return yyjson_is_str(value) ? string(yyjson_get_str(value), yyjson_get_len(value)) : string();
-}
-
 //! A JSON value as a path or query string carries it: strings bare, everything else as JSON text.
 string WireText(yyjson_val *value) {
-	return yyjson_is_str(value) ? StringOf(value) : WriteJson(value);
-}
-
-bool IsBodyMethod(const string &method) {
-	return method == "POST" || method == "PUT" || method == "PATCH";
+	return yyjson_is_str(value) ? QuackapiJsonString(value) : QuackapiWriteJson(value);
 }
 
 const QuackapiParamSpec *FindSpec(const QuackapiRoute &route, const string &wire_name) {
@@ -67,7 +47,7 @@ bool BuildRequest(const QuackapiRouteCall &tool, yyjson_val *arguments, quackapi
 	yyjson_val *key, *value;
 	if (arguments) {
 		yyjson_obj_foreach(arguments, index, count, key, value) {
-			const auto name = StringOf(key);
+			const auto name = QuackapiJsonString(key);
 			auto argument = tool.Find(name);
 			if (!argument) {
 				error = "Unknown argument \"" + name + "\". This tool takes: " + tool.ArgumentNames();
@@ -86,15 +66,16 @@ bool BuildRequest(const QuackapiRouteCall &tool, yyjson_val *arguments, quackapi
 				}
 				break;
 			case QuackapiArgumentPlace::BODY_FIELD:
-				body_fields += (body_fields.empty() ? "" : ",") + Quote(argument->wire_name) + ":" + WriteJson(value);
+				body_fields +=
+				    (body_fields.empty() ? "" : ",") + Quote(argument->wire_name) + ":" + QuackapiWriteJson(value);
 				break;
 			case QuackapiArgumentPlace::WHOLE_BODY:
-				call.body = WriteJson(value);
+				call.body = QuackapiWriteJson(value);
 				break;
 			}
 		}
 	}
-	if (IsBodyMethod(tool.route.method)) {
+	if (QuackapiMethodHasBody(tool.route.method)) {
 		if (call.body.empty()) {
 			call.body = "{" + body_fields + "}";
 		}
@@ -171,7 +152,7 @@ const QuackapiRouteArgument *QuackapiRouteCall::Find(const string &name) const {
 QuackapiRouteCall QuackapiDescribeRoute(DatabaseInstance &db, const QuackapiRoute &route) {
 	QuackapiRouteCall call;
 	call.route = route;
-	auto document = ReadJson(BuildOpenApiDocument(db, vector<QuackapiRoute> {route}));
+	auto document = QuackapiReadJson(BuildOpenApiDocument(db, vector<QuackapiRoute> {route}));
 	auto paths = yyjson_obj_get(yyjson_doc_get_root(document.get()), "paths");
 	auto path_item = yyjson_obj_iter_get_val(yyjson_obj_iter_with(paths).cur);
 	auto operation = yyjson_obj_get(path_item, StringUtil::Lower(route.method).c_str());
@@ -190,11 +171,12 @@ QuackapiRouteCall QuackapiDescribeRoute(DatabaseInstance &db, const QuackapiRout
 	// A handler that reads $body has a body without described fields.
 	const bool whole_body = declared_body || (body_schema && !body_properties);
 	yyjson_arr_foreach(parameters, index, count, parameter) {
-		const auto in = StringOf(yyjson_obj_get(parameter, "in"));
-		const auto wire_name = StringOf(yyjson_obj_get(parameter, "name"));
+		const auto in = QuackapiJsonString(yyjson_obj_get(parameter, "in"));
+		const auto wire_name = QuackapiJsonString(yyjson_obj_get(parameter, "name"));
 		auto schema = yyjson_obj_get(parameter, "schema");
 		if (in == "path") {
-			call.arguments.push_back({wire_name, wire_name, QuackapiArgumentPlace::PATH, true, WriteJson(schema)});
+			call.arguments.push_back(
+			    {wire_name, wire_name, QuackapiArgumentPlace::PATH, true, QuackapiWriteJson(schema)});
 			continue;
 		}
 		if (in != "query") {
@@ -206,16 +188,17 @@ QuackapiRouteCall QuackapiDescribeRoute(DatabaseInstance &db, const QuackapiRout
 			continue; // a member of the body argument
 		}
 		const bool renamed = spec && !spec->external_name.empty();
-		const bool body_field = IsBodyMethod(route.method) && !whole_body && !renamed;
+		const bool body_field = QuackapiMethodHasBody(route.method) && !whole_body && !renamed;
 		call.arguments.push_back({renamed ? spec->name : wire_name, wire_name,
 		                          body_field ? QuackapiArgumentPlace::BODY_FIELD : QuackapiArgumentPlace::QUERY_STRING,
-		                          !(spec && spec->has_default), WriteJson(body_field && in_body ? in_body : schema)});
+		                          !(spec && spec->has_default),
+		                          QuackapiWriteJson(body_field && in_body ? in_body : schema)});
 	}
 	if (!whole_body && body_properties) {
 		auto required = yyjson_obj_get(body_schema, "required");
 		yyjson_val *key, *schema;
 		yyjson_obj_foreach(body_properties, index, count, key, schema) {
-			const auto name = StringOf(key);
+			const auto name = QuackapiJsonString(key);
 			if (call.Find(name)) {
 				continue; // also a parameter
 			}
@@ -223,13 +206,15 @@ QuackapiRouteCall QuackapiDescribeRoute(DatabaseInstance &db, const QuackapiRout
 			size_t required_index, required_count;
 			yyjson_val *required_name;
 			yyjson_arr_foreach(required, required_index, required_count, required_name) {
-				is_required = is_required || StringOf(required_name) == name;
+				is_required = is_required || QuackapiJsonString(required_name) == name;
 			}
-			call.arguments.push_back({name, name, QuackapiArgumentPlace::BODY_FIELD, is_required, WriteJson(schema)});
+			call.arguments.push_back(
+			    {name, name, QuackapiArgumentPlace::BODY_FIELD, is_required, QuackapiWriteJson(schema)});
 		}
 	}
 	if (whole_body) {
-		string schema = declared_body ? WriteJson(body_schema) : string("{\"description\":\"The JSON request body\"}");
+		string schema =
+		    declared_body ? QuackapiWriteJson(body_schema) : string("{\"description\":\"The JSON request body\"}");
 		// The body is one property of the arguments, so its local references start one level down.
 		schema = StringUtil::Replace(schema, "\"$ref\":\"#/", "\"$ref\":\"#/properties/body/");
 		schema = StringUtil::Replace(schema, "\"$ref\":\"#\"", "\"$ref\":\"#/properties/body\"");
@@ -237,7 +222,8 @@ QuackapiRouteCall QuackapiDescribeRoute(DatabaseInstance &db, const QuackapiRout
 	}
 	auto answers = yyjson_obj_get(operation, "responses");
 	auto answer = yyjson_obj_get(yyjson_obj_get(answers, std::to_string(route.status).c_str()), "content");
-	call.answer_schema = WriteJson(yyjson_obj_get(yyjson_obj_iter_get_val(yyjson_obj_iter_with(answer).cur), "schema"));
+	call.answer_schema =
+	    QuackapiWriteJson(yyjson_obj_get(yyjson_obj_iter_get_val(yyjson_obj_iter_with(answer).cur), "schema"));
 	return call;
 }
 

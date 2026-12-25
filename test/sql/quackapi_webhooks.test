@@ -133,6 +133,36 @@ SELECT status FROM quackapi_request('POST', '/hook', 'Hello, World!');
 ----
 401
 
+# A copied message stays the same message when its signature is written in another case.
+statement ok
+CREATE TABLE handled (body VARCHAR);
+
+statement ok
+CREATE ROUTE hook_once POST '/hook-once' REQUIRE github
+  IDEMPOTENT (header = 'X-Hub-Signature-256', required = true, keep = '720h') BODY BLOB
+AS INSERT INTO handled VALUES (decode($body)) RETURNING body;
+
+loop i 0 3
+
+query I
+SELECT status FROM quackapi_request('POST', '/hook-once', 'Hello, World!', headers := MAP {
+  'Content-Type': 'application/octet-stream',
+  'X-Hub-Signature-256': 'sha256=' || CASE ${i} WHEN 0 THEN '757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17'
+    WHEN 1 THEN '757107EA0EB2509FC211221CCE984B8A37570B6D7586C22C46F4379C8B043E17'
+    ELSE '757107Ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17' END});
+----
+200
+
+endloop
+
+query I
+SELECT count(*) FROM handled;
+----
+1
+
+statement ok
+DROP ROUTE hook_once;
+
 query I
 SELECT json_keys(decode(body)::JSON->'$.components.securitySchemes') FROM quackapi_request('GET', '/openapi.json');
 ----
