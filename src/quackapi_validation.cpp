@@ -4,10 +4,16 @@
 #include "quackapi_type_issue.hpp"
 #include "quackapi_util.hpp"
 
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/type_visitor.hpp"
+#include "duckdb/function/cast/default_casts.hpp"
+#include "duckdb/function/cast_rules.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/database.hpp"
 #include "utf8proc_wrapper.hpp"
 
 #include <algorithm>
@@ -863,6 +869,115 @@ string QuackapiValidationErrorsJson(const vector<QuackapiValidationIssue> &issue
 		          QuackapiJsonEscape(issue.type) + "\"}";
 	}
 	return result + "]}";
+}
+
+namespace {
+
+//! DuckDB's own cast to VARIANT, behind CheckNesting.
+struct CheckedCastData : public BoundCastData {
+	explicit CheckedCastData(BoundCastInfo cast) : cast(std::move(cast)) {
+	}
+	unique_ptr<BoundCastData> Copy() const override {
+		return make_uniq<CheckedCastData>(cast.Copy());
+	}
+	BoundCastInfo cast;
+};
+
+bool HoldsJson(const LogicalType &type) {
+	return TypeVisitor::Contains(type, [](const LogicalType &child) { return child.IsJSONType(); });
+}
+
+void CheckNesting(const string &json) {
+	if (QuackapiJsonNestingExceeds(json, QUACKAPI_MAX_JSON_NESTING)) {
+		throw InvalidInputException("JSON is nested more than %llu levels deep",
+		                            (unsigned long long)QUACKAPI_MAX_JSON_NESTING);
+	}
+}
+
+void CheckNesting(const Value &value) {
+	if (value.IsNull() || !HoldsJson(value.type())) {
+		return;
+	}
+	if (value.type().IsJSONType()) {
+		CheckNesting(StringValue::Get(value));
+		return;
+	}
+	const auto physical = value.type().InternalType();
+	for (auto &child : physical == PhysicalType::STRUCT  ? StructValue::GetChildren(value)
+	                   : physical == PhysicalType::ARRAY ? ArrayValue::GetChildren(value)
+	                                                     : ListValue::GetChildren(value)) {
+		CheckNesting(child);
+	}
+}
+
+bool CheckedVariantCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	const idx_t rows = source.GetVectorType() == VectorType::CONSTANT_VECTOR ? MinValue<idx_t>(count, 1) : count;
+	for (idx_t row = 0; row < rows; row++) {
+		CheckNesting(source.GetValue(row));
+	}
+	auto &cast = parameters.cast_data->Cast<CheckedCastData>().cast;
+	CastParameters inner(parameters, cast.GetCastData(), parameters.local_state);
+	return cast.Cast(source, result, count, inner);
+}
+
+unique_ptr<FunctionLocalState> CheckedVariantCastState(CastLocalStateParameters &parameters) {
+	auto &cast = parameters.cast_data->Cast<CheckedCastData>().cast;
+	CastLocalStateParameters inner(parameters, cast.GetCastData());
+	return cast.InitLocalState(inner);
+}
+
+BoundCastInfo BindCheckedVariantCast(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
+	if (!HoldsJson(source)) {
+		return nullptr; // DuckDB's own
+	}
+	return BoundCastInfo(CheckedVariantCast,
+	                     make_uniq<CheckedCastData>(DefaultCasts::GetDefaultCastFunction(input, source, target)),
+	                     CheckedVariantCastState);
+}
+
+} // namespace
+
+void RegisterQuackapiNestingLimit(ExtensionLoader &loader) {
+	const auto any = LogicalType::ANY;
+	for (auto &source : {LogicalType::JSON(), LogicalType::LIST(any), LogicalType::ARRAY(any, optional_idx()),
+	                     LogicalType::STRUCT({{"any", any}}), LogicalType::TUPLE({any}), LogicalType::MAP(any, any),
+	                     LogicalType::UNION({{"any", any}})}) {
+		loader.RegisterCastFunction(source, LogicalType::VARIANT(), BindCheckedVariantCast,
+		                            CastRules::ImplicitCast(source, LogicalType::VARIANT()));
+	}
+	// A binary with quackapi linked in may load it before JSON.
+	auto &db = loader.GetDatabaseInstance();
+	for (auto &linked : DBConfig::GetConfig(db).linked_extensions) {
+		if (linked.load && linked.name == "json" && !db.ExtensionIsLoaded("json")) {
+			DuckDB wrapper(db);
+			linked.load(wrapper);
+		}
+	}
+	auto contains = loader.TryGetFunction("json_contains");
+	if (!contains) {
+		return;
+	}
+	for (auto &function : contains->Cast<ScalarFunctionCatalogEntry>().functions.functions) {
+		auto limited = make_shared_ptr<ScalarFunction>(*function);
+		const auto original = function->GetFunctionCallback();
+		limited->SetFunctionCallback([original](DataChunk &args, ExpressionState &state, Vector &result) {
+			for (auto &argument : args.data) {
+				UnifiedVectorFormat format;
+				argument.ToUnifiedFormat(format);
+				auto texts = UnifiedVectorFormat::GetData<string_t>(format);
+				const idx_t rows = argument.GetVectorType() == VectorType::CONSTANT_VECTOR ? 1 : args.size();
+				for (idx_t row = 0; row < rows; row++) {
+					const auto index = format.sel->get_index(row);
+					if (format.validity.RowIsValid(index) && texts[index].GetSize() > QUACKAPI_MAX_JSON_NESTING) {
+						CheckNesting(texts[index].GetString());
+					}
+				}
+			}
+			original(args, state, result);
+		});
+		limited->SetFallible();
+		function = std::move(limited);
+	}
 }
 
 } // namespace duckdb

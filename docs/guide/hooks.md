@@ -33,4 +33,5 @@ when something else is waiting, such as a container that is killed after 10 seco
 FROM quackapi_serve(8000, block := true, drain_timeout_sec := 8);
 ```
 
-After that time the requests that are left are cancelled and answered with a 503. Then the hooks run.
+After that time the requests that are left are cancelled and answered with a 503. Then the hooks run. A client that is
+still sending its request body gets that long to finish, or `read_timeout_sec` when there is no limit.

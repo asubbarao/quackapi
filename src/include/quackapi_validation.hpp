@@ -5,6 +5,8 @@
 
 namespace duckdb {
 
+class ExtensionLoader;
+
 class ClientContext;
 
 //! A large body that is wrong throughout gets an answer of a readable size.
@@ -36,6 +38,10 @@ constexpr idx_t QUACKAPI_MAX_JSON_NESTING = 256;
 //! True when objects and arrays in json are nested deeper than max_depth. Text that is not JSON is measured the same
 //! way.
 bool QuackapiJsonNestingExceeds(const string &json, idx_t max_depth);
+//! DuckDB converts JSON to VARIANT and runs json_contains by recursion, and the stack overflows on deeply nested text.
+//! A request's JSON is checked before it is bound, but a handler can also find JSON in bytes: a BODY BLOB, an Arrow
+//! column, a file. So the cast and the function refuse more than QUACKAPI_MAX_JSON_NESTING levels themselves.
+void RegisterQuackapiNestingLimit(ExtensionLoader &loader);
 
 //! Client bytes as text a Value can hold: each byte that is not part of valid UTF-8 becomes '?'. For copies
 //! that describe a request (access log, middleware); a value a handler asked for is rejected instead.

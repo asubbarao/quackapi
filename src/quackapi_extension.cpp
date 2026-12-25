@@ -1375,11 +1375,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterQuackapiLogin(loader);
 	RegisterQuackapiTenant(loader);
 	RegisterQuackapiUntypedParameters(loader.GetDatabaseInstance());
-	RegisterQuackapiPolicyGuard(loader.GetDatabaseInstance());
+	RegisterQuackapiPolicyGuard(loader);
 
 	// CREATE STREAM + quackapi_streams() (SSE and WebSocket push).
 	RegisterQuackapiStreamFunctions(loader);
 	RegisterQuackapiBodyFunction(loader);
+	RegisterQuackapiNestingLimit(loader);
 
 	// Outbound HTTP with a connection pool that survives ACROSS requests:
 	// quackapi_post / quackapi_http_pool. See the header of

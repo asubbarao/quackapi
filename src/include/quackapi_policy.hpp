@@ -18,7 +18,7 @@ ParserExtension PolicyDdlParserExtension();
 string QuackapiPolicyRequestParameter(const string &expression);
 
 //! Refuses ALTER statements that rename a table or column away from its policy.
-void RegisterQuackapiPolicyGuard(DatabaseInstance &db);
+void RegisterQuackapiPolicyGuard(ExtensionLoader &loader);
 
 TableFunction GetQuackapiPoliciesFunction();
 
