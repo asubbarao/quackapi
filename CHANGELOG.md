@@ -176,6 +176,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Fixed
 
+- A NULL port or start option, such as `quackapi_serve(health_routes := NULL)`, is refused. It used to end the whole
+  DuckDB session with an internal error.
 - The API docs left out a route whose path differs from another's only in upper and lower case.
 - `quackapi_save()` stored webhooks, GraphQL tables and GraphQL relations under each other's names, so
   `quackapi_saved()` listed them wrongly. If you saved any of the three with a build from before this change, create them

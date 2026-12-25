@@ -1,0 +1,35 @@
+# name: test/sql/quackapi_server_null_options.test
+# description: A NULL port or start option is refused, and the session goes on
+# group: [sql]
+
+require quackapi
+
+statement error
+SELECT * FROM quackapi_serve(NULL);
+----
+quackapi_serve: port must be between 1 and 65535
+
+statement error
+SELECT * FROM quackapi_wait(NULL);
+----
+quackapi_wait: port must be between 1 and 65535
+
+statement error
+SELECT * FROM quackapi_stop(NULL);
+----
+port must not be NULL
+
+foreach option block health_routes enable_logging enable_http_metadata_cache preserve_insertion_order worker_threads keep_alive_max_count keep_alive_timeout_sec read_timeout_sec write_timeout_sec host static_dir reuse_port
+
+statement error
+SELECT * FROM quackapi_serve(29590, {option} := NULL);
+----
+{option} must not be NULL
+
+endloop
+
+# An internal error would have ended the session.
+query I
+SELECT count(*) FROM quackapi_servers();
+----
+0
