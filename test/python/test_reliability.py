@@ -338,6 +338,97 @@ def test_silent_stream(start):
     app.close()
 
 
+def test_websocket_pieces(start):
+    """Frames that arrive byte by byte, and answers longer than what a slow reader has room for."""
+    app = start("CREATE STREAM echo WS '/echo' AS SELECT $message AS said, repeat('x', 8000000) AS padding;")
+    with open_websocket(app.port, "/echo") as client:
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        word = b"a" * 130
+        for byte in bytes([0x81, 0xFE, 0, 130, 0, 0, 0, 0]):
+            client.sendall(bytes([byte]))
+            time.sleep(0.02)
+        client.sendall(word)
+        # Long enough for the server to fill the connection's buffers.
+        time.sleep(1)
+        say(client, b"second")
+        with client.makefile("rb") as answers:
+            for said in (word, b"second"):
+                first, short = answers.read(2)
+                assert (first, short) == (0x81, 127), "the frame before this one was cut off"
+                message = answers.read(int.from_bytes(answers.read(8), "big"))
+                assert json.loads(message)["said"] == said.decode()
+    app.close()
+
+
+def test_slow_readers(start):
+    """What does not fit into a connection's buffer at once arrives all the same, in both directions."""
+    behind = socket.create_server(("127.0.0.1", 0))
+    received = []
+
+    def answer_after_a_while():
+        client, _ = behind.accept()
+        with client:
+            # Meanwhile the sender's buffer fills up.
+            time.sleep(1)
+            head, _, body = read_until(client, b"\r\n\r\n").partition(b"\r\n\r\n")
+            while len(body) < 8_000_000 and (piece := client.recv(1 << 20)):
+                body += piece
+            received.append((head, body))
+            client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+    threading.Thread(target=answer_after_a_while, daemon=True).start()
+    with tempfile.TemporaryDirectory() as folder:
+        content = os.urandom(9_000_000)
+        Path(folder, "data.bin").write_bytes(content)
+        app = start(
+            f"CREATE MOUNT behind AT '/behind' TO 'http://127.0.0.1:{behind.getsockname()[1]}';"
+            f"CREATE STATIC files '/files' FROM '{folder}';"
+        )
+        upload = os.urandom(1000) * 8000
+        client = http.client.HTTPConnection("127.0.0.1", app.port, timeout=20)
+        client.request("POST", "/behind/x", upload, {"X-Long": "y" * 4000})
+        response = client.getresponse()
+        assert (response.status, response.read()) == (200, b"ok")
+        assert b"X-Long: " + b"y" * 4000 in received[0][0] and received[0][1] == upload, "the upload was cut off"
+
+        # Many separators, so that some of them meet a full buffer.
+        ranges = [(first, first + 19_900) for first in range(0, 9_000_000, 20_000)]
+        wanted = ",".join(f"{first}-{last}" for first, last in ranges)
+        request = f"GET /files/data.bin HTTP/1.1\r\nHost: x\r\nRange: bytes={wanted}\r\n\r\n"
+        with raw(app.port, request.encode()) as client:
+            time.sleep(1)
+            head, _, body = read_until(client, b"\r\n\r\n").partition(b"\r\n\r\n")
+            length = int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0])
+            while len(body) < length:
+                piece = client.recv(20_000)
+                assert piece, "the answer is shorter than it said"
+                body += piece
+            assert b" 206 " in head, head
+            for (first, last), part in zip(ranges, body.split(b"Content-Range: ")[1:], strict=True):
+                assert part.partition(b"\r\n\r\n")[2].startswith(content[first : last + 1]), first
+        app.close()
+    behind.close()
+
+
+def test_body_is_no_request(start):
+    """A body that the server does not read ends the connection. It is never taken for the next request."""
+    app = start("CREATE ROUTE secret GET '/secret' AS SELECT 'second' AS answer;")
+    hidden = "GET /secret HTTP/1.1\r\nHost: x\r\n\r\n"
+    upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
+    upgrade += base64.b64encode(b"0" * 16).decode() + "\r\n"
+    for headers in (f"Content-Length: {len(hidden)}, {len(hidden)}\r\n", f"{upgrade}Content-Length: {len(hidden)}\r\n"):
+        with raw(app.port, f"GET /none HTTP/1.1\r\nHost: x\r\n{headers}\r\n{hidden}".encode()) as client:
+            client.settimeout(2)
+            got = b""
+            try:
+                while piece := client.recv(65536):
+                    got += piece
+            except (TimeoutError, ConnectionError):
+                pass
+            assert got.startswith(b"HTTP/1.1 4") and got.count(b"HTTP/1.1 ") == 1, got
+    app.close()
+
+
 def listening(port):
     try:
         raw(port).close()
