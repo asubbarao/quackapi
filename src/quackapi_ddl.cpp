@@ -120,20 +120,57 @@ bool HasRoutePathParams(const string &pattern) {
 	return found;
 }
 
+//! Refuses what no cron could read. The extension that runs the schedule may be stricter.
 bool ValidateRouteSchedule(const string &schedule, string &error) {
-	idx_t fields = 0;
-	bool in_field = false;
-	for (auto c : schedule) {
-		if (StringUtil::CharacterIsSpace(c)) {
-			in_field = false;
-		} else if (!in_field) {
-			fields++;
-			in_field = true;
+	struct Field {
+		const char *name;
+		idx_t least;
+		idx_t most;
+	};
+	static const Field FIELDS[] = {{"second", 0, 59},       {"minute", 0, 59}, {"hour", 0, 23},
+	                               {"day of month", 1, 31}, {"month", 1, 12},  {"day of week", 0, 7}};
+	static const case_insensitive_set_t WORDS = {"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+	                                             "nov", "dec", "sun", "mon", "tue", "wed", "thu", "fri", "sat", "l"};
+	vector<string> texts;
+	string text;
+	for (auto c : schedule + " ") {
+		if (!StringUtil::CharacterIsSpace(c)) {
+			text += c;
+		} else if (!text.empty()) {
+			texts.push_back(std::move(text));
+			text.clear();
 		}
 	}
-	if (fields != 6) {
+	if (texts.size() != 6) {
 		error = "SCHEDULE must contain exactly 6 whitespace-separated cron fields (seconds first)";
 		return false;
+	}
+	for (idx_t i = 0; i < texts.size(); i++) {
+		auto &field = FIELDS[i];
+		string word;
+		bool step = false;
+		// The words between the separators. The comma at the end closes the last one.
+		for (auto c : texts[i] + ",") {
+			if (StringUtil::CharacterIsAlphaNumeric(c) || c == '*' || c == '?') {
+				word += c;
+				continue;
+			}
+			const bool number =
+			    !word.empty() && word.size() < 5 && word.find_first_not_of("0123456789") == string::npos;
+			const bool in_range =
+			    number &&
+			    (step ? std::stoull(word) > 0 : std::stoull(word) >= field.least && std::stoull(word) <= field.most);
+			const bool known = in_range || (!step && (word == "*" || word == "?" || (i >= 3 && WORDS.count(word) > 0)));
+			if (!known || (c != ',' && c != '-' && c != '/' && c != '#')) {
+				error =
+				    StringUtil::Format("SCHEDULE: \"%s\" cannot be the %s, which takes %d to %d, *, a list, a range "
+				                       "or a step",
+				                       texts[i], field.name, field.least, field.most);
+				return false;
+			}
+			step = c == '/';
+			word.clear();
+		}
 	}
 	return true;
 }
@@ -595,10 +632,18 @@ string RouteClauses::Param() {
 	if (IsParamTypeName(spec.type_name)) {
 		spec.type_name = QuackapiCanonicalTypeName(StringUtil::Upper(spec.type_name));
 	}
+	QuackapiClausesSeen seen;
 	while (!rest.empty()) {
 		auto key = StringUtil::Upper(rest.substr(0, QuackapiTokenLength(rest)));
 		if (IsRouteClause(key)) {
 			break;
+		}
+		if (key == "-") {
+			return "PARAM " + spec.name + ": a name with a dash needs quotes, as in HEADER 'X-Name'";
+		}
+		auto repeated = seen.Repeats(rest);
+		if (!repeated.empty()) {
+			return "PARAM " + spec.name + ": " + repeated;
 		}
 		if (key == "HEADER" || key == "COOKIE" || key == "QUERY") {
 			ParamSource(spec);
@@ -631,6 +676,9 @@ string RouteClauses::Param() {
 			return error;
 		}
 	}
+	if (spec.source == QuackapiParamSource::HEADER && !QuackapiIsHttpToken(spec.external_name)) {
+		return "PARAM " + spec.name + ": '" + spec.external_name + "' cannot be the name of a request header";
+	}
 	route.params.push_back(std::move(spec));
 	return string();
 }
@@ -645,7 +693,8 @@ void RouteClauses::ParamSource(QuackapiParamSpec &spec) {
 	} else {
 		spec.source = QuackapiParamSource::QUERY;
 	}
-	if (rest.empty() || QuackapiConsumeQuoted(rest, spec.external_name)) {
+	if (rest.empty() || QuackapiConsumeQuoted(rest, spec.external_name) ||
+	    (rest[0] == '"' && QuackapiConsumeIdentifier(rest, spec.external_name))) {
 		return;
 	}
 	// A bare wire name is any word that cannot start the next clause.
@@ -868,6 +917,10 @@ string RouteClauses::CheckRawBody() const {
 			       " UPLOAD takes only DEFAULT NULL, MIN_ITEMS, MAX_ITEMS and notes for the docs";
 		}
 	}
+	if ((route.method == "GET" || route.method == "HEAD") && (!route.body_type.empty() || !route.body_schema.empty())) {
+		return string(route.body_type.empty() ? "BODY SCHEMA" : "BODY TYPE") +
+		       " requires a method with a body, and a " + route.method + " has none";
+	}
 	if (!route.body_blob && !route.body_arrow) {
 		return string();
 	}
@@ -1019,6 +1072,34 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 		return ParserExtensionParseResult();
 	}
 	return QuackapiStatement<RouteStatement>::Parsed(std::move(statement));
+}
+
+//! A handler that does not use $body would hide a declaration that every request fails on.
+void ValidateBodyTypes(Connection &con, const QuackapiRoute &route) {
+	string type, error;
+	// Without the json extension the first request loads it.
+	if (!route.body_type.empty() && !QuackapiTypedBodySqlType(con, route.body_type, type, error) &&
+	    !StringUtil::Contains(error, "exists in the json extension")) {
+		throw InvalidInputException("Invalid BODY TYPE '%s': %s", route.body_type, error);
+	}
+	if (!route.body_columns.empty()) {
+		for (auto &column : QuackapiParseBodyColumns(route.body_columns)) {
+			auto check = con.Prepare("SELECT NULL::" + column.type);
+			if (check->HasError()) {
+				throw InvalidInputException("BODY ARROW: column \"%s\": %s", column.name,
+				                            check->GetErrorObject().RawMessage());
+			}
+		}
+	}
+	if (!route.empty_body.empty()) {
+		// The answer goes out as application/json.
+		auto json = con.Query("SELECT json_valid(?)", Value(route.empty_body));
+		auto chunk = json->HasError() ? nullptr : json->Fetch();
+		if (chunk && chunk->size() > 0 && !chunk->GetValue(0, 0).GetValue<bool>()) {
+			throw InvalidInputException("EMPTY STATUS BODY is sent as application/json, and this is not JSON: %s",
+			                            route.empty_body);
+		}
+	}
 }
 
 //! Load what BODY SCHEMA needs and check that the schema is JSON.
@@ -1249,11 +1330,18 @@ string RouteStatement::Apply(ClientContext &context) {
 		QuackapiEnterExampleTenant(con, route.require_auth);
 		QuackapiPaginateHandler(con, route);
 	}
+	case_insensitive_set_t param_names;
+	for (auto &param : route.params) {
+		if (!param_names.insert(param.name).second) {
+			throw InvalidInputException("PARAM %s specified more than once", param.name);
+		}
+	}
 	QuackapiResolveParams(context, route.params);
 	QuackapiResolveReturns(context, route.returns);
 	if (!route.body_schema.empty()) {
 		ValidateBodySchema(con, route);
 	}
+	ValidateBodyTypes(con, route);
 	ValidateHandler(con, route);
 	if (route.cache) {
 		PrepareCache(context, con, route);

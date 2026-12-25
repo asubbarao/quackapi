@@ -1,6 +1,8 @@
 #pragma once
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/parser_extension.hpp"
@@ -86,7 +88,22 @@ private:
 		if (bind_data.finished) {
 			return;
 		}
-		auto message = bind_data.statement.Apply(context);
+		string message;
+		try {
+			message = bind_data.statement.Apply(context);
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			auto &text = error.RawMessage();
+			const bool missing_table =
+			    StringUtil::Contains(text, "does not exist") &&
+			    (StringUtil::Contains(text, " with name ") || StringUtil::StartsWith(text, "Table "));
+			if (context.transaction.IsAutoCommit() || !missing_table) {
+				throw;
+			}
+			// SQL is checked on a connection of its own.
+			throw InvalidInputException("%s\nWhat this transaction created cannot be used in a definition until COMMIT",
+			                            text);
+		}
 		QuackapiKeepSaved(context);
 		output.data[0].SetValue(0, Value(message));
 		output.SetChildCardinality(1);

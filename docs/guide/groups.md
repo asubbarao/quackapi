@@ -109,6 +109,23 @@ DROP [API] GROUP <name>;
 
 ---
 
+## Changing a group
+
+`CREATE OR REPLACE GROUP` changes everything that is in the group: its routes, streams and static folders move to the new
+prefix and take the new `auth`, `scope`, `tags` and `cors`. What a route says itself, such as its own `REQUIRE`, stays.
+
+```sql
+CREATE OR REPLACE GROUP v1 WITH (prefix='/api/v1', auth=other);
+```
+
+If a path under the new prefix is already taken, nothing changes and the message names it. A route
+[saved](after-a-restart.md) by an earlier build has no record of what it said itself. The message names such routes:
+create them again first.
+
+`DROP GROUP` removes the group only. What was in it keeps its path and sign-in, and the answer of the statement lists it.
+
+---
+
 ## Versioning recipe
 
 ```sql

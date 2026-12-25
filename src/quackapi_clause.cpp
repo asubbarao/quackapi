@@ -9,6 +9,8 @@
 
 #include "quackapi_util.hpp"
 
+#include <cstring>
+
 namespace duckdb {
 
 bool QuackapiConsumePrefix(string &rest, const string &prefix) {
@@ -231,6 +233,15 @@ string QuackapiUnexpectedClause(const string &rest, const string &statement) {
 	auto word = rest.substr(0, literal_end > 0 ? literal_end : QuackapiTokenLength(rest));
 	return "Unexpected " + (literal_end > 0 ? word : "\"" + word + "\"") + " in " + statement +
 	       ": expected a clause or AS <select>";
+}
+
+bool QuackapiIsHttpToken(const string &name) {
+	for (unsigned char c : name) {
+		if (c <= ' ' || c >= 0x7f || strchr("()<>@,;:\\\"/[]?={}", c)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 bool QuackapiConsumeParens(string &rest, string &inner) {

@@ -14,6 +14,7 @@
 #include "quackapi_statement.hpp"
 #include "quackapi_table_api.hpp"
 #include "quackapi_table_routes.hpp"
+#include "quackapi_table_shape.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
@@ -83,10 +84,18 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 	// <table>: bare ident OR "quoted""ident" (SQL standard). Quoted form is
 	// required when the name embeds double-quotes so the statement splitter
 	// sees balanced quotes.
-	auto name_error =
-	    QuackapiConsumeName(rest, statement.drop ? "DROP API FOR TABLE" : "CREATE API FOR TABLE", statement.table);
+	const string clause = statement.drop ? "DROP API FOR TABLE" : "CREATE API FOR TABLE";
+	const bool quoted = StringUtil::StartsWith(rest, "\"");
+	auto name_error = QuackapiConsumeName(rest, clause, statement.table);
 	if (!name_error.empty()) {
 		return ParserExtensionParseResult(name_error);
+	}
+	// A quoted name may hold a dot of its own.
+	const auto dot = quoted ? (StringUtil::StartsWith(rest, ".") ? idx_t(0) : string::npos) : statement.table.find('.');
+	if (dot != string::npos) {
+		return ParserExtensionParseResult(
+		    clause + " works on tables and views of the schema main in the database in use, so it takes a name without "
+		             "a schema. For a table elsewhere, make a view of it in main: a view can be read, not written");
 	}
 	if (statement.table.find('\'') != string::npos) {
 		return ParserExtensionParseResult("CREATE API FOR TABLE: invalid table name");
@@ -168,11 +177,6 @@ string TableApiStatement::Apply(ClientContext &context) {
 		return StringUtil::Format("Dropped API for %s: %d routes", table, dropped);
 	}
 
-	auto base = base_path.empty() ? ("/" + table) : base_path;
-	// Normalize: no trailing slash (except the root itself).
-	while (base.size() > 1 && base.back() == '/') {
-		base.pop_back();
-	}
 	QuackapiAuth auth;
 	if (!require_auth.empty() && !state.GetAuth(require_auth, auth)) {
 		throw InvalidInputException("Auth \"%s\" does not exist", require_auth);
@@ -190,6 +194,18 @@ string TableApiStatement::Apply(ClientContext &context) {
 		    "CREATE API FOR TABLE: \"%s\" cannot be the key, because $%s is a claim of the caller", key, key);
 	}
 	QuackapiEnterExampleTenant(con, scheme);
+	// The routes are named after the table as the catalog spells it. A table that is not there is reported below.
+	con.context->RunFunctionInTransaction([&]() {
+		QuackapiTableShape shape;
+		if (QuackapiTryReadTable(*con.context, table, key, shape)) {
+			table = shape.name;
+		}
+	});
+	auto base = base_path.empty() ? ("/" + table) : base_path;
+	// Normalize: no trailing slash (except the root itself).
+	while (base.size() > 1 && base.back() == '/') {
+		base.pop_back();
+	}
 	auto routes = QuackapiMakeTableRoutes(con, table, base == "/" ? string() : base, key, writes);
 	string message;
 	for (auto &route : routes) {

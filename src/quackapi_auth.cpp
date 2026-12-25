@@ -740,15 +740,6 @@ struct AuthStatement {
 	string Apply(ClientContext &context);
 };
 
-bool IsCookieName(const string &name) {
-	for (unsigned char c : name) {
-		if (c <= ' ' || c >= 0x7f || strchr("()<>@,;:\\\"/[]?={}", c)) {
-			return false;
-		}
-	}
-	return true;
-}
-
 //! API_KEY [ ( HEADER '<name>' | QUERY '<name>' | COOKIE '<name>' [, ...] ) ]
 string ParseApiKey(string &rest, QuackapiAuth &auth) {
 	auth.kind = QuackapiAuthKind::API_KEY;
@@ -764,11 +755,10 @@ string ParseApiKey(string &rest, QuackapiAuth &auth) {
 			auth.query_param = options["QUERY"];
 			auth.cookie = options["COOKIE"];
 		}
-		if (!IsCookieName(auth.cookie)) {
+		if (!QuackapiIsHttpToken(auth.cookie)) {
 			return "COOKIE must be a valid cookie name";
 		}
-		// The same characters as a cookie's name.
-		if (!IsCookieName(auth.header)) {
+		if (!QuackapiIsHttpToken(auth.header)) {
 			return "HEADER must be the name of a request header";
 		}
 	}
@@ -841,7 +831,7 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 	}
 	auth.tenant_claim = options["TENANT_CLAIM"];
 	auth.cookie = options["COOKIE"];
-	if (!IsCookieName(auth.cookie)) {
+	if (!QuackapiIsHttpToken(auth.cookie)) {
 		return "COOKIE must be a valid cookie name";
 	}
 	auth.token_url = options["TOKEN_URL"];

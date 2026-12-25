@@ -26,6 +26,8 @@ CREATE ROUTE broken GET '/broken' FORMAT csv WITH (stream := true) AS
 CREATE ROUTE refused GET '/refused' FORMAT csv WITH (stream := true) AS
   SELECT quackapi_error(403, 'Not today') AS x;
 CREATE ROUTE nothing GET '/nothing' FORMAT csv EMPTY STATUS 404 WITH (stream := true) AS SELECT 1 AS x WHERE false;
+CREATE STREAM any_topic GET '/topic/:id' AS SELECT 'any ' || $id AS v;
+CREATE STREAM one_topic GET '/topic/all' AS SELECT 'all' AS v;
 CREATE ROUTE endless GET '/endless' FORMAT csv WITH (stream := true) AS SELECT i FROM range(100000000000) t(i);
 """
 
@@ -106,6 +108,13 @@ def main():
             raise AssertionError("A failed answer looked complete")
         except http.client.IncompleteRead:
             pass
+
+        # The most specific path wins, whichever stream was created first.
+        for path, value in (("/topic/all", "all"), ("/topic/7", "any 7")):
+            response = get(path)
+            line = next(line for line in response if line.startswith(b"data:"))
+            check(json.loads(line[5:]) == {"v": value}, line)
+            response.close()
 
         check(get("/lines?n=1").read() == b'{"i":0}\n', "the server still answers")
     finally:

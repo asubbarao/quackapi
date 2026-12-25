@@ -141,6 +141,15 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 		return "TO expects an http:// address without a query, such as 'http://127.0.0.1:8001'. For https, put a proxy "
 		       "in between";
 	}
+	const auto authority = host.substr(0, host.find('/'));
+	const auto colon = authority.rfind(':');
+	if (colon != string::npos && authority.find(']', colon) == string::npos) {
+		const auto port = authority.substr(colon + 1);
+		if (port.empty() || port.size() > 5 || port.find_first_not_of("0123456789") != string::npos ||
+		    std::stoi(port) < 1 || std::stoi(port) > 65535) {
+			return "TO: \"" + port + "\" is not a port. It must be between 1 and 65535";
+		}
+	}
 	QuackapiClausesSeen seen;
 	while (!rest.empty()) {
 		auto repeated = seen.Repeats(rest);

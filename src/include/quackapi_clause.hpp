@@ -59,6 +59,9 @@ private:
 //! The message for a statement that has neither a clause nor AS where one is due.
 string QuackapiUnexpectedClause(const string &rest, const string &statement);
 
+//! Can this be the name of a header or a cookie? An empty name can, which stands for none.
+bool QuackapiIsHttpToken(const string &name);
+
 //! Consumes a `( ... )` group and returns the trimmed text inside. Parentheses in literals and quoted names do not
 //! count.
 bool QuackapiConsumeParens(string &rest, string &inner);

@@ -554,8 +554,8 @@ QuackapiExecResponse QuackapiExecErrorResponse(const string &error);
 //! SET threads for quackapi_serve(threads := …). Call it while binding, never while executing: a changed thread count
 //! makes DuckDB join and relaunch every scheduler worker at the end of the SET, and the table function's body runs on
 //! one of them, which would then join itself ("Resource deadlock avoided", or std::terminate). The binder runs on the
-//! thread that sent the query. False (and a warning on stderr) when DuckDB refuses the value.
-bool ApplyQuackapiServeThreads(ClientContext &context, const string &threads);
+//! thread that sent the query. Throws when DuckDB refuses the value.
+void ApplyQuackapiServeThreads(ClientContext &context, const string &threads);
 
 //! Apply batteries-included DuckDB SETs / logging at quackapi_serve() time.
 //! Overridable via QuackapiServeOptions; never disables safety features.

@@ -5060,7 +5060,8 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 			}
 			if (stream.method != req.method) {
 				path_matched_other_method = true;
-			} else if (!stream_match.matched && (!best || IsMoreSpecific(stream.pattern, best->pattern))) {
+			} else if (stream_match.matched ? IsMoreSpecific(stream.pattern, stream_match.stream.pattern)
+			                                : (!best || IsMoreSpecific(stream.pattern, best->pattern))) {
 				// An ordinary route on the same path wins.
 				stream_match.matched = true;
 				stream_match.stream = stream;
@@ -7568,6 +7569,9 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				// FastAPI returns [] for limit=-1 without ge constraint; never 500.
 				fprintf(stderr, "quackapi: client limit/offset negative → []: %s\n", err.c_str());
 				SetJson(res, 200, "[]");
+			} else if (conversion && bound_raw.empty() && req.body.empty()) {
+				// The request brought no value, so it is the handler's own.
+				SetInternalError(options, res, err);
 			} else if (conversion) {
 				fprintf(stderr, "quackapi: param conversion at execute: %s\n", err.c_str());
 				if (match.route->body_arrow) {
