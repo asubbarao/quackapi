@@ -7476,7 +7476,8 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			}
 			if (signature->postgres_call) {
 				run.execution_path = QuackapiExecutionPath::POSTGRES;
-				result = signature->postgres_call->TryExecute(con, named_values, &run.state->KeptConnections());
+				result =
+				    signature->postgres_call->TryExecute(con, named_values, &run.state->KeptConnections(), &open_files);
 				if (!result && (deadline.Expired() || deadline.Disconnected())) {
 					result = make_uniq<QueryResult>(ErrorData(InterruptException()));
 				}
@@ -8147,6 +8148,8 @@ void QuackapiHttpServer::StopAccepting() {
 	if (is_running.exchange(false) && server) {
 		server->stop();
 	}
+	// At once as well: the caller of quackapi_stop() may detach the database or remove the file next.
+	open_files.Close();
 	// At once, not when Close() joins them: the process may exit right after quackapi_stop().
 	if (job_runner) {
 		job_runner->RequestStop();
