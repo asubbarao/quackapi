@@ -237,6 +237,13 @@ void SetIoTimeouts(quackapi_httplib::Stream &strm, socket_t sock, time_t read_se
 #endif
 }
 
+//! Whether the client of the current request has to keep sending at a pace; see SocketStream::set_paced.
+void SetPaced(bool paced) {
+	if (auto *stream = dynamic_cast<quackapi_httplib::detail::SocketStream *>(quackapi_tls_stream)) {
+		stream->set_paced(paced);
+	}
+}
+
 //! httplib Server subclass: stash the live Stream/socket for per-route IO timeouts.
 struct QuackapiHttplibServer : quackapi_httplib::Server {
 	explicit QuackapiHttplibServer(QuackapiLive &live) : live(live) {
@@ -254,6 +261,7 @@ struct QuackapiHttplibServer : quackapi_httplib::Server {
 		// However the request ends: an exception ends it too, and the thread serves others after it.
 		struct Leave {
 			~Leave() {
+				SetPaced(false);
 				quackapi_tls_io_timeout_changed = false;
 				quackapi_tls_stream = nullptr;
 				quackapi_tls_sock = INVALID_SOCKET;
@@ -3086,6 +3094,9 @@ void QuackapiHttpServer::SetRequestPayloadLimit(quackapi_httplib::Request &req) 
 #ifdef QUACKAPI_EVENT_CONNECTIONS
 	QuackapiConnectionPool::CurrentRequestReceives(has_body);
 #endif
+	if (has_body) {
+		SetPaced(true);
+	}
 	auto db = has_body ? db_ptr.lock() : nullptr;
 	if (db) {
 		const auto routes = QuackapiState::Get(*db).LiveRoutes();
@@ -3183,6 +3194,9 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	limits.reserve = opts.worker_threads > 0 ? 0 : QUACKAPI_RESERVE_THREADS;
 	limits.max_pending = static_cast<size_t>(max_pending);
 	limits.max_streams = static_cast<size_t>(opts.max_streams);
+	limits.last_words = std::chrono::seconds(opts.drain_timeout_sec >= 0 ? opts.drain_timeout_sec
+	                                         : opts.read_timeout_sec > 0 ? opts.read_timeout_sec
+	                                                                     : QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
 	stream_limit = limits.max_streams;
 	server->new_task_queue = [&http_server, limits] {
 		return http_server.CreateConnectionPool(limits);
@@ -4297,6 +4311,8 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		return reject(403, "{\"detail\":\"Origin not allowed\"}");
 	}
 	auto &access = pending->access;
+	// Before the credentials are checked: a scheme that changes meanwhile ends the session.
+	access.auth_version = QuackapiState::Get(*db).AuthVersion(pending->stream.require_auth);
 	access.auth = Authenticate(*db, pending->stream.require_auth, req, CollectHeaders(req), pending->stream.cors,
 	                           pending->stream.auth_optional);
 	if (!QuackapiAuthorize(access.auth, pending->stream.require_scope, pending->stream.name)) {
@@ -4325,7 +4341,6 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		}
 		access.stream = pending->stream;
 		access.sql = sql;
-		access.auth_version = QuackapiState::Get(*db).AuthVersion(pending->stream.require_auth);
 		pending->con = make_shared_ptr<Connection>(*db);
 		QuackapiEnterTenant(*pending->con, access.auth.tenant_database);
 		QuackapiQueryDeadline deadline(*pending->con, options.query_timeout_ms);
@@ -4431,6 +4446,9 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 	live_request.Identify(pending->request_id, "WS", req.path, req.remote_addr);
 	live_request.Matched(pending->stream.name, pending->stream.pattern);
 	StartStreaming(live_request);
+#ifdef QUACKAPI_EVENT_CONNECTIONS
+	QuackapiConnectionPool::CurrentRequestReceives(true);
+#endif
 	auto serving = [&]() {
 		return is_running.load() && !live_request.Cancelled() && !pending->access.Expired();
 	};
@@ -5462,7 +5480,7 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 			route_path = info.openapi_url;
 			try {
 				// Relative to the page's own address, which behind a proxy is not this server's.
-				auto doc = BuildOpenApiDocument(*db, options.api_info);
+				auto doc = QuackapiOpenApiDocument(*db, options.api_info);
 				SetJson(res, 200, doc);
 			} catch (std::exception &ex) {
 				SetInternalError(options, res, ex.what());
@@ -5828,6 +5846,8 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 		run.auth_result = &access->auth;
 		try {
 			auto headers = CollectHeaders(req);
+			// Before the credentials are checked: a scheme that changes meanwhile ends the stream.
+			access->auth_version = QuackapiState::Get(*db).AuthVersion(stream_match.stream.require_auth);
 			access->auth = Authenticate(*db, stream_match.stream.require_auth, req, headers, stream_match.stream.cors,
 			                            stream_match.stream.auth_optional);
 			if (!QuackapiAuthorize(access->auth, stream_match.stream.require_scope, route_name)) {
@@ -5870,7 +5890,6 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 
 			access->stream = stream_match.stream;
 			access->sql = stream_sql;
-			access->auth_version = QuackapiState::Get(*db).AuthVersion(stream_match.stream.require_auth);
 
 			// Bind path + query (+ Last-Event-ID → $last_id) before installing provider.
 			auto con = make_shared_ptr<Connection>(*db);

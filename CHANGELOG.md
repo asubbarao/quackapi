@@ -75,6 +75,18 @@ A second audit found these, also each with a test:
   is not UTF-8 no longer end in a 500.
 - Examples in the guide that read a file or an address straight from the request now check it first.
 
+A third one, on the newest code:
+
+- **Slow clients**: about a thousand connections that sent a body one byte at a time could hold every thread, and one of
+  them could hold up `quackapi_stop(wait := true)` for good. After `read_timeout_sec` a body has to arrive at 500 bytes a
+  second on average, and a stop ends the reading after `drain_timeout_sec`, or `read_timeout_sec` without one.
+- **Row policies**: a search with `LIKE ... ESCAPE` no longer tells how a hidden value starts.
+- **`/openapi.json` and the MCP tool list** are kept between requests. With 300 routes each request took seconds of work
+  and nobody needs to sign in for it.
+- **Deeply nested JSON** in a `BODY BLOB` or `BODY ARROW` value no longer ends the process when the handler casts it to
+  `VARIANT` or calls `json_contains`. Both refuse more than 256 levels.
+- **Streams**: one that is opening while its auth scheme changes ends too.
+
 ### Added
 
 - Three larger examples, tested on every change: [an online shop](examples/shop/README.md),

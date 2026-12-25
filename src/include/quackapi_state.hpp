@@ -23,6 +23,7 @@
 #include "quackapi_handler_cache.hpp"
 #include "quackapi_password.hpp"
 #include "quackapi_hook.hpp"
+#include "quackapi_openapi.hpp"
 #include "quackapi_paginate.hpp"
 #include "quackapi_response_cache.hpp"
 #include "quackapi_recording.hpp"
@@ -552,6 +553,9 @@ public:
 	QuackapiHandlerCache &HandlerCache() {
 		return handler_cache;
 	}
+	QuackapiKeptDocuments &Documents() {
+		return documents;
+	}
 	QuackapiKeptConnections &KeptConnections() {
 		return kept_connections;
 	}
@@ -615,6 +619,8 @@ public:
 	bool GetAuth(const string &name, QuackapiAuth &out);
 	//! Another number after every CREATE, REPLACE or DROP of this scheme. 0 when it is not registered.
 	idx_t AuthVersion(const string &name);
+	//! Changes with every change to any scheme.
+	idx_t AuthVersion();
 	vector<QuackapiAuth> SnapshotAuths();
 
 	//! Store an issued key. Throws if its scheme is missing or not API_KEY. Fills in what the caller left out.
@@ -813,6 +819,7 @@ private:
 	shared_ptr<const vector<QuackapiRoute>> routes_live;
 
 	QuackapiHandlerCache handler_cache;
+	QuackapiKeptDocuments documents;
 	QuackapiKeptConnections kept_connections;
 	QuackapiResponseCache response_cache;
 	QuackapiRecorder recorder;

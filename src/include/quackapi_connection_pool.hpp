@@ -38,6 +38,8 @@ struct QuackapiConnection {
 	std::atomic<size_t> low_water {1};
 	//! steady_clock ticks since the connection went idle, or one of the states below.
 	std::atomic<int64_t> idle_since {ACTIVE};
+	//! Its worker waits for the client: for the rest of a request body, or for a WebSocket message.
+	std::atomic<bool> receiving {false};
 
 	static constexpr int64_t ACTIVE = -1;
 	static constexpr int64_t EXPIRED = -2;
@@ -67,6 +69,8 @@ struct QuackapiPoolLimits {
 	size_t max_pending;
 	//! Open streams, which are on top of both.
 	size_t max_streams;
+	//! How long after a stop a client may go on sending what it has begun.
+	std::chrono::seconds last_words;
 };
 
 //! Worker threads that wait for *requests*, not for connections. An idle
@@ -95,7 +99,7 @@ public:
 	//! Called by a worker whose request became a stream: it no longer counts as one of the workers.
 	static void CurrentRequestStreams();
 	//! Called by a worker when it starts to read a request body, and when it has all of it. A client that takes long to
-	//! send one holds its thread, but not the place of a worker.
+	//! send one holds its thread, but not the place of a worker. Also called when a WebSocket session begins.
 	static void CurrentRequestReceives(bool receiving);
 
 	//! All of the workers have been on their requests for longer than HELD_UP. Another request of a kind that hangs
@@ -153,6 +157,8 @@ private:
 	//! `idle_since` is when the connection went idle.
 	bool Watch(QuackapiConnection &connection, bool first, size_t bytes, int64_t idle_since);
 	void Close(QuackapiConnection &connection);
+	//! Ends the reading of every worker that still waits for its client.
+	void HangUp();
 	void ExpireIdle();
 
 	const QuackapiPoolLimits limits;
@@ -171,6 +177,9 @@ private:
 	//! Working, ended and to be joined, and resting after leaving.
 	std::list<Worker> staff, left, resting;
 	std::condition_variable recall;
+	//! The steps of a stop: the manager starts and joins no more threads, and all workers are gone. Guarded by
+	//! staff_mutex.
+	bool manager_done = false, workers_done = false;
 	//! Workers in `staff`, and how many of them are on a request. A stream reads both to see whether a
 	//! worker is free without taking staff_mutex.
 	std::atomic<size_t> staffed {0}, busy {0};

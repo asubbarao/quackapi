@@ -95,10 +95,8 @@ The class `Explained` in the test checks both answers of each one.
 8. **`\s` in a pattern** means ASCII white space here and any white space in Pydantic, so an e-mail address with a
    no-break space gets through.
 
-When two requests write the same thing at the same moment, such as two articles with one title, one of them can get a 409
-under `errors.detail`, and works when it is sent again. In a port with `REQUIRE`, quackapi runs it again by itself; it does
-not do so for a handler that calls `quackapi_verify_auth`. The original does not catch SQLite's error, so there it can be
-a 500.
+When two requests write the same thing at the same moment, such as two articles with one title, quackapi runs one of them
+again. The original does not catch SQLite's error, so there it can be a 500.
 
 Don't port an app like this one to make it faster. DuckDB plans the statements of a `$$` handler again for every
 request, which takes longer than running them when a request touches one row. DuckDB pays off when the queries are heavy:

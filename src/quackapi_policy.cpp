@@ -20,6 +20,8 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -1808,7 +1810,8 @@ void KeepBackslashesFromMysql(OptimizerExtensionInput &input, unique_ptr<Logical
 
 } // namespace
 
-void RegisterQuackapiPolicyGuard(DatabaseInstance &db) {
+void RegisterQuackapiPolicyGuard(ExtensionLoader &loader) {
+	auto &db = loader.GetDatabaseInstance();
 	auto &config = DBConfig::GetConfig(db);
 	PlannerExtension extension;
 	extension.post_bind_function = CheckRename;
@@ -1819,6 +1822,11 @@ void RegisterQuackapiPolicyGuard(DatabaseInstance &db) {
 	OptimizerExtension mysql;
 	mysql.pre_optimize_function = KeepBackslashesFromMysql;
 	OptimizerExtension::Register(config, std::move(mysql));
+	// LIKE ... ESCAPE fails on a pattern that ends in the escape character, but only once a row matches all before it.
+	// DuckDB does not say that these can throw, so it ran them on hidden rows, and a caller could spell those out.
+	for (auto name : {"like_escape", "not_like_escape", "ilike_escape", "not_ilike_escape"}) {
+		loader.GetFunction(name).functions.SetFallible();
+	}
 }
 
 ParserExtension PolicyDdlParserExtension() {

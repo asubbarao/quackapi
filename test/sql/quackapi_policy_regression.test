@@ -225,6 +225,45 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/regression-letter-sta
 ----
 200	[{"hidden":false}]
 
+# LIKE ... ESCAPE fails on a pattern that ends in the escape character once a row matches what is before it, so it would
+# tell how a hidden value starts.
+statement ok
+CREATE TABLE regression_members AS SELECT 'alice' AS who, 'alice' AS owner UNION ALL SELECT 'alice', 'zoe' UNION ALL SELECT 'bob', 'bob';
+
+statement ok
+CREATE ROW ACCESS POLICY regression_member AS (o VARCHAR) RETURNS BOOLEAN USING (o IN (SELECT m.owner FROM regression_members m WHERE m.who = $claims_sub) OR o = 'everyone');
+
+statement ok
+CREATE TABLE regression_titles AS SELECT * FROM (VALUES (1, 'alice', 'my own'), (2, 'bob', 'hidden title')) v(id, owner, title);
+
+statement ok
+ALTER TABLE regression_titles ADD ROW ACCESS POLICY regression_member ON (owner);
+
+foreach operator LIKE ILIKE
+
+statement ok
+CREATE OR REPLACE ROUTE regression_search GET '/regression-search' REQUIRE regression_key AS SELECT id FROM regression_titles WHERE title {operator} $q ESCAPE '\';
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-search?q=hid%5C', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-search?q=my%25', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"id":1}]
+
+statement ok
+CREATE OR REPLACE ROUTE regression_search GET '/regression-search' REQUIRE regression_key AS SELECT id FROM regression_titles WHERE title NOT {operator} $q ESCAPE '\';
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-search?q=hid%5C', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"id":1}]
+
+endloop
+
 # A secure view keeps ORDER BY ... LIMIT and joins from skipping parts of a table, so a handler that has nothing which
 # could fail on a hidden row gets none.
 query II

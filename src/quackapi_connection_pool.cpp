@@ -101,6 +101,7 @@ static size_t AllowFiles(size_t wanted) {
 //! The pool and thread that serve the current request.
 static thread_local std::function<void()> *start_stream = nullptr;
 static thread_local std::function<void(bool)> *receive_body = nullptr;
+static thread_local QuackapiConnection *current_connection = nullptr;
 
 QuackapiConnectionPool::QuackapiConnectionPool(QuackapiPoolLimits limits_p, size_t max_requests,
                                                time_t idle_timeout_sec, ServeRequest serve_p,
@@ -138,6 +139,15 @@ QuackapiConnectionPool::QuackapiConnectionPool(QuackapiPoolLimits limits_p, size
 				} catch (...) {
 					// The system has no thread to spare. The workers that are there carry on.
 				}
+			}
+			std::unique_lock<std::mutex> guard(staff_mutex);
+			manager_done = true;
+			recall.notify_all();
+			// WHY: a client that sends a byte now and then would hold its worker, and with it the stop, for good.
+			for (std::chrono::milliseconds wait = limits.last_words;
+			     !recall.wait_for(guard, wait, [this]() { return workers_done; });
+			     wait = std::chrono::milliseconds(STAFF_INTERVAL_MS)) {
+				HangUp();
 			}
 		});
 	} catch (...) {
@@ -404,6 +414,7 @@ void QuackapiConnectionPool::Work(Worker &self) {
 	};
 	start_stream = &become_stream;
 	std::function<void(bool)> receive = [this, &self](bool receiving) {
+		current_connection->receiving.store(receiving, std::memory_order_relaxed);
 		if (receiving) {
 			self.receiving.store(true, std::memory_order_relaxed);
 		} else if (self.receiving.load(std::memory_order_relaxed)) {
@@ -445,6 +456,7 @@ void QuackapiConnectionPool::Work(Worker &self) {
 }
 
 void QuackapiConnectionPool::Serve(QuackapiConnection &connection, bool client_done) {
+	current_connection = &connection;
 	const auto idle_since = connection.idle_since.exchange(QuackapiConnection::ACTIVE, std::memory_order_acq_rel);
 	if (idle_since == QuackapiConnection::EXPIRED) {
 		Close(connection);
@@ -506,6 +518,16 @@ void QuackapiConnectionPool::Close(QuackapiConnection &connection) {
 	quackapi_httplib::detail::close_socket(owned->sock);
 }
 
+void QuackapiConnectionPool::HangUp() {
+	std::lock_guard<std::mutex> guard(table->mutex);
+	for (auto &entry : table->connections) {
+		if (entry.second->receiving.load(std::memory_order_relaxed)) {
+			// Only what comes in: the client may still get an answer.
+			::shutdown(entry.first->sock, SHUT_RD);
+		}
+	}
+}
+
 void QuackapiConnectionPool::ExpireIdle() {
 	const auto now = Now();
 	auto due = next_expiry.load(std::memory_order_relaxed);
@@ -549,7 +571,8 @@ void QuackapiConnectionPool::shutdown() {
 	}
 #endif
 	if (manager.joinable()) {
-		manager.join();
+		std::unique_lock<std::mutex> guard(staff_mutex);
+		recall.wait(guard, [this]() { return manager_done; });
 	}
 	// Nobody starts or leaves any more.
 	for (auto workers : {&staff, &left, &resting}) {
@@ -557,6 +580,14 @@ void QuackapiConnectionPool::shutdown() {
 			worker.thread.join();
 		}
 		workers->clear();
+	}
+	if (manager.joinable()) {
+		{
+			std::lock_guard<std::mutex> guard(staff_mutex);
+			workers_done = true;
+		}
+		recall.notify_all();
+		manager.join();
 	}
 	while (!table->connections.empty()) {
 		Close(*table->connections.begin()->first);

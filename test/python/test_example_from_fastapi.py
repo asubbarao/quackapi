@@ -504,21 +504,11 @@ class Explained(Case):
 
 
 class OnlyThePort(Case):
-    @staticmethod
-    def until_done(*request):
-        """After a 409 that is about the moment, not about the request, sends it again, as the README says."""
-        for _ in range(50):
-            answer = quack.call(*request)
-            if answer[0] != 409 or "detail" not in answer[1]["errors"]:
-                break
-            time.sleep(0.05)
-        return answer
-
     def test_concurrent_writes(self):
         people = [self.person(f"r{n}") for n in range(8)]
         slug = self.article("r0", "Popular")["slug"]
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            call = lambda *request: pool.submit(self.until_done, *request)
+            call = lambda *request: pool.submit(quack.call, *request)
             # Everyone likes it twice at the same moment.
             likes = [call("POST", f"/api/articles/{slug}/favorite", None, p) for p in people for _ in range(2)]
             self.assertEqual({200}, {like.result()[0] for like in likes})

@@ -46,7 +46,8 @@ an error, so let something start it again, such as systemd or Docker's `--restar
 They hold for the whole server, not per route. When slow requests hold up the workers, more threads stand in for
 them, up to 128 workers, so a few heavy reports do not stop everyone else or the health check. If you set
 `worker_threads` yourself, that number is exact. A client that sends its request body slowly
-does not take a worker's place until all of it is there. Connections past the limit are closed without an answer.
+does not take a worker's place until all of it is there. After `read_timeout_sec`, a body that has come in at less than
+500 bytes a second on average is given up. Connections past the limit are closed without an answer.
 
 `quackapi_serve` raises the process's own limit on open files as far as the system lets it. If that still leaves too
 few for all these connections, it accepts fewer, so that DuckDB can always open the files it needs.

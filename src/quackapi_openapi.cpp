@@ -1070,6 +1070,55 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 	return QuackapiMergeJson(doc + "}}", info.openapi);
 }
 
+string QuackapiKeptDocuments::Get(DatabaseInstance &db, const string &key, const std::function<string()> &build) {
+	auto &state = QuackapiState::Get(db);
+	Connection con(db);
+	Entry current;
+	{
+		std::unique_lock<std::mutex> lock(mutex);
+		while (true) {
+			lock.unlock();
+			// Before the text is made, so that a change in the meantime makes it out of date.
+			current.routes = state.LiveRoutes();
+			current.auth_version = state.AuthVersion();
+			current.stamp = QuackapiHandlerCache::Stamp(con);
+			lock.lock();
+			auto &kept = entries[key];
+			// Also with a stamp that is not valid: LIFETIME bounds what it misses.
+			const bool same = kept.routes == current.routes && kept.auth_version == current.auth_version &&
+			                  kept.stamp.default_database == current.stamp.default_database &&
+			                  kept.stamp.versions == current.stamp.versions;
+			if (same && (kept.building || std::chrono::steady_clock::now() < kept.expires)) {
+				return kept.text;
+			}
+			if (!kept.building) {
+				kept.building = true;
+				break;
+			}
+			built.wait(lock);
+		}
+	}
+	try {
+		current.text = build();
+	} catch (...) {
+		std::lock_guard<std::mutex> lock(mutex);
+		entries[key].building = false;
+		built.notify_all();
+		throw;
+	}
+	current.expires = std::chrono::steady_clock::now() + LIFETIME;
+	std::lock_guard<std::mutex> lock(mutex);
+	entries[key] = current;
+	built.notify_all();
+	return current.text;
+}
+
+string QuackapiOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
+	const auto key = "openapi" + JsonString(info.title) + JsonString(info.version) + JsonString(info.description) +
+	                 JsonString(info.openapi) + (info.problem_errors ? "problem" : "");
+	return QuackapiState::Get(db).Documents().Get(db, key, [&]() { return BuildOpenApiDocument(db, info); });
+}
+
 //! Text for an HTML page.
 static string HtmlEscape(const string &text) {
 	auto result = StringUtil::Replace(text, "&", "&amp;");
