@@ -395,9 +395,8 @@ static string ReadMiddlewareVerdict(QueryResult &result, MiddlewareVerdict &verd
 		if (!chunk || chunk->size() == 0) {
 			return string();
 		}
-		if (row_count == 0 &&
-		    !GetMiddlewareResultColumns(result.GetNames(), result.GetTypes(), allow_col, status_col, body_col,
-		                                header_name_col, header_value_col)) {
+		if (row_count == 0 && !GetMiddlewareResultColumns(result.GetNames(), result.GetTypes(), allow_col, status_col,
+		                                                  body_col, header_name_col, header_value_col)) {
 			return "its columns are not those of a middleware: allow, and perhaps status, body, header_name and "
 			       "header_value";
 		}

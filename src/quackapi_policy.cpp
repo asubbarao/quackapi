@@ -952,9 +952,8 @@ bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &ident
 		if (!CanUse(ctx, mask.name, mask.expression)) {
 			return false;
 		}
-		std::pair<string, string> masked(
-		    binding.column_name,
-		    ReplacePolicyIdentifiers(mask.expression, {"val"}, {binding.column_name}));
+		std::pair<string, string> masked(binding.column_name,
+		                                 ReplacePolicyIdentifiers(mask.expression, {"val"}, {binding.column_name}));
 		if (std::find(policy.masks.begin(), policy.masks.end(), masked) == policy.masks.end()) {
 			policy.masks.push_back(std::move(masked));
 		}

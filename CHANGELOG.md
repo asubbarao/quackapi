@@ -38,6 +38,11 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - **Recordings and the access log** leave out secrets in more places: API keys in the query, tokens inside text, and
   redirects.
 - `hide_errors` also covers the close reason of WebSockets, and `trusted_hosts` a `/health` route of your own.
+- A row access or masking policy that used a parameter other than `$claims_*`, for example a misspelled `$claim_sub`,
+  let the request choose its value. Such a policy is refused, and one that is already saved denies access. ([#130])
+- `ALTER TABLE … ROW ACCESS POLICY` and `SET MASKING POLICY` accepted tables and columns that do not exist, which left
+  the real table open. They also check that the types fit. ([#130])
+- Middleware on a group with a misspelled name was accepted and never ran. ([#130])
 
 ### Added
 
@@ -156,15 +161,35 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
   `CREATE WEBHOOK` and `quackapi_send_webhook` send signed ones, try again when the receiver fails, and refuse
   internal addresses. See [webhooks](docs/guide/webhooks.md).
 
+The following came from comparing requests with FastAPI one by one, trying every statement with odd but valid syntax,
+and testing the code that no test reached ([#130]).
+
+- Every name in a statement can be quoted, so `CREATE ROUTE "my route"` and `CREATE QUEUE "a-b"` work.
+- `E'…'` and `$$…$$` work wherever a statement takes a text.
+- The clauses of `CREATE ROUTE` can be in any order: `STATUS`, `SUMMARY` and the others may also follow `BODY` and
+  `PARAM`.
+- Policies can be bound to columns whose names need quotes, and their columns can have any type, such as
+  `DECIMAL(10,2)`.
+- `PARAM` types of more than one word work: `TIMESTAMP WITH TIME ZONE`, `DOUBLE PRECISION`, `CHARACTER VARYING`; also
+  in `RETURNS`.
+- `DELETE` routes read a JSON or form body, as `POST`, `PUT` and `PATCH` do.
+- A `BOOLEAN` parameter takes `on` and `off`, so a ticked checkbox in an HTML form works.
+- A `TIMETZ` parameter takes a time that ends in `Z`.
+- `RETURNS (id INTEGER NOT NULL, …)` promises that a column is never null: the API description says so, and a NULL
+  there is a 500.
+- MCP: clients that speak revision 2025-03-26 can send up to 100 messages in one request, as that revision allows.
+- `quackapi_check()` and `quackapi_route_dependencies()` include the tables of `/graphql` (`CREATE GRAPHQL FOR
+  TABLE`), each under its own name.
+
 ### Changed
 
 - A server hands memory back to the system two seconds after requests or answers of a megabyte or more stop coming.
   It used to keep it for as long as it ran: 1.1 GB after 32 clients had each fetched a 12 MB answer, now 90 MB.
   See [Performance](docs/guide/performance.md#memory-after-large-requests).
 - **`PATTERN` tells upper and lower case apart**, as RE2 and Pydantic do. `PATTERN '^[a-z]+$'` used to
-  accept `ABC`; write `(?i)` in front to keep that ([#126]).
-- `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#126]).
-- In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#126]).
+  accept `ABC`; write `(?i)` in front to keep that ([#128]).
+- `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#128]).
+- In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#128]).
 - Times in `quackapi_jobs` are UTC. They were in the session's time zone, so jobs were late or early after that changed.
   If you insert jobs yourself, write `make_timestamp(epoch_us(now()))` instead of `now()::TIMESTAMP`. If your sessions
   were not in UTC, make the jobs that wait from before due once:
@@ -172,9 +197,6 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - An open event stream or WebSocket ends when its stream or its auth scheme is replaced or dropped, or a policy on its
   tables changes. The client reconnects and gets what holds now. It used to go on under the old rules.
 - An event stream that is silent for 15 seconds sends an empty comment, so that proxies keep the connection.
-  accept `ABC`; write `(?i)` in front to keep that ([#128]).
-- `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#128]).
-- In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#128]).
 - **`TIMEOUT` on a route also limits its SQL**, whether that is shorter or longer than the server's `query_timeout_ms`.
   A route with `TIMEOUT '3m'` was still stopped after the server's 30 seconds ([#122]).
 - **A table or column that a policy protects can't be renamed** until the policy is taken off. The rename used to work,
@@ -221,6 +243,60 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
   [limits](docs/RESOURCE_LIMITS.md).
 - `quackapi_serve` sizes the Postgres connection pool to the number of workers and turns off its health check, unless
   you changed those settings ([#87]). See [Postgres](docs/guide/postgres.md).
+
+The following came from comparing requests with FastAPI one by one, trying every statement with odd but valid syntax,
+and testing the code that no test reached ([#130]).
+
+- `CREATE OR REPLACE GROUP` changes the routes, streams and static folders in the group: prefix, `REQUIRE`, `SCOPE`,
+  `CORS` and tags. It used to change the group alone, so a `REQUIRE` added later protected nothing. It names the
+  routes that an earlier build saved, which have to be created again first. `DROP GROUP` says which definitions keep
+  their path and sign-in.
+- Names of routes, groups, queues and all other definitions are case-insensitive, as they already were for `AUTH`.
+- A clause, option or parameter given twice is an error. The last one used to win.
+- `CREATE OR REPLACE API FOR TABLE` refuses to replace a route of yours that has a name it needs. It used to delete
+  the route.
+- `quackapi_serve` refuses an unknown `log_level`, a bad `threads` and negative worker, keep-alive and timeout
+  settings. It used to ignore them.
+- These are refused when the statement runs: `EMPTY STATUS … BODY` that is not JSON, unknown types in `BODY TYPE` and
+  `BODY ARROW`, `BODY TYPE` and `BODY SCHEMA` on `GET`, a `SCHEDULE` that no cron could read, header names that no
+  client can send, and a `CREATE MOUNT` port above 65535.
+- `CREATE MIDDLEWARE` checks its SQL: the group must exist, a `BEFORE` middleware has to answer `allow`, and an
+  unknown parameter is an error.
+- Messages name the mistake: a misspelled clause, an unknown option, `IF NOT EXISTS`, a name with a dash, a table in
+  another schema.
+- `PARAM x JSON` binds the JSON value itself: `$x` is `JSON`, `"12"` stays a string, and text in a query that is not
+  JSON is a 422. Before, it was plain text.
+- A value that a type cannot hold exactly is a 422 instead of being changed: `1.255` for a `DECIMAL(10,2)`, and a time
+  other than midnight for a `DATE`.
+- A `TIMESTAMP` sent with an offset is converted to UTC. Before, the offset was dropped, which gave a different
+  moment.
+- Table APIs and GraphQL follow the same rules for `DECIMAL`, `DATE` and `TIMESTAMP` values, also inside structs and
+  lists.
+- A `DEFAULT` is checked against the parameter's type by `CREATE ROUTE`, and is no longer checked against its own
+  rules on each request: `DEFAULT '' MIN_LENGTH 3` is an optional search text.
+- `CREATE ROUTE`, `CREATE STREAM` and `CREATE GROUP` refuse paths that could never work: `/items/{id}.json`,
+  `{id:int}`, a name used twice, `?` and `#`.
+- `GE`, `GT`, `LE`, `LT` and `MULTIPLE_OF` are refused on types without numbers, such as `DATE`. Before, every request
+  failed.
+- `PARAM tag VARCHAR[]` takes a single value that starts with `[` as text: `?tag=[draft]` is one tag. `?ids=[1,2]`
+  still spells a list of numbers.
+- An error about a parameter with a name of its own (`QUERY 'from'`) uses that name, not the one in the SQL.
+- The API description says that any column of an answer can be null (`"type": ["integer", "null"]`), unless `RETURNS`
+  declares it `NOT NULL`.
+- CSV answers write an empty string as `""`, so that it can be told from NULL, as DuckDB's `COPY` does.
+- `STATUS` and `EMPTY STATUS` take 200 to 599. A 1xx status made clients wait for an answer that never came.
+- `CREATE ROUTE` refuses a `BODY TYPE` that names a type which does not exist.
+- When `Accept` lists several formats with the same weight, the first one wins; before, CSV or NDJSON beat JSON.
+- Answers whose format `Accept` can change say `Vary: Accept`, and all reasons to vary are in one header.
+- `RETURNS` holds the types of the columns on every request, not only their names: a route whose column changed its
+  type answers 500 and is `broken` in `quackapi_check()`. A route saved by an earlier version is held to its types
+  once it is created again.
+- Table API: `after` answers 422 on a table whose key is neither a primary key nor unique, because it skipped rows
+  there.
+- Table API: text sent for a `JSON` column stays text. `"123"` was stored as a number, `"null"` as JSON null. A `MAP`
+  or `ARRAY` column takes JSON, no longer its text form.
+- `quackapi_post` sends the `Content-Type` given in `headers` when there is no `content_type` argument. It was
+  dropped, and `application/json` was sent.
 
 ### Fixed
 
@@ -284,6 +360,78 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - `PARAM x INTEGER DEFAULT -5` works. It was a syntax error ([#101]).
 - Forms longer than 8 KB were refused ([#99]).
 - `''` inside a quoted value means one quote in every statement, such as a route path or a `HEADER` name ([#101]).
+
+The following came from comparing requests with FastAPI one by one, trying every statement with odd but valid syntax,
+and testing the code that no test reached ([#130]).
+
+- A masking policy that writes `"val"` in quotes works. It refused every request.
+- `AFTER` middleware that is an `INSERT` without `RETURNING` no longer answers 500.
+- A value that cannot be converted in a handler that takes nothing from the request answers 500. It answered 422,
+  which blames the client.
+- A definition that uses a table of the open transaction says that it has to wait for `COMMIT`.
+- One ordinary request could shut down the whole database. A handler that used a parameter first in a struct and again
+  elsewhere, such as `SELECT {'q': $x}, upper($x)`, ended in an internal error after which every statement was
+  refused. The same went for streams, middleware, hooks, error handlers, `BASIC` sign-in queries and prepared
+  statements outside Quackapi.
+- A `STRUCT` parameter in a JSON body may leave out fields and have others. Before, a missing field damaged line
+  breaks and quotes in the text of the rest, and an extra field was refused.
+- Fractions inside lists, structs, maps and `BODY TYPE` are refused for whole numbers, not rounded.
+- `GE`, `MIN_LENGTH`, `PATTERN` and the others hold for each element of a list from a JSON body, not for the list as
+  text.
+- A text column can be searched and filled with text that looks like a number, such as `1.5`, without a cast in the
+  handler.
+- Of several multipart fields or files with one name the last counts, name and content together.
+- A blank field of an HTML form takes the parameter's default when the parameter is not text.
+- `MULTIPLE_OF` is exact for large numbers.
+- An empty multipart form is accepted. Before, it was a 400 without a message.
+- `PARAM x, PARAM y`, `PARAM $x` and `DEFAULT 1+1` get a message that says what is wrong, and `STATUS 200.9`,
+  `max_attempts = 3.7` and counts that are too large are refused.
+- The API description says that a `JSON` parameter in a body may be any value, not only text.
+- A `BIGNUM` or `TIMETZ` that a table API answered can be sent back, and `TIMETZ` works in a filter.
+- Two result columns with the same name no longer lose a value: the second is sent as `id_1`, as `CREATE TABLE AS`
+  names it.
+- `WITH (stream := true)` with status 204 or 304 sent a body that broke the next answer on the connection; with only
+  control columns it sent `[}]`.
+- `WITH (stream := true)` sent two `Content-Type` headers when the handler set one, and answered `HEAD` for a large
+  answer with 507.
+- GraphQL sent `NaN` and `Infinity`, which are not JSON, and wrote timestamps and map keys inside arrays, maps, unions
+  and JSON columns differently from routes.
+- `row(…)` values are JSON arrays instead of text, and arrays in CSV and `sse_data` are JSON, like lists.
+- An `Accept` header with an empty or unreadable part was answered 400; what cannot be read is now ignored.
+- A `Range` header could turn a route's answer into an empty 416, after its write was saved. Only static files have
+  ranges, and their 416 now says how long the file is.
+- `location` percent-encodes spaces and text outside ASCII, and a line break in `location` or `set_cookie` is a 500
+  instead of a header that silently goes missing.
+- One route whose `BODY TYPE` names a dropped type no longer takes down `/openapi.json` and the MCP tool list.
+- The API description: `BODY TYPE` fields that are lists, structs, enums or aliases have their type; `DEFAULT NULL`
+  uses the null type of OpenAPI 3.1; two answers with the same status are one entry; 204, 304 and redirects have no
+  content; `AS $sql` routes no longer say that they answer nothing; map, JSON and union columns of table APIs are no
+  longer strings; HUGEINT and UBIGINT are no longer `int64`; arrays have their length and maps their value type.
+- Some errors showed DuckDB's internal JSON instead of the message.
+- A row with two `set_cookie` columns sent only the last cookie.
+- A `Range` request through `CREATE MOUNT` was cut twice: a server behind it that answered 206 reached the client as
+  416 or as the wrong bytes.
+- A write is undone when its answer cannot be sent: too large, too late, not one row for `ENVELOPE object`, a bad
+  `response_status` or header, or other columns than `RETURNS` says. The client got a 500, 504 or 507 although the
+  change had been made.
+- Table API: `PATCH`, `PUT` and `DELETE` change one row when the key column has a collation such as `NOCASE`, or
+  `default_collation` is set. They changed or deleted every row with an equal key.
+- Table API: `after` no longer leaves out rows without a key in a unique column that allows `NULL`.
+- Table API: a `BIGNUM` column takes a JSON number.
+- Webhooks send large and exact numbers with every digit they were given.
+- `quackapi_get` and `quackapi_post` report a header that cannot be sent at once. They waited for the timeout, ten
+  minutes by default.
+- `quackapi_get('http://host:port')` asks for `/` instead of raising an error.
+- A failed middleware writes its name and the reason to the log.
+- A handler that fails with a 500 is logged once, and no longer as a 422 first.
+- `quackapi_replay()` notices a redirect that goes elsewhere when the recorded address held a secret, and no longer
+  says "too large" of an answer that was only not text.
+- WebSocket: a message that is too large, a frame that breaks the protocol or a bad close code is answered with the
+  matching close code instead of a cut connection, and a refused upgrade names the version that the server speaks.
+- `quackapi_auths()` shows the header that an `HMAC` scheme reads.
+- `PARAM x DEFAULT "hello"` kept the double quotes in the value.
+- The API description and MCP tools put the values of a `DELETE` with `BODY TYPE` or `BODY SCHEMA` in the body only,
+  not in the query as well.
 
 ### Removed
 
@@ -371,6 +519,7 @@ DuckDB 1.5.4.
 [#98]: https://github.com/asubbarao/quackapi/pull/98
 [#122]: https://github.com/asubbarao/quackapi/pull/122
 [#128]: https://github.com/asubbarao/quackapi/pull/128
+[#130]: https://github.com/asubbarao/quackapi/pull/130
 [#111]: https://github.com/asubbarao/quackapi/pull/111
 [#94]: https://github.com/asubbarao/quackapi/pull/94
 [#93]: https://github.com/asubbarao/quackapi/pull/93

@@ -244,12 +244,12 @@ ROLLBACK;
 statement error
 FROM quackapi_serve(NULL);
 ----
-port must not be NULL
+quackapi_serve: port must be between 1 and 65535
 
 statement error
 FROM quackapi_wait(NULL);
 ----
-port must not be NULL
+quackapi_wait: port must be between 1 and 65535
 
 statement error
 FROM quackapi_stop(NULL);
