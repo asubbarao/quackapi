@@ -1,0 +1,10 @@
+{% extends "base.html" %}{% block title %}Create an account{% endblock title %}
+{% block body %}<main class="card"><h1>Create an account</h1>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="/signup">
+  <label>Name <input name="name" value="{{ name | default(value='') }}" required autocomplete="username"></label>
+  <p>2 to 32 lower-case letters, digits or _</p>
+  <label>Password <input name="password" type="password" required autocomplete="new-password"></label>
+  <p>At least 8 characters</p>
+  <button>Create account</button>
+</form><p><a href="/login">Sign in instead</a></p></main>{% endblock body %}

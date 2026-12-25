@@ -1,0 +1,9 @@
+<nav aria-label="Channels">
+  <form action="/search" role="search"><label>Search <input name="q" maxlength="200"></label></form>
+  <ul id="channels">
+  {% for c in channels %}<li data-channel="{{ c.id }}"><a href="/c/{{ c.id }}"{% if channel and channel.id == c.id %} aria-current="page"{% endif %}>{% if c.private %}🔒{% else %}#{% endif %} {{ c.name }}</a>
+    <span class="unread"{% if c.unread == 0 %} hidden{% endif %}>{{ c.unread }}</span></li>
+  {% endfor %}</ul>
+  <a href="/channels">All channels</a>
+  <form action="/logout" method="post"><button>Sign out {{ me }}</button></form>
+</nav>

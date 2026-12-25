@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% block title %}{{ channel.name }}{% endblock title %}
+{% block head %}<script src="/static/chat.js" defer></script>{% endblock head %}
+{% block body %}{% include "nav.html" %}
+<main id="channel" data-id="{{ channel.id }}" data-seq="{{ last_seq }}" data-me="{{ me }}" data-joined="{{ channel.joined }}">
+<header><h1>{{ channel.name }}</h1><p>{{ channel.topic }}</p><p>Members: {{ members | join(sep=", ") }}</p><p id="who" aria-live="polite"></p></header>
+<ol id="messages">
+{% for x in messages %}<li id="m{{ x.m.id }}" data-id="{{ x.m.id }}"{% if x.m.deleted %} class="deleted"{% endif %}><b>{{ x.m.author }}</b> <time>{{ x.at }}</time>
+  <span class="body">{% if x.m.deleted %}This message was deleted{% else %}{{ x.html | safe }}{% endif %}</span>
+  <span class="edited"{% if not x.m.edited or x.m.deleted %} hidden{% endif %}>(edited)</span>
+  <span class="reactions">{% for r in x.m.reactions %}<span title="{{ r.names | join(sep=", ") }}">{{ r.emoji }} {{ r.count }}</span>{% endfor %}</span></li>
+{% endfor %}</ol>
+{% if channel.joined %}<form id="send" method="post" action="/c/{{ channel.id }}/messages">
+  <label for="text">Message</label><input id="text" name="text" required maxlength="4000" autocomplete="off"><button>Send</button>
+</form><p id="problem" role="alert"></p>
+{% else %}<form method="post" action="/c/{{ channel.id }}/join"><button>Join channel</button></form>{% endif %}
+</main>{% endblock body %}

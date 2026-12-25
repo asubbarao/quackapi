@@ -34,3 +34,9 @@ bench/.venv/
 bench/results/
 test/side_by_side/__pycache__/
 test/soak/__pycache__/
+
+# What the examples make when they run
+examples/**/*.duckdb
+examples/**/*.duckdb.wal
+examples/**/*.sqlite
+examples/**/__pycache__/

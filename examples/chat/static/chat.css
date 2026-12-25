@@ -1,0 +1,6 @@
+body{font:16px/1.5 system-ui,sans-serif;margin:0;display:flex;min-height:100vh;color:#1d1d1f;background:#fff}
+nav{width:14rem;padding:1rem;background:#f2f2f5}nav ul{list-style:none;padding:0}main{flex:1;padding:1rem;max-width:50rem}
+.card{margin:3rem auto;max-width:24rem}label{display:block;margin:.5rem 0}.error,#problem{color:#b00020}
+.unread{background:#b00020;color:#fff;border-radius:1rem;padding:0 .5rem}.mention{background:#fff1b8}
+#messages{list-style:none;padding:0}.deleted .body{color:#666;font-style:italic}.reactions span{margin-left:.5rem}
+[aria-current]{font-weight:bold}[hidden]{display:none}
