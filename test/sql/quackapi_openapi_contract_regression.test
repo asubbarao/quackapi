@@ -68,3 +68,15 @@ ratio	NULL
 ts	"2026-01-02T03:04:05"
 u	"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
 words	["a","b"]
+
+# Paths are case-sensitive, so two that differ only in case are two paths of the document.
+statement ok
+CREATE ROUTE case_upper GET '/Case' AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE case_lower GET '/case' AS SELECT 2 AS n;
+
+query I
+SELECT list_sort(list_filter(json_keys(decode(body), '$.paths'), lambda path: lower(path) = '/case')) FROM quackapi_request('GET', '/openapi.json');
+----
+[/Case, /case]

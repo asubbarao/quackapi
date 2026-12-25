@@ -99,6 +99,15 @@ SELECT decode(body) LIKE '%"nullable"%' FROM quackapi_request('GET', '/openapi.j
 ----
 false
 
+# Only the list itself can be left out, not a list inside it.
+statement ok
+CREATE ROUTE nested GET '/nested' PARAM l INTEGER[][] DEFAULT NULL AS SELECT len($l) AS n;
+
+query I
+SELECT doc('"/nested".get.parameters[0].schema');
+----
+{"type":["array","null"],"items":{"type":"array","items":{"type":"integer"}},"default":null}
+
 # Two answers with one status are one entry.
 statement ok
 CREATE ROUTE clash GET '/clash' EMPTY STATUS 200 AS SELECT 1 AS i WHERE false;

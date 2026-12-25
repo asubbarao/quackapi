@@ -8,6 +8,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
+- A running server keeps a SQLite file open between the requests of a route that is one `sqlite_query` call, so the
+  file's schema is not read again for every request. See [SQLite, MySQL and Parquet](docs/guide/sqlite-mysql-parquet.md).
 - A route that is one `postgres_query`, `mysql_query` or `sqlite_query` call skips DuckDB's planner also when its select
   list takes columns by pattern, as in `SELECT COLUMNS('^n')::BIGINT, COLUMNS('^t') FROM sqlite_query(...)`.
 - [GraphQL](docs/guide/graphql.md) reads related rows, filters, sorts, pages, counts and groups, and writes to tables that
@@ -171,6 +173,7 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Fixed
 
+- The API docs left out a route whose path differs from another's only in upper and lower case.
 - `quackapi_save()` stored webhooks, GraphQL tables and GraphQL relations under each other's names, so
   `quackapi_saved()` listed them wrongly. If you saved any of the three with a build from before this change, create them
   again and run `quackapi_save(replace := true)` ([#122]).

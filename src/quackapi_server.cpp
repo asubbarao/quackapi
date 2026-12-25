@@ -673,10 +673,6 @@ bool IsMultipartMediaType(const string &media) {
 	return StringUtil::StartsWith(media, "multipart/form-data");
 }
 
-bool IsBodyMethod(const string &method) {
-	return method == "POST" || method == "PUT" || method == "PATCH";
-}
-
 //! application/x-www-form-urlencoded → key/value map (last wins).
 void ParseFormUrlEncoded(const string &body, case_insensitive_map_t<string> &out) {
 	idx_t i = 0;
@@ -1904,25 +1900,6 @@ string RowJsonObject(const vector<string> &names, const vector<Value> &cols) {
 	return json;
 }
 
-vector<string> SplitPath(const string &path) {
-	vector<string> segments;
-	string current;
-	for (char c : path) {
-		if (c == '/') {
-			if (!current.empty()) {
-				segments.push_back(current);
-				current.clear();
-			}
-		} else {
-			current += c;
-		}
-	}
-	if (!current.empty()) {
-		segments.push_back(current);
-	}
-	return segments;
-}
-
 //! Trailing-slash presence for paths other than "/".
 bool HasTrailingSlash(const string &path) {
 	return path.size() > 1 && path.back() == '/';
@@ -1941,7 +1918,7 @@ string EncodeLocationPath(const string &path) {
 	static const char *const HEX = "0123456789ABCDEF";
 	static const string PLAIN = "-._~!$&'()*+,;=:@";
 	string out;
-	for (auto &segment : SplitPath(path)) {
+	for (auto &segment : QuackapiSplitPath(path)) {
 		out += '/';
 		for (unsigned char ch : segment) {
 			if (StringUtil::CharacterIsAlphaNumeric(static_cast<char>(ch)) || PLAIN.find(ch) != string::npos) {
@@ -2026,7 +2003,7 @@ bool MatchPattern(const string &pattern, const string &path, vector<std::pair<st
 bool IsMoreSpecific(const string &left, const string &right) {
 	auto kinds = [](const string &pattern) {
 		vector<int> result;
-		for (auto &segment : SplitPath(pattern)) {
+		for (auto &segment : QuackapiSplitPath(pattern)) {
 			string name;
 			bool rest;
 			result.push_back(!QuackapiPathCapture(segment, name, rest) ? 0 : rest ? 2 : 1);
@@ -2546,7 +2523,7 @@ bool IsClaimsParam(const string &param_name, string &claim_key) {
 
 //! True if `param_name` is a path-pattern capture (`:name` or `{name}`).
 bool IsPathParam(const string &pattern, const string &param_name) {
-	auto segments = SplitPath(pattern);
+	auto segments = QuackapiSplitPath(pattern);
 	for (auto &ps : segments) {
 		string name;
 		bool rest;
@@ -6351,7 +6328,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 
 		// ---- REQUEST BODY BINDING (POST/PUT/PATCH) ----
 		// Bind body values before preparing the DuckDB handler.
-		bool body_method = IsBodyMethod(req.method);
+		bool body_method = QuackapiMethodHasBody(req.method);
 		const bool body_type_has_variant =
 		    !match.route->body_type.empty() && QuackapiDuckdbTransformHasVariant(match.route->body_type);
 		// What this request may reuse from earlier ones: only what was described under this catalog.
@@ -7429,8 +7406,8 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			auto sql_it = bound_raw.find(exec_param);
 			if (sql_it == bound_raw.end()) {
 				SetJson(res, 422,
-				        ValidationErrorJson(IsBodyMethod(req.method) ? "body" : "query", exec_param, "Field required",
-				                            "missing"));
+				        ValidationErrorJson(QuackapiMethodHasBody(req.method) ? "body" : "query", exec_param,
+				                            "Field required", "missing"));
 				finish();
 				return true;
 			}
@@ -7503,7 +7480,8 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			}
 			if (signature->postgres_call) {
 				run.execution_path = QuackapiExecutionPath::POSTGRES;
-				result = signature->postgres_call->TryExecute(con, named_values, &run.state->KeptConnections());
+				result =
+				    signature->postgres_call->TryExecute(con, named_values, &run.state->KeptConnections(), &open_files);
 				if (!result && (deadline.Expired() || deadline.Disconnected())) {
 					result = make_uniq<QueryResult>(ErrorData(InterruptException()));
 				}
@@ -8212,6 +8190,8 @@ void QuackapiHttpServer::StopAccepting() {
 	if (is_running.exchange(false) && server) {
 		server->stop();
 	}
+	// At once as well: the caller of quackapi_stop() may detach the database or remove the file next.
+	open_files.Close();
 	// At once, not when Close() joins them: the process may exit right after quackapi_stop().
 	if (job_runner) {
 		job_runner->RequestStop();

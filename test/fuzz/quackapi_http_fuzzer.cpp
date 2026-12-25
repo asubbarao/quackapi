@@ -126,6 +126,41 @@ void StopServer() {
 	}).join();
 }
 
+//! Repeat a socket call that a signal interrupts. libFuzzer has a timer signal for its time limit, and the kernel does
+//! not restart a call on a socket that has a timeout.
+template <class CALL>
+auto Uninterrupted(CALL call) -> decltype(call()) {
+	while (true) {
+		auto result = call();
+		if (result >= 0 || errno != EINTR) {
+			return result;
+		}
+	}
+}
+
+//! Connect to the server. A connect() that a signal interrupts goes on in the background, so wait for how it ends.
+bool Connect(int sock) {
+	if (connect(sock, reinterpret_cast<sockaddr *>(&server_address), sizeof(server_address)) == 0) {
+		return true;
+	}
+	if (errno != EINTR) {
+		return false;
+	}
+	pollfd writable {sock, POLLOUT, 0};
+	auto ready = Uninterrupted([&] { return poll(&writable, 1, ANSWER_TIMEOUT_SEC * 1000); });
+	if (ready <= 0) {
+		errno = ready == 0 ? ETIMEDOUT : errno;
+		return false;
+	}
+	int error = 0;
+	socklen_t length = sizeof(error);
+	if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &error, &length) != 0) {
+		return false;
+	}
+	errno = error;
+	return error == 0;
+}
+
 //! Send all of `request`, say there is no more, and read until the server closes.
 //! A stream is read until it pauses first, because the server ends one when its client stops sending.
 std::string Exchange(const uint8_t *request, size_t size) {
@@ -137,12 +172,12 @@ std::string Exchange(const uint8_t *request, size_t size) {
 	timeout.tv_sec = ANSWER_TIMEOUT_SEC;
 	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-	if (connect(sock, reinterpret_cast<sockaddr *>(&server_address), sizeof(server_address)) != 0) {
+	if (!Connect(sock)) {
 		Fail(std::string("the server stopped accepting connections: ") + strerror(errno));
 	}
 	size_t sent = 0;
 	while (sent < size) {
-		auto count = send(sock, request + sent, size - sent, MSG_NOSIGNAL);
+		auto count = Uninterrupted([&] { return send(sock, request + sent, size - sent, MSG_NOSIGNAL); });
 		if (count <= 0) {
 			if (errno == EAGAIN || errno == EWOULDBLOCK) {
 				PrintAllStacks();
@@ -157,8 +192,8 @@ std::string Exchange(const uint8_t *request, size_t size) {
 	static const std::string stream_path = "/stream/";
 	if (std::search(request, request + size, stream_path.begin(), stream_path.end()) != request + size) {
 		pollfd readable {sock, POLLIN, 0};
-		while (poll(&readable, 1, STREAM_PAUSE_MS) > 0) {
-			auto count = recv(sock, buffer, sizeof(buffer), 0);
+		while (Uninterrupted([&] { return poll(&readable, 1, STREAM_PAUSE_MS); }) > 0) {
+			auto count = Uninterrupted([&] { return recv(sock, buffer, sizeof(buffer), 0); });
 			if (count <= 0) {
 				break;
 			}
@@ -167,7 +202,7 @@ std::string Exchange(const uint8_t *request, size_t size) {
 	}
 	shutdown(sock, SHUT_WR);
 	while (true) {
-		auto count = recv(sock, buffer, sizeof(buffer), 0);
+		auto count = Uninterrupted([&] { return recv(sock, buffer, sizeof(buffer), 0); });
 		if (count > 0) {
 			answer.append(buffer, static_cast<size_t>(count));
 			continue;

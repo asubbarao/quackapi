@@ -887,7 +887,7 @@ string RouteClauses::CheckRawBody() const {
 		if (!route.body_schema.empty() || !route.body_type.empty() || route.body_blob || route.body_arrow) {
 			return "PARAM " + param.name + " UPLOAD reads a multipart form, which BODY cannot describe";
 		}
-		if (route.method != "POST" && route.method != "PUT" && route.method != "PATCH") {
+		if (!QuackapiMethodHasBody(route.method)) {
 			return "PARAM UPLOAD requires POST, PUT or PATCH";
 		}
 		if (param.source == QuackapiParamSource::HEADER || param.source == QuackapiParamSource::COOKIE ||
@@ -906,7 +906,7 @@ string RouteClauses::CheckRawBody() const {
 	if (!route.body_schema.empty() || !route.body_type.empty()) {
 		return clause + " cannot be combined with BODY TYPE or BODY SCHEMA";
 	}
-	if (route.method != "POST" && route.method != "PUT" && route.method != "PATCH") {
+	if (!QuackapiMethodHasBody(route.method)) {
 		return clause + " requires POST, PUT or PATCH";
 	}
 	if (route.body_arrow) {

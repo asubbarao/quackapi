@@ -41,9 +41,11 @@ connection is still reset first when:
 
 - the statement calls a function that is not a common built-in one, such as a
   function of your own, which might set the current user for later statements;
-- the statement's text suggests that it changes the session (`set_config`,
-  `SET`, a temporary table, an advisory lock and the like), which includes every
-  `UPDATE`;
+- the statement does not start as a read or a write of rows (`SELECT`, `INSERT`,
+  `UPDATE`, `DELETE`, `WITH`, `VALUES`, `REPLACE` or `TABLE`), as `SET` does not;
+- the statement's text suggests that it changes the session: `set_config`, an
+  `UPDATE` of `pg_settings`, a temporary table, an advisory lock, a comment and
+  the like;
 - the request failed, or the connection waited more than five seconds.
 
 A trigger or a view can also call a function that changes the session, and the

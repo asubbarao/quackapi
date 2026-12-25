@@ -323,6 +323,32 @@ string QuackapiJsonEscape(const string &input) {
 	return result;
 }
 
+vector<string> QuackapiSplitPath(const string &path) {
+	vector<string> segments;
+	// By hand, because every request does this and StringUtil::Split goes through a stream.
+	idx_t start = 0;
+	while (start < path.size()) {
+		const auto end = std::min(path.find('/', start), path.size());
+		if (end > start) {
+			segments.push_back(path.substr(start, end - start));
+		}
+		start = end + 1;
+	}
+	return segments;
+}
+
+bool QuackapiMethodHasBody(const string &method) {
+	return method == "POST" || method == "PUT" || method == "PATCH";
+}
+
+Value QuackapiTextOrNull(const string &text) {
+	return text.empty() ? Value(LogicalType::VARCHAR) : Value(text);
+}
+
+Value QuackapiTextList(const vector<string> &texts) {
+	return Value::LIST(LogicalType::VARCHAR, vector<Value>(texts.begin(), texts.end()));
+}
+
 bool QuackapiPathCapture(const string &segment, string &name, bool &rest) {
 	rest = false;
 	if (!segment.empty() && segment[0] == ':') {

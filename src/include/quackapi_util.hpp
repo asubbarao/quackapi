@@ -129,6 +129,16 @@ inline TableFunction WithoutPositionalArguments(TableFunction fn) {
 	return WithPositionalArguments(std::move(fn), {});
 }
 
+//! The parts of a path between its slashes, without empty ones.
+vector<string> QuackapiSplitPath(const string &path);
+
+//! Whether requests with this method carry a body: POST, PUT and PATCH.
+bool QuackapiMethodHasBody(const string &method);
+
+//! A VARCHAR, NULL when `text` is empty.
+Value QuackapiTextOrNull(const string &text);
+Value QuackapiTextList(const vector<string> &texts);
+
 //! Reads one segment of a route's path. True for a capture: :name, {name}, or {name:path}, whose `rest` is set
 //! because it takes the rest of the path, slashes included.
 bool QuackapiPathCapture(const string &segment, string &name, bool &rest);
