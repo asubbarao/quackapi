@@ -1,0 +1,239 @@
+# name: test/sql/quackapi_option_messages.test
+# description: Options that quackapi_serve, quackapi_stop, quackapi_wait, quackapi_request and quackapi_get refuse
+# group: [sql]
+
+require quackapi
+
+require json
+
+# quackapi_serve
+
+statement error
+FROM quackapi_serve(21301, access_log := NULL);
+----
+quackapi_serve: access_log must not be NULL
+
+statement error
+FROM quackapi_serve(21301, job_workers := 65);
+----
+job_workers must be between 0 and 64
+
+statement error
+FROM quackapi_serve(21301, job_workers := NULL);
+----
+job_workers must not be NULL
+
+statement error
+FROM quackapi_serve(21301, docs_url := 'x');
+----
+docs_url, redoc_url and openapi_url are paths such as '/docs', or '' for none
+
+statement error
+FROM quackapi_serve(21301, trace_sample := 2, otlp_endpoint := 'http://127.0.0.1:1');
+----
+quackapi_serve: trace_sample must be between 0 and 1
+
+statement error
+FROM quackapi_serve(21301, otlp_headers := MAP{'a': 'b'});
+----
+quackapi_serve: otlp_headers needs an otlp_endpoint
+
+statement error
+FROM quackapi_serve(21301, otlp_endpoint := 'http://127.0.0.1:1', otlp_headers := MAP{'a': NULL});
+----
+quackapi_serve: otlp_headers has a NULL value
+
+statement error
+FROM quackapi_serve(21301, otlp_endpoint := 'nope');
+----
+otlp_endpoint must start with http:// or https://
+
+statement error
+FROM quackapi_serve(21301, compression := NULL);
+----
+compression must not be NULL
+
+statement error
+FROM quackapi_serve(21301, compression := 'foo', http_client := 'httplib');
+----
+quackapi_serve: compression must be one of off, gzip, zstd, auto
+
+statement error
+FROM quackapi_serve(21301, compression_min_bytes := -1);
+----
+quackapi_serve: compression_min_bytes must be >= 0
+
+statement error
+FROM quackapi_serve(21301, cancel_on_disconnect := NULL);
+----
+cancel_on_disconnect must not be NULL
+
+statement error
+FROM quackapi_serve(21301, reuse_port := NULL);
+----
+reuse_port must not be NULL
+
+statement error
+FROM quackapi_serve(21301, drain_timeout_sec := -1);
+----
+quackapi_serve: drain_timeout_sec must be >= 0
+
+statement error
+FROM quackapi_serve(21301, handler_cache := NULL);
+----
+handler_cache must not be NULL
+
+statement error
+FROM quackapi_serve(21301, restore := NULL);
+----
+restore must not be NULL
+
+statement error
+FROM quackapi_serve(21301, http_client := 'nope');
+----
+quackapi_serve: http_client must be 'auto', 'curl', or 'httplib' (got 'nope')
+
+statement error
+FROM quackapi_serve(21301, admin_auth := 'nope');
+----
+quackapi_serve: admin_auth names the auth scheme "nope", which does not exist. Create it first with CREATE AUTH
+
+statement error
+FROM quackapi_serve(21301, query_timeout_ms := -1);
+----
+query_timeout_ms must be between 1 and 86400000
+
+statement error
+FROM quackapi_serve(21301, slow_request_ms := -1);
+----
+slow_request_ms must be between 1 and 86400000
+
+statement error
+FROM quackapi_serve(0);
+----
+quackapi_serve: port must be between 1 and 65535
+
+statement error
+FROM quackapi_serve(70000);
+----
+quackapi_serve: port must be between 1 and 65535
+
+# quackapi_stop and quackapi_wait
+
+statement error
+FROM quackapi_stop(wait := NULL);
+----
+wait must be true or false
+
+statement error
+FROM quackapi_stop(21301, wait := true);
+----
+Blocking shutdown drains all servers; omit port
+
+statement error
+FROM quackapi_wait(0);
+----
+quackapi_wait: port must be between 1 and 65535
+
+query II
+FROM quackapi_wait(21301, 100);
+----
+false	NULL
+
+# quackapi_request
+
+statement error
+FROM quackapi_request(NULL, '/a');
+----
+quackapi_request: method and path must be non-NULL
+
+statement error
+FROM quackapi_request('GET', NULL);
+----
+quackapi_request: method and path must be non-NULL
+
+statement error
+FROM quackapi_request('GET', '/', query_timeout_ms := -1);
+----
+query_timeout_ms must be between 1 and 86400000
+
+statement error
+FROM quackapi_request('GET', '/', max_response_bytes := -1);
+----
+max_response_bytes must be between 1 and 1073741824
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/openapi.json', max_response_bytes := 10);
+----
+507	{"detail":"Response exceeds configured byte limit"}
+
+# quackapi_get and quackapi_post
+
+statement error
+FROM quackapi_get(NULL);
+----
+quackapi_get table argument must be non-NULL
+
+statement error
+FROM quackapi_post('http://127.0.0.1:1/', NULL);
+----
+quackapi_post table arguments must be non-NULL
+
+statement error
+FROM quackapi_get('http://127.0.0.1:1/', response_format := 'xml');
+----
+response_format must be raw, arrow, or parquet
+
+statement error
+FROM quackapi_get('http://127.0.0.1:1/', timeout_ms := 0);
+----
+timeout_ms must be > 0
+
+statement error
+FROM quackapi_get('http://127.0.0.1:1/', response_format := 'arrow', headers := MAP{'Accept': 'text/html'});
+----
+response_format conflicts with the supplied Accept header
+
+statement error
+FROM quackapi_get('http://127.0.0.1:1/', response_format := 'arrow', headers := MAP{'Accept': 'application/*;q=0'});
+----
+response_format conflicts with the supplied Accept header
+
+statement error
+FROM quackapi_get('http://127.0.0.1:1/', response_format := 'arrow', headers := MAP{'Accept': 'application/vnd.apache.arrow.stream;q=0, */*'});
+----
+response_format conflicts with the supplied Accept header
+
+# What cannot be fetched is an answer, not an error
+
+query II
+SELECT status, error FROM quackapi_get('ftp://127.0.0.1/x');
+----
+0	quackapi_get url must use http:// or https://
+
+query II
+SELECT status, error FROM quackapi_get('');
+----
+0	quackapi_get url must use http:// or https://
+
+query II
+SELECT status, error FROM quackapi_get('http://u:p@127.0.0.1/a');
+----
+0	quackapi_get url must not contain userinfo (user:pass@host); pass credentials via an Authorization header instead
+
+# quackapi_selfdispatch
+
+statement error
+FROM quackapi_selfdispatch(NULL);
+----
+quackapi_selfdispatch table argument must be non-NULL
+
+query II
+SELECT status, decode(encode(body)) FROM quackapi_selfdispatch('SELECT ' || chr(0) || '1');
+----
+422	{"detail":[{"loc":["body","sql"],"msg":"SQL text must not contain null bytes","type":"value_error"}]}
+
+query II
+SELECT quackapi_selfdispatch(NULL), quackapi_get(NULL);
+----
+NULL	NULL
