@@ -92,6 +92,18 @@ FROM (SELECT test_http_get('http://127.0.0.1:29260/ticks') AS r);
 ----
 200	text/event-stream	true
 
+# The first $x has no type of its own.
+statement ok
+CREATE STREAM untyped GET '/untyped' AS SELECT {'q': $x} AS meta, upper($x) AS b;
+
+query I
+SELECT contains(r.body, 'data: {"meta":{"q":"a"},"b":"A"}') FROM (SELECT test_http_get('http://127.0.0.1:29260/untyped?x=a') AS r);
+----
+true
+
+statement ok
+DROP STREAM untyped;
+
 query I
 SELECT * FROM quackapi_stop(29260);
 ----

@@ -57,6 +57,7 @@
 #include "quackapi_tenant.hpp"
 #include "quackapi_table_api.hpp"
 #include "quackapi_trace.hpp"
+#include "quackapi_untyped_parameters.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_webhook.hpp"
 
@@ -1348,6 +1349,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterQuackapiVerifyAuthFunction(loader);
 	RegisterQuackapiLogin(loader);
 	RegisterQuackapiTenant(loader.GetDatabaseInstance());
+	RegisterQuackapiUntypedParameters(loader.GetDatabaseInstance());
 	RegisterQuackapiPolicyGuard(loader.GetDatabaseInstance());
 
 	// CREATE STREAM + quackapi_streams() (SSE and WebSocket push).

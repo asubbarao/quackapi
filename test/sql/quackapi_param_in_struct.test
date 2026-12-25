@@ -1,0 +1,118 @@
+# name: test/sql/quackapi_param_in_struct.test
+# description: A parameter whose first use has no type, inside a struct, is planned with its value
+# group: [sql]
+
+require quackapi
+
+require json
+
+# Each of these once ended in an INTERNAL error, after which the database refused every statement.
+statement ok
+CREATE ROUTE meta GET '/meta' AS SELECT {'q': $x} AS meta, upper($x) AS b;
+
+statement ok
+CREATE ROUTE meta_int GET '/meta/:id' PARAM id INTEGER AS SELECT {'page': $id, 'next': $id::INTEGER + 1} AS meta;
+
+statement ok
+CREATE ROUTE meta_subquery GET '/meta-subquery' AS
+SELECT {'q': $x, 'n': (SELECT count(*) FROM range(3) t(i) WHERE i::VARCHAR = $x)} AS meta;
+
+statement ok
+CREATE MACRO label(v) AS {'raw': v, 'upper': upper(v)};
+
+statement ok
+CREATE ROUTE meta_macro GET '/meta-macro' AS SELECT label($x) AS meta;
+
+statement ok
+CREATE ROUTE meta_unused GET '/meta-unused' AS SELECT {'q': $x} IS NULL AS missing FROM (SELECT upper($x) AS u);
+
+# Both the first request, which prepares the handler, and the next, which remembers it.
+loop i 0 2
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/meta?x=a');
+----
+200	[{"meta":{"q":"a"},"b":"A"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/meta/7');
+----
+200	[{"meta":{"page":7,"next":8}}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/meta-subquery?x=2');
+----
+200	[{"meta":{"q":"2","n":1}}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/meta-macro?x=a');
+----
+200	[{"meta":{"raw":"a","upper":"A"}}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/meta-unused?x=a');
+----
+200	[{"missing":false}]
+
+endloop
+
+# Middleware, error handlers, the query of a BASIC scheme and streams (whose rows quackapi_stream.test reads).
+statement ok
+CREATE GROUP checked PREFIX '/checked';
+
+statement ok
+CREATE MIDDLEWARE checks BEFORE GROUP checked AS
+SELECT true AS allow, NULL::INTEGER AS status, NULL::VARCHAR AS body, 'X-Seen' AS header_name,
+       ({'p': $path, 'u': upper($path)}).u AS header_value;
+
+statement ok
+CREATE ROUTE pong GET '/ping' GROUP checked AS SELECT 'pong' AS answer;
+
+query II
+SELECT status, headers['X-Seen'] FROM quackapi_request('GET', '/checked/ping');
+----
+200	/CHECKED/PING
+
+statement ok
+CREATE ERROR HANDLER FOR 404 AS SELECT '<p>' || ({'p': $path, 'u': upper($path)}).u || '</p>' AS html;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/none', headers := MAP {'Accept': 'text/html'});
+----
+404	<p>/NONE</p>
+
+statement ok
+CREATE TABLE users AS SELECT 'ann' AS name, quackapi_hash_password('secret') AS hash;
+
+statement ok
+CREATE AUTH people AS BASIC (SELECT hash, {'n': $username} AS who FROM users WHERE name = $username);
+
+statement ok
+CREATE ROUTE secret GET '/secret' REQUIRE people AS SELECT $claims_sub AS who;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/secret', headers := MAP {'Authorization': 'Basic ' || base64('ann:secret'::BLOB)});
+----
+200	[{"who":"ann"}]
+
+statement ok
+CREATE STREAM events GET '/events' AS SELECT {'q': $x} AS meta, upper($x) AS b;
+
+query I
+SELECT status FROM quackapi_request('GET', '/events?x=a');
+----
+200
+
+# Every prepared statement has the same protection.
+statement ok
+PREPARE own AS SELECT {'a': $x} AS a, [$x, 'b'] AS b;
+
+query II
+EXECUTE own(x := 'q');
+----
+{'a': q}	[q, b]
+
+query I
+SELECT 42;
+----
+42
