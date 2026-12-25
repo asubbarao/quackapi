@@ -124,6 +124,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Changed
 
+- A server hands memory back to the system two seconds after requests or answers of a megabyte or more stop coming.
+  It used to keep it for as long as it ran: 1.1 GB after 32 clients had each fetched a 12 MB answer, now 90 MB.
+  See [Performance](docs/guide/performance.md#memory-after-large-requests).
 - **`TIMEOUT` on a route also limits its SQL**, whether that is shorter or longer than the server's `query_timeout_ms`.
   A route with `TIMEOUT '3m'` was still stopped after the server's 30 seconds ([#122]).
 - **A table or column that a policy protects can't be renamed** until the policy is taken off. The rename used to work,

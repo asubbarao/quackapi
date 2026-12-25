@@ -1,4 +1,5 @@
 #include "quackapi_connection_pool.hpp"
+#include "quackapi_memory.hpp"
 
 #ifdef QUACKAPI_EVENT_CONNECTIONS
 
@@ -360,6 +361,7 @@ void QuackapiConnectionPool::Work(Worker &self) {
 			std::this_thread::yield();
 		}
 		ExpireIdle();
+		QuackapiReturnThreadMemory(self.memory_releases);
 	}
 	// Requests that arrived before the stop still get an answer, with Connection: close.
 	// Room for two, because the wake-up event stays ready next to them.
@@ -439,6 +441,7 @@ void QuackapiConnectionPool::ExpireIdle() {
 	                     due, now + Ticks(std::chrono::milliseconds(EXPIRY_INTERVAL_MS)), std::memory_order_relaxed)) {
 		return;
 	}
+	QuackapiReturnFreedMemory();
 	std::lock_guard<std::mutex> guard(table->mutex);
 	for (auto &entry : table->connections) {
 		auto &connection = *entry.second;
