@@ -126,7 +126,8 @@ curl -X POST localhost:8000/tasks -H 'Content-Type: application/json' -d '{"id":
   such as `DEFAULT nextval('ids')`.
 - The key cannot be changed. `PUT` and `PATCH` may repeat it in the body if it matches the path.
 - Generated columns cannot be written.
-- Numbers keep every digit, so a `DECIMAL` or `HUGEINT` arrives exactly as sent.
+- Values are stored as sent. One that the column cannot hold exactly is a 422: `1.255` for a `DECIMAL(10,2)`, or a time
+  other than midnight for a `DATE`. A `TIMESTAMP` sent with an offset is stored in UTC.
 - What a `GET` answers can be sent back in a `PUT`. The exception is a `UNION` column, written as `{"tag": value}`.
 
 | Answer | When |

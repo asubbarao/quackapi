@@ -1067,7 +1067,8 @@ bool ReadTypedBody(Connection &con, QuackapiHandlerCache &cache, const QuackapiC
 		}
 		// Every value is right, but DuckDB may not read it the way the client wrote it: "on", or a time that ends in Z.
 		auto fitted = raw_body;
-		if (QuackapiFitJson(fitted, type, false) && TryTransformTypedBody(con, cache, stamp, body_type, fitted, out)) {
+		if (QuackapiFitJson(fitted, type, QuackapiJsonFields::DROP_UNKNOWN) &&
+		    TryTransformTypedBody(con, cache, stamp, body_type, fitted, out)) {
 			return true;
 		}
 	} catch (std::exception &) {
@@ -1109,7 +1110,7 @@ bool TransformTypedBody(Connection &con, QuackapiHandlerCache &cache, const Quac
 	}
 	vector<QuackapiValidationIssue> issues;
 	auto fitted = raw_body;
-	if (!QuackapiCheckJsonValues(fitted, out.type(), "[\"body\"]", false, issues)) {
+	if (!QuackapiCheckJsonValues(fitted, out.type(), "[\"body\"]", QuackapiJsonFields::DROP_UNKNOWN, issues)) {
 		err_json = QuackapiValidationErrorsJson(issues);
 		return false;
 	}
@@ -1163,7 +1164,7 @@ bool TransformVariantTypedBody(Connection &con, const string &body_type, const s
 	}
 	auto body = raw_body;
 	vector<QuackapiValidationIssue> issues;
-	if (!QuackapiCheckJsonValues(body, intermediate_type, "[\"body\"]", false, issues)) {
+	if (!QuackapiCheckJsonValues(body, intermediate_type, "[\"body\"]", QuackapiJsonFields::DROP_UNKNOWN, issues)) {
 		err_json = QuackapiValidationErrorsJson(issues);
 		return false;
 	}
@@ -1177,7 +1178,7 @@ bool TransformVariantTypedBody(Connection &con, const string &body_type, const s
 			transform();
 		} catch (std::exception &) {
 			// The cast refuses fields that the type does not have. Without them it says what else is wrong.
-			if (!QuackapiFitJson(body, intermediate_type, false)) {
+			if (!QuackapiFitJson(body, intermediate_type, QuackapiJsonFields::DROP_UNKNOWN)) {
 				throw;
 			}
 			transform();
@@ -1364,12 +1365,14 @@ bool CheckParamConstraints(const QuackapiParamSpec &spec, const string &raw, con
 	if (numeric.IsNull()) {
 		return true;
 	}
-	if (spec.has_ge && !AtLeast(numeric, spec.ge)) {
+	// DuckDB orders NaN above every number, so that it would pass GE.
+	const bool is_nan = numeric.type().IsFloating() && Value::IsNan(numeric.GetValue<double>());
+	if (spec.has_ge && (is_nan || !AtLeast(numeric, spec.ge))) {
 		msg = "Input should be greater than or equal to " + spec.ge.ToString();
 		err_type = "greater_than_equal";
 		return false;
 	}
-	if (spec.has_gt && AtLeast(spec.gt, numeric)) {
+	if (spec.has_gt && (is_nan || AtLeast(spec.gt, numeric))) {
 		msg = "Input should be greater than " + spec.gt.ToString();
 		err_type = "greater_than";
 		return false;

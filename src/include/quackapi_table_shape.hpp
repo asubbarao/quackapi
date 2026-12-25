@@ -7,6 +7,7 @@
 namespace duckdb {
 
 class ClientContext;
+struct QuackapiValidationIssue;
 
 //===--------------------------------------------------------------------===//
 // What an API made from a table knows about it, and the filters its clients may use. CREATE API FOR TABLE and GraphQL
@@ -88,6 +89,12 @@ QuackapiValueProblem QuackapiTypeProblem(const LogicalType &type);
 //! `text` is what a cast to the type reads. With `is_json`, it is cast to JSON first.
 QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalType &type, const string &text,
                                         bool is_json = false);
+//! Text that DuckDB casts to the type as the client meant it: a TIMESTAMP with an offset becomes UTC, for example.
+string QuackapiCastableText(const LogicalType &type, const string &text);
+//! Checks a value that a column will store and rewrites `text` so that the cast loses nothing of it. Unlike a value to
+//! compare with, one that does not fit, such as a DATE with a time, is an issue.
+bool QuackapiReadStored(ClientContext &context, const LogicalType &type, string &text, bool is_json,
+                        const string &loc_json, vector<QuackapiValidationIssue> &issues);
 //! `values` holds one value, or for IN the whole list.
 QuackapiValueProblem QuackapiCheckFilter(ClientContext &context, const QuackapiTableColumn &column,
                                          QuackapiFilterOperator op, const vector<string> &values);

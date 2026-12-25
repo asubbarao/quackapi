@@ -638,10 +638,20 @@ bool MayChange(const string &json, const LogicalType &type) {
 }
 
 //! See QuackapiFitJson.
-void FitNode(JsonNode &node, const LogicalType &type, bool add_missing) {
+void FitNode(JsonNode &node, const LogicalType &type, QuackapiJsonFields fields) {
 	switch (type.id()) {
 	case LogicalTypeId::STRUCT: {
 		if (node.kind != JsonNodeKind::OBJECT) {
+			return;
+		}
+		if (fields == QuackapiJsonFields::KEEP) {
+			for (auto &member : node.members) {
+				for (auto &child : StructType::GetChildTypes(type)) {
+					if (StringUtil::CIEquals(member.first, child.first.GetIdentifierName())) {
+						FitNode(member.second, child.second, fields);
+					}
+				}
+			}
 			return;
 		}
 		vector<pair<string, JsonNode>> members;
@@ -653,9 +663,9 @@ void FitNode(JsonNode &node, const LogicalType &type, bool add_missing) {
 				    return StringUtil::CIEquals(entry.first, name);
 			    });
 			if (member != node.members.rend()) {
-				FitNode(member->second, child.second, add_missing);
+				FitNode(member->second, child.second, fields);
 				members.emplace_back(name, std::move(member->second));
-			} else if (add_missing) {
+			} else if (fields == QuackapiJsonFields::FILL) {
 				members.emplace_back(name, JsonNode());
 			}
 		}
@@ -667,13 +677,13 @@ void FitNode(JsonNode &node, const LogicalType &type, bool add_missing) {
 		auto &child_type =
 		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
 		for (auto &child : node.children) {
-			FitNode(child, child_type, add_missing);
+			FitNode(child, child_type, fields);
 		}
 		return;
 	}
 	case LogicalTypeId::MAP:
 		for (auto &member : node.members) {
-			FitNode(member.second, MapType::ValueType(type), add_missing);
+			FitNode(member.second, MapType::ValueType(type), fields);
 		}
 		return;
 	default:
@@ -696,12 +706,12 @@ vector<QuackapiValidationIssue> QuackapiNestedIssues(const string &json, const L
 	return issues;
 }
 
-bool QuackapiFitJson(string &json, const LogicalType &type, bool add_missing) {
+bool QuackapiFitJson(string &json, const LogicalType &type, QuackapiJsonFields fields) {
 	JsonNode root;
 	if (!JsonReader(json).ParseDocument(root)) {
 		return false;
 	}
-	FitNode(root, type, add_missing);
+	FitNode(root, type, fields);
 	auto fitted = SerializeTransformNode(root, false);
 	if (fitted == json) {
 		return false;
@@ -710,7 +720,7 @@ bool QuackapiFitJson(string &json, const LogicalType &type, bool add_missing) {
 	return true;
 }
 
-bool QuackapiCheckJsonValues(string &json, const LogicalType &type, const string &loc_json, bool add_missing,
+bool QuackapiCheckJsonValues(string &json, const LogicalType &type, const string &loc_json, QuackapiJsonFields fields,
                              vector<QuackapiValidationIssue> &issues) {
 	if (!MayChange(json, type)) {
 		return true;
@@ -720,13 +730,13 @@ bool QuackapiCheckJsonValues(string &json, const LogicalType &type, const string
 		issues.insert(issues.end(), found.begin(), found.end());
 		return false;
 	}
-	QuackapiFitJson(json, type, add_missing);
+	QuackapiFitJson(json, type, fields);
 	return true;
 }
 
 bool QuackapiReadJson(ClientContext &context, string json, const LogicalType &type, const string &loc_json, Value &out,
                       vector<QuackapiValidationIssue> &issues) {
-	if (!QuackapiCheckJsonValues(json, type, loc_json, true, issues)) {
+	if (!QuackapiCheckJsonValues(json, type, loc_json, QuackapiJsonFields::FILL, issues)) {
 		return false;
 	}
 	do {
@@ -738,7 +748,7 @@ bool QuackapiReadJson(ClientContext &context, string json, const LogicalType &ty
 		} catch (std::exception &) {
 			// DuckDB's cast wants every field of a STRUCT and no other. It is explained below if that is not it.
 		}
-	} while (QuackapiFitJson(json, type, true));
+	} while (QuackapiFitJson(json, type, QuackapiJsonFields::FILL));
 	auto found = QuackapiNestedIssues(json, type, loc_json, false);
 	if (found.empty()) {
 		found.push_back({loc_json, QuackapiTypeMessage(type), "type_error"});

@@ -50,14 +50,23 @@ Value QuackapiCastJson(ClientContext &context, const Value &json, const LogicalT
 vector<QuackapiValidationIssue> QuackapiNestedIssues(const string &json, const LogicalType &type,
                                                      const string &loc_json, bool fields_required);
 
-//! Rewrites `json` to the exact shape of `type`: the fields of each STRUCT and no others, by their declared names, and
-//! text as QuackapiNormalizeText leaves it. `add_missing` gives an absent field the value null. False when nothing
-//! had to change, or the text is not JSON.
-bool QuackapiFitJson(string &json, const LogicalType &type, bool add_missing);
+//! What a rewrite does with the fields of a STRUCT.
+enum class QuackapiJsonFields : uint8_t {
+	//! Leaves them all, so that the cast still refuses one that the STRUCT does not have.
+	KEEP,
+	//! Removes those the STRUCT does not have.
+	DROP_UNKNOWN,
+	//! Also gives an absent field the value null.
+	FILL
+};
+
+//! Rewrites `json` to the shape of `type`: the fields of each STRUCT by their declared names, and text as
+//! QuackapiNormalizeText leaves it. False when nothing had to change, or the text is not JSON.
+bool QuackapiFitJson(string &json, const LogicalType &type, QuackapiJsonFields fields);
 
 //! DuckDB's JSON cast rounds a fraction to a whole number and drops the time of a DATE and the offset of a TIMESTAMP.
 //! Reports such values, or rewrites `json` so that nothing is lost. Costs one look at the text when there are none.
-bool QuackapiCheckJsonValues(string &json, const LogicalType &type, const string &loc_json, bool add_missing,
+bool QuackapiCheckJsonValues(string &json, const LogicalType &type, const string &loc_json, QuackapiJsonFields fields,
                              vector<QuackapiValidationIssue> &issues);
 
 //! A nested value of a JSON body as `type`. A STRUCT may leave out fields, which are then NULL, and have others, which

@@ -268,6 +268,33 @@ QuackapiValueProblem QuackapiTypeProblem(const LogicalType &type) {
 	return {"Input should be a valid " + name, "type_error"};
 }
 
+string QuackapiCastableText(const LogicalType &type, const string &text) {
+	auto result = text;
+	QuackapiValidationIssue ignored;
+	return QuackapiNormalizeText(type, result, ignored) ? result : text;
+}
+
+bool QuackapiReadStored(ClientContext &context, const LogicalType &type, string &text, bool is_json,
+                        const string &loc_json, vector<QuackapiValidationIssue> &issues) {
+	if (is_json) {
+		if (!QuackapiCheckJsonValues(text, type, loc_json, QuackapiJsonFields::KEEP, issues)) {
+			return false;
+		}
+	} else {
+		QuackapiValidationIssue issue {loc_json, "", ""};
+		if (!QuackapiNormalizeText(type, text, issue)) {
+			issues.push_back(std::move(issue));
+			return false;
+		}
+	}
+	auto problem = QuackapiCheckValue(context, type, text, is_json);
+	if (!problem.message.empty()) {
+		issues.push_back({loc_json, problem.message, problem.type});
+		return false;
+	}
+	return true;
+}
+
 QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalType &type, const string &text,
                                         bool is_json) {
 	if (!Value::StringIsValid(text)) {
@@ -285,8 +312,8 @@ QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalTyp
 			}
 		}
 	} else {
-		valid =
-		    (!type.IsIntegral() || QuackapiIsWholeNumber(text)) && Value(text).TryCastAs(context, type, nullptr, true);
+		valid = (!type.IsIntegral() || QuackapiIsWholeNumber(text)) &&
+		        Value(QuackapiCastableText(type, text)).TryCastAs(context, type, nullptr, true);
 	}
 	return valid ? QuackapiValueProblem() : QuackapiTypeProblem(type);
 }
@@ -350,7 +377,7 @@ string QuackapiTableParameters::Add(const string &text) {
 }
 
 string QuackapiTableParameters::AddTyped(const LogicalType &type, const string &text) {
-	auto parameter = Add(text);
+	auto parameter = Add(QuackapiCastableText(type, text));
 	if (QuackapiIsText(type) || type.id() == LogicalTypeId::ENUM) {
 		return parameter;
 	}

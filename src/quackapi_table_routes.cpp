@@ -306,10 +306,12 @@ Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const 
 			}
 			continue;
 		}
-		auto problem = field.kind_matches ? QuackapiCheckValue(context, column.type, field.text, field.is_json)
-		                                  : QuackapiTypeProblem(column.type);
-		if (!problem.message.empty()) {
+		if (!field.kind_matches) {
+			auto problem = QuackapiTypeProblem(column.type);
 			issues.push_back({location, problem.message, problem.type});
+			continue;
+		}
+		if (!QuackapiReadStored(context, column.type, field.text, field.is_json, location, issues)) {
 			continue;
 		}
 		if (is_key && !create) {
@@ -318,7 +320,8 @@ Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const 
 					continue;
 				}
 				// A path that is not a valid key is reported where the path is bound.
-				auto in_path = Value(path_param.second).TryCastAs(context, column.type, nullptr, true);
+				auto in_path = Value(QuackapiCastableText(column.type, path_param.second))
+				                   .TryCastAs(context, column.type, nullptr, true);
 				auto in_body = Value(field.text).TryCastAs(context, column.type, nullptr, true);
 				if (in_path && in_body && *in_path != *in_body) {
 					issues.push_back({location, "The key cannot be changed; it must match the path", "value_error"});

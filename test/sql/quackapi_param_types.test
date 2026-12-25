@@ -584,3 +584,13 @@ query I
 SELECT decode(body)::JSON->'$.detail[0].loc' FROM quackapi_request('GET', '/renamed?from_d=2026-01-01&n=1');
 ----
 ["query","from"]
+
+# NaN is not at least anything.
+
+statement ok
+CREATE ROUTE not_a_number GET '/not-a-number' PARAM x DOUBLE GE 0 AS SELECT $x AS x;
+
+query II
+SELECT status, decode(body)->>'$.detail[0].type' FROM quackapi_request('GET', '/not-a-number?x=nan');
+----
+422	greater_than_equal
