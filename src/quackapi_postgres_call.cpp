@@ -33,6 +33,7 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "quackapi_validation.hpp"
+#include "re2/re2.h"
 
 namespace duckdb {
 
@@ -95,8 +96,9 @@ static bool ReadColumn(const ParsedExpression &expression, QuackapiPostgresCall:
 	reference<const ParsedExpression> inner(expression);
 	if (expression.GetExpressionClass() == ExpressionClass::CAST) {
 		auto &cast = expression.Cast<CastExpression>();
-		// Without a name of its own, DuckDB names the column after the whole cast.
-		if (cast.IsTryCast() || !expression.HasAlias()) {
+		// Without a name of its own, DuckDB names the column after the whole cast, unless the cast is of COLUMNS(...).
+		if (cast.IsTryCast() ||
+		    (!expression.HasAlias() && cast.Child().GetExpressionClass() != ExpressionClass::STAR)) {
 			return false;
 		}
 		result.cast_type = UnboundType::TryDefaultBind(cast.TargetType());
@@ -104,6 +106,23 @@ static bool ReadColumn(const ParsedExpression &expression, QuackapiPostgresCall:
 			return false;
 		}
 		inner = cast.Child();
+	}
+	if (inner.get().GetExpressionClass() == ExpressionClass::STAR) {
+		// COLUMNS('pattern'), which keeps the columns' names. An alias can rewrite them, so that is the planner's.
+		auto &star = inner.get().Cast<StarExpression>();
+		Value pattern;
+		if (!star.IsColumns() || expression.HasAlias() || inner.get().HasAlias() || !star.RelationName().empty() ||
+		    !star.ExcludeList().empty() || !star.ReplaceList().empty() || !star.RenameList().empty() ||
+		    !star.Expression() || !ReadConstant(*star.Expression(), pattern) || pattern.IsNull() ||
+		    pattern.type().id() != LogicalTypeId::VARCHAR) {
+			return false;
+		}
+		auto compiled = make_shared_ptr<duckdb_re2::RE2>(StringValue::Get(pattern));
+		if (!compiled->ok()) {
+			return false;
+		}
+		result.pattern = std::move(compiled);
+		return true;
 	}
 	if (inner.get().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
 		return false;
@@ -134,10 +153,11 @@ static optional_ptr<const FunctionExpression> OnlyTableFunction(const SQLStateme
 	    node.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
 		return nullptr;
 	}
-	if (node.select_list.size() == 1 && node.select_list[0]->GetExpressionClass() == ExpressionClass::STAR) {
+	if (node.select_list.size() == 1 && node.select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
+	    !node.select_list[0]->Cast<StarExpression>().IsColumns()) {
 		auto &star = node.select_list[0]->Cast<StarExpression>();
 		if (!star.RelationName().empty() || !star.ExcludeList().empty() || !star.ReplaceList().empty() ||
-		    !star.RenameList().empty() || star.Expression() || star.IsColumns()) {
+		    !star.RenameList().empty() || star.Expression()) {
 			return nullptr;
 		}
 	} else {
@@ -389,6 +409,23 @@ public:
 	//! Has Scan() return `columns` of the function's result. False when one of them names no column, or several.
 	bool Select(const vector<QuackapiPostgresCall::Column> &columns) {
 		for (auto &column : columns) {
+			if (column.pattern) {
+				// As DuckDB expands it: in the result's order, and an error when nothing matches.
+				const auto before = sources.size();
+				for (idx_t i = 0; i < names.size(); i++) {
+					if (!duckdb_re2::RE2::PartialMatch(names[i].GetIdentifierName(), *column.pattern)) {
+						continue;
+					}
+					sources.push_back(i);
+					selected_types.push_back(column.cast_type.id() == LogicalTypeId::INVALID ? types[i]
+					                                                                         : column.cast_type);
+					selected_names.push_back(names[i]);
+				}
+				if (sources.size() == before) {
+					return false;
+				}
+				continue;
+			}
 			optional_idx source;
 			for (idx_t i = 0; i < names.size(); i++) {
 				if (names[i] == column.source) {

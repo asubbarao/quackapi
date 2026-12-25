@@ -26,6 +26,11 @@ CREATE ROUTE order_fast GET '/orders-fast/:id' AS
                                params := row($id::BIGINT));
 ```
 
+The select list may also name, cast and rename the statement's columns, as in
+`SELECT id::BIGINT AS id, name`, or take them by pattern, as in
+`SELECT COLUMNS('^n')::BIGINT, COLUMNS('^t')`. Anything more, such as a `WHERE`
+or an expression, sends the handler through DuckDB's planner on every request.
+
 It runs inside `BEGIN … COMMIT` like any other handler. Add
 `use_transaction := false` to let the one statement be its own transaction, which
 saves two round trips.

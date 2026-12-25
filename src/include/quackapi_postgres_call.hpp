@@ -7,6 +7,10 @@
 #include <chrono>
 #include <mutex>
 
+namespace duckdb_re2 {
+class RE2;
+}
+
 namespace duckdb {
 class ClientContext;
 class Connection;
@@ -81,8 +85,12 @@ struct QuackapiPostgresCall {
 		LogicalType cast_type = LogicalType(LogicalTypeId::INVALID);
 	};
 
-	//! One item of a select list other than the star: a column of the function's result, optionally cast or renamed.
+	//! One item of a select list other than the star: a column of the function's result, optionally cast or renamed,
+	//! or all the columns that a COLUMNS('pattern') names, optionally cast.
 	struct Column {
+		//! Set for `COLUMNS('pattern')`: every column of the result whose name the pattern matches, under its own
+		//! name. `source` and `name` are then unused.
+		shared_ptr<const duckdb_re2::RE2> pattern;
 		Identifier source;
 		Identifier name;
 		//! INVALID when the handler does not cast.
