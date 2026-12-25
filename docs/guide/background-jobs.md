@@ -134,9 +134,11 @@ work over several machines, use a broker such as Redis or NATS.
 
 ## Stopping
 
-End a server with `FROM quackapi_stop(wait := true)` before the process exits, or serve with `block := true`, which
-does it on Ctrl-C and SIGTERM. A process that exits in the middle of a job can crash on its way out. No data is lost,
-and the job runs again, but the exit code says that something went wrong.
+Leaving the DuckDB shell, or opening another file in it, stops its servers first: running handlers are interrupted and
+their jobs go back to the queue. With `block := true`, Ctrl-C and SIGTERM do the same.
+
+In another program, such as Python, call `FROM quackapi_stop(wait := true)` before it exits. Exiting in the middle of a
+job can crash the process. No data is lost, and the job runs again.
 
 ## Good to know
 

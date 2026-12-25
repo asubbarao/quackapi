@@ -872,10 +872,15 @@ void QuackapiState::WaitForStoppedServers(int port, idx_t skip) {
 	}
 }
 
-void QuackapiState::Shutdown() {
+void QuackapiState::Shutdown(bool at_once) {
 	{
 		std::lock_guard<std::mutex> lock(servers_mutex);
 		draining = true;
+		for (auto &server : servers) {
+			if (at_once) {
+				server.second->DoNotWaitForRequests();
+			}
+		}
 	}
 	StopAllServers();
 	WaitForStoppedServers();

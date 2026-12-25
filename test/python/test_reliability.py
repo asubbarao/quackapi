@@ -356,9 +356,9 @@ CREATE MIDDLEWARE wait BEFORE AS SELECT {SLOW.format(n=300)} IS NOT NULL AS allo
     assert app.sql("SELECT count(*) AS n FROM quackapi_active_requests();")[0]["n"] == 2, "opened too soon"
     app.sql("CREATE OR REPLACE AUTH people AS JWT (SECRET 'another-secret-of-at-least-32-bytes');")
     assert b" 200 " in read_until(events, b"\r\n\r\n", 60)
-    assert b" 101 " in read_until(echo, b"\r\n\r\n", 60)
+    # In one go: the close can arrive together with the header.
+    assert b" 101 " in read_until(echo, b"\x03\xf4", 60)
     assert ended(events, 5), "the event stream goes on with the old secret"
-    read_until(echo, b"\x03\xf4", 5)
     app.close()
 
 
@@ -784,7 +784,7 @@ def test_start_and_stop(start):
         return len(os.listdir(f"/proc/{app.process.pid}/fd")), threads
 
     port = free_port()
-    before = after = None
+    before = None
     for number in range(60):
         app.serve(port)
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
@@ -794,8 +794,7 @@ def test_start_and_stop(start):
         connection.close()
         if number == 9:
             before = size()
-    after = until(lambda: (now := size()) <= before and now or None, f"{before} grew to {size()}", 10)
-    assert after[0] <= before[0] and after[1] <= before[1], (before, after)
+    until(lambda: all(now <= then for now, then in zip(size(), before)) or None, f"{before} grew to {size()}", 10)
     app.close()
 
 

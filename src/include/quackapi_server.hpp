@@ -381,6 +381,10 @@ public:
 	//! worker thread (httplib's listen teardown joins all workers).
 	//! Mirrors QuackServer::Close.
 	void Close();
+	//! Without a drain time, Drain() cancels running requests at once instead of leaving them as long as they take.
+	void DoNotWaitForRequests() {
+		cancel_requests = true;
+	}
 	//! Gives running requests the drain time to finish, then cancels their queries. Call after StopAccepting.
 	void Drain();
 	//! Same handler path as the TCP server — for quackapi_request() tests.
@@ -510,6 +514,7 @@ private:
 	idx_t compression_min_bytes = 1024;
 	unique_ptr<quackapi_httplib::Server> server;
 	std::vector<std::thread> listen_threads;
+	std::atomic<bool> cancel_requests {false};
 	//! SQLite files that requests of this server leave open for the next request.
 	QuackapiOpenFiles open_files;
 	std::atomic<bool> is_running {false};

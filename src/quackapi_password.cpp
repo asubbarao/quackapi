@@ -132,10 +132,12 @@ bool VerifyPassword(const string &password, const string &hash, uint32_t &iterat
 	       mbedtls_ct_memcmp(expected.data(), parts[3].data(), expected.size()) == 0;
 }
 
-void HashPasswordFunction(DataChunk &args, ExpressionState &, Vector &result) {
+void HashPasswordFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	// Row by row even for a constant input: each hash needs a salt of its own.
 	args.data[0].Flatten(args.size());
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t password) {
+		// Slow on purpose, so a whole batch of them can take minutes.
+		state.GetContext().InterruptCheck();
 		return StringVector::AddString(result, HashPassword(password.GetString()));
 	});
 }
@@ -146,6 +148,7 @@ void VerifyPasswordFunction(DataChunk &args, ExpressionState &state, Vector &res
 	auto &checker = QuackapiState::Get(*state.GetContext().db).passwords;
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	for (idx_t row = 0; row < args.size(); row++) {
+		state.GetContext().InterruptCheck();
 		auto password = args.GetValue(0, row);
 		auto hash = args.GetValue(1, row);
 		const bool matches = !password.IsNull() &&
