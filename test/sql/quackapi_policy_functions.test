@@ -59,7 +59,7 @@ statement ok
 CREATE ROUTE no_blob GET '/no_blob' REQUIRE k AS SELECT size AS n FROM read_blob('{TEST_DIR}/quackapi_policy_functions.db');
 
 statement ok
-CREATE ROUTE no_csv GET '/no_csv' REQUIRE k AS SELECT count(*) AS n FROM read_csv('{TEST_DIR}/quackapi_policy_functions.db', columns := {'a': 'VARCHAR'}, ignore_errors := true);
+CREATE ROUTE no_csv GET '/no_csv' REQUIRE k AS SELECT count(*) AS n FROM read_csv('{TEST_DIR}/quackapi_policy_functions.db', columns := {'a': 'VARCHAR'}, auto_detect := false, ignore_errors := true);
 
 statement ok
 CREATE ROUTE no_named GET '/no_named' REQUIRE k AS SELECT count(*) AS n FROM read_csv('{TEST_DIR}/quackapi_policy_functions.c*', header := true);
