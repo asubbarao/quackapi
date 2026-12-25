@@ -40,12 +40,13 @@ Runnable shape in-tree: [`examples/proxy_curl_httpfs.sql`](../../examples/proxy_
 LOAD curl_httpfs;   -- optional; batteries also try this on serve
 LOAD quackapi;
 
-CREATE OR REPLACE ROUTE proxy GET '/proxy/:url' AS
+CREATE OR REPLACE ROUTE proxy GET '/proxy/{file:path}'
+  PARAM file VARCHAR PATTERN '^[A-Za-z0-9_-][A-Za-z0-9_./-]*$' AS
 SELECT
-  $url AS requested_url,
+  $file AS requested_file,
   content AS body,
   length(content) AS bytes
-FROM read_text($url);
+FROM read_text('https://raw.githubusercontent.com/' || $file);
 
 CREATE OR REPLACE ROUTE http_util GET '/http_util' AS
 SELECT curl_httpfs_http_util_name() AS http_util;
@@ -53,8 +54,10 @@ SELECT curl_httpfs_http_util_name() AS http_util;
 SELECT * FROM quackapi_serve(18080);
 ```
 
+Write the host into the SQL, as here. `read_text($url)` with an address from the request would also read the
+server's own files, such as `.env`, and addresses inside your network.
+
 ```sh
-# percent-encode the remote URL into :url
 curl -sS "http://127.0.0.1:18080/http_util"
 # [{"http_util":"MultiCurl"}]   # when curl_httpfs is active
 ```

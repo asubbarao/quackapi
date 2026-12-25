@@ -1,0 +1,6 @@
+POST /state/gql HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 458
+
+{"query": "query($w: rows_filter) { rows(where: $w, order_by: [{day: desc}], limit: 3, offset: 0) { id spec props extra bytes iv lines(where: {big: {gte: 1}}) { id tz u } lines_aggregate { count sum { big } } } lines_by_id(id: 1) { row { title } } lines_groups(by: [row_id]) { key { row_id } count max { ns } } rows_aggregate { avg { price } } }", "variables": {"w": {"id": {"in": [1, 2]}, "OR": [{"title": {"startswith": "t"}}, {"day": {"isnull": true}}]}}}

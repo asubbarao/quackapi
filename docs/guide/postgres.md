@@ -59,6 +59,18 @@ SET GLOBAL quackapi_keep_database_sessions = false;
 Every request then starts with a clean Postgres session, as routes over attached
 tables always do.
 
+Postgres stops the statement of such a route when the request's time is up: quackapi sets `statement_timeout` to the
+route's `TIMEOUT`, or to the server's `query_timeout_ms`, unless the session already has a shorter one. It can't do
+that for a handler that DuckDB plans, such as one over an attached table. There the client gets its `504` and the
+HTTP worker is busy until Postgres has finished. Give those connections a limit of their own when you attach:
+
+```sql
+ATTACH 'host=127.0.0.1 dbname=mydb options=''-c statement_timeout=30000''' AS pg (TYPE postgres);
+```
+
+Leave `standard_conforming_strings` on, as Postgres has it. With it off, DuckDB's extension writes a text with a
+backslash into the SQL for an attached table in a way that lets a caller add SQL of their own.
+
 `quackapi_serve` keeps one Postgres connection per HTTP worker and turns off the
 pool's `SELECT 1` health check, unless the pool's settings were changed. After
 Postgres drops idle connections, a request takes a new one. The exception is a

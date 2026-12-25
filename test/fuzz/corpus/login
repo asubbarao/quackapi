@@ -1,0 +1,3 @@
+GET /login?return_to=/items/1 HTTP/1.1
+Host: x
+

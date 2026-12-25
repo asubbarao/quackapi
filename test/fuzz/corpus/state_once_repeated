@@ -1,0 +1,13 @@
+POST /state/once HTTP/1.1
+Host: x
+Idempotency-Key: k
+Content-Type: application/json
+Content-Length: 8
+
+{"n": 1}POST /state/once HTTP/1.1
+Host: x
+Idempotency-Key: k
+Content-Type: application/json
+Content-Length: 8
+
+{"n": 1}

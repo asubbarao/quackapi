@@ -113,8 +113,9 @@ memory sandbox for arbitrary native extensions.
 
 Buckets belong to a DuckDB instance and are cleared when their route is replaced
 or dropped. Fixed windows use a monotonic clock. A database holds at most
-100,000 active buckets; when that bound is reached, new identities are denied
-until entries expire.
+100,000 active buckets; when that bound is reached, a new identity takes the
+place of the one whose window ends next. A limit by address counts an IPv6 /64
+network as one client, because one customer has at least that many addresses.
 
 Authenticated `BY token` and `BY key` limits use the verified subject when
 available, otherwise a credential digest. Equivalent accepted Bearer spelling

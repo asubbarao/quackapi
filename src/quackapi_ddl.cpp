@@ -1110,6 +1110,12 @@ void ValidateHandler(Connection &con, const QuackapiRoute &route) {
 		                            route.name, route.require_auth);
 	}
 	QuackapiEnterExampleTenant(con, route.require_auth);
+	// Checking a handler takes a connection from the pool, which has none left if it has a hard limit by now and the
+	// connections that earlier requests left waiting use it up.
+	auto &kept = QuackapiState::Get(*con.context->db).KeptConnections();
+	if (kept.Any()) {
+		con.context->RunFunctionInTransaction([&]() { kept.CloseAll(*con.context); });
+	}
 	if (QuackapiScript::Is(route.handler_sql)) {
 		if (route.stream) {
 			throw InvalidInputException("A streamed answer needs a handler of one statement");

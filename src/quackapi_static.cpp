@@ -480,6 +480,7 @@ string StaticStatement::Apply(ClientContext &context) {
 			folder.require_auth = group.require_auth;
 		}
 		folder.require_scope = QuackapiNormalizeScopes(folder.require_scope + " " + group.require_scope);
+		folder.cors = group.cors;
 	}
 	state.AddStatic(folder, or_replace);
 	return StringUtil::Format("Static folder %s: %s from %s", folder.name, folder.prefix, folder.directory);

@@ -198,6 +198,13 @@ void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route)
 	                  "body BLOB)"));
 }
 
+bool QuackapiQueueIsFull(Connection &con, const QuackapiQueue &queue, idx_t limit) {
+	auto waiting = Checked(con.Query("SELECT count(*) FROM " + QuackapiSharedPrefix(con) +
+	                                     "quackapi_jobs WHERE status = 'pending' AND queue = ?",
+	                                 Value(queue.name)));
+	return waiting->Collection().GetValue(0, 0).GetValue<idx_t>() >= limit;
+}
+
 void QuackapiSubmitAsyncJob(Connection &con, const QuackapiQueue &queue, QuackapiAsyncJob &job) {
 	job.id = JOB_ID_PREFIX + QuackapiSecureRandomHex(JOB_ID_RANDOM_BYTES);
 	const auto job_id = QuackapiInsertJob(con, queue, job.id);
@@ -268,7 +275,7 @@ string QuackapiAsyncJobJson(const QuackapiAsyncJobStatus &job, idx_t max_answer_
 	              ",\"attempts\":" + std::to_string(job.attempts) + ",\"created_at\":" + time(job.created_at) +
 	              ",\"finished_at\":" + time(job.finished_at) + ",\"status_url\":" + text(address);
 	if (job.state == "failed") {
-		json += ",\"error\":" + text(job.last_error);
+		json += ",\"error\":" + text(QuackapiWithoutSql(job.last_error));
 	}
 	if (job.answer.status != 0) {
 		json += ",\"response_status\":" + std::to_string(job.answer.status) +

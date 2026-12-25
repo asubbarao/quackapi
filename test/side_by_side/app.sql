@@ -70,9 +70,9 @@ SELECT CASE WHEN total BETWEEN 1 AND 100 THEN total ELSE quackapi_error(422, 'Or
 FROM (SELECT coalesce(list_sum([item.quantity FOR item IN $body.items]), 0)::BIGINT AS total);
 
 CREATE ROUTE login POST '/login' ENVELOPE object AS
-SELECT coalesce(
-  (SELECT 'welcome ' || name FROM users WHERE name = $name AND quackapi_verify_password($password, password)),
-  quackapi_error(401, 'Wrong name or password', {'WWW-Authenticate': 'Basic'})) AS message;
+SELECT CASE WHEN quackapi_verify_password($password, (SELECT password FROM users WHERE name = $name))
+            THEN 'welcome ' || $name
+            ELSE quackapi_error(401, 'Wrong name or password', {'WWW-Authenticate': 'Basic'}) END AS message;
 
 CREATE ROUTE export GET '/export.csv' FORMAT csv PARAM rows BIGINT DEFAULT 10 WITH (stream := true) AS
 SELECT i AS id, 'Book ' || i AS title, i % 100 AS price FROM range($rows) t(i);
@@ -110,11 +110,10 @@ SELECT [p.filename FOR p IN $photos] AS names, list_sum([p.size FOR p IN $photos
 
 CREATE ROUTE me GET '/me' REQUIRE people ENVELOPE object AS SELECT $claims_sub AS name;
 CREATE ROUTE token POST '/token' ENVELOPE object PARAM username VARCHAR PARAM password VARCHAR AS
-SELECT quackapi_sign_token('session', {'sub': name}::JSON, 3600) AS access_token, 'bearer' AS token_type
-FROM users WHERE name = $username AND quackapi_verify_password($password, password)
-UNION ALL
-SELECT quackapi_error(401, 'Wrong name or password'), NULL
-WHERE NOT EXISTS (FROM users WHERE name = $username AND quackapi_verify_password($password, password));
+SELECT CASE WHEN quackapi_verify_password($password, (SELECT password FROM users WHERE name = $username))
+            THEN quackapi_sign_token('session', {'sub': $username}::JSON, 3600)
+            ELSE quackapi_error(401, 'Wrong name or password') END AS access_token,
+  'bearer' AS token_type;
 CREATE ROUTE hello GET '/hello' REQUIRE session OPTIONAL ENVELOPE object AS
 SELECT 'hello ' || coalesce($claims_sub, 'stranger') AS message;
 

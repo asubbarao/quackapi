@@ -1,0 +1,4 @@
+GET /auth/optional HTTP/1.1
+Host: x
+Cookie: a=b; key=fuzz-key
+

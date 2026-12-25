@@ -258,6 +258,36 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/with-schema', '{"n":
 ----
 200	[{"n":1}]
 
+# Of two fields with the same name, the schema would be checked against one and the handler could get the other.
+query I
+SELECT status FROM quackapi_request('POST', '/with-schema', '{"n":100,"n":1}');
+----
+422
+
+query I
+SELECT status FROM quackapi_request('POST', '/with-schema', '{"n":1,"n":100}');
+----
+422
+
+# A field described inside allOf, or by $ref, is described too.
+statement ok
+CREATE ROUTE with_parts POST '/with-parts'
+  BODY SCHEMA '{"type":"object","allOf":[{"$ref":"#/$defs/limits"}],"$defs":{"limits":{"properties":{"n":{"type":"integer","maximum":10}}}}}'
+  AS SELECT $n::INTEGER AS n;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/with-parts?n=100', '{"n":1}');
+----
+200	[{"n":1}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/with-parts?n=100', '{}');
+----
+422
+
+statement ok
+DROP ROUTE with_parts;
+
 query I
 DROP ROUTE with_schema;
 ----

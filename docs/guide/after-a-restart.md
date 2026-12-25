@@ -52,6 +52,10 @@ CREATE OR REPLACE AUTH site AS JWT (SECRET 'your-secret');
 FROM quackapi_serve(8000);
 ```
 
+`CREATE OR REPLACE` replaces the whole scheme, so repeat every option that it had. A scheme that loses its `AUDIENCE` or
+`ISSUER` accepts tokens meant for others, and one that loses its `TENANT_CLAIM` no longer keeps tenants apart.
+`FROM quackapi_saved()` shows the options, also after a restore.
+
 The secrets of `HMAC` schemes and of [webhooks](webhooks.md) are left out too. Until you create them again, the scheme refuses every request and the webhook's messages are not sent.
 
 If only people you trust can read the file, `FROM quackapi_save(include_secrets := true)` stores secrets in it as plain text, and a restart needs no extra step. The file remembers this choice. `FROM quackapi_save(include_secrets := false)` takes them out again, but change the secret too: a copy can remain in unused parts of the file.

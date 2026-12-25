@@ -39,6 +39,28 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
   redirects.
 - `hide_errors` also covers the close reason of WebSockets, and `trusted_hosts` a `/health` route of your own.
 
+A second audit found these, also each with a test:
+
+- **MySQL**: a backslash in a request value could add SQL of the caller's own to a query on an attached MySQL table.
+- **Postgres and MySQL**: an error no longer shows the connection string and its password. A route's `TIMEOUT` also
+  stops the statement on the database server, where it used to go on.
+- **Row policies** cost nothing where the query has no step that could reveal a hidden row, so `ORDER BY ... LIMIT` and
+  joins on a protected table are fast again.
+- **Deeply nested JSON** inside a form field, a query value, a header, a WebSocket message or an MCP argument ended the
+  process. It is a 422 now, as in a JSON body.
+- **Signed webhooks**: a query value no longer replaces a field of the signed body.
+- **Body checks** also see fields that `BODY SCHEMA` describes inside `allOf`, `anyOf`, `oneOf`, `if` or a `$ref`.
+  `extra := forbid` refuses a second copy of a field in the query.
+- **Limits**: `GE`, `LE` and `PATTERN` hold for each value of a list.
+- **Mounts**: `/private;v=1/x`, `/x/..;/private/x`, paths with a backslash and `/Private/x` don't get past `REQUIRE`.
+- **Background jobs**: a job fails when its route got another `REQUIRE` after it was made.
+- **Tenants**: `pragma_storage_info($name)` and `duckdb_table_sample($name)` read only the tenant's own tables.
+- **Static folders** follow the `cors` of their group.
+- **The access log** leaves out tokens in paths.
+- An `ARRAY` value of the wrong length, a stored `VARIANT` whose names differ only in case, and an MCP version header that
+  is not UTF-8 no longer end in a 500.
+- Examples in the guide that read a file or an address straight from the request now check it first.
+
 ### Added
 
 - A running server keeps a SQLite file open between the requests of a route that is one `sqlite_query` call, so the
@@ -161,10 +183,6 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - A server hands memory back to the system two seconds after requests or answers of a megabyte or more stop coming.
   It used to keep it for as long as it ran: 1.1 GB after 32 clients had each fetched a 12 MB answer, now 90 MB.
   See [Performance](docs/guide/performance.md#memory-after-large-requests).
-- **`PATTERN` tells upper and lower case apart**, as RE2 and Pydantic do. `PATTERN '^[a-z]+$'` used to
-  accept `ABC`; write `(?i)` in front to keep that ([#126]).
-- `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#126]).
-- In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#126]).
 - Times in `quackapi_jobs` are UTC. They were in the session's time zone, so jobs were late or early after that changed.
   If you insert jobs yourself, write `make_timestamp(epoch_us(now()))` instead of `now()::TIMESTAMP`. If your sessions
   were not in UTC, make the jobs that wait from before due once:
@@ -172,9 +190,15 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 - An open event stream or WebSocket ends when its stream or its auth scheme is replaced or dropped, or a policy on its
   tables changes. The client reconnects and gets what holds now. It used to go on under the old rules.
 - An event stream that is silent for 15 seconds sends an empty comment, so that proxies keep the connection.
+- **`PATTERN` tells upper and lower case apart**, as RE2 and Pydantic do. `PATTERN '^[a-z]+$'` used to
   accept `ABC`; write `(?i)` in front to keep that ([#128]).
 - `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#128]).
 - In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#128]).
+- An `ASYNC` route answers 503 with `Retry-After` when 10,000 jobs wait in its queue. `max_queued_jobs` changes it.
+- `RATE LIMIT BY ip` counts an IPv6 /64 network as one client.
+- Error answers no longer quote the handler's SQL. The server's log still does.
+- A `BODY SCHEMA` or `BODY TYPE` route refuses a body that names a field twice.
+- A route name can't start with `__quackapi_`, and a group can't take a `policy` option, which never had an effect.
 - **`TIMEOUT` on a route also limits its SQL**, whether that is shorter or longer than the server's `query_timeout_ms`.
   A route with `TIMEOUT '3m'` was still stopped after the server's 30 seconds ([#122]).
 - **A table or column that a policy protects can't be renamed** until the policy is taken off. The rename used to work,

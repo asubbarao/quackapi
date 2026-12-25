@@ -1,0 +1,8 @@
+POST /hook/slack HTTP/1.1
+Host: x
+X-Slack-Request-Timestamp: 1767225600
+X-Slack-Signature: v0=0000000000000000000000000000000000000000000000000000000000000000
+Content-Type: application/json
+Content-Length: 7
+
+{"n":1}

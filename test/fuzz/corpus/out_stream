@@ -1,0 +1,3 @@
+GET /stream/out?q=a HTTP/1.1
+Host: x
+

@@ -1,0 +1,3 @@
+GET /mw/stream/a HTTP/1.1
+Host: x
+

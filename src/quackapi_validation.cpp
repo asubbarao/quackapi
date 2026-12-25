@@ -514,12 +514,15 @@ void FindNestedIssues(const JsonNode &node, const LogicalType &type, const strin
 			return;
 		}
 		for (auto &child : StructType::GetChildTypes(type)) {
+			if (issues.size() >= QUACKAPI_MAX_BODY_ISSUES) {
+				return;
+			}
 			auto &name = child.first.GetIdentifierName();
 			auto child_loc = inner_loc("\"" + QuackapiJsonEscape(name) + "\"");
 			auto member = FindTransformMember(node, name);
 			if (member) {
 				FindNestedIssues(*member, child.second, child_loc, fields_required, issues);
-			} else if (fields_required && issues.size() < QUACKAPI_MAX_BODY_ISSUES) {
+			} else if (fields_required) {
 				issues.push_back({child_loc, "Field required", "missing"});
 			}
 		}
@@ -532,7 +535,7 @@ void FindNestedIssues(const JsonNode &node, const LogicalType &type, const strin
 		}
 		auto &child_type =
 		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
-		for (idx_t i = 0; i < node.children.size(); i++) {
+		for (idx_t i = 0; i < node.children.size() && issues.size() < QUACKAPI_MAX_BODY_ISSUES; i++) {
 			FindNestedIssues(node.children[i], child_type, inner_loc(std::to_string(i)), fields_required, issues);
 		}
 		return;

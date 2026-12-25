@@ -1,0 +1,4 @@
+GET /auth/session HTTP/1.1
+Host: x
+Cookie: session=a.b.c
+

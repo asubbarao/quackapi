@@ -99,6 +99,10 @@ def main():
         assert call_hit(port, 1, Origin=APP)[0] == 403
         assert call_hit(port, 1)[0] == 200
 
+        # The answer names the version that was asked for, and is UTF-8 even when the header was not.
+        status, _, body = call_hit(port, 1, **{"MCP-Protocol-Version": "2025\xff"})
+        assert status == 400 and json.loads(body)["error"]["code"] == -32022, (status, body)
+
     print("ok")
 
 

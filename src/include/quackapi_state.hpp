@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <future>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <tuple>
@@ -697,12 +698,15 @@ private:
 	void PublishRoutes();
 	void PublishStreams();
 
+	//! When a window ends, and the key of its entry, which stays where it is until it is erased.
+	using RateLimitExpiries = std::multimap<std::chrono::steady_clock::time_point, const string *>;
 	struct RateLimitEntry {
 		int count = 0;
-		std::chrono::steady_clock::time_point expires;
+		RateLimitExpiries::iterator expiry;
 	};
 	std::mutex rate_limit_mutex;
 	unordered_map<string, RateLimitEntry> rate_limit_entries;
+	RateLimitExpiries rate_limit_expiries;
 
 	std::mutex routes_mutex;
 	vector<QuackapiRoute> routes;

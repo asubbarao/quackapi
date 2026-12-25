@@ -425,6 +425,7 @@ static void BindResourceLimits(ClientContext &context, TableFunctionBindInput &i
 	opts.max_pending_requests =
 	    static_cast<int32_t>(read("max_pending_requests", QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS, 100000));
 	opts.max_streams = static_cast<int32_t>(read("max_streams", 1000, 100000));
+	opts.max_queued_jobs = static_cast<int32_t>(read("max_queued_jobs", 10000, 10000000));
 	opts.job_workers = BindOptionValue<int32_t>(context, input, "job_workers", "quackapi_job_workers", 2);
 	if (opts.job_workers < 0 || opts.job_workers > 64) {
 		throw InvalidInputException("job_workers must be between 0 and 64");
@@ -1225,6 +1226,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("quackapi_max_streams", "Maximum open SSE streams, WebSockets and streamed answers",
 	                          LogicalType::BIGINT, Value::BIGINT(1000));
+	config.AddExtensionOption("quackapi_max_queued_jobs", "Maximum jobs waiting in the queue of an ASYNC route",
+	                          LogicalType::BIGINT, Value::BIGINT(10000));
 	config.AddExtensionOption("quackapi_job_workers",
 	                          "Jobs of ASYNC routes that run at once (0: no background work in this server)",
 	                          LogicalType::INTEGER, Value::INTEGER(2));
@@ -1287,6 +1290,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "trace_sample", LogicalType::DOUBLE);
 	AddNamedParameter(serve, "service_name", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "job_workers", LogicalType::INTEGER);
+	AddNamedParameter(serve, "max_queued_jobs", LogicalType::BIGINT);
 	serve_set.AddFunction(serve);
 	serve_set.AddFunction(WithoutPositionalArguments(serve));
 	QuackapiRegister(loader, serve_set);
