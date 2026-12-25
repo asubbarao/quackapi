@@ -110,6 +110,8 @@ private:
 		std::atomic<bool> streaming {false};
 		//! Set when a resting worker is put back to work. Guarded by staff_mutex.
 		bool recalled = false;
+		//! The memory releases this thread took part in; see QuackapiReturnThreadMemory. Only the thread reads it.
+		uint64_t memory_releases = 0;
 	};
 
 	void Work(Worker &self);

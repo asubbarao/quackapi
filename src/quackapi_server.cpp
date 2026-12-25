@@ -68,6 +68,7 @@
 #include "quackapi_row_writer.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_mcp.hpp"
+#include "quackapi_memory.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_returns.hpp"
 #include "quackapi_script.hpp"
@@ -90,6 +91,9 @@
 using namespace duckdb_yyjson; // NOLINT
 
 namespace duckdb {
+
+//! A request or an answer of this size leaves memory behind worth handing back; see QuackapiReturnFreedMemory.
+static constexpr size_t LARGE_REQUEST_BYTES = 1024 * 1024;
 
 //! Who opened a stream, and the middleware context of its session.
 struct QuackapiStreamAccess {
@@ -4456,6 +4460,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	bool own_answer = false;
 	auto finish = [&]() {
 		stages.Enter(QuackapiStage::FINISH);
+		if (req.body.size() + res.body.size() >= LARGE_REQUEST_BYTES) {
+			QuackapiNoteLargeRequest();
+		}
 		if (after_middleware) {
 			auto run_after = std::move(after_middleware);
 			after_middleware = nullptr;
