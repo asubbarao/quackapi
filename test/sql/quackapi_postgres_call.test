@@ -219,6 +219,96 @@ SELECT count(*) FROM qc_pg.public.qc_items WHERE id >= 200;
 ----
 4
 
+# ---------------------------------------------------------------------------
+# The connection of one request is the next request's, as it is: giving it back to the pool in between would cost a
+# round trip for DISCARD ALL. A sequence's last value is session state that DISCARD ALL clears.
+# ---------------------------------------------------------------------------
+statement ok
+CALL postgres_execute('qc_pg', 'DROP SEQUENCE IF EXISTS qc_numbers');
+
+statement ok
+CALL postgres_execute('qc_pg', 'CREATE SEQUENCE qc_numbers');
+
+statement ok
+CREATE ROUTE qc_next GET '/qc/next' AS SELECT * FROM postgres_query('qc_pg', 'SELECT nextval(''qc_numbers'') AS n', use_transaction := false);
+
+statement ok
+CREATE ROUTE qc_last GET '/qc/last' AS SELECT * FROM postgres_query('qc_pg', 'SELECT currval(''qc_numbers'') AS n', use_transaction := false);
+
+# Twice each, because the first request to a handler plans it.
+statement ok
+SELECT * FROM quackapi_request('GET', '/qc/next');
+
+statement ok
+SELECT * FROM quackapi_request('GET', '/qc/last');
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/next');
+----
+[{"n":2}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/last');
+----
+200	[{"n":2}]
+
+# With the setting off every request gets a connection that was reset.
+statement ok
+SET GLOBAL quackapi_keep_database_sessions = false;
+
+statement ok
+SELECT * FROM quackapi_request('GET', '/qc/next');
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/last');
+----
+500
+
+statement ok
+RESET GLOBAL quackapi_keep_database_sessions;
+
+# A statement that may leave something behind in its session has the connection reset after it, whatever the setting.
+statement ok
+CREATE ROUTE qc_mark GET '/qc/mark/:value' AS SELECT * FROM postgres_query('qc_pg', 'SELECT set_config(''quackapi.mark'', $1, false) AS mark', params := row($value::VARCHAR), use_transaction := false);
+
+statement ok
+CREATE ROUTE qc_marked GET '/qc/marked' AS SELECT * FROM postgres_query('qc_pg', 'SELECT coalesce(current_setting(''quackapi.mark'', true), '''') AS mark', use_transaction := false);
+
+loop i 0 3
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/mark/mine');
+----
+[{"mark":"mine"}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/marked');
+----
+[{"mark":""}]
+
+endloop
+
+# A failed request does not leave its connection for the next one.
+statement ok
+CREATE ROUTE qc_divide GET '/qc/divide/:by' AS SELECT * FROM postgres_query('qc_pg', 'SELECT 10 / $1 AS n', params := row($by::INTEGER));
+
+loop i 0 3
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/divide/0');
+----
+500
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/divide/5');
+----
+[{"n":2}]
+
+endloop
+
+statement ok
+CALL postgres_execute('qc_pg', 'DROP SEQUENCE qc_numbers');
+
 statement ok
 SELECT * FROM quackapi_stop(29471);
 

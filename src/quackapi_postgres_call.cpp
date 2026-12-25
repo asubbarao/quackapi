@@ -1,4 +1,5 @@
 #include "quackapi_postgres_call.hpp"
+#include "quackapi_state.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
@@ -159,6 +160,39 @@ static optional_ptr<const FunctionExpression> OnlyTableFunction(const SQLStateme
 	return &table.function->Cast<FunctionExpression>();
 }
 
+//! Whether nothing in `sql` suggests that it leaves something behind in its session. It errs on the side of no:
+//! a statement that is wrongly suspected only gets its connection reset, as every statement did before.
+static bool LeavesSessionAlone(const string &sql) {
+	const auto text = StringUtil::Lower(sql);
+	for (auto suspect : {"set_config",
+	                     "advisory",
+	                     "get_lock",
+	                     "@",
+	                     "temp",
+	                     "prepare",
+	                     "listen",
+	                     "declare",
+	                     "cursor",
+	                     "lock ",
+	                     "set ",
+	                     "search_path",
+	                     "last_insert_id",
+	                     "found_rows",
+	                     "row_count",
+	                     "begin",
+	                     "start transaction",
+	                     "savepoint",
+	                     "use ",
+	                     "load ",
+	                     "discard",
+	                     "reset "}) {
+		if (text.find(suspect) != string::npos) {
+			return false;
+		}
+	}
+	return true;
+}
+
 shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connection &con, const SQLStatement &statement) {
 	auto call = make_shared_ptr<QuackapiPostgresCall>();
 	auto function = OnlyTableFunction(statement, call->columns);
@@ -207,6 +241,7 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 	}
 	call->database = std::move(positional[0]);
 	call->sql = std::move(positional[1]);
+	call->leaves_session_alone = LeavesSessionAlone(call->sql);
 	if (call->extension == "sqlite") {
 		return std::move(call);
 	}
@@ -221,6 +256,12 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 	}
 	auto usable = pool->Fetch()->GetValue(0, 0);
 	if (usable.IsNull() || !BooleanValue::Get(usable)) {
+		// Connections that earlier requests left waiting would count against the limit this pool now has.
+		auto &context = *con.context;
+		auto &kept = QuackapiState::Get(*context.db).KeptConnections();
+		if (kept.Any()) {
+			context.RunFunctionInTransaction([&]() { kept.CloseAll(context); });
+		}
 		return nullptr;
 	}
 	return std::move(call);
@@ -349,19 +390,58 @@ private:
 	unique_ptr<LocalTableFunctionState> local_state;
 };
 
-//! A connection borrowed from the attached database's pool. Giving it back rolls back an open transaction and runs
-//! DISCARD ALL, or closes the connection when that fails.
+Value CallScalar(ClientContext &context, const string &function, vector<Value> values) {
+	vector<unique_ptr<Expression>> children;
+	for (auto &value : values) {
+		children.push_back(make_uniq<BoundConstantExpression>(std::move(value)));
+	}
+	FunctionBinder binder(context);
+	auto bound = binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier(function), std::move(children));
+	return ExpressionExecutor::EvaluateScalar(context, *bound, true);
+}
+
+//! Gives a connection back to its extension's pool, which rolls back an open transaction and resets the session,
+//! or closes the connection when that fails. One of a database that was detached since is gone with its pool.
+void BackToPool(ClientContext &context, const QuackapiKeptConnections::Kept &kept) {
+	try {
+		auto attached = DatabaseManager::Get(context).GetDatabase(context, Identifier(kept.database));
+		if (attached && attached->GetCatalog().GetCatalogType() == kept.extension &&
+		    attached->GetCatalog().GetOid() == kept.catalog) {
+			CallScalar(context, kept.extension + "_close_pinned_connection",
+			           {Value(kept.database), Value::UBIGINT(kept.id)});
+		}
+	} catch (...) { // NOLINT: only fails when the database is gone, and its connections with it
+	}
+}
+
+//! A connection borrowed from the attached database's pool, or one that an earlier request left in `kept`.
+//! Unless Keep() says the request went well, it goes back to the pool.
 class BorrowedConnection {
 public:
-	BorrowedConnection(ClientContext &context, const string &extension, const string &database)
-	    : context(context), extension(extension), database(database),
-	      id(UBigIntValue::Get(Call(extension + "_pin_connection", {Value(database)}))) {
+	BorrowedConnection(ClientContext &context, const string &extension, const string &database, idx_t catalog,
+	                   QuackapiKeptConnections *kept)
+	    : context(context), kept(kept) {
+		vector<QuackapiKeptConnections::Kept> expired;
+		const bool taken = kept && kept->Take(extension, database, catalog, mine, expired);
+		for (auto &old : expired) {
+			BackToPool(context, old);
+		}
+		if (!taken) {
+			mine.extension = extension;
+			mine.database = database;
+			mine.catalog = catalog;
+			mine.id = UBigIntValue::Get(CallScalar(context, extension + "_pin_connection", {Value(database)}));
+			mine.pinned = QuackapiKeptConnections::Clock::now();
+		}
 	}
 	~BorrowedConnection() {
-		try {
-			Call(extension + "_close_pinned_connection", {Value(database), Value::UBIGINT(id)});
-		} catch (...) { // NOLINT: only fails when the database is gone, and its connections with it
+		if (!keep || !kept->Give(mine)) {
+			BackToPool(context, mine);
 		}
+	}
+	//! The request is over and left nothing open, so the next one may have the connection as it is.
+	void Keep() {
+		keep = kept != nullptr;
 	}
 	BorrowedConnection(const BorrowedConnection &) = delete;
 	BorrowedConnection &operator=(const BorrowedConnection &) = delete;
@@ -369,29 +449,19 @@ public:
 	void Execute(const shared_ptr<const TableFunction> &postgres_execute, const string &sql) {
 		named_argument_map_t named;
 		named["prepare"] = Value::BOOLEAN(false);
-		named["connection"] = Value::UBIGINT(id);
-		PostgresFunctionCall(context, postgres_execute, database, sql, std::move(named)).Start();
+		named["connection"] = Value::UBIGINT(mine.id);
+		PostgresFunctionCall(context, postgres_execute, mine.database, sql, std::move(named)).Start();
 	}
 
 	Value Id() const {
-		return Value::UBIGINT(id);
+		return Value::UBIGINT(mine.id);
 	}
 
 private:
-	Value Call(const string &function, vector<Value> values) {
-		vector<unique_ptr<Expression>> children;
-		for (auto &value : values) {
-			children.push_back(make_uniq<BoundConstantExpression>(std::move(value)));
-		}
-		FunctionBinder binder(context);
-		auto bound = binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier(function), std::move(children));
-		return ExpressionExecutor::EvaluateScalar(context, *bound, true);
-	}
-
 	ClientContext &context;
-	const string &extension;
-	const string &database;
-	uint64_t id;
+	QuackapiKeptConnections *kept;
+	QuackapiKeptConnections::Kept mine;
+	bool keep = false;
 };
 
 //! The statement DuckDB's Postgres extension opens a transaction with, for the options `database` was attached with.
@@ -419,12 +489,74 @@ bool OnlyKeepsConnections(ClientContext &context, const string &extension) {
 
 } // namespace
 
+constexpr std::chrono::seconds QuackapiKeptConnections::IDLE;
+constexpr std::chrono::seconds QuackapiKeptConnections::LIFETIME;
+constexpr idx_t QuackapiKeptConnections::MAX_KEPT;
+
+bool QuackapiKeptConnections::Take(const string &extension, const string &database, idx_t catalog, Kept &result,
+                                   vector<Kept> &expired) {
+	const auto now = Clock::now();
+	std::lock_guard<std::mutex> guard(mutex);
+	bool found = false;
+	for (idx_t i = waiting.size(); i-- > 0;) {
+		auto &entry = waiting[i];
+		const bool same = entry.extension == extension && entry.database == database;
+		if (now - entry.given > IDLE || (same && entry.catalog != catalog)) {
+			expired.push_back(std::move(entry));
+			waiting.erase(waiting.begin() + NumericCast<int64_t>(i));
+		} else if (same && !found) {
+			result = std::move(entry);
+			waiting.erase(waiting.begin() + NumericCast<int64_t>(i));
+			found = true;
+		}
+	}
+	return found;
+}
+
+bool QuackapiKeptConnections::Give(Kept kept) {
+	kept.given = Clock::now();
+	if (kept.given - kept.pinned > LIFETIME) {
+		return false;
+	}
+	std::lock_guard<std::mutex> guard(mutex);
+	if (waiting.size() >= MAX_KEPT) {
+		return false;
+	}
+	waiting.push_back(std::move(kept));
+	return true;
+}
+
+bool QuackapiKeptConnections::Any() {
+	std::lock_guard<std::mutex> guard(mutex);
+	return !waiting.empty();
+}
+
+vector<QuackapiKeptConnections::Kept> QuackapiKeptConnections::TakeAll() {
+	std::lock_guard<std::mutex> guard(mutex);
+	return std::move(waiting);
+}
+
+void QuackapiKeptConnections::CloseAll(ClientContext &context) {
+	for (auto &kept : TakeAll()) {
+		BackToPool(context, kept);
+	}
+}
+
 unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
-                                                         const identifier_map_t<BoundParameterData> &values) const {
+                                                         const identifier_map_t<BoundParameterData> &values,
+                                                         QuackapiKeptConnections *kept) const {
 	auto &context = *con.context;
 	auto &logger = Logger::Get(context);
 	// A transaction opened by middleware covers the handler too, and logs should show the handler's SQL.
 	const bool pooled = extension != "sqlite";
+	if (pooled && kept && kept->Any() && !OnlyKeepsConnections(context, extension) && con.IsAutoCommit() &&
+	    !con.HasActiveTransaction()) {
+		// The pool has a hard limit now, and the connections that wait here count against it.
+		try {
+			context.RunFunctionInTransaction([&]() { kept->CloseAll(context); });
+		} catch (std::exception &) { // NOLINT: the planner reports what is wrong with the database
+		}
+	}
 	if (!con.IsAutoCommit() || con.HasActiveTransaction() || (pooled && !OnlyKeepsConnections(context, extension)) ||
 	    logger.ShouldLog(QueryLogType::NAME, QueryLogType::LEVEL) ||
 	    logger.ShouldLog(MetricsLogType::NAME, MetricsLogType::LEVEL)) {
@@ -469,7 +601,13 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 
 			unique_ptr<BorrowedConnection> connection;
 			if (pooled) {
-				connection = make_uniq<BorrowedConnection>(context, extension, database);
+				Value keep_sessions;
+				const bool may_keep =
+				    leaves_session_alone &&
+				    (!context.TryGetCurrentSetting("quackapi_keep_database_sessions", keep_sessions) ||
+				     keep_sessions.IsNull() || BooleanValue::Get(keep_sessions));
+				connection = make_uniq<BorrowedConnection>(context, extension, database,
+				                                           attached->GetCatalog().GetOid(), may_keep ? kept : nullptr);
 				named["connection"] = connection->Id();
 			}
 			if (use_transaction) {
@@ -493,6 +631,9 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			}
 			if (use_transaction) {
 				connection->Execute(postgres_execute, "COMMIT");
+			}
+			if (connection) {
+				connection->Keep();
 			}
 			result = make_uniq<QueryResult>(StatementType::SELECT_STATEMENT, StatementProperties(), std::move(names),
 			                                std::move(rows), context.GetClientProperties());

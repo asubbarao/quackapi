@@ -28,7 +28,22 @@ CREATE ROUTE order_fast GET '/orders-fast/:id' AS
 
 It runs inside `BEGIN … COMMIT` like any other handler. Add
 `use_transaction := false` to let the one statement be its own transaction, which
-saves two round trips. Each request still starts with a clean Postgres session.
+saves two round trips.
+
+Such a route hands its Postgres connection to the next request as it is, the way
+most database drivers' pools do, which saves the round trip of a reset
+(`DISCARD ALL`) after every request. A connection is reset first when its
+statement's text suggests that it changes the session (`set_config`, `SET`, a
+temporary table, an advisory lock and the like), when its request failed, and
+when it has waited more than five seconds for a request. If your statement calls
+a function of your own that changes the session, turn this off:
+
+```sql
+SET GLOBAL quackapi_keep_database_sessions = false;
+```
+
+Every request then starts with a clean Postgres session, as routes over attached
+tables always do.
 
 `quackapi_serve` keeps one Postgres connection per HTTP worker and turns off the
 pool's `SELECT 1` health check, unless the pool's settings were changed. After

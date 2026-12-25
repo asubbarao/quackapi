@@ -51,6 +51,8 @@ CREATE ROUTE recent_orders GET '/orders'
 
 `mysql_query` keeps the column types. The attached table works too: the extension passes `WHERE`, `ORDER BY` and `LIMIT` on to MySQL.
 
+A route that is one `mysql_query` call hands its MySQL connection to the next request as it is, which saves the three round trips of a reset. A statement that uses a user variable (`@name`), a lock or a temporary table still gets its connection reset. [Routes over PostgreSQL](postgres.md#the-fastest-way-to-write-a-route) says when else it is, and how to turn this off.
+
 ## Parquet files
 
 ```sql
