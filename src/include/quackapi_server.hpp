@@ -269,7 +269,8 @@ public:
 	virtual ~QuackapiTelemetrySink() = default;
 
 	virtual void Enqueue(const QuackapiRequestRecord &record) = 0;
-	virtual void FlushPending() = 0;
+	//! Waits until the requests so far are exported. It may outlive the sink. Empty when nothing ever waits.
+	virtual std::function<void()> PendingFlush() = 0;
 	virtual void Flush() = 0;
 	virtual QuackapiTelemetryStatus Status() const = 0;
 };
@@ -403,8 +404,8 @@ public:
 	QuackapiServerLoad Load();
 	//! Keep per-sink counters queryable without exposing sink ownership to the registry.
 	std::vector<QuackapiTelemetryStatus> SnapshotTelemetryStatus() const;
-	//! Flush queued telemetry without stopping the server.
-	void FlushTelemetryPending();
+	//! Calls that wait until the requests so far are exported. They may outlive the server; some are empty.
+	std::vector<std::function<void()>> PendingTelemetryFlushes() const;
 	//! Compatibility counter used by /healthz.
 	idx_t AccessLogOverflowCount() const;
 

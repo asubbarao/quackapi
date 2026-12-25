@@ -138,6 +138,8 @@ public:
 
 	//! True once somebody cancelled the request this worker is serving. For streams, which check between polls.
 	static bool Cancelled();
+	//! The same, and until `deadline` ends a cancellation also interrupts the query of this stream that starts now.
+	static void Querying(const QuackapiQueryDeadline &deadline);
 };
 
 //! Describes the request being handled to the live view, on every way out of the handler.

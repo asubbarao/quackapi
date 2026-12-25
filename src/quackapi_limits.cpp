@@ -67,92 +67,89 @@ struct QuackapiCancellationState {
 	std::function<void()> action;
 };
 
-class DeadlineWatchdog {
+//! Calls TURN() every 5 ms, and forgets the states that have ended.
+template <class STATE>
+class Watchdog {
 public:
-	DeadlineWatchdog() : worker([this]() { Run(); }) {
+	explicit Watchdog(void (*turn_p)(STATE &)) : turn(turn_p) {
+		std::thread([this]() { Run(); }).detach();
 	}
-	~DeadlineWatchdog() {
-		{
-			std::lock_guard<std::mutex> guard(mutex);
-			stopping = true;
-		}
-		wake.notify_one();
-		worker.join();
-	}
-	void Add(const std::shared_ptr<QuackapiDeadlineState> &state) {
+	void Add(const std::shared_ptr<STATE> &state) {
 		std::lock_guard<std::mutex> guard(mutex);
-		states.erase(std::remove_if(states.begin(), states.end(),
-		                            [](const std::weak_ptr<QuackapiDeadlineState> &item) { return item.expired(); }),
-		             states.end());
 		// No wake-up: Run() looks every 5 ms anyway, and one per request costs a context switch.
 		states.push_back(state);
-	}
-	void Add(const std::shared_ptr<QuackapiCancellationState> &state) {
-		std::lock_guard<std::mutex> guard(mutex);
-		cancellations.erase(
-		    std::remove_if(cancellations.begin(), cancellations.end(),
-		                   [](const std::weak_ptr<QuackapiCancellationState> &item) { return item.expired(); }),
-		    cancellations.end());
-		cancellations.push_back(state);
-		wake.notify_one();
+		if (states.size() == 1) {
+			wake.notify_one();
+		}
 	}
 
 private:
 	void Run() {
-		std::unique_lock<std::mutex> guard(mutex);
-		while (!stopping) {
-			wake.wait_for(guard, std::chrono::milliseconds(5));
-			const auto now = QuackapiClock::now();
-			for (auto it = states.begin(); it != states.end();) {
-				auto state = it->lock();
-				if (!state) {
-					it = states.erase(it);
-					continue;
-				}
-				std::lock_guard<std::mutex> state_guard(state->mutex);
-				if (state->connection) {
-					if (now >= state->deadline) {
-						state->expired = true;
-						state->connection->Interrupt();
-					} else if (state->disconnected || (state->disconnect_probe && state->disconnect_probe())) {
-						state->disconnected = true;
-						state->connection->Interrupt();
-					} else if (state->parent && state->parent->IsInterrupted()) {
-						state->connection->Interrupt();
+		std::vector<std::shared_ptr<STATE>> live;
+		for (;;) {
+			{
+				std::unique_lock<std::mutex> guard(mutex);
+				wake.wait(guard, [&]() { return !states.empty(); });
+				size_t kept = 0;
+				for (auto &item : states) {
+					if (auto state = item.lock()) {
+						live.push_back(std::move(state));
+						states[kept++] = item;
 					}
 				}
-				++it;
+				states.resize(kept);
 			}
-			for (auto it = cancellations.begin(); it != cancellations.end();) {
-				auto state = it->lock();
-				if (!state) {
-					it = cancellations.erase(it);
-					continue;
-				}
-				std::lock_guard<std::mutex> state_guard(state->mutex);
-				if (state->context && state->action && state->context->IsInterrupted()) {
-					// Execute once, synchronously with guard teardown. Never let an
-					// exception from a transport callback escape the watchdog.
-					auto action = std::move(state->action);
-					try {
-						action();
-					} catch (...) {
-					}
-				}
-				++it;
+			// Not under the lock, which every request takes: a turn may have to wait.
+			for (auto &state : live) {
+				std::lock_guard<std::mutex> guard(state->mutex);
+				turn(*state);
 			}
+			live.clear();
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
 	}
+
+	void (*const turn)(STATE &);
 	std::mutex mutex;
 	std::condition_variable wake;
-	bool stopping = false;
-	std::vector<std::weak_ptr<QuackapiDeadlineState>> states;
-	std::vector<std::weak_ptr<QuackapiCancellationState>> cancellations;
-	std::thread worker;
+	std::vector<std::weak_ptr<STATE>> states;
 };
 
-static DeadlineWatchdog &Watchdog() {
-	static DeadlineWatchdog watchdog;
+static void EnforceDeadline(QuackapiDeadlineState &state) {
+	if (!state.connection) {
+		return;
+	}
+	if (QuackapiClock::now() >= state.deadline) {
+		state.expired = true;
+		state.connection->Interrupt();
+	} else if (state.disconnected || (state.disconnect_probe && state.disconnect_probe())) {
+		state.disconnected = true;
+		state.connection->Interrupt();
+	} else if (state.parent && state.parent->IsInterrupted()) {
+		state.connection->Interrupt();
+	}
+}
+
+//! Again on every turn: a client that is stopped before it has a connection still makes one.
+static void PassOnInterrupt(QuackapiCancellationState &state) {
+	if (state.context && state.action && state.context->IsInterrupted()) {
+		try {
+			state.action();
+		} catch (...) {
+			// Never let an exception from a transport callback end the thread.
+		}
+	}
+}
+
+// Neither is ever destroyed: a server that nobody stopped still answers requests while a process exits.
+static Watchdog<QuackapiDeadlineState> &Deadlines() {
+	static auto &watchdog = *new Watchdog<QuackapiDeadlineState>(EnforceDeadline);
+	return watchdog;
+}
+
+//! Apart from the deadlines, because stopping a client waits while that client is still connecting.
+static Watchdog<QuackapiCancellationState> &Cancellations() {
+	static auto &watchdog = *new Watchdog<QuackapiCancellationState>(PassOnInterrupt);
 	return watchdog;
 }
 
@@ -160,7 +157,7 @@ QuackapiCancellationGuard::QuackapiCancellationGuard(ClientContext &context, std
     : state(std::make_shared<QuackapiCancellationState>()) {
 	state->context = &context;
 	state->action = std::move(action);
-	Watchdog().Add(state);
+	Cancellations().Add(state);
 }
 
 QuackapiCancellationGuard::~QuackapiCancellationGuard() {
@@ -187,7 +184,7 @@ void QuackapiQueryDeadline::Start(Connection &connection, QuackapiClock::time_po
 	if (thread_affine) {
 		current_deadline = state->deadline;
 	}
-	Watchdog().Add(state);
+	Deadlines().Add(state);
 }
 QuackapiQueryDeadline::~QuackapiQueryDeadline() {
 	{

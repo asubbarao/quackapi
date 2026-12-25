@@ -246,6 +246,19 @@ bool QuackapiServingScope::Cancelled() {
 	return worker_slot->active && worker_slot->request.cancelled;
 }
 
+void QuackapiServingScope::Querying(const QuackapiQueryDeadline &deadline) {
+	auto query = deadline.State().lock();
+	if (!worker_slot || !query) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(worker_slot->mutex);
+	worker_slot->query = query;
+	if (worker_slot->active && worker_slot->request.cancelled) {
+		// Cancelled between two queries, when there was none to interrupt.
+		QuackapiCancelQuery(*query);
+	}
+}
+
 QuackapiHandlingScope::QuackapiHandlingScope(QuackapiLive &live) : on_worker(worker_slot_unclaimed) {
 	if (on_worker) {
 		slot = worker_slot;

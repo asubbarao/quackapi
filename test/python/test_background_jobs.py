@@ -297,6 +297,16 @@ def test_other_database(app):
     assert unknown.status == 409 and b"Check whether" in unknown.body, unknown
     assert app.sql("SELECT count(*) AS n FROM elsewhere.log;") == [{"n": 1}]
 
+    # A commit that did nothing in the other database, and says so, leaves no such doubt.
+    key = {"Idempotency-Key": "refused"}
+    with ThreadPoolExecutor(1) as pool:
+        refused = pool.submit(app.request, "POST", "/elsewhere-once", headers=key)
+        time.sleep(0.7)
+        app.sql("INSERT INTO elsewhere.once VALUES (1);")
+        assert refused.result().status in (409, 500), refused.result()
+    app.sql("DELETE FROM elsewhere.once;")
+    assert app.request("POST", "/elsewhere-once", headers=key).status == 200
+
 
 SETUP = (
     AUTH
@@ -340,6 +350,9 @@ ATTACH ':memory:' AS elsewhere;
 CREATE TABLE elsewhere.log (seen TIMESTAMP);
 CREATE ROUTE elsewhere POST '/elsewhere' IDEMPOTENT (shared_keys = true)
   AS INSERT INTO elsewhere.log VALUES (now()::TIMESTAMP) RETURNING seen;
+CREATE TABLE elsewhere.once (id INTEGER PRIMARY KEY);
+CREATE ROUTE elsewhere_once POST '/elsewhere-once' IDEMPOTENT (shared_keys = true)
+  AS INSERT INTO elsewhere.once VALUES (1) RETURNING id, sleep_ms(1500) IS NULL AS slept;
 """
 )
 
@@ -397,7 +410,7 @@ def test_crash_and_restart(start, directory):
     assert app.sql("SELECT count(*) AS n FROM runs WHERE n = 2;") == [{"n": 1}]
     app.close()
 
-    # A server that is stopped gives its work back at once, and a job waits for its route.
+    # A server that is stopped gives its work back at once, which does not use up an attempt, and a job waits for its route.
     app = start(database, slow)
     work = app.request("POST", "/work", {"n": 8}, ANN).headers["Location"]
     app.job(work, ANN, until=("running",))
@@ -413,7 +426,58 @@ def test_crash_and_restart(start, directory):
     assert waiting.json()["status"] == "queued", waiting
     app.sql("CREATE ROUTE work POST '/work' REQUIRE api ASYNC AS SELECT $n::INTEGER AS n;")
     job = app.job(work, ANN)
-    assert job["attempts"] == 2 and job["result"] == [{"n": 8}], job
+    assert job["attempts"] == 1 and job["result"] == [{"n": 8}], job
+    app.close()
+
+
+ZONES = "CREATE ROUTE zoned POST '/zoned' ASYNC AS SELECT 1 AS n;"
+
+
+def test_time_zones(start, directory):
+    """A job is due when it is made, also when the process that finds it was started in another time zone."""
+    database = Path(directory) / "zones.db"
+    app = start(database, "SET GLOBAL TimeZone = 'Asia/Tokyo'; " + ZONES, ", job_workers := 0")
+    path = app.request("POST", "/zoned").headers["Location"]
+    app.close()
+    app = start(database, "SET GLOBAL TimeZone = 'America/Los_Angeles'; " + ZONES)
+    assert app.job(path, seconds=10)["status"] == "done"
+    app.close()
+
+
+OLD_ROWS = """
+CREATE QUEUE short WITH (keep = '1h');
+CREATE QUEUE forever;
+CREATE ROUTE job POST '/job' ASYNC AS SELECT 1 AS n;
+CREATE ROUTE pay POST '/pay' IDEMPOTENT (shared_keys = true) AS SELECT 1 AS n;
+"""
+
+
+def test_old_rows_are_deleted(start, directory):
+    """Also by a server without workers, also many, and also when the route that made them is gone."""
+    database = Path(directory) / "old.db"
+    app = start(database, OLD_ROWS)
+    app.job(app.request("POST", "/job").headers["Location"])
+    app.job(app.request("POST", "/job").headers["Location"])
+    app.request("POST", "/pay", headers={"Idempotency-Key": "k"})
+    app.sql("UPDATE quackapi_jobs SET updated_at = updated_at - INTERVAL 2 DAY WHERE id = 2;")
+    app.sql("UPDATE quackapi_idempotency_keys SET expires_at = expires_at - INTERVAL 30 DAY;")
+    app.sql(
+        """INSERT INTO quackapi_jobs (id, queue, payload, status, max_attempts, visible_at, created_at, updated_at)
+           SELECT 100 + i, if(i < 20000, 'short', 'forever'), '{}', if(i = 0, 'pending', 'done'), 3, t, t, t
+           FROM (SELECT make_timestamp(epoch_us(now())) - INTERVAL 2 HOUR AS t), range(20001) r(i);"""
+    )
+    app.close()
+    app = start(database, OLD_ROWS.split("CREATE ROUTE")[0], ", job_workers := 0")
+    query = "SELECT " + ", ".join(
+        f"(SELECT count(*) FROM {table}) AS {table}"
+        for table in ("quackapi_jobs", "quackapi_async_jobs", "quackapi_idempotency_keys")
+    )
+    # Left: the job that is not old, the one that never ran, and the one whose queue keeps everything.
+    wanted = [{"quackapi_jobs": 3, "quackapi_async_jobs": 1, "quackapi_idempotency_keys": 0}]
+    deadline = time.monotonic() + 20
+    while (left := app.sql(query + ";")) != wanted:
+        assert time.monotonic() < deadline, left
+        time.sleep(0.1)
     app.close()
 
 
@@ -472,7 +536,13 @@ def main():
         test_policy(app)
         print("ok test_policy")
         app.close()
-        for test in (test_crash_and_restart, test_lost_lease, test_two_servers):
+        for test in (
+            test_crash_and_restart,
+            test_time_zones,
+            test_old_rows_are_deleted,
+            test_lost_lease,
+            test_two_servers,
+        ):
             test(start, directory)
             print("ok", test.__name__)
 
