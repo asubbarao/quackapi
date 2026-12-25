@@ -666,6 +666,7 @@ void SendWebhookScalar(DataChunk &args, ExpressionState &state, Vector &result) 
 	auto &db = *state.GetContext().db;
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	for (idx_t row = 0; row < args.size(); row++) {
+		state.GetContext().InterruptCheck();
 		vector<string> values;
 		for (idx_t column = 0; column < args.ColumnCount(); column++) {
 			auto value = args.data[column].GetValue(row);

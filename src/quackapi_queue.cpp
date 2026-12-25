@@ -517,6 +517,7 @@ void CallPerRow(DataChunk &args, ExpressionState &state, Vector &result, idx_t r
 	auto &db = *state.GetContext().db;
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	for (idx_t row = 0; row < args.size(); row++) {
+		state.GetContext().InterruptCheck();
 		vector<Value> arguments;
 		bool missing = false;
 		for (idx_t column = 0; column < args.ColumnCount(); column++) {

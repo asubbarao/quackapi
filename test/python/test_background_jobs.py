@@ -602,6 +602,88 @@ def test_two_servers(start, directory):
     app.close()
 
 
+# Handlers that keep planning statements of their own, or that spend long on one batch of rows.
+BUSY = {
+    "script": "$$ SELECT count(quackapi_run_route('one')) AS n FROM range(100000000); $$",
+    "dispatch": "SELECT count(quackapi_selfdispatch('SELECT ' || i)) AS n FROM range(100000000) t(i)",
+    "progress": "SELECT count(quackapi_job_progress($job_id, i % 100)) AS n FROM range(100000000) t(i)",
+    "password": "SELECT count(quackapi_hash_password('secret' || i)) AS n FROM range(100000000) t(i)",
+}
+ENDINGS = {
+    "end of input": ("", 0),
+    ".exit": (".exit\n", 0),
+    ".open": (".open :memory:\nSELECT 1;\n", 0),
+    ".exit 1": (".exit 1\n", 1),
+    "error with .bail on": (".bail on\nSELECT error('stop here');\n", 1),
+}
+
+
+def test_leaving_the_shell(start, directory):
+    """The shell ends while jobs and a request are running. Nobody calls quackapi_stop()."""
+
+    def leave(arguments):
+        number, ((kind, handler), (ending, (text, status))) = arguments
+        database = Path(directory) / f"leave{number}.db"
+        app = start(
+            database,
+            f"""
+CREATE QUEUE async WITH (max_attempts = 2);
+CREATE ROUTE one GET '/one' AS SELECT 1 AS one;
+CREATE ROUTE slow GET '/slow' AS SELECT {SLOW.format(n=100000000)} AS s;
+CREATE ROUTE busy POST '/busy' ASYNC AS {handler};
+""",
+        )
+        what = f"{kind}, {ending}"
+        paths = [app.request("POST", "/busy", {}).headers["Location"] for _ in range(2)]
+        for path in paths:
+            app.job(path, until=("running",))
+        waiting = socket.create_connection(("127.0.0.1", app.port))
+        waiting.sendall(b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        time.sleep(0.3 + number % 4 * 0.05)
+        started = time.monotonic()
+        app.process.communicate(text, timeout=60)
+        took = time.monotonic() - started
+        waiting.close()
+        assert app.process.returncode == status, (what, app.process.returncode, app.stderr())
+        assert took < 5, (what, took)
+        # The jobs went back to the queue, which does not use up an attempt.
+        left = json.loads(
+            subprocess.run(
+                [
+                    app.process.args[0],
+                    "-no-agent",
+                    "-json",
+                    str(database),
+                    "-c",
+                    "SELECT status, attempts FROM quackapi_jobs",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        assert left == [{"status": "pending", "attempts": 0}] * 2, (what, left)
+
+    cases = enumerate((busy, ending) for busy in BUSY.items() for ending in ENDINGS.items())
+    with ThreadPoolExecutor(4) as several:
+        list(several.map(leave, cases))
+
+
+def test_server_from_a_dispatch(start, directory):
+    """Leaving the shell when a self-dispatch, whose connection is long gone, has started the server."""
+    app = start(Path(directory) / "dispatch.db", "CREATE ROUTE one GET '/one' AS SELECT 1 AS one;")
+    app.sql(f"FROM quackapi_stop({app.port});")
+    app.port = free_port()
+    app.run(
+        f"SELECT quackapi_selfdispatch('FROM quackapi_serve({app.port}, http_client := ''httplib'', "
+        "access_log := false)').status;"
+    )
+    app.sql(f"CREATE ROUTE busy POST '/busy' ASYNC AS {BUSY['script']};")
+    app.job(app.request("POST", "/busy", {}).headers["Location"], until=("running",))
+    app.process.communicate("", timeout=30)
+    assert app.process.returncode == 0, (app.process.returncode, app.stderr())
+
+
 def main():
     binary, extension = (str(Path(argument).resolve()) for argument in sys.argv[1:3])
 
@@ -624,6 +706,8 @@ def main():
             test_lost_lease,
             test_clock_is_set,
             test_two_servers,
+            test_leaving_the_shell,
+            test_server_from_a_dispatch,
         ):
             test(start, directory)
             print("ok", test.__name__)

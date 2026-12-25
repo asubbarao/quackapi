@@ -9186,10 +9186,11 @@ void QuackapiHttpServer::StopAccepting() {
 }
 
 void QuackapiHttpServer::Drain() {
-	if (options.drain_timeout_sec < 0) {
+	if (options.drain_timeout_sec < 0 && !cancel_requests) {
 		return;
 	}
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(options.drain_timeout_sec);
+	const auto deadline =
+	    std::chrono::steady_clock::now() + std::chrono::seconds(MaxValue<int32_t>(options.drain_timeout_sec, 0));
 	while (!live.ActiveRequests().empty()) {
 		if (std::chrono::steady_clock::now() >= deadline) {
 			// Again on every turn: a request may be between two queries. The query timeout still ends all of them.

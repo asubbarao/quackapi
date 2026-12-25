@@ -386,6 +386,7 @@ void RunRouteScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	QuackapiRouteCall route;
 	for (idx_t row = 0; row < args.size(); row++) {
+		context.InterruptCheck();
 		auto name = args.data[0].GetValue(row);
 		if (name.IsNull()) {
 			result.SetValue(row, Value(LogicalType::VARCHAR));

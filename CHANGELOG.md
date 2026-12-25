@@ -415,6 +415,10 @@ and testing the code that no test reached ([#135]).
 
 ### Fixed
 
+- Leaving the DuckDB shell, or opening another file in it, while a background job ran SQL of its own could crash it.
+  The shell now ends its servers first: handlers are interrupted, and their jobs go back to the queue at once.
+- A stop, a cancelled job or a timeout ends `quackapi_job_progress`, `quackapi_hash_password`, the queue functions,
+  `quackapi_send_webhook` and `quackapi_run_route` after the current row, not after up to 2,048 rows.
 - Requests that meet a write conflict are now also run again when a `LET` unnests or adds a typed parameter, when the
   handler reads `FROM unnest(…)`, `json_each` or `json_tree`, and when it calls `quackapi_sign_token`,
   `quackapi_verify_auth` or `quackapi_hash_password`. So are those whose handler looks for a free key, such as

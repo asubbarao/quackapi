@@ -695,8 +695,9 @@ public:
 	//! Not for the first `skip` that were ever stopped.
 	void WaitForStoppedServers(int port = 0, idx_t skip = 0);
 	idx_t CountStoppedServers();
-	//! Permanently reject new work, then drain HTTP closers and admitted native SQL calls.
-	void Shutdown();
+	//! Permanently reject new work, then drain HTTP closers and admitted native SQL calls. With at_once, running
+	//! requests get only the drain time that was asked for, by default none, instead of as long as they take.
+	void Shutdown(bool at_once = false);
 	//! Admission is balanced by EndNativeSqlCall after all child tasks have finished.
 	void BeginNativeSqlCall();
 	void EndNativeSqlCall();

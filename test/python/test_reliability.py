@@ -356,9 +356,9 @@ CREATE MIDDLEWARE wait BEFORE AS SELECT {SLOW.format(n=300)} IS NOT NULL AS allo
     assert app.sql("SELECT count(*) AS n FROM quackapi_active_requests();")[0]["n"] == 2, "opened too soon"
     app.sql("CREATE OR REPLACE AUTH people AS JWT (SECRET 'another-secret-of-at-least-32-bytes');")
     assert b" 200 " in read_until(events, b"\r\n\r\n", 60)
-    assert b" 101 " in read_until(echo, b"\r\n\r\n", 60)
+    # In one go: the close can arrive together with the header.
+    assert b" 101 " in read_until(echo, b"\x03\xf4", 60)
     assert ended(events, 5), "the event stream goes on with the old secret"
-    read_until(echo, b"\x03\xf4", 5)
     app.close()
 
 

@@ -55,6 +55,7 @@
 #include "quackapi_policy.hpp"
 #include "quackapi_saved.hpp"
 #include "quackapi_server.hpp"
+#include "quackapi_shell_exit.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_stream.hpp"
 #include "quackapi_login.hpp"
@@ -689,6 +690,7 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 	if (state.GetServerHost(bind_data.port, serving_host) && serving_host == bind_data.host) {
 		throw InvalidInputException("quackapi already serving on %s:%d", bind_data.host, bind_data.port);
 	}
+	QuackapiStopWithShell(context);
 	QuackapiRunStartHooks(context, bind_data.host, bind_data.port);
 	try {
 		state.StartServer(*context.db, bind_data.host, bind_data.port, opts);

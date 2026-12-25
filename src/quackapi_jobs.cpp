@@ -983,6 +983,8 @@ void JobProgressScalar(DataChunk &args, ExpressionState &state, Vector &result) 
 	const bool has_table = HasTable(con, "quackapi_async_jobs");
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	for (idx_t row = 0; row < args.size(); row++) {
+		// Each row is a transaction of its own, so a whole batch of them can take seconds.
+		state.GetContext().InterruptCheck();
 		auto id = args.data[0].GetValue(row);
 		auto percent = args.data[1].GetValue(row);
 		auto message = args.ColumnCount() > 2 ? args.data[2].GetValue(row) : Value(LogicalType::VARCHAR);
