@@ -9461,7 +9461,11 @@ inline void coalesce_ranges(Ranges &ranges, size_t content_length) {
 }
 
 inline bool range_error(Request &req, Response &res) {
-  if (!req.ranges.empty() && 200 <= res.status && res.status < 300) {
+  // quackapi: the server behind a mounted path has cut the range already
+  if (res.has_header("Content-Range")) { req.ranges.clear(); }
+
+  // quackapi: only a 206 is cut into ranges; every other answer is sent whole
+  if (!req.ranges.empty() && res.status == StatusCode::PartialContent_206) {
     if (res.body.empty() && res.content_provider_ && res.content_length_ == 0) {
       req.ranges.clear();
       if (res.status == StatusCode::PartialContent_206) {
@@ -12684,10 +12688,6 @@ inline bool Server::write_response_core(Stream &strm, bool close_connection,
     res.set_header("Content-Length", "0");
   }
 
-  if (req.method == "HEAD" && !res.has_header("Accept-Ranges")) {
-    res.set_header("Accept-Ranges", "bytes");
-  }
-
   if (post_routing_handler_) { post_routing_handler_(req, res); }
 
   // Empty responses normally receive Content-Length: 0 above. A 204
@@ -13647,23 +13647,14 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   req.local_addr = local_addr;
   req.local_port = local_port;
 
-  if (req.has_header("Accept")) {
-    const auto &accept_header = req.get_header_value("Accept");
-    if (!detail::parse_accept_header(accept_header, req.accept_content_types)) {
-      connection_closed = true;
-      res.status = StatusCode::BadRequest_400;
-      output_error_log(Error::HTTPParsing, &req);
-      return write_response(strm, close_connection, req, res);
-    }
-  }
+  // quackapi: Accept is not read here. The server picks the format itself, and what it cannot read asks for nothing.
 
   if (req.has_header("Range")) {
     const auto &range_header_value = req.get_header_value("Range");
     if (!detail::parse_range_header(range_header_value, req.ranges)) {
-      connection_closed = true;
-      res.status = StatusCode::RangeNotSatisfiable_416;
-      output_error_log(Error::InvalidRangeHeader, &req);
-      return write_response(strm, close_connection, req, res);
+      // quackapi: an unknown unit must be ignored, and an invalid range may be
+      // (RFC 9110, 14.2)
+      req.ranges.clear();
     }
   }
 
@@ -13838,6 +13829,10 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     if (file_open_error) {
       ret = write_response(strm, close_connection, req, res);
     } else if (detail::range_error(req, res)) {
+      // quackapi: tell the client how much there is (RFC 9110, 15.5.17)
+      const auto whole =
+          res.content_length_ ? res.content_length_ : res.body.size();
+      res.set_header("Content-Range", "bytes */" + std::to_string(whole));
       res.body.clear();
       res.content_length_ = 0;
       res.content_provider_ = nullptr;

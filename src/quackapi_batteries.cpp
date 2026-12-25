@@ -180,7 +180,8 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 		try {
 			DBConfig::ParseMemoryLimit(opts.memory_limit);
 		} catch (std::exception &ex) {
-			throw InvalidInputException("quackapi_serve: invalid memory_limit '%s': %s", opts.memory_limit, ex.what());
+			throw InvalidInputException("quackapi_serve: invalid memory_limit '%s': %s", opts.memory_limit,
+			                            ErrorData(ex).RawMessage());
 		}
 		auto escaped = StringUtil::Replace(opts.memory_limit, "'", "''");
 		if (RunSet(con, StringUtil::Format("SET memory_limit TO '%s'", escaped), err)) {

@@ -26,6 +26,17 @@ CREATE ROUTE broken GET '/broken' FORMAT csv WITH (stream := true) AS
 CREATE ROUTE refused GET '/refused' FORMAT csv WITH (stream := true) AS
   SELECT quackapi_error(403, 'Not today') AS x;
 CREATE ROUTE nothing GET '/nothing' FORMAT csv EMPTY STATUS 404 WITH (stream := true) AS SELECT 1 AS x WHERE false;
+CREATE TABLE seen(i BIGINT);
+CREATE ROUTE silent GET '/silent' STATUS 204 WITH (stream := true) AS SELECT i FROM range(5000) t(i);
+CREATE ROUTE silent_events GET '/silent-events' FORMAT sse AS SELECT 304 AS response_status, 1 AS i;
+CREATE ROUTE write POST '/write' STATUS 204 WITH (stream := true) AS INSERT INTO seen FROM range(5000) RETURNING i;
+CREATE ROUTE seen GET '/seen' AS SELECT count(*) AS n FROM seen;
+CREATE ROUTE elsewhere GET '/elsewhere' STATUS 303 WITH (stream := true) AS SELECT '/lines' AS location;
+CREATE ROUTE own_type GET '/own-type' FORMAT csv WITH (stream := true) AS
+  SELECT {'Content-Type': 'text/x', 'Cache-Control': 'max-age=5'} AS response_headers, 1 AS a;
+CREATE ROUTE large GET '/large' WITH (stream := true) AS SELECT repeat('a', 20000000) AS a;
+CREATE ROUTE promised GET '/promised' RETURNS (i BIGINT NOT NULL) WITH (stream := true) AS
+  SELECT CASE WHEN $n::INTEGER = 1 THEN NULL ELSE 1::BIGINT END AS i;
 CREATE ROUTE endless GET '/endless' FORMAT csv WITH (stream := true) AS SELECT i FROM range(100000000000) t(i);
 """
 
@@ -106,6 +117,39 @@ def main():
             raise AssertionError("A failed answer looked complete")
         except http.client.IncompleteRead:
             pass
+
+        # A status or a handler without a body gets none, and the connection stays usable for the next request.
+        connection = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+        for method, path, status, body in (
+            ("GET", "/silent", 204, b""),
+            ("GET", "/silent-events", 304, b""),
+            ("POST", "/write", 204, b""),
+            ("GET", "/seen", 200, b'[{"n":5000}]'),
+            ("GET", "/elsewhere", 303, b""),
+            ("HEAD", "/large", 200, b""),
+            ("GET", "/lines?n=1", 203, b'{"i":0}\n'),
+            ("GET", "/promised?n=2", 200, b'[{"i":1}]'),
+            ("GET", "/promised?n=1", 500, None),
+        ):
+            connection.request(method, path)
+            response = connection.getresponse()
+            sent = response.read()
+            check(response.status == status and body in (sent, None), (path, response.status, sent[:100]))
+            if not body:
+                kind = "application/json" if path in ("/large", "/promised?n=1") else None
+                check(response.getheader("Content-Type") == kind, (path, response.getheaders()))
+            if path == "/elsewhere":
+                check(response.getheader("Location") == "/lines", response.getheaders())
+
+        # The handler's own headers replace the ones a format brings.
+        response = get("/own-type")
+        check(response.headers.get_all("Content-Type") == ["text/x"], response.getheaders())
+        check(response.headers.get_all("Cache-Control") == ["max-age=5"], response.getheaders())
+
+        # A cache must not hand the CSV of one client to another.
+        check("Accept" not in get("/big?n=1").getheader("Vary", "").split(", "), "Vary on a route with one format")
+        response = get("/large")
+        check("Accept" in response.getheader("Vary", "").split(", "), response.getheaders())
 
         check(get("/lines?n=1").read() == b'{"i":0}\n', "the server still answers")
     finally:

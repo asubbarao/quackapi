@@ -199,8 +199,7 @@ BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 	if (QuackapiIsJsonShaped(type)) {
 		field.is_json = true;
 		if (yyjson_is_str(value) && type.id() != LogicalTypeId::VARIANT) {
-			// Responses show JSON, MAP and ARRAY columns as text. Take that text back for what it says, so that a row
-			// which was read can be written again.
+			// A JSON, MAP or ARRAY value may also come as its text, as responses showed it before they embedded it.
 			string text(yyjson_get_str(value), yyjson_get_len(value));
 			if (type.id() == LogicalTypeId::MAP || type.id() == LogicalTypeId::ARRAY) {
 				field.text = std::move(text);

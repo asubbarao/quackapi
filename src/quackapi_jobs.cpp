@@ -374,7 +374,7 @@ void QuackapiJobRunner::Work(const std::function<bool(const shared_ptr<DatabaseI
 			try {
 				worked = run_one(db);
 			} catch (const std::exception &ex) {
-				fprintf(stderr, "quackapi: background worker: %s\n", ex.what());
+				fprintf(stderr, "quackapi: background worker: %s\n", ErrorData(ex).Message().c_str());
 			} catch (...) {
 				fprintf(stderr, "quackapi: background worker: unknown error\n");
 			}
@@ -493,7 +493,7 @@ void QuackapiJobRunner::KeepLeases() {
 			} catch (const std::exception &ex) {
 				// The next round tries again; the lease lasts for two more.
 				fprintf(stderr, "quackapi: could not renew the lease of job %lld: %s\n",
-				        static_cast<long long>(lease->delivery.job_id), ex.what());
+				        static_cast<long long>(lease->delivery.job_id), ErrorData(ex).Message().c_str());
 			}
 		}
 		if (now >= next_poll) {
@@ -507,7 +507,7 @@ void QuackapiJobRunner::KeepLeases() {
 			try {
 				Purge(*db);
 			} catch (const std::exception &ex) {
-				fprintf(stderr, "quackapi: could not delete old jobs: %s\n", ex.what());
+				fprintf(stderr, "quackapi: could not delete old jobs: %s\n", ErrorData(ex).Message().c_str());
 			}
 		}
 	}
