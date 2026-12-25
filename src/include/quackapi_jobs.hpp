@@ -119,6 +119,8 @@ public:
 	//! Pass nullptr before anything the function uses goes away.
 	void OnStop(std::function<void()> stop);
 	void Stop(bool lease_lost);
+	//! As Stop(false), without telling the work: Stop() may have to wait.
+	void Mark();
 	bool Lost() const;
 	//! Stopped, for either reason.
 	bool Stopped() const;
@@ -127,6 +129,7 @@ private:
 	friend class QuackapiJobRunner;
 	mutable std::mutex mutex;
 	std::function<void()> stop;
+	std::atomic<bool> marked {false};
 	bool stopped = false;
 	bool lost = false;
 	std::chrono::steady_clock::time_point next_renewal;
@@ -150,7 +153,7 @@ public:
 
 	QuackapiJobRunner(DatabaseInstance &db, idx_t async_threads, run_handler_t run_handler);
 	~QuackapiJobRunner();
-	//! Interrupts running jobs, which go back to their queue, and does not wait.
+	//! Has running jobs interrupted, which go back to their queue, and does not wait.
 	void RequestStop();
 	//! The same, and joins the threads.
 	void Stop();
@@ -158,10 +161,23 @@ public:
 private:
 	void Work(const std::function<bool(const shared_ptr<DatabaseInstance> &)> &run_one);
 	void KeepLeases();
+	//! Renews the leases that are due for it. False when that failed for one.
+	bool Renew(const std::vector<std::shared_ptr<QuackapiJobLease>> &held);
 	bool RunAsyncJob(const shared_ptr<DatabaseInstance> &db);
 	bool SendWebhook(const shared_ptr<DatabaseInstance> &db);
 	std::shared_ptr<QuackapiJobLease> Hold(QuackapiDelivery delivery);
 	void Release(const std::shared_ptr<QuackapiJobLease> &lease);
+	struct LeaseEnd {
+		QuackapiJobRunner &runner;
+		const std::shared_ptr<QuackapiJobLease> lease;
+		~LeaseEnd() {
+			runner.Release(lease);
+		}
+	};
+	//! Calls `write` until it succeeds. False when the lease is lost, or after some time; `error` is the last one.
+	bool Conclude(QuackapiJobLease &lease, const std::function<void()> &write, string &error);
+	//! Deletes what has been kept long enough.
+	void DeleteOld();
 
 	const weak_ptr<DatabaseInstance> db_ptr;
 	const run_handler_t run_handler;
@@ -169,6 +185,9 @@ private:
 	std::atomic<bool> stopping {false};
 	std::mutex leases_mutex;
 	std::condition_variable leases_changed;
+	uint64_t leases_changed_count = 0;
+	//! Threads that may still claim a job.
+	std::atomic<idx_t> working {0};
 	std::vector<std::shared_ptr<QuackapiJobLease>> leases;
 	std::vector<std::thread> threads;
 };

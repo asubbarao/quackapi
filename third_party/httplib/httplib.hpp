@@ -4436,6 +4436,8 @@ private:
   time_t ping_interval_sec_;
   int max_missed_pongs_;
   int unacked_pings_ = 0;
+  // quackapi: read() is running, so a pong that comes is seen.
+  std::atomic<bool> reading_{false};
   time_t poll_timeout_usec_ = 0; // quackapi: see set_read_timeout
   std::atomic<bool> closed_{false};
   std::mutex write_mutex_;
@@ -4580,7 +4582,8 @@ namespace impl {
 bool is_valid_utf8(const std::string &s);
 
 bool read_websocket_frame(Stream &strm, Opcode &opcode, std::string &payload,
-                          bool &fin, bool expect_masked, size_t max_len);
+                          bool &fin, bool expect_masked, size_t max_len,
+                          const std::chrono::steady_clock::time_point *by = nullptr);
 
 } // namespace impl
 
@@ -5503,10 +5506,24 @@ namespace impl {
 
 inline bool read_websocket_frame(Stream &strm, Opcode &opcode,
                                  std::string &payload, bool &fin,
-                                 bool expect_masked, size_t max_len) {
+                                 bool expect_masked, size_t max_len,
+                                 const std::chrono::steady_clock::time_point *by) {
+  // quackapi: `by`, when given, is for the whole frame. A peer that sends one
+  // byte at a time would otherwise get a new timeout for each.
+  auto read_some = [&](char *data, size_t size) -> ssize_t {
+    if (by) {
+      const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+                            *by - std::chrono::steady_clock::now())
+                            .count();
+      if (left <= 0) { return -1; }
+      strm.set_read_timeout(static_cast<time_t>(left / 1000000),
+                            static_cast<time_t>(left % 1000000));
+    }
+    return strm.read(data, size);
+  };
   // Read first 2 bytes
   uint8_t header[2];
-  if (strm.read(reinterpret_cast<char *>(header), 2) != 2) { return false; }
+  if (read_some(reinterpret_cast<char *>(header), 2) != 2) { return false; }
 
   fin = (header[0] & 0x80) != 0;
 
@@ -5530,11 +5547,11 @@ inline bool read_websocket_frame(Stream &strm, Opcode &opcode,
   // Extended payload length
   if (payload_len == 126) {
     uint8_t ext[2];
-    if (strm.read(reinterpret_cast<char *>(ext), 2) != 2) { return false; }
+    if (read_some(reinterpret_cast<char *>(ext), 2) != 2) { return false; }
     payload_len = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
   } else if (payload_len == 127) {
     uint8_t ext[8];
-    if (strm.read(reinterpret_cast<char *>(ext), 8) != 8) { return false; }
+    if (read_some(reinterpret_cast<char *>(ext), 8) != 8) { return false; }
     // RFC 6455 Section 5.2: the most significant bit MUST be 0
     if (ext[0] & 0x80) { return false; }
     payload_len = 0;
@@ -5548,7 +5565,7 @@ inline bool read_websocket_frame(Stream &strm, Opcode &opcode,
   // Read mask key if present
   uint8_t mask_key[4] = {0};
   if (masked) {
-    if (strm.read(reinterpret_cast<char *>(mask_key), 4) != 4) { return false; }
+    if (read_some(reinterpret_cast<char *>(mask_key), 4) != 4) { return false; }
   }
 
   // Read payload
@@ -5556,7 +5573,7 @@ inline bool read_websocket_frame(Stream &strm, Opcode &opcode,
   if (payload_len > 0) {
     size_t total_read = 0;
     while (total_read < payload_len) {
-      auto n = strm.read(&payload[total_read],
+      auto n = read_some(&payload[total_read],
                          static_cast<size_t>(payload_len - total_read));
       if (n <= 0) { return false; }
       total_read += static_cast<size_t>(n);
@@ -13216,16 +13233,30 @@ inline bool Server::listen_internal() {
 #endif
 
       if (sock == INVALID_SOCKET) {
-        if (errno == EMFILE) {
-          // The per-process limit of open file descriptors has been reached.
-          // Try to accept new connections after a short sleep.
-          std::this_thread::sleep_for(std::chrono::microseconds{1});
-          continue;
-        } else if (errno == EINTR || errno == EAGAIN) {
+        // quackapi: only a broken listener ends the loop. Everything else
+        // passes: a limit on open files or memory (EMFILE, ENFILE, ENOBUFS,
+        // ENOMEM), and a client that left before it was accepted (ECONNABORTED,
+        // EPROTO and the network errors that Linux reports here).
+        const auto accept_error = errno;
+#ifndef _WIN32
+        const auto broken = accept_error == EBADF || accept_error == EINVAL ||
+                            accept_error == ENOTSOCK || accept_error == EFAULT;
+#else
+        const auto last_error = WSAGetLastError();
+        const auto broken = last_error == WSAENOTSOCK ||
+                            last_error == WSAEINVAL || last_error == WSAEFAULT;
+#endif
+        if (svr_sock_ != INVALID_SOCKET && !broken) {
+          if (accept_error != EINTR && accept_error != ECONNABORTED) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+          }
           continue;
         }
-        if (svr_sock_ != INVALID_SOCKET) {
-          detail::close_socket(svr_sock_);
+        // Taken out first, so that stop() cannot close the number again when
+        // it belongs to another file.
+        const socket_t broken_listener = svr_sock_.exchange(INVALID_SOCKET);
+        if (broken_listener != INVALID_SOCKET) {
+          detail::close_socket(broken_listener);
           ret = false;
           output_error_log(Error::Connection, nullptr);
         } else {
@@ -21567,6 +21598,8 @@ inline bool WebSocket::send_frame(Opcode op, const char *data, size_t len,
 }
 
 inline ReadResult WebSocket::read(std::string &msg) {
+  reading_ = true;
+  auto stop_reading = detail::scope_exit([this]() { reading_ = false; });
   while (!closed_) {
     Opcode opcode;
     std::string payload;
@@ -21698,11 +21731,17 @@ inline void WebSocket::close(CloseStatus status, const std::string &reason) {
   // RFC 6455 Section 7.1.1: after sending a Close frame, wait for the peer's
   // Close response before closing the TCP connection. Use a short timeout to
   // avoid hanging if the peer doesn't respond.
-  strm_.set_read_timeout(CPPHTTPLIB_WEBSOCKET_CLOSE_TIMEOUT_SECOND, 0);
   Opcode op;
   std::string resp;
   bool fin;
-  while (impl::read_websocket_frame(strm_, op, resp, fin, is_server_, 125)) {
+  // quackapi: the time is for all frames together. A peer that goes on sending
+  // would otherwise keep the session, and a server that stops, waiting.
+  const auto close_by =
+      std::chrono::steady_clock::now() +
+      std::chrono::seconds{CPPHTTPLIB_WEBSOCKET_CLOSE_TIMEOUT_SECOND};
+  while (std::chrono::steady_clock::now() < close_by &&
+         impl::read_websocket_frame(strm_, op, resp, fin, is_server_, 125,
+                                    &close_by)) {
     if (op == Opcode::Close) { break; }
   }
 }
@@ -21726,9 +21765,14 @@ inline void WebSocket::start_heartbeat() {
       // If the peer has failed to respond to the previous pings, give up.
       // RFC 6455 does not define a pong-timeout mechanism; this is an
       // opt-in liveness check controlled by max_missed_pongs_.
+      // quackapi: pongs count only while someone reads them.
+      if (!reading_) { unacked_pings_ = 0; }
       if (max_missed_pongs_ > 0 && unacked_pings_ >= max_missed_pongs_) {
+        // quackapi: no close handshake as in close(), because the stream is
+        // being read by the thread of the session, which ends now.
         lock.unlock();
-        close(CloseStatus::GoingAway, "pong timeout");
+        send_frame(Opcode::Close, "\x03\xe9pong timeout", 14);
+        closed_ = true;
         return;
       }
       lock.unlock();

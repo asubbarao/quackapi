@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 
@@ -19,6 +20,7 @@
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/valid_checker.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -62,40 +64,109 @@
 
 namespace duckdb {
 
-// Process-level stop request from SIGTERM (and SIGINT when we own the handler).
 // DuckDB CLI also sets ClientContext::interrupted on SIGINT — both are honored.
-static std::atomic<bool> quackapi_signal_stop {false};
+//! How many stop signals (SIGTERM, and SIGINT when we own the handler) came while a query was waiting for a server.
+//! A count and not a flag, so that every waiting query sees each of them.
+static std::atomic<uint64_t> quackapi_stop_signals {0};
 //! The last stop signal was SIGTERM: the whole process is asked to end, not one query.
 static std::atomic<bool> quackapi_signal_terminate {false};
-#ifndef _WIN32
-static std::atomic<bool> quackapi_signal_handlers_installed {false};
-static void (*quackapi_prev_sigint)(int) = SIG_DFL;
-static void (*quackapi_prev_sigterm)(int) = SIG_DFL;
 
-static void QuackapiSignalHandler(int sig) {
-	quackapi_signal_terminate.store(sig == SIGTERM);
-	quackapi_signal_stop.store(true);
-	if (sig == SIGINT && quackapi_prev_sigint && quackapi_prev_sigint != SIG_DFL && quackapi_prev_sigint != SIG_IGN) {
-		quackapi_prev_sigint(sig);
-	} else if (sig == SIGTERM && quackapi_prev_sigterm && quackapi_prev_sigterm != SIG_DFL &&
-	           quackapi_prev_sigterm != SIG_IGN) {
-		quackapi_prev_sigterm(sig);
+//! Takes the stop signals while a query waits for a server, and gives them back after the last one: a program that
+//! embeds DuckDB must still end when it is told to.
+class QuackapiSignalScope {
+public:
+#ifdef _WIN32
+	QuackapiSignalScope() : seen(quackapi_stop_signals) {
 	}
-}
-
-static void QuackapiEnsureSignalHandlers() {
-	bool expected = false;
-	if (!quackapi_signal_handlers_installed.compare_exchange_strong(expected, true)) {
-		return;
+#else
+	QuackapiSignalScope() : seen(quackapi_stop_signals) {
+		std::lock_guard<std::mutex> guard(Mutex());
+		if (waiting++ == 0) {
+			Take(SIGINT, previous_int);
+			Take(SIGTERM, previous_term);
+		}
 	}
-	quackapi_prev_sigint = std::signal(SIGINT, QuackapiSignalHandler);
-	quackapi_prev_sigterm = std::signal(SIGTERM, QuackapiSignalHandler);
-}
+	~QuackapiSignalScope() {
+		std::lock_guard<std::mutex> guard(Mutex());
+		if (--waiting == 0) {
+			GiveBack(SIGINT, previous_int);
+			GiveBack(SIGTERM, previous_term);
+		}
+	}
+	QuackapiSignalScope(const QuackapiSignalScope &) = delete;
+	QuackapiSignalScope &operator=(const QuackapiSignalScope &) = delete;
 #endif
 
-static bool QuackapiStopRequested(ClientContext &context) {
-	return context.IsInterrupted() || quackapi_signal_stop.load();
-}
+	bool Signalled() const {
+		return quackapi_stop_signals != seen;
+	}
+
+private:
+	const uint64_t seen;
+
+#ifndef _WIN32
+	static std::mutex &Mutex() {
+		static auto &mutex = *new std::mutex;
+		return mutex;
+	}
+	static bool IsOurs(const struct sigaction &action) {
+		return (action.sa_flags & SA_SIGINFO) && action.sa_sigaction == Handle;
+	}
+	//! With sigaction and not signal, which loses the flags of the previous handler. Python for one relies on them.
+	static void Take(int sig, struct sigaction &previous) {
+		struct sigaction current;
+		sigaction(sig, nullptr, &current);
+		if (IsOurs(current)) {
+			// Someone else put it back after the last wait. `previous` is still what it was.
+			return;
+		}
+		previous = current;
+		struct sigaction ours = current;
+		ours.sa_sigaction = Handle;
+		ours.sa_flags = (current.sa_flags & (SA_ONSTACK | SA_RESTART)) | SA_SIGINFO;
+		sigaction(sig, &ours, nullptr);
+	}
+	static void GiveBack(int sig, const struct sigaction &previous) {
+		struct sigaction current;
+		sigaction(sig, nullptr, &current);
+		if (IsOurs(current)) {
+			sigaction(sig, &previous, nullptr);
+		}
+		// Otherwise someone else took the signal in the meantime and keeps it.
+	}
+	static void Handle(int sig, siginfo_t *info, void *place) {
+		quackapi_signal_terminate.store(sig == SIGTERM);
+		quackapi_stop_signals++;
+		// The previous handler may have been put in place during an earlier wait, and call this one.
+		if (chaining.exchange(true)) {
+			return;
+		}
+		const auto &previous = sig == SIGINT ? previous_int : previous_term;
+		if (previous.sa_flags & SA_SIGINFO) {
+			previous.sa_sigaction(sig, info, place);
+		} else if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN) {
+			previous.sa_handler(sig);
+		} else if (previous.sa_handler == SIG_DFL && waiting == 0) {
+			// Nothing waits for it here any more.
+			std::signal(sig, SIG_DFL);
+			raise(sig);
+		}
+		chaining = false;
+	}
+
+	static std::atomic<int> waiting;
+	static std::atomic<bool> chaining;
+	static struct sigaction previous_int;
+	static struct sigaction previous_term;
+#endif
+};
+
+#ifndef _WIN32
+std::atomic<int> QuackapiSignalScope::waiting {0};
+std::atomic<bool> QuackapiSignalScope::chaining {false};
+struct sigaction QuackapiSignalScope::previous_int {};
+struct sigaction QuackapiSignalScope::previous_term {};
+#endif
 
 //! True while this query is part of an HTTP request or a self-dispatch, so waiting for every server could wait for
 //! itself.
@@ -108,14 +179,21 @@ static bool InsideRequest(ClientContext &context) {
 //! Hold until the server on port is gone, or SIGINT/SIGTERM / query interrupt.
 //! On signal/interrupt, stop the port (or all servers) so listen threads exit.
 static void QuackapiBlockUntilStopped(ClientContext &context, int32_t port) {
-#ifndef _WIN32
-	QuackapiEnsureSignalHandlers();
-#endif
+	const QuackapiSignalScope signals;
 	auto &state = QuackapiState::Get(*context.db);
 	const bool inside_request = InsideRequest(context);
+	auto &valid = ValidChecker::Get(*context.db);
+	string broken;
 	while (state.HasServerOnPort(port)) {
-		if (QuackapiStopRequested(context)) {
-			const bool terminate = quackapi_signal_stop.exchange(false) && quackapi_signal_terminate.load();
+		if (valid.IsInvalidated()) {
+			// For example after a full disk. DuckDB refuses every query until the file is opened again, so all that a
+			// server still can do is make room for the next one.
+			broken = valid.InvalidatedMessage();
+			state.StopAllServers();
+			break;
+		}
+		if (context.IsInterrupted() || signals.Signalled()) {
+			const bool terminate = signals.Signalled() && quackapi_signal_terminate.load();
 			if (port <= 0 || (terminate && !inside_request)) {
 				state.StopAllServers();
 			} else {
@@ -128,6 +206,9 @@ static void QuackapiBlockUntilStopped(ClientContext &context, int32_t port) {
 	// The caller may end the process as soon as this query returns. A worker still inside a request would then run in a
 	// database and shell that are being torn down. A request that serves cannot wait for the server it is running on.
 	state.WaitForStoppedServers(inside_request ? port : 0);
+	if (!broken.empty()) {
+		throw IOException("quackapi stopped, because DuckDB has to open the database again: %s", broken);
+	}
 	if (context.IsInterrupted()) {
 		throw InterruptException();
 	}
@@ -787,9 +868,7 @@ static void WaitExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	if (bind_data.finished) {
 		return;
 	}
-#ifndef _WIN32
-	QuackapiEnsureSignalHandlers();
-#endif
+	const QuackapiSignalScope signals;
 	// Prefer the in-process host when this DB already started the server.
 	string host = bind_data.host;
 	string registered_host;
@@ -802,11 +881,10 @@ static void WaitExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	                          : std::chrono::steady_clock::now() + std::chrono::milliseconds(bind_data.timeout_ms);
 	bool ready = false;
 	while (true) {
-		if (QuackapiStopRequested(context)) {
-			quackapi_signal_stop.store(false);
-			if (context.IsInterrupted()) {
-				throw InterruptException();
-			}
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		if (signals.Signalled()) {
 			break;
 		}
 		if (QuackapiPortIsAccepting(host, bind_data.port)) {

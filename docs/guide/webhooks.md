@@ -89,11 +89,11 @@ the ones that failed:
 ```sql
 SELECT id, attempts, last_error, payload FROM quackapi_jobs WHERE queue = 'webhooks' AND status = 'dead';
 
-UPDATE quackapi_jobs SET status = 'pending', attempts = 0, visible_at = now()::TIMESTAMP
+UPDATE quackapi_jobs SET status = 'pending', attempts = 0, visible_at = make_timestamp(epoch_us(now()))
 WHERE queue = 'webhooks' AND status = 'dead';
 ```
 
-Finished and dead messages are deleted after 7 days.
+Finished and dead messages are deleted after 7 days, or after the `keep` of their [queue](queue.md).
 
 ### In the same transaction as your data
 
@@ -106,9 +106,11 @@ INSERT INTO orders VALUES (7, 'tea');
 INSERT INTO quackapi_jobs (id, queue, payload, max_attempts, visible_at, created_at, updated_at)
 SELECT nextval('quackapi_job_seq'), 'webhooks',
        '{"webhook": "order_events", "payload": {"type": "order.created", "id": 7}}', 10, t, t, t
-FROM (SELECT now()::TIMESTAMP AS t);
+FROM (SELECT make_timestamp(epoch_us(now())) AS t);
 COMMIT;
 ```
+
+The times in this table are UTC. `now()::TIMESTAMP` would be in the session's time zone, and the message late or early.
 
 ### Addresses that your customers choose
 

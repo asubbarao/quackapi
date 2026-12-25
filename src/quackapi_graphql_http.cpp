@@ -347,6 +347,9 @@ GraphqlHttpResponse GraphqlServe(DatabaseInstance &db, const QuackapiGraphqlRout
 	QuackapiSetNesting(con, request.nesting);
 	QuackapiEnterTenant(con, request.tenant_database);
 	QuackapiQueryDeadline deadline(con, request.query_timeout_ms);
+	if (request.querying) {
+		request.querying(deadline);
+	}
 	if (resource != GraphqlResource::ENDPOINT) {
 		return ServeSchema(con, endpoint, resource, request);
 	}

@@ -105,10 +105,12 @@ public:
 
 	//! The stored answer, or null with `claimed` set: the caller computes it and then calls Publish or Abandon.
 	//! While another request computes the same answer this waits for it, until `stop` says so; then null, not claimed.
+	//! The same when that answer turns out to be one that is not kept: waiting for the next would be in vain, too.
 	shared_ptr<const QuackapiCachedAnswer> FindOrClaim(const string &key, const std::function<bool()> &stop,
 	                                                   bool &claimed);
 	void Publish(const string &key, shared_ptr<const QuackapiCachedAnswer> answer, idx_t max_bytes);
-	void Abandon(const string &key);
+	//! `not_kept`: there was an answer, but not one to keep. Otherwise the next request computes it.
+	void Abandon(const string &key, bool not_kept);
 
 	//! Forgets the answers of one route, or all when `route` is empty. Returns how many there were.
 	idx_t Clear(const string &route);
@@ -134,8 +136,17 @@ private:
 	//! Keys, the longest unused first.
 	std::list<string> ages;
 	idx_t total_bytes = 0;
-	//! What is being computed, and how often the cache had been cleared when that began.
-	unordered_map<string, uint64_t> computing;
+	//! An answer that is being computed. The requests that wait for it hold it too.
+	struct Computation {
+		//! How often the cache had been cleared when it began.
+		uint64_t clears;
+		//! It gave an answer that is not kept. The next one would most likely not be, either.
+		bool not_kept = false;
+	};
+	//! Call with `mutex` held.
+	void Finish(const string &key, bool not_kept);
+
+	unordered_map<string, shared_ptr<Computation>> computing;
 	uint64_t clears = 0;
 };
 

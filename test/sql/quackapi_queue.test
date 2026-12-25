@@ -355,7 +355,7 @@ SELECT id FROM quackapi_dequeue('recovery');
 statement ok
 UPDATE quackapi_jobs
 SET status = 'running', attempts = 1, delivery_generation = 1,
-    visible_at = now()::TIMESTAMP - to_seconds(1)
+    visible_at = make_timestamp(epoch_us(now())) - to_seconds(1)
 WHERE id = 7;
 
 query III

@@ -50,13 +50,15 @@ to compare, so **anyone who has the id can read the job**. The id has 128 random
 |---|---|
 | The handler finishes | Its answer is stored and the job marked done in one transaction |
 | The process crashes or is killed | A database file keeps the job. It runs again when a server is up, once the lease of 30 seconds has run out |
-| The server is stopped | Running handlers are interrupted and their jobs go back to the queue. If the process ends before that is written, the lease runs out instead. `quackapi_stop(wait := true)` waits for it |
+| The server is stopped | Running handlers are interrupted and their jobs go back to the queue, which does not count as an attempt. If the process ends before that is written, the lease runs out instead. `quackapi_stop(wait := true)` waits for it |
 | The handler writes, and the process dies before the job is marked done | **It runs again, and writes again.** The handler's writes are not in the transaction that marks the job done |
 | The handler fails with a 5xx or a write conflict (409) | It runs again after 2, then 4 seconds. After 3 attempts the job is `failed` |
 | The handler fails with another 4xx, or calls `quackapi_error` with one | The job is `failed` at once |
 | The handler sets `response_status` itself | That is its answer, whatever the status, and the job is `done` |
 | It takes longer than `timeout` | It is stopped, and the job is `failed` with 504 |
 | A worker loses its lease | It is interrupted, and its answer is thrown away |
+| The database of its tenant is not attached | It waits until the database is there |
+| The disk is full, or something else keeps the answer from being stored | The worker keeps the job and tries to store the answer for 30 seconds. Then it marks the job `failed`. If not even that can be written, the job runs again later |
 
 So a handler that writes should be safe to repeat: `INSERT OR IGNORE` with a key from the request, or an `UPDATE` that
 sets a value rather than adds to one. If a job must never run twice, use a queue with `max_attempts=1`. It then runs

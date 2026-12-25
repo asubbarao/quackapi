@@ -207,7 +207,7 @@ def test_outgoing(app, base):
 
     # In a transaction of the caller's own: the message goes out when, and only when, it commits.
     row = """INSERT INTO quackapi_jobs (id, queue, payload, max_attempts, visible_at, created_at, updated_at)
-             SELECT 900000{n}, 'fast', '{{"webhook":"ok","payload":{n}}}', 5, t, t, t FROM (SELECT now()::TIMESTAMP AS t);"""
+             SELECT 900000{n}, 'fast', '{{"webhook":"ok","payload":{n}}}', 5, t, t, t FROM (SELECT make_timestamp(epoch_us(now())) AS t);"""
     app.sql("BEGIN;" + row.format(n=1) + "ROLLBACK;")
     app.sql("BEGIN;" + row.format(n=2))
     count = len(Receiver.messages["/ok"])
@@ -315,7 +315,7 @@ CREATE WEBHOOK crash URL '{base}/crash' SECRET '{SECRET}' WITH (queue = fast, {L
     app.sql("DROP WEBHOOK crash;")
     app.sql(
         """INSERT INTO quackapi_jobs (id, queue, payload, max_attempts, visible_at, created_at, updated_at)
-               SELECT 77, 'fast', '{"webhook":"crash","payload":77}', 5, t, t, t FROM (SELECT now()::TIMESTAMP AS t);"""
+               SELECT 77, 'fast', '{"webhook":"crash","payload":77}', 5, t, t, t FROM (SELECT make_timestamp(epoch_us(now())) AS t);"""
     )
     time.sleep(1.3)
     assert app.sql("SELECT status, attempts FROM quackapi_jobs WHERE id = 77;") == [

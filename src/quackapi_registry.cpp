@@ -436,10 +436,18 @@ void QuackapiState::AddAuth(const QuackapiAuth &auth, bool or_replace) {
 				api_keys.RenameScheme(old_name, auth.name);
 			}
 			*it = auth;
+			auth_versions[auth.name] = ++last_auth_version;
 			return;
 		}
 	}
 	auths.push_back(auth);
+	auth_versions[auth.name] = ++last_auth_version;
+}
+
+idx_t QuackapiState::AuthVersion(const string &name) {
+	std::lock_guard<std::mutex> lock(auths_mutex);
+	auto version = auth_versions.find(name);
+	return version == auth_versions.end() ? 0 : version->second;
 }
 
 bool QuackapiState::DropAuth(const string &name) {
@@ -450,6 +458,7 @@ bool QuackapiState::DropAuth(const string &name) {
 		if (StringUtil::CIEquals(it->name, name)) {
 			dropped_name = it->name;
 			auths.erase(it);
+			auth_versions.erase(name);
 			found = true;
 			break;
 		}
@@ -689,12 +698,21 @@ vector<QuackapiTelemetryStatus> QuackapiState::SnapshotTelemetryStatus(int port)
 }
 
 bool QuackapiState::FlushTelemetry(int port) {
-	std::lock_guard<std::mutex> lock(servers_mutex);
-	auto server = SelectServer(servers, port, "quackapi_telemetry_flush");
-	if (!server) {
-		return false;
+	std::vector<std::function<void()>> flushes;
+	{
+		std::lock_guard<std::mutex> lock(servers_mutex);
+		auto server = SelectServer(servers, port, "quackapi_telemetry_flush");
+		if (!server) {
+			return false;
+		}
+		flushes = server->PendingTelemetryFlushes();
 	}
-	server->FlushTelemetryPending();
+	// Without the lock: a slow collector must not hold up a stop, or anything else that asks for the servers.
+	for (auto &flush : flushes) {
+		if (flush) {
+			flush();
+		}
+	}
 	return true;
 }
 
