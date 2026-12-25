@@ -3,6 +3,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
@@ -57,6 +58,12 @@ string QuackapiParseReturns(string &rest, vector<QuackapiReturnColumn> &returns)
 		column.type_name = QuackapiTakeParamType(list);
 		if (column.type_name.empty()) {
 			return "RETURNS: column " + column.name + " needs a type";
+		}
+		if (QuackapiConsumeKeyword(list, "NOT")) {
+			if (!QuackapiConsumeKeyword(list, "NULL")) {
+				return "RETURNS: expected NOT NULL after the type of column " + column.name;
+			}
+			column.not_null = true;
 		}
 		for (auto &other : returns) {
 			if (StringUtil::CIEquals(other.name, column.name)) {
@@ -162,6 +169,25 @@ bool QuackapiAnswersReturns(const vector<QuackapiReturnColumn> &returns, const v
 		next++;
 	}
 	return next == returns.size();
+}
+
+void QuackapiCheckNotNull(const vector<QuackapiReturnColumn> &returns, const vector<idx_t> &columns, DataChunk &chunk) {
+	for (idx_t i = 0; i < returns.size(); i++) {
+		if (!returns[i].not_null) {
+			continue;
+		}
+		UnifiedVectorFormat format;
+		chunk.data[columns[i]].ToUnifiedFormat(format);
+		if (format.validity.CannotHaveNull()) {
+			continue;
+		}
+		for (idx_t row = 0; row < chunk.size(); row++) {
+			if (!format.validity.RowIsValid(format.sel->get_index(row))) {
+				throw InvalidInputException("The answer has a NULL in column %s, which RETURNS declares NOT NULL",
+				                            returns[i].name);
+			}
+		}
+	}
 }
 
 } // namespace duckdb

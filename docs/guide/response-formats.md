@@ -16,6 +16,9 @@
 | `location` | `Location` header (use with `STATUS 3xx` for redirects) |
 | `set_cookie` / `set-cookie` | `Set-Cookie` header (stripped from JSON body) |
 
+When a client lists several formats in `Accept`, the one with the highest `q` wins, then the first. Answers whose format
+`Accept` can change say `Vary: Accept`, so a cache keeps them apart.
+
 ## Promise the columns of an answer
 
 `RETURNS` names the columns and types that a route answers. `CREATE ROUTE` fails when the handler does something else:
@@ -30,6 +33,9 @@ SELECT * FROM people WHERE id = $id;
 If someone adds a `password` column to `people` later, this route answers 500 instead of sending it. Without `RETURNS`,
 `SELECT *` would. The API description uses the declaration, and columns that shape the answer, such as `set_cookie`,
 are not part of it.
+
+Any column can be NULL, so the API description says `"type": ["integer", "null"]`. Write `RETURNS (id INTEGER NOT NULL, …)`
+for a column that never is: clients made from the description then need no check for it, and a NULL there is a 500.
 
 ## Large answers, sent as they are made
 

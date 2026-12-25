@@ -50,11 +50,6 @@ Value QuackapiCastJson(ClientContext &context, const Value &json, const LogicalT
 vector<QuackapiValidationIssue> QuackapiNestedIssues(const string &json, const LogicalType &type,
                                                      const string &loc_json, bool fields_required);
 
-//! Convert DuckDB's json_transform structure syntax into the compatible
-//! OpenAPI schema fragment. The declaration remains the runtime source of
-//! truth; this only projects its native STRUCT/LIST/scalar shape for clients.
-string QuackapiDuckdbTransformToOpenApi(const string &body_type);
-
 //! True when a DuckDB json_transform declaration contains a VARIANT leaf.
 bool QuackapiDuckdbTransformHasVariant(const string &body_type);
 

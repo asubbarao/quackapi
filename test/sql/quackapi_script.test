@@ -111,7 +111,7 @@ SELECT json_extract_string(doc, '$.paths."/orders".post.requestBody.content."app
        json_extract_string(doc, '$.paths."/orders".post.responses."201".content."application/json".schema.properties.lines.type')
 FROM (SELECT decode(body)::JSON AS doc FROM quackapi_request('GET', '/openapi.json'));
 ----
-string	integer
+string	["integer","null"]
 
 # BODY TYPE and a value used in several statements.
 statement ok

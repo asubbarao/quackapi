@@ -6,6 +6,7 @@ namespace duckdb {
 
 class ClientContext;
 class Connection;
+class DataChunk;
 class PreparedStatement;
 
 //! The columns of an answer, control columns included.
@@ -14,7 +15,7 @@ struct QuackapiAnswerColumns {
 	vector<LogicalType> types;
 };
 
-//! `[TABLE] (<column> <type>, ...)` after RETURNS. Returns an error, or an empty string.
+//! `[TABLE] (<column> <type> [NOT NULL], ...)` after RETURNS. Returns an error, or an empty string.
 string QuackapiParseReturns(string &rest, vector<QuackapiReturnColumn> &returns);
 //! Looks up each column's type.
 void QuackapiResolveReturns(ClientContext &context, vector<QuackapiReturnColumn> &returns);
@@ -24,5 +25,8 @@ QuackapiAnswerColumns QuackapiDescribeAnswer(Connection &con, const QuackapiRout
 void QuackapiCheckReturns(const QuackapiRoute &route, const QuackapiAnswerColumns &columns);
 //! False when a request's answer has other columns than declared, as after a change to a table under SELECT *.
 bool QuackapiAnswersReturns(const vector<QuackapiReturnColumn> &returns, const vector<string> &names);
+//! Throws when one of these rows has no value in a column that RETURNS declares NOT NULL. `columns` are the places of
+//! the declared columns in the chunk.
+void QuackapiCheckNotNull(const vector<QuackapiReturnColumn> &returns, const vector<idx_t> &columns, DataChunk &chunk);
 
 } // namespace duckdb

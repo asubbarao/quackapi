@@ -98,8 +98,32 @@ bool ListContains(const vector<string> &list, const string &name) {
 	return false;
 }
 
-//! DuckDB LogicalType → OpenAPI 3.1 schema fragment (JSON object body).
-string DuckTypeToOas(const LogicalType &type) {
+//! The same schema, for a value that can also be null: {"type":["integer","null"]}. OpenAPI 3.1 has JSON Schema's null
+//! type in place of the `nullable` keyword of 3.0.
+string OrNull(const string &schema) {
+	const string single_type = "{\"type\":\"";
+	if (schema == "{}") {
+		return schema; // Any value, null included.
+	}
+	const string choice = "{\"type\":\"string\",\"enum\":[";
+	if (StringUtil::StartsWith(schema, choice)) {
+		return "{\"type\":[\"string\",\"null\"],\"enum\":[null," + schema.substr(choice.size());
+	}
+	const auto end = schema.find('"', single_type.size());
+	if (!StringUtil::StartsWith(schema, single_type)) {
+		return "{\"anyOf\":[" + schema + ",{\"type\":\"null\"}]}";
+	}
+	const auto type = schema.substr(single_type.size(), end - single_type.size());
+	return "{\"type\":[\"" + type + "\",\"null\"]" + schema.substr(end + 1);
+}
+
+//! DuckDB LogicalType → OpenAPI 3.1 schema fragment (JSON object body). What is inside a list, a struct or a map can be
+//! null, in an answer and in a request: DuckDB has no type that says otherwise.
+string DuckTypeToOas(const LogicalType &type, bool null_inside = true) {
+	auto inside = [null_inside](const LogicalType &child) {
+		auto schema = DuckTypeToOas(child);
+		return null_inside ? OrNull(schema) : schema;
+	};
 	if (type.IsJSONType()) {
 		// A JSON column is embedded as it is, so it can be any JSON value.
 		return "{}";
@@ -115,9 +139,9 @@ string DuckTypeToOas(const LogicalType &type) {
 		return "{\"type\":\"integer\"}";
 	case LogicalTypeId::UINTEGER:
 	case LogicalTypeId::BIGINT:
+		return "{\"type\":\"integer\",\"format\":\"int64\"}";
 	case LogicalTypeId::UBIGINT:
 	case LogicalTypeId::HUGEINT:
-		return "{\"type\":\"integer\",\"format\":\"int64\"}";
 	case LogicalTypeId::UHUGEINT:
 	case LogicalTypeId::BIGNUM:
 		return "{\"type\":\"integer\"}";
@@ -147,9 +171,19 @@ string DuckTypeToOas(const LogicalType &type) {
 		return "{\"type\":\"string\",\"enum\":[" + values + "]}";
 	}
 	case LogicalTypeId::LIST:
-		return "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ListType::GetChildType(type)) + "}";
-	case LogicalTypeId::ARRAY:
-		return "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ArrayType::GetChildType(type)) + "}";
+		return "{\"type\":\"array\",\"items\":" + inside(ListType::GetChildType(type)) + "}";
+	case LogicalTypeId::ARRAY: {
+		const auto size = std::to_string(ArrayType::GetSize(type));
+		return "{\"type\":\"array\",\"items\":" + inside(ArrayType::GetChildType(type)) + ",\"minItems\":" + size +
+		       ",\"maxItems\":" + size + "}";
+	}
+	case LogicalTypeId::TUPLE: {
+		string items;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			items += (items.empty() ? "" : ",") + inside(child.second);
+		}
+		return "{\"type\":\"array\",\"prefixItems\":[" + items + "]}";
+	}
 	case LogicalTypeId::STRUCT: {
 		auto &children = StructType::GetChildTypes(type);
 		string properties = "{";
@@ -157,12 +191,12 @@ string DuckTypeToOas(const LogicalType &type) {
 			if (i > 0) {
 				properties += ",";
 			}
-			properties += JsonString(children[i].first.GetIdentifierName()) + ":" + DuckTypeToOas(children[i].second);
+			properties += JsonString(children[i].first.GetIdentifierName()) + ":" + inside(children[i].second);
 		}
 		return "{\"type\":\"object\",\"properties\":" + properties + "}}";
 	}
 	case LogicalTypeId::MAP:
-		return "{\"type\":\"object\"}";
+		return "{\"type\":\"object\",\"additionalProperties\":" + inside(MapType::ValueType(type)) + "}";
 	case LogicalTypeId::UNION:
 	case LogicalTypeId::VARIANT:
 		// A UNION is sent as its current member's value. VARIANT accepts any JSON value: object, array, scalar, or
@@ -198,18 +232,8 @@ string TableFieldsToOas(const vector<QuackapiTableField> &fields, bool is_body) 
 	string properties, required;
 	for (auto &field : fields) {
 		auto schema = DuckTypeToOas(field.type);
-		if (is_body && field.type.IsJSONType()) {
-			schema = "{}";
-		} else if (is_body && field.type.id() == LogicalTypeId::ARRAY) {
-			schema = "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ArrayType::GetChildType(field.type)) + "}";
-		} else if (!is_body && (field.type.id() == LogicalTypeId::MAP || field.type.id() == LogicalTypeId::UNION ||
-		                        field.type.IsJSONType())) {
-			// The row writer answers with their text.
-			schema = "{\"type\":\"string\"}";
-		}
-		if (field.nullable && schema != "{}") {
-			// OpenAPI 3.1 uses JSON Schema null, not the 3.0 nullable keyword.
-			schema = "{\"anyOf\":[" + schema + ",{\"type\":\"null\"}]}";
+		if (field.nullable) {
+			schema = OrNull(schema);
 		}
 		if (!field.description.empty()) {
 			schema.pop_back();
@@ -225,10 +249,73 @@ string TableFieldsToOas(const vector<QuackapiTableField> &fields, bool is_body) 
 	       (is_body ? ",\"additionalProperties\":false}" : "}");
 }
 
-string ErrorResponseOas(const char *status, const char *description) {
-	return string(",\"") + status + "\":{\"description\":" + JsonString(description) +
-	       ",\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":"
-	       "\"string\"}}}}}}";
+constexpr const char *DETAIL_SCHEMA = R"({"type":"object","properties":{"detail":{"type":"string"}}})";
+constexpr const char *VALIDATION_SCHEMA =
+    R"({"type":"object","properties":{"detail":{"type":"array","items":{"type":"object"}}}})";
+constexpr const char *PROBLEM_REFERENCE = R"({"$ref":"#/components/schemas/Problem"})";
+
+//! What an operation can answer, one entry per status.
+class OasResponses {
+public:
+	//! Without a media type the answer has no body. Two answers can share a status: their descriptions are joined, and
+	//! either body is allowed.
+	void Add(const string &status, const string &description, const string &media_type = string(),
+	         const string &schema = string()) {
+		auto entry = std::find_if(entries.begin(), entries.end(), [&](const Entry &e) { return e.status == status; });
+		if (entry == entries.end()) {
+			entries.push_back({status, description, {}});
+			entry = entries.end() - 1;
+		} else {
+			entry->description += ", or: " + description;
+		}
+		if (media_type.empty()) {
+			return;
+		}
+		for (auto &body : entry->bodies) {
+			if (body.first == media_type) {
+				if (body.second != schema) {
+					body.second = "{\"anyOf\":[" + body.second + "," + schema + "]}";
+				}
+				return;
+			}
+		}
+		entry->bodies.emplace_back(media_type, schema);
+	}
+
+	string Json() const {
+		string result;
+		for (auto &entry : entries) {
+			string content;
+			for (auto &body : entry.bodies) {
+				content += (content.empty() ? "" : ",") + JsonString(body.first) + ":{\"schema\":" + body.second + "}";
+			}
+			result += (result.empty() ? "" : ",") + JsonString(entry.status) +
+			          ":{\"description\":" + JsonString(entry.description) +
+			          (content.empty() ? "" : ",\"content\":{" + content + "}") + "}";
+		}
+		return "{" + result + "}";
+	}
+
+private:
+	struct Entry {
+		string status;
+		string description;
+		vector<std::pair<string, string>> bodies;
+	};
+	vector<Entry> entries;
+};
+
+//! What BODY TYPE describes. Any value, when a type that it names was dropped.
+string BodyTypeToOas(Connection &con, const string &body_type) {
+	try {
+		const auto sql_type = QuackapiBodySqlType(con, body_type);
+		LogicalType type;
+		con.context->RunFunctionInTransaction([&]() { type = TransformStringToLogicalType(sql_type, *con.context); });
+		// A field of the body itself has to have a value.
+		return DuckTypeToOas(type, false);
+	} catch (std::exception &) {
+		return "{}";
+	}
 }
 
 bool IsVariantParam(const QuackapiParamSpec &spec) {
@@ -306,15 +393,6 @@ string ParamNotes(const QuackapiParamSpec *spec, string description) {
 
 } // namespace
 
-static constexpr const char *VALIDATION_RESPONSE =
-    "\"422\":{\"description\":\"Validation error (FastAPI-shaped "
-    "detail)\",\"content\":{\"application/json\":{\"schema\":"
-    "{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}}}}";
-static constexpr const char *PROBLEM_RESPONSES =
-    "\"422\":{\"description\":\"Validation error\",\"content\":{\"application/problem+json\":{\"schema\":"
-    "{\"$ref\":\"#/components/schemas/Problem\"}}}},"
-    "\"default\":{\"description\":\"Any other error\",\"content\":{\"application/problem+json\":{\"schema\":"
-    "{\"$ref\":\"#/components/schemas/Problem\"}}}}";
 static constexpr const char *PROBLEM_SCHEMA =
     "{\"type\":\"object\",\"description\":\"Problem details (RFC 9457)\",\"required\":[\"type\",\"title\",\"status\"],"
     "\"properties\":{\"type\":{\"type\":\"string\",\"format\":\"uri-reference\"},\"title\":{\"type\":\"string\"},"
@@ -330,7 +408,8 @@ static const char *const JOB_ACCEPTED_SCHEMA =
 static void AppendJobPaths(string &paths, const string &security) {
 	static const char *const PARAMETER =
 	    R"("parameters":[{"name":"job_id","in":"path","required":true,"schema":{"type":"string"}}])";
-	const auto not_found = ErrorResponseOas("404", "No such job, or another caller's");
+	const auto not_found = string(R"(,"404":{"description":"No such job, or another caller's",)") +
+	                       R"("content":{"application/json":{"schema":)" + DETAIL_SCHEMA + "}}}";
 	paths += paths.size() > 1 ? "," : "";
 	paths +=
 	    string(R"("/jobs/{job_id}":{"get":{"operationId":"job_status","summary":"How a background job is doing",)") +
@@ -418,9 +497,13 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		    script ? nullptr : con.Prepare(exec_route ? "SELECT $" + exec_param + "::VARCHAR" : route.handler_sql);
 		if (prepared && !prepared->HasError()) {
 			if (!exec_route) {
-				auto columns = QuackapiDescribeAnswer(con, route, *prepared);
-				col_names = std::move(columns.names);
-				col_types = std::move(columns.types);
+				try {
+					auto columns = QuackapiDescribeAnswer(con, route, *prepared);
+					col_names = std::move(columns.names);
+					col_types = std::move(columns.types);
+				} catch (std::exception &) {
+					// A type that BODY TYPE names was dropped. The route stays in the document without its columns.
+				}
 			}
 			expected_types = prepared->GetExpectedParameterTypes();
 			for (auto &entry : prepared->GetNamedParameterMap()) {
@@ -536,7 +619,9 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 				auto schema =
 				    "{\"type\":\"array\",\"items\":" + ParamSchema(ListType::GetChildType(ptype), &element, text_wire);
 				auto value = Value(spec->default_raw).DefaultTryCastAs(ptype);
-				if (spec->has_default && !spec->default_is_null && value) {
+				if (spec->default_is_null) {
+					AppendOasProperty(schema, "default", "null");
+				} else if (spec->has_default && value) {
 					AppendOasProperty(schema, "default", QuackapiValueToJson(*value));
 				}
 				if (spec->has_min_items) {
@@ -545,7 +630,8 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 				if (spec->has_max_items) {
 					AppendOasProperty(schema, "maxItems", std::to_string(spec->max_items));
 				}
-				return schema + "}";
+				schema += "}";
+				return spec->default_is_null ? OrNull(schema) : schema;
 			}
 			const bool impossible_text_numeric_variant =
 			    text_wire && ptype.id() == LogicalTypeId::VARIANT && spec && HasNumericParamBounds(*spec);
@@ -585,13 +671,15 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 					AppendOasProperty(schema, "pattern", JsonString(spec->pattern));
 			}
 			if (spec->has_default) {
-				if (spec->default_is_null && !text_wire && ptype.id() == LogicalTypeId::VARIANT) {
-					// OpenAPI 3.1 uses JSON Schema null, not the 3.0 nullable keyword.
-					schema = "{\"anyOf\":[" + schema + "},{\"type\":\"null\"}]";
-				} else if (spec->default_is_null)
-					AppendOasProperty(schema, "nullable", "true");
+				if (spec->default_is_null) {
+					schema = OrNull(schema + "}");
+					schema.pop_back();
+				}
 				if (ptype.id() == LogicalTypeId::VARIANT) {
 					auto value = VariantDefaultJson(*spec);
+					if (text_wire && !spec->default_is_null && !value.empty() && value[0] != '"') {
+						value = JsonString(value); // Outside a body every value is text.
+					}
 					if (!value.empty())
 						AppendOasProperty(schema, "default", value);
 				} else if (spec->default_is_null)
@@ -792,23 +880,20 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		}
 		if (!route.body_schema.empty() || !route.body_type.empty() || !variant_body_overlay.empty()) {
 			string body_schema;
+			const auto type_schema = route.body_type.empty() ? string() : BodyTypeToOas(con, route.body_type);
 			const bool has_declared_body_schema = !route.body_schema.empty() || !route.body_type.empty();
 			if (!has_declared_body_schema) {
 				body_schema = variant_body_overlay;
 			} else if (!route.body_schema.empty() && !route.body_type.empty()) {
-				body_schema = "{\"allOf\":[" + route.body_schema + "," +
-				              QuackapiDuckdbTransformToOpenApi(route.body_type) +
+				body_schema = "{\"allOf\":[" + route.body_schema + "," + type_schema +
 				              "],\"x-duckdb-json-transform\":" + JsonString(route.body_type) + "}";
 			} else if (!route.body_schema.empty()) {
 				body_schema = route.body_schema;
 			} else {
-				body_schema = QuackapiDuckdbTransformToOpenApi(route.body_type);
-				if (body_schema.size() > 1 && body_schema.back() == '}') {
-					body_schema.pop_back();
-					body_schema += ",\"x-duckdb-json-transform\":" + JsonString(route.body_type) + "}";
-				} else {
-					body_schema = "{\"x-duckdb-json-transform\":" + JsonString(route.body_type) + "}";
-				}
+				body_schema = type_schema;
+				body_schema.pop_back();
+				AppendOasProperty(body_schema, "x-duckdb-json-transform", JsonString(route.body_type));
+				body_schema += "}";
 			}
 			if (has_declared_body_schema && !variant_body_overlay.empty()) {
 				body_schema = body_schema.empty() ? variant_body_overlay
@@ -891,11 +976,11 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			content_type = "application/octet-stream";
 			response_desc = "Raw binary body; the handler may provide a different content_type";
 			response_schema = "{\"type\":\"string\",\"format\":\"binary\"}";
-		} else if (mode == ResponseMode::HTML) {
+		} else if (mode == ResponseMode::HTML && response_format != "parquet") {
 			content_type = "text/html";
 			response_desc = "HTML response";
 			response_schema = "{\"type\":\"string\",\"description\":\"Raw HTML body (single-column handler AS html)\"}";
-		} else if (mode == ResponseMode::TEXT) {
+		} else if (mode == ResponseMode::TEXT && response_format != "parquet") {
 			content_type = "text/plain";
 			response_desc = "Plain text response";
 			response_schema = "{\"type\":\"string\",\"description\":\"Raw text body (single-column handler AS text)\"}";
@@ -908,10 +993,8 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			content_type = response_format == "csv" ? "text/csv" : "application/x-ndjson";
 			response_desc = "Tabular text response";
 			response_schema = "{\"type\":\"string\"}";
-		} else if (data_col_names.empty()) {
-			content_type = "application/json";
+		} else if (data_col_names.empty() && !col_names.empty()) {
 			response_desc = "Empty body (redirect / Set-Cookie control columns only)";
-			response_schema = "{\"type\":\"string\",\"maxLength\":0}";
 		} else {
 			content_type = "application/json";
 			const bool object_envelope =
@@ -929,7 +1012,9 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 				}
 				first_p = false;
 				LogicalType t = i < col_types.size() ? col_types[i] : LogicalType::VARCHAR;
-				props += JsonString(col_names[i]) + ":" + DuckTypeToOas(t);
+				// DuckDB does not say which columns can be NULL, so any can, unless the author promised that it is not.
+				const bool not_null = !route.returns.empty() && route.returns[i].not_null;
+				props += JsonString(col_names[i]) + ":" + (not_null ? DuckTypeToOas(t) : OrNull(DuckTypeToOas(t)));
 			}
 			props += "}";
 			// Every row has every column; one without a value is null.
@@ -937,56 +1022,58 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			for (auto &name : data_col_names) {
 				required += (required.empty() ? "" : ",") + JsonString(name);
 			}
-			auto row_schema = "{\"type\":\"object\",\"properties\":" + props + ",\"required\":[" + required + "]}";
-			response_schema = object_envelope ? row_schema : "{\"type\":\"array\",\"items\":" + row_schema + "}";
+			// The columns can be unknown: a handler that is the request's SQL, or that cannot be planned right now.
+			auto row_schema = data_col_names.empty() ? string("{\"type\":\"object\"}")
+			                                         : "{\"type\":\"object\",\"properties\":" + props +
+			                                               ",\"required\":[" + required + "]}";
+			// Without EMPTY STATUS, an answer without a row is null.
+			response_schema = object_envelope ? (route.empty_status == 0 ? OrNull(row_schema) : row_schema)
+			                                  : "{\"type\":\"array\",\"items\":" + row_schema + "}";
 		}
 
-		string status_key = std::to_string(route.status);
-		string responses = "{" + JsonString(status_key) +
-		                   ":{"
-		                   "\"description\":" +
-		                   JsonString(response_desc) +
-		                   ","
-		                   "\"content\":{" +
-		                   JsonString(content_type) + ":{\"schema\":" + response_schema +
-		                   "}}"
-		                   "}," +
-		                   (info.problem_errors ? PROBLEM_RESPONSES : VALIDATION_RESPONSE);
-		if (route.empty_status != 0) {
-			string empty_key = std::to_string(route.empty_status);
-			string empty_desc = "Empty result set (EMPTY STATUS)";
-			// A BODY of its own may have any shape.
-			const bool problem = info.problem_errors && route.empty_status >= 400 && route.empty_body.empty();
-			string empty_schema = problem ? "{\"$ref\":\"#/components/schemas/Problem\"}"
-			                              : "{\"type\":\"object\",\"properties\":{\"detail\":{\"type\":\"string\"}}}";
-			responses += "," + JsonString(empty_key) +
-			             ":{"
-			             "\"description\":" +
-			             JsonString(empty_desc) +
-			             ","
-			             "\"content\":{" +
-			             JsonString(problem ? "application/problem+json" : "application/json") +
-			             ":{\"schema\":" + empty_schema + "}}}";
+		OasResponses responses;
+		if (!route.async_queue.empty()) {
+			responses.Add("202", "Accepted as a background job. The answer will be at /jobs/{job_id}/result",
+			              "application/json", JOB_ACCEPTED_SCHEMA);
+		} else if (route.table_api && route.status == 204) {
+			responses.Add("204", "Deleted");
+		} else if (route.status == 204 || route.status == 304) {
+			responses.Add(std::to_string(route.status), "Successful response, without a body");
+		} else {
+			responses.Add(std::to_string(route.status), response_desc, content_type, response_schema);
 		}
-		if (route.table_api && route.status == 204) {
-			// No body, and nothing to validate but the path.
-			responses = "{\"204\":{\"description\":\"Deleted\"}," + responses.substr(responses.rfind("\"422\":"));
+		if (info.problem_errors) {
+			responses.Add("422", "Validation error", "application/problem+json", PROBLEM_REFERENCE);
+			responses.Add("default", "Any other error", "application/problem+json", PROBLEM_REFERENCE);
+		} else {
+			responses.Add("422", "Validation error (FastAPI-shaped detail)", "application/json", VALIDATION_SCHEMA);
+		}
+		if (route.empty_status != 0) {
+			const auto empty_key = std::to_string(route.empty_status);
+			const string empty_desc = "Empty result set (EMPTY STATUS)";
+			if (route.empty_status == 204 || route.empty_status == 304) {
+				responses.Add(empty_key, empty_desc);
+			} else if (!route.empty_body.empty()) {
+				// A BODY of its own may have any shape.
+				responses.Add(empty_key, empty_desc, "application/json", "{}");
+			} else if (info.problem_errors && route.empty_status >= 400) {
+				responses.Add(empty_key, empty_desc, "application/problem+json", PROBLEM_REFERENCE);
+			} else {
+				responses.Add(empty_key, empty_desc, "application/json", DETAIL_SCHEMA);
+			}
 		}
 		if (route.table_api && QuackapiTableRouteWrites(*route.table_api)) {
-			responses += ErrorResponseOas("403", "A row access or masking policy denies the write");
-			responses +=
-			    ErrorResponseOas("409", "Another row has the same unique value, another table refers to the row, "
-			                            "or other requests kept writing it");
-		}
-		if (!route.async_queue.empty()) {
-			responses = string("{\"202\":{\"description\":\"Accepted as a background job. The answer will be at "
-			                   "/jobs/{job_id}/result\",\"content\":{\"application/json\":{\"schema\":") +
-			            JOB_ACCEPTED_SCHEMA + "}}}," + responses.substr(responses.find("\"422\":"));
+			responses.Add("403", "A row access or masking policy denies the write", "application/json", DETAIL_SCHEMA);
+			responses.Add("409",
+			              "Another row has the same unique value, another table refers to the row, or other requests "
+			              "kept writing it",
+			              "application/json", DETAIL_SCHEMA);
 		}
 		if (!route.idempotency_header.empty()) {
-			responses += ErrorResponseOas("409", ("The first request with this " + route.idempotency_header +
-			                                      " is still running, or its outcome is not known")
-			                                         .c_str());
+			responses.Add("409",
+			              "The first request with this " + route.idempotency_header +
+			                  " is still running, or its outcome is not known",
+			              "application/json", DETAIL_SCHEMA);
 			const string parameter =
 			    "{\"name\":" + JsonString(route.idempotency_header) +
 			    ",\"in\":\"header\",\"required\":" + (route.idempotency_required ? "true" : "false") +
@@ -994,7 +1081,6 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			    "\"schema\":{\"type\":\"string\",\"maxLength\":255}}";
 			params_json.insert(params_json.size() - 1, (params_json == "[]" ? "" : ",") + parameter);
 		}
-		responses += "}";
 
 		string security = "[]";
 		if (!route.require_auth.empty()) {
@@ -1055,7 +1141,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		}
 		op += request_body_json;
 		op += "\"parameters\":" + params_json + ",";
-		op += "\"responses\":" + responses + ",";
+		op += "\"responses\":" + responses.Json() + ",";
 		op += "\"security\":" + security;
 		op += "}";
 

@@ -838,21 +838,40 @@ private:
 	// Routes
 	//===--------------------------------------------------------------------===//
 
-	//! The type a JSON Schema describes, as an argument or as a column. JSON for what has no better one.
-	string TypeOfJsonSchema(yyjson_val *json) {
-		auto variants = yyjson_obj_get(json, "anyOf");
+	//! What a schema that also allows null is about. Every value here can be null.
+	static yyjson_val *WithoutNull(yyjson_val *json) {
 		size_t index, count;
 		yyjson_val *variant;
-		yyjson_arr_foreach(variants, index, count, variant) {
+		yyjson_arr_foreach(yyjson_obj_get(json, "anyOf"), index, count, variant) {
 			if (!yyjson_equals_str(yyjson_obj_get(variant, "type"), "null")) {
-				return TypeOfJsonSchema(variant);
+				return variant;
 			}
 		}
-		auto text = [&](const char *name) {
-			auto value = yyjson_obj_get(json, name);
-			return yyjson_is_str(value) ? string(yyjson_get_str(value)) : string();
-		};
-		const auto type = text("type"), format = text("format");
+		return json;
+	}
+
+	//! The `type` of a JSON Schema, also of one like {"type":["integer","null"]}.
+	static string TypeKeyword(yyjson_val *json) {
+		auto type = yyjson_obj_get(json, "type");
+		if (yyjson_is_str(type)) {
+			return yyjson_get_str(type);
+		}
+		size_t index, count;
+		yyjson_val *name;
+		yyjson_arr_foreach(type, index, count, name) {
+			if (!yyjson_equals_str(name, "null")) {
+				return yyjson_is_str(name) ? yyjson_get_str(name) : "";
+			}
+		}
+		return string();
+	}
+
+	//! The type a JSON Schema describes, as an argument or as a column. JSON for what has no better one.
+	string TypeOfJsonSchema(yyjson_val *json) {
+		json = WithoutNull(json);
+		auto format_value = yyjson_obj_get(json, "format");
+		const string format = yyjson_is_str(format_value) ? yyjson_get_str(format_value) : "";
+		const auto type = TypeKeyword(json);
 		if (type == "integer") {
 			return Scalar(format == "int64" ? "BigInt" : "Int");
 		}
@@ -870,7 +889,8 @@ private:
 	}
 
 	TypeRef RouteAnswer(idx_t index, yyjson_val *json) {
-		if (yyjson_equals_str(yyjson_obj_get(json, "type"), "array")) {
+		json = WithoutNull(json);
+		if (TypeKeyword(json) == "array") {
 			auto item = RouteAnswer(index, yyjson_obj_get(json, "items"));
 			item.non_null = true;
 			return TypeRef::List(std::move(item));
@@ -880,9 +900,7 @@ private:
 		if (yyjson_obj_size(properties) == 0) {
 			// A route without columns has nothing to describe, and one that cannot be prepared yet could answer
 			// anything.
-			const bool is_text =
-			    yyjson_equals_str(yyjson_obj_get(json, "type"), "string") && !yyjson_obj_get(json, "maxLength");
-			return TypeRef::Named(Scalar(is_text ? "String" : "JSON"));
+			return TypeRef::Named(Scalar(TypeKeyword(json) == "string" ? "String" : "JSON"));
 		}
 		GraphqlType type;
 		type.name = type_names.Take(ToGraphqlName(route.call.route.name + "_row"));
