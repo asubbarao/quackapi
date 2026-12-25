@@ -850,25 +850,25 @@ void RegisterQuackapiWebhookFunctions(ExtensionLoader &loader) {
 	secret.SetVolatile();
 	RegisterFallible(loader, secret);
 
-	loader.RegisterFunction(QuackapiListing<QuackapiWebhook>::Function(
-	    "quackapi_webhooks", {},
-	    {{"name", LogicalType::VARCHAR},
-	     {"url", LogicalType::VARCHAR},
-	     {"queue", LogicalType::VARCHAR},
-	     {"timeout_sec", LogicalType::BIGINT},
-	     {"allow_http", LogicalType::BOOLEAN},
-	     {"allow_private_addresses", LogicalType::BOOLEAN}},
-	    [](ClientContext &context, const vector<Value> &) {
-		    return QuackapiState::Get(*context.db).SnapshotWebhooks();
-	    },
-	    [](const QuackapiWebhook &webhook) -> vector<Value> {
-		    return {Value(webhook.name),
-		            webhook.url.empty() ? Value(LogicalType::VARCHAR) : Value(webhook.url),
-		            Value(webhook.queue),
-		            Value::BIGINT(webhook.timeout_sec),
-		            Value::BOOLEAN(webhook.allow_http),
-		            Value::BOOLEAN(webhook.allow_private)};
-	    }));
+	QuackapiRegister(loader, QuackapiListing<QuackapiWebhook>::Function(
+	                             "quackapi_webhooks", {},
+	                             {{"name", LogicalType::VARCHAR},
+	                              {"url", LogicalType::VARCHAR},
+	                              {"queue", LogicalType::VARCHAR},
+	                              {"timeout_sec", LogicalType::BIGINT},
+	                              {"allow_http", LogicalType::BOOLEAN},
+	                              {"allow_private_addresses", LogicalType::BOOLEAN}},
+	                             [](ClientContext &context, const vector<Value> &) {
+		                             return QuackapiState::Get(*context.db).SnapshotWebhooks();
+	                             },
+	                             [](const QuackapiWebhook &webhook) -> vector<Value> {
+		                             return {Value(webhook.name),
+		                                     webhook.url.empty() ? Value(LogicalType::VARCHAR) : Value(webhook.url),
+		                                     Value(webhook.queue),
+		                                     Value::BIGINT(webhook.timeout_sec),
+		                                     Value::BOOLEAN(webhook.allow_http),
+		                                     Value::BOOLEAN(webhook.allow_private)};
+	                             }));
 }
 
 } // namespace duckdb

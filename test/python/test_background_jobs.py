@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 MARK = "--- end of answer ---"
@@ -144,6 +145,8 @@ def test_async(app):
     job = app.job(path, ANN)
     assert job["status"] == "done" and job["response_status"] == 201 and job["attempts"] == 1, job
     assert job["result"] == [{"n": 3, "who": "ann"}] and job["result_url"] == path + "/result", job
+    finished = datetime.fromisoformat(job["finished_at"].replace("Z", "+00:00"))
+    assert abs((datetime.now(timezone.utc) - finished).total_seconds()) < 60, job
     result = app.request("GET", path + "/result", headers=ANN)
     assert (result.status, result.json()) == (201, [{"n": 3, "who": "ann"}]), result
     assert result.headers["Content-Type"] == "application/json" and result.headers["Cache-Control"] == "no-store"

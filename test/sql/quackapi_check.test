@@ -452,3 +452,26 @@ query I
 SELECT status FROM quackapi_check() WHERE name = 'people';
 ----
 broken
+
+# The table API writes to a table with a policy as the caller, so its routes are fine, and they follow the columns.
+statement ok
+CREATE TABLE docs (id INTEGER PRIMARY KEY, team VARCHAR, note VARCHAR, extra VARCHAR);
+
+statement ok
+ALTER TABLE docs ADD ROW ACCESS POLICY own_team ON (team);
+
+statement ok
+CREATE API FOR TABLE docs WRITABLE REQUIRE site;
+
+query II
+SELECT status, count(*) > 4 FROM quackapi_check() WHERE starts_with(name, 'docs') GROUP BY status;
+----
+ok	true
+
+statement ok
+ALTER TABLE docs DROP COLUMN extra;
+
+query I
+SELECT DISTINCT status FROM quackapi_check() WHERE starts_with(name, 'docs');
+----
+ok

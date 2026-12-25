@@ -1273,7 +1273,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "job_workers", LogicalType::INTEGER);
 	serve_set.AddFunction(serve);
 	serve_set.AddFunction(WithoutPositionalArguments(serve));
-	loader.RegisterFunction(serve_set);
+	QuackapiRegister(loader, serve_set);
 
 	// quackapi_stop() / quackapi_stop(port)
 	TableFunctionSet stop_set("quackapi_stop");
@@ -1281,7 +1281,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(stop, "wait", LogicalType::BOOLEAN);
 	stop_set.AddFunction(stop);
 	stop_set.AddFunction(WithoutPositionalArguments(stop));
-	loader.RegisterFunction(stop_set);
+	QuackapiRegister(loader, stop_set);
 
 	// quackapi_wait(port) / quackapi_wait(port, timeout_ms) — readiness probe
 	TableFunctionSet wait_set("quackapi_wait");
@@ -1290,7 +1290,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(wait1, "timeout_ms", LogicalType::BIGINT);
 	wait_set.AddFunction(wait1);
 	wait_set.AddFunction(WithPositionalArguments(wait1, {LogicalType::INTEGER, LogicalType::BIGINT}));
-	loader.RegisterFunction(wait_set);
+	QuackapiRegister(loader, wait_set);
 
 	// quackapi_request — SQLLogic TestClient (no TCP, no .sh).
 	TableFunctionSet request_set("quackapi_request");
@@ -1313,9 +1313,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Raw bytes for BODY BLOB routes, e.g. quackapi_request('PUT', path, (SELECT content FROM read_blob(f))).
 	request_set.AddFunction(
 	    WithPositionalArguments(request2, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BLOB}));
-	loader.RegisterFunction(request_set);
+	QuackapiRegister(loader, request_set);
 
-	loader.RegisterFunction(RoutesFunction());
+	QuackapiRegister(loader, RoutesFunction());
 	RegisterQuackapiLiveFunctions(loader);
 	RegisterQuackapiCacheFunctions(loader);
 	RegisterQuackapiTelemetryFunctions(loader);
@@ -1323,25 +1323,26 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterQuackapiDependencyFunctions(loader);
 	RegisterQuackapiRecordingFunctions(loader);
 	RegisterQuackapiReplayFunction(loader);
-	loader.RegisterFunction(GetQuackapiGroupsFunction());
+	QuackapiRegister(loader, GetQuackapiGroupsFunction());
 	RegisterQuackapiErrorHandlerFunctions(loader);
 	RegisterQuackapiMountFunctions(loader);
-	loader.RegisterFunction(GetQuackapiStaticsFunction());
-	loader.RegisterFunction(GetQuackapiHooksFunction());
+	QuackapiRegister(loader, GetQuackapiStaticsFunction());
+	QuackapiRegister(loader, GetQuackapiHooksFunction());
 	// Definitions kept in the database file: quackapi_save / _restore / _saved / _forget.
 	RegisterQuackapiSavedFunctions(loader);
 
 	// Auth inspection + API key management (secrets/hashes never exposed).
-	loader.RegisterFunction(GetQuackapiAuthsFunction());
+	QuackapiRegister(loader, GetQuackapiAuthsFunction());
 	RegisterQuackapiApiKeyFunctions(loader);
 
 	// Row-access + masking policy inspection (claims-keyed, not DB roles).
-	loader.RegisterFunction(GetQuackapiPoliciesFunction());
+	QuackapiRegister(loader, GetQuackapiPoliciesFunction());
 
 	// REST route auth verifier (independent of core quack RPC callbacks).
 	RegisterQuackapiVerifyAuthFunction(loader);
 	RegisterQuackapiLogin(loader);
 	RegisterQuackapiTenant(loader.GetDatabaseInstance());
+	RegisterQuackapiPolicyGuard(loader.GetDatabaseInstance());
 
 	// CREATE STREAM + quackapi_streams() (SSE and WebSocket push).
 	RegisterQuackapiStreamFunctions(loader);
@@ -1358,7 +1359,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterQuackapiWebhookFunctions(loader);
 	RegisterQuackapiErrorFunction(loader);
 	RegisterQuackapiPasswordFunctions(loader);
-	loader.RegisterFunction(GetQuackapiMiddlewaresFunction());
+	QuackapiRegister(loader, GetQuackapiMiddlewaresFunction());
 
 	// quack_from_{fastapi,rails,express,gin}[+_models]: sitting_duck extractors
 	// that turn a real web-app source tree into route/model IR rows.

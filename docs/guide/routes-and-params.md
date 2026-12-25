@@ -31,16 +31,19 @@ Methods: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`.
 
 ### Long-running handlers (`TIMEOUT` / `timeout_sec`)
 
-Serve defaults keep httplib socket read/write timeouts at **30s**. Handlers that block longer (browser automation, heavy SQL) need an explicit per-route deadline:
+A handler that runs for more than 30 seconds is stopped, and the client gets a 504. Give a route that needs longer
+(a heavy report, browser automation) its own limit. It can also be shorter than the server's:
 
 ```sql
 CREATE ROUTE slow GET '/slow'
   WITH (timeout_sec := 180)
-  AS SELECT sleep(60), 'ok' AS msg;
+  AS SELECT count(*) AS n FROM range(1_000_000) a, range(1_000) b;
 -- or: CREATE ROUTE slow GET '/slow' TIMEOUT '3m' AS …
 ```
 
-That request extends the connection’s httplib `SocketStream` select timeouts and `SO_RCVTIMEO`/`SO_SNDTIMEO` for the handler and response write. Other routes keep the serve default. Inspect with `SELECT name, timeout_sec FROM quackapi_routes();` (`0` = serve default).
+Routes without one keep the limits of the server: `query_timeout_ms` for the SQL, `read_timeout_sec` and
+`write_timeout_sec` for the connection. `SELECT name, timeout_sec FROM quackapi_routes();` lists them, with `0` for the
+server's. When a client should not wait that long at all, make the route [`ASYNC`](background-jobs.md).
 
 ---
 
@@ -270,7 +273,7 @@ This matches FastAPI’s `RequestValidationError` shape so existing client code 
 Path and query integers reject floats and scientific notation:
 
 ```sh
-curl http://127.0.0.1:8000/users/1.5
+curl http://127.0.0.1:8000/items/1.5
 # {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer","type":"type_error"}]}
 # HTTP 422
 ```

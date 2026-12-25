@@ -776,27 +776,29 @@ void RegisterQuackapiLogin(ExtensionLoader &loader) {
 		RegisterFallible(loader, *function);
 	}
 	// Never the client secret.
-	loader.RegisterFunction(QuackapiListing<shared_ptr<Login>>::Function(
-	    "quackapi_logins", {},
-	    {{"name", text},
-	     {"path", text},
-	     {"issuer", text},
-	     {"client_id", text},
-	     {"callback", text},
-	     {"session", text},
-	     {"last_error", text}},
-	    [](ClientContext &context, const vector<Value> &) { return LoginRegistry::Get(*context.db)->All(); },
-	    [](const shared_ptr<Login> &login) -> vector<Value> {
-		    auto &options = login->options;
-		    auto error = login->LastError();
-		    return {Value(options.name),
-		            Value(options.path),
-		            Value(options.issuer),
-		            Value(options.client_id),
-		            Value(options.callback),
-		            Value(options.session),
-		            error.empty() ? Value(LogicalType::VARCHAR) : Value(error)};
-	    }));
+	QuackapiRegister(loader, QuackapiListing<shared_ptr<Login>>::Function(
+	                             "quackapi_logins", {},
+	                             {{"name", text},
+	                              {"path", text},
+	                              {"issuer", text},
+	                              {"client_id", text},
+	                              {"callback", text},
+	                              {"session", text},
+	                              {"last_error", text}},
+	                             [](ClientContext &context, const vector<Value> &) {
+		                             return LoginRegistry::Get(*context.db)->All();
+	                             },
+	                             [](const shared_ptr<Login> &login) -> vector<Value> {
+		                             auto &options = login->options;
+		                             auto error = login->LastError();
+		                             return {Value(options.name),
+		                                     Value(options.path),
+		                                     Value(options.issuer),
+		                                     Value(options.client_id),
+		                                     Value(options.callback),
+		                                     Value(options.session),
+		                                     error.empty() ? Value(LogicalType::VARCHAR) : Value(error)};
+	                             }));
 }
 
 } // namespace duckdb

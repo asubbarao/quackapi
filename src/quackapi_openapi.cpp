@@ -338,7 +338,7 @@ static void AppendJobPaths(string &paths, const string &security) {
 	    R"(,"responses":{"200":{"description":"The job","content":{"application/json":{"schema":)"
 	    R"({"type":"object","properties":{"job_id":{"type":"string"},"route":{"type":"string"},)"
 	    R"("status":{"type":"string","enum":["queued","running","done","failed"]},"attempts":{"type":"integer"},)"
-	    R"("created_at":{"type":"string"},"finished_at":{"type":["string","null"]},"status_url":{"type":"string"},)"
+	    R"("created_at":{"type":"string","format":"date-time"},"finished_at":{"type":["string","null"],"format":"date-time"},"status_url":{"type":"string"},)"
 	    R"("error":{"type":"string"},"response_status":{"type":"integer"},"result_url":{"type":"string"},)"
 	    R"("result":{}}}}}})" +
 	    not_found + "},\"security\":" + security + "}}";
@@ -972,8 +972,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			// No body, and nothing to validate but the path.
 			responses = "{\"204\":{\"description\":\"Deleted\"}," + responses.substr(responses.rfind("\"422\":"));
 		}
-		if (route.table_api && route.table_api->operation != QuackapiTableOperation::LIST &&
-		    route.table_api->operation != QuackapiTableOperation::GET) {
+		if (route.table_api && QuackapiTableRouteWrites(*route.table_api)) {
 			responses += ErrorResponseOas("403", "A row access or masking policy denies the write");
 			responses +=
 			    ErrorResponseOas("409", "Another row has the same unique value, another table refers to the row, "

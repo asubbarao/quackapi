@@ -268,7 +268,8 @@ curl -X POST http://127.0.0.1:8000/users \
 curl -X POST http://127.0.0.1:8000/users \
   -H 'Content-Type: application/json' \
   --data-binary '{"name":"ada"}'
-# HTTP 422 — loc includes body, type=value_error (required property 'age')
+# {"detail":[{"loc":["body","age"],"msg":"Field required","type":"missing"}]}
+# HTTP 422
 ```
 
 `BODY SCHEMA` can appear before or after `PARAM` clauses. Quote the schema as a SQL string (`''` to escape a single quote inside).

@@ -36,6 +36,7 @@
 #include "quackapi_recording.hpp"
 #include "quackapi_returns.hpp"
 #include "quackapi_script.hpp"
+#include "quackapi_table_routes.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
@@ -476,7 +477,16 @@ static QuackapiHandlerPlan PlanScript(ClientContext &context, const QuackapiHand
 bool QuackapiRequestSql(Connection &requests, const QuackapiHandler &handler, bool policies, string &sql,
                         string &error) {
 	sql = handler.sql;
-	if (policies) {
+	if (policies && handler.table_api && QuackapiTableRouteWrites(*handler.table_api)) {
+		// These apply the policies themselves, which a write written by hand can't.
+		if (!QuackapiTableWriteAllowed(*requests.context->db, *handler.table_api, handler.authenticated,
+		                               handler.tenant_database)) {
+			error = handler.authenticated
+			            ? "answers 403: a trigger on the table that it writes reaches a protected table"
+			            : "answers 403: a policy protects the table that it writes, and it does not REQUIRE a sign-in";
+			return false;
+		}
+	} else if (policies) {
 		bool denied = false;
 		string policy_error;
 		sql = RewriteHandlerWithPolicies(*requests.context->db, sql, handler.authenticated, denied, policy_error,
@@ -515,6 +525,16 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 	}
 	if (handler.body_arrow && handler.body_columns.empty()) {
 		return Unknown("reads the columns that each request sends: declare them with BODY ARROW (<name> <type>, ...)");
+	}
+	if (handler.table_api && QuackapiTableRouteWrites(*handler.table_api)) {
+		string write;
+		try {
+			FreshSearchPath search_path(context, handler.tenant_database);
+			write = QuackapiTableWriteSql(context, *handler.table_api);
+		} catch (std::exception &ex) {
+			return Broken(ShortMessage(ErrorData(ex)));
+		}
+		return PlanStatement(context, handler, write);
 	}
 	auto plan = QuackapiScript::Is(sql) ? PlanScript(context, handler, sql) : PlanStatement(context, handler, sql);
 	if (plan.status == QuackapiPlanStatus::OK && !handler.returns.empty()) {
@@ -593,6 +613,7 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 		handler.body_arrow = route.body_arrow;
 		handler.body_columns = route.body_columns;
 		handler.returns = route.returns;
+		handler.table_api = route.table_api;
 		handlers.push_back(std::move(handler));
 	}
 	for (auto &stream : state.SnapshotStreams()) {
@@ -767,27 +788,27 @@ Row SameRow(const Row &row) {
 } // namespace
 
 void RegisterQuackapiDependencyFunctions(ExtensionLoader &loader) {
-	loader.RegisterFunction(QuackapiListing<Row>::Function("quackapi_route_dependencies", {},
-	                                                       {{"name", LogicalType::VARCHAR},
-	                                                        {"kind", LogicalType::VARCHAR},
-	                                                        {"method", LogicalType::VARCHAR},
-	                                                        {"path", LogicalType::VARCHAR},
-	                                                        {"object_type", LogicalType::VARCHAR},
-	                                                        {"database_name", LogicalType::VARCHAR},
-	                                                        {"schema_name", LogicalType::VARCHAR},
-	                                                        {"object_name", LogicalType::VARCHAR},
-	                                                        {"column_name", LogicalType::VARCHAR},
-	                                                        {"access", LogicalType::VARCHAR}},
-	                                                       DependencyRows, SameRow));
-	loader.RegisterFunction(QuackapiListing<Row>::Function("quackapi_check", {},
-	                                                       {{"name", LogicalType::VARCHAR},
-	                                                        {"kind", LogicalType::VARCHAR},
-	                                                        {"method", LogicalType::VARCHAR},
-	                                                        {"path", LogicalType::VARCHAR},
-	                                                        {"status", LogicalType::VARCHAR},
-	                                                        {"detail", LogicalType::VARCHAR},
-	                                                        {"answer", AnswerType()}},
-	                                                       CheckRows, SameRow));
+	QuackapiRegister(loader, QuackapiListing<Row>::Function("quackapi_route_dependencies", {},
+	                                                        {{"name", LogicalType::VARCHAR},
+	                                                         {"kind", LogicalType::VARCHAR},
+	                                                         {"method", LogicalType::VARCHAR},
+	                                                         {"path", LogicalType::VARCHAR},
+	                                                         {"object_type", LogicalType::VARCHAR},
+	                                                         {"database_name", LogicalType::VARCHAR},
+	                                                         {"schema_name", LogicalType::VARCHAR},
+	                                                         {"object_name", LogicalType::VARCHAR},
+	                                                         {"column_name", LogicalType::VARCHAR},
+	                                                         {"access", LogicalType::VARCHAR}},
+	                                                        DependencyRows, SameRow));
+	QuackapiRegister(loader, QuackapiListing<Row>::Function("quackapi_check", {},
+	                                                        {{"name", LogicalType::VARCHAR},
+	                                                         {"kind", LogicalType::VARCHAR},
+	                                                         {"method", LogicalType::VARCHAR},
+	                                                         {"path", LogicalType::VARCHAR},
+	                                                         {"status", LogicalType::VARCHAR},
+	                                                         {"detail", LogicalType::VARCHAR},
+	                                                         {"answer", AnswerType()}},
+	                                                        CheckRows, SameRow));
 }
 
 } // namespace duckdb

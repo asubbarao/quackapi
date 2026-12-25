@@ -1,0 +1,36 @@
+# name: test/sql/quackapi_function_docs.test
+# description: duckdb_functions() describes every function of Quackapi, with real parameter names and an example
+# group: [sql]
+
+require quackapi
+
+# A new function needs an entry in src/quackapi_function_docs.cpp.
+query I
+SELECT DISTINCT function_name FROM duckdb_functions()
+WHERE starts_with(function_name, 'quack')
+  AND (description IS NULL OR len(examples) = 0 OR len(categories) = 0
+       OR len(list_filter(parameters, lambda p: regexp_full_match(p, 'col[0-9]+'))) > 0);
+----
+
+query I
+SELECT count(DISTINCT function_name) > 60 FROM duckdb_functions() WHERE starts_with(function_name, 'quack');
+----
+true
+
+query III
+SELECT parameters, description, categories FROM duckdb_functions() WHERE function_name = 'quackapi_ack';
+----
+[queue, job_id, delivery_generation]	Marks a job from quackapi_dequeue as done. Returns false when its lease has passed to another worker	[queue]
+
+# An overload with fewer parameters has the first names.
+query I
+SELECT parameters FROM duckdb_functions() WHERE function_name = 'quackapi_dequeue' ORDER BY len(parameters);
+----
+[queue]
+[queue, n]
+
+# A table function lists its named parameters after the ones by position.
+query II
+SELECT parameters[1], parameters[2] FROM duckdb_functions() WHERE function_name = 'quackapi_serve' ORDER BY len(parameters) DESC LIMIT 1;
+----
+port	host

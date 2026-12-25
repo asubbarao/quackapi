@@ -29,7 +29,7 @@ static void RegisterWithOptionalPort(ExtensionLoader &loader, const TableFunctio
 	TableFunctionSet set(function.GetName());
 	set.AddFunction(function);
 	set.AddFunction(WithoutPositionalArguments(function));
-	loader.RegisterFunction(set);
+	QuackapiRegister(loader, set);
 }
 
 //! The recent requests a call asks for: of one server, and with `after`, only those with a later seq.

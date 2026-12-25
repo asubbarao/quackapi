@@ -253,7 +253,7 @@ string QuackapiAsyncJobJson(const QuackapiAsyncJobStatus &job, idx_t max_answer_
 		return "\"" + QuackapiJsonEscape(value) + "\"";
 	};
 	auto time = [&](const Value &value) {
-		return value.IsNull() ? string("null") : text(StringUtil::Replace(value.ToString(), " ", "T"));
+		return value.IsNull() ? string("null") : text(StringUtil::Replace(value.ToString(), " ", "T") + "Z");
 	};
 	const auto address = "/jobs/" + job.id;
 	string json = "{\"job_id\":" + text(job.id) + ",\"route\":" + text(job.route) + ",\"status\":" + text(job.state) +

@@ -240,14 +240,15 @@ ParserExtension ErrorHandlerDdlParserExtension() {
 }
 
 void RegisterQuackapiErrorHandlerFunctions(ExtensionLoader &loader) {
-	loader.RegisterFunction(QuackapiListing<QuackapiErrorHandler>::Function(
-	    "quackapi_error_handlers", {}, {{"status", LogicalType::VARCHAR}, {"handler", LogicalType::VARCHAR}},
-	    [](ClientContext &context, const vector<Value> &) {
-		    return QuackapiState::Get(*context.db).SnapshotErrorHandlers();
-	    },
-	    [](const QuackapiErrorHandler &handler) -> vector<Value> {
-		    return {Value(handler.name), Value(handler.handler_sql)};
-	    }));
+	QuackapiRegister(loader, QuackapiListing<QuackapiErrorHandler>::Function(
+	                             "quackapi_error_handlers", {},
+	                             {{"status", LogicalType::VARCHAR}, {"handler", LogicalType::VARCHAR}},
+	                             [](ClientContext &context, const vector<Value> &) {
+		                             return QuackapiState::Get(*context.db).SnapshotErrorHandlers();
+	                             },
+	                             [](const QuackapiErrorHandler &handler) -> vector<Value> {
+		                             return {Value(handler.name), Value(handler.handler_sql)};
+	                             }));
 }
 
 } // namespace duckdb

@@ -365,7 +365,7 @@ SELECT id, owner, note FROM secret_rows ORDER BY id
 # ---------------------------------------------------------------------------
 
 statement ok
-CREATE ROUTE pw_36 POST '/pw_36' REQUIRE policy_key AS ALTER TABLE secret_rows RENAME TO renamed_rows;
+CREATE ROUTE pw_36 POST '/pw_36' REQUIRE policy_key AS ALTER TABLE secret_rows ADD COLUMN extra INTEGER;
 
 query I
 SELECT status FROM quackapi_request('POST', '/pw_36', headers := MAP {'X-API-Key': 'alice-key'});
@@ -373,7 +373,7 @@ SELECT status FROM quackapi_request('POST', '/pw_36', headers := MAP {'X-API-Key
 403
 
 statement ok
-CREATE ROUTE pw_37 POST '/pw_37' REQUIRE policy_key AS ALTER TABLE secret_rows RENAME COLUMN owner TO o;
+CREATE ROUTE pw_37 POST '/pw_37' REQUIRE policy_key AS ALTER TABLE secret_rows RENAME COLUMN note TO n;
 
 query I
 SELECT status FROM quackapi_request('POST', '/pw_37', headers := MAP {'X-API-Key': 'alice-key'});

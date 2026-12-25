@@ -17,9 +17,33 @@ SELECT status FROM quackapi_request('GET', '/resource-large', max_response_bytes
 ----
 200
 
-# Socket TIMEOUT and query execution budgets are separate controls.
+# --- The handler's SQL has as long as TIMEOUT says, more or less than the server's query_timeout_ms ---
 statement ok
-CREATE ROUTE resource_slow GET '/resource-slow' TIMEOUT 180 AS SELECT sum(i * random()) AS n FROM range(1000000000) t(i);
+CREATE ROUTE takes_longer GET '/takes-longer' TIMEOUT 60 AS SELECT sleep_ms(400) IS NULL AS slept;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/takes-longer', query_timeout_ms := 100);
+----
+200	[{"slept":true}]
+
+statement ok
+CREATE ROUTE streams_longer GET '/streams-longer' TIMEOUT 60 FORMAT csv WITH (stream := true) AS SELECT sleep_ms(400) IS NULL AS slept;
+
+query I
+SELECT status FROM quackapi_request('GET', '/streams-longer', query_timeout_ms := 100);
+----
+200
+
+statement ok
+CREATE ROUTE stopped_sooner GET '/stopped-sooner' TIMEOUT 1 AS SELECT sleep_ms(20000) IS NULL AS slept;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/stopped-sooner', query_timeout_ms := 60000);
+----
+504	{"detail":"Query execution deadline exceeded"}
+
+statement ok
+CREATE ROUTE resource_slow GET '/resource-slow' AS SELECT sum(i * random()) AS n FROM range(1000000000) t(i);
 
 query I
 SELECT status FROM quackapi_request('GET', '/resource-slow', query_timeout_ms := 10);

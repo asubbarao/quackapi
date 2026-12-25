@@ -50,6 +50,7 @@ FROM quackapi_add_api_key('keys', 'alice-key', 'alice');
 CREATE ROUTE counter GET '/counter' CACHE AS SELECT n FROM counter;
 CREATE ROUTE bump POST '/bump' AS UPDATE counter SET n = n + 1 RETURNING n;
 CREATE ROUTE slow GET '/slow' CACHE TTL '1h' AS SELECT count(*) AS n, now()::VARCHAR AS at, $k AS k FROM range(3000000000);
+CREATE ROUTE brief GET '/brief' CACHE TTL '1s' AS SELECT sum(sin(a.range * b.range)) AS n FROM range(100000) a, range(3000) b;
 CREATE ROUTE sleepy GET '/sleepy' AS SELECT count(*) AS n FROM range(200000000000);
 CREATE ROUTE big GET '/big' WITH (stream := true) AS SELECT i, 'name ' || i AS name FROM range($n::BIGINT) t(i);
 CREATE ROUTE page GET '/page' WITH (stream := true) AS SELECT '<p>' || i || '</p>' AS html FROM range(3) t(i);
@@ -120,6 +121,12 @@ def check_cache():
     get("/clear", method="POST").read()
     running.join()
     check(get("/slow?k=2").getheader("X-Cache") == "MISS", "kept an answer from before the clear")
+
+    # An answer that takes longer to make than it is kept is still kept, for that long after it was made.
+    started = time.monotonic()
+    get("/brief").read()
+    check(time.monotonic() - started > 1, "the query is too fast for this test")
+    check(get("/brief").getheader("X-Cache") == "HIT", "the time to keep an answer ran while the answer was made")
 
 
 def check_files(folder):

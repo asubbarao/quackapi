@@ -35,7 +35,11 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/list.hpp"
+#include "duckdb/parser/parsed_data/alter_database_info.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_alter.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 
 #include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
@@ -161,15 +165,12 @@ string BuildSecureSubqueryQuoted(const string &physical_relation, const string &
 	if (masked_cols.empty()) {
 		return "SELECT * FROM " + physical_relation + where_sql;
 	}
-	vector<string> excludes;
-	vector<string> extras;
+	vector<string> replacements;
 	for (auto &masked : masked_cols) {
-		auto column = QuackapiQuoteIdentifier(masked.first);
-		excludes.push_back(column);
-		extras.push_back("(" + masked.second + ") AS " + column);
+		replacements.push_back("(" + masked.second + ") AS " + QuackapiQuoteIdentifier(masked.first));
 	}
-	return "SELECT * EXCLUDE (" + QuackapiJoinNames(excludes) + "), " + QuackapiJoinNames(extras) + " FROM " +
-	       physical_relation + where_sql;
+	// REPLACE keeps each column in its place, which CSV files, UNION and INSERT ... SELECT * go by.
+	return "SELECT * REPLACE (" + QuackapiJoinNames(replacements) + ") FROM " + physical_relation + where_sql;
 }
 
 //===--------------------------------------------------------------------===//
@@ -1360,6 +1361,96 @@ string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &handler_sq
 	RewriteHandlerWithPoliciesAst(db, handler_sql, authenticated, deny_unauthenticated, policy_error, tenant_database,
 	                              parsed_rewrite);
 	return parsed_rewrite;
+}
+
+namespace {
+
+//! Refuses to give a protected table, a masked column or the database around one a new name. Bindings go by name, so
+//! the policy would stay with the old name and every row would be open under the new one. The same goes for a column
+//! that a row access policy reads, whose requests would all fail.
+void CheckRename(PlannerExtensionInput &input, BoundStatement &statement) {
+	if (!statement.plan || statement.plan->type != LogicalOperatorType::LOGICAL_ALTER) {
+		return;
+	}
+	auto &alter = *statement.plan->Cast<LogicalAlter>().info;
+	string column;
+	if (alter.type == AlterType::ALTER_TABLE) {
+		auto &table = alter.Cast<AlterTableInfo>();
+		if (table.alter_table_type == AlterTableType::RENAME_COLUMN) {
+			column = table.Cast<RenameColumnInfo>().old_name.GetIdentifierName();
+		} else if (table.alter_table_type != AlterTableType::RENAME_TABLE) {
+			return;
+		}
+	} else if (alter.type != AlterType::ALTER_DATABASE) {
+		return;
+	}
+	auto &db = *input.context.db;
+	auto &state = QuackapiState::Get(db);
+	const auto rap_bindings = state.SnapshotRowAccessBindings();
+	const auto mask_bindings = state.SnapshotMaskingBindings();
+	if (rap_bindings.empty() && mask_bindings.empty()) {
+		return;
+	}
+	if (alter.type == AlterType::ALTER_DATABASE) {
+		const auto &name = alter.GetQualifiedName().Catalog();
+		auto check = [&](const string &table_name) {
+			QualifiedName table;
+			string error;
+			if (QualifiedName::TryParse(table_name, table, error) && table.Path().size() == 3 &&
+			    table.Catalog() == name) {
+				throw InvalidInputException("Cannot rename database \"%s\": %s has a row access or masking policy, "
+				                            "which goes by name and would no longer protect it. Drop the policy from "
+				                            "the table first, and bind it again after the rename",
+				                            name.GetIdentifierName(), table_name);
+			}
+		};
+		for (auto &binding : rap_bindings) {
+			check(binding.table_name);
+		}
+		for (auto &binding : mask_bindings) {
+			check(binding.table_name);
+		}
+		return;
+	}
+	const auto &table = alter.GetQualifiedName();
+	const auto database = table.Catalog().GetIdentifierName();
+	PolicyRewriteContext ctx(db, rap_bindings, mask_bindings, true, QuackapiIsTenantDatabase(database) ? database : "");
+	// By name as well: a table of this very transaction is not visible to the connection of `ctx`.
+	const auto spelled = PolicyTableName(input.context, table.ToString());
+	auto is_bound = [&](const string &table_name) {
+		return StringUtil::CIEquals(table_name, spelled) || ctx.Protects(table_name, table);
+	};
+	string policy;
+	ctx.con.context->RunFunctionInTransaction([&]() {
+		for (auto &binding : rap_bindings) {
+			if (is_bound(binding.table_name) &&
+			    (column.empty() || std::any_of(binding.columns.begin(), binding.columns.end(), [&](const string &name) {
+				     return SameCatalogIdentifier(name, column);
+			     }))) {
+				policy = "row access policy " + QuackapiQuoteIdentifier(binding.policy_name);
+			}
+		}
+		for (auto &binding : mask_bindings) {
+			if (is_bound(binding.table_name) &&
+			    (column.empty() || SameCatalogIdentifier(binding.column_name, column))) {
+				policy = "masking policy " + QuackapiQuoteIdentifier(binding.policy_name);
+			}
+		}
+	});
+	if (!policy.empty()) {
+		throw InvalidInputException("Cannot rename %s: %s goes by its name and would no longer protect it. Drop the "
+		                            "policy from the table first, and bind it again after the rename",
+		                            column.empty() ? "table " + spelled : "column " + QuackapiQuoteIdentifier(column),
+		                            policy);
+	}
+}
+
+} // namespace
+
+void RegisterQuackapiPolicyGuard(DatabaseInstance &db) {
+	PlannerExtension extension;
+	extension.post_bind_function = CheckRename;
+	PlannerExtension::Register(DBConfig::GetConfig(db), std::move(extension));
 }
 
 ParserExtension PolicyDdlParserExtension() {

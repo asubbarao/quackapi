@@ -182,7 +182,7 @@ bool QuackapiPasswordChecker::Check(const string &password, const string &hash) 
 void RegisterQuackapiPasswordFunctions(ExtensionLoader &loader) {
 	ScalarFunction hash("quackapi_hash_password", {LogicalType::VARCHAR}, LogicalType::VARCHAR, HashPasswordFunction);
 	hash.SetVolatile();
-	loader.RegisterFunction(hash);
+	QuackapiRegister(loader, hash);
 	ScalarFunction verify("quackapi_verify_password", {LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                      LogicalType::BOOLEAN, VerifyPasswordFunction);
 	RegisterFallible(loader, verify);

@@ -114,7 +114,7 @@ curl http://127.0.0.1:8000/jwt
 
 # Valid HS256 JWT with secret conformance-secret → 200
 curl http://127.0.0.1:8000/jwt -H "Authorization: Bearer $JWT"
-# [{"status":"ok"}]
+# [{"sub":"alice","role":null}]
 ```
 
 Mint a test token (Python):

@@ -780,9 +780,9 @@ struct Definitions {
 	vector<QuackapiMount> mounts;
 	vector<QuackapiGroup> groups;
 	vector<QuackapiQueue> queues;
+	vector<QuackapiWebhook> webhooks;
 	vector<QuackapiGraphqlTable> graphql_tables;
 	vector<QuackapiGraphqlRelation> graphql_relations;
-	vector<QuackapiWebhook> webhooks;
 	vector<QuackapiGraphqlRoute> graphql_routes;
 	vector<QuackapiLoginOptions> logins;
 	vector<QuackapiStream> streams;
@@ -795,6 +795,7 @@ struct Definitions {
 //! registered before the route is.
 template <class F>
 void ForEachKind(Definitions &definitions, F f) {
+	// In the order of the struct, which nothing checks: two names the wrong way round swap two kinds.
 	auto &[auths, api_keys, row_access_policies, row_access_bindings, masking_policies, masking_bindings, middlewares,
 	       error_handlers, mounts, groups, queues, webhooks, graphql_tables, graphql_relations, graphql_routes, logins,
 	       streams, statics, hooks, routes] = definitions;
@@ -1776,10 +1777,10 @@ void RegisterQuackapiSavedFunctions(ExtensionLoader &loader) {
 	TableFunction save("quackapi_save", {}, RowsExec<Save>, SaveBind, RowsInit);
 	AddNamedParameter(save, "include_secrets", LogicalType::BOOLEAN);
 	AddNamedParameter(save, "replace", LogicalType::BOOLEAN);
-	loader.RegisterFunction(save);
-	loader.RegisterFunction(TableFunction("quackapi_restore", {}, RowsExec<Restore>, RestoreBind, RowsInit));
-	loader.RegisterFunction(TableFunction("quackapi_saved", {}, RowsExec<Saved>, SavedBind, RowsInit));
-	loader.RegisterFunction(TableFunction("quackapi_forget", {}, RowsExec<Forget>, ForgetBind, RowsInit));
+	QuackapiRegister(loader, save);
+	QuackapiRegister(loader, TableFunction("quackapi_restore", {}, RowsExec<Restore>, RestoreBind, RowsInit));
+	QuackapiRegister(loader, TableFunction("quackapi_saved", {}, RowsExec<Saved>, SavedBind, RowsInit));
+	QuackapiRegister(loader, TableFunction("quackapi_forget", {}, RowsExec<Forget>, ForgetBind, RowsInit));
 }
 
 } // namespace duckdb

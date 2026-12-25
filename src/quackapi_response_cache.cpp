@@ -372,27 +372,28 @@ bool QuackapiETagMatches(const string &if_none_match, const string &etag) {
 
 void RegisterQuackapiCacheFunctions(ExtensionLoader &loader) {
 	// The bound values are left out: they can be claims or personal data of whoever asked.
-	loader.RegisterFunction(QuackapiListing<QuackapiCacheListing>::Function(
-	    "quackapi_cache", {},
-	    {{"route", LogicalType::VARCHAR},
-	     {"status", LogicalType::INTEGER},
-	     {"bytes", LogicalType::UBIGINT},
-	     {"hits", LogicalType::UBIGINT},
-	     {"created_at", LogicalType::TIMESTAMP_TZ},
-	     {"expires_in_ms", LogicalType::BIGINT},
-	     {"etag", LogicalType::VARCHAR}},
-	    [](ClientContext &context, const vector<Value> &) {
-		    return QuackapiState::Get(*context.db).ResponseCache().Snapshot();
-	    },
-	    [](const QuackapiCacheListing &entry) -> vector<Value> {
-		    return {Value(entry.route),
-		            Value::INTEGER(entry.status),
-		            Value::UBIGINT(entry.bytes),
-		            Value::UBIGINT(entry.hits),
-		            Value::TIMESTAMPTZ(timestamp_tz_t(entry.created_at)),
-		            entry.expires_in_ms < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(entry.expires_in_ms),
-		            Value(entry.etag)};
-	    }));
+	QuackapiRegister(loader, QuackapiListing<QuackapiCacheListing>::Function(
+	                             "quackapi_cache", {},
+	                             {{"route", LogicalType::VARCHAR},
+	                              {"status", LogicalType::INTEGER},
+	                              {"bytes", LogicalType::UBIGINT},
+	                              {"hits", LogicalType::UBIGINT},
+	                              {"created_at", LogicalType::TIMESTAMP_TZ},
+	                              {"expires_in_ms", LogicalType::BIGINT},
+	                              {"etag", LogicalType::VARCHAR}},
+	                             [](ClientContext &context, const vector<Value> &) {
+		                             return QuackapiState::Get(*context.db).ResponseCache().Snapshot();
+	                             },
+	                             [](const QuackapiCacheListing &entry) -> vector<Value> {
+		                             return {Value(entry.route),
+		                                     Value::INTEGER(entry.status),
+		                                     Value::UBIGINT(entry.bytes),
+		                                     Value::UBIGINT(entry.hits),
+		                                     Value::TIMESTAMPTZ(timestamp_tz_t(entry.created_at)),
+		                                     entry.expires_in_ms < 0 ? Value(LogicalType::BIGINT)
+		                                                             : Value::BIGINT(entry.expires_in_ms),
+		                                     Value(entry.etag)};
+	                             }));
 
 	TableFunctionSet clear("quackapi_clear_cache");
 	for (auto &arguments : vector<vector<LogicalType>> {{}, {LogicalType::VARCHAR}}) {
@@ -410,7 +411,7 @@ void RegisterQuackapiCacheFunctions(ExtensionLoader &loader) {
 		    },
 		    [](const idx_t &count) -> vector<Value> { return {Value::UBIGINT(count)}; }));
 	}
-	loader.RegisterFunction(clear);
+	QuackapiRegister(loader, clear);
 }
 
 } // namespace duckdb

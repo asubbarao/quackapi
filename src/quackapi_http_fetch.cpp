@@ -1900,12 +1900,12 @@ void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 	                         FetchTableBind<true>, FetchTableInit);
 	AddFetchOptions(post_table, header_type);
 	AddNamedParameter(post_table, "content_type", LogicalType::VARCHAR);
-	loader.RegisterFunction(post_table);
+	QuackapiRegister(loader, post_table);
 
 	TableFunction get_table("quackapi_get", {LogicalType::VARCHAR}, AsyncReceiptExec, FetchTableBind<false>,
 	                        FetchTableInit);
 	AddFetchOptions(get_table, header_type);
-	loader.RegisterFunction(get_table);
+	QuackapiRegister(loader, get_table);
 
 	// Local execution preserves native result rows in addition to receipt metadata.
 	ScalarFunction exec("quackapi_selfdispatch", {LogicalType::VARCHAR}, FetchResultType(), ExecScalar);
@@ -1950,19 +1950,20 @@ void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 		    };
 		    return std::move(state);
 	    });
-	loader.RegisterFunction(exec_tf);
+	QuackapiRegister(loader, exec_tf);
 
-	loader.RegisterFunction(QuackapiListing<QuackapiHttpPoolStats>::Function(
-	    "quackapi_http_pool", {},
-	    {{"host", LogicalType::VARCHAR},
-	     {"idle", LogicalType::BIGINT},
-	     {"dialed", LogicalType::BIGINT},
-	     {"reused", LogicalType::BIGINT}},
-	    [](ClientContext &, const vector<Value> &) { return QuackapiHttpFetch::PoolStats(); },
-	    [](const QuackapiHttpPoolStats &host) -> vector<Value> {
-		    return {Value(host.host), Value::BIGINT(NumericCast<int64_t>(host.idle)),
-		            Value::BIGINT(NumericCast<int64_t>(host.dialed)), Value::BIGINT(NumericCast<int64_t>(host.reused))};
-	    }));
+	QuackapiRegister(loader, QuackapiListing<QuackapiHttpPoolStats>::Function(
+	                             "quackapi_http_pool", {},
+	                             {{"host", LogicalType::VARCHAR},
+	                              {"idle", LogicalType::BIGINT},
+	                              {"dialed", LogicalType::BIGINT},
+	                              {"reused", LogicalType::BIGINT}},
+	                             [](ClientContext &, const vector<Value> &) { return QuackapiHttpFetch::PoolStats(); },
+	                             [](const QuackapiHttpPoolStats &host) -> vector<Value> {
+		                             return {Value(host.host), Value::BIGINT(NumericCast<int64_t>(host.idle)),
+		                                     Value::BIGINT(NumericCast<int64_t>(host.dialed)),
+		                                     Value::BIGINT(NumericCast<int64_t>(host.reused))};
+	                             }));
 }
 
 } // namespace duckdb

@@ -108,6 +108,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   to changed routes and lists the answers that differ ([#105]). See
   [Catch breaking changes](docs/guide/catch-breaking-changes.md).
 
+- `duckdb_functions()` describes every function of quackapi, with parameter names, an example and a category, so tools
+  and assistants that are connected to the database can find out how to call them ([#122]).
 - `ASYNC` on a route answers 202 with a job id at once and runs the handler in the background. Status and result are at
   `/jobs/<id>`, for the caller that asked. See [background jobs](docs/guide/background-jobs.md).
 - `IDEMPOTENT` on a route: a request repeated with the same `Idempotency-Key` gets the first answer and does not run
@@ -118,6 +120,12 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Changed
 
+- **`TIMEOUT` on a route also limits its SQL**, whether that is shorter or longer than the server's `query_timeout_ms`.
+  A route with `TIMEOUT '3m'` was still stopped after the server's 30 seconds ([#122]).
+- **A table or column that a policy protects can't be renamed** until the policy is taken off. The rename used to work,
+  and to leave the table without its policy ([#122]).
+- A `GET` route of your own at `/health` or `/healthz` takes the place of the built-in one. Before, the server did not
+  start ([#122]).
 - **A write that breaks a table's own rules no longer answers 500.** A duplicate or a missing referenced row is a 409;
   a broken `NOT NULL` or `CHECK` is a 422 ([#99]).
 - **A JSON body needs `Content-Type: application/json`**, otherwise the answer is a 422. Before, a body without any type
@@ -161,6 +169,15 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Fixed
 
+- `quackapi_save()` stored webhooks, GraphQL tables and GraphQL relations under each other's names, so
+  `quackapi_saved()` listed them wrongly. If you saved any of the three with a build from before this change, create them
+  again and run `quackapi_save(replace := true)` ([#122]).
+- `quackapi_check()` called the write routes of `CREATE API FOR TABLE` broken when the table had a policy or had lost a
+  column ([#122]).
+- A masked column keeps its place in `SELECT *`. It used to move to the end ([#122]).
+- `CACHE TTL` counts from when an answer is ready. An answer that took longer to make than its TTL was never
+  used ([#122]).
+- Times at `/jobs/<id>` end in `Z`, so that JavaScript reads them as UTC ([#122]).
 - An Arrow answer with an `ENUM` column works; it answered 500. Rows go out in batches of about 1 MiB instead of 2,048
   rows, which clients read faster ([#109]).
 - **Row policies could be bypassed** by naming a table as `database.table`, and in five similar ways. All six are
@@ -271,6 +288,7 @@ DuckDB 1.5.4.
 [#99]: https://github.com/asubbarao/quackapi/pull/99
 [#107]: https://github.com/asubbarao/quackapi/pull/107
 [#98]: https://github.com/asubbarao/quackapi/pull/98
+[#122]: https://github.com/asubbarao/quackapi/pull/122
 [#111]: https://github.com/asubbarao/quackapi/pull/111
 [#94]: https://github.com/asubbarao/quackapi/pull/94
 [#93]: https://github.com/asubbarao/quackapi/pull/93

@@ -561,7 +561,7 @@ vector<QuackapiBodyColumn> QuackapiGetBodyColumns(Connection &connection) {
 void RegisterQuackapiBodyFunction(ExtensionLoader &loader) {
 	TableFunction function("quackapi_body", {}, BodyExec, BodyBind);
 	function.bind_replace = BodyBindReplace;
-	loader.RegisterFunction(function);
+	QuackapiRegister(loader, function);
 }
 
 } // namespace duckdb
