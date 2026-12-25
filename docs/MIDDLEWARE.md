@@ -54,7 +54,7 @@ quota or a rate limit refuses, when `BEFORE` middleware refuses, and when no rou
 can keep an audit log of who was turned away:
 
 ```sql
-CREATE TABLE audit (at TIMESTAMPTZ, who VARCHAR, ip VARCHAR, method VARCHAR, path VARCHAR, status INTEGER);
+CREATE TABLE audit (logged_at TIMESTAMPTZ, who VARCHAR, ip VARCHAR, method VARCHAR, path VARCHAR, status INTEGER);
 
 CREATE MIDDLEWARE audit AFTER ALL AS
 INSERT INTO audit VALUES (now(), $auth_subject, $client_ip, $method, $path, $status);
