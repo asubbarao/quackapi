@@ -10,6 +10,7 @@ import hmac
 import json
 import sys
 import tempfile
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -380,6 +381,8 @@ def test_internal_addresses(app, port):
     before = sum(map(len, Receiver.messages.values()))
     for pattern in INTERNAL:
         url = pattern.format(port=port)
+        if "//0177.0.0.1:" in url and socket.gethostbyname("0177.0.0.1") == "177.0.0.1":
+            continue  # macOS reads it as a decimal number, and that address is public
         job = app.sql(f"SELECT quackapi_send_webhook('strangers', '1', '{url}') AS job;")
         assert job, url
         row = settled(app, job[0]["job"])
