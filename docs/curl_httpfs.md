@@ -22,6 +22,46 @@ CREATE ROUTE ask POST '/ask' AS
   )).body AS answer;
 ```
 
+### An LLM's answer while it is being written
+
+`quackapi_post` waits for the whole answer, so a route can only send it on when it is finished, also with `FORMAT sse`.
+What does pass pieces on as they arrive is a [mount](guide/from-fastapi.md):
+
+```sql
+CREATE MOUNT llm AT '/llm' TO 'http://127.0.0.1:9000' REQUIRE site;
+```
+
+```sh
+curl -N http://127.0.0.1:8000/llm/chat -H 'X-API-Key: k-secret' -H 'Content-Type: application/json' -d '{"stream": true}'
+# data: {"delta": "Du"}        each line as soon as the LLM sends it
+# data: {"delta": "cks"}
+```
+
+The client then writes the whole request. To add a prompt made from your tables, mount a small service that asks a route
+of yours for the prompt, calls the LLM with streaming on, and copies its lines to the client. quackapi still does the
+sign-in, the scopes and the quotas. A mount needs `http://`, so a provider on the internet is reached through such a
+service too.
+
+### Try again when the other service is busy
+
+A recursive query calls up to three times, and stops at the first good answer:
+
+```sql
+CREATE ROUTE summary POST '/summary' ENVELOPE object AS
+WITH RECURSIVE tries(n, answer) AS (
+  SELECT 1, quackapi_post('http://127.0.0.1:9000/summary', $body, timeout_ms := 5000)
+  UNION ALL
+  SELECT n + 1, quackapi_post('http://127.0.0.1:9000/summary', $body, timeout_ms := 5000) FROM tries
+  WHERE n < 3 AND (coalesce(answer.status, 0) IN (0, 429) OR answer.status >= 500)
+)
+SELECT CASE WHEN answer.status = 200 THEN answer.body ELSE quackapi_error(502, 'The other service is busy') END AS summary
+FROM tries ORDER BY n DESC LIMIT 1;
+```
+
+The tries follow each other at once: SQL cannot wait, so this helps with a dropped connection and not with a `429` that
+lasts. For work that can wait, a [webhook](guide/webhooks.md#sending) or a [queue](guide/queue.md) tries again with growing
+pauses.
+
 | Function | Role |
 |----------|------|
 | `quackapi_post(url, body[, content_type[, headers]], response_format := 'raw', timeout_ms := …)` | Scalar or table POST (`content_type` defaults to `application/json`); both forms return exact `body_blob` bytes, `columns LIST<STRUCT(name VARCHAR, type TYPE)>`, and `rows LIST<VARIANT>`. `arrow` and `parquet` decode native response types; raw/default and failures leave `columns`/`rows` NULL |

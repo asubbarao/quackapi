@@ -336,6 +336,34 @@ curl -X POST http://127.0.0.1:8000/api/suggestions/1/decision \
   -d '{"status":"accepted"}'
 ```
 
+### Change only the fields that were sent
+
+In a `PATCH`, a field that is left out keeps its value, and `null` empties it. Both arrive as `NULL`, so ask the JSON
+body which one it was:
+
+```sql
+CREATE TABLE people (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, phone VARCHAR);
+INSERT INTO people VALUES (1, 'ann', '555-0100');
+
+CREATE ROUTE patch_person PATCH '/people/:id' ENVELOPE object EMPTY STATUS 404
+  PARAM name VARCHAR DEFAULT NULL MIN_LENGTH 1
+  PARAM phone VARCHAR DEFAULT NULL
+AS
+UPDATE people SET
+  name  = CASE WHEN json_exists($body, '$.name')  THEN $name  ELSE name  END,
+  phone = CASE WHEN json_exists($body, '$.phone') THEN $phone ELSE phone END
+WHERE id = $id::INTEGER
+RETURNING *;
+```
+
+```sh
+curl -X PATCH http://127.0.0.1:8000/people/1 -H 'Content-Type: application/json' -d '{"phone": null}'
+# {"id":1,"name":"ann","phone":null}
+```
+
+`{"name": null}` is a 422 here, because the column is `NOT NULL`. A
+[table API](table-api.md) with `WRITABLE` does all this by itself.
+
 ---
 
 ## Next

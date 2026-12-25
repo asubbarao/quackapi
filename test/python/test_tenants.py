@@ -517,6 +517,42 @@ def check_policy(run):
         run(f"ALTER TABLE {table} DROP ROW ACCESS POLICY small;")
 
 
+def check_api_keys(run):
+    """The same routes, with a scheme whose keys name the tenant by their subject."""
+    said = run(
+        """
+CREATE AUTH keys AS API_KEY (TENANT_CLAIM 'sub');
+FROM quackapi_add_api_key('keys', 'key-of-acme', 'acme');
+FROM quackapi_add_api_key('keys', 'key-of-globex', 'globex');
+FROM quackapi_add_api_key('keys', 'key-of-Acme', 'Acme');
+FROM quackapi_add_api_key('keys', 'key-of-nobody', 'nobody');
+CREATE ROUTE key_orders GET '/k/orders' REQUIRE keys AS SELECT item FROM orders ORDER BY id;
+CREATE ROUTE key_add POST '/k/orders' REQUIRE keys AS INSERT INTO orders (id, item) VALUES ($id, $item) RETURNING item;
+CREATE ROUTE key_job GET '/k/job' REQUIRE keys ASYNC AS SELECT item FROM orders ORDER BY id;
+CREATE STREAM key_events GET '/k/events' REQUIRE keys AS SELECT item FROM orders ORDER BY id;
+"""
+    )
+    check(not said, f"the definitions for keys ({said})")
+    for name in ("acme", "globex"):
+        got = items("/k/orders", f"key-of-{name}")
+        check(got and all(item.startswith(name) for item in got), f"a key of {name} has only its rows ({got})")
+        body = bearer("/k/events", f"key-of-{name}")[2]
+        other = "globex" if name == "acme" else "acme"
+        check(f"{name}-1" in body and other not in body, f"a key of {name}: events ({body!r})")
+        status, job = finished(json.loads(bearer("/k/job", f"key-of-{name}")[2])["status_url"], f"key-of-{name}")
+        check(status == 200 and [row["item"] for row in job["result"]] == got, f"a key of {name}: a job ({job})")
+    status, _, body = post("/k/orders", "key-of-acme", {"id": 70, "item": "acme-70"})
+    check(status == 200, f"a key adds a row ({status} {body})")
+    check("acme-70" in items("/orders", ACME), "in its own tenant")
+    check("acme-70" not in items("/orders", GLOBEX), "and nowhere else")
+    said = run("CREATE ROUTE key_named GET '/k/named' REQUIRE keys AS SELECT item FROM tenant_globex.orders;")
+    check("may not use another tenant's database" in said, f"a route cannot name another tenant ({said})")
+    check(bearer("/k/named", "key-of-acme")[0] == 404, "and is not created")
+    for name in ("Acme", "nobody"):
+        check(bearer("/k/orders", f"key-of-{name}")[::2] == (403, REFUSED), f"a key of {name} has no database")
+    check(bearer("/k/orders", "key-of-umbrella")[0] == 401, "an unknown key")
+
+
 def check_detach(run):
     stream = socket.create_connection(("127.0.0.1", PORT), timeout=10)
     stream.sendall(f"GET /ticks HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {INITECH}\r\n\r\n".encode())
@@ -636,6 +672,7 @@ CREATE MACRO shared.globex_macro() AS TABLE SELECT item FROM tenant_globex.order
         run(f"CREATE OR REPLACE AUTH plain AS JWT (SECRET '{SECRET}', ISSUER 'app', TENANT_CLAIM 'org');")
         check(post("/any-sql", ACME, {"sql": "SELECT 1 AS n"})[0] == 403, "is refused once its scheme has tenants")
         check(bearer("/admin", ACME)[0] >= 400, "and a route that names another tenant stops working")
+        check_api_keys(run)
         check_detach(run)
         process.stdin.write(".exit\n")
         process.stdin.flush()

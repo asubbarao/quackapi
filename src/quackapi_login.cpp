@@ -278,10 +278,17 @@ string GetSession(DatabaseInstance &db, const QuackapiLoginOptions &options, Qua
 	if (!QuackapiState::Get(db).GetAuth(options.session, session)) {
 		return "SESSION: auth \"" + options.session + "\" does not exist";
 	}
-	if (session.kind != QuackapiAuthKind::JWT_HS256 || session.secret.empty() || session.cookie.empty()) {
+	if (session.kind != QuackapiAuthKind::JWT_HS256 || session.secret.Empty() || session.cookie.empty()) {
 		return "SESSION: auth \"" + options.session + "\" must be JWT with a SECRET and a COOKIE";
 	}
 	return "";
+}
+
+string MissingSecret(const QuackapiLoginOptions &options) {
+	auto &variable = options.client_secret.variable;
+	return variable.empty()
+	           ? "the client secret was not saved with the login; set it again with CREATE OR REPLACE LOGIN"
+	           : "the environment variable " + variable + " with the client secret is not set or cannot be read";
 }
 
 //! Signs the flow cookie. Its key comes from the session's secret but is not that secret, and differs per login, so
@@ -290,7 +297,7 @@ QuackapiAuth FlowSigner(const QuackapiLoginOptions &options, const QuackapiAuth 
 	QuackapiAuth signer;
 	signer.name = options.name;
 	signer.kind = QuackapiAuthKind::JWT_HS256;
-	signer.secret = QuackapiHmacSha256(session.secret, "quackapi login flow " + options.name);
+	signer.secret.value = QuackapiHmacSha256(session.secret.value, "quackapi login flow " + options.name);
 	return signer;
 }
 
@@ -323,7 +330,7 @@ LoginStep Begin(DatabaseInstance &db, Login &login, const string &return_to) {
 		return Failed(error);
 	}
 	if (options.secret_missing) {
-		return Failed("the client secret was not saved with the login; set it again with CREATE OR REPLACE LOGIN");
+		return Failed(MissingSecret(options));
 	}
 	auto endpoints = login.Endpoints(db, error);
 	if (!endpoints) {
@@ -367,15 +374,15 @@ string Exchange(DatabaseInstance &db, const QuackapiLoginOptions &options, const
 	                                            {"redirect_uri", options.callback},
 	                                            {"code_verifier", verifier}};
 	unordered_map<string, string> headers {{"Accept", "application/json"}};
-	if (options.client_secret.empty() || endpoints.secret_in_body) {
+	if (options.client_secret.Empty() || endpoints.secret_in_body) {
 		fields.emplace_back("client_id", options.client_id);
-		if (!options.client_secret.empty()) {
-			fields.emplace_back("client_secret", options.client_secret);
+		if (!options.client_secret.Empty()) {
+			fields.emplace_back("client_secret", options.client_secret.value);
 		}
 	} else {
 		// RFC 6749 2.3.1: both halves are urlencoded first.
-		headers["Authorization"] =
-		    "Basic " + QuackapiBase64Encode(UrlEncode(options.client_id) + ":" + UrlEncode(options.client_secret));
+		headers["Authorization"] = "Basic " + QuackapiBase64Encode(UrlEncode(options.client_id) + ":" +
+		                                                           UrlEncode(options.client_secret.value));
 	}
 	const auto form = FormEncode(fields);
 	auto response =
@@ -402,7 +409,7 @@ LoginStep Finish(DatabaseInstance &db, Login &login, const CallbackQuery &query)
 		return Failed(error);
 	}
 	if (options.secret_missing) {
-		return Failed("the client secret was not saved with the login; set it again with CREATE OR REPLACE LOGIN");
+		return Failed(MissingSecret(options));
 	}
 
 	// Only the browser that started this login has its state, so nobody can sign a visitor in as someone else.
@@ -607,9 +614,9 @@ bool IsPlainRoutePath(const string &path) {
 
 string ReadLoginOptions(string &rest, QuackapiLoginOptions &login) {
 	unordered_map<string, string> options;
-	auto error = QuackapiParseOptions(
-	    rest, "LOGIN", {"ISSUER", "CLIENT_ID", "CLIENT_SECRET", "CALLBACK", "SCOPE", "CLAIMS", "RETURN_TO"},
-	    {"SESSION", "ALGORITHM", "EXPIRES"}, options);
+	auto error =
+	    QuackapiParseOptions(rest, "LOGIN", {"ISSUER", "CLIENT_ID", "CALLBACK", "SCOPE", "CLAIMS", "RETURN_TO"},
+	                         {"SESSION", "ALGORITHM", "EXPIRES"}, options, {{"CLIENT_SECRET", &login.client_secret}});
 	if (!error.empty()) {
 		return error;
 	}
@@ -620,7 +627,6 @@ string ReadLoginOptions(string &rest, QuackapiLoginOptions &login) {
 	}
 	login.issuer = options["ISSUER"];
 	login.client_id = options["CLIENT_ID"];
-	login.client_secret = options["CLIENT_SECRET"];
 	login.callback = options["CALLBACK"];
 	login.session = options["SESSION"];
 	if (!QuackapiProviderUrlAllowed("ISSUER", login.issuer, error) ||
@@ -672,9 +678,10 @@ string ReadLoginOptions(string &rest, QuackapiLoginOptions &login) {
 }
 
 //! Grammar:
-//!   CREATE [OR REPLACE] LOGIN <name> AT '<path>' ( ISSUER '<iss>', CLIENT_ID '<id>' [, CLIENT_SECRET '<secret>'],
+//!   CREATE [OR REPLACE] LOGIN <name> AT '<path>' ( ISSUER '<iss>', CLIENT_ID '<id>' [, CLIENT_SECRET <secret>],
 //!     CALLBACK '<address>', SESSION <auth> [, SCOPE '<scopes>'] [, CLAIMS '<a, b>'] [, RETURN_TO '<path>']
 //!     [, EXPIRES <seconds>] [, ALGORITHM RS256 | ES256] );
+//!     <secret>: '<text>' | getenv('<NAME>')
 //!   DROP LOGIN <name>;
 ParserExtensionParseResult LoginDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -738,6 +745,7 @@ string LoginStatement::Apply(ClientContext &context) {
 	if (!error.empty()) {
 		throw InvalidInputException(error);
 	}
+	login.client_secret.Read(db);
 	// Refuses a name or path that another route has, so the login is only registered once its routes are.
 	state.AddRoutes(LoginRoutes(login), or_replace);
 	registry->Set(login);

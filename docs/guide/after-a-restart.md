@@ -62,7 +62,15 @@ Before you restore a file that you did not make, read it with `FROM quackapi_sav
 
 ## Secrets
 
-**JWT secrets are not saved.** A database file gets copied and shared, and the secret would let anyone who has it sign in as any user. After a restore the scheme exists and refuses every token until you set the secret again:
+**Take secrets from the environment, and a restart needs no extra step:**
+
+```sql
+CREATE AUTH site AS JWT (SECRET getenv('JWT_SECRET'));
+```
+
+The file then holds the name `JWT_SECRET` and never the value. Each restore reads the variable again, for the secrets of [JWT schemes](auth.md#keep-the-secret-out-of-your-sql), [logins](auth.md#signing-in-from-a-browser) and [webhooks](webhooks.md). If it is not set by then, `quackapi_restore()` names it and everything that needs it is refused.
+
+**A secret written in the statement is not saved.** A database file gets copied and shared, and the secret would let anyone who has it sign in as any user. After a restore the scheme exists and refuses every request, a login refuses every sign-in, and a webhook's messages are not sent, until you set the secret again:
 
 ```sql
 LOAD quackapi;
@@ -71,9 +79,9 @@ CREATE OR REPLACE AUTH site AS JWT (SECRET 'your-secret');
 FROM quackapi_serve(8000);
 ```
 
-The secrets of `HMAC` schemes and of [webhooks](webhooks.md) are left out too. Until you create them again, the scheme refuses every request and the webhook's messages are not sent. So are the headers of a [mount](from-fastapi.md), which answers 503 until you create it again.
+The headers that a [mount](from-fastapi.md) sends are secrets as well. A mount restored without them answers 503 until you create it again.
 
-If only people you trust can read the file, `FROM quackapi_save(include_secrets := true)` stores secrets in it as plain text, and a restart needs no extra step. The file remembers this choice. `FROM quackapi_save(include_secrets := false)` takes them out again, but change the secret too: a copy can remain in unused parts of the file.
+If only people you trust can read the file, `FROM quackapi_save(include_secrets := true)` stores those secrets in it as plain text, and a restart needs no extra step. The file remembers this choice. `FROM quackapi_save(include_secrets := false)` takes them out again, but change the secret too: a copy can remain in unused parts of the file.
 
 **API keys are saved as SHA-256 hashes**, with their settings and their [usage](api-keys.md#after-a-restart). A long random key cannot be found from its hash. A short or guessable one can, so use random keys.
 

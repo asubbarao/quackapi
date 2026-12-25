@@ -72,6 +72,7 @@ set(EXTENSION_SOURCES
     src/quackapi_param.cpp
     src/quackapi_password.cpp
     src/quackapi_script.cpp
+    src/quackapi_secret.cpp
     src/quackapi_graphql.cpp
     src/quackapi_error_handler.cpp
     src/quackapi_json.cpp

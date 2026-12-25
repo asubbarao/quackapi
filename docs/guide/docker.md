@@ -59,6 +59,21 @@ To open a database with another name, give the whole command after the image nam
 docker run … quackapi /data/orders.duckdb -f /app/app.sql -f /usr/share/quackapi/serve.sql
 ```
 
+## Secrets
+
+Keep them out of `app.sql` and hand them to the container as environment variables:
+
+```sql
+CREATE AUTH staff AS JWT (SECRET getenv('JWT_SECRET'));
+```
+
+```sh
+docker run -p 127.0.0.1:8000:8000 -v ./app.sql:/app/app.sql:ro -v visits:/data --env-file secrets.env quackapi
+```
+
+`secrets.env` has one `NAME=value` per line. When a variable is missing, the container stops with an error that names
+it. [More about this](auth.md#keep-the-secret-out-of-your-sql).
+
 ## Your own server options
 
 If `app.sql` does not start a server, the container starts one on port 8000. To choose the

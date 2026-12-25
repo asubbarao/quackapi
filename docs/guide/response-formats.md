@@ -11,8 +11,9 @@
 | `FORMAT PARQUET` | A complete Parquet file |
 | `FORMAT ARROW` or Arrow `Accept` | Arrow IPC stream; `BLOB` columns are byte arrays in Arrow, not a raw file response |
 | `FORMAT binary` | Exact `BLOB` response body from one row (`body` plus optional `content_type`) |
-| single column `html` | `text/html; charset=utf-8` (raw string body) |
+| single column `html` | `text/html; charset=utf-8`, sent as it is: [escape what goes into it](html-pages.md) |
 | single column `text` | `text/plain; charset=utf-8` |
+| `response_status`, `response_headers` | The [status and more headers](headers-cookies-redirects.md#status-codes), decided by the handler |
 | `location` | `Location` header (use with `STATUS 3xx` for redirects) |
 | `set_cookie` / `set-cookie` | `Set-Cookie` header (stripped from JSON body) |
 
@@ -60,8 +61,8 @@ SELECT 42::BIGINT AS id, 'verified' AS label;
 ```
 
 Save the HTTP body directly as a `.parquet` file and open it with `read_parquet`.
-The URL suffix is optional; `FORMAT PARQUET` selects the encoding. A browser
-attachment filename is configured separately through `Content-Disposition`.
+The URL suffix is optional; `FORMAT PARQUET` selects the encoding. To name the
+file that a browser saves, see [a file under its own name](#a-file-under-its-own-name).
 DuckDB 2.0's native query submission and completion APIs write the Parquet file
 from the already executed result chunks. QuackAPI retains the completed file
 body before sending it; this is not progressive HTTP delivery.
@@ -119,5 +120,32 @@ A `GET` that asks for a part with `Range` gets that part as a 206, so downloads 
 runs and makes the whole body. `If-Range` is compared with the `ETag` or `Last-Modified` that the handler sets in
 `response_headers`. To cut the parts yourself, answer 206 with your own `Content-Range` and set `Accept-Ranges`; an
 answer with another status than 200, or with its own `Accept-Ranges`, is sent as it is. Other formats ignore `Range`.
+
+### A file under its own name
+
+A column `response_headers` can say what the browser calls the file it saves. This serves uploads that are kept in a
+table:
+
+```sql
+CREATE TABLE files (id INTEGER PRIMARY KEY, name VARCHAR, content_type VARCHAR, content BLOB);
+
+CREATE ROUTE download GET '/files/:id' FORMAT binary EMPTY STATUS 404 AS
+SELECT content AS body, content_type,
+       {'Content-Disposition': 'attachment; filename*=UTF-8''''' || url_encode(name),
+        'X-Content-Type-Options': 'nosniff'} AS response_headers
+FROM files WHERE id = $id::INTEGER;
+```
+
+```sh
+curl -i http://127.0.0.1:8000/files/1
+# Content-Type: application/pdf
+# Content-Disposition: attachment; filename*=UTF-8''R%C3%A9sum%C3%A9%202.pdf
+```
+
+`url_encode` keeps names with accents, spaces and quotes whole. With `inline` in place of `attachment` the browser shows
+the file, which is safe only for types that you choose: a stranger's HTML would run as a page of your site.
+
+### A file from another service
+
 To pass on a file from another service, `read_blob(url)` is enough when you need only the bytes. When you also need
 the status or headers, use [`quackapi_get`](../curl_httpfs.md), whose `body_blob` holds the exact bytes.

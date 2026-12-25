@@ -28,6 +28,8 @@ struct QuackapiDelivery;
 
 //! The options of CREATE AUTH ... AS HMAC, from '(' on. Returns an error message, or an empty string.
 string QuackapiParseHmacAuth(string &rest, QuackapiAuth &auth);
+//! Why the secrets of an HMAC scheme cannot be used, or "".
+string QuackapiCheckHmacSecrets(const QuackapiAuth &auth);
 //! "standard", "stripe", "github" or "slack".
 const char *QuackapiSignatureStyleName(QuackapiSignatureStyle style);
 //! Checks the signature of `body`. The claims of a valid one are sub (the scheme's name), and webhook_id and
