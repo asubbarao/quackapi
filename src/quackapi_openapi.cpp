@@ -147,6 +147,9 @@ public:
 		auto own = duckdb_yyjson::yyjson_obj_get(duckdb_yyjson::yyjson_obj_get(root, "components"), "schemas");
 		size_t index, count;
 		duckdb_yyjson::yyjson_val *key, *value;
+		if (!own) {
+			return;
+		}
 		yyjson_obj_foreach(own, index, count, key, value) {
 			reserved.insert(duckdb_yyjson::yyjson_get_str(key));
 		}
