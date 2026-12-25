@@ -122,15 +122,17 @@ QuackapiAnswerColumns QuackapiDescribeAnswer(Connection &con, const QuackapiRout
 	return columns;
 }
 
-void QuackapiCheckReturns(const QuackapiRoute &route, const QuackapiAnswerColumns &columns) {
+void QuackapiCheckReturns(QuackapiRoute &route, const QuackapiAnswerColumns &columns) {
 	if (route.returns.empty()) {
 		return;
 	}
+	// Names first, for a message of their own.
 	vector<string> declared;
 	for (auto &column : route.returns) {
 		declared.push_back(column.name);
+		column.open = true;
 	}
-	if (!QuackapiAnswersReturns(route.returns, columns.names)) {
+	if (!QuackapiAnswersReturns(route.returns, columns)) {
 		throw InvalidInputException("Route \"%s\" declares RETURNS (%s), but its handler answers: %s", route.name,
 		                            Names(declared), Names(DataNames(columns.names)));
 	}
@@ -140,7 +142,8 @@ void QuackapiCheckReturns(const QuackapiRoute &route, const QuackapiAnswerColumn
 			continue;
 		}
 		auto &column = route.returns[next++];
-		if (TypeKnown(columns.types[i]) && columns.types[i] != column.type) {
+		column.open = !TypeKnown(columns.types[i]);
+		if (!column.open && columns.types[i] != column.type) {
 			throw InvalidInputException(
 			    "Route \"%s\" declares column %s as %s, but its handler answers %s. Change one of them, or cast the "
 			    "column: %s::%s",
@@ -150,13 +153,14 @@ void QuackapiCheckReturns(const QuackapiRoute &route, const QuackapiAnswerColumn
 	}
 }
 
-bool QuackapiAnswersReturns(const vector<QuackapiReturnColumn> &returns, const vector<string> &names) {
+bool QuackapiAnswersReturns(const vector<QuackapiReturnColumn> &returns, const QuackapiAnswerColumns &columns) {
 	idx_t next = 0;
-	for (auto &name : names) {
-		if (QuackapiControlColumns::IsControl(name)) {
+	for (idx_t i = 0; i < columns.names.size(); i++) {
+		if (QuackapiControlColumns::IsControl(columns.names[i])) {
 			continue;
 		}
-		if (next >= returns.size() || !StringUtil::CIEquals(returns[next].name, name)) {
+		if (next >= returns.size() || !StringUtil::CIEquals(returns[next].name, columns.names[i]) ||
+		    (!returns[next].open && TypeKnown(columns.types[i]) && columns.types[i] != returns[next].type)) {
 			return false;
 		}
 		next++;

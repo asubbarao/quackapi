@@ -1,0 +1,35 @@
+# name: test/sql/quackapi_check_graphql.test
+# description: quackapi_check() and quackapi_route_dependencies() know the tables of /graphql
+# group: [sql]
+
+require quackapi
+
+require json
+
+# The tables of /graphql, each under its own name.
+statement ok
+CREATE TABLE shown(id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+CREATE VIEW shown_view AS SELECT id, name FROM shown;
+
+statement ok
+CREATE GRAPHQL FOR TABLE shown_view;
+
+query IIII
+SELECT name, method, path, status FROM quackapi_check() WHERE kind = 'graphql' AND name = 'shown_view';
+----
+shown_view	POST	/graphql	ok
+
+query I
+SELECT count(*) > 0 FROM quackapi_route_dependencies() WHERE kind = 'graphql' AND name = 'shown_view' AND object_name = 'shown';
+----
+true
+
+statement ok
+DROP TABLE shown;
+
+query I
+SELECT status FROM quackapi_check() WHERE kind = 'graphql' AND name = 'shown_view';
+----
+broken

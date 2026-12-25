@@ -27,7 +27,8 @@ CREATE ROUTE person GET '/people/:id' RETURNS (id INTEGER, name VARCHAR) ENVELOP
 SELECT * FROM people WHERE id = $id;
 ```
 
-If someone adds a `password` column to `people` later, this route answers 500 instead of sending it. Without `RETURNS`,
+If someone adds a `password` column to `people` later, or changes the type of `name`, this route answers 500 instead of
+sending it. Without `RETURNS`,
 `SELECT *` would. The API description uses the declaration, and columns that shape the answer, such as `set_cookie`,
 are not part of it.
 

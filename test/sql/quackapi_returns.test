@@ -246,3 +246,65 @@ statement error
 CREATE ROUTE bad GET '/bad' PARAM n INTEGER MULTIPLE_OF 0 AS SELECT $n AS n;
 ----
 MULTIPLE_OF expects a number above 0
+
+# The types hold after the route is made too, for a whole answer and for a streamed one.
+statement ok
+CREATE TABLE goods (id INTEGER PRIMARY KEY, price INTEGER);
+
+statement ok
+INSERT INTO goods VALUES (1, 5);
+
+statement ok
+CREATE ROUTE prices GET '/prices' RETURNS (price INTEGER) AS SELECT price FROM goods;
+
+statement ok
+CREATE ROUTE price_stream GET '/price-stream' RETURNS (price INTEGER) WITH (stream := true) AS SELECT price FROM goods;
+
+statement ok
+CREATE ROUTE price_add POST '/prices' RETURNS (price INTEGER) AS INSERT INTO goods VALUES (2, 6) RETURNING price;
+
+# Nothing says the type of $x, so its text is the promise.
+statement ok
+CREATE ROUTE untyped GET '/untyped' RETURNS (x VARCHAR, n INTEGER) AS SELECT $x AS x, 1 AS n;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/untyped?x=5');
+----
+[{"x":"5","n":1}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/prices');
+----
+[{"price":5}]
+
+statement ok
+ALTER TABLE goods ALTER price TYPE VARCHAR;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/prices');
+----
+500	{"detail":"Route prices no longer answers the columns its RETURNS declares"}
+
+query I
+SELECT status FROM quackapi_request('GET', '/price-stream');
+----
+500
+
+query I
+SELECT status FROM quackapi_request('POST', '/prices');
+----
+500
+
+# The write went with it.
+query I
+SELECT count(*) FROM goods;
+----
+1
+
+query II
+SELECT name, status FROM quackapi_check() WHERE name IN ('prices', 'price_stream', 'price_add', 'untyped') ORDER BY name;
+----
+price_add	broken
+price_stream	broken
+prices	broken
+untyped	ok

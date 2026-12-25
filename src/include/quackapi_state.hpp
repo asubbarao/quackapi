@@ -175,6 +175,8 @@ struct QuackapiReturnColumn {
 	string type_name;
 	//! Set from type_name when the route is created.
 	LogicalType type;
+	//! Nothing said the handler's type when the route was created, so requests are not held to `type`.
+	bool open = true;
 };
 
 //! One durable job queue registered via CREATE QUEUE.

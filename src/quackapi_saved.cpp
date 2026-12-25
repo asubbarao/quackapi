@@ -279,9 +279,10 @@ void Fields(V &v, QuackapiTableApi &table_api) {
 
 template <class V>
 void Fields(V &v, QuackapiReturnColumn &column) {
-	auto &[name, type_name, type] = column;
+	auto &[name, type_name, type, open] = column;
 	v.Field("name", name);
 	v.Field("type_name", type_name);
+	v.Field("open", open);
 	// Register works this out again from type_name.
 	(void)type;
 }

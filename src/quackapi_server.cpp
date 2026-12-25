@@ -7678,7 +7678,8 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 			                                                            : QuackapiRowFormat::JSON_OBJECT;
 			rows = make_shared_ptr<QuackapiTextStream>(stream_con, *route.handler_sql, *route.named_values, format);
 		}
-		if (!match.route->returns.empty() && !QuackapiAnswersReturns(match.route->returns, rows->Names())) {
+		if (!match.route->returns.empty() &&
+		    !QuackapiAnswersReturns(match.route->returns, {rows->Names(), rows->Types()})) {
 			throw InvalidInputException("Route %s no longer answers the columns its RETURNS declares",
 			                            match.route->name);
 		}
@@ -7821,7 +7822,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 	{
 		auto names = QuackapiNames(direct ? direct->names : result->GetNames());
 		const auto &types = direct ? direct->types : result->GetTypes();
-		if (!match.route->returns.empty() && !QuackapiAnswersReturns(match.route->returns, names)) {
+		if (!match.route->returns.empty() && !QuackapiAnswersReturns(match.route->returns, {names, types})) {
 			SetInternalError(options, res,
 			                 "Route " + match.route->name + " no longer answers the columns its RETURNS declares");
 			finish();
