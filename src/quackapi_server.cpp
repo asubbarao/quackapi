@@ -95,6 +95,15 @@ namespace duckdb {
 //! A request or an answer of this size leaves memory behind worth handing back; see QuackapiReturnFreedMemory.
 static constexpr size_t LARGE_REQUEST_BYTES = 1024 * 1024;
 
+//! What the client sent. A form's files are not in the body.
+static size_t ReceivedBytes(const quackapi_httplib::Request &req) {
+	auto bytes = req.body.size();
+	for (auto &file : req.form.files) {
+		bytes += file.second.content.size();
+	}
+	return bytes;
+}
+
 //! Who opened a stream, and the middleware context of its session.
 struct QuackapiStreamAccess {
 	QuackapiAuthResult auth;
@@ -4437,7 +4446,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	bool own_answer = false;
 	auto finish = [&]() {
 		stages.Enter(QuackapiStage::FINISH);
-		if (req.body.size() + res.body.size() >= LARGE_REQUEST_BYTES) {
+		if (ReceivedBytes(req) + res.body.size() >= LARGE_REQUEST_BYTES) {
 			QuackapiNoteLargeRequest();
 		}
 		if (after_middleware) {
@@ -7733,10 +7742,11 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 	}
 	StartStreaming(run.live_request);
 	auto sent_bytes = make_shared_ptr<idx_t>(0);
+	auto made_bytes = make_shared_ptr<idx_t>(first.size());
 	const auto status = res.status;
 	res.set_chunked_content_provider(
 	    content_type,
-	    [this, source, compressor, sent_bytes, place, piece = std::move(first), more,
+	    [this, source, compressor, sent_bytes, made_bytes, place, piece = std::move(first), more,
 	     query_timeout_ms = QueryTimeoutMs(run, options)](size_t, quackapi_httplib::DataSink &sink) mutable -> bool {
 		    // Returning false drops the connection without the closing chunk, so that a client can tell a
 		    // failed answer from a complete one.
@@ -7751,6 +7761,7 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 					    deadline = make_uniq<QuackapiQueryDeadline>(*connection, query_timeout_ms);
 				    }
 				    more = source->Next(piece);
+				    *made_bytes += piece.size();
 			    }
 			    if (compressor && (!piece.empty() || !more)) {
 				    piece = compressor->Add(piece, !more);
@@ -7769,8 +7780,12 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 		    }
 		    return true;
 	    },
-	    [this, source, sent_bytes, status, req, t0, received_at_micros, request_id, route_name, route_path, trace_id,
-	     span_id, parent_span_id, sampled, stages, execution_path](bool) mutable {
+	    [this, source, sent_bytes, made_bytes, status, req, t0, received_at_micros, request_id, route_name, route_path,
+	     trace_id, span_id, parent_span_id, sampled, stages, execution_path](bool) mutable {
+		    if (*made_bytes >= LARGE_REQUEST_BYTES) {
+			    // At its end, because an endless stream of small events would keep all other memory waiting.
+			    QuackapiNoteLargeRequest();
+		    }
 		    quackapi_httplib::Response completed;
 		    completed.status = status;
 		    completed.set_header("Content-Length", std::to_string(*sent_bytes));
