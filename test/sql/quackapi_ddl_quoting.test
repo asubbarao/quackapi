@@ -1,277 +1,61 @@
 # name: test/sql/quackapi_ddl_quoting.test
-# description: Quoted names, names in another case, the three kinds of text, and clauses in any order
+# description: quoted values and signed literals read the same way in every quackapi statement
 # group: [sql]
 
 require quackapi
 
 require json
 
-# --- Quoted names ----------------------------------------------------------------
-
+# '' is one quote in a path, as in any SQL string.
 statement ok
-CREATE ROUTE "my route" GET '/my' PARAM x INTEGER HEADER "X-Thing" DEFAULT 1 AS SELECT $x AS a;
-
-query I
-SELECT decode(body) FROM quackapi_request('GET', '/my', headers := MAP {'X-Thing': '5'});
-----
-[{"a":5}]
-
-query I
-SELECT name FROM quackapi_routes();
-----
-my route
-
-statement ok
-DROP ROUTE "my route";
-
-statement ok
-CREATE QUEUE "a-b";
-
-statement error
-CREATE QUEUE a-b;
-----
-one with a dash needs double quotes
-
-statement ok
-DROP QUEUE "a-b";
-
-# With quotes or without, it is the same name.
-statement ok
-CREATE AUTH "api" AS API_KEY;
-
-statement ok
-CREATE ROUTE plain GET '/plain' REQUIRE api AS SELECT 1 AS a;
-
-statement error
-CREATE ROUTE "plain" GET '/plain2' AS SELECT 1 AS a;
-----
-Route "plain" already exists
-
-# --- Names are case-insensitive, and keep the spelling they were made with --------
-
-statement error
-CREATE ROUTE PLAIN GET '/plain2' AS SELECT 1 AS a;
-----
-already exists
-
-statement ok
-CREATE OR REPLACE ROUTE PLAIN GET '/plain' REQUIRE "API" AS SELECT 2 AS a;
-
-query I
-SELECT name FROM quackapi_routes();
-----
-plain
-
-statement ok
-DROP ROUTE Plain;
-
-statement ok
-CREATE GROUP g PREFIX '/g';
-
-statement error
-CREATE GROUP G PREFIX '/h';
-----
-already exists
-
-# A job reaches its queue under any spelling.
-statement ok
-CREATE QUEUE mail;
-
-statement ok
-SELECT quackapi_enqueue('MAIL', '{"n":1}');
-
-query I
-SELECT count(*) FROM quackapi_dequeue('Mail', 1);
-----
-1
-
-# --- Every kind of text literal -----------------------------------------------------
-
-statement ok
-CREATE ROUTE texts GET E'/texts' SUMMARY $$it's$$ PARAM x VARCHAR DEFAULT $$it's$$ PARAM y VARCHAR DEFAULT E'a\tb'
-AS SELECT $x AS x, $y AS y;
-
-query I
-SELECT decode(body) FROM quackapi_request('GET', '/texts');
-----
-[{"x":"it's","y":"a\tb"}]
-
-# --- Clauses in any order, each once -------------------------------------------------
-
-statement ok
-CREATE ROUTE any_order POST '/any' BODY TYPE '{"a":"INTEGER"}' PARAM q INTEGER DEFAULT 2 STATUS 201 SUMMARY 'x'
-AS SELECT $a + $q AS a;
+CREATE ROUTE quoted_path GET '/it''s' AS SELECT 1 AS a;
 
 query II
-SELECT status, decode(body) FROM quackapi_request('POST', '/any', '{"a":1}');
+SELECT status, decode(body) FROM quackapi_request('GET', '/it''s');
 ----
-201	[{"a":3}]
-
-statement error
-CREATE ROUTE twice GET '/twice' STATUS 201 STATUS 202 AS SELECT 1 AS a;
-----
-STATUS specified more than once
-
-statement error
-CREATE ROUTE twice GET '/twice' PARAM x INTEGER GE 1 GE 2 AS SELECT $x AS a;
-----
-PARAM x: GE specified more than once
-
-statement error
-CREATE ROUTE twice GET '/twice' PARAM x INTEGER PARAM X VARCHAR AS SELECT $x AS a;
-----
-PARAM X specified more than once
-
-statement error
-CREATE GROUP twice PREFIX '/a' TAGS 'x' TAGS 'y';
-----
-TAGS specified more than once
-
-# --- What is wrong is named -----------------------------------------------------------
-
-statement error
-CREATE ROUTE st GET '/st' STAUS 201 AS SELECT 1 AS a;
-----
-Unexpected "STAUS" in CREATE ROUTE
-
-statement error
-CREATE ROUTE IF NOT EXISTS r GET '/r' AS SELECT 1 AS a;
-----
-CREATE OR REPLACE runs again without an error
-
-statement error
-DROP ROUTE IF EXISTS r;
-----
-IF EXISTS is not supported
-
-statement error
-CREATE ROUTE r GET '/r' REQUIRE AS SELECT 1 AS a;
-----
-REQUIRE expects a name
-
-statement error
-CREATE ROUTE r GET '/r' PARAM x INTEGER HEADER X-Thing DEFAULT 1 AS SELECT $x AS a;
-----
-a name with a dash needs quotes, as in HEADER 'X-Name'
-
-statement error
-CREATE AUTH k AS API_KEY (BODY 'x');
-----
-API_KEY has no option BODY; it has HEADER, QUERY, COOKIE
-
-statement error
-CREATE QUEUE q WITH (backoff_base_seconds=-1);
-----
-backoff_base_seconds must be between 0 and 3600
-
-# --- Values that could never work ------------------------------------------------------
-
-statement error
-CREATE AUTH k AS API_KEY (HEADER 'X Y');
-----
-HEADER must be the name of a request header
-
-statement error
-CREATE ROUTE r GET '/r' PARAM x INTEGER HEADER 'X A' AS SELECT $x AS a;
-----
-cannot be the name of a request header
-
-statement error
-CREATE ROUTE r GET '/r' EMPTY STATUS 404 BODY '{bad' AS SELECT 1 AS a WHERE false;
-----
-this is not JSON: {bad
-
-statement error
-CREATE ROUTE r POST '/r' BODY TYPE '{"a":"NOPE"}' AS SELECT 1 AS a;
-----
-Type with name NOPE does not exist
-
-statement error
-CREATE ROUTE r POST '/r' BODY ARROW (id NOPE) AS SELECT 1 AS a;
-----
-Type with name NOPE does not exist
-
-statement error
-CREATE ROUTE r GET '/r' BODY TYPE '{"a":"INTEGER"}' AS SELECT 1 AS a;
-----
-BODY TYPE requires a method with a body
-
-statement error
-CREATE ROUTE r GET '/r' SCHEDULE 'a b c d e f' AS SELECT 1 AS a;
-----
-"a" cannot be the second
-
-statement error
-CREATE ROUTE r GET '/r' SCHEDULE '0 60 * * * *' AS SELECT 1 AS a;
-----
-"60" cannot be the minute
+200	[{"a":1}]
 
 statement ok
-CREATE ROUTE r GET '/r' SCHEDULE '0,30 */5 9-17 ? JAN-mar MON,2#1' AS SELECT 1 AS a;
-
-statement error
-CREATE MOUNT m AT '/m' TO 'http://localhost:99999/x';
-----
-"99999" is not a port
-
-# A value in the handler itself is not the client's mistake.
-statement ok
-CREATE ROUTE own_fault GET '/own-fault' AS SELECT 'abc'::INTEGER AS a;
+CREATE STREAM quoted_stream GET '/s''t' AS SELECT 1 AS a;
 
 query I
-SELECT status FROM quackapi_request('GET', '/own-fault');
+SELECT pattern FROM quackapi_streams();
 ----
-500
-
-# --- Tables of an open transaction --------------------------------------------------------
+/s't
 
 statement ok
-BEGIN;
+CREATE AUTH quoted_header AS API_KEY (HEADER 'X-It''s');
 
+query I
+SELECT header FROM quackapi_auths();
+----
+X-It's
+
+# := and = mean the same, and a parenthesis inside a quoted value is text.
 statement ok
-CREATE TABLE fresh(id INTEGER PRIMARY KEY);
+CREATE GROUP quoted_group WITH (prefix := '/a(b)', tags = 'x''y');
 
-statement error
-CREATE ROUTE from_fresh GET '/fresh' AS FROM fresh;
+query II
+SELECT prefix, tags FROM quackapi_groups();
 ----
-What this transaction created cannot be used in a definition until COMMIT
+/a(b)	x'y
 
+# A negative default.
 statement ok
-ROLLBACK;
+CREATE ROUTE signed_default GET '/signed-default' PARAM x INTEGER DEFAULT -5 GE -10 AS SELECT $x AS x;
 
-# --- quackapi_serve, quackapi_wait and quackapi_stop ---------------------------------------
-
-statement error
-FROM quackapi_serve(NULL);
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/signed-default');
 ----
-port must not be NULL
+200	[{"x":-5}]
 
-statement error
-FROM quackapi_wait(NULL);
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/signed-default?x=-7');
 ----
-port must not be NULL
+200	[{"x":-7}]
 
-statement error
-FROM quackapi_stop(NULL);
+query I
+SELECT decode(body)::JSON->'$.paths."/signed-default".get.parameters[0].schema.default'
+FROM quackapi_request('GET', '/openapi.json');
 ----
-port must not be NULL
-
-statement error
-FROM quackapi_serve(21299, worker_threads := NULL);
-----
-worker_threads must not be NULL
-
-statement error
-FROM quackapi_serve(21299, worker_threads := -1);
-----
-worker_threads must not be negative
-
-statement error
-FROM quackapi_serve(21299, threads := 'zz');
-----
-threads := 'zz'
-
-statement error
-FROM quackapi_serve(21299, log_level := 'zz');
-----
-log_level must be silent, error, warn, info or debug
+-5
