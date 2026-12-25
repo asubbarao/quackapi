@@ -171,7 +171,8 @@ def the_body_of_a_refused_upgrade_is_not_a_request():
 def websocket_close_reason(port, path, text):
     """Send one masked text message and return everything the server sends until it hangs up."""
     mask = b"\x01\x02\x03\x04"
-    frame = bytes([0x81, 0x80 | len(text)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(text))
+    size = bytes([0x80 | len(text)]) if len(text) < 126 else b"\xff" + len(text).to_bytes(8, "big")
+    frame = b"\x81" + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(text))
     with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
         client.sendall(upgrade_request(path, "x"))
         answer = b""
@@ -198,13 +199,8 @@ def a_websocket_error_honours_hide_errors():
 
 def a_websocket_message_has_the_nesting_limit():
     message = b"[" * 40_000 + b"]" * 40_000
-    frame = b"\x81\xff" + len(message).to_bytes(8, "big") + bytes(4) + message
-    with socket.create_connection(("127.0.0.1", OPEN), timeout=20) as client:
-        client.sendall(upgrade_request("/deep", "x"))
-        while b"\r\n\r\n" not in client.recv(4096):
-            pass
-        client.sendall(frame)
-        check(b"nested more than 256 levels" in client.recv(4096), "a deeply nested message")
+    reason = websocket_close_reason(OPEN, "/deep", message)
+    check("nested more than 256 levels" in reason, f"a deeply nested message: {reason}")
 
 
 def an_ipv6_customer_is_one_client():
