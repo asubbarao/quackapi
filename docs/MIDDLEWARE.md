@@ -75,7 +75,8 @@ Output is deliberately bounded: 64 definitions per database, 16 KiB SQL per
 definition, 64 returned rows per invocation, 8 KiB per response header, and a
 1 MiB blocking body. Invalid control types, duplicate control columns, unsafe
 header names, CR/LF header values, hop-by-hop headers, SQL errors, policy
-rewrite failures, and deadline expiry fail closed with a sanitized response.
+rewrite failures, and deadline expiry fail closed with a sanitized response. The
+server's stderr says which middleware failed and why.
 Middleware SQL uses the same row-access and masking-policy rewrite as route
 SQL. Authentication always runs before middleware, so a middleware cannot
 bypass a route's auth requirement or manufacture claims.

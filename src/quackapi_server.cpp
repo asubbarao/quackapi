@@ -4063,7 +4063,7 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 			QuackapiQueryDeadline deadline(*pending->con, options.query_timeout_ms);
 			auto result = pending->prepared->Execute(pending->named_values);
 			if (result->HasError()) {
-				ws.close(CloseStatus::InternalError, WebSocketCloseReason(result->GetError()));
+				fail(result->GetError());
 				return false;
 			}
 			auto names = QuackapiNames(result->GetNames());
@@ -4090,7 +4090,7 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 			}
 			return true;
 		} catch (std::exception &ex) {
-			ws.close(CloseStatus::InternalError, WebSocketCloseReason(ex.what()));
+			fail(ErrorData(ex).Message());
 			return false;
 		}
 	};
@@ -4140,7 +4140,7 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 			}
 		}
 	} catch (std::exception &ex) {
-		ws.close(CloseStatus::InternalError, WebSocketCloseReason(ex.what()));
+		fail(ErrorData(ex).Message());
 	} catch (...) {
 		ws.close(CloseStatus::InternalError, "unknown exception");
 	}
@@ -7601,7 +7601,6 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			           StringUtil::Contains(err_lower, "binder error") ||
 			           StringUtil::Contains(err_lower, "out of range")) {
 				// Likely client-driven; prefer 422 over Internal Server Error.
-				fprintf(stderr, "quackapi: client-input execute error → 422: %s\n", err.c_str());
 				string loc_kind = "query";
 				string pname = "_";
 				idx_t best_len = 0;
@@ -7618,7 +7617,6 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 					// handler raised error() deliberately): the client cannot be
 					// blamed, so this is a handler bug → 500, not a 422 with a
 					// fabricated param location.
-					fprintf(stderr, "quackapi: handler error (no client value implicated) → 500: %s\n", err.c_str());
 					SetInternalError(options, res, err);
 				} else {
 					SetJson(res, 422, ValidationErrorJson(loc_kind, pname, err, "value_error"));
@@ -7698,6 +7696,7 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	for (auto &header : rows->Control().Headers()) {
 		res.set_header(header.first, header.second);
 	}
+					fprintf(stderr, "quackapi: client-input execute error → 422: %s\n", err.c_str());
 	SendInPieces(run, std::move(rows), std::move(place), std::move(first), more);
 }
 
