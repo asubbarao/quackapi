@@ -429,6 +429,112 @@ def test_body_is_no_request(start):
     app.close()
 
 
+def test_rate_limit_of_many_clients(start):
+    """After very many clients in one window, the next one is still served, and a client is an IPv6 network."""
+    app = start(
+        "CREATE ROUTE daily GET '/daily' RATE LIMIT 2 PER 86400 AS SELECT 1 AS n;"
+        "CREATE ROUTE token GET '/token' RATE LIMIT 2 PER 86400 AS SELECT 1 AS n;",
+        ", trusted_proxies := '127.0.0.1'",
+    )
+
+    def ask(path, addresses):
+        """The statuses, over one connection."""
+        requests = "".join(f"GET {path} HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {one}\r\n\r\n" for one in addresses)
+        with raw(app.port) as client, client.makefile("rb") as answers:
+            sender = threading.Thread(target=client.sendall, args=(requests.encode(),))
+            sender.start()
+            statuses = []
+            for _ in addresses:
+                statuses.append(int(answers.readline().split()[1]))
+                length = 0
+                while (line := answers.readline().lower()) != b"\r\n":
+                    if line.startswith(b"content-length:"):
+                        length = int(line.split(b":")[1])
+                answers.read(length)
+            sender.join()
+            return statuses
+
+    assert ask("/token", ["9.9.9.9"] * 3) == [200, 200, 429]
+    many = [f"10.{n >> 16}.{n >> 8 & 255}.{n & 255}" for n in range(100_500)]
+    parts = [many[at : at + 5000] for at in range(0, len(many), 5000)]
+    with ThreadPoolExecutor(8) as pool:
+        for statuses in pool.map(lambda part: ask("/daily", part), parts):
+            assert set(statuses) == {200}, "a new client was turned away"
+    assert ask("/token", ["9.9.9.9"]) == [429], "clients of one route reset the count of another"
+    assert ask("/token", ["2001:db8::1", "2001:db8::2", "2001:db8:0:0:9::3", "2001:db8:0:1::1"]) == [200, 200, 429, 200]
+    app.close()
+
+
+def test_delete_that_enqueues(start):
+    """A DELETE holds a lock that a checkpoint waits for, and here the statement's own function commits enough for one."""
+    with tempfile.TemporaryDirectory() as folder:
+        app = start(
+            "CREATE QUEUE q; CREATE TABLE outbox AS SELECT i AS id, repeat('x', 20000) AS message FROM range(300) t(i);"
+            "CREATE TABLE sent (message VARCHAR); CHECKPOINT; SET checkpoint_threshold = '1MB';"
+            "CREATE ROUTE send POST '/send' AS DELETE FROM outbox"
+            " WHERE quackapi_enqueue('q', to_json(message)) IS NOT NULL RETURNING id;"
+            "CREATE ROUTE run POST '/run' AS DELETE FROM outbox"
+            " WHERE quackapi_selfdispatch(format('INSERT INTO sent VALUES (''{}'')', message)).status = 200 RETURNING id;",
+            database=Path(folder, "app.db"),
+        )
+        for path in ("/send", "/run"):
+            client = http.client.HTTPConnection("127.0.0.1", app.port, timeout=25)
+            client.request("POST", path)
+            response = client.getresponse()
+            body = response.read()
+            assert response.status in (200, 201) and len(json.loads(body)) == 300, body[:300]
+            app.sql("INSERT INTO outbox SELECT i, repeat('y', 20000) FROM range(300) t(i);")
+        assert app.sql("SELECT count(*)::INT AS n FROM quackapi_jobs;")[0]["n"] == 300
+        assert app.sql("SELECT count(*)::INT AS n FROM sent;")[0]["n"] == 300
+        app.close()
+
+
+def test_silent_provider(start):
+    """Requests whose tokens can't be checked, because the provider hangs, leave the other routes alone."""
+    provider = socket.create_server(("127.0.0.1", 0), backlog=200)
+    app = start(
+        f"CREATE AUTH people AS JWT (JWKS 'http://127.0.0.1:{provider.getsockname()[1]}/keys', ALGORITHM RS256,"
+        " ISSUER 'i', AUDIENCE 'a');"
+        "CREATE ROUTE mine GET '/mine' REQUIRE people AS SELECT 1 AS n;"
+        "CREATE ROUTE open GET '/open' AS SELECT 1 AS n;",
+        ", worker_threads := 4",
+    )
+    header = {"alg": "RS256", "kid": "a"}
+    claims = {"sub": "ann", "iss": "i", "aud": "a", "exp": int(time.time()) + 600}
+    parts = (json.dumps(header).encode(), json.dumps(claims).encode(), b"x" * 256)
+    bearer = b".".join(base64.urlsafe_b64encode(part).rstrip(b"=") for part in parts).decode()
+
+    def get(path, headers=None):
+        client = http.client.HTTPConnection("127.0.0.1", app.port, timeout=60)
+        client.request("GET", path, headers=headers or {})
+        status = client.getresponse().status
+        client.close()
+        return status
+
+    # The first one learns that the provider does not answer.
+    assert get("/mine", {"Authorization": f"Bearer {bearer}"}) >= 400
+    stop = time.monotonic() + 8
+
+    def ask():
+        while time.monotonic() < stop:
+            get("/mine", {"Authorization": f"Bearer {bearer}"})
+
+    clients = [threading.Thread(target=ask, daemon=True) for _ in range(12)]
+    for client in clients:
+        client.start()
+    slowest = 0
+    while time.monotonic() < stop:
+        started = time.monotonic()
+        assert get("/open") == 200
+        slowest = max(slowest, time.monotonic() - started)
+        time.sleep(0.05)
+    for client in clients:
+        client.join()
+    assert slowest < 2, f"another route waited {slowest:.1f} s for the identity provider"
+    app.close()
+    provider.close()
+
+
 def listening(port):
     try:
         raw(port).close()

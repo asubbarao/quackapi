@@ -626,6 +626,7 @@ bool OnlyKeepsConnections(ClientContext &context, const string &extension) {
 constexpr std::chrono::seconds QuackapiKeptConnections::IDLE;
 constexpr std::chrono::seconds QuackapiKeptConnections::LIFETIME;
 constexpr idx_t QuackapiKeptConnections::MAX_KEPT;
+constexpr std::chrono::seconds QuackapiKeptConnections::TABLES_LIFETIME;
 
 bool QuackapiKeptConnections::Take(const string &extension, const string &database, idx_t catalog, Kept &result,
                                    vector<Kept> &expired) {
@@ -636,6 +637,11 @@ bool QuackapiKeptConnections::Take(const string &extension, const string &databa
 		auto &entry = waiting[i];
 		const bool same = entry.extension == extension && entry.database == database;
 		if (now - entry.given > IDLE || (same && entry.catalog != catalog)) {
+			// One that the server's thread did not get to: it may be stuck with a host that is gone. At most one, and
+			// only for a request that needs the same database.
+			if (attendants > 0 && (!same || !expired.empty() || now - entry.given < 3 * IDLE)) {
+				continue;
+			}
 			expired.push_back(std::move(entry));
 			waiting.erase(waiting.begin() + NumericCast<int64_t>(i));
 		} else if (same && !found) {
@@ -787,6 +793,57 @@ static bool KeepsSessions(ClientContext &context) {
 	       BooleanValue::Get(keep_sessions);
 }
 
+void QuackapiKeptConnections::Tend(DatabaseInstance &db, const std::atomic<bool> &stopping) {
+	while (!stopping) {
+		Kept old;
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			const auto now = Clock::now();
+			auto entry =
+			    std::find_if(waiting.begin(), waiting.end(), [&](const Kept &kept) { return now - kept.given > IDLE; });
+			if (entry == waiting.end()) {
+				break;
+			}
+			old = std::move(*entry);
+			waiting.erase(entry);
+		}
+		Connection con(db);
+		con.context->RunFunctionInTransaction([&]() { BackToPool(*con.context, old); });
+	}
+	ForgetTables(db, Clock::now() - TABLES_LIFETIME);
+}
+
+bool QuackapiKeptConnections::ForgetTables(DatabaseInstance &db, Clock::time_point since) {
+	std::lock_guard<std::mutex> guard(tables_mutex);
+	if (tables_forgotten > since) {
+		return true;
+	}
+	if (Clock::now() - tables_forgotten < std::chrono::seconds(1)) {
+		// A route that is simply wrong fails like this on every request.
+		return false;
+	}
+	bool postgres = false, mysql = false;
+	for (auto &database : DatabaseManager::Get(db).GetDatabases()) {
+		if (!database->IsSystem() && !database->IsTemporary()) {
+			const auto type = database->GetCatalog().GetCatalogType();
+			postgres = postgres || type == "postgres";
+			mysql = mysql || type == "mysql";
+		}
+	}
+	tables_forgotten = Clock::now();
+	if (!postgres && !mysql) {
+		return false;
+	}
+	Connection con(db);
+	if (postgres) {
+		con.Query("FROM postgres_clear_cache()");
+	}
+	if (mysql) {
+		con.Query("FROM mysql_clear_cache()");
+	}
+	return true;
+}
+
 unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
                                                          const identifier_map_t<BoundParameterData> &values,
                                                          QuackapiKeptConnections *kept,
@@ -818,6 +875,12 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 	if (!con.IsAutoCommit() || con.HasActiveTransaction() || (pooled && !OnlyKeepsConnections(context, extension)) ||
 	    logger.ShouldLog(QueryLogType::NAME, QueryLogType::LEVEL) ||
 	    logger.ShouldLog(MetricsLogType::NAME, MetricsLogType::LEVEL)) {
+		return nullptr;
+	}
+	Value time_zone;
+	if (extension == "mysql" && context.TryGetCurrentSetting("mysql_session_time_zone", time_zone) &&
+	    !time_zone.IsNull() && !time_zone.ToString().empty()) {
+		// The extension sets it on the connections of its own transactions only.
 		return nullptr;
 	}
 

@@ -89,6 +89,16 @@ std::vector<QuackapiActiveRequest> QuackapiLive::ActiveRequests() const {
 	return result;
 }
 
+bool QuackapiLive::QueryRunsLonger(const string &route_name, std::chrono::seconds limit) const {
+	for (auto &request : ActiveRequests()) {
+		if (request.on_worker && request.route_name == route_name && request.stage == QuackapiRequestStage::QUERY &&
+		    request.stage_ms > 1000.0 * static_cast<double>(limit.count())) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool QuackapiLive::Cancel(const string &request_id) {
 	return !request_id.empty() && CancelRequests(&request_id);
 }

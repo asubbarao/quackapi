@@ -69,11 +69,25 @@ public:
 
 	//! The provider's endpoints, fetched when due. Null when they never could be; `error` says why.
 	shared_ptr<ProviderEndpoints> Endpoints(DatabaseInstance &db, string &error) {
-		std::lock_guard<std::mutex> guard(fetch_lock);
+		std::unique_lock<std::mutex> fetching(fetch_lock, std::try_to_lock);
+		std::unique_lock<std::mutex> guard(state_lock);
+		if (!fetching.owns_lock()) {
+			if (attempted) {
+				// Another request asks the provider. Waiting for it too would take one more worker.
+				error = discovery_error;
+				return endpoints;
+			}
+			guard.unlock();
+			fetching.lock();
+			guard.lock();
+		}
 		const bool due = !endpoints || SecondsSince(endpoints->fetched_at) >= DISCOVERY_REFRESH_SECONDS;
 		if (due && (!attempted || SecondsSince(attempted_at) >= DISCOVERY_RETRY_SECONDS)) {
 			auto fetched = make_shared_ptr<ProviderEndpoints>();
-			discovery_error = Discover(db, *fetched);
+			guard.unlock();
+			auto problem = Discover(db, *fetched);
+			guard.lock();
+			discovery_error = std::move(problem);
 			attempted = true;
 			attempted_at = steady::now();
 			if (discovery_error.empty()) {
@@ -152,8 +166,10 @@ private:
 		return "";
 	}
 
-	//! Held during a fetch: without the endpoints, no login of this name can go on anyway.
+	//! Held during a fetch, and taken before state_lock.
 	std::mutex fetch_lock;
+	//! Guards what follows.
+	std::mutex state_lock;
 	shared_ptr<ProviderEndpoints> endpoints;
 	string discovery_error;
 	bool attempted = false;

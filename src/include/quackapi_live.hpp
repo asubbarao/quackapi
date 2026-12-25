@@ -84,6 +84,8 @@ public:
 	//! A slot this registry lists for as long as the caller keeps it.
 	std::shared_ptr<QuackapiLiveSlot> AddSlot();
 	std::vector<QuackapiActiveRequest> ActiveRequests() const;
+	//! Whether a request of this route has been waiting for its SQL for longer than `limit`.
+	bool QueryRunsLonger(const string &route_name, std::chrono::seconds limit) const;
 	//! Interrupts the query of every request with this ID. False when none is running one.
 	bool Cancel(const string &request_id);
 	//! Interrupts the query of every request.

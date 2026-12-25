@@ -72,6 +72,12 @@ ALTER TABLE policy_users ADD ROW ACCESS POLICY tenant_isolation ON (tenant_id);
 ----
 Bound row access policy tenant_isolation on policy_users
 
+# With another number of columns, it would no longer fit the tables that it protects.
+statement error
+CREATE OR REPLACE ROW ACCESS POLICY tenant_isolation AS (tenant_id VARCHAR, id INTEGER) RETURNS BOOLEAN USING (true);
+----
+Take it off that table
+
 query I
 ALTER TABLE policy_users MODIFY COLUMN email SET MASKING POLICY mask_email;
 ----
