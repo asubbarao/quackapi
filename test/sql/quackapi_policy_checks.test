@@ -1,0 +1,136 @@
+# name: test/sql/quackapi_policy_checks.test
+# description: What CREATE POLICY and ALTER TABLE ... POLICY refuse, so that a typo cannot leave a table open
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE docs(id INTEGER, tenant VARCHAR, "Tenant Id" VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES (1, 'x', 'u'), (2, 'y', 'v');
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('keys', 'key-u', 'u');
+
+# --- Only the caller's claims may steer a policy -------------------------------
+
+statement error
+CREATE ROW ACCESS POLICY typo AS (tenant VARCHAR) RETURNS BOOLEAN USING (tenant = $claim_sub);
+----
+not $claim_sub, which a request could set
+
+statement error
+CREATE MASKING POLICY typo ON VARCHAR USING (CASE WHEN $role = 'admin' THEN val ELSE '***' END);
+----
+not $role, which a request could set
+
+# --- The expression is read when the policy is created --------------------------
+
+statement error
+CREATE ROW ACCESS POLICY broken AS (tenant VARCHAR) RETURNS BOOLEAN USING (tenant = );
+----
+Row access policy "broken": syntax error
+
+statement error
+CREATE ROW ACCESS POLICY broken AS (tenant VARCHAR) RETURNS BOOLEAN USING (nope = 1);
+----
+Referenced column "nope" not found
+
+statement error
+CREATE ROW ACCESS POLICY broken AS (tenant VARCHAR) RETURNS BOOLEAN USING ('text');
+----
+USING has to be a BOOLEAN, and this is a VARCHAR
+
+statement error
+CREATE ROW ACCESS POLICY broken AS (tenant NOPETYPE) RETURNS BOOLEAN USING (true);
+----
+Type with name NOPETYPE does not exist
+
+statement error
+CREATE ROW ACCESS POLICY broken AS (a INTEGER, A INTEGER) RETURNS BOOLEAN USING (true);
+----
+column "A" is there twice
+
+statement error
+CREATE MASKING POLICY broken ON NOPETYPE USING (val);
+----
+Type with name NOPETYPE does not exist
+
+# --- The table and its columns have to exist, and to fit -------------------------
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (tenant VARCHAR) RETURNS BOOLEAN USING (tenant = $claims_sub);
+
+statement ok
+CREATE ROW ACCESS POLICY above_one AS (n INTEGER) RETURNS BOOLEAN USING (n > 1);
+
+# The value is the word val wherever it is a column, quoted or not, and never inside a string.
+statement ok
+CREATE MASKING POLICY loud ON VARCHAR USING (upper("val") || ' val ' || val);
+
+statement error
+ALTER TABLE no_such_table ADD ROW ACCESS POLICY own ON (tenant);
+----
+Table "no_such_table" does not exist
+
+statement error
+ALTER TABLE docs ADD ROW ACCESS POLICY own ON (tenent);
+----
+Table "docs" has no column "tenent"
+
+statement error
+ALTER TABLE docs ADD ROW ACCESS POLICY above_one ON (tenant);
+----
+is for INTEGER columns, and "tenant" of "docs" is VARCHAR
+
+statement error
+ALTER TABLE docs ADD ROW ACCESS POLICY own ON (id, tenant);
+----
+expects 1 column(s), got 2
+
+statement error
+ALTER TABLE docs MODIFY COLUMN tenent SET MASKING POLICY loud;
+----
+Table "docs" has no column "tenent"
+
+statement error
+ALTER TABLE docs MODIFY COLUMN id SET MASKING POLICY loud;
+----
+is for VARCHAR columns, and "id" of "docs" is INTEGER
+
+# --- Quoted column names ---------------------------------------------------------
+
+statement ok
+ALTER TABLE docs ADD ROW ACCESS POLICY own ON ("Tenant Id");
+
+statement ok
+ALTER TABLE docs MODIFY COLUMN tenant SET MASKING POLICY loud;
+
+statement ok
+CREATE ROUTE papers GET '/papers' REQUIRE keys AS SELECT id, tenant FROM docs;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/papers', headers := MAP {'X-API-Key': 'key-u'});
+----
+200	[{"id":1,"tenant":"X val x"}]
+
+# --- A policy in use keeps its number of columns ----------------------------------
+
+statement error
+CREATE OR REPLACE ROW ACCESS POLICY own AS (a INTEGER, b INTEGER) RETURNS BOOLEAN USING (true);
+----
+cannot be replaced by one with 2
+
+statement ok
+CREATE OR REPLACE ROW ACCESS POLICY own AS (t VARCHAR) RETURNS BOOLEAN USING (t <> $claims_sub);
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/papers', headers := MAP {'X-API-Key': 'key-u'});
+----
+200	[{"id":2,"tenant":"Y val y"}]

@@ -202,6 +202,11 @@ public:
 	shared_ptr<Login> Find(const string &name) {
 		std::lock_guard<std::mutex> guard(lock);
 		auto entry = logins.find(name);
+		if (entry == logins.end()) {
+			// Names that differ only in case can both come from a restored file; otherwise there is one.
+			entry = std::find_if(logins.begin(), logins.end(),
+			                     [&](const auto &login) { return StringUtil::CIEquals(login.first, name); });
+		}
 		return entry == logins.end() ? nullptr : entry->second;
 	}
 	void Set(const QuackapiLoginOptions &options) {
@@ -698,9 +703,9 @@ ParserExtensionParseResult LoginDdlParse(ParserExtensionInfo *, const string &qu
 	auto &login = statement.login;
 	if (QuackapiConsumePrefix(rest, "DROP LOGIN")) {
 		statement.drop = true;
-		login.name = rest;
-		if (!IsLoginName(login.name)) {
-			return ParserExtensionParseResult("DROP LOGIN expects a single login name");
+		auto error = QuackapiConsumeLastName(rest, "DROP LOGIN", login.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		return QuackapiStatement<LoginStatement>::Parsed(std::move(statement));
 	}
@@ -708,7 +713,10 @@ ParserExtensionParseResult LoginDdlParse(ParserExtensionInfo *, const string &qu
 		return ParserExtensionParseResult();
 	}
 
-	login.name = QuackapiConsumeToken(rest);
+	auto error = QuackapiConsumeName(rest, "CREATE LOGIN", login.name);
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
+	}
 	if (!IsLoginName(login.name)) {
 		return ParserExtensionParseResult("CREATE LOGIN: a name has letters, digits and _, at most 64");
 	}
@@ -721,7 +729,7 @@ ParserExtensionParseResult LoginDdlParse(ParserExtensionInfo *, const string &qu
 	if (rest.empty() || rest[0] != '(') {
 		return ParserExtensionParseResult("Expected ( ISSUER '<iss>', CLIENT_ID '<id>', ... ) after the path");
 	}
-	auto error = ReadLoginOptions(rest, login);
+	error = ReadLoginOptions(rest, login);
 	if (!error.empty()) {
 		return ParserExtensionParseResult(error);
 	}
@@ -740,7 +748,7 @@ string LoginStatement::Apply(ClientContext &context) {
 		if (!existing) {
 			throw InvalidInputException("Login \"%s\" does not exist", login.name);
 		}
-		registry->Drop(login.name);
+		registry->Drop(existing->options.name);
 		for (auto &route : LoginRoutes(existing->options)) {
 			state.DropRoute(route.name);
 		}
@@ -748,6 +756,9 @@ string LoginStatement::Apply(ClientContext &context) {
 	}
 	if (existing && !or_replace) {
 		throw InvalidInputException("Login \"%s\" already exists — use CREATE OR REPLACE LOGIN", login.name);
+	}
+	if (existing) {
+		login.name = existing->options.name;
 	}
 	QuackapiAuth session;
 	auto error = GetSession(db, login, session);

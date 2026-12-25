@@ -18,6 +18,8 @@
 #include "duckdb/storage/table_storage_info.hpp"
 
 #include "quackapi_clause.hpp"
+#include "quackapi_param.hpp"
+#include "quackapi_type_issue.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
@@ -26,7 +28,6 @@ namespace duckdb {
 namespace {
 
 constexpr idx_t MAX_IN_VALUES = 100;
-constexpr idx_t MAX_LISTED_ENUM_VALUES = 20;
 
 string CommentText(const Value &comment) {
 	return comment.IsNull() ? string() : comment.ToString();
@@ -135,28 +136,6 @@ optional_ptr<CatalogEntry> LookupTable(ClientContext &context, const string &tab
 	                         missing);
 }
 
-//! DuckDB rounds 1.5 to 2 when it casts text to an integer.
-bool IsIntegerText(const string &text) {
-	idx_t start = !text.empty() && text[0] == '-' ? 1 : 0;
-	return text.size() > start && std::all_of(text.begin() + static_cast<int64_t>(start), text.end(),
-	                                          [](char c) { return StringUtil::CharacterIsDigit(c); });
-}
-
-string EnumMessage(const LogicalType &type) {
-	auto count = EnumType::GetSize(type);
-	if (count == 0 || count > MAX_LISTED_ENUM_VALUES) {
-		return "Input should be one of the values of the column's ENUM type";
-	}
-	string message = "Input should be ";
-	for (idx_t i = 0; i < count; i++) {
-		if (i > 0) {
-			message += i + 1 == count ? " or " : ", ";
-		}
-		message += "'" + EnumType::GetString(type, i).GetString() + "'";
-	}
-	return message;
-}
-
 } // namespace
 
 const QuackapiTableColumn *QuackapiTableShape::Find(const string &name) const {
@@ -260,27 +239,45 @@ bool QuackapiAllowsFilter(const LogicalType &type, QuackapiFilterOperator op) {
 	}
 }
 
-QuackapiValueProblem QuackapiTypeProblem(const LogicalType &type) {
-	if (type.id() == LogicalTypeId::ENUM) {
-		return {EnumMessage(type), "enum"};
+string QuackapiCastableText(const LogicalType &type, const string &text) {
+	auto result = text;
+	QuackapiValidationIssue ignored;
+	return QuackapiNormalizeText(type, result, ignored) ? result : text;
+}
+
+bool QuackapiReadStored(ClientContext &context, const LogicalType &type, string &text, QuackapiInputKind kind,
+                        bool is_json, const string &loc_json, vector<QuackapiValidationIssue> &issues) {
+	if (is_json) {
+		if (!QuackapiCheckJsonValues(text, type, loc_json, QuackapiJsonFields::KEEP, issues)) {
+			return false;
+		}
+	} else {
+		QuackapiValidationIssue issue {loc_json, "", ""};
+		if (!QuackapiNormalizeText(type, text, issue)) {
+			issues.push_back(std::move(issue));
+			return false;
+		}
 	}
-	string name = type.WithAlias("").ToString();
-	if (QuackapiIsWholeNumber(type)) {
-		name = "integer";
-	} else if (QuackapiIsText(type)) {
-		name = "string";
-	} else if (type.id() == LogicalTypeId::BOOLEAN) {
-		name = "boolean";
-	} else if (type.IsJSONType()) {
-		name = "JSON";
+	auto problem = QuackapiCheckValue(context, type, text, is_json, kind);
+	if (!problem.message.empty()) {
+		auto nested = is_json ? QuackapiNestedIssues(text, type, loc_json, false) : vector<QuackapiValidationIssue>();
+		if (!nested.empty()) {
+			issues.insert(issues.end(), nested.begin(), nested.end());
+			return false;
+		}
+		issues.push_back({loc_json, problem.message, problem.type});
+		return false;
 	}
-	return {"Input should be a valid " + name, "type_error"};
+	return true;
 }
 
 QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalType &type, const string &text,
-                                        bool is_json) {
+                                        bool is_json, QuackapiInputKind kind) {
+	auto problem = [](const QuackapiValidationIssue &issue) {
+		return QuackapiValueProblem {issue.message, issue.type};
+	};
 	if (!Value::StringIsValid(text)) {
-		return {"Input should be valid UTF-8 text", "type_error"};
+		return problem(QuackapiUnicodeIssue(string()));
 	}
 	bool valid;
 	try {
@@ -291,24 +288,25 @@ QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalTyp
 				QuackapiCastJson(context, *json, type, true);
 			}
 		} else {
-			valid = (!QuackapiIsWholeNumber(type) || IsIntegerText(text)) &&
-			        Value(text).TryCastAs(context, type, nullptr, true);
+			valid = (!QuackapiIsWholeNumber(type) || QuackapiIsWholeNumber(text)) &&
+			        Value(QuackapiCastableText(type, text)).TryCastAs(context, type, nullptr, true);
 		}
 	} catch (std::exception &) {
 		// Text with the wrong number of elements for an ARRAY makes even a try cast throw.
 		valid = false;
 	}
-	return valid ? QuackapiValueProblem() : QuackapiTypeProblem(type);
+	return valid ? QuackapiValueProblem() : problem(QuackapiTypeIssue(string(), type, kind, text));
 }
 
 QuackapiValueProblem QuackapiCheckFilter(ClientContext &context, const QuackapiTableColumn &column,
                                          QuackapiFilterOperator op, const vector<string> &values) {
 	if (op == QuackapiFilterOperator::ISNULL) {
+		// Only these two words, and not the others that DuckDB reads as a BOOLEAN.
 		return values[0] == "true" || values[0] == "false" ? QuackapiValueProblem()
-		                                                   : QuackapiTypeProblem(LogicalType::BOOLEAN);
+		                                                   : QuackapiCheckValue(context, LogicalType::BOOLEAN, "");
 	}
 	if (values.empty()) {
-		return QuackapiTypeProblem(column.type);
+		return QuackapiCheckValue(context, column.type, "");
 	}
 	if (values.size() > MAX_IN_VALUES) {
 		return {"List should have at most " + std::to_string(MAX_IN_VALUES) + " items", "too_long"};
@@ -360,7 +358,7 @@ string QuackapiTableParameters::Add(const string &text) {
 }
 
 string QuackapiTableParameters::AddTyped(const LogicalType &type, const string &text) {
-	auto parameter = Add(text);
+	auto parameter = Add(QuackapiCastableText(type, text));
 	if (QuackapiIsText(type) || type.id() == LogicalTypeId::ENUM) {
 		return parameter;
 	}

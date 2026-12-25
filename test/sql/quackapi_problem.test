@@ -73,6 +73,22 @@ SELECT contains(decode(body), 'application/problem+json') FROM quackapi_request(
 ----
 true
 
+# Every error of the document has that shape, those of the built-in job paths too.
+statement ok
+CREATE ROUTE later POST '/later' ASYNC RATE LIMIT 5 PER 60 AS SELECT 1 AS x;
+
+query II
+SELECT list_distinct(json_extract_string(decode(body), '$.paths.*.*.responses.*.content."application/problem+json".schema."$ref"')),
+       json_keys(decode(body), '$.paths."/later".post.responses')
+FROM quackapi_request('GET', '/openapi.json');
+----
+[#/components/schemas/Problem]	[202, 429, default]
+
+query I
+SELECT contains(decode(body), 'HTTPError') FROM quackapi_request('GET', '/openapi.json');
+----
+false
+
 statement error
 FROM quackapi_request('GET', '/items/9', error_format := 'xml');
 ----

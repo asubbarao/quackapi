@@ -16,6 +16,75 @@ namespace duckdb {
 
 namespace {
 
+const string &OwnOr(const string &own, const string &group) {
+	return own.empty() ? group : own;
+}
+
+//! With another sign-in than the group's, a member does not take the group's scopes: they belong to other credentials.
+string MemberScope(const QuackapiGroup &group, const string &require_auth, const QuackapiMemberAccess &own) {
+	return StringUtil::CIEquals(require_auth, group.require_auth)
+	           ? QuackapiNormalizeScopes(own.require_scope + " " + group.require_scope)
+	           : own.require_scope;
+}
+
+template <class MEMBER>
+void Join(QuackapiState &state, MEMBER &member) {
+	QuackapiGroup group;
+	if (!state.GetGroup(member.group_name, group)) {
+		throw InvalidInputException("Group \"%s\" does not exist", member.group_name);
+	}
+	member.group_name = group.name;
+	QuackapiApplyGroup(group, member);
+}
+
+} // namespace
+
+void QuackapiApplyGroup(const QuackapiGroup &group, QuackapiRoute &route) {
+	auto &own = route.own;
+	route.pattern = QuackapiJoinGroupPrefix(group.prefix, own.path);
+	route.require_auth = OwnOr(own.require_auth, group.require_auth);
+	route.require_scope = MemberScope(group, route.require_auth, own);
+	route.docs.tags = OwnOr(own.tags, group.tags);
+	route.cors = OwnOr(own.cors, group.cors);
+}
+
+void QuackapiApplyGroup(const QuackapiGroup &group, QuackapiStream &stream) {
+	auto &own = stream.own;
+	stream.pattern = QuackapiJoinGroupPrefix(group.prefix, own.path);
+	stream.require_auth = OwnOr(own.require_auth, group.require_auth);
+	stream.require_scope = MemberScope(group, stream.require_auth, own);
+	stream.cors = OwnOr(own.cors, group.cors);
+}
+
+void QuackapiApplyGroup(const QuackapiGroup &group, QuackapiStaticFolder &folder) {
+	auto &own = folder.own;
+	auto prefix = group.prefix;
+	while (!prefix.empty() && prefix.back() == '/') {
+		prefix.pop_back();
+	}
+	folder.prefix = own.path == "/" && !prefix.empty() ? prefix : prefix + own.path;
+	folder.require_auth = OwnOr(own.require_auth, group.require_auth);
+	folder.require_scope = QuackapiNormalizeScopes(own.require_scope + " " + group.require_scope);
+	folder.cors = group.cors;
+}
+
+void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route) {
+	route.own = {route.pattern, route.require_auth, route.require_scope, route.cors, route.docs.tags};
+	Join(state, route);
+}
+
+void QuackapiJoinGroup(QuackapiState &state, QuackapiStream &stream) {
+	stream.own = {stream.pattern, stream.require_auth, stream.require_scope, stream.cors, string()};
+	Join(state, stream);
+}
+
+void QuackapiJoinGroup(QuackapiState &state, QuackapiStaticFolder &folder) {
+	folder.own = {folder.prefix, folder.require_auth, folder.require_scope, string(), string()};
+	Join(state, folder);
+}
+
+namespace {
+
 //! CREATE [OR REPLACE] GROUP / DROP GROUP.
 struct GroupStatement {
 	static constexpr const char *FUNCTION = "quackapi_apply_group";
@@ -38,6 +107,9 @@ string ParseGroupOptions(string &rest, QuackapiGroup &group) {
 			return value.empty() || value[0] != '/' ? "GROUP prefix must start with '/'" : string();
 		}
 		if (key == "auth" || key == "require" || key == "require_auth") {
+			if (!group.require_auth.empty()) {
+				return "auth specified more than once";
+			}
 			group.require_auth = value;
 		} else if (key == "scope") {
 			auto literal = QuackapiQuoteLiteral(value);
@@ -73,15 +145,20 @@ string ParseGroupKeywords(string &rest, QuackapiGroup &group) {
 	if (group.prefix.empty() || group.prefix[0] != '/') {
 		return "GROUP prefix must start with '/'";
 	}
+	QuackapiClausesSeen seen;
 	while (!rest.empty()) {
+		auto repeated = seen.Repeats(rest);
+		if (!repeated.empty()) {
+			return repeated;
+		}
 		if (QuackapiConsumeKeyword(rest, "TAGS")) {
 			if (!QuackapiConsumeQuoted(rest, group.tags)) {
 				return "TAGS expects a quoted string";
 			}
 		} else if (QuackapiConsumeKeyword(rest, "REQUIRE")) {
-			group.require_auth = QuackapiConsumeToken(rest);
-			if (group.require_auth.empty()) {
-				return "REQUIRE expects an auth name";
+			auto error = QuackapiConsumeName(rest, "REQUIRE", group.require_auth);
+			if (!error.empty()) {
+				return error;
 			}
 		} else if (QuackapiConsumeKeyword(rest, "SCOPE")) {
 			auto error = QuackapiConsumeScopes(rest, group.require_scope);
@@ -114,11 +191,11 @@ ParserExtensionParseResult GroupDdlParse(ParserExtensionInfo *, const string &qu
 	GroupStatement statement;
 	auto &group = statement.group;
 	if (QuackapiConsumePrefix(rest, "DROP API GROUP") || QuackapiConsumePrefix(rest, "DROP GROUP")) {
-		if (!QuackapiIsSingleName(rest)) {
-			return ParserExtensionParseResult("DROP GROUP expects a single group name");
+		auto error = QuackapiConsumeLastName(rest, "DROP GROUP", group.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		statement.drop = true;
-		group.name = rest;
 		return QuackapiStatement<GroupStatement>::Parsed(std::move(statement));
 	}
 	if (!QuackapiConsumeCreate(rest, "API GROUP", statement.or_replace) &&
@@ -126,8 +203,10 @@ ParserExtensionParseResult GroupDdlParse(ParserExtensionInfo *, const string &qu
 		return ParserExtensionParseResult();
 	}
 
-	group.name = QuackapiConsumeToken(rest);
-	string error;
+	auto error = QuackapiConsumeName(rest, "CREATE GROUP", group.name);
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
+	}
 	if (QuackapiConsumeKeyword(rest, "WITH")) {
 		error = ParseGroupOptions(rest, group);
 	} else if (QuackapiConsumeKeyword(rest, "PREFIX")) {
@@ -144,15 +223,19 @@ ParserExtensionParseResult GroupDdlParse(ParserExtensionInfo *, const string &qu
 string GroupStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
 	if (drop) {
+		auto members = state.GroupMembers(group.name);
 		if (!state.DropGroup(group.name)) {
 			throw InvalidInputException("Group \"%s\" does not exist", group.name);
 		}
-		return StringUtil::Format("Dropped group %s", group.name);
+		return StringUtil::Format("Dropped group %s", group.name) +
+		       (members.empty() ? "" : ". What was in it keeps its path and sign-in: " + QuackapiJoinNames(members));
 	}
 	if (group.require_auth.empty() && !group.require_scope.empty()) {
 		throw InvalidInputException("Group \"%s\": a scope needs an auth scheme too", group.name);
 	}
-	state.AddGroup(group, or_replace);
+	// With a segment after it, because that is how routes use it.
+	QuackapiCheckPath(group.prefix + "/...");
+	state.AddGroup(*context.db, group, or_replace);
 	return StringUtil::Format("Group %s: %s", group.name, group.prefix);
 }
 
@@ -171,7 +254,7 @@ vector<GroupEntry> SnapshotGroupEntries(ClientContext &context, const vector<Val
 	for (auto &group : groups) {
 		vector<string> members;
 		for (auto &route : routes) {
-			if (route.group_name == group.name) {
+			if (StringUtil::CIEquals(route.group_name, group.name)) {
 				members.push_back(route.name);
 			}
 		}

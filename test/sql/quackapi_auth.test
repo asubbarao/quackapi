@@ -247,3 +247,12 @@ query I
 SELECT count(*) FROM quackapi_auths();
 ----
 0
+
+# An HMAC scheme reads the header it was given, or the one of its style.
+statement ok
+CREATE AUTH signed AS HMAC (STYLE github, SECRET 's', HEADER 'X-S');
+
+query I
+SELECT header FROM quackapi_auths() WHERE name = 'signed';
+----
+X-S

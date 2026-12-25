@@ -147,6 +147,13 @@ Value QuackapiTextList(const vector<string> &texts);
 //! because it takes the rest of the path, slashes included.
 bool QuackapiPathCapture(const string &segment, string &name, bool &rest);
 
+//! Letters, digits and '_', not starting with a digit: a name that SQL can write as $name.
+bool QuackapiIsParameterName(const string &name);
+
+//! Refuses a path that can never work: text around a capture, a type such as {id:int}, a name that is empty or used
+//! twice, {name:path} before the end, and '?' or '#'. True when the path has captures.
+bool QuackapiCheckPath(const string &pattern);
+
 //! A request path as routes read it: one slash between segments.
 string QuackapiSingleSlashes(const string &path);
 
@@ -170,14 +177,12 @@ inline bool QuackapiTryCast(const Value &value, const LogicalType &type, Value &
 	return true;
 }
 
-//! Result column names as plain strings, for the serializers.
-inline vector<string> QuackapiNames(const vector<Identifier> &names) {
-	vector<string> result;
-	result.reserve(names.size());
-	for (auto &name : names) {
-		result.push_back(name.GetIdentifierName());
-	}
-	return result;
-}
+//! Result column names as plain strings, for the serializers. A name that repeats gets the suffix that DuckDB gives it
+//! in CREATE TABLE AS (id, id_1), because readers of a JSON object keep only one value per key.
+vector<string> QuackapiNames(const vector<Identifier> &names);
+
+//! Percent-encodes what an address in a header may not hold: spaces, text outside ASCII, quotes and brackets. A percent
+//! sign stays, so an address that is encoded already does not change.
+string QuackapiEscapeAddress(const string &address);
 
 } // namespace duckdb

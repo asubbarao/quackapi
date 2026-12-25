@@ -1,0 +1,244 @@
+# name: test/sql/quackapi_api_docs_schemas.test
+# description: The API description says what a route really takes and answers
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE MACRO doc(path) AS
+  (SELECT json_extract(decode(body), '$.paths.' || path) FROM quackapi_request('GET', '/openapi.json'));
+
+# Any column can be null, and so can what is inside a list, a struct or a map.
+statement ok
+CREATE TYPE mood AS ENUM ('x', 'y');
+
+statement ok
+CREATE ROUTE kinds GET '/kinds' AS
+  SELECT 1 AS i, 'a'::mood AS e, [1] AS l, {'a': 'b'} AS s, MAP {'k': 1} AS m, '1'::JSON AS j, 1::HUGEINT AS h,
+         [1, 2]::INTEGER[2] AS a, row(1, 'x') AS t
+  WHERE false;
+
+query I
+SELECT unnest(json_transform(doc('"/kinds".get.responses."200".content."application/json".schema.items.properties'),
+  '"MAP(VARCHAR, JSON)"')::MAP(VARCHAR, JSON).map_entries().list_transform(lambda e: e.key || ' ' || e.value));
+----
+i {"type":["integer","null"]}
+e {"anyOf":[{"$ref":"#/components/schemas/mood"},{"type":"null"}]}
+l {"type":["array","null"],"items":{"type":["integer","null"]}}
+s {"type":["object","null"],"properties":{"a":{"type":["string","null"]}}}
+m {"type":["object","null"],"additionalProperties":{"type":["integer","null"]}}
+j {}
+h {"type":["integer","null"]}
+a {"type":["array","null"],"items":{"type":["integer","null"]},"minItems":2,"maxItems":2}
+t {"type":["array","null"],"prefixItems":[{"type":["integer","null"]},{"type":["string","null"]}]}
+
+# RETURNS can promise that a column is never null, and is held to it.
+statement ok
+CREATE ROUTE promised GET '/promised' RETURNS (id INTEGER NOT NULL, name VARCHAR) AS
+  SELECT CASE WHEN $n::INTEGER > 0 THEN $n::INTEGER END AS id, NULL::VARCHAR AS name;
+
+query II
+SELECT doc('"/promised".get.responses."200".content."application/json".schema.items.properties.id'),
+       doc('"/promised".get.responses."200".content."application/json".schema.items.properties.name');
+----
+{"type":"integer"}	{"type":["string","null"]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/promised?n=1');
+----
+200	[{"id":1,"name":null}]
+
+foreach accept application/json text/csv application/x-ndjson application/vnd.apache.arrow.stream
+
+query II
+SELECT status, decode(body) LIKE '%NULL in column id, which RETURNS declares NOT NULL%'
+FROM quackapi_request('GET', '/promised?n=0', headers := MAP {'Accept': '${accept}'});
+----
+500	true
+
+endloop
+
+statement error
+CREATE ROUTE half GET '/half' RETURNS (id INTEGER NOT) AS SELECT 1 AS id;
+----
+expected NOT NULL after the type of column id
+
+# Without EMPTY STATUS, an object route answers null when there is no row.
+statement ok
+CREATE ROUTE single GET '/single' ENVELOPE object AS SELECT 1 AS i WHERE false;
+
+query I
+SELECT doc('"/single".get.responses."200".content."application/json".schema.type');
+----
+["object","null"]
+
+# A repeated name has the name that the answer uses.
+statement ok
+CREATE ROUTE twice GET '/twice' AS SELECT 1 AS id, 2 AS id;
+
+query I
+SELECT doc('"/twice".get.responses."200".content."application/json".schema.items.required');
+----
+["id","id_1"]
+
+# DEFAULT NULL means that null is a value.
+statement ok
+CREATE ROUTE optional POST '/optional' PARAM x INTEGER GE 1 DEFAULT NULL PARAM l INTEGER[] DEFAULT NULL AS
+  SELECT $x AS x, $l AS l;
+
+query II
+SELECT doc('"/optional".post.requestBody.content."application/json".schema.properties.x'),
+       doc('"/optional".post.requestBody.content."application/json".schema.properties.l');
+----
+{"type":["integer","null"],"minimum":1,"default":null}	{"type":["array","null"],"items":{"type":"integer"},"default":null}
+
+query I
+SELECT decode(body) LIKE '%"nullable"%' FROM quackapi_request('GET', '/openapi.json');
+----
+false
+
+# Only the list itself can be left out, not a list inside it.
+statement ok
+CREATE ROUTE nested GET '/nested' PARAM l INTEGER[][] DEFAULT NULL AS SELECT len($l) AS n;
+
+query I
+SELECT doc('"/nested".get.parameters[0].schema');
+----
+{"type":["array","null"],"items":{"type":"array","items":{"type":"integer"}},"default":null}
+
+# Two answers with one status are one entry.
+statement ok
+CREATE ROUTE clash GET '/clash' EMPTY STATUS 200 AS SELECT 1 AS i WHERE false;
+
+statement ok
+CREATE ROUTE clash_validation GET '/clash-validation' EMPTY STATUS 422 AS SELECT 1 AS i WHERE false;
+
+query III
+SELECT json_keys(doc('"/clash".get.responses')),
+       doc('"/clash".get.responses."200".content."application/json".schema.anyOf[1]'),
+       json_keys(doc('"/clash-validation".get.responses'));
+----
+[200]	{"$ref":"#/components/schemas/HTTPError"}	[200, 422]
+
+# No body, no content.
+statement ok
+CREATE ROUTE gone DELETE '/gone/:id' STATUS 204 EMPTY STATUS 304 AS SELECT $id AS id;
+
+statement ok
+CREATE ROUTE moved GET '/moved' STATUS 303 AS SELECT '/' AS location;
+
+query III
+SELECT json_keys(doc('"/gone/{id}".delete.responses."204"')), json_keys(doc('"/gone/{id}".delete.responses."304"')),
+       json_keys(doc('"/moved".get.responses."303"'));
+----
+[description]	[description]	[description]
+
+# Columns that only the request can tell are not described as none.
+statement ok
+CREATE ROUTE anything POST '/anything' AS $sql;
+
+query I
+SELECT doc('"/anything".post.responses."200".content."application/json".schema');
+----
+{"type":"array","items":{"type":"object"}}
+
+# The columns of a table API have the types that it answers with.
+statement ok
+CREATE TABLE things(id INTEGER PRIMARY KEY, m MAP(VARCHAR, INTEGER), j JSON, u UNION(a INTEGER, b VARCHAR));
+
+statement ok
+CREATE API FOR TABLE things WRITABLE;
+
+query I
+SELECT doc('"/things/{id}".get.responses."200".content."application/json".schema.properties');
+----
+{"id":{"type":"integer"},"m":{"type":["object","null"],"additionalProperties":{"type":["integer","null"]}},"j":{},"u":{}}
+
+# BODY TYPE: every type, as PARAM describes it.
+statement ok
+CREATE ROUTE typed POST '/typed' BODY TYPE '{"m":"mood","l":"INTEGER[]","s":"STRUCT(x INTEGER)","i":"INT8"}' AS
+  SELECT $m AS b, $l AS l, $s AS s, $i AS i;
+
+query I
+SELECT doc('"/typed".post.requestBody.content."application/json".schema.properties');
+----
+{"m":{"$ref":"#/components/schemas/mood"},"l":{"type":"array","items":{"type":["integer","null"]}},"s":{"type":"object","properties":{"x":{"type":["integer","null"]}}},"i":{"type":"integer","format":"int64"}}
+
+statement error
+CREATE ROUTE bad_type POST '/bad' BODY TYPE '{"a":"NOTATYPE"}' AS SELECT $body AS b;
+----
+Type with name NOTATYPE does not exist
+
+# A Parquet file is one, whatever its column is called.
+statement ok
+CREATE ROUTE file GET '/file' FORMAT parquet AS SELECT 'x' AS html;
+
+query I
+SELECT json_keys(doc('"/file".get.responses."200".content'));
+----
+[application/vnd.apache.parquet]
+
+# One route whose type is gone does not take the others with it.
+statement ok
+CREATE TYPE brief AS ENUM ('x');
+
+statement ok
+CREATE ROUTE stale POST '/stale' BODY TYPE '{"m":"brief"}' AS SELECT $m AS b;
+
+statement ok
+DROP TYPE brief;
+
+query II
+SELECT status, json_exists(decode(body), '$.paths."/stale".post') FROM quackapi_request('GET', '/openapi.json');
+----
+200	true
+
+# A type has its name once in the document. A name that is taken, by quackapi, by quackapi_serve(openapi := ...) or by a
+# different type, gets a number.
+statement ok
+CREATE TYPE "HTTPError" AS ENUM ('big', 'small');
+
+statement ok
+CREATE TYPE "in stock" AS STRUCT(place VARCHAR, mood mood);
+
+statement ok
+CREATE SCHEMA other;
+
+statement ok
+CREATE TYPE other.mood AS ENUM ('high', 'low');
+
+# Two names for the same type do not say which one a column has.
+statement ok
+CREATE TYPE twin_a AS ENUM ('1', '2');
+
+statement ok
+CREATE TYPE twin_b AS ENUM ('1', '2');
+
+statement ok
+CREATE ROUTE named POST '/named' PARAM m mood DEFAULT 'x' PARAM ms mood[] PARAM s "in stock" PARAM h other.mood
+  PARAM e "HTTPError" PARAM t twin_a AS SELECT $m AS m, $ms AS ms, $s AS s, $h AS h, $e AS e, $t AS t;
+
+query I
+SELECT unnest(json_transform(doc('"/named".post.requestBody.content."application/json".schema.properties'),
+  '"MAP(VARCHAR, JSON)"')::MAP(VARCHAR, JSON).map_entries().list_transform(lambda e: e.key || ' ' || e.value));
+----
+m {"$ref":"#/components/schemas/mood","default":"x"}
+ms {"type":"array","items":{"$ref":"#/components/schemas/mood"}}
+s {"$ref":"#/components/schemas/in_stock"}
+h {"$ref":"#/components/schemas/mood_2"}
+e {"$ref":"#/components/schemas/HTTPError_2"}
+t {"type":"string","enum":["1","2"]}
+
+query IIII
+SELECT s->'mood', s->'mood_2', s->'in_stock', s->'HTTPError_2'
+FROM (SELECT json_extract(decode(body), '$.components.schemas') AS s FROM quackapi_request('GET', '/openapi.json'));
+----
+{"type":"string","enum":["x","y"]}	{"type":"string","enum":["high","low"]}	{"type":"object","properties":{"place":{"type":["string","null"]},"mood":{"anyOf":[{"$ref":"#/components/schemas/mood"},{"type":"null"}]}}}	{"type":"string","enum":["big","small"]}
+
+# A form sends the same fields, but the document lists JSON alone: generated clients break on two kinds of body.
+query I
+SELECT json_keys(doc('"/named".post.requestBody.content'));
+----
+[application/json]

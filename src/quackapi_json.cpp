@@ -1,6 +1,8 @@
 #include "quackapi_util.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "quackapi_yyjson.hpp"
 
 namespace duckdb {
@@ -63,6 +65,87 @@ string QuackapiWriteJson(duckdb_yyjson::yyjson_val *value) {
 string QuackapiJsonString(duckdb_yyjson::yyjson_val *value) {
 	using namespace duckdb_yyjson; // NOLINT
 	return yyjson_is_str(value) ? string(yyjson_get_str(value), yyjson_get_len(value)) : string();
+}
+
+vector<duckdb_yyjson::yyjson_val *> QuackapiSchemasInPlace(duckdb_yyjson::yyjson_doc *document,
+                                                           duckdb_yyjson::yyjson_val *schema) {
+	using namespace duckdb_yyjson; // NOLINT
+	vector<yyjson_val *> result;
+	size_t index, count;
+	yyjson_val *key, *member;
+	auto reference = yyjson_get_str(yyjson_obj_get(schema, "$ref"));
+	if (reference && reference[0] == '#') {
+		const auto pointer = StringUtil::URLDecode(reference + 1);
+		result.push_back(yyjson_doc_ptr_getn(document, pointer.data(), pointer.size()));
+	}
+	for (auto combined : {"allOf", "anyOf", "oneOf"}) {
+		yyjson_arr_foreach(yyjson_obj_get(schema, combined), index, count, member) {
+			result.push_back(member);
+		}
+	}
+	for (auto conditional : {"if", "then", "else", "not"}) {
+		result.push_back(yyjson_obj_get(schema, conditional));
+	}
+	for (auto keyword : {"dependentSchemas", "dependencies"}) {
+		auto schemas = yyjson_obj_get(schema, keyword);
+		if (!schemas) {
+			continue;
+		}
+		yyjson_obj_foreach(schemas, index, count, key, member) {
+			result.push_back(member);
+		}
+	}
+	return result;
+}
+
+namespace {
+
+//! Looks for a way back to a schema that is still open. `state` is true for those, and false for finished ones.
+bool ComesBack(duckdb_yyjson::yyjson_doc *document, duckdb_yyjson::yyjson_val *schema,
+               unordered_map<duckdb_yyjson::yyjson_val *, bool> &state) {
+	if (!duckdb_yyjson::yyjson_is_obj(schema)) {
+		return false;
+	}
+	auto seen = state.emplace(schema, true);
+	if (!seen.second) {
+		return seen.first->second;
+	}
+	for (auto next : QuackapiSchemasInPlace(document, schema)) {
+		if (ComesBack(document, next, state)) {
+			return true;
+		}
+	}
+	state[schema] = false;
+	return false;
+}
+
+bool AnyComesBack(duckdb_yyjson::yyjson_doc *document, duckdb_yyjson::yyjson_val *value,
+                  unordered_map<duckdb_yyjson::yyjson_val *, bool> &state) {
+	using namespace duckdb_yyjson; // NOLINT
+	if (ComesBack(document, value, state)) {
+		return true;
+	}
+	size_t index, count;
+	yyjson_val *key, *member;
+	yyjson_arr_foreach(value, index, count, member) {
+		if (AnyComesBack(document, member, state)) {
+			return true;
+		}
+	}
+	yyjson_obj_foreach(value, index, count, key, member) {
+		if (AnyComesBack(document, member, state)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+} // namespace
+
+bool QuackapiSchemaNeverEnds(const string &schema) {
+	auto document = QuackapiReadJson(schema);
+	unordered_map<duckdb_yyjson::yyjson_val *, bool> state;
+	return document && AnyComesBack(document.get(), yyjson_doc_get_root(document.get()), state);
 }
 
 } // namespace duckdb

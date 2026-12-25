@@ -48,6 +48,8 @@ bool QuackapiRefuseAtEdge(const QuackapiEdgeOptions &options, const quackapi_htt
                           quackapi_httplib::Response &res);
 //! Reads the quoted list after CORS: origins, or 'none'. Returns an error, or an empty string.
 string QuackapiParseCors(string &rest, string &cors);
+//! Tells caches that the answer depends on this request header, in one Vary header for all of them.
+void QuackapiAddVary(quackapi_httplib::Response &res, const string &header);
 //! `origins` is the list that holds for this request; the answer allows the page's origin if it is in there.
 void QuackapiApplyCors(const QuackapiEdgeOptions &options, const string &origins, const quackapi_httplib::Request &req,
                        quackapi_httplib::Response &res);

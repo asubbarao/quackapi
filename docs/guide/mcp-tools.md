@@ -133,7 +133,8 @@ otherwise any site you visit could call the tools of a server on your machine.
 - quackapi does not issue OAuth tokens itself: signing in needs an identity provider. Without one, give the assistant
   an API key or bearer token.
 - Only tools: no MCP resources, prompts or change notifications.
-- MCP revisions 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 are spoken, over HTTP.
+- MCP revisions 2026-07-28, 2025-11-25, 2025-06-18 and 2025-03-26 are spoken, over HTTP. Only 2025-03-26 has batches,
+  so only without another `MCP-Protocol-Version` may a request hold up to 100 messages in an array.
 - If your app has its own route at `/mcp`, that route answers and the built-in endpoint is off.
 
 ## Or the `duckdb_mcp` extension?

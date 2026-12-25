@@ -184,3 +184,75 @@ query I
 SELECT status FROM quackapi_request('GET', '/pets/1');
 ----
 200
+
+# ---------------------------------------------------------------------------
+# A write whose answer cannot be sent is undone
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE written(i INTEGER);
+
+statement ok
+CREATE ROUTE two_rows POST '/two-rows' ENVELOPE object AS INSERT INTO written VALUES (1), (2) RETURNING i;
+
+statement ok
+CREATE ROUTE undone_status POST '/undone-status' AS INSERT INTO written VALUES (3) RETURNING i, 999 AS response_status;
+
+statement ok
+CREATE ROUTE undone_header POST '/undone-header' AS INSERT INTO written VALUES (4) RETURNING i, MAP {'Content-Length': '4'} AS response_headers;
+
+statement ok
+CREATE ROUTE not_blob POST '/not-blob' FORMAT binary AS INSERT INTO written VALUES (5) RETURNING i;
+
+statement ok
+CREATE ROUTE steps POST '/steps' ENVELOPE object AS $$ LET a AS INSERT INTO written VALUES (6), (7) RETURNING i; SELECT * FROM a; $$;
+
+statement ok
+CREATE ROUTE changing DELETE '/changing' ENVELOPE object AS DELETE FROM pets RETURNING age, 700 AS response_status;
+
+foreach path two-rows undone-status undone-header not-blob steps
+
+# Twice: once planned for the first time, once from the handler cache.
+query I
+SELECT status FROM quackapi_request('POST', '/${path}');
+----
+500
+
+query I
+SELECT status FROM quackapi_request('POST', '/${path}');
+----
+500
+
+endloop
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/changing');
+----
+500
+
+query II
+SELECT (SELECT count(*) FROM written), (SELECT count(*) > 0 FROM pets);
+----
+0	true
+
+# A failure that the handler chose itself is its answer, and keeps the change.
+statement ok
+CREATE ROUTE refused POST '/refused' AS INSERT INTO written VALUES (8) RETURNING i, 409 AS response_status;
+
+query I
+SELECT status FROM quackapi_request('POST', '/refused');
+----
+409
+
+statement ok
+CREATE ROUTE kept POST '/kept' STATUS 201 AS INSERT INTO written VALUES (9) RETURNING i;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/kept');
+----
+201	[{"i":9}]
+
+query I
+FROM written ORDER BY i;
+----
+8
+9

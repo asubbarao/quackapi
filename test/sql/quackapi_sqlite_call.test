@@ -71,7 +71,7 @@ SELECT count(DISTINCT (status, body, headers['Content-Type'])) FROM (
 
 endloop
 
-# A value that does not fit its cast is the same error; only the planner's message also quotes the handler.
+# A stored value that does not fit its cast is the same server error; only the planner's message also quotes the handler.
 query I
 SELECT count(DISTINCT status) FROM (
   SELECT * FROM quackapi_request('GET', '/qc/order/1') UNION ALL SELECT * FROM quackapi_request('GET', '/qc/order-planned/1'));
@@ -101,7 +101,7 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/qc/order/3');
 query II
 SELECT status, decode(body) LIKE '%Could not convert string ''one'' to INT64%' FROM quackapi_request('GET', '/qc/order/1');
 ----
-422	true
+500	true
 
 endloop
 

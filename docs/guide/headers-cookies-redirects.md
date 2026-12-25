@@ -174,6 +174,9 @@ curl -i http://127.0.0.1:8000/old-home
 # (empty body when location is the only control column)
 ```
 
+Spaces and text outside ASCII are percent-encoded, so `'/café'` is sent as `/caf%C3%A9`. A `%` stays as it is, so encode
+what a user typed yourself: `'/search?q=' || url_encode($q)`.
+
 Extra data columns still appear in the body; `location` is stripped:
 
 ```sql
@@ -203,7 +206,7 @@ CREATE ROUTE status_nocontent GET '/status/nocontent' STATUS 204 AS
 SELECT '' AS text;
 ```
 
-Valid range for `STATUS` is **100–599**. Default is **200**.
+Valid range for `STATUS` is **200–599**. Default is **200**.
 
 ---
 
@@ -212,7 +215,7 @@ A column can set the status per answer. These columns set the answer and are lef
 | Column | Sets |
 |---|---|
 | `location` | the `Location` header |
-| `set_cookie` | a cookie; one per row when there are several |
+| `set_cookie` | a cookie; one for each row and each column of this name |
 | `response_status` | the status, instead of the route's `STATUS` |
 | `response_headers` | more headers, from a `MAP` or `STRUCT` of names and values |
 
@@ -251,13 +254,29 @@ curl http://127.0.0.1:8000/withdraw/80
 
 It works in middleware too. The change the request was making is rolled back.
 
+### An error means nothing was changed
+
+A handler that writes is committed only once its answer is made. So a write is undone as well when the answer cannot be
+sent: it is over `max_response_bytes` (507), takes longer than the query timeout (504), has a `response_status` or header
+that is not allowed, or does not fit `ENVELOPE object`, `FORMAT binary` or `RETURNS` (500). A client that gets a 5xx can
+try again without writing twice. A `response_status` of 400 or more that the handler chose itself keeps its change.
+
+The change is already made, and stays, when something fails
+
+- after the handler: an `AFTER` middleware that fails, or an [MCP tool](mcp-tools.md)'s answer that is too large only
+  with what MCP adds around it;
+- in a [streamed answer](stream.md) (`stream := true`), whose status is sent before the last row;
+- in a handler that is one `postgres_query` call, which Postgres commits by itself, or in work that a function does on a
+  connection of its own, such as `quackapi_enqueue`, `quackapi_send_webhook` and `quackapi_post`;
+- in [SQL that the request brings](sql-over-http.md), unless it has its own `BEGIN`.
+
 A write that breaks a table's own rules answers without any of this:
 
 | The table says | Answer |
 |---|---|
 | `PRIMARY KEY`, `UNIQUE`, `REFERENCES` | **409** |
-| `NOT NULL` | **422** at `["body","<column>"]` |
-| `CHECK` | **422** at `["body"]` |
+| `NOT NULL` | **422** `not_null` at `["body","<column>"]` |
+| `CHECK` | **422** `value_error` at `["body"]` |
 
 ### Errors as problem+json
 

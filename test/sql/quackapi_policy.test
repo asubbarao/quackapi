@@ -76,7 +76,7 @@ Bound row access policy tenant_isolation on policy_users
 statement error
 CREATE OR REPLACE ROW ACCESS POLICY tenant_isolation AS (tenant_id VARCHAR, id INTEGER) RETURNS BOOLEAN USING (true);
 ----
-Take it off that table
+DROP ROW ACCESS POLICY first
 
 query I
 ALTER TABLE policy_users MODIFY COLUMN email SET MASKING POLICY mask_email;

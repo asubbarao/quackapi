@@ -41,13 +41,14 @@ struct QuackapiApiInfo {
 //! require_auth → security; CREATE AUTH kinds → components.securitySchemes.
 //! Built-in — not registered in quackapi_routes().
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info = {});
-//! The same document for the given routes only.
-string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes,
-                            const QuackapiApiInfo &info = {});
+//! The same document for the given routes only. `inline_types` writes user-defined types where they are used, with
+//! their name as the title, in place of a reference to components.schemas.
+string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &routes, const QuackapiApiInfo &info,
+                            bool inline_types);
 
 //! Descriptions of all routes. Making one plans every handler, and anyone may ask for one, so it is kept until a
-//! route, an auth scheme or a catalog changes. What no catalog records, such as the columns of a file, is noticed
-//! after LIFETIME: one request then makes the text again and the others still get the old one.
+//! route, a catalog or QuackapiState::DescribedVersion changes. What no catalog records, such as the columns of a file,
+//! is noticed after LIFETIME: one request then makes the text again and the others still get the old one.
 class QuackapiKeptDocuments {
 public:
 	static constexpr std::chrono::seconds LIFETIME = std::chrono::seconds(1);
@@ -58,7 +59,7 @@ public:
 private:
 	struct Entry {
 		shared_ptr<const vector<QuackapiRoute>> routes;
-		idx_t auth_version = 0;
+		idx_t described_version = 0;
 		QuackapiCatalogStamp stamp;
 		std::chrono::steady_clock::time_point expires;
 		string text;

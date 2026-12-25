@@ -214,6 +214,9 @@ jobs:
       - name: Verify signed webhooks in and out
         run: python3 test/python/test_webhooks.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify errors in WebSockets, replay, static files and outbound calls
+        run: python3 test/python/test_error_paths.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify slow, vanishing and cancelled clients, a full disk and a missing database
         run: python3 test/python/test_reliability.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
@@ -268,6 +271,12 @@ jobs:
         run: >
           uv run --with graphql-core==3.2.6 python test/python/test_graphql_spec.py
           build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension 1 1000
+
+      - name: Validate the API description and make a client from it
+        run: >
+          uv run --with openapi-spec-validator==0.9.0 --with openapi-python-client==0.30.0
+          python test/python/test_openapi_documents.py
+          build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify identity provider tokens and stream auth
         run: uv run --with cryptography python test/python/test_identity_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension --https

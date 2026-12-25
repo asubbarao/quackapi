@@ -42,6 +42,9 @@ constexpr const char *MCP_LEGACY_VERSIONS[] = {"2025-11-25", "2025-06-18", "2025
 constexpr const char *MCP_VERSION_KEY = "io.modelcontextprotocol/protocolVersion";
 constexpr int64_t MCP_LIST_TTL_MS = 60000;
 constexpr idx_t MCP_MAX_TOOL_NAME = 64;
+//! The one revision with several messages in one request, and how many this server takes.
+constexpr const char *MCP_BATCH_VERSION = "2025-03-26";
+constexpr idx_t MCP_MAX_BATCH = 100;
 
 constexpr int MCP_PARSE_ERROR = -32700;
 constexpr int MCP_INVALID_REQUEST = -32600;
@@ -417,6 +420,39 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 		return false;
 	}
 	auto root = yyjson_doc_get_root(document.get());
+	// That revision did not have the header yet.
+	const auto version = req.get_header_value("MCP-Protocol-Version");
+	if (!yyjson_is_arr(root) || (!version.empty() && version != MCP_BATCH_VERSION)) {
+		return HandleMessage(req, root, res);
+	}
+	if (yyjson_arr_size(root) == 0 || yyjson_arr_size(root) > MCP_MAX_BATCH) {
+		SetError(res, 400, "null", MCP_INVALID_REQUEST,
+		         "A batch has from 1 to " + std::to_string(MCP_MAX_BATCH) + " messages");
+		return false;
+	}
+	bool ran_route = false;
+	string answers;
+	size_t index, count;
+	yyjson_val *message;
+	yyjson_arr_foreach(root, index, count, message) {
+		quackapi_httplib::Response answer;
+		ran_route = HandleMessage(req, message, answer) || ran_route;
+		// A notification has no answer. Errors, a missing sign-in too, say themselves which message they are about.
+		if (!answer.body.empty()) {
+			answers += (answers.empty() ? "" : ",") + answer.body;
+		}
+	}
+	if (answers.empty()) {
+		res.status = 202;
+	} else {
+		SetBody(res, 200, "[" + answers + "]");
+	}
+	return ran_route;
+}
+
+bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, void *message,
+                                      quackapi_httplib::Response &res) {
+	auto root = static_cast<yyjson_val *>(message);
 	auto id_value = yyjson_obj_get(root, "id");
 	const bool id_usable = yyjson_is_str(id_value) || yyjson_is_raw(id_value);
 	const string id = id_usable ? QuackapiWriteJson(id_value) : "null";
@@ -488,10 +524,12 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 			int route_status = 0;
 			members = CallTool(*this, QuackapiDescribeRoute(db, *route), arguments, req, res, ran_route, route_status);
 			// A 401 can also be the handler's own; only a missing or refused token is worth a sign-in.
-			if (route_status == 401 && sign_in.Find(route->require_auth) &&
-			    CheckCredential(db, route->require_auth, req).status == 401) {
-				AskToSignIn(res, id, sign_in, req, listen_address);
-				return ran_route;
+			if (route_status == 401) {
+				const McpSignIn sign_in(QuackapiState::Get(db));
+				if (sign_in.Find(route->require_auth) && CheckCredential(db, route->require_auth, req).status == 401) {
+					AskToSignIn(res, id, sign_in, req, listen_address);
+					return ran_route;
+				}
 			}
 		} else if (modern && method == "server/discover") {
 			members = "\"supportedVersions\":" + SupportedVersionsJson(false) + ",\"capabilities\":{\"tools\":{}}" +

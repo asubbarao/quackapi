@@ -3,6 +3,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
@@ -57,6 +58,12 @@ string QuackapiParseReturns(string &rest, vector<QuackapiReturnColumn> &returns)
 		column.type_name = QuackapiTakeParamType(list);
 		if (column.type_name.empty()) {
 			return "RETURNS: column " + column.name + " needs a type";
+		}
+		if (QuackapiConsumeKeyword(list, "NOT")) {
+			if (!QuackapiConsumeKeyword(list, "NULL")) {
+				return "RETURNS: expected NOT NULL after the type of column " + column.name;
+			}
+			column.not_null = true;
 		}
 		for (auto &other : returns) {
 			if (StringUtil::CIEquals(other.name, column.name)) {
@@ -122,15 +129,17 @@ QuackapiAnswerColumns QuackapiDescribeAnswer(Connection &con, const QuackapiRout
 	return columns;
 }
 
-void QuackapiCheckReturns(const QuackapiRoute &route, const QuackapiAnswerColumns &columns) {
+void QuackapiCheckReturns(QuackapiRoute &route, const QuackapiAnswerColumns &columns) {
 	if (route.returns.empty()) {
 		return;
 	}
+	// Names first, for a message of their own.
 	vector<string> declared;
 	for (auto &column : route.returns) {
 		declared.push_back(column.name);
+		column.open = true;
 	}
-	if (!QuackapiAnswersReturns(route.returns, columns.names)) {
+	if (!QuackapiAnswersReturns(route.returns, columns)) {
 		throw InvalidInputException("Route \"%s\" declares RETURNS (%s), but its handler answers: %s", route.name,
 		                            Names(declared), Names(DataNames(columns.names)));
 	}
@@ -140,7 +149,8 @@ void QuackapiCheckReturns(const QuackapiRoute &route, const QuackapiAnswerColumn
 			continue;
 		}
 		auto &column = route.returns[next++];
-		if (TypeKnown(columns.types[i]) && columns.types[i] != column.type) {
+		column.open = !TypeKnown(columns.types[i]);
+		if (!column.open && columns.types[i] != column.type) {
 			throw InvalidInputException(
 			    "Route \"%s\" declares column %s as %s, but its handler answers %s. Change one of them, or cast the "
 			    "column: %s::%s",
@@ -150,18 +160,38 @@ void QuackapiCheckReturns(const QuackapiRoute &route, const QuackapiAnswerColumn
 	}
 }
 
-bool QuackapiAnswersReturns(const vector<QuackapiReturnColumn> &returns, const vector<string> &names) {
+bool QuackapiAnswersReturns(const vector<QuackapiReturnColumn> &returns, const QuackapiAnswerColumns &columns) {
 	idx_t next = 0;
-	for (auto &name : names) {
-		if (QuackapiControlColumns::IsControl(name)) {
+	for (idx_t i = 0; i < columns.names.size(); i++) {
+		if (QuackapiControlColumns::IsControl(columns.names[i])) {
 			continue;
 		}
-		if (next >= returns.size() || !StringUtil::CIEquals(returns[next].name, name)) {
+		if (next >= returns.size() || !StringUtil::CIEquals(returns[next].name, columns.names[i]) ||
+		    (!returns[next].open && TypeKnown(columns.types[i]) && columns.types[i] != returns[next].type)) {
 			return false;
 		}
 		next++;
 	}
 	return next == returns.size();
+}
+
+void QuackapiCheckNotNull(const vector<QuackapiReturnColumn> &returns, const vector<idx_t> &columns, DataChunk &chunk) {
+	for (idx_t i = 0; i < returns.size(); i++) {
+		if (!returns[i].not_null) {
+			continue;
+		}
+		UnifiedVectorFormat format;
+		chunk.data[columns[i]].ToUnifiedFormat(format);
+		if (format.validity.CannotHaveNull()) {
+			continue;
+		}
+		for (idx_t row = 0; row < chunk.size(); row++) {
+			if (!format.validity.RowIsValid(format.sel->get_index(row))) {
+				throw InvalidInputException("The answer has a NULL in column %s, which RETURNS declares NOT NULL",
+				                            returns[i].name);
+			}
+		}
+	}
 }
 
 } // namespace duckdb

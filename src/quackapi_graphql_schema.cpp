@@ -10,6 +10,7 @@
 #include "quackapi_policy.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_yyjson.hpp"
 #include "yyjson.hpp"
 
 namespace duckdb {
@@ -429,10 +430,16 @@ private:
 	//! A named ENUM is one type for all columns that use it. Without a name it is called after its column.
 	string EnumType(const LogicalType &type, const string &table_type, const string &column_name) {
 		vector<string> values;
-		string key;
 		for (idx_t i = 0; i < duckdb::EnumType::GetSize(type); i++) {
 			values.push_back(duckdb::EnumType::GetString(type, i).GetString());
-			auto &value = values.back();
+		}
+		return EnumType(type.HasAlias() ? type.GetAlias() : table_type + "_" + column_name, values);
+	}
+
+	//! String when a value is not a name in GraphQL.
+	string EnumType(const string &name, const vector<string> &values) {
+		string key = name + ":";
+		for (auto &value : values) {
 			if (!GraphqlIsName(value) || StringUtil::StartsWith(value, "__") || value == "true" || value == "false" ||
 			    value == "null") {
 				return Scalar("String");
@@ -442,8 +449,6 @@ private:
 		if (values.empty()) {
 			return Scalar("String");
 		}
-		auto name = type.HasAlias() ? type.GetAlias() : table_type + "_" + column_name;
-		key = name + ":" + key;
 		auto found = enums.find(key);
 		if (found != enums.end()) {
 			return found->second;
@@ -842,21 +847,77 @@ private:
 	// Routes
 	//===--------------------------------------------------------------------===//
 
-	//! The type a JSON Schema describes, as an argument or as a column. JSON for what has no better one.
-	string TypeOfJsonSchema(yyjson_val *json) {
-		auto variants = yyjson_obj_get(json, "anyOf");
+	//! What a schema that also allows null is about. Every value here can be null.
+	static yyjson_val *WithoutNull(yyjson_val *json) {
 		size_t index, count;
 		yyjson_val *variant;
-		yyjson_arr_foreach(variants, index, count, variant) {
+		yyjson_arr_foreach(yyjson_obj_get(json, "anyOf"), index, count, variant) {
 			if (!yyjson_equals_str(yyjson_obj_get(variant, "type"), "null")) {
-				return TypeOfJsonSchema(variant);
+				return variant;
 			}
 		}
-		auto text = [&](const char *name) {
-			auto value = yyjson_obj_get(json, name);
-			return yyjson_is_str(value) ? string(yyjson_get_str(value)) : string();
-		};
-		const auto type = text("type"), format = text("format");
+		return json;
+	}
+
+	//! The `type` of a JSON Schema, also of one like {"type":["integer","null"]}.
+	static string TypeKeyword(yyjson_val *json) {
+		auto type = yyjson_obj_get(json, "type");
+		if (yyjson_is_str(type)) {
+			return yyjson_get_str(type);
+		}
+		size_t index, count;
+		yyjson_val *name;
+		yyjson_arr_foreach(type, index, count, name) {
+			if (!yyjson_equals_str(name, "null")) {
+				return yyjson_is_str(name) ? yyjson_get_str(name) : "";
+			}
+		}
+		return string();
+	}
+
+	//! The type a JSON Schema describes, as an argument or as a column. JSON for what has no better one. `name` is for
+	//! an enum without one of its own.
+	TypeRef TypeOfJsonSchema(yyjson_val *json, const string &name) {
+		json = WithoutNull(json);
+		if (TypeKeyword(json) == "array") {
+			auto items = yyjson_obj_get(json, "items");
+			const auto type = TypeKeyword(WithoutNull(items));
+			if (!type.empty() && type != "array" && type != "object") {
+				return TypeRef::List(TypeRef::Named(ScalarOfJsonSchema(items, name), !AllowsNull(items)));
+			}
+		}
+		return TypeRef::Named(ScalarOfJsonSchema(json, name));
+	}
+
+	static bool AllowsNull(yyjson_val *json) {
+		size_t index, count;
+		yyjson_val *type;
+		yyjson_arr_foreach(yyjson_obj_get(json, "type"), index, count, type) {
+			if (yyjson_equals_str(type, "null")) {
+				return true;
+			}
+		}
+		return WithoutNull(json) != json;
+	}
+
+	string ScalarOfJsonSchema(yyjson_val *json, const string &name) {
+		json = WithoutNull(json);
+		auto format_value = yyjson_obj_get(json, "format");
+		const string format = yyjson_is_str(format_value) ? yyjson_get_str(format_value) : "";
+		const auto type = TypeKeyword(json);
+		auto choices = yyjson_obj_get(json, "enum");
+		if (type == "string" && choices) {
+			vector<string> values;
+			size_t index, count;
+			yyjson_val *value;
+			yyjson_arr_foreach(choices, index, count, value) {
+				if (!yyjson_is_null(value)) {
+					values.push_back(QuackapiJsonString(value));
+				}
+			}
+			const auto title = QuackapiJsonString(yyjson_obj_get(json, "title"));
+			return EnumType(title.empty() ? name : title, values);
+		}
 		if (type == "integer") {
 			return Scalar(format == "int64" ? "BigInt" : "Int");
 		}
@@ -874,7 +935,8 @@ private:
 	}
 
 	TypeRef RouteAnswer(idx_t index, yyjson_val *json) {
-		if (yyjson_equals_str(yyjson_obj_get(json, "type"), "array")) {
+		json = WithoutNull(json);
+		if (TypeKeyword(json) == "array") {
 			auto item = RouteAnswer(index, yyjson_obj_get(json, "items"));
 			item.non_null = true;
 			return TypeRef::List(std::move(item));
@@ -884,9 +946,7 @@ private:
 		if (yyjson_obj_size(properties) == 0) {
 			// A route without columns has nothing to describe, and one that cannot be prepared yet could answer
 			// anything.
-			const bool is_text =
-			    yyjson_equals_str(yyjson_obj_get(json, "type"), "string") && !yyjson_obj_get(json, "maxLength");
-			return TypeRef::Named(Scalar(is_text ? "String" : "JSON"));
+			return TypeRef::Named(Scalar(TypeKeyword(json) == "string" ? "String" : "JSON"));
 		}
 		GraphqlType type;
 		type.name = type_names.Take(ToGraphqlName(route.call.route.name + "_row"));
@@ -898,8 +958,8 @@ private:
 		yyjson_obj_foreach(properties, position, count, key, value) {
 			route.columns.emplace_back(yyjson_get_str(key), yyjson_get_len(key));
 			type.fields.push_back(Field(names.Take(ToGraphqlName(route.columns.back())),
-			                            TypeRef::Named(TypeOfJsonSchema(value)), GraphqlFieldKind::ROUTE_COLUMN,
-			                            route.columns.size() - 1));
+			                            TypeOfJsonSchema(value, route.call.route.name + "_" + route.columns.back()),
+			                            GraphqlFieldKind::ROUTE_COLUMN, route.columns.size() - 1));
 		}
 		auto result = TypeRef::Named(type.name);
 		schema.types.push_back(std::move(type));
@@ -917,8 +977,9 @@ private:
 		for (idx_t i = 0; i < call.arguments.size(); i++) {
 			auto &argument = call.arguments[i];
 			auto json = ReadSchema(argument.schema);
-			auto input = Input(names.Take(ToGraphqlName(argument.name)),
-			                   TypeRef::Named(TypeOfJsonSchema(yyjson_doc_get_root(json.get())), argument.required));
+			auto type = TypeOfJsonSchema(yyjson_doc_get_root(json.get()), call.route.name + "_" + argument.name);
+			type.non_null = argument.required;
+			auto input = Input(names.Take(ToGraphqlName(argument.name)), std::move(type));
 			auto description = yyjson_obj_get(yyjson_doc_get_root(json.get()), "description");
 			if (yyjson_is_str(description)) {
 				input.description = yyjson_get_str(description);
@@ -1206,8 +1267,8 @@ shared_ptr<const GraphqlSchema> GraphqlBuildSchema(Connection &con, const Graphq
 	unordered_set<string> seen;
 	for (auto &entry : endpoint.tables) {
 		for (auto &route : *endpoint.live_routes) {
-			if (entry.is_route && route.name == entry.name && QuackapiRouteCallError(route, "").empty() &&
-			    seen.insert(route.name).second) {
+			if (entry.is_route && StringUtil::CIEquals(route.name, entry.name) &&
+			    QuackapiRouteCallError(route, "").empty() && seen.insert(route.name).second) {
 				schema->routes.push_back({QuackapiDescribeRoute(*con.context->db, route), {}});
 			}
 		}

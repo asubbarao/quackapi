@@ -383,6 +383,22 @@ bool QuackapiRedactAnswer(QuackapiRedactor &redactor, const string &answer_type,
 	return true;
 }
 
+string QuackapiRedactLocation(QuackapiRedactor &redactor, const string &location) {
+	auto end = MinValue<idx_t>(location.find_first_of("?#"), location.size());
+	auto result = location.substr(0, end);
+	if (LooksSecret(result)) {
+		redactor.LeaveOut("answer", "location");
+		return QUACKAPI_LEFT_OUT;
+	}
+	result = redactor.Scrub(result);
+	while (end < location.size()) {
+		const auto start = end;
+		end = location[start] == '?' ? MinValue<idx_t>(location.find('#', start), location.size()) : location.size();
+		result += location[start] + redactor.Pairs(location.substr(start + 1, end - start - 1), "answer");
+	}
+	return QuackapiValidUtf8(result);
+}
+
 string QuackapiAnswerHash(const string &answer) {
 	constexpr const char *DIGITS = "0123456789abcdef";
 	string result;
@@ -527,23 +543,6 @@ void RedactHeaders(QuackapiRedactor &redactor, const QuackapiExchange &exchange,
 	}
 }
 
-//! A redirect can carry a code in its query, a token in its fragment and a password before its host.
-string RedactLocation(QuackapiRedactor &redactor, const string &location) {
-	auto end = MinValue<idx_t>(location.find_first_of("?#"), location.size());
-	auto result = location.substr(0, end);
-	if (LooksSecret(result)) {
-		redactor.LeaveOut("answer", "location");
-		return QUACKAPI_LEFT_OUT;
-	}
-	result = redactor.Scrub(result);
-	while (end < location.size()) {
-		const auto start = end;
-		end = location[start] == '?' ? MinValue<idx_t>(location.find('#', start), location.size()) : location.size();
-		result += location[start] + redactor.Pairs(location.substr(start + 1, end - start - 1), "answer");
-	}
-	return result;
-}
-
 //! False when secrets in the body cannot be found.
 bool RedactBody(QuackapiRedactor &redactor, const QuackapiExchange &exchange, string &body) {
 	if (exchange.body.empty()) {
@@ -618,7 +617,7 @@ void QuackapiRecorder::Record(const QuackapiExchange &exchange) {
 	recorded.answer_type = QuackapiValidUtf8(exchange.answer_type);
 	recorded.answer_bytes = NumericCast<int64_t>(exchange.answer.size());
 	recorded.duration_ms = exchange.duration_ms;
-	recorded.location = QuackapiValidUtf8(RedactLocation(redactor, exchange.location));
+	recorded.location = QuackapiRedactLocation(redactor, exchange.location);
 	string answer;
 	if (QuackapiRedactAnswer(redactor, recorded.answer_type, exchange.answer, answer)) {
 		recorded.answer_sha256 = QuackapiAnswerHash(answer);

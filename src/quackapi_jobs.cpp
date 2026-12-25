@@ -418,7 +418,7 @@ void QuackapiJobRunner::Work(const std::function<bool(const shared_ptr<DatabaseI
 			try {
 				worked = run_one(db);
 			} catch (const std::exception &ex) {
-				fprintf(stderr, "quackapi: background worker: %s\n", ex.what());
+				fprintf(stderr, "quackapi: background worker: %s\n", ErrorData(ex).Message().c_str());
 			} catch (...) {
 				fprintf(stderr, "quackapi: background worker: unknown error\n");
 			}
@@ -635,7 +635,7 @@ void QuackapiJobRunner::KeepLeases() {
 					signal->Notify();
 				}
 			} catch (const std::exception &ex) {
-				fprintf(stderr, "quackapi: could not look for jobs: %s\n", ex.what());
+				fprintf(stderr, "quackapi: could not look for jobs: %s\n", ErrorData(ex).Message().c_str());
 			}
 		}
 	}
@@ -744,8 +744,9 @@ bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 			UnpackRequest(get(5), job);
 			job.accept = get(6).GetValue<string>();
 			job.tenant = get(7).GetValue<string>();
-			auto route = std::find_if(routes->begin(), routes->end(),
-			                          [&](const QuackapiRoute &entry) { return entry.name == job.route; });
+			auto route = std::find_if(routes->begin(), routes->end(), [&](const QuackapiRoute &entry) {
+				return StringUtil::CIEquals(entry.name, job.route);
+			});
 			started = !lease->Stopped();
 			if (started) {
 				outcome = run_handler(db, *route, job, *lease);

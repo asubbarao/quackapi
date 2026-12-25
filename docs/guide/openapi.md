@@ -81,6 +81,57 @@ CREATE ROUTE buy POST '/buy'
 AS SELECT true AS ok;
 ```
 
+### Errors
+
+A route lists the errors that its clients can meet:
+
+| Status | Listed when |
+|---|---|
+| 400 | the route is `IDEMPOTENT` and the key is missing or not valid |
+| 401, with `WWW-Authenticate` | the route has `REQUIRE` |
+| 403 | the caller lacks a `SCOPE`, or a policy denies a write to a [table API](table-api.md) |
+| 409 | the handler writes and the row conflicts with another, or an `IDEMPOTENT` request is still running |
+| 413 | the route has its own `max_request_bytes` |
+| 415 | the route takes `BODY BLOB` or `BODY ARROW` |
+| 422 | the request has anything to validate |
+| 429, with `Retry-After` | the route has a `RATE LIMIT`, or its sign-in has an API key with a quota |
+| `EMPTY STATUS` | the handler gives no row |
+
+What the handler answers by itself is read from its SQL: `quackapi_error(404, 'No such book')` is listed as a 404 with
+that message, and `CASE WHEN … THEN 200 ELSE 404 END AS response_status` as a 404 with the columns of the answer. A status
+that the SQL computes is listed as `default`. A `quackapi_error` inside a macro is not seen; add it with `OPENAPI`.
+Failures of the server, such as a 500 or a 504, are not listed.
+
+### Named types
+
+A user-defined `ENUM` or `STRUCT` type is described once, in `components.schemas`, and client generators name their classes
+after it:
+
+```sql
+CREATE TYPE genre AS ENUM ('fiction', 'science');
+CREATE ROUTE by_genre GET '/by-genre' PARAM g genre AS SELECT $g AS genre;
+-- "schema": {"$ref": "#/components/schemas/genre"}
+```
+
+DuckDB forgets the type's name and keeps what it consists of. So two types with exactly the same values or fields are
+written without a name. Different types with one name, in two schemas, become `genre` and `genre_2`. Errors are
+`HTTPValidationError`, as in FastAPI, and `HTTPError`; with `error_format := 'problem'`, both are `Problem`.
+
+### Bodies
+
+A body is listed as JSON, or as `multipart/form-data` for a route with an `UPLOAD`. A route also reads simple fields from
+[a form](request-bodies.md#form-urlencoded). FastAPI's documents list one kind of body too, and generated clients such as
+openapi-python-client's do not work with two. To describe a form in place of JSON:
+
+```sql
+CREATE ROUTE sign_up POST '/sign-up'
+  OPENAPI '{"requestBody": {"content": {"application/json": null, "application/x-www-form-urlencoded":
+    {"schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}}}}'
+AS SELECT $name::VARCHAR AS name;
+```
+
+### The document itself
+
 `quackapi_serve` takes `api_title`, `api_version` and `api_description` for the document itself, and
 `docs := false` to serve neither the document nor the two pages.
 

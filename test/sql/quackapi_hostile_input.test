@@ -224,11 +224,11 @@ query II
 SELECT status, decode(body)
 FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":"[1, 2, 3]"}', headers := MAP {'Content-Type': 'application/json'});
 ----
-422	{"detail":[{"loc":["body","xy"],"msg":"Input should be a valid INTEGER[2]","type":"type_error"}]}
+422	{"detail":[{"loc":["body","xy"],"msg":"Input should be a valid list","type":"list_type"}]}
 
 query I
 SELECT status
-FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":"[1, 2]"}', headers := MAP {'Content-Type': 'application/json'});
+FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":[1, 2]}', headers := MAP {'Content-Type': 'application/json'});
 ----
 201
 
@@ -253,6 +253,28 @@ FROM quackapi_request('GET', '/hostile_points', headers := MAP {'Accept': 'text/
 
 statement ok
 DROP API FOR TABLE hostile_points;
+
+# ---------------------------------------------------------------------------
+# A schema that comes back to itself for the same value can never be checked: each request held a worker until its
+# time was up. One that comes back for a part of the value is a tree, and gets as far as the json_schema extension.
+# ---------------------------------------------------------------------------
+foreach schema {"anyOf":[{"$ref":"#"}]} {"properties":{"a":{"$ref":"#/$defs/b"}},"$defs":{"b":{"allOf":[{"$ref":"#/$defs/c"}]},"c":{"not":{"$ref":"#/$defs/b"}}}} {"$ref":"#"}
+
+statement error
+CREATE ROUTE endless POST '/endless' BODY SCHEMA '${schema}' AS SELECT 1 AS n;
+----
+leads back to itself
+
+endloop
+
+foreach schema {"properties":{"children":{"items":{"$ref":"#"}}}} {"allOf":[{"$ref":"#/$defs/a"},{"$ref":"#/$defs/a"}],"$defs":{"a":{"type":"object"}}}
+
+statement maybe
+CREATE OR REPLACE ROUTE tree POST '/tree' BODY SCHEMA '${schema}' AS SELECT 1 AS n;
+----
+BODY SCHEMA requires
+
+endloop
 
 # Bytes are JSON only once the handler reads them as such. Those that it converts to VARIANT overflowed the stack too.
 statement ok

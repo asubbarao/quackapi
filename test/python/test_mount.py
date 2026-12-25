@@ -61,6 +61,8 @@ class Behind(BaseHTTPRequestHandler):
             return self.reply(200, BIG, Content_Type="application/octet-stream")
         if path == "/gzip":
             return self.reply(200, gzip.compress(b"packed"), Content_Type="text/plain", Content_Encoding="gzip")
+        if path == "/part":
+            return self.reply(206, b"xy", Content_Type="text/plain", Content_Range="bytes 100-101/200")
         if path == "/teapot":
             return self.reply(418, b"short and stout", Content_Type="text/plain", X_Pot="full")
         if path == "/v1/away":
@@ -206,6 +208,9 @@ def checks():
     )
     response, body = ask("GET", "/gzip")
     check(gzip.decompress(body) == b"packed" and response.headers["Content-Encoding"] == "gzip", "encoded answers")
+    response, body = ask("GET", "/part", headers={"Range": "bytes=100-101"})
+    part = (response.status, body, response.headers["Content-Range"])
+    check(part == (206, b"xy", "bytes 100-101/200"), f"a part of a file: {part}")
     response, body = ask("GET", "/big")
     check(body == BIG and response.headers["Content-Length"] == str(len(BIG)), "a long answer")
 

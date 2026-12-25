@@ -89,13 +89,16 @@ ParserExtensionParseResult HookDdlParse(ParserExtensionInfo *, const string &que
 	HookStatement statement;
 	auto &hook = statement.hook;
 	if (QuackapiConsumePrefix(rest, "DROP HOOK")) {
-		if (!QuackapiIsSingleName(rest)) {
-			return ParserExtensionParseResult("DROP HOOK expects a single hook name");
+		auto error = QuackapiConsumeLastName(rest, "DROP HOOK", hook.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		statement.drop = true;
-		hook.name = rest;
 	} else if (QuackapiConsumeCreate(rest, "HOOK", statement.or_replace)) {
-		hook.name = QuackapiConsumeToken(rest);
+		auto error = QuackapiConsumeName(rest, "CREATE HOOK", hook.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
+		}
 		const bool start = QuackapiConsumeKeyword(rest, "ON START");
 		if ((!start && !QuackapiConsumeKeyword(rest, "ON STOP")) || !QuackapiConsumeKeyword(rest, "AS") ||
 		    rest.empty()) {

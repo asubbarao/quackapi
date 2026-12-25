@@ -162,6 +162,20 @@ bool QuackapiRefuseAtEdge(const QuackapiEdgeOptions &options, const quackapi_htt
 	return false;
 }
 
+void QuackapiAddVary(quackapi_httplib::Response &res, const string &header) {
+	auto vary = res.headers.find("Vary");
+	if (vary == res.headers.end()) {
+		res.set_header("Vary", header);
+		return;
+	}
+	for (auto &name : StringUtil::Split(vary->second, ',')) {
+		if (StringUtil::CIEquals(QuackapiTrim(name), header)) {
+			return;
+		}
+	}
+	vary->second += ", " + header;
+}
+
 void QuackapiApplyCors(const QuackapiEdgeOptions &options, const string &origins, const quackapi_httplib::Request &req,
                        quackapi_httplib::Response &res) {
 	if (origins.empty() || StringUtil::CIEquals(origins, "none")) {
@@ -170,7 +184,7 @@ void QuackapiApplyCors(const QuackapiEdgeOptions &options, const string &origins
 	const bool anyone = QuackapiTrim(origins) == "*";
 	if (!anyone) {
 		// Said on every answer, so that a cache does not hand one origin's answer to another.
-		res.set_header("Vary", "Origin");
+		QuackapiAddVary(res, "Origin");
 	}
 	auto origin = req.get_header_value("Origin");
 	if (!anyone && !QuackapiOriginListed(origins, origin)) {

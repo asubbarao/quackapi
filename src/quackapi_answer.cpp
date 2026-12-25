@@ -20,6 +20,15 @@ constexpr const char *BODY_KEY = "quackapi_body";
 //! An error keeps its details in an unordered map, so header names carry their position.
 constexpr const char *HEADER_KEY = "quackapi_header_";
 
+//! httplib drops a header with a line break without a word, so a sign-in would lose its cookie.
+string OneLine(const char *column, const Value &value) {
+	auto text = value.ToString();
+	if (text.find_first_of("\r\n") != string::npos) {
+		throw InvalidInputException("quackapi: the column %s must not have a line break in it", column);
+	}
+	return text;
+}
+
 //! Name and value pairs of a MAP or a STRUCT. NULL values leave the header out.
 vector<std::pair<string, string>> HeaderPairs(const Value &value) {
 	vector<std::pair<string, string>> pairs;
@@ -139,7 +148,7 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer)
 	    StringUtil::Contains(lower, "violates check constraint") ||
 	    StringUtil::Contains(lower, "violates not-null constraint")) {
 		answer.status = 422;
-		answer.body = FieldBody(string(), message, "constraint");
+		answer.body = FieldBody(string(), message, "value_error");
 		return true;
 	}
 	return false;
@@ -177,7 +186,7 @@ const char *ResponseModeContentType(ResponseMode mode) {
 }
 
 QuackapiControlColumns::QuackapiControlColumns(const vector<string> &names)
-    : location_col(names.size()), set_cookie_col(names.size()), status_col(names.size()), headers_col(names.size()) {
+    : location_col(names.size()), status_col(names.size()), headers_col(names.size()) {
 	for (idx_t col = 0; col < names.size(); col++) {
 		if (!IsControl(names[col])) {
 			data_columns.push_back(col);
@@ -192,7 +201,7 @@ QuackapiControlColumns::QuackapiControlColumns(const vector<string> &names)
 		} else if (lower == "response_headers") {
 			headers_col = col;
 		} else {
-			set_cookie_col = col;
+			set_cookie_cols.push_back(col);
 		}
 	}
 }
@@ -202,14 +211,14 @@ void QuackapiControlColumns::Read(const DataChunk &chunk, idx_t row) {
 	if (location_col < count && !has_location) {
 		auto value = chunk.GetValue(location_col, row);
 		if (!value.IsNull() && !value.ToString().empty()) {
-			headers.emplace_back("Location", value.ToString());
+			headers.emplace_back("Location", QuackapiEscapeAddress(OneLine("location", value)));
 			has_location = true;
 		}
 	}
-	if (set_cookie_col < count) {
-		auto value = chunk.GetValue(set_cookie_col, row);
+	for (auto col : set_cookie_cols) {
+		auto value = chunk.GetValue(col, row);
 		if (!value.IsNull()) {
-			headers.emplace_back("Set-Cookie", value.ToString());
+			headers.emplace_back("Set-Cookie", OneLine("set_cookie", value));
 		}
 	}
 	if (status_col < count && status == 0) {

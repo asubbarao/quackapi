@@ -110,6 +110,9 @@ string QuackapiRedactPath(const string &path, const string &pattern);
 //! False when it cannot be kept.
 bool QuackapiRedactAnswer(QuackapiRedactor &redactor, const string &answer_type, const string &answer, string &result);
 
+//! A Location header as it is stored.
+string QuackapiRedactLocation(QuackapiRedactor &redactor, const string &location);
+
 //! What answer_sha256 holds, in hexadecimal.
 string QuackapiAnswerHash(const string &answer);
 

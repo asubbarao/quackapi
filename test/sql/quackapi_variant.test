@@ -219,8 +219,8 @@ FROM quackapi_request('GET', '/openapi.json');
 UBIGINT	VARCHAR
 
 query TTT
-SELECT json_extract_string(decode(body), '$.paths./variant-null-bound.post.requestBody.content.application/json.schema.properties.value.anyOf[0].type'),
-       json_extract_string(decode(body), '$.paths./variant-null-bound.post.requestBody.content.application/json.schema.properties.value.anyOf[1].type'),
+SELECT json_extract_string(decode(body), '$.paths./variant-null-bound.post.requestBody.content.application/json.schema.properties.value.type[0]'),
+       json_extract_string(decode(body), '$.paths./variant-null-bound.post.requestBody.content.application/json.schema.properties.value.type[1]'),
        json_type(decode(body)::JSON, '$.paths./variant-null-bound.post.requestBody.content.application/json.schema.properties.value.default')
 FROM quackapi_request('GET', '/openapi.json');
 ----

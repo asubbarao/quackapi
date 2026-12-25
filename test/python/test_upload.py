@@ -139,7 +139,9 @@ SELECT * FROM quackapi_serve({port}, host := '127.0.0.1', access_log := false, b
                 assert code == expected_code, (path, code, payload[:200])
                 assert json.loads(payload) == expected, (path, payload[:200])
             code, payload = upload(port, multipart(not_text, "raw.bin", "beside the file"))
-            assert code == 422 and json.loads(payload)["detail"][0]["msg"] == "Input should be valid UTF-8 text", (
+            assert code == 422 and json.loads(payload)["detail"][0]["msg"] == (
+                "Input should be a valid string, unable to parse raw data as a unicode string"
+            ), (
                 code,
                 payload[:200],
             )

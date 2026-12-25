@@ -36,6 +36,9 @@ bool QuackapiRowStream::Next(string &out) {
 		for (idx_t row = 0; first && control.Any() && row < chunk->size(); row++) {
 			control.Read(*chunk, row);
 		}
+		if (check) {
+			check(*chunk);
+		}
 		row_count += chunk->size();
 		Write(*chunk, out);
 		if (!out.empty()) {

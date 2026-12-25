@@ -31,6 +31,9 @@ struct QuackapiRouteArgument {
 	QuackapiArgumentPlace place;
 	bool required;
 	string schema; // JSON Schema
+
+	//! Takes a list, as opposed to any JSON value, which can be one.
+	bool IsList() const;
 };
 
 struct QuackapiRouteCall {

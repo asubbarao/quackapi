@@ -254,3 +254,45 @@ query I
 SELECT decode(body) FROM quackapi_request('POST', '/graphql', encode('{"query":"{ broken { x } }"}'), headers := MAP {'Content-Type': 'application/json'}, hide_errors := true);
 ----
 {"errors":[{"message":"Internal Server Error","extensions":{"code":"EXECUTION_FAILED"}}],"data":null}
+
+# Lists of simple values are lists, and a user-defined ENUM is an enum with its name, in arguments and in answers.
+statement ok
+CREATE TYPE doc_status AS ENUM ('draft', 'live');
+
+statement ok
+CREATE ROUTE filed GET '/filed' PARAM status doc_status DEFAULT 'draft' PARAM tags VARCHAR[] DEFAULT NULL
+  PARAM any_of doc_status[] DEFAULT NULL PARAM boxes INTEGER[][] DEFAULT NULL AS
+SELECT $status AS status, $tags AS tags, $any_of AS any_of, len($boxes) AS boxes;
+
+statement ok
+CREATE GRAPHQL ROUTE documents POST '/documents' FROM ROUTE filed;
+
+query I
+SELECT unnest(regexp_extract_all(decode(body), '(?m)^(  filed\(.*|enum doc_status.*|  (status|tags|any_of): .*)$'))
+FROM quackapi_request('GET', '/documents/schema.graphql');
+----
+  filed(status: doc_status, tags: [String!], any_of: [doc_status!], boxes: JSON): [filed_row!]
+enum doc_status {
+  status: doc_status
+  tags: [String]
+  any_of: [doc_status]
+
+statement ok
+CREATE MACRO documents(q, v) AS TABLE
+  SELECT decode(body) FROM quackapi_request('POST', '/documents', json_object('query', q, 'variables', v::JSON)::VARCHAR);
+
+query I
+FROM documents('{ filed(status: live, tags: ["a", "b, c"], any_of: draft) { status tags any_of } }', '{}');
+----
+{"data":{"filed":[{"status":"live","tags":["a","b, c"],"any_of":["draft"]}]}}
+
+query I
+FROM documents('query ($s: doc_status, $t: [String!]) { filed(status: $s, tags: $t) { status tags } }', '{"s": "live", "t": ["x"]}');
+----
+{"data":{"filed":[{"status":"live","tags":["x"]}]}}
+
+# A misspelled value is found before the route runs.
+query I
+SELECT json_extract_string(#1, '$.errors[0].message') FROM documents('{ filed(status: gone) { status } }', '{}');
+----
+Expected value of type "doc_status", found gone.

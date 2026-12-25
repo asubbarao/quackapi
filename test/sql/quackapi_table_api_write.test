@@ -99,12 +99,12 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"id":7,"na
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"price":"abc","size":"XL","tags":"a","colour":"red","label":"x","status":null}');
 ----
-422	{"detail":[{"loc":["body","colour"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"},{"loc":["body","label"],"msg":"Generated column cannot be written","type":"extra_forbidden"},{"loc":["body","name"],"msg":"Field required","type":"missing"},{"loc":["body","price"],"msg":"Input should be a valid DECIMAL(10,2)","type":"type_error"},{"loc":["body","size"],"msg":"Input should be 'S', 'M' or 'L'","type":"enum"},{"loc":["body","tags"],"msg":"Input should be a valid VARCHAR[]","type":"type_error"},{"loc":["body","status"],"msg":"Input should not be null","type":"type_error"}]}
+422	{"detail":[{"loc":["body","colour"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"},{"loc":["body","label"],"msg":"Generated column cannot be written","type":"extra_forbidden"},{"loc":["body","name"],"msg":"Field required","type":"missing"},{"loc":["body","price"],"msg":"Input should be a valid decimal","type":"decimal_parsing"},{"loc":["body","size"],"msg":"Input should be 'S', 'M' or 'L'","type":"enum"},{"loc":["body","tags"],"msg":"Input should be a valid list","type":"list_type"},{"loc":["body","status"],"msg":"Input should be a valid string","type":"string_type"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"id":1.5,"name":5}');
 ----
-422	{"detail":[{"loc":["body","id"],"msg":"Input should be a valid integer","type":"type_error"},{"loc":["body","name"],"msg":"Input should be a valid string","type":"type_error"}]}
+422	{"detail":[{"loc":["body","id"],"msg":"Input should be a valid integer, got a number with a fractional part","type":"int_from_float"},{"loc":["body","name"],"msg":"Input should be a valid string","type":"string_type"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/items', '[{"name":"x"}]');
@@ -193,7 +193,7 @@ SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/1', '{}');
 query II
 SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/1', '{"name":null}');
 ----
-422	{"detail":[{"loc":["body","name"],"msg":"Input should not be null","type":"type_error"}]}
+422	{"detail":[{"loc":["body","name"],"msg":"Input should be a valid string","type":"string_type"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/99', '{"price":2}');
@@ -798,6 +798,167 @@ query I
 SELECT status FROM quackapi_request('GET', '/vault');
 ----
 403
+
+# A value is stored as the client wrote it, or refused, and a row that was read can be written back.
+
+statement ok
+CREATE TABLE exact (id INTEGER PRIMARY KEY, z TIMETZ, d DATE, p DECIMAL(5, 2), t TIMESTAMP,
+  s STRUCT(a INTEGER, d DATE), l DATE[]);
+
+statement ok
+INSERT INTO exact VALUES (1, '12:34:56+00', '2024-01-02', 1.25, '2024-01-01 10:00:00',
+  {'a': 1, 'd': DATE '2024-01-01'}, [DATE '2024-01-01']);
+
+statement ok
+CREATE API FOR TABLE exact WRITABLE;
+
+statement ok
+SET VARIABLE row_read = (SELECT body FROM quackapi_request('GET', '/exact/1'));
+
+query II
+SELECT status, body = getvariable('row_read')
+FROM quackapi_request('PUT', '/exact/1', getvariable('row_read'));
+----
+200	true
+
+query IIII
+SELECT p.status, decode(p.body)->>'$.detail[0].msg', d.status, decode(d.body)->>'$.detail[0].msg'
+FROM quackapi_request('PATCH', '/exact/1', '{"p":1.255}') p,
+     quackapi_request('PATCH', '/exact/1', '{"d":"2024-01-01T10:00:00"}') d;
+----
+422	Decimal input should have no more than 2 decimal places	422	Datetimes provided to dates should have zero time - e.g. be exact dates
+
+query II
+SELECT status, decode(body)->>'t' FROM quackapi_request('PATCH', '/exact/1', '{"t":"2024-01-01T10:00:00+02:00","p":1.250}');
+----
+200	2024-01-01T08:00:00
+
+# Inside a STRUCT or a list the location says where, and a field that the STRUCT does not have is never dropped.
+
+query III
+SELECT decode(a.body)->'$.detail[0].loc', decode(l.body)->'$.detail[0].loc', x.status
+FROM quackapi_request('PATCH', '/exact/1', '{"s":{"a":1.5,"d":"2024-01-01"}}') a,
+     quackapi_request('PATCH', '/exact/1', '{"l":["2024-01-01T10:00:00"]}') l,
+     quackapi_request('PATCH', '/exact/1', '{"s":{"a":1,"d":"2024-01-01T00:00:00","x":2}}') x;
+----
+["body","s","a"]	["body","l",0]	422
+
+query II
+SELECT (SELECT json_array_length(decode(body)) FROM quackapi_request('GET', '/exact?z=12:34:56Z')),
+       (SELECT json_array_length(decode(body)) FROM quackapi_request('GET', '/exact?t=2024-01-01T10:00:00%2B02:00'));
+----
+1	1
+
+# A primary key compares bytes, so a collation must not make one key find several rows.
+statement ok
+CREATE TABLE coll (id VARCHAR COLLATE NOCASE PRIMARY KEY, n INTEGER);
+
+statement ok
+INSERT INTO coll VALUES ('A', 1), ('b', 2), ('a', 3), ('B', 4);
+
+statement ok
+CREATE API FOR TABLE coll WRITABLE;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/coll/a', '{"n":77}');
+----
+200	{"id":"a","n":77}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/coll/A', '{"id":"A"}');
+----
+200	{"id":"A","n":1}
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/coll/a');
+----
+204
+
+query II
+FROM coll ORDER BY id COLLATE "binary";
+----
+A	1
+B	4
+b	2
+
+# Each key once, although two of them are equal in the order of the column.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/coll?limit=2');
+----
+200	[{"id":"A","n":1},{"id":"B","n":4}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/coll?limit=2&after=B');
+----
+[{"id":"b","n":2}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/coll?sort=-id&limit=1&after=b');
+----
+[{"id":"B","n":4}]
+
+# default_collation does the same to a plain column.
+statement ok
+CREATE TABLE plain_key (id VARCHAR PRIMARY KEY, n INTEGER);
+
+statement ok
+INSERT INTO plain_key VALUES ('A', 1), ('a', 2);
+
+statement ok
+CREATE API FOR TABLE plain_key WRITABLE;
+
+statement ok
+SET GLOBAL default_collation = 'nocase';
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/plain_key/a');
+----
+204
+
+statement ok
+RESET GLOBAL default_collation;
+
+query II
+FROM plain_key;
+----
+A	1
+
+# Text in a JSON column stays the text that was sent.
+statement ok
+CREATE TABLE docs (id INTEGER PRIMARY KEY, j JSON, m MAP(VARCHAR, INTEGER), a INTEGER[2], big BIGNUM);
+
+statement ok
+CREATE API FOR TABLE docs WRITABLE;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/docs', '{"id":1,"j":"123","m":{"k":1},"a":[1,2],"big":123456789012345678901234567890}');
+----
+201	{"id":1,"j":"123","m":{"k":1},"a":[1,2],"big":123456789012345678901234567890}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/docs', '{"id":2,"j":"null"}');
+----
+201	{"id":2,"j":"null","m":null,"a":null,"big":null}
+
+query II
+SELECT json_type(j), j IS NULL FROM docs ORDER BY id;
+----
+VARCHAR	false
+VARCHAR	false
+
+# What a GET answers can be sent back.
+statement ok
+SET VARIABLE doc = (SELECT decode(body) FROM quackapi_request('GET', '/docs/1'));
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/docs/1', getvariable('doc'));
+----
+200	{"id":1,"j":"123","m":{"k":1},"a":[1,2],"big":123456789012345678901234567890}
+
+query I
+SELECT status FROM quackapi_request('POST', '/docs', '{"id":3,"m":"{k=1}"}');
+----
+422
 
 # A masked key cannot be guessed by trying to write to it.
 
