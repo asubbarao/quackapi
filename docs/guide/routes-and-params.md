@@ -317,7 +317,7 @@ The [OpenAPI document](openapi.md) describes the same forms, and they are the sa
 | Integers, `DECIMAL`, `DOUBLE` | Number; NaN and infinity are `null` |
 | `JSON` | The value itself, not a string holding it |
 | `STRUCT`, `MAP` | Object; map keys that aren't strings are written as strings |
-| `LIST`, `ARRAY` | Array |
+| `LIST`, `ARRAY`, `row(…)` | Array |
 | `UNION`, `VARIANT` | The JSON of the value it holds |
 | `TIMESTAMP` | `"2026-02-28T21:59:59.500000"`, with no fraction when it is zero |
 | `TIMESTAMPTZ` | The same in UTC, ending in `Z` |
@@ -325,7 +325,11 @@ The [OpenAPI document](openapi.md) describes the same forms, and they are the sa
 | Everything else | String, as DuckDB prints it |
 
 To send another form, return a string: `strftime(ts, '%d %b %Y')`, or `payload::VARCHAR` for JSON as text. `text`, `html`
-and top-level CSV values keep DuckDB's own text.
+and top-level CSV values keep DuckDB's own text; lists, structs and maps in CSV are JSON. As in DuckDB's own CSV files,
+NULL is an empty field and an empty string is `""`.
+
+Two columns with the same name get the names that `CREATE TABLE AS` would give them, `id` and `id_1`, because most
+readers of JSON keep only one value per name.
 
 ## 404, 405, trailing slash
 

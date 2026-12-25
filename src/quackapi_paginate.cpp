@@ -329,15 +329,8 @@ string QuackapiNextPageLink(const string &target, const string &cursor) {
 			if (part.empty() || name == "after") {
 				continue;
 			}
-			// What a client may send unescaped, but would end the header's <...>.
-			for (unsigned char c : part) {
-				if (c <= 0x20 || c >= 0x7f || c == '<' || c == '>' || c == '"' || c == '#') {
-					query += StringUtil::Format("%%%02X", static_cast<int>(c));
-				} else {
-					query += static_cast<char>(c);
-				}
-			}
-			query += '&';
+			// A client may send unescaped what would end the header's <...>, or start a fragment.
+			query += StringUtil::Replace(QuackapiEscapeAddress(part), "#", "%23") + "&";
 		}
 	}
 	return "<?" + query + "after=" + cursor + ">; rel=\"next\"";

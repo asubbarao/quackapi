@@ -171,6 +171,9 @@ curl -i http://127.0.0.1:8000/old-home
 # (empty body when location is the only control column)
 ```
 
+Spaces and text outside ASCII are percent-encoded, so `'/café'` is sent as `/caf%C3%A9`. A `%` stays as it is, so encode
+what a user typed yourself: `'/search?q=' || url_encode($q)`.
+
 Extra data columns still appear in the body; `location` is stripped:
 
 ```sql
@@ -200,7 +203,7 @@ CREATE ROUTE status_nocontent GET '/status/nocontent' STATUS 204 AS
 SELECT '' AS text;
 ```
 
-Valid range for `STATUS` is **100–599**. Default is **200**.
+Valid range for `STATUS` is **200–599**. Default is **200**.
 
 ---
 

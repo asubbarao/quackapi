@@ -7,7 +7,11 @@
 #include "duckdb/common/serializer/write_stream.hpp"
 #include "duckdb/parser/parser.hpp"
 
+#include "quackapi_answer.hpp"
+
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace duckdb {
 
@@ -335,6 +339,37 @@ bool QuackapiPathCapture(const string &segment, string &name, bool &rest) {
 		rest = true;
 	}
 	return true;
+}
+
+vector<string> QuackapiNames(const vector<Identifier> &names) {
+	vector<string> result;
+	result.reserve(names.size());
+	for (auto &identifier : names) {
+		auto &name = identifier.GetIdentifierName();
+		auto unique = name;
+		// "a" and "A" are two keys in JSON, so both keep their name. A control column is not part of the answer.
+		for (idx_t i = 1; std::find(result.begin(), result.end(), unique) != result.end(); i++) {
+			if (QuackapiControlColumns::IsControl(name)) {
+				break;
+			}
+			unique = name + "_" + std::to_string(i);
+		}
+		result.push_back(std::move(unique));
+	}
+	return result;
+}
+
+string QuackapiEscapeAddress(const string &address) {
+	string result;
+	for (auto c : address) {
+		const auto byte = static_cast<unsigned char>(c);
+		if (byte <= 0x20 || byte >= 0x7f || strchr("\"<>\\^`{|}", c)) {
+			result += StringUtil::Format("%%%02X", static_cast<int>(byte));
+		} else {
+			result += c;
+		}
+	}
+	return result;
 }
 
 } // namespace duckdb

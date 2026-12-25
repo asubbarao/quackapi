@@ -143,14 +143,12 @@ inline bool QuackapiTryCast(const Value &value, const LogicalType &type, Value &
 	return true;
 }
 
-//! Result column names as plain strings, for the serializers.
-inline vector<string> QuackapiNames(const vector<Identifier> &names) {
-	vector<string> result;
-	result.reserve(names.size());
-	for (auto &name : names) {
-		result.push_back(name.GetIdentifierName());
-	}
-	return result;
-}
+//! Result column names as plain strings, for the serializers. A name that repeats gets the suffix that DuckDB gives it
+//! in CREATE TABLE AS (id, id_1), because readers of a JSON object keep only one value per key.
+vector<string> QuackapiNames(const vector<Identifier> &names);
+
+//! Percent-encodes what an address in a header may not hold: spaces, text outside ASCII, quotes and brackets. A percent
+//! sign stays, so an address that is encoded already does not change.
+string QuackapiEscapeAddress(const string &address);
 
 } // namespace duckdb
