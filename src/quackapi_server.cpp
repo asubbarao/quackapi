@@ -673,7 +673,8 @@ bool IsMultipartMediaType(const string &media) {
 	return StringUtil::StartsWith(media, "multipart/form-data");
 }
 
-//! A DELETE may carry its values in a body too. The API description keeps them in the query, where every client can.
+//! A DELETE may carry its values in a body too. Unless the route declares a body, the API description has them in the
+//! query, where every client can put them.
 bool ReadsBody(const string &method) {
 	return QuackapiMethodHasBody(method) || method == "DELETE";
 }

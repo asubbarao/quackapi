@@ -145,8 +145,8 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 	const auto colon = authority.rfind(':');
 	if (colon != string::npos && authority.find(']', colon) == string::npos) {
 		const auto port = authority.substr(colon + 1);
-		if (port.empty() || port.size() > 5 || port.find_first_not_of("0123456789") != string::npos ||
-		    std::stoi(port) < 1 || std::stoi(port) > 65535) {
+		int32_t number = 0;
+		if (!QuackapiParseWholeNumber(port, number) || number < 1 || number > 65535) {
 			return "TO: \"" + port + "\" is not a port. It must be between 1 and 65535";
 		}
 	}

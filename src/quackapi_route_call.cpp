@@ -75,7 +75,7 @@ bool BuildRequest(const QuackapiRouteCall &tool, yyjson_val *arguments, quackapi
 			}
 		}
 	}
-	if (QuackapiMethodHasBody(tool.route.method)) {
+	if (QuackapiMethodHasBody(tool.route.method) || !call.body.empty()) {
 		if (call.body.empty()) {
 			call.body = "{" + body_fields + "}";
 		}

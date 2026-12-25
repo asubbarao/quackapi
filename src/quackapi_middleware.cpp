@@ -122,13 +122,6 @@ bool IsValidHttpStatus(int32_t status) {
 	return status >= 100 && status <= 599;
 }
 
-bool IsHttpTokenChar(char c) {
-	bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-	bool digit = c >= '0' && c <= '9';
-	return alpha || digit || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' ||
-	       c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
-}
-
 bool IsForbiddenResponseHeader(const string &name) {
 	auto lower = StringUtil::Lower(name);
 	return lower == "connection" || lower == "content-length" || lower == "keep-alive" ||
@@ -552,12 +545,7 @@ bool QuackapiIsSafeResponseHeader(const string &name, const string &value) {
 	    name.size() + value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES || IsForbiddenResponseHeader(name)) {
 		return false;
 	}
-	for (auto c : name) {
-		if (!IsHttpTokenChar(c)) {
-			return false;
-		}
-	}
-	return value.find('\r') == string::npos && value.find('\n') == string::npos;
+	return QuackapiIsHttpToken(name) && value.find('\r') == string::npos && value.find('\n') == string::npos;
 }
 
 ParserExtension MiddlewareDdlParserExtension() {

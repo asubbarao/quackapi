@@ -222,3 +222,15 @@ query I
 SELECT status FROM quackapi_request('GET', '/v2/open');
 ----
 401
+
+# The new prefix has to go with the path of a stream too.
+statement ok
+CREATE GROUP moving PREFIX '/moving';
+
+statement ok
+CREATE STREAM in_moving GET '/events/{shop}' GROUP moving AS SELECT $shop AS shop;
+
+statement error
+CREATE OR REPLACE GROUP moving PREFIX '/{shop}';
+----
+Group "moving" cannot be this, because of "in_moving" in it: The path has two parameters called {shop}: /{shop}/events/{shop}

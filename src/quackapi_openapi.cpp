@@ -496,7 +496,7 @@ class OpenApiOperation {
 public:
 	OpenApiOperation(Connection &con, const QuackapiRoute &route, bool problem_errors)
 	    : route(route), problem_errors(problem_errors), path_params(PathParamNames(route.pattern)),
-	      body_capable(QuackapiMethodHasBody(route.method)) {
+	      body_capable(QuackapiMethodHasBody(route.method) || !route.body_schema.empty() || !route.body_type.empty()) {
 		Describe(con);
 		described_body = !route.body_schema.empty() || !route.body_type.empty() ||
 		                 std::any_of(route.params.begin(), route.params.end(),
@@ -663,7 +663,7 @@ private:
 	}
 
 	bool IsWholeBody(const string &name) const {
-		return (body_capable || route.body_blob) && StringUtil::CIEquals(name, "body");
+		return (body_capable || route.body_blob || route.method == "DELETE") && StringUtil::CIEquals(name, "body");
 	}
 
 	//! A field of the body rather than a query parameter: an undeclared name on a method with a body, unless the
@@ -779,15 +779,13 @@ private:
 		if (described_body) {
 			return DescribedBody();
 		}
-		if (!body_capable) {
-			return string();
-		}
 		auto fields = ClientParameters(true);
 		if (!fields.empty()) {
 			return FieldsBody(fields);
 		}
-		return ListContains(named_params, "body") ? RequestBodyOas(true, MediaTypeOas("application/json", "{}"))
-		                                          : string();
+		return IsWholeBody("body") && ListContains(named_params, "body")
+		           ? RequestBodyOas(true, MediaTypeOas("application/json", "{}"))
+		           : string();
 	}
 
 	//! A body that BODY SCHEMA, BODY TYPE or VARIANT parameters describe.

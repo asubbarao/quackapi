@@ -4,6 +4,8 @@
 
 require quackapi
 
+require json
+
 # A DEFAULT is a value of the parameter's type.
 statement error
 CREATE ROUTE bad GET '/bad' PARAM x INTEGER DEFAULT 'abc' AS SELECT $x AS x;
@@ -185,3 +187,41 @@ statement error
 CREATE QUEUE bad WITH (max_attempts = 3.7);
 ----
 max_attempts must be between 1 and 1000
+
+# Names in double quotes. A DEFAULT in them is the text that the bare word would be.
+statement ok
+CREATE ROUTE quoted GET '/quoted' PARAM "x" INTEGER PARAM y VARCHAR QUERY "the-y" DEFAULT "hello ""you""" AS SELECT $x AS x, $y AS y;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/quoted?x=3');
+----
+200	[{"x":3,"y":"hello \"you\""}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/quoted?x=3&the-y=z');
+----
+200	[{"x":3,"y":"z"}]
+
+# A body that a DELETE declares is described as a body, not as query parameters too.
+statement ok
+CREATE ROUTE remove_typed DELETE '/typed' BODY TYPE '{"a":"INTEGER"}' MCP TOOL 'Removes a' AS SELECT $a AS a;
+
+statement ok
+CREATE ROUTE remove_raw DELETE '/raw' AS SELECT $body AS body;
+
+query IIII
+SELECT doc->'$.paths."/typed".delete.parameters',
+       doc->'$.paths."/typed".delete.requestBody.content."application/json".schema.properties.a.type',
+       doc->'$.paths."/raw".delete.parameters',
+       doc->'$.paths."/raw".delete.requestBody.content."application/json".schema'
+FROM (SELECT decode(body)::JSON AS doc FROM quackapi_request('GET', '/openapi.json'));
+----
+[]	"integer"	[]	{}
+
+query I
+SELECT decode(body)::JSON->>'$.result.content[0].text'
+FROM quackapi_request('POST', '/mcp',
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remove_typed","arguments":{"body":{"a":4}}}}',
+  headers := MAP {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'});
+----
+[{"a":4}]

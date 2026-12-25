@@ -8,6 +8,7 @@
 #include "duckdb/parser/literal.hpp"
 #include "duckdb/parser/parser.hpp"
 
+#include "quackapi_param.hpp"
 #include "quackapi_util.hpp"
 
 #include <cstring>
@@ -246,9 +247,7 @@ bool QuackapiIsHttpToken(const string &name) {
 }
 
 bool QuackapiParseWholeNumber(const string &text, int32_t &number) {
-	const idx_t first = !text.empty() && text[0] == '-' ? 1 : 0;
-	return text.find_first_not_of("0123456789", first) == string::npos &&
-	       TryCast::Operation<string_t, int32_t>(string_t(text), number);
+	return QuackapiIsWholeNumber(text) && TryCast::Operation<string_t, int32_t>(string_t(text), number);
 }
 
 bool QuackapiConsumeParens(string &rest, string &inner) {

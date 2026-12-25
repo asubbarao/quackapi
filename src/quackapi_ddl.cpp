@@ -700,7 +700,9 @@ string RouteClauses::ParamDefault(QuackapiParamSpec &spec) {
 	}
 	spec.has_default = true;
 	spec.default_is_null = false;
-	if (QuackapiConsumeQuoted(rest, spec.default_raw)) {
+	// "text" is a word like the bare one, which counts as text too.
+	if (QuackapiConsumeQuoted(rest, spec.default_raw) ||
+	    (rest[0] == '"' && QuackapiConsumeIdentifier(rest, spec.default_raw))) {
 		spec.default_variant = Value(spec.default_raw);
 		return string();
 	}

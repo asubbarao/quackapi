@@ -489,6 +489,7 @@ void QuackapiState::AddGroup(DatabaseInstance &db, const QuackapiGroup &group, b
 	});
 	auto changed_streams = RegroupMembers(after, before, new_streams, unknown, [&](const QuackapiStream &stream) {
 		CheckAccess("Stream", stream.name, stream.auth_optional, stream.require_auth, stream.require_scope);
+		QuackapiCheckPath(stream.pattern);
 	});
 	auto changed_statics = RegroupMembers(after, before, new_statics, unknown, [&](const QuackapiStaticFolder &folder) {
 		CheckAccess("Static folder", folder.name, false, folder.require_auth, folder.require_scope);
