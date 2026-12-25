@@ -222,17 +222,17 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/pets?colour=red');
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age=old');
 ----
-422	{"detail":[{"loc":["query","age"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["query","age"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age=1.5');
 ----
-422	{"detail":[{"loc":["query","age"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["query","age"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age__gte=x&born=y');
 ----
-422	{"detail":[{"loc":["query","age__gte"],"msg":"Input should be a valid integer","type":"type_error"},{"loc":["query","born"],"msg":"Input should be a valid DATE","type":"type_error"}]}
+422	{"detail":[{"loc":["query","age__gte"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"},{"loc":["query","born"],"msg":"Input should be a valid date or datetime, input is too short","type":"date_from_datetime_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/pets?kind=cow');
@@ -242,7 +242,7 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/pets?kind=cow');
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age__isnull=maybe');
 ----
-422	{"detail":[{"loc":["query","age__isnull"],"msg":"Input should be a valid boolean","type":"type_error"}]}
+422	{"detail":[{"loc":["query","age__isnull"],"msg":"Input should be a valid boolean, unable to interpret input","type":"bool_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/pets?age__contains=1');
@@ -282,7 +282,7 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/pets?sort=name&after=
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/pets?after=x');
 ----
-422	{"detail":[{"loc":["query","after"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["query","after"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query I
 SELECT status FROM quackapi_request('GET', '/pets?age=%FF');

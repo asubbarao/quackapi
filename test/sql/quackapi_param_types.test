@@ -227,7 +227,7 @@ query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/orders',
   '{"items":[{"id":1,"due":"2026-02-01"},{"id":"one","due":"2026-02-31"},{"due":null},7]}');
 ----
-422	{"detail":[{"loc":["body","customer"],"msg":"Field required","type":"missing"},{"loc":["body","items",1,"id"],"msg":"Input should be a valid INTEGER","type":"type_error"},{"loc":["body","items",1,"due"],"msg":"Input should be a valid DATE","type":"type_error"},{"loc":["body","items",2,"id"],"msg":"Field required","type":"missing"},{"loc":["body","items",3],"msg":"Input should be a valid dictionary or object","type":"type_error"}]}
+422	{"detail":[{"loc":["body","customer"],"msg":"Field required","type":"missing"},{"loc":["body","items",1,"id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"},{"loc":["body","items",1,"due"],"msg":"Input should be a valid date or datetime, day value is outside expected range","type":"date_from_datetime_parsing"},{"loc":["body","items",2,"id"],"msg":"Field required","type":"missing"},{"loc":["body","items",3],"msg":"Input should be a valid dictionary or object to extract fields from","type":"model_attributes_type"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/orders', '{"items":');
@@ -285,7 +285,7 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/part', '{"a":{"X":1,
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/part', '{"a":7}');
 ----
-422	{"detail":[{"loc":["body","a"],"msg":"Input should be a valid dictionary or object","type":"type_error"}]}
+422	{"detail":[{"loc":["body","a"],"msg":"Input should be a valid dictionary or object to extract fields from","type":"model_attributes_type"}]}
 
 statement ok
 CREATE ROUTE typed_body POST '/typed-body' BODY TYPE '{"amount":"DECIMAL(24,4)","payload":"VARIANT"}' AS SELECT $body.amount AS a;
@@ -307,12 +307,12 @@ CREATE ROUTE ints POST '/ints' PARAM v INTEGER[] AS SELECT $v AS v;
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/ints', '{"v":[1,1.5]}');
 ----
-422	{"detail":[{"loc":["body","v",1],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v",1],"msg":"Input should be a valid integer, got a number with a fractional part","type":"int_from_float"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/ints', '{"v":["2.5",]}');
 ----
-422	{"detail":[{"loc":["body","v",0],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v",0],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/ints', '{"v":[5.0,1e2]}');
@@ -330,7 +330,7 @@ CREATE ROUTE map_ints POST '/map-ints' PARAM v MAP(VARCHAR, INTEGER) AS SELECT $
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/map-ints', '{"v":{"a":1.5}}');
 ----
-422	{"detail":[{"loc":["body","v","a"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","v","a"],"msg":"Input should be a valid integer, got a number with a fractional part","type":"int_from_float"}]}
 
 statement ok
 CREATE ROUTE qty_body POST '/qty-body' BODY TYPE '{"qty":"INTEGER"}' AS SELECT $qty AS qty;
@@ -338,7 +338,7 @@ CREATE ROUTE qty_body POST '/qty-body' BODY TYPE '{"qty":"INTEGER"}' AS SELECT $
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/qty-body', '{"qty":1.5}');
 ----
-422	{"detail":[{"loc":["body","qty"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["body","qty"],"msg":"Input should be a valid integer, got a number with a fractional part","type":"int_from_float"}]}
 
 # The rules of a list hold for each element, wherever the list comes from. A default is not checked.
 statement ok
@@ -680,3 +680,88 @@ query I
 SELECT status FROM quackapi_request('POST', '/typed-only?dry=yes', '{"n":1,"body":{"n":100}}');
 ----
 422
+
+# A PARAM that the handler does not use is checked, described and known all the same.
+statement ok
+CREATE ROUTE unused POST '/unused/:id' PARAM id INTEGER PARAM a INTEGER PARAM b VARCHAR PARAM c INTEGER DEFAULT 3
+  PARAM token VARCHAR HEADER WITH (extra := 'forbid') AS SELECT $a AS a;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/unused/x', '{"a":1,"c":"q","d":1}');
+----
+422	{"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"},{"loc":["body","b"],"msg":"Field required","type":"missing"},{"loc":["body","c"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"},{"loc":["header","token"],"msg":"Field required","type":"missing"},{"loc":["body","d"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/unused/1', '{"a":1,"b":"x"}', headers := MAP {'token': 't', 'Content-Type': 'application/json'});
+----
+200	[{"a":1}]
+
+query II
+SELECT doc->'$.paths."/unused/{id}".post.requestBody.content."application/json".schema.required',
+       doc->'$.paths."/unused/{id}".post.parameters[*].name'
+FROM (SELECT decode(body)::JSON AS doc FROM quackapi_request('GET', '/openapi.json'));
+----
+["a","b"]	["id", "token"]
+
+# extra := 'forbid' holds beside $body when the route says which fields there are.
+statement ok
+CREATE ROUTE patch_some PATCH '/patch-some' PARAM a VARCHAR DEFAULT NULL WITH (extra := 'forbid')
+AS SELECT $a AS a, json_exists($body::JSON, '$.a') AS sent;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/patch-some', '{"zz":1}');
+----
+422	{"detail":[{"loc":["body","zz"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/patch-some', '{"a":null}');
+----
+200	[{"a":null,"sent":true}]
+
+# $body is required, though every field has a default.
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/patch-some');
+----
+422	{"detail":[{"loc":["body"],"msg":"Field required","type":"missing"}]}
+
+query I
+SELECT decode(body)->'$.paths."/patch-some".patch.requestBody.required' FROM quackapi_request('GET', '/openapi.json');
+----
+true
+
+# PARAM body is the field of that name. Without it $body is the whole body, also when that has such a field.
+statement ok
+CREATE ROUTE note POST '/note' PARAM body VARCHAR MIN_LENGTH 1 MAX_LENGTH 5 AS SELECT $body AS got;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/note', '{"body":"hey"}');
+----
+200	[{"got":"hey"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/note', '{}');
+----
+422	{"detail":[{"loc":["body","body"],"msg":"Field required","type":"missing"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/note', 'body=hey', headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
+----
+200	[{"got":"hey"}]
+
+query I
+SELECT decode(body)->'$.paths."/note".post.requestBody.content."application/json".schema.required' FROM quackapi_request('GET', '/openapi.json');
+----
+["body"]
+
+statement ok
+CREATE ROUTE whole POST '/whole' PARAM a INTEGER DEFAULT 1 AS SELECT $body AS got, $a AS a;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/whole', '{"body":"hey"}');
+----
+200	[{"got":"{\"body\":\"hey\"}","a":1}]
+
+statement error
+CREATE ROUTE both POST '/both' BODY TYPE '{"body":"VARCHAR"}' PARAM body VARCHAR AS SELECT $body AS got;
+----
+BODY TYPE reserves $body; PARAM body is not allowed

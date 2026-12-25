@@ -51,7 +51,7 @@ CALL disable_logging();
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/hc/item/1.5');
 ----
-422	{"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 # ---------------------------------------------------------------------------
 # New rows, including outside the range the table statistics covered before.

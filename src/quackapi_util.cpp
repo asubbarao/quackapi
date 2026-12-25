@@ -285,6 +285,10 @@ string QuackapiJoinGroupPrefix(const string &prefix, const string &path) {
 	return p + r;
 }
 
+string QuackapiWithoutSqlLine(string message) {
+	return message.substr(0, message.find("\n\nLINE "));
+}
+
 string QuackapiJsonEscape(const string &input) {
 	string result;
 	result.reserve(input.size() + 2);

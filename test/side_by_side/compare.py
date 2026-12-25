@@ -128,7 +128,15 @@ def check(topic, question):
 @check("Requests", "A wrong type in the path is a 422 that names the parameter")
 def wrong_type(server):
     answer = server.ask("GET", "/books/one")
-    return answer.status == 422 and answer.error()[0] == ["path", "id"]
+    return (
+        answer.status == 422
+        and answer.json()["detail"][0]["type"] == "int_parsing"
+        and answer.error()
+        == (
+            ["path", "id"],
+            "Input should be a valid integer, unable to parse string as an integer",
+        )
+    )
 
 
 @check("Requests", "All mistakes in a body come back at once, in order")

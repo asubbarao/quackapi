@@ -78,7 +78,7 @@ DROP ROUTE <name>;
 | **WITH (stream)** | `stream := true` sends `FORMAT json`, `csv`, `ndjson` or `arrow` [while the query runs](../guide/response-formats.md#large-answers-sent-as-they-are-made), at any size |
 | **PARAM … UPLOAD** | One [uploaded file](../guide/request-bodies.md#several-files-their-names-and-types), or with `UPLOAD[]` any number, as `STRUCT(filename, content_type, size, content)` |
 | **HIDDEN**, **OPENAPI** | Leave the route out of the API description, or [add JSON to it](../guide/openapi.md#describe-a-route) |
-| **WITH (extra)** | `'forbid'` answers 422 to query values and body fields that the route does not use |
+| **WITH (extra)** | `'forbid'` answers 422 to query values and body fields that the route neither declares nor uses. A handler that reads `$body` may get any field, unless the route has `PARAM`s for them |
 | **AS** | Any SQL returning a result; validated at CREATE time. Between `$$` and `$$`, [several statements in one transaction](../guide/routes-and-params.md#several-statements-in-one-route) |
 
 **Example:**
@@ -569,7 +569,7 @@ Runs SQL when a server starts or stops, with `$host`, `$port` and `$url`. See [h
 request must use `Content-Type: application/octet-stream` (415 otherwise). The
 reserved `$body` binds the exact native BLOB, including empty bodies, NUL, invalid
 UTF-8 and literal backslashes; it never parses JSON or decodes BLOB escapes.
-Path/query/header values named `body` cannot replace it. `PARAM body`, executable
+Path/query/header values named `body` cannot replace it. `PARAM body` (also refused with `BODY TYPE`), executable
 SQL handlers, and combinations with `BODY TYPE` or `BODY SCHEMA` are rejected.
 Authentication, middleware and request-size ceilings still apply: a route
 inherits the 8 MiB default, and a larger upload opts in with

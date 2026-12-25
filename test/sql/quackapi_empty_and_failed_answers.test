@@ -104,7 +104,7 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{}');
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":null}');
 ----
-422	{"detail":[{"loc":["body","sql"],"msg":"Input should be a valid VARCHAR","type":"type_error"}]}
+422	{"detail":[{"loc":["body","sql"],"msg":"Input should be a valid string","type":"string_type"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":""}');

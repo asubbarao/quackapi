@@ -53,7 +53,7 @@ asking first. `quackapi_serve(8000, strict_content_type := false)` reads it as J
 curl -X POST http://127.0.0.1:8000/users \
   -H 'Content-Type: application/json' \
   --data-binary '{"name":"x","age":"nope"}'
-# loc=["body","age"], type=type_error
+# loc=["body","age"], type=int_parsing
 # HTTP 422
 ```
 
@@ -124,6 +124,11 @@ curl -X POST http://127.0.0.1:8000/echo-body \
   --data-binary '{"k":1}'
 # body field contains the raw JSON text
 ```
+
+A request without a body is a 422 at `["body"]`. `$body` can stand beside a `PARAM` for each field, and
+`WITH (extra := 'forbid')` then refuses the fields that have none.
+
+`PARAM body VARCHAR` is something else: it is the field `body` of a JSON object or a form, and `$body` is then its value.
 
 ---
 

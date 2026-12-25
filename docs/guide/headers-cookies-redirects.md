@@ -272,8 +272,8 @@ A write that breaks a table's own rules answers without any of this:
 | The table says | Answer |
 |---|---|
 | `PRIMARY KEY`, `UNIQUE`, `REFERENCES` | **409** |
-| `NOT NULL` | **422** at `["body","<column>"]` |
-| `CHECK` | **422** at `["body"]` |
+| `NOT NULL` | **422** `not_null` at `["body","<column>"]` |
+| `CHECK` | **422** `value_error` at `["body"]` |
 
 ### Errors as problem+json
 

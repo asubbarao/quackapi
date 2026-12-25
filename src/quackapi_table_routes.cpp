@@ -19,11 +19,13 @@
 #include "duckdb/parser/parser.hpp"
 #include "yyjson.hpp"
 
+#include "quackapi_answer.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_table_shape.hpp"
 #include "quackapi_tenant.hpp"
+#include "quackapi_type_issue.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 #include "quackapi_write_conflict.hpp"
@@ -223,6 +225,7 @@ struct BodyField {
 	string text;
 	bool is_json = false;
 	bool kind_matches = true;
+	QuackapiInputKind kind = QuackapiInputKind::OTHER;
 };
 
 string WriteJson(yyjson_val *value) {
@@ -237,6 +240,9 @@ string WriteJson(yyjson_val *value) {
 
 BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 	BodyField field;
+	field.kind = yyjson_is_str(value)   ? QuackapiInputKind::TEXT
+	             : yyjson_is_raw(value) ? QuackapiInputKind::NUMBER
+	                                    : QuackapiInputKind::OTHER;
 	if (yyjson_is_null(value)) {
 		field.is_null = true;
 		return field;
@@ -332,18 +338,17 @@ Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const 
 		auto field = ReadBodyField(found->second, column.type);
 		if (field.is_null) {
 			if (column.not_null || is_key) {
-				issues.push_back({location, "Input should not be null", "type_error"});
+				issues.push_back(QuackapiTypeIssue(location, column.type, field.kind));
 			} else {
 				assignments.emplace_back(&column, "NULL");
 			}
 			continue;
 		}
 		if (!field.kind_matches) {
-			auto problem = QuackapiTypeProblem(column.type);
-			issues.push_back({location, problem.message, problem.type});
+			issues.push_back(QuackapiTypeIssue(location, column.type, field.kind, field.text));
 			continue;
 		}
-		if (!QuackapiReadStored(context, column.type, field.text, field.is_json, location, issues)) {
+		if (!QuackapiReadStored(context, column.type, field.text, field.kind, field.is_json, location, issues)) {
 			continue;
 		}
 		if (is_key && !create) {
@@ -764,18 +769,14 @@ bool QuackapiTableError(QueryResult &result, int &status, string &body) {
 	if (result.GetErrorType() != ExceptionType::CONSTRAINT) {
 		return false;
 	}
-	const string prefix = "Constraint Error: ";
-	if (StringUtil::StartsWith(error, prefix)) {
-		error = error.substr(prefix.size());
-	}
-	auto lower = StringUtil::Lower(error);
-	if (StringUtil::Contains(lower, "check constraint") || StringUtil::Contains(lower, "not null constraint")) {
-		status = 422;
-		body = QuackapiValidationErrorsJson({{"[\"body\"]", error, "value_error"}});
+	// The same answer as for a route that writes the row itself.
+	QuackapiErrorAnswer answer;
+	if (QuackapiAnswerForError(result.GetErrorObject(), answer)) {
+		status = answer.status;
+		body = std::move(answer.body);
 	} else {
-		// A taken unique value, or a row that a foreign key ties to another table.
 		status = 409;
-		body = Detail(error);
+		body = Detail(result.GetErrorObject().RawMessage());
 	}
 	return true;
 }

@@ -7,7 +7,10 @@
 #include "duckdb/parser/parser.hpp"
 #include "re2/re2.h"
 
+#include "quackapi_type_issue.hpp"
 #include "quackapi_util.hpp"
+
+#include <cmath>
 
 namespace duckdb {
 
@@ -225,19 +228,6 @@ bool QuackapiMatchesPattern(const QuackapiParamSpec &spec, const string &text) {
 	return !spec.regex || duckdb_re2::RE2::PartialMatch(text, *spec.regex);
 }
 
-string QuackapiTypeMessage(const LogicalType &type) {
-	if (type.id() != LogicalTypeId::ENUM) {
-		return "Input should be a valid " + type.ToString();
-	}
-	string message = "Input should be ";
-	auto count = EnumType::GetSize(type);
-	for (idx_t i = 0; i < count; i++) {
-		message += i == 0 ? "" : i + 1 == count ? " or " : ", ";
-		message += "'" + EnumType::GetString(type, i).GetString() + "'";
-	}
-	return message;
-}
-
 //! How many digits after the point a number needs: 1.50 needs one, 1.5e-3 four and 1.5e3 none.
 static int64_t DecimalPlaces(const string &text) {
 	const auto exponent_at = MinValue(text.find_first_of("eE"), text.size());
@@ -337,8 +327,7 @@ bool QuackapiNormalizeText(const LogicalType &type, string &text, QuackapiValida
 		if (ApplyOffset(text, type)) {
 			return true;
 		}
-		issue.message = QuackapiTypeMessage(type);
-		issue.type = "type_error";
+		issue = QuackapiTypeIssue(issue.loc_json, type, QuackapiInputKind::TEXT, text);
 		return false;
 	default:
 		return true;
@@ -350,11 +339,20 @@ bool QuackapiIsWholeNumber(const string &text) {
 	return text.size() > first && text.find_first_not_of("0123456789", first) == string::npos;
 }
 
-bool QuackapiCastText(const string &text, const LogicalType &type, Value &out, QuackapiValidationIssue &issue) {
+bool QuackapiIsWholeValue(const string &number) {
+	Value value;
+	if (QuackapiIsWholeNumber(number)) {
+		return true;
+	}
+	return !number.empty() && QuackapiTryCast(Value(number), LogicalType::DOUBLE, value) &&
+	       std::isfinite(value.GetValue<double>()) && std::floor(value.GetValue<double>()) == value.GetValue<double>();
+}
+
+bool QuackapiCastText(const string &text, const LogicalType &type, Value &out, QuackapiValidationIssue &issue,
+                      QuackapiInputKind kind) {
 	if (type.IsJSONType()) {
 		if (!QuackapiIsJson(text)) {
-			issue.message = "Input should be valid JSON";
-			issue.type = "json_invalid";
+			issue = QuackapiTypeIssue(issue.loc_json, type, kind, text);
 			return false;
 		}
 		out = Value(text).WithType(type);
@@ -364,12 +362,16 @@ bool QuackapiCastText(const string &text, const LogicalType &type, Value &out, Q
 		out = Value(text);
 		return true;
 	}
-	issue.type = "type_error";
 	if (type.IsIntegral() || type.id() == LogicalTypeId::BIGNUM) {
-		if (!QuackapiIsWholeNumber(text) || (type.IsUnsigned() && text[0] == '-')) {
-			issue.message = "Input should be a valid integer";
+		const bool whole = kind == QuackapiInputKind::NUMBER ? QuackapiIsWholeValue(text) : QuackapiIsWholeNumber(text);
+		if (!whole || (type.IsUnsigned() && text[0] == '-')) {
+			issue = QuackapiTypeIssue(issue.loc_json, type, kind, text);
 			return false;
 		}
+	} else if (kind == QuackapiInputKind::OTHER && type.IsTemporal()) {
+		// Not text, so there is nothing to read.
+		issue = QuackapiTypeIssue(issue.loc_json, type, kind, text);
+		return false;
 	} else {
 		auto normalized = text;
 		if (!QuackapiNormalizeText(type, normalized, issue)) {
@@ -382,7 +384,7 @@ bool QuackapiCastText(const string &text, const LogicalType &type, Value &out, Q
 	if (QuackapiTryCast(Value(text), type, out)) {
 		return true;
 	}
-	issue.message = QuackapiTypeMessage(type);
+	issue = QuackapiTypeIssue(issue.loc_json, type, kind, text);
 	return false;
 }
 

@@ -671,6 +671,14 @@ private:
 				}
 			}
 		}
+		if (!route.table_api) {
+			// One that the handler does not use is still checked.
+			for (auto &spec : route.params) {
+				if (!ListContains(named_params, spec.name)) {
+					named_params.push_back(spec.name);
+				}
+			}
+		}
 		SortParameters();
 		if (!route.returns.empty()) {
 			// What the author promised, also where the columns depend on the request.
@@ -755,8 +763,14 @@ private:
 		return spec && spec->hidden;
 	}
 
+	//! Whether this is $body, the body as it was sent. PARAM body is a field of that name.
 	bool IsWholeBody(const string &name) const {
-		return (body_capable || route.body_blob || route.method == "DELETE") && StringUtil::CIEquals(name, "body");
+		return !FindSpec(name) && (body_capable || route.body_blob || route.method == "DELETE") &&
+		       StringUtil::CIEquals(name, "body");
+	}
+
+	bool UsesWholeBody() const {
+		return IsWholeBody("body") && ListContains(named_params, "body");
 	}
 
 	//! A field of the body rather than a query parameter: an undeclared name on a method with a body, unless the
@@ -876,9 +890,7 @@ private:
 		if (!fields.empty()) {
 			return FieldsBody(fields);
 		}
-		return IsWholeBody("body") && ListContains(named_params, "body")
-		           ? RequestBodyOas(true, MediaTypeOas("application/json", "{}"))
-		           : string();
+		return UsesWholeBody() ? RequestBodyOas(true, MediaTypeOas("application/json", "{}")) : string();
 	}
 
 	//! A body that BODY SCHEMA, BODY TYPE or VARIANT parameters describe.
@@ -950,10 +962,10 @@ private:
 			}
 		}
 		const auto schema = ObjectToOas(properties, required);
-		return RequestBodyOas(!required.empty(), uploads
-		                                             ? MediaTypeOas("multipart/form-data", schema)
-		                                             : MediaTypeOas("application/json", schema) + "," +
-		                                                   MediaTypeOas("application/x-www-form-urlencoded", schema));
+		return RequestBodyOas(!required.empty() || UsesWholeBody(),
+		                      uploads ? MediaTypeOas("multipart/form-data", schema)
+		                              : MediaTypeOas("application/json", schema) + "," +
+		                                    MediaTypeOas("application/x-www-form-urlencoded", schema));
 	}
 
 	//! The answer of a request that went well.

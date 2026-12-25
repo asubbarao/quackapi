@@ -61,7 +61,7 @@ SELECT (SELECT count(*) FROM orders), (SELECT count(*) FROM order_lines), (SELEC
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/orders', '{"customer":"","lines":[{"item":"pen","qty":"x"}]}');
 ----
-422	{"detail":[{"loc":["body","customer"],"msg":"String should have at least 1 character","type":"string_too_short"},{"loc":["body","lines",0,"qty"],"msg":"Input should be a valid INTEGER","type":"type_error"}]}
+422	{"detail":[{"loc":["body","customer"],"msg":"String should have at least 1 character","type":"string_too_short"},{"loc":["body","lines",0,"qty"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 # A handler can stop halfway with its own error.
 statement ok

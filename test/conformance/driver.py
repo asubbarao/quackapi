@@ -243,9 +243,7 @@ def evaluate(case: dict, status: int, headers: Dict[str, str], body: bytes) -> T
                 if e422.get("loc1") and (len(loc) < 2 or loc[1] != e422["loc1"]):
                     failures.append(f"422 loc[1]: observed={loc} expected {e422['loc1']}")
                 if e422.get("type") and d0.get("type") != e422["type"]:
-                    # type_error vs int_parsing: accept type_error as FastAPI-shaped family
-                    if not (e422["type"] in str(d0.get("type", "")) or d0.get("type") == "type_error"):
-                        failures.append(f"422 type: observed={d0.get('type')!r} expected={e422['type']!r}")
+                    failures.append(f"422 type: observed={d0.get('type')!r} expected={e422['type']!r}")
             else:
                 failures.append(f"422 detail[0] missing loc/msg/type: {d0!r}")
         else:

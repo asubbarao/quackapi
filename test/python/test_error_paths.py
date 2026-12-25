@@ -135,7 +135,7 @@ CREATE STREAM feed WS '/feed' AS SELECT range AS i FROM range(2);
         assert answer["detail"][0]["loc"] == ["body", "message"], answer
         # A message that does not fit is answered and the session goes on.
         refused, accepted = websocket(port, "/number", [(1, b"x"), (1, b"4")], 2)
-        assert json.loads(refused)["detail"][0]["msg"] == "Input should be a valid integer"
+        assert json.loads(refused)["detail"][0]["type"] == "int_parsing"
         assert accepted == b'{"n":4}'
         # A handler that fails ends it, with a reason that fits into a Close frame and is cut between letters.
         assert websocket(port, "/fails", [(1, b"late")], 1) == [(1011, "Invalid Input Error: late")]

@@ -46,10 +46,37 @@ community json_schema extension is used only when that clause is declared.
 | Explicit JSON null | Distinct from a missing member and from the string "null". It binds SQL NULL when a BODY SCHEMA accepts null, the parameter declares DEFAULT NULL, or the parameter is JSON or VARIANT without constraints. |
 | JSON string "null" | Remains a string and is type-checked normally. |
 | Query/path integers | Reject decimal and scientific spellings that DuckDB would otherwise round; constraints run after a successful native cast. |
-| Integers inside lists, structs and `BODY TYPE` | `5.0` is 5, as in Pydantic; `1.5` is refused. |
+| Numbers of a JSON body for an integer | `5.0` is 5, as in Pydantic; `1.5` is refused. |
 | Decimals | More decimal places than the type has are refused (`decimal_max_places`). |
 | Dates and timestamps | A `DATE` refuses a time other than midnight. A `TIMESTAMP` has no offset, so one that is sent is applied and the value is in UTC; use `TIMESTAMPTZ` to say so in the type. |
 | `PARAM ... JSON` | Any JSON value, bound as `JSON`: `"12"` stays a string and `12` a number. In a query, header or form it is JSON text. |
+
+### Error types
+
+A value of the wrong type is named as Pydantic 2 names it, with the same message:
+
+| DuckDB type | Text that cannot be read | A JSON value of another kind, or null |
+|---|---|---|
+| Integers | `int_parsing` | `int_type`, or `int_from_float` for `1.5` |
+| `FLOAT`, `DOUBLE` | `float_parsing` | `float_type` |
+| `DECIMAL` | `decimal_parsing` | `decimal_type` |
+| `BOOLEAN` | `bool_parsing` | `bool_type`, or `bool_parsing` for a whole number |
+| `VARCHAR` | `string_unicode`, when it is not UTF-8 | `string_type`, for null |
+| `DATE` | `date_from_datetime_parsing` | `date_type` |
+| `TIMESTAMP`, `TIMESTAMPTZ` | `datetime_from_date_parsing` | `datetime_type` |
+| `TIME` | `time_parsing` | `time_type` |
+| `INTERVAL` | `time_delta_parsing` | `time_delta_type` |
+| `UUID` | `uuid_parsing` | `uuid_type` |
+| An `ENUM` | `enum` | `enum` |
+| A list | `list_type` | `list_type` |
+| `STRUCT` | `model_attributes_type` | `model_attributes_type` |
+| `MAP` | `dict_type` | `dict_type` |
+| `JSON` | `json_invalid` | |
+
+A number outside the range of its type is `less_than_equal` or `greater_than_equal` with the limit of the type, and a
+`DECIMAL` with too many digits is `decimal_max_digits`, `decimal_whole_digits` or `decimal_max_places`. Types that Pydantic
+does not have, and values that the handler's own SQL refuses, are `value_error`. FastAPI also sends `input` and `ctx`,
+which are left out here. Unlike Pydantic, a `VARCHAR` takes a JSON number or boolean as its text.
 
 Declare `PARAM value VARIANT` when a request field accepts arbitrary JSON. For a
 JSON body field, QuackAPI binds the JSON token as a native DuckDB `VARIANT`,

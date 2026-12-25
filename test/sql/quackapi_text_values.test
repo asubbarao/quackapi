@@ -61,7 +61,7 @@ foreach path integer both then-integer standard-then-integer limit comment
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/text/{path}?q=1.5');
 ----
-422	{"detail":[{"loc":["query","q"],"msg":"Input should be a valid integer","type":"type_error"}]}
+422	{"detail":[{"loc":["query","q"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query I
 SELECT status FROM quackapi_request('GET', '/text/{path}?q=2');

@@ -925,6 +925,11 @@ string RouteClauses::CheckRawBody() const {
 		return string(route.body_type.empty() ? "BODY SCHEMA" : "BODY TYPE") +
 		       " requires a method with a body, and a " + route.method + " has none";
 	}
+	for (auto &param : route.params) {
+		if ((route.body_blob || !route.body_type.empty()) && StringUtil::CIEquals(param.name, "body")) {
+			return string(route.body_blob ? "BODY BLOB" : "BODY TYPE") + " reserves $body; PARAM body is not allowed";
+		}
+	}
 	if (!route.body_blob && !route.body_arrow) {
 		return string();
 	}
@@ -940,11 +945,6 @@ string RouteClauses::CheckRawBody() const {
 	}
 	if (route.body_arrow) {
 		return string();
-	}
-	for (auto &param : route.params) {
-		if (StringUtil::CIEquals(param.name, "body")) {
-			return "BODY BLOB reserves $body; PARAM body is not allowed";
-		}
 	}
 	for (auto &segment : StringUtil::Split(route.pattern, '/')) {
 		string name;

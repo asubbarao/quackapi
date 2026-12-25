@@ -122,9 +122,9 @@ curl -X POST localhost:8000/tasks -H 'Content-Type: application/json' -d '{"id":
 ```json
 {"detail":[
   {"loc":["body","colour"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"},
-  {"loc":["body","id"],"msg":"Input should be a valid integer","type":"type_error"},
+  {"loc":["body","id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"},
   {"loc":["body","title"],"msg":"Field required","type":"missing"},
-  {"loc":["body","due"],"msg":"Input should be a valid DATE","type":"type_error"}
+  {"loc":["body","due"],"msg":"Input should be a valid date or datetime, input is too short","type":"date_from_datetime_parsing"}
 ]}
 ```
 

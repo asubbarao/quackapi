@@ -99,12 +99,12 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"id":7,"na
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"price":"abc","size":"XL","tags":"a","colour":"red","label":"x","status":null}');
 ----
-422	{"detail":[{"loc":["body","colour"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"},{"loc":["body","label"],"msg":"Generated column cannot be written","type":"extra_forbidden"},{"loc":["body","name"],"msg":"Field required","type":"missing"},{"loc":["body","price"],"msg":"Input should be a valid DECIMAL(10,2)","type":"type_error"},{"loc":["body","size"],"msg":"Input should be 'S', 'M' or 'L'","type":"enum"},{"loc":["body","tags"],"msg":"Input should be a valid VARCHAR[]","type":"type_error"},{"loc":["body","status"],"msg":"Input should not be null","type":"type_error"}]}
+422	{"detail":[{"loc":["body","colour"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"},{"loc":["body","label"],"msg":"Generated column cannot be written","type":"extra_forbidden"},{"loc":["body","name"],"msg":"Field required","type":"missing"},{"loc":["body","price"],"msg":"Input should be a valid decimal","type":"decimal_parsing"},{"loc":["body","size"],"msg":"Input should be 'S', 'M' or 'L'","type":"enum"},{"loc":["body","tags"],"msg":"Input should be a valid list","type":"list_type"},{"loc":["body","status"],"msg":"Input should be a valid string","type":"string_type"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/items', '{"id":1.5,"name":5}');
 ----
-422	{"detail":[{"loc":["body","id"],"msg":"Input should be a valid integer","type":"type_error"},{"loc":["body","name"],"msg":"Input should be a valid string","type":"type_error"}]}
+422	{"detail":[{"loc":["body","id"],"msg":"Input should be a valid integer, got a number with a fractional part","type":"int_from_float"},{"loc":["body","name"],"msg":"Input should be a valid string","type":"string_type"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/items', '[{"name":"x"}]');
@@ -193,7 +193,7 @@ SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/1', '{}');
 query II
 SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/1', '{"name":null}');
 ----
-422	{"detail":[{"loc":["body","name"],"msg":"Input should not be null","type":"type_error"}]}
+422	{"detail":[{"loc":["body","name"],"msg":"Input should be a valid string","type":"string_type"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('PATCH', '/items/99', '{"price":2}');

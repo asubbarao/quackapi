@@ -61,7 +61,7 @@ curl http://127.0.0.1:8000/items/42
 # [{"id":42}]
 
 curl http://127.0.0.1:8000/items/abc
-# {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer","type":"type_error"}]}
+# {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 # HTTP 422
 ```
 
@@ -134,7 +134,7 @@ LIMIT $limit::INTEGER;
 | `?q=a` (no limit) | **200** — default `10` applies |
 | `?q=a&limit=2` | **200** — two rows max |
 | `?q=a&limit=101` | **422** `less_than_equal` |
-| `?q=a&limit=abc` | **422** `type_error` |
+| `?q=a&limit=abc` | **422** `int_parsing` |
 | `?q=a&limit=1.5` | **422** (strict int — no silent float) |
 | `?q=a&limit=1e2` | **422** (scientific notation rejected for int) |
 | `?q=a&limit=-1` | **200** `[]` (SQL LIMIT, never a 500) |
@@ -182,6 +182,9 @@ AS SELECT $genre AS genre, $since AS since, $isbn AS isbn;
 | `?genre=prose` | **422** at `["query","genre",0]`: Input should be 'fiction', 'science' or 'poetry' |
 | `?since=2026-02-31` | **422**: there is no such date |
 | `?isbn=12` | **422** `string_pattern_mismatch` |
+
+A `PARAM` that the handler does not use is still checked and described in `/openapi.json`, like an argument that a FastAPI
+function ignores.
 
 A value is never changed to make it fit. A `DECIMAL(10, 2)` refuses `1.255`, a `DATE` refuses a time other than midnight,
 and an `INTEGER` refuses `1.5`, also inside a list or a `STRUCT` in a JSON body. A `TIMESTAMP` with an offset is converted
@@ -266,7 +269,7 @@ Every client input failure uses the same envelope:
     {
       "loc": ["path" | "query" | "header" | "cookie" | "body", "<name>"],
       "msg": "human-readable message",
-      "type": "type_error | less_than_equal | missing | …"
+      "type": "int_parsing | less_than_equal | missing | …"
     }
   ]
 }
@@ -280,7 +283,8 @@ Every client input failure uses the same envelope:
 | `cookie` | Cookie |
 | `body` | JSON / form / multipart / schema |
 
-This matches FastAPI’s `RequestValidationError` shape so existing client code often just works.
+This matches FastAPI’s `RequestValidationError` shape, with the `type` and `msg` of Pydantic 2, so existing client code
+often just works. [Every type](../PYDANTIC_PARITY.md#error-types) is in the notes on Pydantic.
 
 ---
 
@@ -290,7 +294,7 @@ Path and query integers reject floats and scientific notation:
 
 ```sh
 curl http://127.0.0.1:8000/items/1.5
-# {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer","type":"type_error"}]}
+# {"detail":[{"loc":["path","id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 # HTTP 422
 ```
 

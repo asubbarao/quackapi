@@ -23,6 +23,9 @@ string QuackapiTrim(const string &input);
 //! JSON string escape including control bytes as \u00XX (auth + OpenAPI + responses).
 string QuackapiJsonEscape(const string &input);
 
+//! DuckDB's message without the part that shows a line of the SQL.
+string QuackapiWithoutSqlLine(string message);
+
 bool QuackapiIsJson(const string &text);
 bool QuackapiIsJsonObject(const string &text);
 //! `patch` merged into `json` as RFC 7396 says: objects merge, null removes, anything else replaces.

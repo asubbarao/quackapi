@@ -148,7 +148,7 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer)
 	    StringUtil::Contains(lower, "violates check constraint") ||
 	    StringUtil::Contains(lower, "violates not-null constraint")) {
 		answer.status = 422;
-		answer.body = FieldBody(string(), message, "constraint");
+		answer.body = FieldBody(string(), message, "value_error");
 		return true;
 	}
 	return false;
