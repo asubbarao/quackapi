@@ -415,6 +415,10 @@ and testing the code that no test reached ([#135]).
 
 ### Fixed
 
+- A query parameter name that is not UTF-8, such as a raw byte in `?tags_<0xBD>_isnull=false`, made a table
+  API's 422 answer claim `application/json` while carrying that byte, so the body was not JSON at all. The
+  validation error is now made valid UTF-8 first: the bad byte reads as U+FFFD and the name stays recognisable.
+  Found by the fuzzer, which treats any JSON answer that does not parse as a crash.
 - Leaving the DuckDB shell, or opening another file in it, while a background job ran SQL of its own could crash it.
   The shell now ends its servers first: handlers are interrupted, and their jobs go back to the queue at once.
 - A stop, a cancelled job or a timeout ends `quackapi_job_progress`, `quackapi_hash_password`, the queue functions,
