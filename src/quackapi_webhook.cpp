@@ -104,11 +104,12 @@ static const char *SignatureHeader(QuackapiSignatureStyle style) {
 	return "";
 }
 
-//! ( STYLE standard|stripe|github|slack, SECRET '<secret>' [, PREVIOUS_SECRET '<secret>'] [, HEADER '<name>']
+//! ( STYLE standard|stripe|github|slack, SECRET <secret> [, PREVIOUS_SECRET <secret>] [, HEADER '<name>']
 //!   [, TOLERANCE '5m'] )
 string QuackapiParseHmacAuth(string &rest, QuackapiAuth &auth) {
-	static const char *const USAGE = "HMAC requires ( STYLE standard|stripe|github|slack, SECRET '<secret>' "
-	                                 "[, PREVIOUS_SECRET '<secret>'] [, HEADER '<name>'] [, TOLERANCE '5m'] )";
+	static const char *const USAGE = "HMAC requires ( STYLE standard|stripe|github|slack, SECRET <secret> "
+	                                 "[, PREVIOUS_SECRET <secret>] [, HEADER '<name>'] [, TOLERANCE '5m'] ), and "
+	                                 "<secret> is a quoted string or getenv('NAME')";
 	auth.kind = QuackapiAuthKind::HMAC;
 	auth.header.clear();
 	string options;
@@ -116,6 +117,7 @@ string QuackapiParseHmacAuth(string &rest, QuackapiAuth &auth) {
 		return USAGE;
 	}
 	bool has_style = false;
+	bool has_secret = false;
 	bool has_tolerance = false;
 	while (!options.empty()) {
 		if (options[0] == ',') {
@@ -136,12 +138,15 @@ string QuackapiParseHmacAuth(string &rest, QuackapiAuth &auth) {
 				return "STYLE must be standard, stripe, github or slack";
 			}
 		} else if (QuackapiConsumeKeyword(options, "SECRET")) {
-			if (!QuackapiConsumeQuoted(options, auth.secret)) {
-				return "SECRET expects a quoted string";
+			auto error = QuackapiConsumeSecret(options, "SECRET", auth.secret);
+			if (!error.empty()) {
+				return error;
 			}
+			has_secret = true;
 		} else if (QuackapiConsumeKeyword(options, "PREVIOUS_SECRET")) {
-			if (!QuackapiConsumeQuoted(options, auth.previous_secret) || auth.previous_secret.empty()) {
-				return "PREVIOUS_SECRET expects a quoted string that is not empty";
+			auto error = QuackapiConsumeSecret(options, "PREVIOUS_SECRET", auth.previous_secret);
+			if (!error.empty()) {
+				return error;
 			}
 		} else if (QuackapiConsumeKeyword(options, "HEADER")) {
 			if (!QuackapiConsumeQuoted(options, auth.header) || auth.header.empty()) {
@@ -161,7 +166,7 @@ string QuackapiParseHmacAuth(string &rest, QuackapiAuth &auth) {
 			return USAGE;
 		}
 	}
-	if (!has_style || auth.secret.empty()) {
+	if (!has_style || !has_secret) {
 		return USAGE;
 	}
 	if (auth.signature_style == QuackapiSignatureStyle::GITHUB) {
@@ -174,14 +179,17 @@ string QuackapiParseHmacAuth(string &rest, QuackapiAuth &auth) {
 	if (auth.header.empty()) {
 		auth.header = SignatureHeader(auth.signature_style);
 	}
-	if (auth.signature_style == QuackapiSignatureStyle::STANDARD) {
-		string key;
-		if (!DecodeSecret(auth.secret, key) ||
-		    (!auth.previous_secret.empty() && !DecodeSecret(auth.previous_secret, key))) {
-			return string("A SECRET of STYLE standard ") + SECRET_RULE;
-		}
-	}
 	return rest.empty() ? string() : "Unexpected tokens after HMAC options";
+}
+
+string QuackapiCheckHmacSecrets(const QuackapiAuth &auth) {
+	string key;
+	if (auth.kind != QuackapiAuthKind::HMAC || auth.signature_style != QuackapiSignatureStyle::STANDARD ||
+	    (DecodeSecret(auth.secret.value, key) &&
+	     (auth.previous_secret.Empty() || DecodeSecret(auth.previous_secret.value, key)))) {
+		return string();
+	}
+	return string("A SECRET of STYLE standard ") + SECRET_RULE;
 }
 
 QuackapiAuthResult QuackapiVerifySignature(const QuackapiAuth &auth, const case_insensitive_map_t<string> &headers,
@@ -253,7 +261,7 @@ QuackapiAuthResult QuackapiVerifySignature(const QuackapiAuth &auth, const case_
 	}
 
 	bool valid = false;
-	for (auto &secret : {auth.secret, auth.previous_secret}) {
+	for (auto &secret : {auth.secret.value, auth.previous_secret.value}) {
 		string key = secret;
 		// An empty secret signs nothing: anyone could.
 		if (secret.empty() ||
@@ -481,7 +489,7 @@ string ApplyWebhookOption(QuackapiWebhook &webhook, const string &key, const str
 }
 
 //! Grammar:
-//!   CREATE [OR REPLACE] WEBHOOK <name> [URL '<address>'] SECRET 'whsec_...'
+//!   CREATE [OR REPLACE] WEBHOOK <name> [URL '<address>'] SECRET 'whsec_...' | getenv('<NAME>')
 //!     [WITH ( timeout='10s' , queue=<name> , allow_http=true , allow_private_addresses=true )]
 //!   DROP WEBHOOK <name>
 ParserExtensionParseResult WebhookDdlParse(ParserExtensionInfo *, const string &query) {
@@ -506,12 +514,12 @@ ParserExtensionParseResult WebhookDdlParse(ParserExtensionInfo *, const string &
 	if (QuackapiConsumeKeyword(rest, "URL") && (!QuackapiConsumeQuoted(rest, webhook.url) || webhook.url.empty())) {
 		return ParserExtensionParseResult("URL expects a quoted address");
 	}
-	if (!QuackapiConsumeKeyword(rest, "SECRET") || !QuackapiConsumeQuoted(rest, webhook.secret)) {
+	if (!QuackapiConsumeKeyword(rest, "SECRET")) {
 		return ParserExtensionParseResult("CREATE WEBHOOK <name> [URL '<address>'] SECRET 'whsec_...' [WITH (...)]");
 	}
-	string key;
-	if (!DecodeSecret(webhook.secret, key)) {
-		return ParserExtensionParseResult(string("The SECRET of a webhook ") + SECRET_RULE);
+	auto secret_error = QuackapiConsumeSecret(rest, "SECRET", webhook.secret);
+	if (!secret_error.empty()) {
+		return ParserExtensionParseResult(secret_error);
 	}
 	if (QuackapiConsumeKeyword(rest, "WITH")) {
 		auto error = QuackapiConsumeOptions(
@@ -540,6 +548,11 @@ string WebhookStatement::Apply(ClientContext &context) {
 		}
 		return StringUtil::Format("Dropped webhook %s", webhook.name);
 	}
+	webhook.secret.Read(*context.db);
+	string key;
+	if (!DecodeSecret(webhook.secret.value, key)) {
+		throw InvalidInputException(string("The SECRET of a webhook ") + SECRET_RULE);
+	}
 	// Ten attempts, after 4 s, 16 s, 64 s, 4 min, 17 min and then every hour: about four hours in all.
 	QuackapiQueue queue;
 	queue.name = webhook.queue;
@@ -567,7 +580,7 @@ QuackapiWebhook RequireWebhook(DatabaseInstance &db, const string &name) {
 //! address that comes with the message has its own key.
 string SigningKey(const QuackapiWebhook &webhook, const string &url) {
 	string key;
-	if (!DecodeSecret(webhook.secret, key)) {
+	if (!DecodeSecret(webhook.secret.value, key)) {
 		throw InvalidInputException("Webhook \"%s\" has no usable secret", webhook.name);
 	}
 	return webhook.url.empty() ? QuackapiHmacSha256(key, "quackapi webhook address\n" + url) : key;

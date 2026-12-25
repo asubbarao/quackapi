@@ -20,7 +20,7 @@ struct QuackapiLoginOptions {
 	string issuer;
 	string client_id;
 	//! Empty for a public client, which PKCE alone protects.
-	string client_secret;
+	QuackapiSecret client_secret;
 	//! Restored from a file that does not hold the secret. Every sign-in must be refused: an empty secret would
 	//! make this a public client.
 	bool secret_missing = false;

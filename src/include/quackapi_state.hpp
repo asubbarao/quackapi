@@ -23,6 +23,7 @@
 #include "quackapi_paginate.hpp"
 #include "quackapi_response_cache.hpp"
 #include "quackapi_recording.hpp"
+#include "quackapi_secret.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_static.hpp"
 #include "quackapi_table_routes.hpp"
@@ -65,7 +66,7 @@ struct QuackapiAuth {
 	//! Authorization: Bearer is always accepted as a fallback for API_KEY.
 	string header = "X-API-Key";
 	//! For JWT_HS256 and HMAC: the shared secret. Empty for the other kinds.
-	string secret;
+	QuackapiSecret secret;
 	//! For JWT_RS256 / JWT_ES256: address of the provider's JSON Web Key Set.
 	string jwks_url;
 	//! JWT: required `iss` and required member of `audience_claim`. Empty = not checked (JWT_HS256 only).
@@ -74,7 +75,8 @@ struct QuackapiAuth {
 	string audience_claim = "aud";
 	//! JWT and API_KEY: cookie to read the credential from when no header carries one. Empty = none.
 	string cookie;
-	//! JWT: claim that names the caller's tenant, whose own database the request then uses. Empty = no tenants.
+	//! JWT and API_KEY: claim that names the caller's tenant, whose own database the request then uses. Empty = no
+	//! tenants.
 	string tenant_claim;
 	//! JWT: clock difference accepted on exp and nbf.
 	int64_t leeway_seconds = 0;
@@ -83,7 +85,7 @@ struct QuackapiAuth {
 	//! JWKS: scopes an AI assistant asks the provider for when it signs its user in. Not checked on tokens.
 	string scope;
 	//! HMAC: also accepted, while a sender changes to a new secret.
-	string previous_secret;
+	QuackapiSecret previous_secret;
 	QuackapiSignatureStyle signature_style = QuackapiSignatureStyle::STANDARD;
 	//! HMAC: how far the signed time may be from now, in either direction.
 	int64_t tolerance_sec = 300;
@@ -98,7 +100,15 @@ struct QuackapiAuth {
 	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every request must be
 	//! refused: anyone can sign with an empty key.
 	bool NeedsSecret() const {
-		return (kind == QuackapiAuthKind::JWT_HS256 || kind == QuackapiAuthKind::HMAC) && secret.empty();
+		return (kind == QuackapiAuthKind::JWT_HS256 || kind == QuackapiAuthKind::HMAC) && secret.Empty();
+	}
+	void ReadSecrets(DatabaseInstance &db) {
+		secret.Read(db);
+		previous_secret.Read(db);
+	}
+	void TryReadSecrets(DatabaseInstance &db) {
+		secret.TryRead(db);
+		previous_secret.TryRead(db);
 	}
 };
 
@@ -378,7 +388,7 @@ struct QuackapiWebhook {
 	//! Empty = every message names its own address, and each address has its own secret derived from `secret`.
 	string url;
 	//! "whsec_" and the key in base64, as Standard Webhooks writes it.
-	string secret;
+	QuackapiSecret secret;
 	string queue = "webhooks";
 	//! For one attempt, from connecting to the end of the answer.
 	int64_t timeout_sec = 10;

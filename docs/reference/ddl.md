@@ -111,7 +111,7 @@ CREATE ROUTE chrome_exhaust POST '/chrome/exhaust'
 ## 2. CREATE AUTH
 
 ```sql
-CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER|QUERY|COOKIE '<name>' [, …] ) ];
+CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER|QUERY|COOKIE '<name>' | TENANT_CLAIM 'sub' [, …] ) ];
 
 -- user name and password, checked against your own table
 CREATE [OR REPLACE] AUTH <name> AS BASIC ( SELECT <hash> [, <claim>, …] FROM … WHERE … = $username );
@@ -153,11 +153,14 @@ DROP AUTH <name>;
 | `ISSUER`, `AUDIENCE` | `iss` must equal the first, `aud` must be or contain the second. Required with `JWKS` |
 | `AUDIENCE_CLAIM` | Check this claim in place of `aud` (Cognito access tokens: `client_id`) |
 | `COOKIE` | Read the token from this cookie when there is no bearer token. Writes and WebSockets then need a known `Origin` |
-| `TENANT_CLAIM` | Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
+| `TENANT_CLAIM` | Also for `API_KEY`, as `'sub'`. Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
 | `LEEWAY` | Clock difference allowed on `exp` and `nbf`, 0 to 300 seconds, default 0 |
 | `TOKEN_URL` | Your route that gives out tokens, for [the Authorize button of `/docs`](../guide/auth.md#the-authorize-button-of-docs) |
 | `REFRESH` | Fetch the keys again after this many seconds, 1 to 86400, default 600 |
 | `SCOPE` | With `JWKS`: scopes that [AI assistants](../guide/mcp-tools.md#signing-in-with-oauth) ask the provider for. Not checked on tokens |
+
+Every secret here, in `CREATE LOGIN` and in `CREATE WEBHOOK` is a quoted string or `getenv('<NAME>')`, which reads an
+environment variable. See [keep the secret out of your SQL](../guide/auth.md#keep-the-secret-out-of-your-sql).
 
 See the [auth guide](../guide/auth.md).
 

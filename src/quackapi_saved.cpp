@@ -37,6 +37,7 @@
 #include "quackapi_state.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_webhook.hpp"
 
 namespace duckdb {
 
@@ -523,8 +524,9 @@ public:
 	void Field(const char *name, T &value) {
 		fields.emplace_back(name, Json(value));
 	}
-	void Secret(const char *name, string &value) {
-		fields.emplace_back(name, mode == SecretMode::INCLUDE ? Json(value) : Json(string()));
+	void Secret(const string &name, QuackapiSecret &secret) {
+		fields.emplace_back(name, Json(mode == SecretMode::INCLUDE && secret.Written() ? secret.value : string()));
+		fields.emplace_back(name + "_variable", Json(secret.variable));
 	}
 	void Hash(const char *name, string &raw) {
 		fields.emplace_back(name, mode == SecretMode::LISTING ? Json(string()) : Json(StringUtil::Lower(Hex(raw))));
@@ -613,8 +615,9 @@ public:
 			throw InvalidInputException("the value of \"%s\" is not one that this version of quackapi knows", name);
 		}
 	}
-	void Secret(const char *name, string &value) {
-		Field(name, value);
+	void Secret(const string &name, QuackapiSecret &secret) {
+		Field(name.c_str(), secret.value);
+		Field((name + "_variable").c_str(), secret.variable);
 	}
 	void Hash(const char *name, string &raw) {
 		string hex;
@@ -1036,7 +1039,8 @@ vector<SavedRow> EncodeRows(Definitions &definitions, bool include_secrets, cons
 	format.database = database;
 	auto mode = include_secrets ? SecretMode::INCLUDE : SecretMode::LEAVE_OUT;
 	for (auto &login : definitions.logins) {
-		login.secret_missing = login.secret_missing || (!include_secrets && !login.client_secret.empty());
+		login.secret_missing = login.client_secret.variable.empty() &&
+		                       (login.secret_missing || (!include_secrets && !login.client_secret.Empty()));
 	}
 	vector<SavedRow> rows;
 	rows.push_back({FORMAT_KIND, "", DefinitionWriter::Write(format, mode)});
@@ -1388,18 +1392,31 @@ template <class T>
 string Problem(DatabaseInstance &, Connection &, const T &) {
 	return string();
 }
+//! The problem of a restored secret whose environment variable gave nothing.
+string UnreadProblem(const QuackapiSecret &secret, const string &consequence) {
+	return "the environment variable " + secret.variable + " with its secret is not set or cannot be read, so " +
+	       consequence;
+}
 string Problem(DatabaseInstance &, Connection &con, const QuackapiAuth &auth) {
 	if (auth.kind == QuackapiAuthKind::BASIC) {
 		return HandlerProblem(con, auth.users_sql);
 	}
 	if (!auth.NeedsSecret()) {
-		return string();
+		return auth.previous_secret.variable.empty() || !auth.previous_secret.Empty()
+		           ? QuackapiCheckHmacSecrets(auth)
+		           : UnreadProblem(auth.previous_secret, "only the new secret is accepted");
 	}
-	return "its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again";
+	if (auth.secret.variable.empty()) {
+		return "its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again";
+	}
+	return UnreadProblem(auth.secret, "every request is refused");
 }
 string Problem(DatabaseInstance &, Connection &, const QuackapiWebhook &webhook) {
-	if (!webhook.secret.empty()) {
+	if (!webhook.secret.Empty()) {
 		return string();
+	}
+	if (!webhook.secret.variable.empty()) {
+		return UnreadProblem(webhook.secret, "nothing is sent");
 	}
 	return "its secret is not saved, so nothing is sent until CREATE OR REPLACE WEBHOOK sets it again";
 }
@@ -1421,6 +1438,9 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route
 string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &login) {
 	if (!login.secret_missing) {
 		return string();
+	}
+	if (!login.client_secret.variable.empty()) {
+		return UnreadProblem(login.client_secret, "every sign-in is refused");
 	}
 	return "its client secret is not saved, so every sign-in is refused until CREATE OR REPLACE LOGIN sets it again";
 }
@@ -1562,12 +1582,12 @@ vector<vector<Value>> Save(ClientContext &context, const FunctionData &data) {
 	                                 (unsigned long long)count, count == 1 ? "" : "s", table.Database());
 	string left_out;
 	for (auto &auth : definitions.auths) {
-		if (!include_secrets && !auth.secret.empty()) {
+		if (!include_secrets && (auth.secret.Written() || auth.previous_secret.Written())) {
 			left_out += (left_out.empty() ? "" : ", ") + auth.name;
 		}
 	}
 	for (auto &webhook : definitions.webhooks) {
-		if (!include_secrets) {
+		if (!include_secrets && webhook.secret.variable.empty()) {
 			left_out += (left_out.empty() ? "" : ", ") + webhook.name;
 		}
 	}
@@ -1677,6 +1697,17 @@ vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
 	if (CountDefinitions(present) > 0) {
 		throw InvalidInputException("This session already has definitions of its own. Restore the saved ones before "
 		                            "creating any, or replace them with quackapi_save(replace := true)");
+	}
+	for (auto &auth : definitions.auths) {
+		auth.TryReadSecrets(db);
+	}
+	for (auto &webhook : definitions.webhooks) {
+		webhook.secret.TryRead(db);
+	}
+	for (auto &login : definitions.logins) {
+		login.client_secret.TryRead(db);
+		login.secret_missing =
+		    login.secret_missing || (login.client_secret.Empty() && !login.client_secret.variable.empty());
 	}
 	try {
 		ForEachKind(definitions, [&](const char *, auto &list) {

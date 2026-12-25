@@ -210,6 +210,25 @@ CREATE AUTH bad AS JWT ( SECRET 's', ALGORITHM RS256 );
 ----
 Only ALGORITHM HS256
 
+# An API key names its tenant by its subject, the only claim that is the caller's own.
+statement error
+CREATE AUTH tenant_keys AS API_KEY (TENANT_CLAIM 'org');
+----
+TENANT_CLAIM of API_KEY must be 'sub'
+
+query I
+CREATE AUTH tenant_keys AS API_KEY (TENANT_CLAIM 'sub');
+----
+Auth tenant_keys: API_KEY
+
+query II
+SELECT header, tenant_claim FROM quackapi_auths() WHERE name = 'tenant_keys';
+----
+X-API-Key	sub
+
+statement ok
+DROP AUTH tenant_keys;
+
 # ---------------------------------------------------------------------------
 # Cleanup
 # ---------------------------------------------------------------------------

@@ -6,7 +6,7 @@ you receive, and signs and retries the ones you send.
 ## Receiving
 
 ```sql
-CREATE AUTH stripe AS HMAC (STYLE stripe, SECRET 'whsec_from_your_dashboard');
+CREATE AUTH stripe AS HMAC (STYLE stripe, SECRET getenv('STRIPE_SECRET'));   -- 'whsec_…' from your dashboard
 CREATE TABLE payments (event VARCHAR PRIMARY KEY, kind VARCHAR);
 
 CREATE ROUTE stripe_hook POST '/hooks/stripe' REQUIRE stripe
@@ -24,7 +24,7 @@ A request without a valid signature gets a 401 and never reaches the handler.
 
 | Option | Meaning |
 |---|---|
-| `SECRET` | What the sender shows you. For `standard`, `whsec_` and base64 |
+| `SECRET` | What the sender shows you. For `standard`, `whsec_` and base64. `getenv('NAME')` reads an [environment variable](auth.md#keep-the-secret-out-of-your-sql); a quoted string works too |
 | `PREVIOUS_SECRET` | Also accepted, so that you can change a secret without losing messages |
 | `TOLERANCE` | How far the signed time may be from this server's clock. Default `'5m'`, from 1 second to 1 hour |
 
@@ -54,7 +54,7 @@ If the work is slow, add [`ASYNC`](background-jobs.md): senders give up after a 
 ```sql
 CREATE WEBHOOK order_events
   URL 'https://partner.example.com/hooks'
-  SECRET 'whsec_…';       -- 'whsec_' and the output of: openssl rand -base64 32
+  SECRET getenv('ORDER_EVENTS_SECRET');   -- 'whsec_' and the output of: openssl rand -base64 32
 
 SELECT quackapi_send_webhook('order_events', '{"type": "order.created", "id": 7}');
 -- the id of the job
@@ -118,7 +118,7 @@ Leave out `URL` and pass one for each message. Each address gets its own secret,
 customer cannot sign messages for another:
 
 ```sql
-CREATE WEBHOOK customer_events SECRET 'whsec_…';
+CREATE WEBHOOK customer_events SECRET getenv('CUSTOMER_EVENTS_SECRET');
 
 SELECT quackapi_webhook_secret('customer_events', 'https://customer.example.com/in');   -- show this to the customer
 SELECT quackapi_send_webhook('customer_events', '{"type": "ping"}', 'https://customer.example.com/in');
@@ -153,6 +153,7 @@ attempts run out.
 
 ## After a restart
 
-[Saved definitions](after-a-restart.md#secrets) leave these secrets out unless you ask for them. Until you create them
+[Saved definitions](after-a-restart.md#secrets) read secrets from `getenv('NAME')` again, and need nothing more. They leave
+out the ones written in the statement unless you ask for them. Until you create them
 again, an `HMAC` scheme refuses every request. A webhook's messages are not sent; each try counts as an attempt, so create it
 again before the server starts.

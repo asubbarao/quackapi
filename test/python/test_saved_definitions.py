@@ -3,6 +3,7 @@
 Usage: python test/python/test_saved_definitions.py DUCKDB_BINARY QUACKAPI_EXTENSION
 """
 
+import os
 import socket
 import subprocess
 import sys
@@ -20,18 +21,20 @@ def free_port():
         return probe.getsockname()[1]
 
 
-def status(port, path):
+def status(port, path, headers={}):
     # No proxy: the server is on this machine.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(f"http://127.0.0.1:{port}{path}", timeout=5) as response:
+        with opener.open(
+            urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers), timeout=5
+        ) as response:
             return response.status, response.read().decode()
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode()
 
 
 @contextmanager
-def server(binary, extension, database, options):
+def server(binary, extension, database, options, environment=None):
     port = free_port()
     sql = f"""
 LOAD '{extension}';
@@ -39,7 +42,10 @@ FROM quackapi_serve({port}, access_log := false, http_client := 'httplib', block
 """
     with tempfile.TemporaryFile("w+") as errors:
         process = subprocess.Popen(
-            [binary, "-unsigned", "-bail", str(database), "-c", sql], stdout=subprocess.DEVNULL, stderr=errors
+            [binary, "-unsigned", "-bail", str(database), "-c", sql],
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+            env=environment,
         )
         try:
             deadline = time.monotonic() + 20
@@ -56,6 +62,72 @@ FROM quackapi_serve({port}, access_log := false, http_client := 'httplib', block
         finally:
             process.terminate()
             process.wait(timeout=20)
+
+
+def check_environment(binary, extension, directory):
+    """SECRET getenv('NAME'): the name is saved, and the value is read again at each start."""
+    database = Path(directory) / "environment.db"
+    webhook_key = "whsec_" + "ab12" * 10
+    environment = dict(os.environ, APP_SECRET="first-secret-value", APP_HOOKS=webhook_key)
+    script = f"""
+LOAD '{extension}';
+CREATE AUTH site AS JWT (SECRET getenv('APP_SECRET'), COOKIE 'sid');
+CREATE AUTH partner AS HMAC (STYLE standard, SECRET getenv('APP_HOOKS'));
+CREATE WEBHOOK events SECRET getenv('APP_HOOKS');
+CREATE LOGIN idp AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CLIENT_SECRET getenv('APP_SECRET'),
+  CALLBACK 'https://app.example/login/callback', SESSION site);
+CREATE ROUTE private GET '/private' REQUIRE site AS SELECT $claims_sub AS who;
+CREATE ROUTE token GET '/token' AS SELECT quackapi_sign_token('site', '{{"sub":"ann"}}', 60) AS text;
+CREATE ROUTE listings GET '/listings' AS
+SELECT [(SELECT list(a::VARCHAR) FROM quackapi_auths() a), (SELECT list(w::VARCHAR) FROM quackapi_webhooks() w),
+        (SELECT list(l::VARCHAR) FROM quackapi_logins() l), (SELECT list(s::VARCHAR) FROM quackapi_saved() s)] AS all;
+FROM quackapi_save(include_secrets := true);
+"""
+    command = [binary, "-unsigned", "-bail", str(database), "-c", script]
+    made = subprocess.run(command, check=True, capture_output=True, text=True, timeout=60, env=environment)
+    assert "Not saved" not in made.stdout, made.stdout
+    for value in ("first-secret-value", webhook_key):
+        assert value not in made.stdout + made.stderr
+        assert value.encode() not in database.read_bytes(), "the value is in the file"
+
+    def token(port):
+        return {"Authorization": "Bearer " + status(port, "/token")[1]}
+
+    with server(binary, extension, database, ", restore := true", environment) as (port, errors):
+        assert "restored" not in errors, errors
+        old = token(port)
+        assert status(port, "/private", old) == (200, '[{"who":"ann"}]')
+        listings = status(port, "/listings")
+        assert listings[0] == 200 and "APP_SECRET" in listings[1], listings
+        assert "first-secret-value" not in listings[1] and webhook_key not in listings[1], listings
+
+    # Another value in the environment is another secret, without any SQL.
+    environment["APP_SECRET"] = "second-secret-value"
+    with server(binary, extension, database, ", restore := true", environment) as (port, errors):
+        assert status(port, "/private", old)[0] == 401
+        assert status(port, "/private", token(port))[0] == 200
+
+    # Without the variable, or with an empty one, everything that needs it is refused.
+    del environment["APP_HOOKS"]
+    environment["APP_SECRET"] = ""
+    with server(binary, extension, database, ", restore := true", environment) as (port, errors):
+        for kind, name, variable in (
+            ("auth", "site", "APP_SECRET"),
+            ("auth", "partner", "APP_HOOKS"),
+            ("webhook", "events", "APP_HOOKS"),
+            ("login", "idp", "APP_SECRET"),
+        ):
+            assert f'restored {kind} "{name}", but the environment variable {variable}' in errors, errors
+        assert status(port, "/private", old)[0] == 401
+        code, body = status(port, "/token")
+        assert code >= 400 and "has no secret" in body, (code, body)
+        assert status(port, "/login")[0] >= 400
+
+    # That start did not forget the names.
+    environment.update(APP_SECRET="first-secret-value", APP_HOOKS=webhook_key)
+    with server(binary, extension, database, ", restore := true", environment) as (port, errors):
+        assert "restored" not in errors, errors
+        assert status(port, "/private", old)[0] == 200
 
 
 def main():
@@ -123,6 +195,7 @@ FROM quackapi_save();
         old.rename(new)
         with server(binary, extension, new, ", restore := true") as (port, errors):
             assert status(port, "/people")[0] == 403, errors
+        check_environment(binary, extension, directory)
     print("saved definitions: ok")
 
 

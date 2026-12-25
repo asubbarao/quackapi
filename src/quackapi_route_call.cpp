@@ -130,6 +130,24 @@ bool IsBuiltInPath(DatabaseInstance &db, const string &path) {
 	return GraphqlFindEndpoint(db, path, graphql, resource);
 }
 
+//! The schema of a parameter with its description and example, which OpenAPI keeps next to the schema.
+string SchemaWithNotes(yyjson_val *schema, yyjson_val *parameter) {
+	string notes;
+	auto description = yyjson_obj_get(parameter, "description");
+	if (description && !yyjson_obj_get(schema, "description")) {
+		notes += ",\"description\":" + QuackapiWriteJson(description);
+	}
+	auto example = yyjson_obj_get(parameter, "example");
+	if (example && !yyjson_obj_get(schema, "example")) {
+		notes += ",\"examples\":[" + QuackapiWriteJson(example) + "]";
+	}
+	auto json = QuackapiWriteJson(schema);
+	if (!notes.empty()) {
+		json.insert(json.size() - 1, json.size() > 2 ? notes : notes.substr(1));
+	}
+	return json;
+}
+
 } // namespace
 
 string QuackapiRouteCall::ArgumentNames() const {
@@ -176,7 +194,7 @@ QuackapiRouteCall QuackapiDescribeRoute(DatabaseInstance &db, const QuackapiRout
 		auto schema = yyjson_obj_get(parameter, "schema");
 		if (in == "path") {
 			call.arguments.push_back(
-			    {wire_name, wire_name, QuackapiArgumentPlace::PATH, true, QuackapiWriteJson(schema)});
+			    {wire_name, wire_name, QuackapiArgumentPlace::PATH, true, SchemaWithNotes(schema, parameter)});
 			continue;
 		}
 		if (in != "query") {
@@ -192,7 +210,7 @@ QuackapiRouteCall QuackapiDescribeRoute(DatabaseInstance &db, const QuackapiRout
 		call.arguments.push_back({renamed ? spec->name : wire_name, wire_name,
 		                          body_field ? QuackapiArgumentPlace::BODY_FIELD : QuackapiArgumentPlace::QUERY_STRING,
 		                          !(spec && spec->has_default),
-		                          QuackapiWriteJson(body_field && in_body ? in_body : schema)});
+		                          SchemaWithNotes(body_field && in_body ? in_body : schema, parameter)});
 	}
 	if (!whole_body && body_properties) {
 		auto required = yyjson_obj_get(body_schema, "required");
