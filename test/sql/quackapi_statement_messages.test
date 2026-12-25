@@ -452,7 +452,7 @@ REQUIRE expects a name
 statement error
 CREATE MOUNT m AT '/m' TO 'http://x' NOPE;
 ----
-Unexpected token in CREATE MOUNT, expected REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>' or CORS '<origins>'
+Unexpected token in CREATE MOUNT, expected REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>', CORS '<origins>' or WITH (header = '<name>: <value>', forward_credential = true)
 
 statement error
 DROP MOUNT a b;

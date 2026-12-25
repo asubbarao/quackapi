@@ -562,7 +562,13 @@ vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &tab
 	try {
 		con.context->RunFunctionInTransaction([&]() { shape = QuackapiReadTable(*con.context, table, key); });
 	} catch (std::exception &ex) {
-		throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", table, ErrorData(ex).Message());
+		ErrorData error(ex);
+		if (error.Type() == ExceptionType::CATALOG) {
+			throw InvalidInputException("CREATE API FOR TABLE: there is no table \"%s\" in the schema main of the "
+			                            "database in use",
+			                            table);
+		}
+		throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", table, error.Message());
 	}
 	auto key_column = shape.FindKey(key);
 	if (!key_column) {
