@@ -238,6 +238,28 @@ SELECT n FROM postgres_query('qc_pg', 'SELECT count(*) AS n FROM pg_stat_activit
 ----
 1
 
+# OFFSET and UPDATE ... SET are no SET statement, and a statement with either keeps its connection too.
+statement ok
+CREATE ROUTE qc_kept_page GET '/qc/kept-page' AS SELECT * FROM postgres_query('qc_pg', 'SELECT id AS qc_kept_page FROM qc_items ORDER BY id LIMIT 2 OFFSET 1', use_transaction := false);
+
+statement ok
+CREATE ROUTE qc_kept_update PUT '/qc/kept-update' AS SELECT * FROM postgres_query('qc_pg', 'UPDATE qc_items SET name = name WHERE id = -1 RETURNING id AS qc_kept_update', use_transaction := false);
+
+foreach route page update
+
+statement ok
+SELECT * FROM quackapi_request(CASE '{route}' WHEN 'page' THEN 'GET' ELSE 'PUT' END, '/qc/kept-{route}');
+
+statement ok
+SELECT * FROM quackapi_request(CASE '{route}' WHEN 'page' THEN 'GET' ELSE 'PUT' END, '/qc/kept-{route}');
+
+query I
+SELECT n FROM postgres_query('qc_pg', 'SELECT count(*) AS n FROM pg_stat_activity WHERE query LIKE ''%AS qc_kept_{route}%'' AND pid <> pg_backend_pid()');
+----
+1
+
+endloop
+
 # quackapi_stop() gives it back. With the setting off every request does.
 statement ok
 SET GLOBAL quackapi_keep_database_sessions = false;
@@ -284,6 +306,40 @@ endloop
 
 statement ok
 CALL postgres_execute('qc_pg', 'DROP FUNCTION qc_orders_for');
+
+# An UPDATE of pg_settings is a SET, and SELECT ... INTO pg_temp leaves a table. Neither statement says SET or TEMP.
+statement ok
+CREATE ROUTE qc_setting PUT '/qc/setting' AS SELECT * FROM postgres_query('qc_pg', 'UPDATE pg_settings SET setting = ''alice'' WHERE name = ''application_name''', use_transaction := false);
+
+statement ok
+CREATE ROUTE qc_into POST '/qc/into' AS SELECT * FROM postgres_query('qc_pg', 'SELECT 1 AS n INTO pg_temp.qc_leftover', use_transaction := false);
+
+statement ok
+CREATE ROUTE qc_leftovers GET '/qc/leftovers' AS SELECT * FROM postgres_query('qc_pg', 'SELECT count(*) AS n FROM pg_class WHERE relname = ''qc_leftover''', use_transaction := false);
+
+loop i 0 3
+
+query I
+SELECT status FROM quackapi_request('PUT', '/qc/setting');
+----
+200
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/who');
+----
+[{"alice":false}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/qc/into');
+----
+200
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/leftovers');
+----
+[{"n":0}]
+
+endloop
 
 # A statement that may leave something behind in its session has the connection reset after it, whatever the setting.
 statement ok
