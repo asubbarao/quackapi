@@ -746,7 +746,8 @@ QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobL
 		return outcome;
 	};
 	auto &text = lease.delivery.payload;
-	JsonDocument document(yyjson_read(text.data(), text.size(), 0), yyjson_doc_free);
+	// Numbers stay the text they are: a double would lose digits of a large or exact one.
+	JsonDocument document(yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free);
 	auto root = document ? yyjson_doc_get_root(document.get()) : nullptr;
 	auto name = yyjson_obj_get(root, "webhook");
 	auto message_url = yyjson_obj_get(root, "url");

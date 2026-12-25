@@ -2,6 +2,7 @@
 #include "quackapi_answer.hpp"
 
 #include <chrono>
+#include <cstdio>
 
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/exception.hpp"
@@ -135,7 +136,10 @@ bool IsForbiddenResponseHeader(const string &name) {
 	       lower == "transfer-encoding" || lower == "upgrade";
 }
 
-void SetMiddlewareFailure(QuackapiMiddlewareContext &context, int32_t status = 500) {
+//! The client is not told why, so stderr has to say it.
+void SetMiddlewareFailure(QuackapiMiddlewareContext &context, const string &name, const string &reason,
+                          int32_t status = 500) {
+	fprintf(stderr, "quackapi: middleware \"%s\" failed: %s\n", name.c_str(), reason.c_str());
 	context.status = status;
 	context.response_body =
 	    status == 408 ? "{\"detail\":\"Request timed out\"}" : "{\"detail\":\"Middleware execution failed\"}";
@@ -345,9 +349,16 @@ vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::SnapshotAll() {
 bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, QuackapiMiddlewarePhase phase,
                                const string &group_name, QuackapiMiddlewareContext &context, bool authenticated,
                                const unordered_map<string, string> &claims) {
+	const string *running = nullptr;
+	auto fail = [&](const string &reason, int32_t status = 500) {
+		SetMiddlewareFailure(context, running ? *running : string(), reason, status);
+		return false;
+	};
+	constexpr const char *timed_out = "it ran out of time";
 	try {
 		auto middleware = QuackapiMiddlewareRegistry::Get(db).Snapshot(phase, group_name);
 		for (auto &definition : middleware) {
+			running = &definition.name;
 			bool deny_unauthenticated = false;
 			string policy_error;
 			auto handler_sql = RewriteHandlerWithPolicies(db, definition.handler_sql, authenticated,
@@ -358,8 +369,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 				return false;
 			}
 			if (!policy_error.empty()) {
-				SetMiddlewareFailure(context);
-				return false;
+				return fail(policy_error);
 			}
 
 			if (context.body_blob) {
@@ -368,8 +378,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 			}
 			auto prepared = connection.Prepare(handler_sql);
 			if (prepared->HasError()) {
-				SetMiddlewareFailure(context);
-				return false;
+				return fail(prepared->GetError());
 			}
 
 			identifier_map_t<BoundParameterData> values;
@@ -415,8 +424,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 				} else {
 					// A middleware cannot draw a value from the HTTP request by naming
 					// an arbitrary parameter. This avoids accidental secret exposure.
-					SetMiddlewareFailure(context);
-					return false;
+					return fail("$" + name + " is not a value that a middleware can read");
 				}
 			}
 
@@ -425,8 +433,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 			auto fallback_timeout_ms = context.timeout_ms > 0 ? context.timeout_ms : 30000;
 			auto timeout_ms = QuackapiRemainingTimeoutMillis(fallback_timeout_ms);
 			if (timeout_ms <= 0) {
-				SetMiddlewareFailure(context, 408);
-				return false;
+				return fail(timed_out, 408);
 			}
 			QuackapiQueryDeadline deadline(connection, timeout_ms);
 			auto result = prepared->Execute(values);
@@ -440,8 +447,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 				return false;
 			}
 			if (result->HasError() || deadline.Expired()) {
-				SetMiddlewareFailure(context, deadline.Expired() ? 408 : 500);
-				return false;
+				return deadline.Expired() ? fail(timed_out, 408) : fail(result->GetError());
 			}
 
 			if (prepared->GetStatementProperties().return_type == StatementReturnType::CHANGED_ROWS) {
@@ -467,40 +473,36 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 				if (!contract_checked) {
 					if (!GetMiddlewareResultColumns(result->GetNames(), result->GetTypes(), allow_col, status_col,
 					                                body_col, header_name_col, header_value_col)) {
-						SetMiddlewareFailure(context);
-						return false;
+						return fail("its columns are not those of a middleware: allow, and perhaps status, body, "
+						            "header_name and header_value");
 					}
 					contract_checked = true;
 				}
 				for (idx_t row = 0; row < chunk->size(); row++) {
 					if (++row_count > QUACKAPI_MIDDLEWARE_MAX_RESULT_ROWS) {
-						SetMiddlewareFailure(context);
-						return false;
+						return fail("it answered more than " + std::to_string(QUACKAPI_MIDDLEWARE_MAX_RESULT_ROWS) +
+						            " rows");
 					}
 					auto allow = chunk->GetValue(allow_col, row);
 					if (allow.IsNull()) {
-						SetMiddlewareFailure(context);
-						return false;
+						return fail("allow is NULL");
 					}
 					auto status = status_col < result->GetNames().size() ? chunk->GetValue(status_col, row) : Value();
 					auto body = body_col < result->GetNames().size() ? chunk->GetValue(body_col, row) : Value();
 					if (allow.GetValue<bool>() && (!status.IsNull() || !body.IsNull())) {
-						SetMiddlewareFailure(context);
-						return false;
+						return fail("status and body are only for allow = false");
 					}
 					if (header_name_col < result->GetNames().size()) {
 						auto header_name = chunk->GetValue(header_name_col, row);
 						auto header_value = chunk->GetValue(header_value_col, row);
 						if (header_name.IsNull() != header_value.IsNull()) {
-							SetMiddlewareFailure(context);
-							return false;
+							return fail("header_name and header_value have to be NULL together");
 						}
 						if (!header_name.IsNull()) {
 							auto name = header_name.ToString();
 							auto value = header_value.ToString();
 							if (!QuackapiIsSafeResponseHeader(name, value)) {
-								SetMiddlewareFailure(context);
-								return false;
+								return fail("it may not set the response header \"" + name + "\" to this value");
 							}
 							headers.emplace_back(std::move(name), std::move(value));
 						}
@@ -508,18 +510,15 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 					if (!allow.GetValue<bool>()) {
 						auto status_value = status.IsNull() ? 403 : status.GetValue<int32_t>();
 						if (!IsValidHttpStatus(status_value)) {
-							SetMiddlewareFailure(context);
-							return false;
+							return fail("status " + std::to_string(status_value) + " is not an HTTP status");
 						}
 						auto body_value =
 						    body.IsNull() ? string("{\"detail\":\"Request rejected by middleware\"}") : body.ToString();
 						if (body_value.size() > QUACKAPI_MIDDLEWARE_MAX_BODY_BYTES) {
-							SetMiddlewareFailure(context);
-							return false;
+							return fail("body is too long");
 						}
 						if (blocked && (blocked_status != status_value || blocked_body != body_value)) {
-							SetMiddlewareFailure(context);
-							return false;
+							return fail("two rows refuse the request with different answers");
 						}
 						blocked = true;
 						blocked_status = status_value;
@@ -528,8 +527,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 				}
 			}
 			if (deadline.Expired()) {
-				SetMiddlewareFailure(context, 408);
-				return false;
+				return fail(timed_out, 408);
 			}
 			// No rows intentionally means a no-op. This permits audit statements
 			// that filter to no events without granting an implicit response edit.
@@ -542,9 +540,10 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 			}
 		}
 		return true;
+	} catch (std::exception &ex) {
+		return fail(ErrorData(ex).Message());
 	} catch (...) {
-		SetMiddlewareFailure(context);
-		return false;
+		return fail("unknown error");
 	}
 }
 

@@ -1138,7 +1138,7 @@ void ValidateBodySchema(Connection &con, const QuackapiRoute &route) {
 	}
 }
 
-void ValidateHandler(Connection &con, const QuackapiRoute &route) {
+void ValidateHandler(Connection &con, QuackapiRoute &route) {
 	// An exec route (`AS $sql`) has no SQL of its own to validate: the
 	// request supplies it, and each request reports its own errors.
 	// $claims_* is server-bound (verified auth claims), never request SQL:

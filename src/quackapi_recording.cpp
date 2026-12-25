@@ -348,6 +348,15 @@ bool QuackapiRedactAnswer(QuackapiRedactor &redactor, const string &answer_type,
 	return true;
 }
 
+string QuackapiRedactLocation(QuackapiRedactor &redactor, const string &location) {
+	const auto question = location.find('?');
+	auto result = QuackapiValidUtf8(redactor.Scrub(location.substr(0, question)));
+	if (question != string::npos) {
+		result += "?" + QuackapiValidUtf8(redactor.Pairs(location.substr(question + 1), "answer"));
+	}
+	return result;
+}
+
 string QuackapiAnswerHash(const string &answer) {
 	constexpr const char *DIGITS = "0123456789abcdef";
 	string result;
@@ -536,14 +545,7 @@ void QuackapiRecorder::Record(const QuackapiExchange &exchange) {
 	recorded.answer_type = QuackapiValidUtf8(exchange.answer_type);
 	recorded.answer_bytes = NumericCast<int64_t>(exchange.answer.size());
 	recorded.duration_ms = exchange.duration_ms;
-	if (!exchange.location.empty()) {
-		const auto question = exchange.location.find('?');
-		recorded.location = QuackapiValidUtf8(redactor.Scrub(exchange.location.substr(0, question)));
-		if (question != string::npos) {
-			recorded.location +=
-			    "?" + QuackapiValidUtf8(redactor.Pairs(exchange.location.substr(question + 1), "answer"));
-		}
-	}
+	recorded.location = QuackapiRedactLocation(redactor, exchange.location);
 	string answer;
 	if (QuackapiRedactAnswer(redactor, recorded.answer_type, exchange.answer, answer)) {
 		recorded.answer_sha256 = QuackapiAnswerHash(answer);

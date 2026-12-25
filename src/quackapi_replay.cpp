@@ -492,13 +492,6 @@ Verdict CompareAnswers(const ReplayBindData &bind_data, const QuackapiRecordedRe
 	if (answer.type != recorded.answer_type) {
 		return {"changed", "content type is " + answer.type + ", was " + recorded.answer_type};
 	}
-	if (answer.location != recorded.location && !StringUtil::Contains(recorded.location, QUACKAPI_LEFT_OUT) &&
-	    !StringUtil::Contains(recorded.location, "%5Bleft")) {
-		return {"changed", "location is " + answer.location + ", was " + recorded.location};
-	}
-	if (recorded.answer_sha256.empty()) {
-		return {"same", "only the status was compared: the answer held a secret and was not recorded"};
-	}
 	// The same secrets go out of the new answer, also those that the recording was told about by name.
 	vector<string> secrets;
 	for (auto &entry : recorded.left_out) {
@@ -507,6 +500,13 @@ Verdict CompareAnswers(const ReplayBindData &bind_data, const QuackapiRecordedRe
 		}
 	}
 	QuackapiRedactor redactor(secrets);
+	const auto location = QuackapiRedactLocation(redactor, answer.location);
+	if (location != recorded.location) {
+		return {"changed", "location is " + location + ", was " + recorded.location};
+	}
+	if (recorded.answer_sha256.empty()) {
+		return {"same", "only the status was compared: the answer held a secret and was not recorded"};
+	}
 	string body;
 	if (!QuackapiRedactAnswer(redactor, answer.type, answer.body, body)) {
 		return {"changed", "the answer now holds a secret"};
@@ -515,7 +515,7 @@ Verdict CompareAnswers(const ReplayBindData &bind_data, const QuackapiRecordedRe
 		return {"same", ""};
 	}
 	if (!recorded.has_answer) {
-		return {"changed", "the answer differs; it was too large to record, so there are no details"};
+		return {"changed", "the answer differs; only its hash was recorded, so there are no details"};
 	}
 	auto before = QuackapiReadJson(recorded.answer);
 	auto after = QuackapiReadJson(body);

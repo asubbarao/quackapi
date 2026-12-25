@@ -848,3 +848,114 @@ SELECT (SELECT json_array_length(decode(body)) FROM quackapi_request('GET', '/ex
        (SELECT json_array_length(decode(body)) FROM quackapi_request('GET', '/exact?t=2024-01-01T10:00:00%2B02:00'));
 ----
 1	1
+
+# A primary key compares bytes, so a collation must not make one key find several rows.
+statement ok
+CREATE TABLE coll (id VARCHAR COLLATE NOCASE PRIMARY KEY, n INTEGER);
+
+statement ok
+INSERT INTO coll VALUES ('A', 1), ('b', 2), ('a', 3), ('B', 4);
+
+statement ok
+CREATE API FOR TABLE coll WRITABLE;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/coll/a', '{"n":77}');
+----
+200	{"id":"a","n":77}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/coll/A', '{"id":"A"}');
+----
+200	{"id":"A","n":1}
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/coll/a');
+----
+204
+
+query II
+FROM coll ORDER BY id COLLATE "binary";
+----
+A	1
+B	4
+b	2
+
+# Each key once, although two of them are equal in the order of the column.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/coll?limit=2');
+----
+200	[{"id":"A","n":1},{"id":"B","n":4}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/coll?limit=2&after=B');
+----
+[{"id":"b","n":2}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/coll?sort=-id&limit=1&after=b');
+----
+[{"id":"B","n":4}]
+
+# default_collation does the same to a plain column.
+statement ok
+CREATE TABLE plain_key (id VARCHAR PRIMARY KEY, n INTEGER);
+
+statement ok
+INSERT INTO plain_key VALUES ('A', 1), ('a', 2);
+
+statement ok
+CREATE API FOR TABLE plain_key WRITABLE;
+
+statement ok
+SET GLOBAL default_collation = 'nocase';
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/plain_key/a');
+----
+204
+
+statement ok
+RESET GLOBAL default_collation;
+
+query II
+FROM plain_key;
+----
+A	1
+
+# Text in a JSON column stays the text that was sent.
+statement ok
+CREATE TABLE docs (id INTEGER PRIMARY KEY, j JSON, m MAP(VARCHAR, INTEGER), a INTEGER[2], big BIGNUM);
+
+statement ok
+CREATE API FOR TABLE docs WRITABLE;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/docs', '{"id":1,"j":"123","m":{"k":1},"a":[1,2],"big":123456789012345678901234567890}');
+----
+201	{"id":1,"j":"123","m":{"k":1},"a":[1,2],"big":123456789012345678901234567890}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/docs', '{"id":2,"j":"null"}');
+----
+201	{"id":2,"j":"null","m":null,"a":null,"big":null}
+
+query II
+SELECT json_type(j), j IS NULL FROM docs ORDER BY id;
+----
+VARCHAR	false
+VARCHAR	false
+
+# What a GET answers can be sent back.
+statement ok
+SET VARIABLE doc = (SELECT decode(body) FROM quackapi_request('GET', '/docs/1'));
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PUT', '/docs/1', getvariable('doc'));
+----
+200	{"id":1,"j":"123","m":{"k":1},"a":[1,2],"big":123456789012345678901234567890}
+
+query I
+SELECT status FROM quackapi_request('POST', '/docs', '{"id":3,"m":"{k=1}"}');
+----
+422

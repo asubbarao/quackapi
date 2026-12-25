@@ -160,6 +160,7 @@ QuackapiScript QuackapiScript::Parse(const string &handler_sql) {
 			    "<statement>. Not possible here: %s",
 			    step.sql);
 		}
+		script.changes_data = script.changes_data || parser.statements[0]->type != StatementType::SELECT_STATEMENT;
 		script.steps.push_back(std::move(step));
 	}
 	if (script.steps.empty()) {

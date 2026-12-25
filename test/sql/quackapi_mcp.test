@@ -318,7 +318,7 @@ SELECT status, decode(body)::JSON -> '$.error.code' FROM quackapi_request('POST'
 400	-32700
 
 query II
-SELECT status, decode(body)::JSON -> '$.error.code' FROM quackapi_request('POST', '/mcp', '[' || rpc('ping', '{}') || ']');
+SELECT status, decode(body)::JSON -> '$.error.code' FROM quackapi_request('POST', '/mcp', '[1]', headers := MAP {'MCP-Protocol-Version': '2025-06-18', 'Content-Type': 'application/json'});
 ----
 400	-32600
 
@@ -533,3 +533,20 @@ statement error
 CREATE ROUTE all_rows GET '/all' FORMAT csv MCP TOOL 'Everything' WITH (stream := true) AS SELECT 1 AS n;
 ----
 a tool result comes all at once
+
+# Revision 2025-03-26 has batches, and no header yet that names it.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/mcp',
+  '[' || rpc('ping', '{}') || ',{"jsonrpc":"2.0","method":"notifications/initialized"},' || call_tool('order_find', '{"min_total":50}') || ',' || rpc('nothing', '{}') || ',5]');
+----
+200	[{"jsonrpc":"2.0","id":7,"result":{}},{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"[{\"id\":2,\"stamped\":true}]"}],"isError":false}},{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found"}},{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Expected one JSON-RPC 2.0 request"}}]
+
+query II
+SELECT status, octet_length(body) FROM quackapi_request('POST', '/mcp', '[{"jsonrpc":"2.0","method":"notifications/initialized"}]');
+----
+202	0
+
+query II
+SELECT status, decode(body)::JSON ->> '$.error.message' FROM quackapi_request('POST', '/mcp', '[]');
+----
+400	A batch has from 1 to 100 messages

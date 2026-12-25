@@ -169,6 +169,11 @@ def test_outgoing(app, base):
     assert json.loads(body) == {"type": "paid", "note": "it's é"}, body
     assert verify(headers, body, KEY).startswith("msg_")
 
+    # Numbers keep every digit.
+    app.sql(f"CREATE WEBHOOK exact URL '{base}/exact' SECRET '{SECRET}' WITH (queue = fast, {LOCAL});")
+    settled(app, send("exact", '{"n":12345678901234567890.10}'))
+    assert Receiver.messages["/exact"][0][1] == b'{"n":12345678901234567890.10}'
+
     # Sent again until it is accepted: one id, a new time and signature for each attempt.
     Receiver.answers["/flaky"] = [500, 302, 429, 200]
     app.sql(f"CREATE WEBHOOK flaky URL '{base}/flaky' SECRET '{SECRET}' WITH (queue = fast, {LOCAL});")

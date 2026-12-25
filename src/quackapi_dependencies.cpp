@@ -538,13 +538,14 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 	}
 	auto plan = QuackapiScript::Is(sql) ? PlanScript(context, handler, sql) : PlanStatement(context, handler, sql);
 	if (plan.status == QuackapiPlanStatus::OK && !handler.returns.empty()) {
-		vector<string> names;
+		QuackapiAnswerColumns answer;
 		for (auto &column : plan.answer) {
-			names.push_back(column.name);
+			answer.names.push_back(column.name);
+			answer.types.push_back(column.type);
 		}
-		if (!QuackapiAnswersReturns(handler.returns, names)) {
+		if (!QuackapiAnswersReturns(handler.returns, answer)) {
 			plan.status = QuackapiPlanStatus::BROKEN;
-			plan.detail = "answers other columns than its RETURNS declares";
+			plan.detail = "answers other columns or types than its RETURNS declares";
 		}
 	}
 	return plan;
@@ -652,7 +653,18 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 			handlers.push_back(std::move(handler));
 		}
 	}
-	for (auto &mount : state.SnapshotGraphqlRoutes()) {
+	auto mounts = state.SnapshotGraphqlRoutes();
+	// The tables of /graphql have no mount of their own. Each is checked alone, under its name, to tell which one
+	// broke.
+	for (auto &table : state.SnapshotGraphqlTables()) {
+		QuackapiGraphqlRoute mount;
+		mount.name = table.name;
+		mount.method = "POST";
+		mount.path = "/graphql";
+		mount.tables = {table};
+		mounts.push_back(std::move(mount));
+	}
+	for (auto &mount : mounts) {
 		QuackapiHandler handler;
 		handler.kind = "graphql";
 		handler.name = mount.name;

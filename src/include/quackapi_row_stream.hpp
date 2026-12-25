@@ -47,6 +47,9 @@ public:
 	const vector<string> &Names() const {
 		return names;
 	}
+	const vector<LogicalType> &Types() const {
+		return rows.GetTypes();
+	}
 
 protected:
 	vector<string> DataNames() const;

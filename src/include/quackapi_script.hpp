@@ -24,6 +24,8 @@ struct QuackapiScript {
 		string sql;
 	};
 	vector<Step> steps;
+	//! Whether one of them is more than a SELECT.
+	bool changes_data = false;
 
 	//! True for a handler written between dollar quotes. `AS $sql`, which runs the caller's SQL, is not one.
 	static bool Is(const string &handler_sql);

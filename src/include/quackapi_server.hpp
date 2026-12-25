@@ -430,6 +430,8 @@ private:
 	bool BindRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool AnswerFromCache(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	void ServeStaticFolder(struct QuackapiRequestRun &run);
+	unique_ptr<QueryResult> AnswerThenCommit(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route,
+	                                         const std::function<unique_ptr<QueryResult>()> &execute);
 	bool ExecuteRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	void StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	void SendInPieces(struct QuackapiRequestRun &run, shared_ptr<class QuackapiBodySource> source,

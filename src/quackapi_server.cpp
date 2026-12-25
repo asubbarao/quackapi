@@ -4041,6 +4041,11 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 		                                          : QUACKAPI_DEFAULT_IO_TIMEOUT_SEC,
 		                                      0);
 	}
+	auto fail = [&](const string &reason) {
+		fprintf(stderr, "quackapi: internal error in stream %s: %s\n", pending->stream.name.c_str(), reason.c_str());
+		ws.close(CloseStatus::InternalError,
+		         options.edge.hide_errors ? "Internal Server Error" : WebSocketCloseReason(reason));
+	};
 	int64_t rows_sent = 0;
 	idx_t bytes_sent = 0;
 	// False once the session is over (send failed, or the SELECT failed and closed it).
@@ -4052,7 +4057,7 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 			QuackapiQueryDeadline deadline(*pending->con, options.query_timeout_ms);
 			auto result = pending->prepared->Execute(pending->named_values);
 			if (result->HasError()) {
-				ws.close(CloseStatus::InternalError, WebSocketCloseReason(result->GetError()));
+				fail(result->GetError());
 				return false;
 			}
 			auto names = QuackapiNames(result->GetNames());
@@ -4079,7 +4084,7 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 			}
 			return true;
 		} catch (std::exception &ex) {
-			ws.close(CloseStatus::InternalError, WebSocketCloseReason(ex.what()));
+			fail(ErrorData(ex).Message());
 			return false;
 		}
 	};
@@ -4129,7 +4134,7 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 			}
 		}
 	} catch (std::exception &ex) {
-		ws.close(CloseStatus::InternalError, WebSocketCloseReason(ex.what()));
+		fail(ErrorData(ex).Message());
 	} catch (...) {
 		ws.close(CloseStatus::InternalError, "unknown exception");
 	}
@@ -4297,6 +4302,8 @@ struct QuackapiRequestRun {
 	bool in_transaction = false;
 	//! The handler ran to its end, and the response holds its answer rather than an error.
 	bool handler_answered = false;
+	//! What the handler changed is committed, so the answer may no longer turn into an error.
+	bool committed = false;
 };
 
 //! How long the SQL of this request may take: the route's TIMEOUT, or else the server's query_timeout_ms.
@@ -4305,6 +4312,41 @@ static int64_t QueryTimeoutMs(const QuackapiRequestRun &run, const QuackapiServe
 	           ? static_cast<int64_t>(run.match.route->timeout_sec) * 1000
 	           : options.query_timeout_ms;
 }
+
+static bool TimeIsUp(const QuackapiRequestRun &run, const QuackapiServeOptions &options) {
+	return std::chrono::steady_clock::now() - run.t0 >= std::chrono::milliseconds(QueryTimeoutMs(run, options));
+}
+
+//! Whether the client will get the answer the handler made, and not an error in its place. Asked before a commit.
+static bool AnswerWillBeSent(const QuackapiRequestRun &run, const QuackapiServeOptions &options) {
+	return run.handler_answered && run.res.body.size() <= static_cast<size_t>(options.max_response_bytes) &&
+	       !TimeIsUp(run, options);
+}
+
+//! A transaction around the handler and the making of its answer. Rolled back unless it was committed.
+struct QuackapiHandlerTransaction {
+	QuackapiHandlerTransaction(QuackapiRequestRun &run, Connection &con)
+	    : run(run), con(con), finish_step(run.finish_step) {
+		con.BeginTransaction();
+		run.in_transaction = true;
+		// The response is finished after the transaction has ended.
+		run.finish_step = [](void *) {
+		};
+	}
+	~QuackapiHandlerTransaction() {
+		run.finish_step = finish_step;
+		run.in_transaction = false;
+		if (con.HasActiveTransaction()) {
+			con.Query("ROLLBACK");
+		}
+	}
+	QuackapiHandlerTransaction(const QuackapiHandlerTransaction &) = delete;
+	QuackapiHandlerTransaction &operator=(const QuackapiHandlerTransaction &) = delete;
+
+	QuackapiRequestRun &run;
+	Connection &con;
+	void (*const finish_step)(void *);
+};
 
 //! Keeps the request and its answer when quackapi_record() asked for them.
 static void RecordExchange(const QuackapiRequestRun &run) {
@@ -4348,7 +4390,7 @@ struct QuackapiRouteRun {
 	string *handler_sql = nullptr;
 	string *exec_param = nullptr;
 	const bool *exec_route = nullptr;
-	//! Set for a generated update that cannot return its row. See QuackapiRunTableUpdate.
+	//! Set for a generated update that cannot return its row. See QuackapiRunTableWrite.
 	string *table_read_back = nullptr;
 	Connection *con = nullptr;
 	QuackapiQueryDeadline *deadline = nullptr;
@@ -4374,6 +4416,8 @@ struct QuackapiRouteRun {
 	//! Exactly one of the two answers the request.
 	unique_ptr<QueryResult> *result = nullptr;
 	unique_ptr<QuackapiDirectResult> *direct = nullptr;
+	//! AnswerThenCommit has written the response.
+	bool answered = false;
 };
 
 //! Lets CREATE ERROR HANDLER replace the body and status of a failure. Its other headers stay. False: nothing changed.
@@ -4453,8 +4497,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		if (live_request.Cancelled() && (res.status < 200 || res.status >= 400)) {
 			SetJson(res, 503, "{\"detail\":\"Request cancelled\"}");
 		}
-		if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() >=
-		    (current_run ? QueryTimeoutMs(*current_run, options) : options.query_timeout_ms)) {
+		if (current_run
+		        ? !current_run->committed && TimeIsUp(*current_run, options)
+		        : std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(options.query_timeout_ms)) {
 			res.headers.erase("Content-Encoding");
 			SetJson(res, 504, "{\"detail\":\"Query execution deadline exceeded\"}");
 		} else if (res.body.size() > static_cast<size_t>(options.max_response_bytes)) {
@@ -5184,7 +5229,9 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 
 	if (!match.matched && !stream_match.matched && websocket_path) {
 		res.set_header("Upgrade", "websocket");
-		SetJson(res, 426, "{\"detail\":\"Upgrade Required: this path is a WebSocket stream\"}");
+		// For a client that did ask, but for another version (RFC 6455, 4.4).
+		res.set_header("Sec-WebSocket-Version", "13");
+		SetJson(res, 426, "{\"detail\":\"Upgrade Required: this path is a WebSocket stream, and takes version 13\"}");
 		finish();
 		return true;
 	}
@@ -5965,31 +6012,13 @@ bool QuackapiHttpServer::ServeIdempotentRoute(QuackapiRequestRun &run, QuackapiR
 		                            ". Check whether the change was made before using a new key");
 	}
 
-	struct OwnTransaction {
-		OwnTransaction(QuackapiRequestRun &run, Connection &con) : run(run), con(con), finish_step(run.finish_step) {
-			con.BeginTransaction();
-			run.in_transaction = true;
-			// The response is finished after the transaction has ended.
-			run.finish_step = [](void *) {
-			};
-		}
-		~OwnTransaction() {
-			run.finish_step = finish_step;
-			run.in_transaction = false;
-			if (con.HasActiveTransaction()) {
-				con.Query("ROLLBACK");
-			}
-		}
-		QuackapiRequestRun &run;
-		Connection &con;
-		void (*const finish_step)(void *);
-	};
 	{
-		OwnTransaction transaction(run, con);
+		QuackapiHandlerTransaction transaction(run, con);
 		CollectRouteParameters(run, route);
-		if (run.handler_answered && res.body.size() <= static_cast<size_t>(options.max_response_bytes)) {
+		if (AnswerWillBeSent(run, options)) {
 			try {
 				keyed.Commit(con, *run.db, KeepAnswer(res), definition.idempotency_keep_sec);
+				run.committed = true;
 				run.state->JobSignal()->Notify();
 			} catch (std::exception &ex) {
 				ErrorData failed(ex);
@@ -7375,6 +7404,44 @@ bool QuackapiHttpServer::AnswerFromCache(QuackapiRequestRun &run, QuackapiRouteR
 	return false;
 }
 
+static bool ChangesData(StatementType type) {
+	return type == StatementType::INSERT_STATEMENT || type == StatementType::UPDATE_STATEMENT ||
+	       type == StatementType::DELETE_STATEMENT || type == StatementType::MERGE_INTO_STATEMENT;
+}
+
+//! Runs a handler that changes data, writes the response, and only then commits, so that an answer that cannot be made
+//! or sent undoes the change. An error in the result comes from the handler or the commit, and nothing is written.
+unique_ptr<QueryResult> QuackapiHttpServer::AnswerThenCommit(QuackapiRequestRun &run, QuackapiRouteRun &route,
+                                                             const std::function<unique_ptr<QueryResult>()> &execute) {
+	auto &res = run.res;
+	run.stages.Enter(QuackapiStage::EXECUTE);
+	QuackapiHandlerTransaction transaction(run, *route.con);
+	auto result = execute();
+	if (result->HasError()) {
+		return result;
+	}
+	unique_ptr<QuackapiDirectResult> direct;
+	route.result = &result;
+	route.direct = &direct;
+	const auto headers = res.headers;
+	WriteRouteResponse(run, route);
+	if (AnswerWillBeSent(run, options)) {
+		try {
+			route.con->Commit();
+			run.committed = true;
+		} catch (std::exception &ex) {
+			// Another run may still succeed, so the response has to be as it was.
+			res.headers = headers;
+			res.body.clear();
+			run.handler_answered = false;
+			run.own_answer = false;
+			return make_uniq<QueryResult>(ErrorData(ex));
+		}
+	}
+	route.answered = true;
+	return result;
+}
+
 //! Runs the handler.
 bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRouteRun &route) {
 	run.stages.Enter(QuackapiStage::EXECUTE);
@@ -7399,6 +7466,16 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 	{
 		auto stop_retrying = [&]() {
 			return deadline.Expired() || deadline.Disconnected() || (server && !is_running.load());
+		};
+		auto run_handler = [&](bool changes_data, const std::function<unique_ptr<QueryResult>()> &execute) {
+			if (!changes_data || run.in_transaction) {
+				// A conflict has already spoiled a transaction of the caller, so a second run in it would only fail
+				// again.
+				return QuackapiExecuteHandler(con, handler_sql, named_values, execute,
+				                              [&]() { return run.in_transaction || stop_retrying(); });
+			}
+			return QuackapiExecuteHandler(
+			    con, handler_sql, named_values, [&]() { return AnswerThenCommit(run, route, execute); }, stop_retrying);
 		};
 		unique_ptr<QueryResult> result;
 		unique_ptr<QuackapiDirectResult> direct;
@@ -7454,13 +7531,13 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			transaction.Rollback();
 			run.execution_path = QuackapiExecutionPath::PLANNED;
 			auto script = QuackapiScript::Parse(handler_sql);
-			result = QuackapiExecuteHandler(
-			    con, handler_sql, named_values, [&]() { return QuackapiRunScript(con, script, named_values); },
-			    [&]() { return run.in_transaction || stop_retrying(); });
+			result = run_handler(script.changes_data, [&]() { return QuackapiRunScript(con, script, named_values); });
 		} else if (!route.table_read_back->empty()) {
 			run.execution_path = QuackapiExecutionPath::PLANNED;
-			result = QuackapiRunTableUpdate(con, handler_sql, *route.table_read_back, named_values,
-			                                route.auth_result->claims, stop_retrying);
+			result = run_handler(true, [&]() {
+				return QuackapiRunTableWrite(con, handler_sql, *route.table_read_back, named_values,
+				                             route.auth_result->claims);
+			});
 		} else if (signature) {
 			auto execute = [&]() {
 				QueryParameters parameters;
@@ -7469,7 +7546,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			};
 			auto plan_and_run = [&]() {
 				run.execution_path = QuackapiExecutionPath::PLANNED;
-				result = QuackapiExecuteHandler(con, handler_sql, named_values, execute, stop_retrying);
+				result = run_handler(ChangesData(signature->statement->type), execute);
 			};
 			// The columnar formats serialize a whole query result.
 			if (signature->direct && body_format != BodyFormat::ARROW && body_format != BodyFormat::PARQUET) {
@@ -7525,14 +7602,14 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 					return true;
 				}
 			}
-		} else if (run.in_transaction) {
-			// A conflict has already spoiled the transaction, so a second run in it would only fail again.
-			run.execution_path = QuackapiExecutionPath::REPLANNED;
-			result = prepared->Execute(named_values);
 		} else {
 			run.execution_path = QuackapiExecutionPath::REPLANNED;
-			result = QuackapiExecuteHandler(
-			    con, handler_sql, named_values, [&]() { return prepared->Execute(named_values); }, stop_retrying);
+			result = run_handler(ChangesData(prepared->GetStatementType()),
+			                     [&]() -> unique_ptr<QueryResult> { return prepared->Execute(named_values); });
+		}
+		if (route.answered) {
+			finish();
+			return true;
 		}
 		if (result && result->HasError()) {
 			// Preserve the status mapping while returning DuckDB's diagnostic so clients can fix bad input.
@@ -7598,7 +7675,6 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			           StringUtil::Contains(err_lower, "binder error") ||
 			           StringUtil::Contains(err_lower, "out of range")) {
 				// Likely client-driven; prefer 422 over Internal Server Error.
-				fprintf(stderr, "quackapi: client-input execute error → 422: %s\n", err.c_str());
 				string loc_kind = "query";
 				string pname = "_";
 				idx_t best_len = 0;
@@ -7615,9 +7691,9 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 					// handler raised error() deliberately): the client cannot be
 					// blamed, so this is a handler bug → 500, not a 422 with a
 					// fabricated param location.
-					fprintf(stderr, "quackapi: handler error (no client value implicated) → 500: %s\n", err.c_str());
 					SetInternalError(options, res, err);
 				} else {
+					fprintf(stderr, "quackapi: client-input execute error → 422: %s\n", err.c_str());
 					SetJson(res, 422, ValidationErrorJson(loc_kind, pname, err, "value_error"));
 				}
 			} else {
@@ -7675,7 +7751,8 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 			                                                            : QuackapiRowFormat::JSON_OBJECT;
 			rows = make_shared_ptr<QuackapiTextStream>(stream_con, *route.handler_sql, *route.named_values, format);
 		}
-		if (!match.route->returns.empty() && !QuackapiAnswersReturns(match.route->returns, rows->Names())) {
+		if (!match.route->returns.empty() &&
+		    !QuackapiAnswersReturns(match.route->returns, {rows->Names(), rows->Types()})) {
 			throw InvalidInputException("Route %s no longer answers the columns its RETURNS declares",
 			                            match.route->name);
 		}
@@ -7817,7 +7894,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 	{
 		auto names = QuackapiNames(direct ? direct->names : result->GetNames());
 		const auto &types = direct ? direct->types : result->GetTypes();
-		if (!match.route->returns.empty() && !QuackapiAnswersReturns(match.route->returns, names)) {
+		if (!match.route->returns.empty() && !QuackapiAnswersReturns(match.route->returns, {names, types})) {
 			SetInternalError(options, res,
 			                 "Route " + match.route->name + " no longer answers the columns its RETURNS declares");
 			finish();

@@ -448,10 +448,20 @@ bool NormalizeFetchURL(const string &url, const string &caller, string &normaliz
 	// Userinfo: '@' in the authority (before the first '/' or '?').
 	if (sep != string::npos) {
 		const auto auth_end = rest.find_first_of("/?");
+		if (rest.empty() || auth_end == 0) {
+			error = caller + " url has no host";
+			return false;
+		}
 		if (rest.substr(0, auth_end).find('@') != string::npos) {
 			error = caller + " url must not contain userinfo (user:pass@host); pass credentials via an "
 			                 "Authorization header instead";
 			return false;
+		}
+		// An address without a path means "/", but DecomposeURL refuses it.
+		if (auth_end == string::npos) {
+			rest += "/";
+		} else if (rest[auth_end] == '?') {
+			rest.insert(auth_end, "/");
 		}
 	}
 	// Lowercase the scheme only; path and query stay case-sensitive.
@@ -646,6 +656,12 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const stri
 	if (!IsSupportedScheme(fetch_url)) {
 		QuackapiHttpFetchResult out;
 		out.request_error = "quackapi_post url must use http:// or https://";
+		return out;
+	}
+	if (content_type.find_first_of("\r\n") != string::npos) {
+		// httplib would leave it out and send text/plain.
+		QuackapiHttpFetchResult out;
+		out.request_error = "quackapi_post content_type must not have a line break in it";
 		return out;
 	}
 	if (IsPlainHTTP(fetch_url)) {
@@ -1037,6 +1053,20 @@ struct OutboundRequest {
 	ResponseFormat response_format = ResponseFormat::RAW;
 	unordered_map<string, string> headers;
 
+	//! A Content-Type among the headers counts when there is no content_type argument. It is sent once either way.
+	void TakeContentType(bool given) {
+		for (auto it = headers.begin(); it != headers.end();) {
+			if (!StringUtil::CIEquals(it->first, "content-type")) {
+				++it;
+				continue;
+			}
+			if (!given) {
+				content_type = it->second;
+			}
+			it = headers.erase(it);
+		}
+	}
+
 	QuackapiHttpFetchResult Perform(ClientContext &context, DatabaseInstance &db,
 	                                std::chrono::steady_clock::time_point deadline) const {
 		auto response = is_post ? QuackapiHttpFetch::Post(db, url, body, content_type, headers)
@@ -1095,6 +1125,9 @@ void FetchScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 		}
 		if (positional_count > headers_column) {
 			request.headers = HeadersFromValue(args.data[headers_column].GetValue(i));
+		}
+		if (IS_POST) {
+			request.TakeContentType(positional_count > 2);
 		}
 		ApplyResponseAccept(request.headers, request.response_format);
 	}
@@ -1843,6 +1876,9 @@ unique_ptr<FunctionData> FetchTableBind(ClientContext &, TableFunctionBindInput 
 	const Value headers = option("headers");
 	if (!headers.IsNull()) {
 		request.headers = HeadersFromValue(headers);
+	}
+	if (IS_POST) {
+		request.TakeContentType(!option("content_type").IsNull());
 	}
 	const Value response_format = option("response_format");
 	if (!response_format.IsNull()) {

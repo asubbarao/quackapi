@@ -979,10 +979,11 @@ TableFunction GetQuackapiAuthsFunction() {
 		    auto text = [](const string &value) {
 			    return value.empty() ? Value(LogicalType::VARCHAR) : Value(value);
 		    };
+		    const bool own_header = auth.kind == QuackapiAuthKind::API_KEY || auth.kind == QuackapiAuthKind::HMAC;
 		    // A JWT arrives in Authorization or the cookie; its `header` field is unused.
 		    return {Value(auth.name),
 		            Value(QuackapiAuthKindName(auth.kind)),
-		            text(auth.kind == QuackapiAuthKind::API_KEY ? auth.header : "Authorization"),
+		            text(own_header ? auth.header : "Authorization"),
 		            text(auth.cookie),
 		            text(auth.issuer),
 		            text(auth.audience),
