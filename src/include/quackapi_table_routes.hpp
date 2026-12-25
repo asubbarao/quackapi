@@ -62,7 +62,7 @@ struct QuackapiTablePlan {
 	string sql;
 	vector<QuackapiParamSpec> params;
 	vector<std::pair<string, string>> values;
-	//! Set when `sql` returns no row: read the row with this in the same transaction. See QuackapiRunTableUpdate.
+	//! Set when `sql` returns no row: read the row with this in the same transaction. See QuackapiRunTableWrite.
 	string read_back_sql;
 	int status = 0;
 	string error_body;
@@ -75,15 +75,9 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
                                            const vector<std::pair<string, string>> &path_params,
                                            const QuackapiTableRequest &request);
 
-//! Run an update that cannot use RETURNING, then read the row back and commit. DuckDB rewrites a row that an update
-//! returns, and refuses to when a foreign key in another table refers to the row. Undone when the caller may not see
-//! the row it wrote.
-unique_ptr<QueryResult> QuackapiRunTableUpdate(Connection &con, const string &sql, const string &read_back_sql,
-                                               const identifier_map_t<BoundParameterData> &values,
-                                               const unordered_map<string, string> &claims,
-                                               const std::function<bool()> &stop);
-
-//! The write and the read back alone, inside the transaction the caller began.
+//! Run a write, and when it cannot use RETURNING read the row back. DuckDB rewrites a row that an update returns, and
+//! refuses to when a foreign key in another table refers to the row. The caller began the transaction and has to undo
+//! it on an error, which is also the answer when the client may not see the row it wrote.
 unique_ptr<QueryResult> QuackapiRunTableWrite(Connection &con, const string &sql, const string &read_back_sql,
                                               const identifier_map_t<BoundParameterData> &values,
                                               const unordered_map<string, string> &claims);

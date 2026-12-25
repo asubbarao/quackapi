@@ -248,6 +248,22 @@ curl http://127.0.0.1:8000/withdraw/80
 
 It works in middleware too. The change the request was making is rolled back.
 
+### An error means nothing was changed
+
+A handler that writes is committed only once its answer is made. So a write is undone as well when the answer cannot be
+sent: it is over `max_response_bytes` (507), takes longer than the query timeout (504), has a `response_status` or header
+that is not allowed, or does not fit `ENVELOPE object`, `FORMAT binary` or `RETURNS` (500). A client that gets a 5xx can
+try again without writing twice. A `response_status` of 400 or more that the handler chose itself keeps its change.
+
+The change is already made, and stays, when something fails
+
+- after the handler: an `AFTER` middleware that fails, or an [MCP tool](mcp-tools.md)'s answer that is too large only
+  with what MCP adds around it;
+- in a [streamed answer](stream.md) (`stream := true`), whose status is sent before the last row;
+- in a handler that is one `postgres_query` call, which Postgres commits by itself, or in work that a function does on a
+  connection of its own, such as `quackapi_enqueue`, `quackapi_send_webhook` and `quackapi_post`;
+- in [SQL that the request brings](sql-over-http.md), unless it has its own `BEGIN`.
+
 A write that breaks a table's own rules answers without any of this:
 
 | The table says | Answer |

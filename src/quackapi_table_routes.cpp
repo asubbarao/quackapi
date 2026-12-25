@@ -711,23 +711,6 @@ unique_ptr<QueryResult> QuackapiRunTableWrite(Connection &con, const string &sql
 	return row;
 }
 
-unique_ptr<QueryResult> QuackapiRunTableUpdate(Connection &con, const string &sql, const string &read_back_sql,
-                                               const identifier_map_t<BoundParameterData> &values,
-                                               const unordered_map<string, string> &claims,
-                                               const std::function<bool()> &stop) {
-	auto execute = [&]() -> unique_ptr<QueryResult> {
-		con.BeginTransaction();
-		auto row = QuackapiRunTableWrite(con, sql, read_back_sql, values, claims);
-		if (row->HasError()) {
-			con.Rollback();
-			return row;
-		}
-		auto committed = con.Query("COMMIT");
-		return committed->HasError() ? unique_ptr<QueryResult>(std::move(committed)) : std::move(row);
-	};
-	return QuackapiExecuteHandler(con, sql, values, execute, stop);
-}
-
 bool QuackapiTableError(QueryResult &result, int &status, string &body) {
 	auto error = result.GetError();
 	if (StringUtil::Contains(error, POLICY_DENIED)) {
