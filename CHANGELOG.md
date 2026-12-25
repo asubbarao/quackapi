@@ -248,6 +248,8 @@ A second audit found these, also each with a test:
 
 ### Fixed
 
+- `CREATE ROUTE` refuses a `BODY TYPE` that is not JSON or has a type that does not exist or can't be read from JSON.
+  It used to accept it, and every request failed.
 - `$n::UHUGEINT` and `$n::BIGNUM` refuse `1.5`, as the other whole number types do. They used to round it.
 - GraphQL describes `UHUGEINT` and `BIGNUM` columns as `BigInt`, `TIME_NS` as `Time` and `TIMESTAMPTZ_NS` as `Timestamp`.
   They were `String`.
