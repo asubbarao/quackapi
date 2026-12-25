@@ -49,6 +49,14 @@ CREATE ROUTE recent_orders GET '/orders'
                                params := row($after::BIGINT));
 ```
 
+DuckDB's MySQL extension compresses everything it sends to and receives from MySQL unless told otherwise. That
+pays off over a slow link. Next to the database it only costs time on both sides, so add `compress=false` to the
+attach string there:
+
+```sql
+ATTACH 'host=127.0.0.1 user=shop database=shop compress=false' AS shop (TYPE mysql);
+```
+
 `mysql_query` keeps the column types. The attached table works too: the extension passes `WHERE`, `ORDER BY` and `LIMIT` on to MySQL.
 
 A route that is one `mysql_query` call hands its MySQL connection to the next request as it is, which saves the three round trips of a reset. A statement that uses a user variable (`@name`), a lock or a temporary table still gets its connection reset. [Routes over PostgreSQL](postgres.md#the-fastest-way-to-write-a-route) says when else it is, and how to turn this off.
