@@ -787,14 +787,26 @@ public:
 			edit(folders);
 			live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(folders));
 		}
-		std::lock_guard<std::mutex> lock(routes_mutex);
-		edit(routes);
-		PublishRoutes();
+		vector<string> dropped;
+		vector<QuackapiRoute> now;
+		{
+			std::lock_guard<std::mutex> lock(routes_mutex);
+			for (auto &route : routes) {
+				dropped.push_back(route.name);
+			}
+			edit(routes);
+			PublishRoutes();
+			now = routes;
+		}
+		// The servers note the routes that are there now last.
+		TellServers(dropped, now);
 	}
 
 private:
 	void AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes, bool or_replace);
 	void PublishRoutes();
+	//! What the servers counted for dropped routes can go. Called without a lock.
+	void TellServers(const vector<string> &dropped, const vector<QuackapiRoute> &added);
 	void PublishStreams();
 
 	struct RateLimitEntry {

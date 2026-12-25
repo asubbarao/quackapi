@@ -17,7 +17,7 @@ uvloop. Everything ran on one four-core cloud machine (Xeon at 2.1 GHz), so trea
 | MySQL | 2 | 15 | 3 |
 | All | 87 | 48 | 13 |
 
-On current main, none of the four DuckDB tests that FastAPI led is still behind. The next section has the numbers.
+Newer code has closed most of what FastAPI led: the next two sections have the numbers, for DuckDB and for the other databases.
 
 ## Newer code, on the tests that trailed
 
@@ -43,7 +43,124 @@ The upload route changed between those runs. FastAPI's reads the file as bytes. 
 so it also checked a megabyte of UTF-8 and would have refused a file that is not text. `generate.sql` now writes
 `PARAM file UPLOAD` for an `UploadFile`, which takes the bytes as they are. The full run used the text route.
 
-## Why FastAPI leads where it does
+## Postgres, SQLite and MySQL since then
+
+FastAPI led most of the small queries on these in the full run. Three changes in quackapi closed most of that gap: a route
+that is one `postgres_query` or `mysql_query` call hands its connection to the next request without a reset, a `sqlite_query`
+route keeps the file open, and memory goes back to the system after large answers. They work with DuckDB's own extensions.
+
+| Data | Commit | Repeats | Run | quackapi faster | FastAPI faster | Too close to call |
+|---|---|---|---|---|---|---|
+| Postgres | `f2c2ae6` | 10 | `2026-12-25-f2c2ae6` | 11 | 1 | 16 |
+| MySQL | `f2c2ae6` | 10 | `2026-12-25-f2c2ae6` | 6 | 3 | 12 |
+| SQLite, both sets | `55c5a14` | 15 | `2026-12-25-sqlite` | 24 | 0 | 4 |
+
+No request failed. With 10 repeats the ranges are wide, so more tests are too close to call than 100 repeats would leave.
+
+Times FastAPI, in the full run and now:
+
+| Test, 32 connections | Postgres | SQLite | MySQL |
+|---|---|---|---|
+| `point lookup` | 0.77, now 1.10 | 0.58, now 1.94 | 0.31, now 0.96 |
+| `response 120 B` | 0.74, now 0.99 | 0.58, now 1.62 | 0.33, now 0.82 |
+| `list 20` | 0.80, now 1.12 | 0.74, now 1.74 | 0.34, now 0.73 |
+| `join 20` | 0.71, now 0.66 | 0.70, now 1.53 | 0.49, now 0.81 |
+| `50 columns` | 0.76, now 1.03 | 0.34, now 1.02 | 0.41, now 0.99 |
+
+- **MySQL compression.** DuckDB's `mysql` extension compresses the connection by default and FastAPI's asyncmy never does. The full
+  run had it on. The rig now attaches with `compress=false`. Next to the same build with compression on, that was 1.04 to 1.23 times as
+  fast on small lookups and 2.1 times on `50 columns`.
+- **Pool size.** Since `f2c2ae6`, quackapi raises its Postgres and MySQL pools to two connections for each handler, so up to 64 here against
+  FastAPI's 32. Two quackapi servers beside FastAPI need `max_connections` above Postgres's default of 100.
+- **A slowdown that this run caught.** Between `89fc3f9` and `f2c2ae6`, the connections that wait for the fast routes could fill the whole pool. A
+  route over an attached Postgres table then fell from about 2,800 to 320 requests a second. `f2c2ae6` has the fix: 2,601 before such a load and 2,549 after it.
+
+<details>
+<summary>All 77 comparisons</summary>
+
+| Data | Test | Connections | Times FastAPI | 95% range | Verdict | p99 latency ratio |
+|---|---|---|---|---|---|---|
+| Postgres | response 1 MB | 32 | 3.91 | 3.43 to 4.33 | faster | 0.31 |
+| Postgres | response 12 MB | 4 | 3.74 | 3.25 to 4.23 | faster | 0.33 |
+| Postgres | list 1000 | 32 | 2.98 | 2.52 to 3.23 | faster | 0.37 |
+| Postgres | response 120 KB | 32 | 2.85 | 2.46 to 3.31 | faster | 0.47 |
+| Postgres | response 12 KB | 32 | 1.60 | 1.48 to 1.73 | faster | 0.79 |
+| Postgres | point lookup 2000/s | 32 | 1.39 | 1.13 to 4.15 | faster | 0.72 |
+| Postgres | list 1000, gzip | 32 | 1.38 | 1.28 to 1.63 | faster | 0.90 |
+| Postgres | json | 1000 | 1.32 | 1.06 to 1.50 | faster | 0.55 |
+| Postgres | json | 1 | 1.31 | 1.21 to 1.41 | faster | 0.82 |
+| Postgres | json | 32 | 1.30 | 1.17 to 1.37 | faster | 0.46 |
+| Postgres | json | 256 | 1.24 | 1.14 to 1.50 | faster | 0.68 |
+| Postgres | every type | 32 | 1.19 | 0.88 to 1.35 | too close to call | 1.13 |
+| Postgres | response 1 KB | 32 | 1.17 | 0.92 to 1.23 | too close to call | 0.97 |
+| Postgres | mixed reads | 32 | 1.14 | 0.97 to 1.23 | too close to call | 0.75 |
+| Postgres | list 20 | 32 | 1.12 | 0.95 to 1.25 | too close to call | 1.00 |
+| Postgres | point lookup | 32 | 1.10 | 0.82 to 1.23 | too close to call | 1.00 |
+| Postgres | every type with NULLs | 32 | 1.09 | 0.94 to 1.26 | too close to call | 1.01 |
+| Postgres | hard text | 32 | 1.09 | 0.96 to 1.25 | too close to call | 1.10 |
+| Postgres | point lookup | 1 | 1.04 | 0.99 to 1.38 | too close to call | 1.00 |
+| Postgres | 50 columns | 32 | 1.03 | 0.90 to 1.13 | too close to call | 1.37 |
+| Postgres | point lookup | 256 | 1.02 | 0.93 to 1.27 | too close to call | 0.51 |
+| Postgres | join 100k | 32 | 1.01 | 0.81 to 1.14 | too close to call | 0.81 |
+| Postgres | aggregate 100k | 32 | 1.00 | 0.84 to 1.09 | too close to call | 0.78 |
+| Postgres | filtered search | 32 | 0.99 | 0.92 to 1.16 | too close to call | 0.95 |
+| Postgres | response 120 B | 32 | 0.99 | 0.67 to 1.12 | too close to call | 1.16 |
+| Postgres | lookup during a report | 32 | 0.94 | 0.87 to 1.35 | too close to call | 1.27 |
+| Postgres | insert | 32 | 0.93 | 0.85 to 1.06 | too close to call | 1.20 |
+| Postgres | join 20 | 32 | 0.66 | 0.50 to 0.79 | slower | 1.80 |
+| SQLite | response 12 MB | 4 | 14.13 | 6.81 to 14.68 | faster | 0.10 |
+| SQLite | response 1 MB | 32 | 4.93 | 4.66 to 5.52 | faster | 0.16 |
+| SQLite | response 120 KB | 32 | 3.46 | 3.24 to 3.76 | faster | 0.22 |
+| SQLite | list 1000 | 32 | 3.33 | 3.22 to 3.71 | faster | 0.21 |
+| SQLite | point lookup | 1 | 3.29 | 3.13 to 3.84 | faster | 0.31 |
+| SQLite | point lookup 2000/s | 32 | 3.10 | 2.79 to 4.32 | faster | 0.32 |
+| SQLite | response 12 KB | 32 | 2.28 | 2.12 to 2.48 | faster | 0.19 |
+| SQLite | point lookup | 256 | 1.98 | 1.88 to 2.15 | faster | 0.30 |
+| SQLite | point lookup | 32 | 1.94 | 1.72 to 2.12 | faster | 0.37 |
+| SQLite | response 1 KB | 32 | 1.75 | 1.67 to 1.88 | faster | 0.48 |
+| SQLite | list 20 | 32 | 1.74 | 1.57 to 1.84 | faster | 0.52 |
+| SQLite | list 1000, gzip | 32 | 1.65 | 1.55 to 1.81 | faster | 0.48 |
+| SQLite | mixed reads | 32 | 1.62 | 1.55 to 1.80 | faster | 0.36 |
+| SQLite | response 120 B | 32 | 1.62 | 1.41 to 1.70 | faster | 0.52 |
+| SQLite | hard text | 32 | 1.57 | 1.49 to 1.76 | faster | 0.54 |
+| SQLite | join 20 | 32 | 1.53 | 1.41 to 1.60 | faster | 0.56 |
+| SQLite | filtered search | 32 | 1.08 | 1.03 to 1.15 | faster | 0.64 |
+| SQLite | lookup during a report | 32 | 1.07 | 0.65 to 1.35 | too close to call | 0.82 |
+| SQLite | aggregate 100k | 32 | 1.05 | 1.03 to 1.15 | faster | 0.61 |
+| SQLite | 50 columns | 32 | 1.02 | 0.98 to 1.11 | too close to call | 0.82 |
+| SQLite | join 100k | 32 | 0.97 | 0.95 to 1.03 | too close to call | 0.87 |
+| SQLite, writable | update 5 hot rows | 32 | 4.35 | 3.83 to 4.78 | faster | 0.08 |
+| SQLite, writable | lookup during 200 writes/s | 32 | 2.01 | 1.90 to 2.20 | faster | 0.34 |
+| SQLite, writable | lookup, nothing writing | 32 | 1.91 | 1.78 to 1.99 | faster | 0.46 |
+| SQLite, writable | update a row | 32 | 1.40 | 1.30 to 1.60 | faster | 0.55 |
+| SQLite, writable | insert a row | 32 | 1.35 | 1.29 to 1.52 | faster | 0.58 |
+| SQLite, writable | insert 1000 rows | 32 | 1.29 | 1.15 to 1.44 | faster | 0.37 |
+| SQLite, writable | delete a row | 32 | 0.99 | 0.79 to 1.07 | too close to call | 0.78 |
+| MySQL | response 12 MB | 4 | 4.56 | 3.73 to 5.46 | faster | 0.25 |
+| MySQL | response 1 MB | 32 | 3.82 | 2.58 to 4.15 | faster | 0.29 |
+| MySQL | response 120 KB | 32 | 2.79 | 2.40 to 3.13 | faster | 0.46 |
+| MySQL | list 1000 | 32 | 2.53 | 1.85 to 4.99 | faster | 0.49 |
+| MySQL | response 12 KB | 32 | 1.38 | 1.29 to 1.47 | faster | 0.72 |
+| MySQL | point lookup | 1 | 1.24 | 0.98 to 1.48 | too close to call | 0.96 |
+| MySQL | list 1000, gzip | 32 | 1.18 | 1.12 to 1.35 | faster | 0.99 |
+| MySQL | point lookup 2000/s | 32 | 1.05 | 0.74 to 2.77 | too close to call | 0.95 |
+| MySQL | join 100k | 32 | 1.03 | 0.86 to 1.22 | too close to call | 0.97 |
+| MySQL | 50 columns | 32 | 0.99 | 0.88 to 1.28 | too close to call | 0.88 |
+| MySQL | filtered search | 32 | 0.99 | 0.96 to 1.24 | too close to call | 0.63 |
+| MySQL | aggregate 100k | 32 | 0.97 | 0.90 to 1.28 | too close to call | 1.04 |
+| MySQL | mixed reads | 32 | 0.96 | 0.69 to 1.06 | too close to call | 1.04 |
+| MySQL | point lookup | 32 | 0.96 | 0.90 to 1.24 | too close to call | 0.74 |
+| MySQL | point lookup | 256 | 0.95 | 0.86 to 1.05 | too close to call | 0.15 |
+| MySQL | hard text | 32 | 0.94 | 0.86 to 1.06 | too close to call | 0.92 |
+| MySQL | lookup during a report | 32 | 0.92 | 0.90 to 1.03 | too close to call | 1.03 |
+| MySQL | response 1 KB | 32 | 0.88 | 0.82 to 0.97 | slower | 0.76 |
+| MySQL | response 120 B | 32 | 0.82 | 0.71 to 0.94 | slower | 0.79 |
+| MySQL | join 20 | 32 | 0.81 | 0.65 to 0.87 | slower | 1.20 |
+| MySQL | list 20 | 32 | 0.73 | 0.71 to 1.05 | too close to call | 1.72 |
+
+</details>
+
+## Why FastAPI led in the full run
 
 The large answers show the other side of each of these: once there is enough JSON to write, quackapi leads on every store.
 
@@ -51,11 +168,11 @@ The large answers show the other side of each of these: once there is enough JSO
   its execute, and `DISCARD ALL`. asyncpg keeps its prepared statement and sends one round trip.
 - **MySQL.** DuckDB's `mysql` extension sends seven statements for each query.
 - **Small SQLite answers.** DuckDB's `sqlite` extension opens and closes the file for each query. Python's `sqlite3` keeps it open.
-- **50 columns on SQLite** (0.34) is far behind the other SQLite lists. Nobody has profiled it yet.
+- **50 columns on SQLite** (0.34). DuckDB planned the route's `COLUMNS('pattern')` list again for every request. `c6bb373` skips that.
 
 ## Memory
 
-The median over all measurements, for all processes of a server.
+The median over all measurements of the full run, for all processes of a server.
 
 | Data | quackapi | FastAPI |
 |---|---|---|
@@ -67,6 +184,9 @@ The median over all measurements, for all processes of a server.
 | SQLite, writable | 87 MB | 233 MB |
 | Postgres | 685 MB | 321 MB |
 | MySQL | 573 MB | 432 MB |
+
+On `f2c2ae6`, which gives memory back after large answers, it is 121 MB against 334 MB on Postgres and 130 MB against 418 MB on MySQL.
+The largest answers still take more while they are sent: up to 569 MB on Postgres.
 
 In an earlier load of two minutes with mixed reads, on PR 101, no request failed. Memory grew by 73 MB for quackapi and 110 MB for
 FastAPI on DuckDB, and by 1 MB or less for both on Postgres. That test ran once.
@@ -242,8 +362,7 @@ both get the same two cores, and FastAPI gets a process for each.
 
 ## Worth doing next
 
-1. Send fewer round trips per query to Postgres and MySQL, and keep the SQLite file open between queries. That is where
-   43 of the 48 tests that FastAPI leads are, and the work is in DuckDB's extensions.
-2. Copy an uploaded file fewer times. A profile of main spends 32% of an upload's CPU time copying it (42% when it is read as text).
-3. Profile `50 columns` on SQLite.
-4. Repeat the full run on main, on a larger machine with the load generator on a second one. Here the generator limits the fastest test.
+1. Run all tests again with 100 repeats on one build of main that has all of this.
+2. Profile `join 20` on Postgres (0.66) and `list 20` on MySQL (0.73), the largest gaps left there.
+3. Copy an uploaded file fewer times. A profile of main spends 32% of an upload's CPU time copying it (42% when it is read as text).
+4. Repeat on a larger machine with the load generator on a second one. Here the generator limits the fastest test.

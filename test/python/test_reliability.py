@@ -751,6 +751,27 @@ CREATE ROUTE job POST '/job' REQUIRE people ASYNC AS INSERT INTO notes VALUES (1
         app.close()
 
 
+def test_dropped_routes(start):
+    """What a server counts for a route goes some time after the route, so that new names don't fill the memory."""
+    app = start("CREATE ROUTE stays GET '/stays' AS SELECT 1 AS n;")
+
+    def counted():
+        rows = app.sql("SELECT route_name, requests_total FROM quackapi_route_stats() ORDER BY route_name;")
+        return {row["route_name"]: row["requests_total"] for row in rows}
+
+    app.request("GET", "/stays")
+    for name in ("one", "two", "again"):
+        app.sql(f"CREATE ROUTE {name} GET '/{name}' AS SELECT 1 AS n;")
+        assert app.request("GET", f"/{name}").status == 200
+        app.sql(f"DROP ROUTE {name};")
+    app.sql("CREATE ROUTE again GET '/again' AS SELECT 2 AS n;")
+    assert counted() == {"stays": 1, "one": 1, "two": 1, "again": 1}, "a monitor could not see their last requests"
+    time.sleep(71)
+    app.sql("CREATE ROUTE other GET '/other' AS SELECT 1 AS n;")
+    assert counted() == {"stays": 1, "again": 1}, counted()
+    app.close()
+
+
 def test_start_and_stop(start):
     """Starting and stopping leaves nothing behind."""
     app = start(

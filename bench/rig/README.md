@@ -249,10 +249,12 @@ It also lists any FastAPI route that has no SQL yet.
 - **Error bodies.** A rejected request lists the same fields on both sides, but the wording differs. For malformed
   JSON, quackapi reports `["body"]` and FastAPI `["body", 1]`, so that one test is always `not valid`.
 - **Postgres client.** quackapi goes through DuckDB's `postgres` extension; FastAPI uses psycopg or asyncpg.
-- **SQLite client.** FastAPI uses Python's own `sqlite3`, with a connection per thread that stays open. DuckDB's `sqlite` extension opens
-  the file again for every query.
-- **MySQL client.** FastAPI uses asyncmy, which sends one message for a query. DuckDB's `mysql` extension sends seven: a ping, `START
-  TRANSACTION`, a prepare, an execute, `COMMIT` and two to reset the connection.
+- **SQLite client.** FastAPI uses Python's own `sqlite3`, with a connection per thread that stays open. quackapi goes through DuckDB's `sqlite`
+  extension, and keeps the file open between requests of a `sqlite_query` route.
+- **MySQL client.** FastAPI uses asyncmy, which sends one message for a query. quackapi goes through DuckDB's `mysql` extension, which
+  sends several, a transaction among them. Neither compresses the connection: the rig attaches with `compress=false`.
+- **Pool size.** quackapi may open two Postgres or MySQL connections for each handler, 64 here, and FastAPI opens 32. To run two quackapi
+  servers beside FastAPI, raise Postgres's `max_connections` above its default of 100.
 - **Writes** to a DuckDB file: FastAPI has one process there, not two, because several cannot write one file.
 
 Everything runs on one machine over loopback. Treat results from a four-core machine as preliminary.

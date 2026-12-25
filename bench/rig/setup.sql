@@ -55,7 +55,7 @@ SELECT * REPLACE (coalesce(environment, '') AS environment), concat(getenv('RIG_
            CASE WHEN memory IS NULL THEN [] ELSE [concat('-cmd "SET memory_limit = ''', memory, '''"')] END,
            CASE WHEN starts_with(backend, 'sqlite') THEN [concat('-cmd "LOAD ', getenv('LOAD_SQLITE'), '"'), concat('-cmd "ATTACH ''', database, ''' AS bench (TYPE sqlite', CASE backend WHEN 'sqlite' THEN ', READ_ONLY' ELSE '' END, ')"')]
                 -- asyncmy does not encrypt on its own, and the extension does.
-                WHEN backend = 'mysql' THEN [concat('-cmd "LOAD ', getenv('LOAD_MYSQL'), '"'), concat('-cmd "SET mysql_pool_size = ', threads, '"'), '-cmd "ATTACH ''$MYSQL_DSN ssl_mode=disabled'' AS bench (TYPE mysql)"']
+                WHEN backend = 'mysql' THEN [concat('-cmd "LOAD ', getenv('LOAD_MYSQL'), '"'), concat('-cmd "SET mysql_pool_size = ', threads, '"'), '-cmd "ATTACH ''$MYSQL_DSN ssl_mode=disabled compress=false'' AS bench (TYPE mysql)"']
                 WHEN starts_with(backend, 'duckdb') OR backend = 'parquet' THEN [concat('-cmd "ATTACH ''', database, ''' AS bench', CASE backend WHEN 'duckdb writable' THEN '"' ELSE ' (READ_ONLY)"' END)]
                 ELSE [concat('-cmd "LOAD ', getenv('LOAD_POSTGRES'), '"'), concat('-cmd "SET pg_pool_max_connections = ', threads, '"'),
                       '-cmd "SET pg_pool_health_check_query = ''''"', '-cmd "ATTACH ''$PG_DSN'' AS bench (TYPE postgres)"'] END,

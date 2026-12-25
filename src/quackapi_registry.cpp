@@ -123,41 +123,64 @@ void QuackapiState::AddRoute(const QuackapiRoute &route, bool or_replace) {
 }
 
 void QuackapiState::AddRoutes(const vector<QuackapiRoute> &new_routes, bool or_replace) {
-	std::lock_guard<std::mutex> lock(routes_mutex);
-	AddRoutesInternal(routes, new_routes, or_replace);
+	{
+		std::lock_guard<std::mutex> lock(routes_mutex);
+		AddRoutesInternal(routes, new_routes, or_replace);
+	}
+	TellServers({}, new_routes);
+}
+
+void QuackapiState::TellServers(const vector<string> &dropped, const vector<QuackapiRoute> &added) {
+	ForEachServer([&](QuackapiHttpServer &server) { server.Live().RoutesChanged(dropped, added); });
 }
 
 static bool IsTableApiRoute(const QuackapiRoute &route, const string &table) {
 	return route.table_api && StringUtil::CIEquals(route.table_api->table, table);
 }
 
-void QuackapiState::AddTableApi(const string &table, const vector<QuackapiRoute> &new_routes, bool or_replace) {
-	std::lock_guard<std::mutex> lock(routes_mutex);
-	auto proposed = routes;
-	auto existing = std::find_if(routes.begin(), routes.end(),
-	                             [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); });
-	if (!or_replace && existing != routes.end()) {
-		throw InvalidInputException(
-		    "Table \"%s\" already has an API, with %s %s, and can have only one. CREATE OR REPLACE API FOR TABLE takes "
-		    "its place. For a second one next to it, make a view of the table or write the routes yourself",
-		    table, existing->method, existing->pattern);
+//! Returns the names of the routes that it takes out.
+static vector<string> EraseTableApi(vector<QuackapiRoute> &routes, const string &table) {
+	vector<string> names;
+	for (auto &route : routes) {
+		if (IsTableApiRoute(route, table)) {
+			names.push_back(route.name);
+		}
 	}
-	if (or_replace) {
-		proposed.erase(std::remove_if(proposed.begin(), proposed.end(),
-		                              [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); }),
-		               proposed.end());
-	}
-	AddRoutesInternal(std::move(proposed), new_routes, or_replace);
-}
-
-idx_t QuackapiState::DropTableApi(const string &table) {
-	std::lock_guard<std::mutex> lock(routes_mutex);
-	const auto before = routes.size();
 	routes.erase(std::remove_if(routes.begin(), routes.end(),
 	                            [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); }),
 	             routes.end());
-	PublishRoutes();
-	return before - routes.size();
+	return names;
+}
+
+void QuackapiState::AddTableApi(const string &table, const vector<QuackapiRoute> &new_routes, bool or_replace) {
+	vector<string> dropped;
+	{
+		std::lock_guard<std::mutex> lock(routes_mutex);
+		auto proposed = routes;
+		auto existing = std::find_if(routes.begin(), routes.end(),
+		                             [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); });
+		if (or_replace) {
+			dropped = EraseTableApi(proposed, table);
+		} else if (existing != routes.end()) {
+			throw InvalidInputException(
+			    "Table \"%s\" already has an API, with %s %s, and can have only one. CREATE OR REPLACE API FOR TABLE "
+			    "takes its place. For a second one next to it, make a view of the table or write the routes yourself",
+			    table, existing->method, existing->pattern);
+		}
+		AddRoutesInternal(std::move(proposed), new_routes, or_replace);
+	}
+	TellServers(dropped, new_routes);
+}
+
+idx_t QuackapiState::DropTableApi(const string &table) {
+	vector<string> dropped;
+	{
+		std::lock_guard<std::mutex> lock(routes_mutex);
+		dropped = EraseTableApi(routes, table);
+		PublishRoutes();
+	}
+	TellServers(dropped, {});
+	return dropped.size();
 }
 
 //! Without a credential there is nothing that could have a scope.
@@ -228,13 +251,16 @@ void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vect
 }
 
 bool QuackapiState::DropRoute(const string &name) {
-	std::lock_guard<std::mutex> lock(routes_mutex);
-	if (!DropNamed(routes, name)) {
-		return false;
+	{
+		std::lock_guard<std::mutex> lock(routes_mutex);
+		if (!DropNamed(routes, name)) {
+			return false;
+		}
+		PublishRoutes();
+		ClearRouteRateLimit(name);
+		response_cache.Clear(name);
 	}
-	PublishRoutes();
-	ClearRouteRateLimit(name);
-	response_cache.Clear(name);
+	TellServers({name}, {});
 	return true;
 }
 

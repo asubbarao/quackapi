@@ -2,6 +2,7 @@
 
 #include "duckdb/common/helper.hpp"
 #include "quackapi_limits.hpp"
+#include "quackapi_state.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -144,6 +145,27 @@ double QuackapiLive::BucketMillis(idx_t bucket) {
 int64_t QuackapiLive::SliceNow() const {
 	return std::chrono::duration_cast<std::chrono::seconds>(LiveClock::now() - created).count() /
 	       static_cast<int64_t>(SLICE_SEC);
+}
+
+void QuackapiLive::RoutesChanged(const vector<string> &dropped, const vector<QuackapiRoute> &added) {
+	const auto index = SliceNow();
+	std::lock_guard<std::mutex> guard(routes_mutex);
+	auto mark = [&](const string &name, int64_t when) {
+		auto found = routes.find(name);
+		if (found != routes.end()) {
+			found->second->dropped = when;
+		}
+	};
+	for (auto &name : dropped) {
+		mark(name, index);
+	}
+	for (auto &route : added) {
+		mark(route.name, -1);
+	}
+	for (auto it = routes.begin(); it != routes.end();) {
+		const bool gone = it->second->dropped >= 0 && index - it->second->dropped >= static_cast<int64_t>(SLICES);
+		it = gone ? routes.erase(it) : std::next(it);
+	}
 }
 
 void QuackapiLive::CountRequest(const string &route_name, const string &route_path, int status, double duration_ms,
