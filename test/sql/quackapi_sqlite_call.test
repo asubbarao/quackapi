@@ -106,6 +106,62 @@ SELECT status, decode(body) LIKE '%Could not convert string ''one'' to INT64%' F
 endloop
 
 # ---------------------------------------------------------------------------
+# COLUMNS('pattern') in the select list, cast or not, names the same columns in the same order either way.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE qc_columns GET '/qc/columns/:id' AS SELECT COLUMNS('^id$')::BIGINT, COLUMNS('^n'), COLUMNS('ric')::DOUBLE FROM sqlite_query('qc_lite', 'SELECT price, name, id FROM items WHERE id = ?1', params := row($id::BIGINT));
+
+statement ok
+CREATE ROUTE qc_columns_planned GET '/qc/columns-planned/:id' AS SELECT COLUMNS('^id$')::BIGINT, COLUMNS('^n'), COLUMNS('ric')::DOUBLE FROM sqlite_query('qc_lite', 'SELECT price, name, id FROM items WHERE id = ?1', params := row($id::BIGINT)) WHERE true;
+
+# One pattern takes several columns, in the order the statement returns them.
+statement ok
+CREATE ROUTE qc_columns_all GET '/qc/columns-all/:id' AS SELECT COLUMNS('i|a') FROM sqlite_query('qc_lite', 'SELECT price, name, id FROM items WHERE id = ?1', params := row($id::BIGINT));
+
+statement ok
+CREATE ROUTE qc_columns_all_planned GET '/qc/columns-all-planned/:id' AS SELECT COLUMNS('i|a') FROM sqlite_query('qc_lite', 'SELECT price, name, id FROM items WHERE id = ?1', params := row($id::BIGINT)) WHERE true;
+
+# A pattern that names no column is the planner's error to report.
+statement ok
+CREATE ROUTE qc_columns_none GET '/qc/columns-none/:id' AS SELECT COLUMNS('^id$')::BIGINT, COLUMNS('^zz') FROM sqlite_query('qc_lite', 'SELECT price, name, id FROM items WHERE id = ?1', params := row($id::BIGINT));
+
+statement ok
+CREATE ROUTE qc_columns_none_planned GET '/qc/columns-none-planned/:id' AS SELECT COLUMNS('^id$')::BIGINT, COLUMNS('^zz') FROM sqlite_query('qc_lite', 'SELECT price, name, id FROM items WHERE id = ?1', params := row($id::BIGINT)) WHERE true;
+
+loop i 0 3
+
+foreach route columns columns-all columns-none
+
+foreach id 1 2 3 4
+
+query I
+SELECT count(DISTINCT (status, body, headers['Content-Type'])) FROM (
+  SELECT * FROM quackapi_request('GET', '/qc/{route}/{id}') UNION ALL SELECT * FROM quackapi_request('GET', '/qc/{route}-planned/{id}'));
+----
+1
+
+endloop
+
+endloop
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/columns/1');
+----
+200	[{"id":1,"name":"one","price":1.5}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/qc/columns-all/3');
+----
+200	[{"price":"2.25","name":"42","id":"3"}]
+
+query I
+SELECT status >= 400 FROM quackapi_request('GET', '/qc/columns-none/1');
+----
+true
+
+endloop
+
+# ---------------------------------------------------------------------------
 # A write is in the file before the response, and runs once.
 # ---------------------------------------------------------------------------
 statement ok

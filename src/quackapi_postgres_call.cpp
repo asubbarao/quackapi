@@ -1,4 +1,5 @@
 #include "quackapi_postgres_call.hpp"
+#include "quackapi_state.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
@@ -6,6 +7,7 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/function_binder.hpp"
@@ -31,6 +33,7 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "quackapi_validation.hpp"
+#include "re2/re2.h"
 
 namespace duckdb {
 
@@ -93,8 +96,9 @@ static bool ReadColumn(const ParsedExpression &expression, QuackapiPostgresCall:
 	reference<const ParsedExpression> inner(expression);
 	if (expression.GetExpressionClass() == ExpressionClass::CAST) {
 		auto &cast = expression.Cast<CastExpression>();
-		// Without a name of its own, DuckDB names the column after the whole cast.
-		if (cast.IsTryCast() || !expression.HasAlias()) {
+		// Without a name of its own, DuckDB names the column after the whole cast, unless the cast is of COLUMNS(...).
+		if (cast.IsTryCast() ||
+		    (!expression.HasAlias() && cast.Child().GetExpressionClass() != ExpressionClass::STAR)) {
 			return false;
 		}
 		result.cast_type = UnboundType::TryDefaultBind(cast.TargetType());
@@ -102,6 +106,23 @@ static bool ReadColumn(const ParsedExpression &expression, QuackapiPostgresCall:
 			return false;
 		}
 		inner = cast.Child();
+	}
+	if (inner.get().GetExpressionClass() == ExpressionClass::STAR) {
+		// COLUMNS('pattern'), which keeps the columns' names. An alias can rewrite them, so that is the planner's.
+		auto &star = inner.get().Cast<StarExpression>();
+		Value pattern;
+		if (!star.IsColumns() || expression.HasAlias() || inner.get().HasAlias() || !star.RelationName().empty() ||
+		    !star.ExcludeList().empty() || !star.ReplaceList().empty() || !star.RenameList().empty() ||
+		    !star.Expression() || !ReadConstant(*star.Expression(), pattern) || pattern.IsNull() ||
+		    pattern.type().id() != LogicalTypeId::VARCHAR) {
+			return false;
+		}
+		auto compiled = make_shared_ptr<duckdb_re2::RE2>(StringValue::Get(pattern));
+		if (!compiled->ok()) {
+			return false;
+		}
+		result.pattern = std::move(compiled);
+		return true;
 	}
 	if (inner.get().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
 		return false;
@@ -132,10 +153,11 @@ static optional_ptr<const FunctionExpression> OnlyTableFunction(const SQLStateme
 	    node.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
 		return nullptr;
 	}
-	if (node.select_list.size() == 1 && node.select_list[0]->GetExpressionClass() == ExpressionClass::STAR) {
+	if (node.select_list.size() == 1 && node.select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
+	    !node.select_list[0]->Cast<StarExpression>().IsColumns()) {
 		auto &star = node.select_list[0]->Cast<StarExpression>();
 		if (!star.RelationName().empty() || !star.ExcludeList().empty() || !star.ReplaceList().empty() ||
-		    !star.RenameList().empty() || star.Expression() || star.IsColumns()) {
+		    !star.RenameList().empty() || star.Expression()) {
 			return nullptr;
 		}
 	} else {
@@ -157,6 +179,113 @@ static optional_ptr<const FunctionExpression> OnlyTableFunction(const SQLStateme
 		return nullptr;
 	}
 	return &table.function->Cast<FunctionExpression>();
+}
+
+//! What may stand before a parenthesis in a statement that leaves its session alone: keywords, types, and functions
+//! of Postgres and MySQL that only compute. A function that is not here may be one that somebody wrote, and may
+//! change the session, for example to say which user the statements that follow are for.
+static bool IsHarmlessBeforeParenthesis(const string &word) {
+	static const unordered_set<string> WORDS {
+	    // Keywords
+	    "", "all", "and", "any", "array", "as", "between", "by", "case", "conflict", "distinct", "else", "except",
+	    "exists", "filter", "from", "having", "in", "intersect", "interval", "is", "join", "key", "lateral", "like",
+	    "limit", "materialized", "not", "offset", "on", "or", "over", "returning", "row", "select", "sets", "some",
+	    "then", "union", "using", "values", "when", "where", "within", "group",
+	    // Types
+	    "bit", "char", "character", "decimal", "numeric", "time", "timestamp", "timestamptz", "varchar", "varying",
+	    // Aggregates and window functions
+	    "array_agg", "avg", "bool_and", "bool_or", "count", "cume_dist", "dense_rank", "every", "first_value",
+	    "group_concat", "grouping", "json_agg", "json_arrayagg", "json_object_agg", "json_objectagg", "jsonb_agg",
+	    "jsonb_object_agg", "lag", "last_value", "lead", "max", "min", "mode", "nth_value", "ntile", "percent_rank",
+	    "percentile_cont", "percentile_disc", "rank", "row_number", "stddev", "stddev_pop", "stddev_samp", "string_agg",
+	    "sum", "var_pop", "var_samp", "variance",
+	    // Conditions, casts and numbers
+	    "abs", "cast", "ceil", "ceiling", "coalesce", "convert", "exp", "floor", "greatest", "if", "ifnull", "isnull",
+	    "least", "ln", "log", "mod", "nullif", "pow", "power", "random", "round", "sign", "sqrt", "trunc", "truncate",
+	    // Text
+	    "ascii", "btrim", "char_length", "character_length", "chr", "concat", "concat_ws", "format", "hex", "initcap",
+	    "instr", "left", "length", "locate", "lower", "lpad", "ltrim", "md5", "octet_length", "overlay", "position",
+	    "regexp_like", "regexp_match", "regexp_replace", "repeat", "replace", "reverse", "right", "rpad", "rtrim",
+	    "split_part", "starts_with", "strpos", "substr", "substring", "substring_index", "to_char", "to_number",
+	    "translate", "trim", "unhex", "upper",
+	    // Dates and times
+	    "age", "curdate", "current_date", "current_time", "current_timestamp", "date", "date_add", "date_bin",
+	    "date_format", "date_part", "date_sub", "date_trunc", "datediff", "day", "dayofmonth", "dayofweek", "extract",
+	    "from_unixtime", "hour", "last_day", "make_date", "make_interval", "make_timestamp", "minute", "month", "now",
+	    "quarter", "second", "str_to_date", "timestampdiff", "to_date", "to_timestamp", "unix_timestamp",
+	    "utc_timestamp", "week", "weekday", "year",
+	    // Arrays, JSON, search and the rest
+	    "array_length", "array_position", "array_to_string", "cardinality", "gen_random_uuid", "generate_series",
+	    "json_array", "json_array_elements", "json_array_elements_text", "json_array_length", "json_build_array",
+	    "json_build_object", "json_contains", "json_each", "json_extract", "json_extract_path_text", "json_length",
+	    "json_object", "json_unquote", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_array_length",
+	    "jsonb_build_array", "jsonb_build_object", "jsonb_each", "jsonb_extract_path_text", "jsonb_set", "match",
+	    "against", "plainto_tsquery", "row_to_json", "string_to_array", "to_json", "to_jsonb", "to_tsquery",
+	    "to_tsvector", "ts_rank", "unnest", "uuid", "websearch_to_tsquery"};
+	return WORDS.count(word) != 0;
+}
+
+//! Whether nothing in `sql` suggests that it leaves something behind in its session. It errs on the side of no:
+//! a statement that is wrongly suspected only gets its connection reset, as every statement did before.
+static bool LeavesSessionAlone(const string &sql) {
+	auto text = StringUtil::Lower(sql);
+	for (auto &c : text) {
+		if (StringUtil::CharacterIsSpace(c)) {
+			c = ' ';
+		}
+	}
+	for (auto suspect : {"set_config",
+	                     "advisory",
+	                     "get_lock",
+	                     "@",
+	                     "temp",
+	                     "prepare",
+	                     "listen",
+	                     "declare",
+	                     "cursor",
+	                     "lock ",
+	                     "set ",
+	                     "search_path",
+	                     "last_insert_id",
+	                     "found_rows",
+	                     "row_count",
+	                     "begin",
+	                     "start transaction",
+	                     "savepoint",
+	                     "use ",
+	                     "load ",
+	                     "discard",
+	                     "reset ",
+	                     "/*",
+	                     "--",
+	                     "#"}) {
+		if (text.find(suspect) != string::npos) {
+			return false;
+		}
+	}
+	auto word_before = [&text](idx_t &end) {
+		while (end > 0 && text[end - 1] == ' ') {
+			end--;
+		}
+		auto begin = end;
+		// A quoted or qualified name is one word, and never on the list.
+		while (begin > 0 && (StringUtil::CharacterIsAlphaNumeric(text[begin - 1]) ||
+		                     string("_$.\"`").find(text[begin - 1]) != string::npos ||
+		                     static_cast<unsigned char>(text[begin - 1]) >= 0x80)) {
+			begin--;
+		}
+		auto word = text.substr(begin, end - begin);
+		end = begin;
+		return word;
+	};
+	for (idx_t at = text.find('('); at != string::npos; at = text.find('(', at + 1)) {
+		auto end = at;
+		if (!IsHarmlessBeforeParenthesis(word_before(end)) && word_before(end) != "into") {
+			// Not the column list of INSERT INTO table (...) either.
+			return false;
+		}
+	}
+	return true;
 }
 
 shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connection &con, const SQLStatement &statement) {
@@ -207,6 +336,7 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 	}
 	call->database = std::move(positional[0]);
 	call->sql = std::move(positional[1]);
+	call->leaves_session_alone = LeavesSessionAlone(call->sql);
 	if (call->extension == "sqlite") {
 		return std::move(call);
 	}
@@ -221,6 +351,12 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 	}
 	auto usable = pool->Fetch()->GetValue(0, 0);
 	if (usable.IsNull() || !BooleanValue::Get(usable)) {
+		// Connections that earlier requests left waiting would count against the limit this pool now has.
+		auto &context = *con.context;
+		auto &kept = QuackapiState::Get(*context.db).KeptConnections();
+		if (kept.Any()) {
+			context.RunFunctionInTransaction([&]() { kept.CloseAll(context); });
+		}
 		return nullptr;
 	}
 	return std::move(call);
@@ -273,6 +409,23 @@ public:
 	//! Has Scan() return `columns` of the function's result. False when one of them names no column, or several.
 	bool Select(const vector<QuackapiPostgresCall::Column> &columns) {
 		for (auto &column : columns) {
+			if (column.pattern) {
+				// As DuckDB expands it: in the result's order, and an error when nothing matches.
+				const auto before = sources.size();
+				for (idx_t i = 0; i < names.size(); i++) {
+					if (!duckdb_re2::RE2::PartialMatch(names[i].GetIdentifierName(), *column.pattern)) {
+						continue;
+					}
+					sources.push_back(i);
+					selected_types.push_back(column.cast_type.id() == LogicalTypeId::INVALID ? types[i]
+					                                                                         : column.cast_type);
+					selected_names.push_back(names[i]);
+				}
+				if (sources.size() == before) {
+					return false;
+				}
+				continue;
+			}
 			optional_idx source;
 			for (idx_t i = 0; i < names.size(); i++) {
 				if (names[i] == column.source) {
@@ -349,19 +502,58 @@ private:
 	unique_ptr<LocalTableFunctionState> local_state;
 };
 
-//! A connection borrowed from the attached database's pool. Giving it back rolls back an open transaction and runs
-//! DISCARD ALL, or closes the connection when that fails.
+Value CallScalar(ClientContext &context, const string &function, vector<Value> values) {
+	vector<unique_ptr<Expression>> children;
+	for (auto &value : values) {
+		children.push_back(make_uniq<BoundConstantExpression>(std::move(value)));
+	}
+	FunctionBinder binder(context);
+	auto bound = binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier(function), std::move(children));
+	return ExpressionExecutor::EvaluateScalar(context, *bound, true);
+}
+
+//! Gives a connection back to its extension's pool, which rolls back an open transaction and resets the session,
+//! or closes the connection when that fails. One of a database that was detached since is gone with its pool.
+void BackToPool(ClientContext &context, const QuackapiKeptConnections::Kept &kept) {
+	try {
+		auto attached = DatabaseManager::Get(context).GetDatabase(context, Identifier(kept.database));
+		if (attached && attached->GetCatalog().GetCatalogType() == kept.extension &&
+		    attached->GetCatalog().GetOid() == kept.catalog) {
+			CallScalar(context, kept.extension + "_close_pinned_connection",
+			           {Value(kept.database), Value::UBIGINT(kept.id)});
+		}
+	} catch (...) { // NOLINT: only fails when the database is gone, and its connections with it
+	}
+}
+
+//! A connection borrowed from the attached database's pool, or one that an earlier request left in `kept`.
+//! Unless Keep() says the request went well, it goes back to the pool.
 class BorrowedConnection {
 public:
-	BorrowedConnection(ClientContext &context, const string &extension, const string &database)
-	    : context(context), extension(extension), database(database),
-	      id(UBigIntValue::Get(Call(extension + "_pin_connection", {Value(database)}))) {
+	BorrowedConnection(ClientContext &context, const string &extension, const string &database, idx_t catalog,
+	                   QuackapiKeptConnections *kept)
+	    : context(context), kept(kept) {
+		vector<QuackapiKeptConnections::Kept> expired;
+		const bool taken = kept && kept->Take(extension, database, catalog, mine, expired);
+		for (auto &old : expired) {
+			BackToPool(context, old);
+		}
+		if (!taken) {
+			mine.extension = extension;
+			mine.database = database;
+			mine.catalog = catalog;
+			mine.id = UBigIntValue::Get(CallScalar(context, extension + "_pin_connection", {Value(database)}));
+			mine.pinned = QuackapiKeptConnections::Clock::now();
+		}
 	}
 	~BorrowedConnection() {
-		try {
-			Call(extension + "_close_pinned_connection", {Value(database), Value::UBIGINT(id)});
-		} catch (...) { // NOLINT: only fails when the database is gone, and its connections with it
+		if (!keep || !kept->Give(mine)) {
+			BackToPool(context, mine);
 		}
+	}
+	//! The request is over and left nothing open, so the next one may have the connection as it is.
+	void Keep() {
+		keep = kept != nullptr;
 	}
 	BorrowedConnection(const BorrowedConnection &) = delete;
 	BorrowedConnection &operator=(const BorrowedConnection &) = delete;
@@ -369,29 +561,19 @@ public:
 	void Execute(const shared_ptr<const TableFunction> &postgres_execute, const string &sql) {
 		named_argument_map_t named;
 		named["prepare"] = Value::BOOLEAN(false);
-		named["connection"] = Value::UBIGINT(id);
-		PostgresFunctionCall(context, postgres_execute, database, sql, std::move(named)).Start();
+		named["connection"] = Value::UBIGINT(mine.id);
+		PostgresFunctionCall(context, postgres_execute, mine.database, sql, std::move(named)).Start();
 	}
 
 	Value Id() const {
-		return Value::UBIGINT(id);
+		return Value::UBIGINT(mine.id);
 	}
 
 private:
-	Value Call(const string &function, vector<Value> values) {
-		vector<unique_ptr<Expression>> children;
-		for (auto &value : values) {
-			children.push_back(make_uniq<BoundConstantExpression>(std::move(value)));
-		}
-		FunctionBinder binder(context);
-		auto bound = binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier(function), std::move(children));
-		return ExpressionExecutor::EvaluateScalar(context, *bound, true);
-	}
-
 	ClientContext &context;
-	const string &extension;
-	const string &database;
-	uint64_t id;
+	QuackapiKeptConnections *kept;
+	QuackapiKeptConnections::Kept mine;
+	bool keep = false;
 };
 
 //! The statement DuckDB's Postgres extension opens a transaction with, for the options `database` was attached with.
@@ -419,12 +601,74 @@ bool OnlyKeepsConnections(ClientContext &context, const string &extension) {
 
 } // namespace
 
+constexpr std::chrono::seconds QuackapiKeptConnections::IDLE;
+constexpr std::chrono::seconds QuackapiKeptConnections::LIFETIME;
+constexpr idx_t QuackapiKeptConnections::MAX_KEPT;
+
+bool QuackapiKeptConnections::Take(const string &extension, const string &database, idx_t catalog, Kept &result,
+                                   vector<Kept> &expired) {
+	const auto now = Clock::now();
+	std::lock_guard<std::mutex> guard(mutex);
+	bool found = false;
+	for (idx_t i = waiting.size(); i-- > 0;) {
+		auto &entry = waiting[i];
+		const bool same = entry.extension == extension && entry.database == database;
+		if (now - entry.given > IDLE || (same && entry.catalog != catalog)) {
+			expired.push_back(std::move(entry));
+			waiting.erase(waiting.begin() + NumericCast<int64_t>(i));
+		} else if (same && !found) {
+			result = std::move(entry);
+			waiting.erase(waiting.begin() + NumericCast<int64_t>(i));
+			found = true;
+		}
+	}
+	return found;
+}
+
+bool QuackapiKeptConnections::Give(Kept kept) {
+	kept.given = Clock::now();
+	if (kept.given - kept.pinned > LIFETIME) {
+		return false;
+	}
+	std::lock_guard<std::mutex> guard(mutex);
+	if (waiting.size() >= MAX_KEPT) {
+		return false;
+	}
+	waiting.push_back(std::move(kept));
+	return true;
+}
+
+bool QuackapiKeptConnections::Any() {
+	std::lock_guard<std::mutex> guard(mutex);
+	return !waiting.empty();
+}
+
+vector<QuackapiKeptConnections::Kept> QuackapiKeptConnections::TakeAll() {
+	std::lock_guard<std::mutex> guard(mutex);
+	return std::move(waiting);
+}
+
+void QuackapiKeptConnections::CloseAll(ClientContext &context) {
+	for (auto &kept : TakeAll()) {
+		BackToPool(context, kept);
+	}
+}
+
 unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
-                                                         const identifier_map_t<BoundParameterData> &values) const {
+                                                         const identifier_map_t<BoundParameterData> &values,
+                                                         QuackapiKeptConnections *kept) const {
 	auto &context = *con.context;
 	auto &logger = Logger::Get(context);
 	// A transaction opened by middleware covers the handler too, and logs should show the handler's SQL.
 	const bool pooled = extension != "sqlite";
+	if (pooled && kept && kept->Any() && !OnlyKeepsConnections(context, extension) && con.IsAutoCommit() &&
+	    !con.HasActiveTransaction()) {
+		// The pool has a hard limit now, and the connections that wait here count against it.
+		try {
+			context.RunFunctionInTransaction([&]() { kept->CloseAll(context); });
+		} catch (std::exception &) { // NOLINT: the planner reports what is wrong with the database
+		}
+	}
 	if (!con.IsAutoCommit() || con.HasActiveTransaction() || (pooled && !OnlyKeepsConnections(context, extension)) ||
 	    logger.ShouldLog(QueryLogType::NAME, QueryLogType::LEVEL) ||
 	    logger.ShouldLog(MetricsLogType::NAME, MetricsLogType::LEVEL)) {
@@ -469,7 +713,13 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 
 			unique_ptr<BorrowedConnection> connection;
 			if (pooled) {
-				connection = make_uniq<BorrowedConnection>(context, extension, database);
+				Value keep_sessions;
+				const bool may_keep =
+				    leaves_session_alone &&
+				    (!context.TryGetCurrentSetting("quackapi_keep_database_sessions", keep_sessions) ||
+				     keep_sessions.IsNull() || BooleanValue::Get(keep_sessions));
+				connection = make_uniq<BorrowedConnection>(context, extension, database,
+				                                           attached->GetCatalog().GetOid(), may_keep ? kept : nullptr);
 				named["connection"] = connection->Id();
 			}
 			if (use_transaction) {
@@ -493,6 +743,9 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			}
 			if (use_transaction) {
 				connection->Execute(postgres_execute, "COMMIT");
+			}
+			if (connection) {
+				connection->Keep();
 			}
 			result = make_uniq<QueryResult>(StatementType::SELECT_STATEMENT, StatementProperties(), std::move(names),
 			                                std::move(rows), context.GetClientProperties());

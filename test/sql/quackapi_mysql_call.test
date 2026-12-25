@@ -147,6 +147,81 @@ SELECT total_connections <= max_connections FROM mysql_configure_pool() WHERE ca
 ----
 true
 
+# ---------------------------------------------------------------------------
+# The connection of one request is the next request's, as it is: giving it back to the pool in between costs three
+# round trips. The session's count of statements goes on where the last request left it.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE qc_count GET '/qc/count' AS SELECT n::BIGINT AS n FROM mysql_query('qc_my', 'SELECT VARIABLE_VALUE AS n FROM performance_schema.session_status WHERE VARIABLE_NAME = ''Questions''');
+
+statement ok
+SELECT * FROM quackapi_request('GET', '/qc/count');
+
+statement ok
+CREATE TEMP TABLE qc_counts AS SELECT regexp_extract(decode(body), '[0-9]+')::BIGINT AS n FROM quackapi_request('GET', '/qc/count');
+
+query I
+SELECT regexp_extract(decode(body), '[0-9]+')::BIGINT > (SELECT n FROM qc_counts) FROM quackapi_request('GET', '/qc/count');
+----
+true
+
+# With the setting off every request gets a connection that was reset, so the count starts again.
+statement ok
+SET GLOBAL quackapi_keep_database_sessions = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE qc_counts AS SELECT regexp_extract(decode(body), '[0-9]+')::BIGINT AS n FROM quackapi_request('GET', '/qc/count');
+
+query I
+SELECT regexp_extract(decode(body), '[0-9]+')::BIGINT = (SELECT n FROM qc_counts) FROM quackapi_request('GET', '/qc/count');
+----
+true
+
+statement ok
+RESET GLOBAL quackapi_keep_database_sessions;
+
+# A statement that may leave something behind in its session has the connection reset after it, whatever the setting.
+statement ok
+CREATE ROUTE qc_mark GET '/qc/mark/:value' AS SELECT * FROM mysql_query('qc_my', 'SELECT @qc_mark := ? AS mark', params := row($value::VARCHAR));
+
+statement ok
+CREATE ROUTE qc_marked GET '/qc/marked' AS SELECT * FROM mysql_query('qc_my', 'SELECT coalesce(@qc_mark, ''none'') AS mark');
+
+loop i 0 3
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/mark/mine');
+----
+[{"mark":"mine"}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/marked');
+----
+[{"mark":"none"}]
+
+endloop
+
+# A failed request does not leave its connection for the next one.
+statement ok
+CREATE ROUTE qc_twice POST '/qc/twice/:id' AS SELECT * FROM mysql_query('qc_my', 'INSERT INTO qc_items (id, name) VALUES (?, ''twice'')', params := row($id::INTEGER));
+
+statement ok
+SELECT * FROM quackapi_request('POST', '/qc/twice/900');
+
+loop i 0 3
+
+query I
+SELECT status >= 400 FROM quackapi_request('POST', '/qc/twice/900');
+----
+true
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/item/900');
+----
+200
+
+endloop
+
 statement ok
 CALL mysql_execute('qc_my', 'DROP TABLE qc_items');
 

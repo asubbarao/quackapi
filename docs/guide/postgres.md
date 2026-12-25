@@ -26,9 +26,36 @@ CREATE ROUTE order_fast GET '/orders-fast/:id' AS
                                params := row($id::BIGINT));
 ```
 
+The select list may also name, cast and rename the statement's columns, as in
+`SELECT id::BIGINT AS id, name`, or take them by pattern, as in
+`SELECT COLUMNS('^n')::BIGINT, COLUMNS('^t')`. Anything more, such as a `WHERE`
+or an expression, sends the handler through DuckDB's planner on every request.
+
 It runs inside `BEGIN … COMMIT` like any other handler. Add
 `use_transaction := false` to let the one statement be its own transaction, which
-saves two round trips. Each request still starts with a clean Postgres session.
+saves two round trips.
+
+Such a route hands its Postgres connection to the next request as it is, which
+saves the round trip of a reset (`DISCARD ALL`) after every request. The
+connection is still reset first when:
+
+- the statement calls a function that is not a common built-in one, such as a
+  function of your own, which might set the current user for later statements;
+- the statement's text suggests that it changes the session (`set_config`,
+  `SET`, a temporary table, an advisory lock and the like), which includes every
+  `UPDATE`;
+- the request failed, or the connection waited more than five seconds.
+
+A trigger or a view can also call a function that changes the session, and the
+statement does not show it. If yours do, and other routes read that setting,
+turn this off:
+
+```sql
+SET GLOBAL quackapi_keep_database_sessions = false;
+```
+
+Every request then starts with a clean Postgres session, as routes over attached
+tables always do.
 
 `quackapi_serve` keeps one Postgres connection per HTTP worker and turns off the
 pool's `SELECT 1` health check, unless the pool's settings were changed. After

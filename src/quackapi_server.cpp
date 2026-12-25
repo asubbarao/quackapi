@@ -7499,7 +7499,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			}
 			if (signature->postgres_call) {
 				run.execution_path = QuackapiExecutionPath::POSTGRES;
-				result = signature->postgres_call->TryExecute(con, named_values);
+				result = signature->postgres_call->TryExecute(con, named_values, &run.state->KeptConnections());
 				if (!result && (deadline.Expired() || deadline.Disconnected())) {
 					result = make_uniq<QueryResult>(ErrorData(InterruptException()));
 				}

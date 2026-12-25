@@ -514,6 +514,9 @@ public:
 	QuackapiHandlerCache &HandlerCache() {
 		return handler_cache;
 	}
+	QuackapiKeptConnections &KeptConnections() {
+		return kept_connections;
+	}
 	QuackapiResponseCache &ResponseCache() {
 		return response_cache;
 	}
@@ -703,6 +706,7 @@ private:
 	shared_ptr<const vector<QuackapiRoute>> routes_live;
 
 	QuackapiHandlerCache handler_cache;
+	QuackapiKeptConnections kept_connections;
 	QuackapiResponseCache response_cache;
 	QuackapiRecorder recorder;
 

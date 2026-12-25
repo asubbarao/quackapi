@@ -728,6 +728,8 @@ static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	} else {
 		message = StringUtil::Format("No quackapi server on port %d", bind_data.port);
 	}
+	// Connections that wait for a next request go back to their pools. A server that is still running takes new ones.
+	state.KeptConnections().CloseAll(context);
 	// The caller may close the database next, and the stop hooks need it. A request cannot wait for its own server.
 	auto hooks = state.SnapshotHooks();
 	if (!InsideRequest(context) &&
@@ -1207,6 +1209,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_PAYLOAD_MAX_LENGTH));
 	config.AddExtensionOption("quackapi_max_pending_requests", "Maximum open HTTP connections beyond one per worker",
 	                          LogicalType::BIGINT, Value::BIGINT(QUACKAPI_DEFAULT_MAX_PENDING_REQUESTS));
+	config.AddExtensionOption("quackapi_keep_database_sessions",
+	                          "Let a handler that is one postgres_query or mysql_query call use the connection of "
+	                          "an earlier request as it is, without a reset in between",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("quackapi_max_streams", "Maximum open SSE streams, WebSockets and streamed answers",
 	                          LogicalType::BIGINT, Value::BIGINT(1000));
 	config.AddExtensionOption("quackapi_job_workers",

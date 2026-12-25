@@ -877,6 +877,7 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `SET quackapi_max_request_bytes = N` | Server upload ceiling; default `8388608`, maximum `1073741824`; routes without an explicit override still use 8 MiB |
 | `SET quackapi_max_pending_requests = N` | Open connections beyond the workers; default `10000` |
 | `SET quackapi_max_streams = N` | Open event streams, WebSockets and streamed answers; default `1000` |
+| `SET GLOBAL quackapi_keep_database_sessions = false` | Reset the Postgres or MySQL connection after every request of a [single `postgres_query` or `mysql_query` route](../guide/postgres.md#the-fastest-way-to-write-a-route); default `true` hands it to the next request as it is |
 | `SET GLOBAL quackapi_cache_max_bytes = N` | Memory for [cached answers](../guide/cache.md); default `67108864`, `0` keeps none |
 | `SET quackapi_error_format = 'detail' \| 'problem'` | The form of error answers; default `detail` |
 | `SET quackapi_job_workers = N` | Threads of each server that run `ASYNC` handlers; default `2`, at most `64`. `0`: no background work, and no webhooks are sent |

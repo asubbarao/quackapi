@@ -8,6 +8,8 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Added
 
+- A route that is one `postgres_query`, `mysql_query` or `sqlite_query` call skips DuckDB's planner also when its select
+  list takes columns by pattern, as in `SELECT COLUMNS('^n')::BIGINT, COLUMNS('^t') FROM sqlite_query(...)`.
 - [GraphQL](docs/guide/graphql.md) reads related rows, filters, sorts, pages, counts and groups, and writes to tables that
   are `WRITABLE`. Each query is one SQL statement. Row and masking policies apply at every level, and queries are limited
   in depth and rows. GraphiQL and other tools work, because the schema can be asked for.
