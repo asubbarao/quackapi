@@ -255,10 +255,10 @@ static bool LeavesSessionAlone(const string &sql, bool mysql) {
 		return false;
 	}
 	// What a row statement can still do to its session: functions and variables that set something, SELECT ... INTO
-	// TEMP, and whatever a comment hides from this check. In MySQL @ is a variable and # a comment; in Postgres both
-	// are operators.
-	vector<string> suspects {"set_config", "advisory",  "get_lock", "search_path", "last_insert_id",
-	                         "found_rows", "row_count", "/*",       "--"};
+	// a temporary table, and whatever a comment hides from this check. In MySQL @ is a variable and # a comment; in
+	// Postgres both are operators.
+	vector<string> suspects {"set_config",     "pg_temp",    "advisory",  "get_lock", "search_path",
+	                         "last_insert_id", "found_rows", "row_count", "/*",       "--"};
 	if (mysql) {
 		suspects.push_back("@");
 		suspects.push_back("#");
@@ -267,6 +267,10 @@ static bool LeavesSessionAlone(const string &sql, bool mysql) {
 		if (text.find(suspect) != string::npos) {
 			return false;
 		}
+	}
+	// Postgres turns an UPDATE of this view into a SET.
+	if (text.find("pg_settings") != string::npos && text.find("update") != string::npos) {
+		return false;
 	}
 	for (idx_t at = text.find("temp"); at != string::npos; at = text.find("temp", at + 1)) {
 		auto is_word_part = [&text](idx_t i) {
