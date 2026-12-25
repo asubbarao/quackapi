@@ -306,3 +306,35 @@ query I
 DROP ROUTE quoted_param;
 ----
 Dropped route quoted_param
+
+# A field that BODY SCHEMA takes from another schema only comes from the checked body as well: not from the query, and
+# not from another spelling, which the schema knows nothing about. A field further down is not one of the body's.
+foreach schema {"allOf":[{"properties":{"age":{"type":"integer","maximum":10}}}]} {"$ref":"#/$defs/p","$defs":{"p":{"properties":{"age":{"type":"integer","maximum":10}}}}} {"anyOf":[{"then":{"properties":{"age":{"type":"integer","maximum":10}}}}]}
+
+statement ok
+CREATE OR REPLACE ROUTE combined_schema POST '/combined-schema' BODY SCHEMA '${schema}' PARAM age INTEGER DEFAULT 0
+  AS SELECT $age AS age;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/combined-schema?age=999', '{}');
+----
+200	[{"age":0}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/combined-schema', '{"age":5,"Age":999}');
+----
+200	[{"age":5}]
+
+endloop
+
+statement ok
+CREATE OR REPLACE ROUTE combined_schema POST '/combined-schema' BODY SCHEMA '{"properties":{"child":{"properties":{"age":{"type":"integer"}}}}}' PARAM age INTEGER DEFAULT 0
+  AS SELECT $age AS age;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/combined-schema?age=40', '{}');
+----
+200	[{"age":40}]
+
+statement ok
+DROP ROUTE combined_schema;

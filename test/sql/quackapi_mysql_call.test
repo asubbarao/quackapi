@@ -222,6 +222,85 @@ SELECT status FROM quackapi_request('GET', '/qc/item/900');
 
 endloop
 
+# MySQL stops the statement when the request's time is up, instead of the worker waiting for its end.
+statement ok
+CREATE ROUTE qc_slow GET '/qc/slow' TIMEOUT '1s' AS SELECT * FROM mysql_query('qc_my', 'SELECT COUNT(*) AS n FROM information_schema.columns a, information_schema.columns b, information_schema.columns c');
+
+statement ok
+SELECT * FROM quackapi_request('GET', '/qc/item/1');
+
+statement ok
+SET VARIABLE qc_started = epoch_ms(now());
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/slow');
+----
+504
+
+query I
+SELECT epoch_ms(now()) - getvariable('qc_started') < 10000;
+----
+true
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/item/1');
+----
+200
+
+# ---------------------------------------------------------------------------
+# A text that ends in an escaped quote stays a text when it is compared with an attached table's column. DuckDB's MySQL
+# extension does not escape the backslash, so for MySQL the text ended there and the rest of it ran as SQL.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE qc_named GET '/qc/named' AS SELECT id FROM qc_my.qc_items WHERE name = $name ORDER BY id;
+
+statement ok
+CREATE ROUTE qc_decoded GET '/qc/decoded' AS SELECT id FROM qc_my.qc_items WHERE name = replace($name, '/', chr(92));
+
+statement ok
+CREATE TABLE qc_names (name VARCHAR);
+
+statement ok
+INSERT INTO qc_names VALUES (chr(92) || ''' OR 1=1-- ');
+
+statement ok
+CREATE ROUTE qc_joined GET '/qc/joined' AS SELECT id FROM qc_my.qc_items JOIN (SELECT name FROM qc_names LIMIT $n::INTEGER) USING (name);
+
+statement ok
+CALL mysql_execute('qc_my', 'INSERT INTO qc_items (id, name) VALUES (901, ''back/slash'')');
+
+statement ok
+CALL mysql_execute('qc_my', 'UPDATE qc_items SET name = REPLACE(name, ''/'', CHAR(92)) WHERE id = 901');
+
+loop i 0 3
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/named?name=one');
+----
+[{"id":1}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/named?name=%5C%27%20OR%201=1--%20');
+----
+[]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/named?name=back%5Cslash');
+----
+[{"id":901}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/decoded?name=/%27%20OR%201=1--%20');
+----
+[]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/joined?n=1');
+----
+[]
+
+endloop
+
 statement ok
 CALL mysql_execute('qc_my', 'DROP TABLE qc_items');
 

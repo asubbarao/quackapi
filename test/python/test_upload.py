@@ -80,7 +80,7 @@ def main():
     if len(sys.argv) != 3:
         raise SystemExit("Usage: test_upload.py DUCKDB_BINARY QUACKAPI_EXTENSION")
     binary, extension = sys.argv[1], Path(sys.argv[2]).resolve()
-    port = 29371
+    port = 29369
     sql = f"""
 LOAD '{extension}';
 CREATE ROUTE upload POST '/upload' STATUS 201 ENVELOPE object AS

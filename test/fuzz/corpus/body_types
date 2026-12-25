@@ -1,0 +1,6 @@
+POST /body/types HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 227
+
+{"iv": "1 day", "h": 123456789012345678901234567890, "ns": "2026-01-02T03:04:05.123456789", "ttz": "03:04:05+02", "t": "03:04:05", "u": "5e8bd1a8-1c1b-4c1b-8c1b-0123456789ab", "m": "happy", "map": {"a": "2026-01-01"}, "f": 1.5}

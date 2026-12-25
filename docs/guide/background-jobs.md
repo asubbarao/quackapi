@@ -90,6 +90,11 @@ Each server has 2 job workers. `quackapi_serve(8000, job_workers := 8)`, or `SET
 that; 64 is the most. With 0 the server accepts jobs and leaves them to others in the same process, and sends no
 [webhooks](webhooks.md).
 
+At most 10,000 jobs wait in a queue. Past that the route answers `503` with `Retry-After` and stores nothing.
+`quackapi_serve(8000, max_queued_jobs := 500)`, or `SET quackapi_max_queued_jobs = 500`, changes it. Finished jobs do
+not count, and stay for as long as `keep` says. A route that anyone can call should have a
+[`RATE LIMIT`](../reference/ddl.md) too, so that one client cannot fill the queue for everyone.
+
 One process at a time can open a database file, so every worker runs in that process, next to the requests. To spread
 work over several machines, use a broker such as Redis or NATS.
 
@@ -103,6 +108,7 @@ and the job runs again, but the exit code says that something went wrong.
 
 - The handler that runs is the route as it is **now**. If you replace the route, waiting jobs run the new SQL. If you
   drop it, they wait until a route with that name exists.
+- A job made before the route got another `REQUIRE` fails instead of running.
 - Row and masking policies are applied when the job runs, with the caller's claims from the request.
 - `quackapi_cancel_request('job_…')` stops a running job for good.
 - `SELECT * FROM quackapi_jobs WHERE status = 'dead'` lists the jobs that failed.

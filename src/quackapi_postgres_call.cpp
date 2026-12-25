@@ -1,4 +1,5 @@
 #include "quackapi_postgres_call.hpp"
+#include "quackapi_limits.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_tenant.hpp"
 
@@ -364,13 +365,17 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 
 	// 'force' treats max_connections as how many connections to keep, so borrowing one directly breaks no promise.
 	// 'wait' and 'try' treat it as a limit, and a pool of size zero keeps nothing to borrow.
-	auto pool = con.Query("SELECT acquire_mode = 'force' AND max_connections > 0 FROM " + call->extension +
-	                          "_configure_pool() WHERE lower(catalog_name) = lower(?)",
+	auto pool = con.Query("SELECT acquire_mode = 'force' AND max_connections > 0, max_connections FROM " +
+	                          call->extension + "_configure_pool() WHERE lower(catalog_name) = lower(?)",
 	                      Value(call->database));
 	if (pool->HasError() || pool->RowCount() != 1) {
 		return nullptr;
 	}
-	auto usable = pool->Fetch()->GetValue(0, 0);
+	auto limits = pool->Fetch();
+	auto usable = limits->GetValue(0, 0);
+	if (!usable.IsNull() && BooleanValue::Get(usable)) {
+		call->kept_limit = NumericCast<idx_t>(limits->GetValue(1, 0).GetValue<int64_t>()) / 2;
+	}
 	if (usable.IsNull() || !BooleanValue::Get(usable)) {
 		// Connections that earlier requests left waiting would count against the limit this pool now has.
 		auto &context = *con.context;
@@ -548,17 +553,46 @@ void BackToPool(ClientContext &context, const QuackapiKeptConnections::Kept &kep
 	}
 }
 
+//! Has the server stop each statement of the session that runs longer than `limit_ms`. A shorter limit that the
+//! session already has, from its server or its user, stays. The pool's reset undoes it.
+string LimitStatement(const string &extension, int64_t limit_ms) {
+	const auto limit = std::to_string(limit_ms);
+	if (extension == "postgres") {
+		return "SELECT set_config('statement_timeout', '" + limit +
+		       "', false) FROM (SELECT extract(epoch FROM current_setting('statement_timeout')::interval) * 1000 AS "
+		       "own) "
+		       "AS session WHERE own = 0 OR own > " +
+		       limit;
+	}
+	// MySQL and MariaDB each read only the comment that is for them.
+	const auto seconds = "(" + limit + " / 1000)";
+	// MySQL calls an IF of the variable, which is unsigned, and a plain number a decimal and refuses that.
+	return "SET SESSION /*!80000 max_execution_time = CAST(IF(@@max_execution_time BETWEEN 1 AND " + limit +
+	       ", @@max_execution_time, " + limit +
+	       ") AS UNSIGNED) *//*M!100101 max_statement_time = IF(@@max_statement_time > 0 AND @@max_statement_time < " +
+	       seconds + ", @@max_statement_time, " + seconds + ") */";
+}
+
 //! A connection borrowed from the attached database's pool, or one that an earlier request left in `kept`.
 //! Unless Keep() says the request went well, it goes back to the pool.
 class BorrowedConnection {
 public:
+	//! `most` is how many connections of this database may wait in `kept`. With 0 this one comes from the pool and
+	//! goes back there.
 	BorrowedConnection(ClientContext &context, const string &extension, const string &database, idx_t catalog,
-	                   QuackapiKeptConnections *kept)
-	    : context(context), kept(kept) {
+	                   int64_t limit_ms, QuackapiKeptConnections *kept, idx_t most)
+	    : context(context), kept(kept), most(most) {
 		vector<QuackapiKeptConnections::Kept> expired;
-		const bool taken = kept && kept->Take(extension, database, catalog, mine, expired);
+		bool taken = kept && kept->Take(extension, database, catalog, limit_ms, mine, expired);
 		for (auto &old : expired) {
 			BackToPool(context, old);
+		}
+		if (taken && most == 0) {
+			// WHY: this request gets a connection that the pool has reset, as it always did. The waiting one goes
+			// back first, so that the pool has one to hand out and does not open a new one for every such request.
+			BackToPool(context, mine);
+			mine = QuackapiKeptConnections::Kept();
+			taken = false;
 		}
 		if (!taken) {
 			mine.extension = extension;
@@ -569,13 +603,24 @@ public:
 		}
 	}
 	~BorrowedConnection() {
-		if (!keep || !kept->Give(mine)) {
+		if (!keep || !kept->Give(mine, most)) {
 			BackToPool(context, mine);
+		}
+	}
+	//! Sends `begin`, if any. A connection that was not used with this limit before is told it in the same round trip.
+	void Begin(const shared_ptr<const TableFunction> &postgres_execute, const string &begin, int64_t limit_ms) {
+		auto sql = begin;
+		if (mine.limit_ms != limit_ms) {
+			sql += (begin.empty() ? "" : "; ") + LimitStatement(mine.extension, limit_ms);
+			mine.limit_ms = limit_ms;
+		}
+		if (!sql.empty()) {
+			Execute(postgres_execute, sql);
 		}
 	}
 	//! The request is over and left nothing open, so the next one may have the connection as it is.
 	void Keep() {
-		keep = kept != nullptr;
+		keep = kept != nullptr && most != 0;
 	}
 	BorrowedConnection(const BorrowedConnection &) = delete;
 	BorrowedConnection &operator=(const BorrowedConnection &) = delete;
@@ -584,7 +629,12 @@ public:
 		named_argument_map_t named;
 		named["prepare"] = Value::BOOLEAN(false);
 		named["connection"] = Value::UBIGINT(mine.id);
-		PostgresFunctionCall(context, postgres_execute, mine.database, sql, std::move(named)).Start();
+		PostgresFunctionCall call(context, postgres_execute, mine.database, sql, std::move(named));
+		call.Start();
+		if (mine.extension == "mysql") {
+			// The MySQL extension sends it when asked for the row count.
+			call.Scan(context);
+		}
 	}
 
 	Value Id() const {
@@ -594,6 +644,7 @@ public:
 private:
 	ClientContext &context;
 	QuackapiKeptConnections *kept;
+	idx_t most;
 	QuackapiKeptConnections::Kept mine;
 	bool keep = false;
 };
@@ -628,11 +679,12 @@ constexpr std::chrono::seconds QuackapiKeptConnections::LIFETIME;
 constexpr idx_t QuackapiKeptConnections::MAX_KEPT;
 constexpr std::chrono::seconds QuackapiKeptConnections::TABLES_LIFETIME;
 
-bool QuackapiKeptConnections::Take(const string &extension, const string &database, idx_t catalog, Kept &result,
-                                   vector<Kept> &expired) {
+bool QuackapiKeptConnections::Take(const string &extension, const string &database, idx_t catalog, int64_t limit_ms,
+                                   Kept &result, vector<Kept> &expired) {
 	const auto now = Clock::now();
 	std::lock_guard<std::mutex> guard(mutex);
 	bool found = false;
+	optional_idx other_limit;
 	for (idx_t i = waiting.size(); i-- > 0;) {
 		auto &entry = waiting[i];
 		const bool same = entry.extension == extension && entry.database == database;
@@ -644,22 +696,38 @@ bool QuackapiKeptConnections::Take(const string &extension, const string &databa
 			}
 			expired.push_back(std::move(entry));
 			waiting.erase(waiting.begin() + NumericCast<int64_t>(i));
+		} else if (same && entry.limit_ms != limit_ms) {
+			other_limit = i;
+			continue;
 		} else if (same && !found) {
 			result = std::move(entry);
 			waiting.erase(waiting.begin() + NumericCast<int64_t>(i));
 			found = true;
+		} else {
+			continue;
 		}
+		if (other_limit.IsValid()) {
+			other_limit = other_limit.GetIndex() - 1;
+		}
+	}
+	if (!found && other_limit.IsValid()) {
+		expired.push_back(std::move(waiting[other_limit.GetIndex()]));
+		waiting.erase(waiting.begin() + NumericCast<int64_t>(other_limit.GetIndex()));
 	}
 	return found;
 }
 
-bool QuackapiKeptConnections::Give(Kept kept) {
+bool QuackapiKeptConnections::Give(Kept kept, idx_t most) {
 	kept.given = Clock::now();
 	if (kept.given - kept.pinned > LIFETIME) {
 		return false;
 	}
 	std::lock_guard<std::mutex> guard(mutex);
-	if (waiting.size() >= MAX_KEPT) {
+	idx_t same = 0;
+	for (auto &entry : waiting) {
+		same += entry.extension == kept.extension && entry.database == kept.database ? 1 : 0;
+	}
+	if (same >= most || waiting.size() >= MAX_KEPT) {
 		return false;
 	}
 	waiting.push_back(std::move(kept));
@@ -925,14 +993,21 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			}
 
 			unique_ptr<BorrowedConnection> connection;
+			// The whole limit and not what is left of it, so that a route's requests all have the same one and the
+			// request's own deadline always comes first.
+			int64_t limit_ms = 0;
+			int64_t max_response_bytes = 0;
+			QuackapiGetServingBudget(request_context, limit_ms, max_response_bytes);
+			limit_ms = MinValue<int64_t>(MaxValue<int64_t>(limit_ms, 0), NumericLimits<int32_t>::Maximum());
 			if (pooled) {
 				const bool may_keep = leaves_session_alone && KeepsSessions(context);
-				connection = make_uniq<BorrowedConnection>(context, extension, database,
-				                                           attached->GetCatalog().GetOid(), may_keep ? kept : nullptr);
+				connection =
+				    make_uniq<BorrowedConnection>(context, extension, database, attached->GetCatalog().GetOid(),
+				                                  limit_ms, kept, may_keep ? kept_limit : 0);
 				named["connection"] = connection->Id();
 			}
-			if (use_transaction) {
-				connection->Execute(postgres_execute, begin);
+			if (connection) {
+				connection->Begin(postgres_execute, use_transaction ? begin : string(), limit_ms);
 			}
 			unique_ptr<ColumnDataCollection> rows;
 			vector<Identifier> names;

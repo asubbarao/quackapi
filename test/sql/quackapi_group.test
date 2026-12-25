@@ -127,3 +127,9 @@ query I
 SELECT status FROM quackapi_request('GET', '/api/v1/admin');
 ----
 401
+
+# An option that did nothing.
+statement error
+CREATE GROUP guarded WITH (prefix = '/guarded', policy = own_rows);
+----
+GROUP has no policy

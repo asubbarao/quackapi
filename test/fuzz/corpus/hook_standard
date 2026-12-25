@@ -1,0 +1,9 @@
+POST /hook/standard HTTP/1.1
+Host: x
+webhook-id: msg_1
+webhook-timestamp: 1767225600
+webhook-signature: v1,MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
+Content-Type: application/json
+Content-Length: 7
+
+{"n":1}

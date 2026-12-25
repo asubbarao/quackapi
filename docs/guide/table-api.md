@@ -127,7 +127,8 @@ curl -X POST localhost:8000/tasks -H 'Content-Type: application/json' -d '{"id":
 - The key cannot be changed. `PUT` and `PATCH` may repeat it in the body if it matches the path.
 - Generated columns cannot be written.
 - Numbers keep every digit, so a `DECIMAL` or `HUGEINT` arrives exactly as sent.
-- What a `GET` answers can be sent back in a `PUT`. The exception is a `UNION` column, written as `{"tag": value}`.
+- What a `GET` answers can be sent back in a `PUT`. The exceptions are a `UNION` column, written as
+  `{"tag": value}`, and a `BIGNUM` inside a list or struct, which DuckDB cannot read from JSON.
 
 | Answer | When |
 |--------|------|

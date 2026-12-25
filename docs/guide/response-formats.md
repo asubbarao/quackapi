@@ -107,10 +107,15 @@ named `body` and an optional `content_type`. DuckDB 2.0's `read_blob` reads a
 file as a `BLOB`, including remote files supported by the active filesystem:
 
 ```sql
-CREATE ROUTE image GET '/image/:id' FORMAT binary AS
+CREATE ROUTE image GET '/image/:id' FORMAT binary
+  PARAM id VARCHAR PATTERN '^[A-Za-z0-9_-]+$' AS
   SELECT content AS body, 'image/png' AS content_type
-  FROM read_blob('/srv/images/' || $id::VARCHAR || '.png');
+  FROM read_blob('/srv/images/' || $id || '.png');
 ```
+
+Keep the `PATTERN` when a request value is part of a file name. Without it, `*` finds files whose name the caller does
+not know, and in a query value or a `{name:path}`, `../` leads out of the folder. [`CREATE STATIC`](static-files.md)
+serves a whole folder and has this check built in.
 
 The response body is the exact BLOB bytes. Omitting `content_type` uses
 `application/octet-stream`; binary responses require exactly one row.

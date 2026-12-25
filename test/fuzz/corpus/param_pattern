@@ -1,0 +1,3 @@
+GET /param/pattern?code=AB-12&n=15&x=0.75 HTTP/1.1
+Host: x
+

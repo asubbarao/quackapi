@@ -69,6 +69,9 @@ struct QuackapiAuthResult {
 	string tenant_database;
 };
 
+//! True when the scheme checks a signature of the request's body.
+bool QuackapiAuthSignsBody(DatabaseInstance &db, const string &require_auth);
+
 //! The first value of a parameter of the request's address, or "".
 using QuackapiQueryLookup = std::function<string(const string &name)>;
 

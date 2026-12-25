@@ -21,6 +21,7 @@
 #include "quackapi_openapi.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_validation.hpp"
 
 #include "httplib.hpp"
 #include "utf8proc_wrapper.hpp"
@@ -432,7 +433,7 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 
 	// Which revision: 2026-07-28 names itself in every request, earlier ones only in a header after initialize.
 	auto params = yyjson_obj_get(root, "params");
-	const auto header_version = req.get_header_value("MCP-Protocol-Version");
+	const auto header_version = QuackapiValidUtf8(req.get_header_value("MCP-Protocol-Version"));
 	const auto body_version = QuackapiJsonString(yyjson_obj_get(yyjson_obj_get(params, "_meta"), MCP_VERSION_KEY));
 	const bool modern = !body_version.empty() || header_version == MCP_VERSION;
 	if (modern && body_version != header_version) {
@@ -466,7 +467,7 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 	string members;
 	try {
 		if (method == "tools/list") {
-			members = ToolsJson(db) + cacheable;
+			members = QuackapiState::Get(db).Documents().Get(db, "tools", [&]() { return ToolsJson(db); }) + cacheable;
 		} else if (method == "tools/call") {
 			const QuackapiRoute *route = nullptr;
 			const auto routes = QuackapiState::Get(db).LiveRoutes();

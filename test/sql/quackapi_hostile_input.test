@@ -147,3 +147,153 @@ FROM quackapi_request('POST', '/hostile/typed-strings',
   '{"name":"a name that does not fit inline","tags":["a tag that does not fit inline"],"value":{"key that does not fit inline":"text that does not fit inline"}}');
 ----
 200	[{"name":"a name that does not fit inline","tags":["a tag that does not fit inline"],"value":{"key that does not fit inline":"text that does not fit inline"}}]
+
+# A JSON body has a limit on nesting, and JSON inside any other text has the same one: turning it into a VARIANT takes
+# stack for each level.
+statement ok
+CREATE ROUTE hostile_json POST '/hostile/json' PARAM v JSON AS SELECT ($v::JSON::VARIANT) IS NULL AS n;
+
+statement ok
+CREATE ROUTE hostile_json_query GET '/hostile/json' PARAM v JSON AS SELECT ($v::JSON::VARIANT) IS NULL AS n;
+
+statement ok
+CREATE ROUTE hostile_json_list GET '/hostile/json-list' PARAM v JSON[] AS SELECT ($v[2]::JSON::VARIANT) IS NULL AS n;
+
+statement ok
+CREATE ROUTE hostile_json_header GET '/hostile/json-header' PARAM v JSON HEADER 'x-v' AS SELECT ($v::JSON::VARIANT) IS NULL AS n;
+
+statement ok
+CREATE ROUTE hostile_text POST '/hostile/text' AS SELECT length($v::VARCHAR) AS n;
+
+statement ok
+SET VARIABLE deep = repeat('[', 40000) || repeat(']', 40000);
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/hostile/json', 'v=' || getvariable('deep'),
+  headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
+----
+422	{"detail":[{"loc":["body","v"],"msg":"JSON is nested more than 256 levels deep","type":"json_invalid"}]}
+
+query I
+SELECT status FROM quackapi_request('POST', '/hostile/json',
+  '--b' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="v"' || repeat(chr(13) || chr(10), 2) || getvariable('deep') || chr(13) || chr(10) || '--b--' || chr(13) || chr(10),
+  headers := MAP {'Content-Type': 'multipart/form-data; boundary=b'});
+----
+422
+
+query I
+SELECT status FROM quackapi_request('POST', '/hostile/json', '{"v":"' || getvariable('deep') || '"}');
+----
+422
+
+foreach path /hostile/json?v= /hostile/json-list?v=1&v=
+
+query I
+SELECT status FROM quackapi_request('GET', '${path}' || getvariable('deep'));
+----
+422
+
+endloop
+
+query I
+SELECT status FROM quackapi_request('GET', '/hostile/json-header', headers := MAP {'x-v': getvariable('deep')});
+----
+422
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/hostile/json', '{"v":"' || repeat('[', 200) || repeat(']', 200) || '"}');
+----
+200	[{"n":false}]
+
+# Text that is not JSON may hold as many brackets as it likes.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/hostile/text', '{"v":"' || repeat('[', 40000) || '"}');
+----
+200	[{"n":40000}]
+
+# ---------------------------------------------------------------------------
+# The strict cast of text to an ARRAY throws on the wrong number of elements, where every other cast only fails: a 500.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE hostile_points (id INTEGER PRIMARY KEY, xy INTEGER[2], doc VARIANT);
+
+statement ok
+CREATE API FOR TABLE hostile_points WRITABLE;
+
+query II
+SELECT status, decode(body)
+FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":"[1, 2, 3]"}', headers := MAP {'Content-Type': 'application/json'});
+----
+422	{"detail":[{"loc":["body","xy"],"msg":"Input should be a valid INTEGER[2]","type":"type_error"}]}
+
+query I
+SELECT status
+FROM quackapi_request('POST', '/hostile_points', '{"id":1,"xy":"[1, 2]"}', headers := MAP {'Content-Type': 'application/json'});
+----
+201
+
+# ---------------------------------------------------------------------------
+# DuckDB does not cast a VARIANT object to text when two of its names differ only in case, so one stored row made
+# every CSV answer with it a 500. That object is JSON in the cell; the other rows stay as they were.
+# ---------------------------------------------------------------------------
+query I
+SELECT status
+FROM quackapi_request('PATCH', '/hostile_points/1', '{"doc":{"a":1,"A":2}}', headers := MAP {'Content-Type': 'application/json'});
+----
+200
+
+statement ok
+INSERT INTO hostile_points VALUES (2, NULL, {'a': 1}::VARIANT), (3, NULL, 'text'::VARIANT), (4, NULL, NULL);
+
+query II
+SELECT status, replace(decode(body), chr(10), ';')
+FROM quackapi_request('GET', '/hostile_points', headers := MAP {'Accept': 'text/csv'});
+----
+200	id,xy,doc;1,"[1,2]","{""A"":2,""a"":1}";2,,{'a': 1};3,,text;4,,;
+
+statement ok
+DROP API FOR TABLE hostile_points;
+
+# Bytes are JSON only once the handler reads them as such. Those that it converts to VARIANT overflowed the stack too.
+statement ok
+CREATE ROUTE hostile_bytes POST '/hostile/bytes' BODY BLOB AS SELECT octet_length($body) AS n;
+
+statement ok
+CREATE ROUTE hostile_bytes_variant POST '/hostile/bytes-variant' BODY BLOB AS SELECT decode($body)::JSON::VARIANT AS v;
+
+statement ok
+CREATE ROUTE hostile_bytes_inside POST '/hostile/bytes-inside' BODY BLOB AS
+SELECT {'list': [decode($body)::JSON]}::VARIANT AS v;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/hostile/bytes', getvariable('deep'), headers := MAP {'Content-Type': 'application/octet-stream'});
+----
+200	[{"n":80000}]
+
+statement ok
+CREATE ROUTE hostile_bytes_contains POST '/hostile/bytes-contains' BODY BLOB AS SELECT json_contains(decode($body), '1') AS found;
+
+foreach path /hostile/bytes-variant /hostile/bytes-inside /hostile/bytes-contains
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '${path}', getvariable('deep'), headers := MAP {'Content-Type': 'application/octet-stream'});
+----
+500	{"detail":"Invalid Input Error: JSON is nested more than 256 levels deep"}
+
+endloop
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/hostile/bytes-inside', '{"a":[1,null]}', headers := MAP {'Content-Type': 'application/octet-stream'});
+----
+[{"v":{"list":[{"a":[1,null]}]}}]
+
+query I
+SELECT [v, NULL]::VARIANT::JSON FROM (VALUES ('{"a":1}'::JSON), (NULL)) t(v);
+----
+[{"a":1},null]
+[null,null]
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/hostile/bytes-contains', '{"a":[1,null]}', headers := MAP {'Content-Type': 'application/octet-stream'});
+----
+[{"found":true}]

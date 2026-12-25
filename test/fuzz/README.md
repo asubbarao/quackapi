@@ -30,7 +30,7 @@ A crash or a sanitizer report fails the run. So do these answers:
 - none within 8 seconds
 - bytes that are not an HTTP response
 - a 500: no handler in `routes.sql` can fail, so a 500 means client input got through as a server error
-- an `application/json` body that is not JSON, or not UTF-8
+- an `application/json` or `application/problem+json` body that is not JSON, or not UTF-8
 - a redirect whose path names another host
 
 ## When it fails
@@ -40,4 +40,15 @@ The input is saved as `build/fuzz/crash-*` (in CI, the `fuzz-failures` artifact)
 without the fix (`quackapi_hostile_input.test` holds the ones so far), and add the input to `corpus/` under a name that
 says what it is.
 
-A new way for request bytes to reach a handler needs a route in `routes.sql` and one plain request in `corpus/`.
+A new way for request bytes to reach a handler needs a route in `routes.sql` and one plain request in `corpus/`. Look at
+the request's status: a seed that is refused before it reaches the feature tests nothing.
+
+Parts of an input that mean something to the fuzzer:
+
+| Text | Meaning |
+|------|---------|
+| `/stream/` | Read the answer until it pauses before saying that there is no more to send. A path that streams needs it |
+| `/state/` | Put the tables of these routes back afterwards, so that the input fails again on its own. A route that writes needs it |
+| `problem` | Send it to a second server with the same routes, `error_format := 'problem'` and `hide_errors := true` |
+
+`BODY SCHEMA` is left out, because it needs a community extension.

@@ -67,8 +67,9 @@ curl -X POST 'http://127.0.0.1:8000/users?name=fromq&age=9' \
 # [{"name":"fromq","age":9}]
 ```
 
-Fields that `BODY TYPE` or the `properties` of `BODY SCHEMA` describe are different: they come from the checked body
+Fields that `BODY TYPE` or the `properties` of `BODY SCHEMA` describe, also inside `allOf` or a `$ref`, are different: they come from the checked body
 alone, under exactly that name, and so does `$body`. The query cannot replace them.
+Behind an [`HMAC` scheme](webhooks.md) every field of the signed body wins over the query.
 
 ### Flexible fields with VARIANT
 

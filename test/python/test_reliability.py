@@ -5,6 +5,7 @@ Usage: python test/python/test_reliability.py DUCKDB_BINARY QUACKAPI_EXTENSION [
 """
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import http.client
@@ -268,6 +269,97 @@ def test_stop_ends_streams(start):
             started = time.monotonic()
             app.close()
             assert time.monotonic() - started < 10, f"{path} held the stop up"
+
+
+def drip(clients, piece=b" ", every=0.5):
+    """Sends a byte on each connection now and then, so that none of them is ever silent. Returns what ends that."""
+    done = threading.Event()
+
+    def send():
+        while not done.wait(every):
+            for client in clients:
+                with contextlib.suppress(OSError):
+                    client.sendall(piece)
+
+    threading.Thread(target=send, daemon=True).start()
+    return done
+
+
+def test_dripping_bodies(start):
+    """Clients that send a body one byte at a time cannot hold every thread for as long as they like."""
+    app = start(
+        "CREATE ROUTE put POST '/put' BODY BLOB AS SELECT octet_length($body) AS n;"
+        "CREATE ROUTE quick GET '/quick' AS SELECT 1 AS n;",
+        ", worker_threads := 2, max_streams := 4, read_timeout_sec := 2",
+    )
+    head = b"POST /put HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\n"
+    sized = [raw(app.port, head + b"Content-Length: 100000\r\n\r\n") for _ in range(6)]
+    # The extension of a chunk's size line is no part of the body, and counts all the same.
+    chunked = [raw(app.port, head + b"Transfer-Encoding: chunked\r\n\r\n1;") for _ in range(6)]
+    done = drip(sized + chunked)
+    with raw(app.port, b"GET /quick HTTP/1.1\r\nHost: x\r\n\r\n") as client:
+        assert b'"n":1' in read_until(client, b"}]", 15)
+    done.set()
+    # Slow, but not that slow: 8 KB in 4 seconds.
+    with raw(app.port, head + b"Content-Length: 8000\r\n\r\n") as client:
+        for _ in range(8):
+            client.sendall(b"x" * 1000)
+            time.sleep(0.5)
+        assert b'"n":8000' in read_until(client, b"}]")
+    app.close()
+
+
+def test_stop_ends_dripping_clients(start):
+    """A client that goes on sending a byte at a time does not hold a stop up."""
+    setup = (
+        "CREATE ROUTE put POST '/put' BODY BLOB AS SELECT octet_length($body) AS n;"
+        f"CREATE ROUTE slow GET '/slow' AS SELECT {SLOW.format(n=20000)} AS n;"
+        "CREATE STREAM echo WS '/echo' AS SELECT $message AS said;"
+    )
+    for options, seconds in ((", drain_timeout_sec := 1", 6), (", read_timeout_sec := 2", 12)):
+        app = start(setup, options)
+        body = raw(
+            app.port,
+            b"POST /put HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000\r\n\r\n",
+        )
+        frame = open_websocket(app.port, "/echo")
+        frame.sendall(b"\x81\xfe\xff\xff\0\0\0\0")
+        done = drip([body, frame], b"x" * 500)
+        # So that the test fails rather than hangs.
+        threading.Timer(30, done.set).start()
+        time.sleep(1)
+        started = time.monotonic()
+        app.close()
+        assert time.monotonic() - started < seconds, f"the stop took {time.monotonic() - started:.1f} s"
+        done.set()
+
+
+def test_secret_changed_while_opening(start):
+    """A stream that is still being opened when its auth scheme changes ends like one that was open."""
+    app = start(
+        f"""
+CREATE AUTH people AS JWT (SECRET 'a-secret-of-at-least-32-random-bytes');
+CREATE STREAM events GET '/events' REQUIRE people WITH (interval='100ms') AS SELECT 1 AS n;
+CREATE STREAM echo WS '/echo' REQUIRE people AS SELECT $message AS said;
+CREATE MIDDLEWARE wait BEFORE AS SELECT {SLOW.format(n=300)} IS NOT NULL AS allow;
+"""
+    )
+    bearer = token({"sub": "ann"}, "a-secret-of-at-least-32-random-bytes")
+    head = f"Host: x\r\nAuthorization: Bearer {bearer}\r\n"
+    upgrade = (
+        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+        f"Sec-WebSocket-Key: {base64.b64encode(b'0' * 16).decode()}\r\n"
+    )
+    events = raw(app.port, f"GET /events HTTP/1.1\r\n{head}\r\n".encode())
+    echo = raw(app.port, f"GET /echo HTTP/1.1\r\n{head}{upgrade}\r\n".encode())
+    time.sleep(0.2)
+    assert app.sql("SELECT count(*) AS n FROM quackapi_active_requests();")[0]["n"] == 2, "opened too soon"
+    app.sql("CREATE OR REPLACE AUTH people AS JWT (SECRET 'another-secret-of-at-least-32-bytes');")
+    assert b" 200 " in read_until(events, b"\r\n\r\n", 60)
+    assert b" 101 " in read_until(echo, b"\r\n\r\n", 60)
+    assert ended(events, 5), "the event stream goes on with the old secret"
+    read_until(echo, b"\x03\xf4", 5)
+    app.close()
 
 
 def test_cancel_stream(start):
@@ -704,6 +796,35 @@ def test_start_and_stop(start):
             before = size()
     after = until(lambda: (now := size()) <= before and now or None, f"{before} grew to {size()}", 10)
     assert after[0] <= before[0] and after[1] <= before[1], (before, after)
+    app.close()
+
+
+def test_descriptions_are_kept(start):
+    """Anyone may ask for the API description, and making it plans every handler: not once for each who asks."""
+    routes = "".join(
+        f"CREATE ROUTE r{i} GET '/r{i}/:id' MCP TOOL 'r{i}' AS SELECT a.id, count(*) AS n FROM t a JOIN t b USING (id) "
+        "WHERE a.id = $id::INTEGER GROUP BY ALL;"
+        for i in range(200)
+    )
+    app = start("CREATE TABLE t (id INTEGER);" + routes)
+    port = free_port()
+    app.serve(port)
+    tools = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+    for method, path, body in (("GET", "/openapi.json", None), ("POST", "/mcp", tools)):
+
+        def ask():
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+            began = time.monotonic()
+            connection.request(method, path, body, {"Content-Type": "application/json"} if body else {})
+            answer = connection.getresponse()
+            text = answer.read()
+            connection.close()
+            assert answer.status == 200 and b"r199" in text, (answer.status, text[:200])
+            return time.monotonic() - began
+
+        first = ask()
+        again = min(ask() for _ in range(5))
+        assert again < first / 4, (path, first, again)
     app.close()
 
 

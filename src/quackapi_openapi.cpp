@@ -142,8 +142,15 @@ string DuckTypeToOas(const LogicalType &type) {
 		}
 		return "{\"type\":\"object\",\"properties\":" + properties + "}}";
 	}
+	case LogicalTypeId::TUPLE: {
+		vector<string> items;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			items.push_back(DuckTypeToOas(child.second));
+		}
+		return "{\"type\":\"array\",\"prefixItems\":[" + StringUtil::Join(items, ",") + "]}";
+	}
 	case LogicalTypeId::MAP:
-		return "{\"type\":\"object\"}";
+		return "{\"type\":\"object\",\"additionalProperties\":" + DuckTypeToOas(MapType::ValueType(type)) + "}";
 	case LogicalTypeId::UNION:
 	case LogicalTypeId::VARIANT:
 		// A UNION is sent as its current member's value. VARIANT accepts any JSON value: object, array, scalar, or
@@ -192,15 +199,6 @@ string TableFieldsToOas(const vector<QuackapiTableField> &fields, bool is_body) 
 	vector<string> properties, required;
 	for (auto &field : fields) {
 		auto schema = DuckTypeToOas(field.type);
-		if (is_body && field.type.IsJSONType()) {
-			schema = "{}";
-		} else if (is_body && field.type.id() == LogicalTypeId::ARRAY) {
-			schema = "{\"type\":\"array\",\"items\":" + DuckTypeToOas(ArrayType::GetChildType(field.type)) + "}";
-		} else if (!is_body && (field.type.id() == LogicalTypeId::MAP || field.type.id() == LogicalTypeId::UNION ||
-		                        field.type.IsJSONType())) {
-			// The row writer answers with their text.
-			schema = "{\"type\":\"string\"}";
-		}
 		if (field.nullable && schema != "{}") {
 			// OpenAPI 3.1 uses JSON Schema null, not the 3.0 nullable keyword.
 			schema = "{\"anyOf\":[" + schema + ",{\"type\":\"null\"}]}";
@@ -1065,6 +1063,55 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		doc += string(",\"schemas\":{\"Problem\":") + PROBLEM_SCHEMA + "}";
 	}
 	return QuackapiMergeJson(doc + "}}", info.openapi);
+}
+
+string QuackapiKeptDocuments::Get(DatabaseInstance &db, const string &key, const std::function<string()> &build) {
+	auto &state = QuackapiState::Get(db);
+	Connection con(db);
+	Entry current;
+	{
+		std::unique_lock<std::mutex> lock(mutex);
+		while (true) {
+			lock.unlock();
+			// Before the text is made, so that a change in the meantime makes it out of date.
+			current.routes = state.LiveRoutes();
+			current.auth_version = state.AuthVersion();
+			current.stamp = QuackapiHandlerCache::Stamp(con);
+			lock.lock();
+			auto &kept = entries[key];
+			// Also with a stamp that is not valid: LIFETIME bounds what it misses.
+			const bool same = kept.routes == current.routes && kept.auth_version == current.auth_version &&
+			                  kept.stamp.default_database == current.stamp.default_database &&
+			                  kept.stamp.versions == current.stamp.versions;
+			if (same && (kept.building || std::chrono::steady_clock::now() < kept.expires)) {
+				return kept.text;
+			}
+			if (!kept.building) {
+				kept.building = true;
+				break;
+			}
+			built.wait(lock);
+		}
+	}
+	try {
+		current.text = build();
+	} catch (...) {
+		std::lock_guard<std::mutex> lock(mutex);
+		entries[key].building = false;
+		built.notify_all();
+		throw;
+	}
+	current.expires = std::chrono::steady_clock::now() + LIFETIME;
+	std::lock_guard<std::mutex> lock(mutex);
+	entries[key] = current;
+	built.notify_all();
+	return current.text;
+}
+
+string QuackapiOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
+	const auto key = "openapi" + JsonString(info.title) + JsonString(info.version) + JsonString(info.description) +
+	                 JsonString(info.openapi) + (info.problem_errors ? "problem" : "");
+	return QuackapiState::Get(db).Documents().Get(db, key, [&]() { return BuildOpenApiDocument(db, info); });
 }
 
 //! Text for an HTML page.

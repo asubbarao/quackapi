@@ -45,7 +45,8 @@ an error, so let something start it again, such as systemd or Docker's `--restar
 They hold for the whole server, not per route. When slow requests hold up the workers, more threads stand in for
 them, up to 128 workers, so a few heavy reports do not stop everyone else or the health check. If you set
 `worker_threads` yourself, that number is exact. A client that sends its request body slowly
-does not take a worker's place until all of it is there. Connections past the limit are closed without an answer.
+does not take a worker's place until all of it is there. After `read_timeout_sec`, a body that has come in at less than
+500 bytes a second on average is given up. Connections past the limit are closed without an answer.
 
 `quackapi_serve` raises the process's own limit on open files as far as the system lets it. If that still leaves too
 few for all these connections, it accepts fewer, so that DuckDB can always open the files it needs.
@@ -99,8 +100,10 @@ Access-log headers are opt-in through the `log_headers` allowlist (empty by
 default). Sensitive names such as `Authorization`, `Cookie`, `Set-Cookie`,
 `X-API-Key`, and names containing `token`, `secret`, or `password` remain
 redacted even if allowlisted. Sensitive query keys are redacted when query
-logging is enabled. Avoid putting credentials in request bodies or paths, and
-only allowlist headers needed for operations.
+logging is enabled. In a path, the value of a parameter with such a name, as in
+`/reset/:token`, is logged as `[left out]`, and so is a value that is a token.
+Avoid putting credentials in paths all the same, and only allowlist headers
+needed for operations.
 
 To log the SQL that DuckDB runs as well, see [SQL execution logging](../../QUERY_LOGGING.md).
 

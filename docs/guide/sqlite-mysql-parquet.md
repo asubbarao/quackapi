@@ -42,6 +42,11 @@ program wrote in between. A file that waited about five seconds is closed, also 
 detached. A new file that is moved to the same path is the one that the next request reads. Files are also closed when the server stops, and after a statement that is not a single `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `VALUES` or `WITH`.
 `SET GLOBAL quackapi_keep_database_sessions = false` opens the file for every request again.
 
+A limit on time, a client that leaves and `quackapi_cancel_request` stop a query between two of the rows it answers.
+SQLite can't be stopped while it works towards the next one, so a long `count(*)` or `ORDER BY` runs to its end, and keeps
+its worker for that long. This is so for every query that DuckDB sends to SQLite. Give such a query an index, or copy
+the table into DuckDB, where a query stops at once.
+
 Attach the file once with `JOURNAL_MODE 'WAL'` so that readers and a writer do not block each other.
 
 ## MySQL
@@ -66,8 +71,15 @@ ATTACH 'host=127.0.0.1 user=shop database=shop compress=false' AS shop (TYPE mys
 ```
 
 `mysql_query` keeps the column types. The attached table works too: the extension passes `WHERE`, `ORDER BY` and `LIMIT` on to MySQL.
+The extension does not escape a backslash there, which would let a caller add SQL of their own. So when a handler compares with a text that
+has a backslash, or with one that DuckDB only knows while the query runs, quackapi has DuckDB filter the rows and MySQL sends the whole table.
+`mysql_query` with `params` has no such exception.
 
 A route that is one `mysql_query` call hands its MySQL connection to the next request as it is, which saves the three round trips of a reset. A statement that uses a user variable (`@name`), a lock or a temporary table still gets its connection reset. [Routes over PostgreSQL](postgres.md#the-fastest-way-to-write-a-route) says when else it is, and how to turn this off.
+
+MySQL stops the statement of such a route when the request's time is up. MySQL itself only does so for a `SELECT`, MariaDB for every
+statement. A handler that DuckDB plans gets no such limit, and its HTTP worker is busy until the statement ends. Set `max_execution_time`
+(`max_statement_time` in MariaDB) on the MySQL server to limit those too.
 
 ## Parquet files
 

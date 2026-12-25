@@ -176,3 +176,102 @@ query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/regression-mask-stats', headers := MAP {'X-API-Key': 'regression-secret'});
 ----
 200	[{"salary":0,"hidden":false}]
+
+# A mask with a subquery puts a join above the filter of the row policy. Both kinds of leak stay closed there too.
+statement ok
+CREATE TABLE regression_grants (who VARCHAR);
+
+statement ok
+CREATE MASKING POLICY regression_granted ON VARCHAR USING (CASE WHEN (SELECT count(*) FROM regression_grants WHERE who = $claims_sub) > 0 THEN val ELSE '***' END);
+
+statement ok
+CREATE TABLE regression_letters AS SELECT id, owner, note, amount, 'from ' || owner AS sender FROM regression_notes;
+
+statement ok
+ALTER TABLE regression_letters ADD ROW ACCESS POLICY regression_owner ON (owner);
+
+statement ok
+ALTER TABLE regression_letters MODIFY COLUMN sender SET MASKING POLICY regression_granted;
+
+statement ok
+CREATE ROUTE regression_letter_cast GET '/regression-letter-cast' REQUIRE regression_key AS SELECT id, sender FROM regression_letters WHERE note::INTEGER = 5;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-letter-cast', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"id":1,"sender":"***"}]
+
+statement ok
+CREATE ROUTE regression_letter_case GET '/regression-letter-case' REQUIRE regression_key AS SELECT id FROM regression_letters WHERE CASE WHEN amount > 1000 THEN error('there is one') ELSE 1 END = 1;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-letter-case', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"id":1}]
+
+statement ok
+CREATE ROUTE regression_letter_lambda GET '/regression-letter-lambda' REQUIRE regression_key AS SELECT id FROM regression_letters WHERE list_transform([note], lambda x: x::INTEGER + 1) = [6];
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-letter-lambda', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"id":1}]
+
+statement ok
+CREATE ROUTE regression_letter_stats GET '/regression-letter-stats' REQUIRE regression_key AS SELECT contains(stats(amount)::VARCHAR, '777777') AS hidden FROM regression_letters;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-letter-stats', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"hidden":false}]
+
+# LIKE ... ESCAPE fails on a pattern that ends in the escape character once a row matches what is before it, so it would
+# tell how a hidden value starts.
+statement ok
+CREATE TABLE regression_members AS SELECT 'alice' AS who, 'alice' AS owner UNION ALL SELECT 'alice', 'zoe' UNION ALL SELECT 'bob', 'bob';
+
+statement ok
+CREATE ROW ACCESS POLICY regression_member AS (o VARCHAR) RETURNS BOOLEAN USING (o IN (SELECT m.owner FROM regression_members m WHERE m.who = $claims_sub) OR o = 'everyone');
+
+statement ok
+CREATE TABLE regression_titles AS SELECT * FROM (VALUES (1, 'alice', 'my own'), (2, 'bob', 'hidden title')) v(id, owner, title);
+
+statement ok
+ALTER TABLE regression_titles ADD ROW ACCESS POLICY regression_member ON (owner);
+
+foreach operator LIKE ILIKE
+
+statement ok
+CREATE OR REPLACE ROUTE regression_search GET '/regression-search' REQUIRE regression_key AS SELECT id FROM regression_titles WHERE title {operator} $q ESCAPE '\';
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-search?q=hid%5C', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-search?q=my%25', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"id":1}]
+
+statement ok
+CREATE OR REPLACE ROUTE regression_search GET '/regression-search' REQUIRE regression_key AS SELECT id FROM regression_titles WHERE title NOT {operator} $q ESCAPE '\';
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/regression-search?q=hid%5C', headers := MAP {'X-API-Key': 'regression-secret'});
+----
+200	[{"id":1}]
+
+endloop
+
+# A secure view keeps ORDER BY ... LIMIT and joins from skipping parts of a table, so a handler that has nothing which
+# could fail on a hidden row gets none.
+query II
+EXPLAIN SELECT id, amount + 1 FROM (SELECT * FROM regression_notes WHERE __internal_barrier((owner = 'alice')::BOOLEAN)) WHERE id > '0'::INTEGER ORDER BY id LIMIT 5;
+----
+physical_plan	<!REGEX>:.*(Secure View|SECURE_VIEW|barrier).*
+
+query II
+EXPLAIN SELECT id FROM (SELECT * FROM regression_notes WHERE __internal_barrier((owner = 'alice')::BOOLEAN)) WHERE note::INTEGER = 5 ORDER BY id LIMIT 5;
+----
+physical_plan	<REGEX>:.*(Secure View|SECURE_VIEW).*
