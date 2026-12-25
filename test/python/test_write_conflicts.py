@@ -169,6 +169,10 @@ def check_counting(shell, port):
     status, body, headers = keyed(port, "/count/keyed", 0)
     assert status == 200 and headers["Idempotent-Replayed"] == "true" and body in [a[1] for a in answers], body
     assert shell.run("SELECT n FROM counter WHERE id = 1;") == ["96"]
+    # Each looks for a free number, and another request may take it first. A real duplicate stays a 409.
+    numbers = list(pool.map(lambda key: keyed(port, "/next-number", key), range(64)))
+    assert sorted((status, body[0]["id"]) for status, body, _ in numbers) == [(200, n) for n in range(1, 65)], numbers
+    assert keyed(port, "/taken", 0)[0] == 409
     # The conflict comes with the commit here.
     for row in range(20):
         answers = list(pool.map(lambda key: keyed(port, f"/once/{row}", f"{row}-{key}")[:2], range(8)))
