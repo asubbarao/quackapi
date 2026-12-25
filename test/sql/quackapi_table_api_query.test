@@ -379,3 +379,43 @@ statement error
 CREATE API FOR TABLE sessions KEY 'claims_sub';
 ----
 is a claim of the caller
+
+# after would skip the rows that share a key, so it needs one that is unique.
+statement ok
+CREATE TABLE dup (id INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO dup VALUES (0, 1), (0, 2), (0, 3), (1, 4), (NULL, 5);
+
+statement ok
+CREATE API FOR TABLE dup;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/dup?limit=2&after=0');
+----
+422	{"detail":[{"loc":["query","after"],"msg":"after needs a key without duplicates, and \"id\" is not a primary key or unique; page with offset","type":"value_error"}]}
+
+query I
+SELECT count(*) FROM (SELECT unnest(decode(body)::JSON -> '$.paths."/dup".get.parameters[*].name') AS name FROM quackapi_request('GET', '/openapi.json')) WHERE name = '"after"';
+----
+0
+
+# A unique column can hold NULLs. Their rows are on the last page.
+statement ok
+CREATE TABLE maybe (id INTEGER UNIQUE, v INTEGER);
+
+statement ok
+INSERT INTO maybe VALUES (1, 1), (2, 2), (NULL, 3);
+
+statement ok
+CREATE API FOR TABLE maybe;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/maybe?limit=2&after=1');
+----
+[{"id":2,"v":2},{"id":null,"v":3}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/maybe?limit=2&sort=-id&after=2');
+----
+[{"id":1,"v":1},{"id":null,"v":3}]

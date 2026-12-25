@@ -84,8 +84,9 @@ GET /tasks?status=open&due__lt=2027-01-01&title__contains=docs
 | `col__icontains=x` | contains x in any case |
 | `col__isnull=true` or `false` | is, or is not, `NULL` |
 
-A column called `limit`, `offset`, `sort` or `after` is filtered with `__eq`, as in `limit__eq=5`. List, struct, map
-and JSON columns take only `isnull`.
+A column called `limit`, `offset`, `sort` or `after` is filtered with `__eq`, as in `limit__eq=5`. `BOOLEAN` and `ENUM`
+columns cannot be compared with greater or less. List, struct, map, JSON, `UNION`, `BLOB`, `BIT`, `INTERVAL` and
+`BIGNUM` columns take only `isnull`.
 
 A parameter that is not a filter answers 422 and names it, so a misspelled filter does not quietly return every row.
 Names are looked up among the table's columns and values are always bound, so neither can carry SQL.
@@ -103,6 +104,9 @@ GET /tasks?limit=50&after=150     the 50 rows after key 150
 Prefer `after` for reading a whole table: pass the key of the last row you got. It neither skips nor repeats rows
 when others are added or removed meanwhile, and later pages cost no more than the first. It follows the key's order,
 so it works with no `sort`, with `sort=id` and with `sort=-id`. With another sort, use `offset`.
+
+`after` needs a key that no two rows share. On a table whose key is not a primary key or unique it answers 422, because
+it would skip rows. quackapi cannot tell for a view, so give a view a key without duplicates and without `NULL`s.
 
 ## Request bodies
 
@@ -124,10 +128,14 @@ curl -X POST localhost:8000/tasks -H 'Content-Type: application/json' -d '{"id":
 
 - A column is required when it is `NOT NULL` or the key and has no default. `POST` can leave out a key with a default,
   such as `DEFAULT nextval('ids')`.
-- The key cannot be changed. `PUT` and `PATCH` may repeat it in the body if it matches the path.
+- The key cannot be changed. `PUT` and `PATCH` may repeat it in the body if it matches the path. A text key is matched
+  letter for letter, also when its column has a collation such as `NOCASE`.
 - Generated columns cannot be written.
-- Numbers keep every digit, so a `DECIMAL` or `HUGEINT` arrives exactly as sent.
-- What a `GET` answers can be sent back in a `PUT`. The exception is a `UNION` column, written as `{"tag": value}`.
+- Numbers keep every digit, so a `DECIMAL` or `HUGEINT` arrives exactly as sent. One with more decimal places than the
+  `DECIMAL` column has is a 422.
+- Text in a `JSON` column stays text: `"123"` is stored as the string, not as a number.
+- What a `GET` answers can be sent back in a `PUT`. The exceptions are a `UNION` column, written as `{"tag": value}`, and
+  generated columns, which have to be left out.
 
 | Answer | When |
 |--------|------|
