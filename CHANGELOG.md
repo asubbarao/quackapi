@@ -258,6 +258,9 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
     and is not run again.
   - Jobs wait while the database of their tenant is detached. They used to fail.
 - A request with an idempotency key whose commit another DuckDB database refused can be repeated with that key.
+- A route over an attached Postgres or MySQL table no longer opens a new connection for every request once a route
+  that is one `postgres_query` or `mysql_query` call has run. The pool keeps two connections per worker, and at most
+  half of them wait for those routes. MySQL pools are sized with the server now, as Postgres pools were.
 - The API docs left out a route whose path differs from another's only in upper and lower case.
 - `quackapi_save()` stored webhooks, GraphQL tables and GraphQL relations under each other's names, so
   `quackapi_saved()` listed them wrongly. If you saved any of the three with a build from before this change, create them

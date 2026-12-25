@@ -173,7 +173,7 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/qc/touch');
 endloop
 
 # ---------------------------------------------------------------------------
-# A served pool keeps a connection per worker and does not ping, so a request finds out that Postgres dropped its
+# A served pool keeps two connections per worker and does not ping, so a request finds out that Postgres dropped its
 # idle connection only when it uses it. Neither a read nor a write fails, or happens twice.
 # ---------------------------------------------------------------------------
 statement ok
@@ -182,7 +182,7 @@ SELECT * FROM quackapi_serve(29471, worker_threads := 40, access_log := false);
 query II
 SELECT max_connections, health_check_query FROM postgres_configure_pool(catalog_name := 'qc_pg');
 ----
-40	(empty)
+80	(empty)
 
 statement ok
 CREATE ROUTE qc_table GET '/qc/table/:id' AS SELECT name FROM qc_pg.public.qc_items WHERE id = $id;

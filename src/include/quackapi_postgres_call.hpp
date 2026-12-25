@@ -50,8 +50,14 @@ public:
 	//! A connection for that database, most recently used first. Those that waited too long are moved to `expired`,
 	//! for the caller to give back to the pool.
 	bool Take(const string &extension, const string &database, idx_t catalog, Kept &result, vector<Kept> &expired);
-	//! False when it is too old or there is no room, and the caller gives it back to the pool.
-	bool Give(Kept kept);
+	//! False when it is too old or `limit` connections of its database wait already, and the caller gives it back
+	//! to the pool.
+	//!
+	//! WHY a limit: a waiting connection is still one of its pool's, and a pool whose connections are all out opens
+	//! a new one for every request and closes it afterwards. With half of the pool waiting here, the other half is
+	//! there for requests that this class never sees: handlers over attached tables. Without it such a route went
+	//! from 2,290 to 540 requests a second once another route had filled this.
+	bool Give(Kept kept, idx_t limit);
 	bool Any();
 	//! Everything that is waiting, for the caller to give back to the pool.
 	vector<Kept> TakeAll();
@@ -162,6 +168,8 @@ struct QuackapiPostgresCall {
 	//! a user variable, a temporary table, an advisory lock) or calls a function that is not known to be harmless,
 	//! such as one of the user's own. Its connection is then reset after every request.
 	bool leaves_session_alone = true;
+	//! How many connections of `database` may wait in QuackapiKeptConnections: half of what its pool keeps.
+	idx_t kept_limit = 0;
 
 	//! The call `statement` consists of, or nullptr when it has any other shape, or when the attached pool has a
 	//! hard connection limit, which only DuckDB's transaction manager waits for.
