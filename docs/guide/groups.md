@@ -122,7 +122,8 @@ If a path under the new prefix is already taken, nothing changes and the message
 [saved](after-a-restart.md) by an earlier build has no record of what it said itself. The message names such routes:
 create them again first.
 
-`DROP GROUP` removes the group only. What was in it keeps its path and sign-in, and the answer of the statement lists it.
+`DROP GROUP` removes the group only. What was in it keeps its path and sign-in, and the answer of the statement lists it. A
+new group of the same name takes it in again.
 
 ---
 
