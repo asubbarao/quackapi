@@ -186,6 +186,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   - Cancelling a request that was still connecting to a dead address held up all other requests until it gave up.
   - Requests that waited for a `CACHE` answer which could not be kept ran one after the other.
   - A WebSocket client that read slowly got long messages cut off, and nonsense after them.
+  - A large upload through a `CREATE MOUNT` was cut off when the other server read slowly, and then waited for in vain.
+  - A download of several ranges could lose a few bytes when the client read slowly.
+  - A body with an invalid `Content-Length`, or one sent with a refused WebSocket request, was read as the next request.
   - Clients that lost their network kept their stream or WebSocket open for good.
   - `quackapi_cancel_request` and a stopping server did not interrupt the running query of a stream.
   - `quackapi_telemetry_flush` did not return while requests kept coming.

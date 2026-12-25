@@ -392,7 +392,7 @@ def test_slow_readers(start):
         assert b"X-Long: " + b"y" * 4000 in received[0][0] and received[0][1] == upload, "the upload was cut off"
 
         # Many separators, so that some of them meet a full buffer.
-        ranges = [(start_, start_ + 9_999) for start_ in range(0, 9_000_000, 10_000)][:800]
+        ranges = [(first, first + 19_900) for first in range(0, 9_000_000, 20_000)]
         wanted = ",".join(f"{first}-{last}" for first, last in ranges)
         request = f"GET /files/data.bin HTTP/1.1\r\nHost: x\r\nRange: bytes={wanted}\r\n\r\n"
         with raw(app.port, request.encode()) as client:
@@ -403,7 +403,7 @@ def test_slow_readers(start):
                 piece = client.recv(20_000)
                 assert piece, "the answer is shorter than it said"
                 body += piece
-            assert b" 206 " in head
+            assert b" 206 " in head, head
             for (first, last), part in zip(ranges, body.split(b"Content-Range: ")[1:], strict=True):
                 assert part.partition(b"\r\n\r\n")[2].startswith(content[first : last + 1]), first
         app.close()
