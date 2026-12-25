@@ -195,7 +195,7 @@ statement ok
 ALTER TABLE people MODIFY COLUMN salary UNSET MASKING POLICY;
 
 statement ok
-CREATE MASKING POLICY stars ON VARCHAR USING ('***');
+CREATE MASKING POLICY stars ON INTEGER USING ('***');
 
 statement ok
 ALTER TABLE people MODIFY COLUMN salary SET MASKING POLICY stars;

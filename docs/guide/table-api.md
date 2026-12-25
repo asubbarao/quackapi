@@ -63,6 +63,8 @@ CREATE API FOR TABLE documents GROUP v1 WRITABLE;
 | `READ SCOPE 'x'`, `WRITE SCOPE 'y'` | none | a scope for the routes that read, and one for those that write |
 | `GROUP name` | none | adds the [group](groups.md)'s prefix, login and tags |
 
+A text key that is empty or holds a `/` cannot be used in a path. Such rows are only in the list.
+
 **A `WRITABLE` API without `REQUIRE` or a group that has a login can be written to by anyone who can reach the
 server.**
 

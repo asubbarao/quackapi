@@ -4,6 +4,14 @@
 
 require quackapi
 
+statement error
+CREATE MIDDLEWARE lost BEFORE GROUP api_v1 AS SELECT false AS allow;
+----
+Group "api_v1" does not exist
+
+statement ok
+CREATE GROUP api_v1 WITH (prefix='/api/v1', auth=api);
+
 # ---------------------------------------------------------------------------
 # Definitions are introspectable and OR REPLACE preserves creation order.
 # ---------------------------------------------------------------------------
@@ -72,9 +80,6 @@ statement ok
 SELECT * FROM quackapi_add_api_key('api', 'middleware-key', 'middleware-user');
 
 statement ok
-CREATE GROUP api_v1 WITH (prefix='/api/v1', auth=api);
-
-statement ok
 CREATE ROUTE guarded GET '/guarded' GROUP api_v1 AS SELECT 'route body' AS value;
 
 statement ok
@@ -98,12 +103,31 @@ FROM quackapi_request('GET', '/api/v1/guarded', headers := MAP {'X-API-Key': 'mi
 ----
 429	{"detail":"tenant limit"}
 
+# What could only fail on every request is refused, and what it should answer with is said.
+statement error
+CREATE MIDDLEWARE malformed BEFORE GROUP api_v1 AS SELECT 'not-a-boolean' AS allow;
+----
+it has to answer with a BOOLEAN column allow
+
+statement error
+CREATE MIDDLEWARE malformed BEFORE AS SELECT 1 AS x;
+----
+it has to answer with a BOOLEAN column allow
+
+statement error
+CREATE MIDDLEWARE malformed BEFORE AS SELECT $token = 'x' AS allow;
+----
+it reads $token, which no request brings
+
 # A malformed runtime control result never becomes an implicit allow.
 statement ok
 DROP MIDDLEWARE tenant_block;
 
-statement ok
-CREATE MIDDLEWARE malformed BEFORE GROUP api_v1 AS SELECT 'not-a-boolean' AS allow;
+# The group's name in another case is the same group.
+query I
+CREATE MIDDLEWARE malformed BEFORE GROUP API_V1 AS SELECT NULL::BOOLEAN AS allow;
+----
+Middleware malformed: BEFORE GROUP api_v1
 
 query I
 SELECT status
@@ -129,3 +153,26 @@ SELECT status, decode(body)
 FROM quackapi_request('GET', '/api/v1/guarded', headers := MAP {'X-API-Key': 'middleware-key'});
 ----
 202	{"detail":"after hook"}
+
+# A statement that returns no rows lets the request pass.
+statement ok
+CREATE TABLE audit (path VARCHAR);
+
+statement ok
+CREATE MIDDLEWARE audited AFTER AS INSERT INTO audit VALUES ($path);
+
+statement ok
+CREATE ROUTE plain GET '/plain' AS SELECT 1 AS n;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/plain');
+----
+200	[{"n":1}]
+
+query I
+FROM audit;
+----
+/plain
+
+statement ok
+DROP MIDDLEWARE audited;

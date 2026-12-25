@@ -36,7 +36,9 @@ QuackapiLogLevel ParseQuackapiLogLevel(const string &raw) {
 	if (lower == "debug" || lower == "trace" || lower == "verbose") {
 		return QuackapiLogLevel::DEBUG_LEVEL;
 	}
-	// Default + "info" / empty / unknown
+	if (!lower.empty() && lower != "info") {
+		throw InvalidInputException("log_level must be silent, error, warn, info or debug, not \"%s\"", raw);
+	}
 	return QuackapiLogLevel::INFO;
 }
 
@@ -64,18 +66,16 @@ static bool RunSet(Connection &con, const string &sql, string &err_out) {
 	return true;
 }
 
-bool ApplyQuackapiServeThreads(ClientContext &context, const string &threads) {
+void ApplyQuackapiServeThreads(ClientContext &context, const string &threads) {
 	// Accept bare int or quoted.
 	const bool all_digit = std::all_of(threads.begin(), threads.end(), [](char c) { return c >= '0' && c <= '9'; });
 	const auto sql = all_digit ? StringUtil::Format("SET threads = %s", threads)
 	                           : StringUtil::Format("SET threads TO '%s'", StringUtil::Replace(threads, "'", "''"));
 	Connection con(*context.db);
 	string err;
-	if (RunSet(con, sql, err)) {
-		return true;
+	if (!RunSet(con, sql, err)) {
+		throw InvalidInputException("quackapi_serve: threads := '%s': %s", threads, err);
 	}
-	fprintf(stderr, "quackapi: could not SET threads: %s\n", err.c_str());
-	return false;
 }
 
 //! Fit the connection pools of attached Postgres databases to a server.

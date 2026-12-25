@@ -383,9 +383,26 @@ static void BindTraceOptions(TableFunctionBindInput &input, QuackapiTraceOptions
 	}
 }
 
+//! Reading a NULL as a number or a flag is an internal error, so the port and these options are looked at first.
+static void RefuseNull(const char *function, TableFunctionBindInput &input, const vector<string> &options) {
+	if (!input.inputs.empty() && input.inputs[0].IsNull()) {
+		throw InvalidInputException("%s: port must not be NULL", function);
+	}
+	for (auto &option : options) {
+		auto entry = input.named_parameters.find(Identifier(option));
+		if (entry != input.named_parameters.end() && entry->second.IsNull()) {
+			throw InvalidInputException("%s: %s must not be NULL", function, option);
+		}
+	}
+}
+
 static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionBindInput &input,
                                           vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto bind_data = make_uniq<ServeBindData>();
+	RefuseNull("quackapi_serve", input,
+	           {"enable_logging", "health_routes", "preserve_insertion_order", "enable_http_metadata_cache",
+	            "worker_threads", "keep_alive_max_count", "keep_alive_timeout_sec", "read_timeout_sec",
+	            "write_timeout_sec", "compression_min_bytes", "block", "host", "static_dir", "threads"});
 	BindResourceLimits(context, input, bind_data->limits);
 	BindAccessLogPrivacy(context, input, bind_data->limits);
 	if (!input.inputs.empty()) {
@@ -449,6 +466,13 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	auto http_meta_entry = input.named_parameters.find("enable_http_metadata_cache");
 	if (http_meta_entry != input.named_parameters.end()) {
 		bind_data->enable_http_metadata_cache = http_meta_entry->second.GetValue<bool>();
+	}
+	for (auto name : {"worker_threads", "keep_alive_max_count", "keep_alive_timeout_sec", "read_timeout_sec",
+	                  "write_timeout_sec"}) {
+		auto entry = input.named_parameters.find(name);
+		if (entry != input.named_parameters.end() && entry->second.GetValue<int32_t>() < 0) {
+			throw InvalidInputException("quackapi_serve: %s must not be negative", name);
+		}
 	}
 	auto wt_entry = input.named_parameters.find("worker_threads");
 	if (wt_entry != input.named_parameters.end()) {
@@ -574,8 +598,8 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	}
 	// Last, so that a call refused above changes nothing. ServeExec would be too late: it runs on a worker this
 	// resizes.
-	if (!bind_data->threads.empty() && !ApplyQuackapiServeThreads(context, bind_data->threads)) {
-		bind_data->threads.clear();
+	if (!bind_data->threads.empty()) {
+		ApplyQuackapiServeThreads(context, bind_data->threads);
 	}
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("listen_url");
@@ -700,6 +724,7 @@ static unique_ptr<FunctionData> StopBind(ClientContext &, TableFunctionBindInput
 	}
 	if (bind_data->wait && !input.inputs.empty())
 		throw InvalidInputException("Blocking shutdown drains all servers; omit port");
+	RefuseNull("quackapi_stop", input, {});
 	if (!input.inputs.empty()) {
 		bind_data->port = input.inputs[0].GetValue<int32_t>();
 	}
@@ -759,6 +784,7 @@ static unique_ptr<FunctionData> WaitBind(ClientContext &, TableFunctionBindInput
 	if (input.inputs.empty()) {
 		throw InvalidInputException("quackapi_wait(port [, timeout_ms]) requires a port");
 	}
+	RefuseNull("quackapi_wait", input, {});
 	auto bind_data = make_uniq<WaitBindData>();
 	bind_data->port = input.inputs[0].GetValue<int32_t>();
 	if (bind_data->port < 1 || bind_data->port > 65535) {

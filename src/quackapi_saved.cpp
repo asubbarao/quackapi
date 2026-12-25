@@ -32,6 +32,7 @@
 #include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
+#include "quackapi_policy.hpp"
 #include "quackapi_returns.hpp"
 #include "quackapi_script.hpp"
 #include "quackapi_state.hpp"
@@ -294,13 +295,23 @@ void Fields(V &v, QuackapiPageKey &key) {
 }
 
 template <class V>
+void OwnFields(V &v, QuackapiMemberAccess &own) {
+	auto &[path, require_auth, require_scope, cors, tags] = own;
+	v.Field("own_path", path);
+	v.Field("own_auth", require_auth);
+	v.Field("own_scope", require_scope);
+	v.Field("own_cors", cors);
+	v.Field("own_tags", tags);
+}
+
+template <class V>
 void Fields(V &v, QuackapiRoute &route) {
 	auto &[name, method, pattern, handler_sql, status, require_auth, auth_optional, require_scope, params, body_schema,
-	       body_type, body_blob, body_arrow, body_columns, group_name, docs, stream, cache, cache_ttl_ms, page_keys,
-	       max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format, response_envelope,
-	       empty_status, empty_body, timeout_sec, schedule, table_api, mcp_description, async_queue, async_timeout_sec,
-	       async_keep_sec, idempotency_header, idempotency_required, idempotency_shared, idempotency_keep_sec, returns,
-	       cors, forbid_extra] = route;
+	       body_type, body_blob, body_arrow, body_columns, group_name, own, docs, stream, cache, cache_ttl_ms,
+	       page_keys, max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format,
+	       response_envelope, empty_status, empty_body, timeout_sec, schedule, table_api, mcp_description, async_queue,
+	       async_timeout_sec, async_keep_sec, idempotency_header, idempotency_required, idempotency_shared,
+	       idempotency_keep_sec, returns, cors, forbid_extra] = route;
 	auto &[summary, description, tags, deprecated, hidden, openapi] = docs;
 	v.Field("name", name);
 	v.Field("method", method);
@@ -317,6 +328,7 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("body_arrow", body_arrow);
 	v.Field("body_columns", body_columns);
 	v.Field("group_name", group_name);
+	OwnFields(v, own);
 	v.Field("summary", summary);
 	v.Field("description", description);
 	v.Field("tags", tags);
@@ -354,7 +366,7 @@ void Fields(V &v, QuackapiRoute &route) {
 template <class V>
 void Fields(V &v, QuackapiStream &stream) {
 	auto &[name, method, pattern, handler_sql, interval_ms, transport, require_auth, auth_optional, require_scope,
-	       group_name, cors] = stream;
+	       group_name, own, cors] = stream;
 	v.Field("name", name);
 	v.Field("method", method);
 	v.Field("pattern", pattern);
@@ -365,18 +377,21 @@ void Fields(V &v, QuackapiStream &stream) {
 	v.Field("auth_optional", auth_optional);
 	v.Field("require_scope", require_scope);
 	v.Field("group_name", group_name);
+	OwnFields(v, own);
 	v.Field("cors", cors);
 }
 
 template <class V>
 void Fields(V &v, QuackapiStaticFolder &folder) {
-	auto &[name, prefix, directory, require_auth, require_scope, group_name, fallback, download, max_age_sec] = folder;
+	auto &[name, prefix, directory, require_auth, require_scope, group_name, own, fallback, download, max_age_sec] =
+	    folder;
 	v.Field("name", name);
 	v.Field("prefix", prefix);
 	v.Field("directory", directory);
 	v.Field("require_auth", require_auth);
 	v.Field("require_scope", require_scope);
 	v.Field("group_name", group_name);
+	OwnFields(v, own);
 	v.Field("fallback", fallback);
 	v.Field("download", download);
 	v.Field("max_age_sec", max_age_sec);
@@ -887,7 +902,7 @@ void Register(DatabaseInstance &db, const QuackapiErrorHandler &handler) {
 	QuackapiState::Get(db).AddErrorHandler(handler, false);
 }
 void Register(DatabaseInstance &db, const QuackapiGroup &group) {
-	QuackapiState::Get(db).AddGroup(group, false);
+	QuackapiState::Get(db).AddGroup(db, group, false);
 }
 void Register(DatabaseInstance &db, const QuackapiQueue &queue) {
 	QuackapiState::Get(db).AddQueue(queue, false);
@@ -1445,8 +1460,27 @@ string Problem(DatabaseInstance &db, Connection &, const QuackapiMount &mount) {
 string Problem(DatabaseInstance &, Connection &con, const QuackapiErrorHandler &handler) {
 	return HandlerProblem(con, handler.handler_sql);
 }
-string Problem(DatabaseInstance &, Connection &con, const QuackapiMiddleware &middleware) {
-	return HandlerProblem(con, middleware.handler_sql);
+string Problem(DatabaseInstance &db, Connection &con, const QuackapiMiddleware &middleware) {
+	QuackapiGroup group;
+	auto &state = QuackapiState::Get(db);
+	if (!middleware.group_name.empty() && !state.GetGroup(middleware.group_name, group) &&
+	    state.GroupMembers(middleware.group_name).empty()) {
+		return "group \"" + middleware.group_name + "\" does not exist, so it never runs";
+	}
+	return QuackapiMiddlewareProblem(con, middleware.handler_sql);
+}
+string PolicyProblem(const string &expression) {
+	auto parameter = QuackapiPolicyRequestParameter(expression);
+	return parameter.empty() ? string()
+	                         : "it uses " + parameter +
+	                               ", which a request could set, so every request to its table is "
+	                               "refused until CREATE OR REPLACE corrects it";
+}
+string Problem(DatabaseInstance &, Connection &, const QuackapiRowAccessPolicy &policy) {
+	return PolicyProblem(policy.expression);
+}
+string Problem(DatabaseInstance &, Connection &, const QuackapiMaskingPolicy &policy) {
+	return PolicyProblem(policy.expression);
 }
 string Problem(DatabaseInstance &, Connection &con, const QuackapiRowAccessBinding &binding) {
 	return TableProblem(con, binding.table_name);
@@ -1678,6 +1712,7 @@ vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
 		                            "creating any, or replace them with quackapi_save(replace := true)");
 	}
 	try {
+		QuackapiExactNames exact_names;
 		ForEachKind(definitions, [&](const char *, auto &list) {
 			for (auto &definition : list) {
 				Register(db, definition);

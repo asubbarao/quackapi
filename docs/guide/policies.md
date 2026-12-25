@@ -17,6 +17,9 @@ All examples run against `build/release/duckdb -unsigned` with `LOAD quackapi;`.
 
 Unauthenticated access to a policied table fails **closed** (HTTP **403**).
 
+A policy can use its own columns and `$claims_*`. Any other parameter is refused when you create it, because a request
+could set it. `ALTER TABLE` refuses a table or a column that does not exist, and a column of another type than the policy's.
+
 ---
 
 ## Row access policy

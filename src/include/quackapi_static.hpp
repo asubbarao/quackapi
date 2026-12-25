@@ -11,6 +11,17 @@ struct Response;
 
 namespace duckdb {
 
+//! What a member of a group declared itself. The group adds its own to that when the member is created, and again when
+//! the group is replaced.
+struct QuackapiMemberAccess {
+	//! Empty outside a group, and for a member that was saved before this was kept.
+	string path;
+	string require_auth;
+	string require_scope;
+	string cors;
+	string tags;
+};
+
 //! One folder registered via CREATE STATIC, or the static_dir of a server.
 struct QuackapiStaticFolder {
 	string name;
@@ -24,6 +35,7 @@ struct QuackapiStaticFolder {
 	string require_scope;
 	//! Group whose prefix, auth and middleware apply.
 	string group_name;
+	QuackapiMemberAccess own;
 	//! A browser that opens a path without a file gets 404.html, or else index.html, as a single-page app needs.
 	bool fallback = false;
 	//! Ask the browser to save the file instead of showing it.

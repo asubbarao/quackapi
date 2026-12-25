@@ -4,6 +4,17 @@ Grammar below is taken from the parser extensions in `src/`. Examples were run a
 
 Drop forms exist for each noun unless noted.
 
+What holds for all of them:
+
+- **Names** are case-insensitive, as in SQL: `DROP ROUTE Items` drops `items`. A name with a dash, a space or another
+  sign goes in double quotes: `CREATE QUEUE "to-send"`.
+- **Texts** can be written as `'…'`, `E'…'` or `$$…$$`.
+- **Clauses** stand in any order between the head of the statement and `AS`, each of them once. Only `TAGS` and `PARAM`
+  repeat.
+- **Transactions** do not hold definitions: a `CREATE` or `DROP` counts at once, for every connection, and `ROLLBACK`
+  does not undo it. A definition can use a table only after the transaction that creates the table has committed.
+- `IF NOT EXISTS` and `IF EXISTS` do not exist. `CREATE OR REPLACE` can run again without an error.
+
 ---
 
 ## 1. CREATE ROUTE
@@ -52,7 +63,7 @@ DROP ROUTE <name>;
 | **RATE LIMIT** | Fixed-window limit; `BY ip` is the default, and `BY token` / `BY key` use the authenticated subject or credential digest. Exceeding the limit returns `429` with `Retry-After`. |
 | **FORMAT** | Response body for row data: `json` (default, array of objects), `ndjson` (`application/x-ndjson`), `csv` (`text/csv`), `parquet` (`application/vnd.apache.parquet` file bytes, magic `PAR1`), `arrow` (Arrow IPC stream using the vendored nanoarrow encoder, `application/vnd.apache.arrow.stream`, magic `0xFFFFFFFF`). Explicit `ndjson`/`csv`/`parquet`/`arrow` win over `Accept`; default/`json` allows Accept negotiation (`application/x-ndjson`, `application/jsonl`, `text/csv`, `application/vnd.apache.parquet`, `application/parquet`, `application/vnd.apache.arrow.stream`, `application/vnd.apache.arrow.file`). `sse` sends [server-sent events](../guide/stream.md#events-from-a-route). `binary` sends one row’s `body` BLOB unchanged, with optional `content_type` (default `application/octet-stream`). It requires exactly one row and rejects invalid content types. Column modes `html`/`text` apply to other formats. |
 | **ENVELOPE** | JSON shape for `FORMAT json`: `array` (default, `[{…}]`) or `object` (exactly one row → `{…}`; 0 rows → `null` unless `EMPTY STATUS`; >1 rows → 500). Only valid with `FORMAT json`. OpenAPI advertises `type: object` when set. |
-| **EMPTY STATUS** | When the handler returns **0 rows**, respond with this HTTP status instead of success `STATUS` + `[]`/`null`. Optional `BODY '<json>'` (default `{"detail":"Not Found"}`). Works with array or object envelope. Listed in OpenAPI responses. |
+| **EMPTY STATUS** | When the handler returns **0 rows**, respond with this HTTP status instead of success `STATUS` + `[]`/`null`. Optional `BODY '<json>'`, which must be JSON (default `{"detail":"Not Found"}`). Works with array or object envelope. Listed in OpenAPI responses. |
 | **CACHE** | Keep the answer in memory until its data changes, or for the `TTL`. GET and HEAD. See [cached answers](../guide/cache.md) |
 | **PAGINATE** | One page at a time, with a `Link` header to the next. GET. See [pages](../guide/pagination.md) |
 | **TIMEOUT** / **WITH (timeout_sec)** | How long the handler may run before the client gets a 504, and how long one socket read or write may take, in seconds (also `'30s'` / `'5m'` / `'1h'`, max 24h). Without it the server's `query_timeout_ms`, `read_timeout_sec` and `write_timeout_sec` apply, 30 seconds each. Synonyms: `TIMEOUT 180` or `WITH (timeout_sec := 180)`. |
@@ -207,6 +218,9 @@ DROP [API] GROUP <name>;
 
 `CREATE GROUP` and `CREATE API GROUP` are synonyms. `auth=` and `require=` are synonyms.
 
+`OR REPLACE` also changes the routes, streams and static folders that are in the group; `DROP GROUP` leaves them as they
+are. See [Changing a group](../guide/groups.md#changing-a-group).
+
 **Example:**
 
 ```sql
@@ -231,7 +245,7 @@ DROP API FOR TABLE <table>;
 
 | Clause | Default | Constraint |
 |--------|---------|------------|
-| table | — | Bare id or `"quoted""ident"` |
+| table | — | A table or view in the schema `main`, as a bare name or `"quoted""ident"`. For another schema or database, make a view in `main` |
 | `AT` | `'/<table>'` | Quoted path starting with `/` |
 | `KEY` | `'id'` | Bare identifier → path param |
 | `WRITABLE` | read-only | Needs a table, and a `KEY` that is the primary key or has its own unique index. Without a list, all four |
@@ -254,7 +268,7 @@ The list route takes `limit` (default 100, maximum 1000), `offset`, `after`,
 `sort` and a filter for each column. Any other query parameter answers 422.
 
 `OR REPLACE` also removes the generated routes that the new statement does not
-ask for. `DROP API FOR TABLE` removes them all.
+ask for. It never replaces a route of yours that has one of these names: that is an error. `DROP API FOR TABLE` removes them all.
 
 **Example:**
 
@@ -348,7 +362,7 @@ CREATE [OR REPLACE] QUEUE <name>
 DROP QUEUE <name>;
 ```
 
-Queue name: `[A-Za-z0-9_-]+`.
+Queue name: `[A-Za-z0-9_-]+`, in double quotes when it has a dash.
 
 Creates durable table **`quackapi_jobs`** on first use.
 
@@ -419,7 +433,8 @@ ALTER TABLE <table>
 DROP ROW ACCESS POLICY <name>;
 ```
 
-Expression may reference policy columns and `$claims_*`.
+The expression may use the policy's columns and `$claims_*`, and no other parameter: a request could set that. It is
+checked when the policy is created. The table and the columns in `ALTER TABLE` must exist and have the policy's types.
 
 **Example:**
 

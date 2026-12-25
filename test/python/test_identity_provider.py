@@ -557,9 +557,9 @@ CREATE MIDDLEWARE log_before BEFORE AS
 INSERT INTO log SELECT 'before', $route, $auth_subject, NULL WHERE $route IN ('events', 'ws_events')
 RETURNING true AS allow;
 CREATE MIDDLEWARE header BEFORE AS SELECT true AS allow, 'X-Seen' AS header_name, 'before' AS header_value;
+CREATE GROUP teapot WITH (prefix='/', auth=rs);
 CREATE MIDDLEWARE gate BEFORE GROUP teapot AS
 SELECT false AS allow, 418 AS status, '{{"detail":"no"}}' AS body;
-CREATE GROUP teapot WITH (prefix='/', auth=rs);
 CREATE GROUP api WITH (prefix='/api', auth=rs);
 CREATE STREAM events GET '/events' REQUIRE rs AS SELECT 1 AS id, $claims_sub AS who;
 CREATE STREAM grouped GET '/grouped' GROUP api AS SELECT 1 AS id, $claims_sub AS who;

@@ -1,0 +1,56 @@
+# name: test/sql/quackapi_policy_restored.test
+# description: A policy or middleware that was saved with a mistake which CREATE refuses now does not let requests through
+# group: [sql]
+
+require quackapi
+
+require json
+
+load {TEST_DIR}/quackapi_policy_restored.db
+
+statement ok
+CREATE TABLE docs AS SELECT * FROM (VALUES (1, 'x'), (2, 'y')) t(id, tenant);
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (tenant VARCHAR) RETURNS BOOLEAN USING (tenant = $claims_sub);
+
+statement ok
+ALTER TABLE docs ADD ROW ACCESS POLICY own ON (tenant);
+
+statement ok
+CREATE GROUP adm PREFIX '/adm';
+
+statement ok
+CREATE MIDDLEWARE guard BEFORE GROUP adm AS SELECT false AS allow, 401 AS status;
+
+statement ok
+CREATE ROUTE docs_list GET '/papers' REQUIRE keys AS SELECT id FROM docs;
+
+statement ok
+FROM quackapi_save();
+
+# As an earlier build could have saved them.
+statement ok
+UPDATE _quackapi.definitions SET definition = replace(definition, '$claims_sub', '$claim_sub') WHERE kind = 'row access policy';
+
+statement ok
+UPDATE _quackapi.definitions SET definition = replace(definition, '"adm"', '"nope"') WHERE kind = 'middleware';
+
+restart
+
+query II
+SELECT name, problem FROM quackapi_restore() WHERE problem IS NOT NULL ORDER BY name;
+----
+guard	group "nope" does not exist, so it never runs
+own	it uses $claim_sub, which a request could set, so every request to its table is refused until CREATE OR REPLACE corrects it
+
+statement ok
+FROM quackapi_add_api_key('keys', 'key-u', 'u');
+
+query I
+SELECT status FROM quackapi_request('GET', '/papers?claim_sub=y', headers := MAP {'X-API-Key': 'key-u'});
+----
+403

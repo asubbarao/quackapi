@@ -19,6 +19,7 @@
 #include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_policy.hpp"
+#include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
 
@@ -62,11 +63,11 @@ ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const strin
 	MiddlewareStatement statement;
 	auto &middleware = statement.middleware;
 	if (QuackapiConsumePrefix(rest, "DROP MIDDLEWARE")) {
-		if (!IsMiddlewareName(rest)) {
-			return ParserExtensionParseResult("DROP MIDDLEWARE expects a single name ([A-Za-z0-9_-], max 128 bytes)");
+		auto error = QuackapiConsumeLastName(rest, "DROP MIDDLEWARE", middleware.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		statement.drop = true;
-		middleware.name = rest;
 		return QuackapiStatement<MiddlewareStatement>::Parsed(std::move(statement));
 	}
 	if (!QuackapiConsumeCreate(rest, "MIDDLEWARE", statement.or_replace)) {
@@ -74,7 +75,10 @@ ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const strin
 		return ParserExtensionParseResult();
 	}
 
-	middleware.name = QuackapiConsumeToken(rest);
+	auto error = QuackapiConsumeName(rest, "CREATE MIDDLEWARE", middleware.name);
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
+	}
 	if (!IsMiddlewareName(middleware.name)) {
 		return ParserExtensionParseResult("Middleware name must use [A-Za-z0-9_-] and be at most 128 bytes");
 	}
@@ -86,9 +90,9 @@ ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const strin
 		return ParserExtensionParseResult("MIDDLEWARE phase must be BEFORE or AFTER");
 	}
 	if (QuackapiConsumeKeyword(rest, "GROUP")) {
-		middleware.group_name = QuackapiConsumeToken(rest);
-		if (!IsMiddlewareName(middleware.group_name)) {
-			return ParserExtensionParseResult("MIDDLEWARE GROUP expects a name using [A-Za-z0-9_-]");
+		error = QuackapiConsumeName(rest, "GROUP", middleware.group_name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 	}
 	if (!QuackapiConsumeKeyword(rest, "AS")) {
@@ -102,28 +106,6 @@ ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const strin
 	}
 	middleware.handler_sql = rest;
 	return QuackapiStatement<MiddlewareStatement>::Parsed(std::move(statement));
-}
-
-string MiddlewareStatement::Apply(ClientContext &context) {
-	auto &registry = QuackapiMiddlewareRegistry::Get(*context.db);
-	if (drop) {
-		if (!registry.Drop(middleware.name)) {
-			throw InvalidInputException("Middleware \"%s\" does not exist", middleware.name);
-		}
-		return StringUtil::Format("Dropped middleware %s", middleware.name);
-	}
-	// Compile on CREATE so malformed SQL is never registered. Preparation does
-	// not execute the statement; request values bind later through DuckDB's
-	// named-parameter API, never SQL string construction.
-	Connection con(*context.db);
-	auto prepared = con.Prepare(middleware.handler_sql);
-	if (prepared->HasError()) {
-		throw InvalidInputException("Invalid handler SQL for middleware \"%s\": %s", middleware.name,
-		                            prepared->GetError());
-	}
-	registry.Add(middleware, or_replace);
-	return StringUtil::Format("Middleware %s: %s%s", middleware.name, QuackapiMiddlewarePhaseName(middleware.phase),
-	                          middleware.group_name.empty() ? "" : " GROUP " + middleware.group_name);
 }
 
 bool IsClaimsParameter(const string &name, string &claim_key) {
@@ -160,12 +142,13 @@ void SetMiddlewareFailure(QuackapiMiddlewareContext &context, int32_t status = 5
 	context.middleware_failed = true;
 }
 
-bool GetMiddlewareResultColumns(const QueryResult &result, idx_t &allow_col, idx_t &status_col, idx_t &body_col,
-                                idx_t &header_name_col, idx_t &header_value_col) {
-	auto invalid = result.GetNames().size();
+//! False when these are not the columns of a middleware.
+bool GetMiddlewareResultColumns(const vector<Identifier> &names, const vector<LogicalType> &types, idx_t &allow_col,
+                                idx_t &status_col, idx_t &body_col, idx_t &header_name_col, idx_t &header_value_col) {
+	auto invalid = names.size();
 	allow_col = status_col = body_col = header_name_col = header_value_col = invalid;
-	for (idx_t col = 0; col < result.GetNames().size(); col++) {
-		auto lower = StringUtil::Lower(result.GetNames()[col].GetIdentifierName());
+	for (idx_t col = 0; col < names.size(); col++) {
+		auto lower = StringUtil::Lower(names[col].GetIdentifierName());
 		idx_t *slot = nullptr;
 		if (lower == "allow") {
 			slot = &allow_col;
@@ -185,24 +168,100 @@ bool GetMiddlewareResultColumns(const QueryResult &result, idx_t &allow_col, idx
 			*slot = col;
 		}
 	}
-	if (allow_col == invalid || allow_col >= result.GetTypes().size() ||
-	    result.GetTypes()[allow_col].id() != LogicalTypeId::BOOLEAN) {
+	if (allow_col == invalid || allow_col >= types.size() || types[allow_col].id() != LogicalTypeId::BOOLEAN) {
 		return false;
 	}
-	if ((status_col != invalid &&
-	     (status_col >= result.GetTypes().size() || result.GetTypes()[status_col].id() != LogicalTypeId::INTEGER)) ||
-	    (body_col != invalid &&
-	     (body_col >= result.GetTypes().size() || result.GetTypes()[body_col].id() != LogicalTypeId::VARCHAR)) ||
-	    (header_name_col != invalid && (header_name_col >= result.GetTypes().size() ||
-	                                    result.GetTypes()[header_name_col].id() != LogicalTypeId::VARCHAR)) ||
-	    (header_value_col != invalid && (header_value_col >= result.GetTypes().size() ||
-	                                     result.GetTypes()[header_value_col].id() != LogicalTypeId::VARCHAR))) {
+	if ((status_col != invalid && (status_col >= types.size() || types[status_col].id() != LogicalTypeId::INTEGER)) ||
+	    (body_col != invalid && (body_col >= types.size() || types[body_col].id() != LogicalTypeId::VARCHAR)) ||
+	    (header_name_col != invalid &&
+	     (header_name_col >= types.size() || types[header_name_col].id() != LogicalTypeId::VARCHAR)) ||
+	    (header_value_col != invalid &&
+	     (header_value_col >= types.size() || types[header_value_col].id() != LogicalTypeId::VARCHAR))) {
 		return false;
 	}
 	return (header_name_col == invalid) == (header_value_col == invalid);
 }
 
+//! The type of the request value a middleware reads as $name. INVALID when there is no such value.
+LogicalType RequestValueType(const string &name) {
+	string claim_key;
+	static const case_insensitive_set_t TEXT = {"request_id", "method",       "path",         "route",      "group",
+	                                            "client_ip",  "auth_subject", "headers_json", "query_json", "body"};
+	if (IsClaimsParameter(name, claim_key) || TEXT.find(name) != TEXT.end()) {
+		return LogicalType::VARCHAR;
+	}
+	if (StringUtil::CIEquals(name, "status")) {
+		return LogicalType::INTEGER;
+	}
+	return StringUtil::CIEquals(name, "elapsed_ms") ? LogicalType::BIGINT : LogicalType::INVALID;
+}
+
+string MiddlewareStatement::Apply(ClientContext &context) {
+	auto &registry = QuackapiMiddlewareRegistry::Get(*context.db);
+	if (drop) {
+		if (!registry.Drop(middleware.name)) {
+			throw InvalidInputException("Middleware \"%s\" does not exist", middleware.name);
+		}
+		return StringUtil::Format("Dropped middleware %s", middleware.name);
+	}
+	if (!middleware.group_name.empty()) {
+		// The name as the group has it. A middleware on a misspelled group would never run.
+		QuackapiGroup group;
+		if (!QuackapiState::Get(*context.db).GetGroup(middleware.group_name, group)) {
+			throw InvalidInputException("Group \"%s\" does not exist", middleware.group_name);
+		}
+		middleware.group_name = group.name;
+	}
+	Connection con(*context.db);
+	auto problem = QuackapiMiddlewareProblem(con, middleware.handler_sql);
+	if (!problem.empty()) {
+		throw InvalidInputException("Invalid handler SQL for middleware \"%s\": %s", middleware.name, problem);
+	}
+	registry.Add(middleware, or_replace);
+	return StringUtil::Format("Middleware %s: %s%s", middleware.name, QuackapiMiddlewarePhaseName(middleware.phase),
+	                          middleware.group_name.empty() ? "" : " GROUP " + middleware.group_name);
+}
+
 } // namespace
+
+string QuackapiMiddlewareProblem(Connection &con, const string &handler_sql) {
+	auto prepared = con.Prepare(handler_sql);
+	if (prepared->HasError()) {
+		return prepared->GetError();
+	}
+	// With the types of the values that a request brings, which decide the types of the answer.
+	string unknown;
+	auto typed = QuackapiReplaceParameters(handler_sql, [&](const string &name) {
+		auto type = RequestValueType(name);
+		if (type.id() == LogicalTypeId::INVALID) {
+			unknown = unknown.empty() ? name : unknown;
+			return "$" + name;
+		}
+		return "CAST(NULL AS " + type.ToString() + ")";
+	});
+	if (!unknown.empty()) {
+		return "it reads $" + unknown +
+		       ", which no request brings. There are $method, $path, $route, $group, $client_ip, $request_id, "
+		       "$auth_subject, $headers_json, $query_json, $body, $status, $elapsed_ms and $claims_*";
+	}
+	prepared = con.Prepare(typed);
+	if (prepared->HasError() || prepared->GetStatementProperties().return_type != StatementReturnType::QUERY_RESULT) {
+		// SQL that needs a value where NULL cannot be, or that returns no rows, which lets the request pass.
+		return string();
+	}
+	idx_t allow, status, body, header_name, header_value;
+	if (GetMiddlewareResultColumns(prepared->GetNames(), prepared->GetTypes(), allow, status, body, header_name,
+	                               header_value)) {
+		return string();
+	}
+	if (StringUtil::Contains(StringUtil::Lower(handler_sql), "error(") ||
+	    StringUtil::Contains(StringUtil::Lower(handler_sql), "error (")) {
+		// SELECT quackapi_error(403, 'Closed') WHERE ... refuses the request or answers with no rows.
+		return string();
+	}
+	return "it has to answer with a BOOLEAN column allow, and may add status INTEGER, body VARCHAR, or header_name and "
+	       "header_value VARCHAR";
+}
 
 string QuackapiMiddlewarePhaseName(QuackapiMiddlewarePhase phase) {
 	return phase == QuackapiMiddlewarePhase::AFTER ? "AFTER" : "BEFORE";
@@ -219,12 +278,13 @@ QuackapiMiddlewareRegistry &QuackapiMiddlewareRegistry::Get(DatabaseInstance &db
 void QuackapiMiddlewareRegistry::Add(const QuackapiMiddleware &middleware, bool or_replace) {
 	std::lock_guard<std::mutex> lock(mutex);
 	for (auto it = middlewares.begin(); it != middlewares.end(); ++it) {
-		if (it->name == middleware.name) {
+		if (QuackapiSameName(it->name, middleware.name)) {
 			if (!or_replace) {
 				throw InvalidInputException("Middleware \"%s\" already exists — use CREATE OR REPLACE MIDDLEWARE",
 				                            middleware.name);
 			}
 			auto replacement = middleware;
+			replacement.name = it->name;
 			replacement.registration_order = it->registration_order;
 			*it = std::move(replacement);
 			return;
@@ -242,7 +302,7 @@ void QuackapiMiddlewareRegistry::Add(const QuackapiMiddleware &middleware, bool 
 bool QuackapiMiddlewareRegistry::Drop(const string &name) {
 	std::lock_guard<std::mutex> lock(mutex);
 	for (auto it = middlewares.begin(); it != middlewares.end(); ++it) {
-		if (it->name == name) {
+		if (StringUtil::CIEquals(it->name, name)) {
 			middlewares.erase(it);
 			return true;
 		}
@@ -258,7 +318,7 @@ vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::Snapshot(QuackapiMiddlewa
 	auto append_scope = [&](bool global) {
 		for (auto &middleware : middlewares) {
 			if (middleware.phase == phase &&
-			    (global ? middleware.group_name.empty() : middleware.group_name == group_name)) {
+			    (global ? middleware.group_name.empty() : StringUtil::CIEquals(middleware.group_name, group_name))) {
 				result.push_back(middleware);
 			}
 		}
@@ -384,6 +444,11 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 				return false;
 			}
 
+			if (prepared->GetStatementProperties().return_type == StatementReturnType::CHANGED_ROWS) {
+				// An INSERT without RETURNING: its one row is a count, not an answer.
+				continue;
+			}
+
 			bool saw_rows = false;
 			bool contract_checked = false;
 			idx_t allow_col = 0, status_col = 0, body_col = 0, header_name_col = 0, header_value_col = 0;
@@ -400,8 +465,8 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 				}
 				saw_rows = true;
 				if (!contract_checked) {
-					if (!GetMiddlewareResultColumns(*result, allow_col, status_col, body_col, header_name_col,
-					                                header_value_col)) {
+					if (!GetMiddlewareResultColumns(result->GetNames(), result->GetTypes(), allow_col, status_col,
+					                                body_col, header_name_col, header_value_col)) {
 						SetMiddlewareFailure(context);
 						return false;
 					}

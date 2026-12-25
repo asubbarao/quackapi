@@ -489,17 +489,20 @@ ParserExtensionParseResult WebhookDdlParse(ParserExtensionInfo *, const string &
 	WebhookStatement statement;
 	auto &webhook = statement.webhook;
 	if (QuackapiConsumePrefix(rest, "DROP WEBHOOK")) {
-		if (!QuackapiIsSingleName(rest)) {
-			return ParserExtensionParseResult("DROP WEBHOOK expects a single webhook name");
+		auto error = QuackapiConsumeLastName(rest, "DROP WEBHOOK", webhook.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		statement.drop = true;
-		webhook.name = rest;
 		return QuackapiStatement<WebhookStatement>::Parsed(std::move(statement));
 	}
 	if (!QuackapiConsumeCreate(rest, "WEBHOOK", statement.or_replace)) {
 		return ParserExtensionParseResult();
 	}
-	webhook.name = QuackapiConsumeToken(rest);
+	auto name_error = QuackapiConsumeName(rest, "CREATE WEBHOOK", webhook.name);
+	if (!name_error.empty()) {
+		return ParserExtensionParseResult(name_error);
+	}
 	if (!QuackapiIsDashedName(webhook.name)) {
 		return ParserExtensionParseResult("Webhook name must be an identifier ([A-Za-z0-9_-]+)");
 	}
