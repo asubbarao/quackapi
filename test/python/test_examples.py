@@ -6,6 +6,7 @@ Every `curl` in a page's ```sh blocks must print exactly the `# ` line below it.
 `LOAD quackapi` is left as written, which is right for a duckdb that has quackapi linked in.
 """
 
+import json
 import re
 import signal
 import subprocess
@@ -100,10 +101,43 @@ def readme_quotes_the_example():
     assert route in (REPO / "examples/orders/app.sql").read_text(), "README.md quotes an outdated add_order route"
 
 
+def function_examples():
+    """Binds the example that duckdb_functions() shows for every function, without running it."""
+    examples = json.loads(
+        subprocess.run(
+            [*SHELL, "-json"],
+            input=f"""{LOAD}
+SELECT DISTINCT function_name AS name, function_type AS type, examples[1] AS sql FROM duckdb_functions()
+WHERE starts_with(function_name, 'quack');""",
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    for example in examples:
+        sql = example["sql"]
+        if not sql.startswith("CREATE "):
+            sql = "EXPLAIN " + (f"SELECT {sql};" if example["type"] == "scalar" else sql)
+        ran = subprocess.run(SHELL, input=f"{LOAD}\n{FOR_EXAMPLES}\n{sql}", capture_output=True, text=True)
+        assert ran.returncode == 0 and "Error" not in ran.stderr, f"{example['name']}: {sql}\n{ran.stderr}"
+    return len(examples)
+
+
+# What the examples of duckdb_functions() expect to be there.
+FOR_EXAMPLES = """
+CREATE TABLE items (id INTEGER, name VARCHAR);
+CREATE ROUTE items GET '/items' AS FROM items;
+CREATE AUTH site AS API_KEY;
+CREATE AUTH session AS JWT (SECRET 'a-secret-that-is-long-enough-for-this');
+CREATE QUEUE mail;
+"""
+
+
 if __name__ == "__main__":
     DUCKDB = str(Path(sys.argv[1]).resolve())
     LOAD = f"LOAD '{Path(sys.argv[2]).resolve()}';" if len(sys.argv) > 2 else "LOAD quackapi;"
     SHELL = [DUCKDB, "-unsigned", "-no-agent", "-init", "/dev/null"]
     readme_quotes_the_example()
     print(f"README.md: {quickstart()} commands answer as shown")
+    print(f"duckdb_functions(): {function_examples()} examples bind")
     print(f"examples/orders/README.md: {orders_example()} commands answer as shown, and added orders survive a restart")

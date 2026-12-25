@@ -26,7 +26,7 @@ cache.
 | Clause | The answer is kept |
 |--------|--------------------|
 | `CACHE` | until anything commits to a database that the query reads |
-| `CACHE TTL '30s'` | for 30 seconds, whatever happens to the data |
+| `CACHE TTL '30s'` | for 30 seconds after it was made, whatever happens to the data |
 
 With plain `CACHE`, a request that starts after a write has finished never sees the data from before it. That holds for
 writes from routes, from your own session and from any other connection in the same process.

@@ -1,8 +1,8 @@
 # Request budgets and admission limits
 
-QuackAPI separates SQL execution budgets from socket I/O timeouts. `TIMEOUT` on
-a route continues to configure socket reads and writes. It does not replace the
-query budget.
+Every request has a time limit for its SQL, `query_timeout_ms`, and one for each
+read from and write to the socket. `TIMEOUT` on a route replaces both for that
+route, so it can take more or less time than the server allows the others.
 
 ```sql
 SELECT * FROM quackapi_serve(

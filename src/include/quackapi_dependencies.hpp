@@ -36,6 +36,8 @@ struct QuackapiHandler {
 	string body_columns;
 	//! The columns that RETURNS declares.
 	vector<QuackapiReturnColumn> returns;
+	//! Set for a route of CREATE API FOR TABLE. Those that write make their SQL from the table as it is now.
+	shared_ptr<const QuackapiTableApi> table_api;
 };
 
 //! Every registered handler, in the order of the listing functions.

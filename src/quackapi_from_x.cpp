@@ -1,4 +1,6 @@
 #include "quackapi_from_x.hpp"
+
+#include "quackapi_function_docs.hpp"
 #include "quackapi_from_x_sql.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -287,8 +289,8 @@ TableFunction MakeFromXFunction(const string &name, const string &kind) {
 } // namespace
 
 void RegisterQuackapiFromXFunctions(ExtensionLoader &loader) {
-	loader.RegisterFunction(MakeFromXFunction("quack_from_routes", "routes"));
-	loader.RegisterFunction(MakeFromXFunction("quack_from_models", "models"));
+	QuackapiRegister(loader, MakeFromXFunction("quack_from_routes", "routes"));
+	QuackapiRegister(loader, MakeFromXFunction("quack_from_models", "models"));
 }
 
 } // namespace duckdb

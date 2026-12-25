@@ -308,25 +308,27 @@ ParserExtension MountDdlParserExtension() {
 }
 
 void RegisterQuackapiMountFunctions(ExtensionLoader &loader) {
-	loader.RegisterFunction(QuackapiListing<QuackapiMount>::Function(
-	    "quackapi_mounts", {},
-	    {{"name", LogicalType::VARCHAR},
-	     {"path", LogicalType::VARCHAR},
-	     {"target", LogicalType::VARCHAR},
-	     {"require_auth", LogicalType::VARCHAR},
-	     {"auth_optional", LogicalType::BOOLEAN},
-	     {"cors", LogicalType::VARCHAR},
-	     {"require_scope", LogicalType::VARCHAR}},
-	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotMounts(); },
-	    [](const QuackapiMount &mount) -> vector<Value> {
-		    return {Value(mount.name),
-		            Value(mount.path),
-		            Value(mount.target),
-		            Value(mount.require_auth),
-		            Value::BOOLEAN(mount.auth_optional),
-		            Value(mount.cors),
-		            Value(mount.require_scope)};
-	    }));
+	QuackapiRegister(loader, QuackapiListing<QuackapiMount>::Function(
+	                             "quackapi_mounts", {},
+	                             {{"name", LogicalType::VARCHAR},
+	                              {"path", LogicalType::VARCHAR},
+	                              {"target", LogicalType::VARCHAR},
+	                              {"require_auth", LogicalType::VARCHAR},
+	                              {"auth_optional", LogicalType::BOOLEAN},
+	                              {"cors", LogicalType::VARCHAR},
+	                              {"require_scope", LogicalType::VARCHAR}},
+	                             [](ClientContext &context, const vector<Value> &) {
+		                             return QuackapiState::Get(*context.db).SnapshotMounts();
+	                             },
+	                             [](const QuackapiMount &mount) -> vector<Value> {
+		                             return {Value(mount.name),
+		                                     Value(mount.path),
+		                                     Value(mount.target),
+		                                     Value(mount.require_auth),
+		                                     Value::BOOLEAN(mount.auth_optional),
+		                                     Value(mount.cors),
+		                                     Value(mount.require_scope)};
+	                             }));
 }
 
 } // namespace duckdb

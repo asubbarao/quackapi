@@ -13,6 +13,9 @@ class ExtensionLoader;
 //! ALTER TABLE … ADD/DROP ROW ACCESS POLICY, ALTER TABLE … SET/UNSET MASKING POLICY.
 ParserExtension PolicyDdlParserExtension();
 
+//! Refuses ALTER statements that rename a table or column away from its policy.
+void RegisterQuackapiPolicyGuard(DatabaseInstance &db);
+
 TableFunction GetQuackapiPoliciesFunction();
 
 //! Rewrite handler SQL so parsed references to policy-bound base tables become

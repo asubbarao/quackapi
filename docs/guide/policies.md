@@ -128,7 +128,15 @@ Where that matters, use random keys such as `uuid()`, and let callers write thro
 
 Every 403 from a policy writes the reason and the SQL to the server's error output. The client gets only the 403.
 
-A policy belongs to the table under every name it has: `orders`, `main.orders` and `mydb.orders` are the same table. Renaming a table does not move its policy, so bind it again after a rename.
+A policy belongs to the table under every name it has: `orders`, `main.orders` and `mydb.orders` are the same table. A policy goes by name, so a table that has one, a column that it reads or masks, and an attached database around them cannot be renamed until you take the policy off:
+
+```sql
+ALTER TABLE pol_orders DROP ROW ACCESS POLICY tenant_isolation;
+ALTER TABLE pol_orders RENAME TO pol_sales;
+ALTER TABLE pol_sales ADD ROW ACCESS POLICY tenant_isolation ON (tenant_id);
+```
+
+Do this while no server is running, because the rows are open to every route between the first line and the last. `DROP ROW ACCESS POLICY <name>` without a table removes the policy from every table that has it.
 
 With [one database per tenant](auth.md#one-database-per-tenant), a policy on one tenant's table protects the table of that name in every tenant's database.
 
@@ -159,8 +167,10 @@ CREATE [OR REPLACE] MASKING POLICY <name>
   ON <type>
   USING (<expr using val and $claims_*>);
 
-ALTER TABLE <t> ADD ROW ACCESS POLICY <name> ON (<cols>);
+ALTER TABLE <t> ADD [OR REPLACE] ROW ACCESS POLICY <name> ON (<cols>);
+ALTER TABLE <t> DROP ROW ACCESS POLICY <name>;
 ALTER TABLE <t> MODIFY COLUMN <col> SET MASKING POLICY <name>;
+ALTER TABLE <t> MODIFY COLUMN <col> UNSET MASKING POLICY;
 
 DROP ROW ACCESS POLICY <name>;
 DROP MASKING POLICY <name>;

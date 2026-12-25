@@ -1,6 +1,7 @@
 #include "quackapi_server.hpp"
 #include "quackapi_query_log.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 #include <chrono>
 #include <cmath>
@@ -4309,6 +4310,13 @@ struct QuackapiRequestRun {
 	bool handler_answered = false;
 };
 
+//! How long the SQL of this request may take: the route's TIMEOUT, or else the server's query_timeout_ms.
+static int64_t QueryTimeoutMs(const QuackapiRequestRun &run, const QuackapiServeOptions &options) {
+	return run.match.matched && run.match.route && run.match.route->timeout_sec > 0
+	           ? static_cast<int64_t>(run.match.route->timeout_sec) * 1000
+	           : options.query_timeout_ms;
+}
+
 //! Keeps the request and its answer when quackapi_record() asked for them.
 static void RecordExchange(const QuackapiRequestRun &run) {
 	if (!run.state || !run.match.matched || run.job || !run.auth_result || !run.state->Recorder().Active()) {
@@ -4457,7 +4465,7 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			SetJson(res, 503, "{\"detail\":\"Request cancelled\"}");
 		}
 		if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() >=
-		    options.query_timeout_ms) {
+		    (current_run ? QueryTimeoutMs(*current_run, options) : options.query_timeout_ms)) {
 			res.headers.erase("Content-Encoding");
 			SetJson(res, 504, "{\"detail\":\"Query execution deadline exceeded\"}");
 		} else if (res.body.size() > static_cast<size_t>(options.max_response_bytes)) {
@@ -4851,7 +4859,16 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 	// Exact-path only: the trailing-slash form falls through to normal route
 	// matching below, which 307-redirects to the registered "/health"/"/healthz"
 	// route (Starlette redirect_slashes policy — see trailing_slash.test.sh).
-	if (options.health_routes && (req.method == "GET" || req.method == "HEAD")) {
+	// An app's own GET route at the same path wins.
+	auto taken = [&]() {
+		auto routes = QuackapiState::Get(*db).LiveRoutes();
+		return std::any_of(routes->begin(), routes->end(), [&](const QuackapiRoute &route) {
+			return route.method == "GET" && route.pattern == req.path &&
+			       !StringUtil::StartsWith(route.name, "__quackapi_");
+		});
+	};
+	if (options.health_routes && (req.method == "GET" || req.method == "HEAD") &&
+	    (req.path == "/health" || req.path == "/healthz") && !taken()) {
 		if (req.path == "/health") {
 			route_name = "health";
 			route_path = "/health";
@@ -5584,9 +5601,8 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 		run.cache_clock = qa_state.ResponseCache().Clock().Now();
 	}
 
-	// Per-route IO timeout (CREATE ROUTE … TIMEOUT / WITH (timeout_sec := N)).
-	// Extends httplib SocketStream select deadlines + SO_RCVTIMEO/SO_SNDTIMEO for
-	// this connection through handler execute and response write.
+	// CREATE ROUTE … TIMEOUT / WITH (timeout_sec := N): for the handler's SQL see QueryTimeoutMs. This sets the
+	// SocketStream select deadlines and SO_RCVTIMEO/SO_SNDTIMEO of the connection while the answer is written.
 	if (match.route->timeout_sec > 0) {
 		ApplyRouteIoTimeout(static_cast<time_t>(match.route->timeout_sec));
 	}
@@ -5720,7 +5736,7 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 		con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
 		const auto elapsed_ms =
 		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-		QuackapiQueryDeadline deadline(con, std::max<int64_t>(1, options.query_timeout_ms - elapsed_ms));
+		QuackapiQueryDeadline deadline(con, std::max<int64_t>(1, QueryTimeoutMs(run, options) - elapsed_ms));
 		run.live_request.Querying(deadline);
 		// Synthetic quackapi_request calls have no socket; httplib's default
 		// callback reports closed. The real socket remains owned by httplib until
@@ -5728,7 +5744,7 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 		if (options.cancel_on_disconnect && quackapi_tls_sock != INVALID_SOCKET && req.remote_port >= 0) {
 			deadline.WatchDisconnect(req.is_connection_closed);
 		}
-		QuackapiSetServingBudget(con, options.query_timeout_ms, options.max_response_bytes);
+		QuackapiSetServingBudget(con, QueryTimeoutMs(run, options), options.max_response_bytes);
 		QuackapiSetNesting(con, options.nesting);
 		auto &middleware_registry = QuackapiMiddlewareRegistry::Get(*db);
 		if (!middleware_registry.Snapshot(QuackapiMiddlewarePhase::BEFORE, match.route->group_name).empty() ||
@@ -5746,7 +5762,7 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 			if (subject != auth_result.claims.end()) {
 				context->auth_subject = subject->second;
 			}
-			context->timeout_ms = options.query_timeout_ms;
+			context->timeout_ms = QueryTimeoutMs(run, options);
 			context->elapsed_ms = elapsed_ms;
 			context->headers_json = PairsToJsonObject(req.headers);
 			context->query_json = PairsToJsonObject(req.params);
@@ -7271,6 +7287,12 @@ static void KeepAnswer(void *argument) {
 		}
 		answer->body = res.body;
 		answer->etag = QuackapiMakeETag(res.body);
+		// The time counts from now: an answer that takes longer to make than it is kept would never be used.
+		answer->created_at = Timestamp::GetCurrentTimestamp();
+		answer->created = std::chrono::steady_clock::now();
+		if (run.match.route->cache_ttl_ms > 0) {
+			answer->expires = answer->created + std::chrono::milliseconds(run.match.route->cache_ttl_ms);
+		}
 		SetCacheHeaders(res, *run.match.route, answer->etag, "MISS");
 		claim->cache.Publish(claim->key, answer, claim->max_bytes);
 		claim->published = true;
@@ -7351,11 +7373,6 @@ bool QuackapiHttpServer::AnswerFromCache(QuackapiRequestRun &run, QuackapiRouteR
 		draft.tables = std::move(reads.tables);
 	}
 	draft.route = match.route->name;
-	draft.created_at = Timestamp::GetCurrentTimestamp();
-	draft.created = std::chrono::steady_clock::now();
-	if (match.route->cache_ttl_ms > 0) {
-		draft.expires = draft.created + std::chrono::milliseconds(match.route->cache_ttl_ms);
-	}
 	claim->max_bytes = NumericCast<idx_t>(max_bytes);
 	claim->next_step = run.finish_step;
 	claim->next_argument = run.finish_argument;
@@ -7639,7 +7656,7 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	// Its own connection, because the rows outlive this call.
 	auto stream_con = make_shared_ptr<Connection>(*run.db);
 	stream_con->context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
-	QuackapiSetServingBudget(*stream_con, options.query_timeout_ms, options.max_response_bytes);
+	QuackapiSetServingBudget(*stream_con, QueryTimeoutMs(run, options), options.max_response_bytes);
 	QuackapiSetNesting(*stream_con, options.nesting);
 	QuackapiEnterTenant(*stream_con, QuackapiGetTenant(*route.con->context));
 	if (match.route->body_arrow) {
@@ -7649,7 +7666,7 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	shared_ptr<QuackapiRowStream> rows;
 	bool more;
 	{
-		QuackapiQueryDeadline first_rows(*stream_con, options.query_timeout_ms);
+		QuackapiQueryDeadline first_rows(*stream_con, QueryTimeoutMs(run, options));
 		run.live_request.Querying(first_rows);
 		if (*route.body_format == BodyFormat::ARROW) {
 			rows = make_shared_ptr<QuackapiArrowStream>(stream_con, *route.handler_sql, *route.named_values);
@@ -7734,8 +7751,8 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 	const auto status = res.status;
 	res.set_chunked_content_provider(
 	    content_type,
-	    [this, source, compressor, sent_bytes, place, piece = std::move(first),
-	     more](size_t, quackapi_httplib::DataSink &sink) mutable -> bool {
+	    [this, source, compressor, sent_bytes, place, piece = std::move(first), more,
+	     query_timeout_ms = QueryTimeoutMs(run, options)](size_t, quackapi_httplib::DataSink &sink) mutable -> bool {
 		    // Returning false drops the connection without the closing chunk, so that a client can tell a
 		    // failed answer from a complete one.
 		    // A stopping server finishes what it has begun, until the drain time is over and cancels it.
@@ -7746,7 +7763,7 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 			    if (piece.empty() && more) {
 				    unique_ptr<QuackapiQueryDeadline> deadline;
 				    if (auto connection = source->RunsOn()) {
-					    deadline = make_uniq<QuackapiQueryDeadline>(*connection, options.query_timeout_ms);
+					    deadline = make_uniq<QuackapiQueryDeadline>(*connection, query_timeout_ms);
 				    }
 				    more = source->Next(piece);
 			    }
@@ -8204,8 +8221,7 @@ QuackapiHandlerPath QuackapiDescribeHandler(DatabaseInstance &db, const Quackapi
 	if (QuackapiExecRouteParam(route.handler_sql, parameter)) {
 		return {Path::REQUEST_SQL, "Each request brings its own SQL in $" + parameter + "."};
 	}
-	if (route.table_api && route.table_api->operation != QuackapiTableOperation::LIST &&
-	    route.table_api->operation != QuackapiTableOperation::GET) {
+	if (route.table_api && QuackapiTableRouteWrites(*route.table_api)) {
 		return {Path::PLANNED, "DuckDB plans it once per request, because it changes data."};
 	}
 	if (QuackapiScript::Is(route.handler_sql)) {

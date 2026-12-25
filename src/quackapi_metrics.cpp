@@ -184,27 +184,28 @@ void TextExec(DataChunk &args, ExpressionState &state, Vector &result) {
 } // namespace
 
 void RegisterQuackapiMetricsFunctions(ExtensionLoader &loader) {
-	loader.RegisterFunction(QuackapiListing<Sample>::Function(
-	    "quackapi_metrics", {},
-	    {{"name", LogicalType::VARCHAR},
-	     {"type", LogicalType::VARCHAR},
-	     {"help", LogicalType::VARCHAR},
-	     {"labels", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)},
-	     {"value", LogicalType::DOUBLE}},
-	    [](ClientContext &context, const vector<Value> &) { return Collect(context); },
-	    [](const Sample &sample) -> vector<Value> {
-		    vector<Value> keys, values;
-		    for (auto &label : sample.labels) {
-			    keys.emplace_back(label.first);
-			    values.emplace_back(label.second);
-		    }
-		    return {Value(sample.Name()), Value(sample.family.type), Value(sample.family.help),
-		            Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values)),
-		            Value::DOUBLE(sample.value)};
-	    }));
+	QuackapiRegister(loader, QuackapiListing<Sample>::Function(
+	                             "quackapi_metrics", {},
+	                             {{"name", LogicalType::VARCHAR},
+	                              {"type", LogicalType::VARCHAR},
+	                              {"help", LogicalType::VARCHAR},
+	                              {"labels", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)},
+	                              {"value", LogicalType::DOUBLE}},
+	                             [](ClientContext &context, const vector<Value> &) { return Collect(context); },
+	                             [](const Sample &sample) -> vector<Value> {
+		                             vector<Value> keys, values;
+		                             for (auto &label : sample.labels) {
+			                             keys.emplace_back(label.first);
+			                             values.emplace_back(label.second);
+		                             }
+		                             return {Value(sample.Name()), Value(sample.family.type), Value(sample.family.help),
+		                                     Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys),
+		                                                std::move(values)),
+		                                     Value::DOUBLE(sample.value)};
+	                             }));
 	ScalarFunction text("quackapi_metrics_text", {}, LogicalType::VARCHAR, TextExec);
 	text.SetVolatile();
-	loader.RegisterFunction(text);
+	QuackapiRegister(loader, text);
 }
 
 } // namespace duckdb

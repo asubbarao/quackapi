@@ -665,7 +665,7 @@ void RegisterQuackapiQueueFunctions(ExtensionLoader &loader) {
 	TableFunctionSet dequeue_set("quackapi_dequeue");
 	dequeue_set.AddFunction(DequeueFunction({LogicalType::VARCHAR}));
 	dequeue_set.AddFunction(DequeueFunction({LogicalType::VARCHAR, LogicalType::INTEGER}));
-	loader.RegisterFunction(dequeue_set);
+	QuackapiRegister(loader, dequeue_set);
 
 	// Delivery ownership is mandatory. The retired two-argument form could let
 	// an expired worker complete a newer delivery of the same job.
@@ -693,24 +693,24 @@ void RegisterQuackapiQueueFunctions(ExtensionLoader &loader) {
 	                             LogicalType::BOOLEAN, RenewScalar)));
 
 	// queues() inspection
-	loader.RegisterFunction(
-	    QuackapiListing<QueueEntry>::Function("quackapi_queues", {},
-	                                          {{"name", LogicalType::VARCHAR},
-	                                           {"depth", LogicalType::BIGINT},
-	                                           {"in_flight", LogicalType::BIGINT},
-	                                           {"dead", LogicalType::BIGINT},
-	                                           {"max_attempts", LogicalType::INTEGER},
-	                                           {"visibility_timeout_sec", LogicalType::INTEGER},
-	                                           {"backoff_base_sec", LogicalType::INTEGER}},
-	                                          SnapshotQueueEntries, [](const QueueEntry &entry) -> vector<Value> {
-		                                          return {Value(entry.queue.name),
-		                                                  Value::BIGINT(entry.depth),
-		                                                  Value::BIGINT(entry.in_flight),
-		                                                  Value::BIGINT(entry.dead),
-		                                                  Value::INTEGER(entry.queue.max_attempts),
-		                                                  Value::INTEGER(entry.queue.visibility_timeout_sec),
-		                                                  Value::INTEGER(entry.queue.backoff_base_sec)};
-	                                          }));
+	QuackapiRegister(loader, QuackapiListing<QueueEntry>::Function(
+	                             "quackapi_queues", {},
+	                             {{"name", LogicalType::VARCHAR},
+	                              {"depth", LogicalType::BIGINT},
+	                              {"in_flight", LogicalType::BIGINT},
+	                              {"dead", LogicalType::BIGINT},
+	                              {"max_attempts", LogicalType::INTEGER},
+	                              {"visibility_timeout_sec", LogicalType::INTEGER},
+	                              {"backoff_base_sec", LogicalType::INTEGER}},
+	                             SnapshotQueueEntries, [](const QueueEntry &entry) -> vector<Value> {
+		                             return {Value(entry.queue.name),
+		                                     Value::BIGINT(entry.depth),
+		                                     Value::BIGINT(entry.in_flight),
+		                                     Value::BIGINT(entry.dead),
+		                                     Value::INTEGER(entry.queue.max_attempts),
+		                                     Value::INTEGER(entry.queue.visibility_timeout_sec),
+		                                     Value::INTEGER(entry.queue.backoff_base_sec)};
+	                             }));
 }
 
 } // namespace duckdb

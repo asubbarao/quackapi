@@ -1,0 +1,143 @@
+# name: test/sql/quackapi_policy_names.test
+# description: A rename cannot leave a policy behind, and a mask keeps the column in its place
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE TABLE orders(id INTEGER, owner VARCHAR, item VARCHAR);
+
+statement ok
+INSERT INTO orders VALUES (1, 'alice', 'pen'), (2, 'bob', 'ink');
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('keys', 'ka', 'alice');
+
+statement ok
+CREATE MACRO answer(path) AS TABLE
+SELECT status, replace(trim(decode(body), chr(10)), chr(10), ' / ') AS body FROM quackapi_request('GET', path, headers := MAP {'X-API-Key': 'ka'});
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (o VARCHAR) RETURNS BOOLEAN USING (o = $claims_sub);
+
+statement ok
+CREATE MASKING POLICY hidden ON VARCHAR USING ('***');
+
+# --- A mask in the middle -----------------------------------------------------
+
+statement ok
+ALTER TABLE orders MODIFY COLUMN owner SET MASKING POLICY hidden;
+
+statement ok
+CREATE ROUTE all_columns GET '/orders' REQUIRE keys FORMAT csv AS SELECT * FROM orders ORDER BY id;
+
+query II
+FROM answer('/orders');
+----
+200	id,owner,item / 1,***,pen / 2,***,ink
+
+statement ok
+CREATE TABLE copied(id INTEGER, owner VARCHAR, item VARCHAR);
+
+# SELECT * lines up with a table of the same columns.
+statement ok
+CREATE ROUTE copy_all GET '/copy' REQUIRE keys AS INSERT INTO copied SELECT * FROM orders;
+
+query I
+SELECT status FROM answer('/copy');
+----
+200
+
+query III
+FROM copied ORDER BY id;
+----
+1	***	pen
+2	***	ink
+
+# --- Renames ------------------------------------------------------------------
+
+statement error
+ALTER TABLE orders RENAME TO sales;
+----
+masking policy "hidden" goes by its name
+
+statement error
+ALTER TABLE orders RENAME COLUMN owner TO who;
+----
+Cannot rename column "owner": masking policy "hidden"
+
+statement ok
+ALTER TABLE orders RENAME COLUMN item TO thing;
+
+statement ok
+ALTER TABLE orders MODIFY COLUMN owner UNSET MASKING POLICY;
+
+statement ok
+ALTER TABLE orders ADD ROW ACCESS POLICY own ON (owner);
+
+statement error
+ALTER TABLE main.orders RENAME TO sales;
+----
+row access policy "own" goes by its name
+
+statement error
+ALTER TABLE orders RENAME owner TO who;
+----
+row access policy "own"
+
+# Other changes to the table are fine.
+statement ok
+ALTER TABLE orders ADD COLUMN note VARCHAR;
+
+query II
+FROM answer('/orders');
+----
+200	id,owner,thing,note / 1,alice,pen,
+
+statement ok
+ALTER TABLE orders DROP ROW ACCESS POLICY own;
+
+statement ok
+ALTER TABLE orders RENAME TO sales;
+
+statement ok
+ALTER TABLE sales RENAME COLUMN owner TO who;
+
+# --- An attached database, and a table of the same transaction ----------------
+
+statement ok
+ATTACH ':memory:' AS shop;
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE shop.items(id INTEGER, owner VARCHAR);
+
+statement ok
+ALTER TABLE shop.items ADD ROW ACCESS POLICY own ON (owner);
+
+statement error
+ALTER TABLE shop.items RENAME TO things;
+----
+row access policy "own" goes by its name
+
+statement ok
+ROLLBACK;
+
+statement ok
+CREATE TABLE shop.items(id INTEGER, owner VARCHAR);
+
+statement error
+ALTER DATABASE shop SET ALIAS TO store;
+----
+Cannot rename database "shop"
+
+statement ok
+DROP ROW ACCESS POLICY own;
+
+statement ok
+ALTER DATABASE shop SET ALIAS TO store;

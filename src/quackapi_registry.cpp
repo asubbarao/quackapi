@@ -159,6 +159,11 @@ static void CheckOptional(const char *kind, const string &name, bool auth_option
 	}
 }
 
+//! Routes that quackapi_serve registers by itself: /health and /healthz.
+static bool IsBuiltInRoute(const QuackapiRoute &route) {
+	return StringUtil::StartsWith(route.name, "__quackapi_");
+}
+
 //! Called with routes_mutex held. No route becomes visible on failure.
 void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes,
                                       bool or_replace) {
@@ -168,6 +173,20 @@ void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vect
 			                            route.name);
 		}
 		CheckOptional("Route", route.name, route.auth_optional, route.require_scope);
+		// A built-in route gives way to one of the user's, whichever comes first.
+		auto same_path = [&](const QuackapiRoute &other) {
+			return other.name != route.name && other.method == route.method && other.pattern == route.pattern;
+		};
+		if (IsBuiltInRoute(route)) {
+			if (std::any_of(proposed.begin(), proposed.end(), same_path)) {
+				continue;
+			}
+		} else {
+			proposed.erase(
+			    std::remove_if(proposed.begin(), proposed.end(),
+			                   [&](const QuackapiRoute &other) { return IsBuiltInRoute(other) && same_path(other); }),
+			    proposed.end());
+		}
 		auto existing = proposed.end();
 		for (auto it = proposed.begin(); it != proposed.end(); ++it) {
 			if (it->name == route.name) {

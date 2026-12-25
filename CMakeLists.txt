@@ -83,6 +83,7 @@ set(EXTENSION_SOURCES
     src/quackapi_mcp.cpp
     src/quackapi_mount.cpp
     src/quackapi_queue.cpp
+    src/quackapi_function_docs.cpp
     src/quackapi_recording.cpp
     src/quackapi_replay.cpp
     src/quackapi_route_call.cpp

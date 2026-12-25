@@ -568,74 +568,75 @@ ParserExtension GraphqlDdlParserExtension() {
 
 void RegisterQuackapiGraphql(ExtensionLoader &loader) {
 	const auto TEXTS = LogicalType::LIST(LogicalType::VARCHAR);
-	loader.RegisterFunction(QuackapiListing<vector<Value>>::Function("quackapi_graphql_tables", {},
-	                                                                 {{"mode", LogicalType::VARCHAR},
-	                                                                  {"table_name", LogicalType::VARCHAR},
-	                                                                  {"writes", TEXTS},
-	                                                                  {"route_name", LogicalType::VARCHAR}},
-	                                                                 SnapshotGraphqlTableEntries,
-	                                                                 [](const vector<Value> &entry) { return entry; }));
-	loader.RegisterFunction(QuackapiListing<QuackapiGraphqlRelation>::Function(
-	    "quackapi_graphql_relations", {},
-	    {{"name", LogicalType::VARCHAR},
-	     {"table_name", LogicalType::VARCHAR},
-	     {"columns", TEXTS},
-	     {"referenced_table", LogicalType::VARCHAR},
-	     {"referenced_columns", TEXTS},
-	     {"inverse", LogicalType::VARCHAR}},
-	    [](ClientContext &context, const vector<Value> &) {
-		    return QuackapiState::Get(*context.db).SnapshotGraphqlRelations();
-	    },
-	    [](const QuackapiGraphqlRelation &relation) -> vector<Value> {
-		    return {Value(relation.name),
-		            Value(relation.table),
-		            TextList(relation.columns),
-		            Value(relation.target),
-		            TextList(relation.target_columns),
-		            relation.inverse.empty() ? Value() : Value(relation.inverse)};
-	    }));
-	loader.RegisterFunction(QuackapiListing<QuackapiGraphqlRoute>::Function(
-	    "quackapi_graphql_routes", {},
-	    {{"name", LogicalType::VARCHAR},
-	     {"method", LogicalType::VARCHAR},
-	     {"path", LogicalType::VARCHAR},
-	     {"tables", TEXTS},
-	     {"require_auth", LogicalType::VARCHAR},
-	     {"limit", LogicalType::BIGINT},
-	     {"writable_tables", TEXTS},
-	     {"max_depth", LogicalType::BIGINT},
-	     {"max_rows", LogicalType::BIGINT},
-	     {"introspection", LogicalType::BOOLEAN},
-	     {"routes", TEXTS},
-	     {"require_scope", LogicalType::VARCHAR}},
-	    [](ClientContext &context, const vector<Value> &) {
-		    return QuackapiState::Get(*context.db).SnapshotGraphqlRoutes();
-	    },
-	    [](const QuackapiGraphqlRoute &route) -> vector<Value> {
-		    vector<string> tables, writable, routes;
-		    for (auto &table : route.tables) {
-			    (table.is_route ? routes : tables).push_back(table.name);
-			    if (!table.writes.empty()) {
-				    writable.push_back(table.name);
-			    }
-		    }
-		    // NULL where the global setting decides.
-		    auto number = [](idx_t value) {
-			    return value == 0 ? Value() : Value::BIGINT(NumericCast<int64_t>(value));
-		    };
-		    return {Value(route.name),
-		            Value(route.method),
-		            Value(route.path),
-		            TextList(tables),
-		            route.require_auth.empty() ? Value() : Value(route.require_auth),
-		            number(route.limit),
-		            TextList(writable),
-		            number(route.max_depth),
-		            number(route.max_rows),
-		            route.introspection.empty() ? Value() : Value::BOOLEAN(route.introspection == "true"),
-		            TextList(routes),
-		            route.require_scope.empty() ? Value() : Value(route.require_scope)};
-	    }));
+	QuackapiRegister(loader, QuackapiListing<vector<Value>>::Function(
+	                             "quackapi_graphql_tables", {},
+	                             {{"mode", LogicalType::VARCHAR},
+	                              {"table_name", LogicalType::VARCHAR},
+	                              {"writes", TEXTS},
+	                              {"route_name", LogicalType::VARCHAR}},
+	                             SnapshotGraphqlTableEntries, [](const vector<Value> &entry) { return entry; }));
+	QuackapiRegister(loader, QuackapiListing<QuackapiGraphqlRelation>::Function(
+	                             "quackapi_graphql_relations", {},
+	                             {{"name", LogicalType::VARCHAR},
+	                              {"table_name", LogicalType::VARCHAR},
+	                              {"columns", TEXTS},
+	                              {"referenced_table", LogicalType::VARCHAR},
+	                              {"referenced_columns", TEXTS},
+	                              {"inverse", LogicalType::VARCHAR}},
+	                             [](ClientContext &context, const vector<Value> &) {
+		                             return QuackapiState::Get(*context.db).SnapshotGraphqlRelations();
+	                             },
+	                             [](const QuackapiGraphqlRelation &relation) -> vector<Value> {
+		                             return {Value(relation.name),
+		                                     Value(relation.table),
+		                                     TextList(relation.columns),
+		                                     Value(relation.target),
+		                                     TextList(relation.target_columns),
+		                                     relation.inverse.empty() ? Value() : Value(relation.inverse)};
+	                             }));
+	QuackapiRegister(
+	    loader, QuackapiListing<QuackapiGraphqlRoute>::Function(
+	                "quackapi_graphql_routes", {},
+	                {{"name", LogicalType::VARCHAR},
+	                 {"method", LogicalType::VARCHAR},
+	                 {"path", LogicalType::VARCHAR},
+	                 {"tables", TEXTS},
+	                 {"require_auth", LogicalType::VARCHAR},
+	                 {"limit", LogicalType::BIGINT},
+	                 {"writable_tables", TEXTS},
+	                 {"max_depth", LogicalType::BIGINT},
+	                 {"max_rows", LogicalType::BIGINT},
+	                 {"introspection", LogicalType::BOOLEAN},
+	                 {"routes", TEXTS},
+	                 {"require_scope", LogicalType::VARCHAR}},
+	                [](ClientContext &context, const vector<Value> &) {
+		                return QuackapiState::Get(*context.db).SnapshotGraphqlRoutes();
+	                },
+	                [](const QuackapiGraphqlRoute &route) -> vector<Value> {
+		                vector<string> tables, writable, routes;
+		                for (auto &table : route.tables) {
+			                (table.is_route ? routes : tables).push_back(table.name);
+			                if (!table.writes.empty()) {
+				                writable.push_back(table.name);
+			                }
+		                }
+		                // NULL where the global setting decides.
+		                auto number = [](idx_t value) {
+			                return value == 0 ? Value() : Value::BIGINT(NumericCast<int64_t>(value));
+		                };
+		                return {Value(route.name),
+		                        Value(route.method),
+		                        Value(route.path),
+		                        TextList(tables),
+		                        route.require_auth.empty() ? Value() : Value(route.require_auth),
+		                        number(route.limit),
+		                        TextList(writable),
+		                        number(route.max_depth),
+		                        number(route.max_rows),
+		                        route.introspection.empty() ? Value() : Value::BOOLEAN(route.introspection == "true"),
+		                        TextList(routes),
+		                        route.require_scope.empty() ? Value() : Value(route.require_scope)};
+	                }));
 
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	config.AddExtensionOption(

@@ -693,66 +693,67 @@ void RegisterQuackapiRecordingFunctions(ExtensionLoader &loader) {
 	AddNamedParameter(record, "secrets", LogicalType::LIST(LogicalType::VARCHAR));
 	AddNamedParameter(record, "max_bytes", LogicalType::BIGINT);
 	AddNamedParameter(record, "max_body_bytes", LogicalType::BIGINT);
-	loader.RegisterFunction(record);
-	loader.RegisterFunction(QuackapiListing<QuackapiRecordingStatus>::Function(
-	    "quackapi_record_stop", {}, StatusColumns(),
-	    [](ClientContext &context, const vector<Value> &) {
-		    auto &recorder = QuackapiState::Get(*context.db).Recorder();
-		    recorder.Stop();
-		    return vector<QuackapiRecordingStatus> {recorder.Status()};
-	    },
-	    StatusRow));
-	loader.RegisterFunction(QuackapiListing<QuackapiRecordingStatus>::Function(
-	    "quackapi_record_status", {}, StatusColumns(),
-	    [](ClientContext &context, const vector<Value> &) {
-		    return vector<QuackapiRecordingStatus> {QuackapiState::Get(*context.db).Recorder().Status()};
-	    },
-	    StatusRow));
-	loader.RegisterFunction(QuackapiListing<QuackapiRecordedRequest>::Function(
-	    "quackapi_recorded", {},
-	    {{"id", LogicalType::BIGINT},
-	     {"recorded_at", LogicalType::TIMESTAMP_TZ},
-	     {"request_id", LogicalType::VARCHAR},
-	     {"route", LogicalType::VARCHAR},
-	     {"method", LogicalType::VARCHAR},
-	     {"path", LogicalType::VARCHAR},
-	     {"query", LogicalType::VARCHAR},
-	     {"headers", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)},
-	     {"body", LogicalType::VARCHAR},
-	     {"signed_in", LogicalType::BOOLEAN},
-	     {"claims", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)},
-	     {"status", LogicalType::INTEGER},
-	     {"answer_type", LogicalType::VARCHAR},
-	     {"answer", LogicalType::VARCHAR},
-	     {"answer_sha256", LogicalType::VARCHAR},
-	     {"answer_bytes", LogicalType::BIGINT},
-	     {"location", LogicalType::VARCHAR},
-	     {"duration_ms", LogicalType::DOUBLE},
-	     {"left_out", LogicalType::LIST(LogicalType::VARCHAR)}},
-	    [](ClientContext &context, const vector<Value> &) {
-		    return QuackapiState::Get(*context.db).Recorder().Snapshot();
-	    },
-	    [](const QuackapiRecordedRequest &request) -> vector<Value> {
-		    return {Value::BIGINT(request.id),
-		            Value::TIMESTAMPTZ(timestamp_tz_t(request.recorded_at_micros)),
-		            TextOrNull(request.request_id),
-		            Value(request.route),
-		            Value(request.method),
-		            Value(request.path),
-		            TextOrNull(request.query),
-		            TextMap(request.headers),
-		            TextOrNull(request.body),
-		            Value::BOOLEAN(request.signed_in),
-		            TextMap(request.claims),
-		            Value::INTEGER(request.status),
-		            TextOrNull(request.answer_type),
-		            request.has_answer ? Value(request.answer) : Value(LogicalType::VARCHAR),
-		            TextOrNull(request.answer_sha256),
-		            Value::BIGINT(request.answer_bytes),
-		            TextOrNull(request.location),
-		            Value::DOUBLE(request.duration_ms),
-		            TextList(request.left_out)};
-	    }));
+	QuackapiRegister(loader, record);
+	QuackapiRegister(loader, QuackapiListing<QuackapiRecordingStatus>::Function(
+	                             "quackapi_record_stop", {}, StatusColumns(),
+	                             [](ClientContext &context, const vector<Value> &) {
+		                             auto &recorder = QuackapiState::Get(*context.db).Recorder();
+		                             recorder.Stop();
+		                             return vector<QuackapiRecordingStatus> {recorder.Status()};
+	                             },
+	                             StatusRow));
+	QuackapiRegister(loader, QuackapiListing<QuackapiRecordingStatus>::Function(
+	                             "quackapi_record_status", {}, StatusColumns(),
+	                             [](ClientContext &context, const vector<Value> &) {
+		                             return vector<QuackapiRecordingStatus> {
+		                                 QuackapiState::Get(*context.db).Recorder().Status()};
+	                             },
+	                             StatusRow));
+	QuackapiRegister(loader, QuackapiListing<QuackapiRecordedRequest>::Function(
+	                             "quackapi_recorded", {},
+	                             {{"id", LogicalType::BIGINT},
+	                              {"recorded_at", LogicalType::TIMESTAMP_TZ},
+	                              {"request_id", LogicalType::VARCHAR},
+	                              {"route", LogicalType::VARCHAR},
+	                              {"method", LogicalType::VARCHAR},
+	                              {"path", LogicalType::VARCHAR},
+	                              {"query", LogicalType::VARCHAR},
+	                              {"headers", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)},
+	                              {"body", LogicalType::VARCHAR},
+	                              {"signed_in", LogicalType::BOOLEAN},
+	                              {"claims", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)},
+	                              {"status", LogicalType::INTEGER},
+	                              {"answer_type", LogicalType::VARCHAR},
+	                              {"answer", LogicalType::VARCHAR},
+	                              {"answer_sha256", LogicalType::VARCHAR},
+	                              {"answer_bytes", LogicalType::BIGINT},
+	                              {"location", LogicalType::VARCHAR},
+	                              {"duration_ms", LogicalType::DOUBLE},
+	                              {"left_out", LogicalType::LIST(LogicalType::VARCHAR)}},
+	                             [](ClientContext &context, const vector<Value> &) {
+		                             return QuackapiState::Get(*context.db).Recorder().Snapshot();
+	                             },
+	                             [](const QuackapiRecordedRequest &request) -> vector<Value> {
+		                             return {Value::BIGINT(request.id),
+		                                     Value::TIMESTAMPTZ(timestamp_tz_t(request.recorded_at_micros)),
+		                                     TextOrNull(request.request_id),
+		                                     Value(request.route),
+		                                     Value(request.method),
+		                                     Value(request.path),
+		                                     TextOrNull(request.query),
+		                                     TextMap(request.headers),
+		                                     TextOrNull(request.body),
+		                                     Value::BOOLEAN(request.signed_in),
+		                                     TextMap(request.claims),
+		                                     Value::INTEGER(request.status),
+		                                     TextOrNull(request.answer_type),
+		                                     request.has_answer ? Value(request.answer) : Value(LogicalType::VARCHAR),
+		                                     TextOrNull(request.answer_sha256),
+		                                     Value::BIGINT(request.answer_bytes),
+		                                     TextOrNull(request.location),
+		                                     Value::DOUBLE(request.duration_ms),
+		                                     TextList(request.left_out)};
+	                             }));
 }
 
 } // namespace duckdb

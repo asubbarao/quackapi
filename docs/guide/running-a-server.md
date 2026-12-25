@@ -27,7 +27,8 @@ usable. It listens on `127.0.0.1` only. Routes you create, replace or drop take 
 
 Every option and setting, with its default, is in the
 [function reference](../reference/functions.md). Every server also has `/docs`, `/redoc` and
-`/openapi.json` ([guide](openapi.md)), and `/health` and `/healthz` for a supervisor to poll.
+`/openapi.json` ([guide](openapi.md)), and `/health` and `/healthz` for a supervisor to poll. A `GET` route of
+your own at one of those two paths takes its place.
 
 ## How many requests at once
 
@@ -63,7 +64,8 @@ For a setting that makes every route faster on Linux, see [running the server fa
 
 A route, group, stream or mount can have its own list of sites: `CORS 'https://partner.example'`, `CORS '*'` or
 `CORS 'none'` on it, and `cors = '…'` in `CREATE GROUP`. The route's list wins over the group's, and that over the
-server's. `/health` answers whatever the host name, because load balancers ask by IP address.
+server's. `/health` answers whatever the host name, because load balancers ask by IP address,
+unless the route there is your own.
 
 ```sql
 CREATE GROUP partner WITH (prefix = '/partner', cors = 'https://partner.example');

@@ -216,33 +216,35 @@ ParserExtension StreamDdlParserExtension() {
 }
 
 void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
-	loader.RegisterFunction(QuackapiListing<QuackapiStream>::Function(
-	    "quackapi_streams", {},
-	    {{"name", LogicalType::VARCHAR},
-	     {"method", LogicalType::VARCHAR},
-	     {"pattern", LogicalType::VARCHAR},
-	     {"transport", LogicalType::VARCHAR},
-	     {"interval_ms", LogicalType::BIGINT},
-	     {"handler", LogicalType::VARCHAR},
-	     {"require_auth", LogicalType::VARCHAR},
-	     {"group_name", LogicalType::VARCHAR},
-	     {"require_scope", LogicalType::VARCHAR},
-	     {"cors", LogicalType::VARCHAR},
-	     {"auth_optional", LogicalType::BOOLEAN}},
-	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotStreams(); },
-	    [](const QuackapiStream &stream) -> vector<Value> {
-		    return {Value(stream.name),
-		            Value(stream.method),
-		            Value(stream.pattern),
-		            Value(StringUtil::Lower(StreamTransportName(stream.transport))),
-		            Value::BIGINT(stream.interval_ms),
-		            Value(stream.handler_sql),
-		            Value(stream.require_auth),
-		            Value(stream.group_name),
-		            Value(stream.require_scope),
-		            Value(stream.cors),
-		            Value::BOOLEAN(stream.auth_optional)};
-	    }));
+	QuackapiRegister(loader, QuackapiListing<QuackapiStream>::Function(
+	                             "quackapi_streams", {},
+	                             {{"name", LogicalType::VARCHAR},
+	                              {"method", LogicalType::VARCHAR},
+	                              {"pattern", LogicalType::VARCHAR},
+	                              {"transport", LogicalType::VARCHAR},
+	                              {"interval_ms", LogicalType::BIGINT},
+	                              {"handler", LogicalType::VARCHAR},
+	                              {"require_auth", LogicalType::VARCHAR},
+	                              {"group_name", LogicalType::VARCHAR},
+	                              {"require_scope", LogicalType::VARCHAR},
+	                              {"cors", LogicalType::VARCHAR},
+	                              {"auth_optional", LogicalType::BOOLEAN}},
+	                             [](ClientContext &context, const vector<Value> &) {
+		                             return QuackapiState::Get(*context.db).SnapshotStreams();
+	                             },
+	                             [](const QuackapiStream &stream) -> vector<Value> {
+		                             return {Value(stream.name),
+		                                     Value(stream.method),
+		                                     Value(stream.pattern),
+		                                     Value(StringUtil::Lower(StreamTransportName(stream.transport))),
+		                                     Value::BIGINT(stream.interval_ms),
+		                                     Value(stream.handler_sql),
+		                                     Value(stream.require_auth),
+		                                     Value(stream.group_name),
+		                                     Value(stream.require_scope),
+		                                     Value(stream.cors),
+		                                     Value::BOOLEAN(stream.auth_optional)};
+	                             }));
 }
 
 } // namespace duckdb

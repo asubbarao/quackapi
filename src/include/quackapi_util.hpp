@@ -11,6 +11,7 @@
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/query_result.hpp"
+#include "quackapi_function_docs.hpp"
 
 namespace duckdb {
 
@@ -128,19 +129,9 @@ inline TableFunction WithoutPositionalArguments(TableFunction fn) {
 	return WithPositionalArguments(std::move(fn), {});
 }
 
-//! DuckDB 2.0 reports an exception from a scalar that is not marked fallible as an INTERNAL error.
 //! Reads one segment of a route's path. True for a capture: :name, {name}, or {name:path}, whose `rest` is set
 //! because it takes the rest of the path, slashes included.
 bool QuackapiPathCapture(const string &segment, string &name, bool &rest);
-
-inline void RegisterFallible(ExtensionLoader &loader, ScalarFunction function) {
-	function.SetFallible();
-	loader.RegisterFunction(std::move(function));
-}
-inline void RegisterFallible(ExtensionLoader &loader, ScalarFunctionSet functions) {
-	functions.SetFallible();
-	loader.RegisterFunction(std::move(functions));
-}
 
 //! Value::DefaultTryCastAs with an out-parameter (2.0 returns an optional).
 inline bool QuackapiTryCast(const Value &value, const LogicalType &type, Value &out, string *error = nullptr) {

@@ -12,7 +12,9 @@
 
 namespace duckdb {
 
+class ClientContext;
 class Connection;
+class DatabaseInstance;
 class QueryResult;
 struct QuackapiParamSpec;
 struct QuackapiRoute;
@@ -33,6 +35,17 @@ struct QuackapiTableApi {
 //! them.
 vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &table, const string &base_path,
                                               const string &key, const vector<QuackapiTableOperation> &writes);
+
+//! Whether the route changes the table.
+bool QuackapiTableRouteWrites(const QuackapiTableApi &api);
+
+//! The statement a write route runs when a request sends every column, for the table as `context` sees it now, before
+//! any policy is applied. Throws when the table no longer takes such a write.
+string QuackapiTableWriteSql(ClientContext &context, const QuackapiTableApi &api);
+
+//! False when policies refuse every request to a write route, whatever it sends.
+bool QuackapiTableWriteAllowed(DatabaseInstance &db, const QuackapiTableApi &api, bool authenticated,
+                               const string &tenant_database);
 
 //! The parts of a request that decide the SQL of a table route.
 struct QuackapiTableRequest {

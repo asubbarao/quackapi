@@ -842,53 +842,53 @@ void RegisterQuackapiApiKeyFunctions(ExtensionLoader &loader) {
 	    {"name", LogicalType::VARCHAR},        {"scopes", LogicalType::LIST(LogicalType::VARCHAR)},
 	    {"expires_in", LogicalType::INTERVAL}, {"expires_at", LogicalType::TIMESTAMP_TZ},
 	    {"quota", LogicalType::BIGINT},        {"quota_per", LogicalType::VARCHAR}};
-	loader.RegisterFunction(
-	    KeyFunction("quackapi_create_api_key", make_shared_ptr<KeyFunctionInfo>(vector<string> {"auth_name", "subject"},
-	                                                                            settings, NewKeyColumns(), CreateKey)));
-	loader.RegisterFunction(
-	    KeyFunction("quackapi_rotate_api_key",
-	                make_shared_ptr<KeyFunctionInfo>(vector<string> {"key_id"},
-	                                                 vector<QuackapiColumn> {{"grace", LogicalType::INTERVAL},
-	                                                                         {"expires_in", LogicalType::INTERVAL},
-	                                                                         {"expires_at", LogicalType::TIMESTAMP_TZ}},
-	                                                 NewKeyColumns(), RotateKey)));
-	loader.RegisterFunction(KeyFunction(
-	    "quackapi_add_api_key",
-	    make_shared_ptr<KeyFunctionInfo>(vector<string> {"auth_name", "raw_key", "subject"}, settings,
-	                                     vector<QuackapiColumn> {{"subject", LogicalType::VARCHAR}}, AddKey)));
+	QuackapiRegister(loader, KeyFunction("quackapi_create_api_key",
+	                                     make_shared_ptr<KeyFunctionInfo>(vector<string> {"auth_name", "subject"},
+	                                                                      settings, NewKeyColumns(), CreateKey)));
+	QuackapiRegister(loader, KeyFunction("quackapi_rotate_api_key",
+	                                     make_shared_ptr<KeyFunctionInfo>(
+	                                         vector<string> {"key_id"},
+	                                         vector<QuackapiColumn> {{"grace", LogicalType::INTERVAL},
+	                                                                 {"expires_in", LogicalType::INTERVAL},
+	                                                                 {"expires_at", LogicalType::TIMESTAMP_TZ}},
+	                                         NewKeyColumns(), RotateKey)));
+	QuackapiRegister(loader, KeyFunction("quackapi_add_api_key",
+	                                     make_shared_ptr<KeyFunctionInfo>(
+	                                         vector<string> {"auth_name", "raw_key", "subject"}, settings,
+	                                         vector<QuackapiColumn> {{"subject", LogicalType::VARCHAR}}, AddKey)));
 
 	ScalarFunction revoke("quackapi_revoke_api_key", {LogicalType::VARCHAR}, LogicalType::BOOLEAN, RevokeKeyFunction);
 	revoke.SetVolatile();
 	RegisterFallible(loader, revoke);
 
-	loader.RegisterFunction(
-	    QuackapiListing<QuackapiApiKeyListing>::Function("quackapi_api_keys", {},
-	                                                     {{"key_id", LogicalType::VARCHAR},
-	                                                      {"auth_name", LogicalType::VARCHAR},
-	                                                      {"subject", LogicalType::VARCHAR},
-	                                                      {"name", LogicalType::VARCHAR},
-	                                                      {"scopes", LogicalType::LIST(LogicalType::VARCHAR)},
-	                                                      {"status", LogicalType::VARCHAR},
-	                                                      {"created_at", LogicalType::TIMESTAMP_TZ},
-	                                                      {"expires_at", LogicalType::TIMESTAMP_TZ},
-	                                                      {"revoked_at", LogicalType::TIMESTAMP_TZ},
-	                                                      {"rotated_from", LogicalType::VARCHAR},
-	                                                      {"quota", LogicalType::BIGINT},
-	                                                      {"quota_per", LogicalType::VARCHAR},
-	                                                      {"quota_used", LogicalType::BIGINT},
-	                                                      {"quota_resets_at", LogicalType::TIMESTAMP_TZ},
-	                                                      {"requests", LogicalType::BIGINT},
-	                                                      {"last_used_at", LogicalType::TIMESTAMP_TZ}},
-	                                                     ListKeys, KeyRow));
-	loader.RegisterFunction(
-	    QuackapiListing<QuackapiApiKeyUsage>::Function("quackapi_api_key_usage", {},
-	                                                   {{"key_id", LogicalType::VARCHAR},
-	                                                    {"route", LogicalType::VARCHAR},
-	                                                    {"day", LogicalType::DATE},
-	                                                    {"requests", LogicalType::BIGINT},
-	                                                    {"refused", LogicalType::BIGINT},
-	                                                    {"last_used_at", LogicalType::TIMESTAMP_TZ}},
-	                                                   ListUsage, UsageRow));
+	QuackapiRegister(
+	    loader, QuackapiListing<QuackapiApiKeyListing>::Function("quackapi_api_keys", {},
+	                                                             {{"key_id", LogicalType::VARCHAR},
+	                                                              {"auth_name", LogicalType::VARCHAR},
+	                                                              {"subject", LogicalType::VARCHAR},
+	                                                              {"name", LogicalType::VARCHAR},
+	                                                              {"scopes", LogicalType::LIST(LogicalType::VARCHAR)},
+	                                                              {"status", LogicalType::VARCHAR},
+	                                                              {"created_at", LogicalType::TIMESTAMP_TZ},
+	                                                              {"expires_at", LogicalType::TIMESTAMP_TZ},
+	                                                              {"revoked_at", LogicalType::TIMESTAMP_TZ},
+	                                                              {"rotated_from", LogicalType::VARCHAR},
+	                                                              {"quota", LogicalType::BIGINT},
+	                                                              {"quota_per", LogicalType::VARCHAR},
+	                                                              {"quota_used", LogicalType::BIGINT},
+	                                                              {"quota_resets_at", LogicalType::TIMESTAMP_TZ},
+	                                                              {"requests", LogicalType::BIGINT},
+	                                                              {"last_used_at", LogicalType::TIMESTAMP_TZ}},
+	                                                             ListKeys, KeyRow));
+	QuackapiRegister(loader,
+	                 QuackapiListing<QuackapiApiKeyUsage>::Function("quackapi_api_key_usage", {},
+	                                                                {{"key_id", LogicalType::VARCHAR},
+	                                                                 {"route", LogicalType::VARCHAR},
+	                                                                 {"day", LogicalType::DATE},
+	                                                                 {"requests", LogicalType::BIGINT},
+	                                                                 {"refused", LogicalType::BIGINT},
+	                                                                 {"last_used_at", LogicalType::TIMESTAMP_TZ}},
+	                                                                ListUsage, UsageRow));
 }
 
 } // namespace duckdb

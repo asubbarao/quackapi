@@ -489,6 +489,21 @@ QuackapiTablePlan PolicyDenied() {
 
 } // namespace
 
+bool QuackapiTableRouteWrites(const QuackapiTableApi &api) {
+	return api.operation != QuackapiTableOperation::LIST && api.operation != QuackapiTableOperation::GET;
+}
+
+string QuackapiTableWriteSql(ClientContext &context, const QuackapiTableApi &api) {
+	return ExampleWriteSql(context, api, QuackapiReadTable(context, api.table, api.key));
+}
+
+bool QuackapiTableWriteAllowed(DatabaseInstance &db, const QuackapiTableApi &api, bool authenticated,
+                               const string &tenant_database) {
+	QuackapiTablePolicy policy;
+	return QuackapiGetTableWritePolicy(db, api.table, WriteEvent(api.operation), authenticated, tenant_database,
+	                                   policy);
+}
+
 vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &table, const string &base_path,
                                               const string &key, const vector<QuackapiTableOperation> &writes) {
 	QuackapiTableShape shape;
@@ -593,7 +608,7 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 	auto &api = *route.table_api;
 	auto &db = *con.context->db;
 	QuackapiTablePlan plan;
-	const bool is_read = api.operation == QuackapiTableOperation::LIST || api.operation == QuackapiTableOperation::GET;
+	const bool is_read = !QuackapiTableRouteWrites(api);
 	QuackapiTablePolicy policy;
 	if (!is_read && !QuackapiGetTableWritePolicy(db, api.table, WriteEvent(api.operation), request.authenticated,
 	                                             QuackapiGetTenant(*con.context), policy)) {

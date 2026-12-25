@@ -55,7 +55,7 @@ DROP ROUTE <name>;
 | **EMPTY STATUS** | When the handler returns **0 rows**, respond with this HTTP status instead of success `STATUS` + `[]`/`null`. Optional `BODY '<json>'` (default `{"detail":"Not Found"}`). Works with array or object envelope. Listed in OpenAPI responses. |
 | **CACHE** | Keep the answer in memory until its data changes, or for the `TTL`. GET and HEAD. See [cached answers](../guide/cache.md) |
 | **PAGINATE** | One page at a time, with a `Link` header to the next. GET. See [pages](../guide/pagination.md) |
-| **TIMEOUT** / **WITH (timeout_sec)** | Per-request httplib socket read/write deadline in seconds (also `'30s'` / `'5m'` / `'1h'`, max 24h). Default omit/`0` = serve defaults (`quackapi_serve` `read_timeout_sec`/`write_timeout_sec`, usually 30). When set, the matched request extends `SocketStream` select timeouts and `SO_RCVTIMEO`/`SO_SNDTIMEO` on that connection through handler + response write. Synonyms: `TIMEOUT 180` or `WITH (timeout_sec := 180)`. |
+| **TIMEOUT** / **WITH (timeout_sec)** | How long the handler may run before the client gets a 504, and how long one socket read or write may take, in seconds (also `'30s'` / `'5m'` / `'1h'`, max 24h). Without it the server's `query_timeout_ms`, `read_timeout_sec` and `write_timeout_sec` apply, 30 seconds each. Synonyms: `TIMEOUT 180` or `WITH (timeout_sec := 180)`. |
 | **GROUP / IN GROUP** | Join group prefix + inherit auth/tags |
 | **MCP TOOL** | Offer the route to AI assistants at `POST /mcp`. The description is required. See [routes as tools](../guide/mcp-tools.md) |
 | **ASYNC** | Answer 202 with a job id at once and run the handler in the background. Status at `/jobs/<id>`, answer at `/jobs/<id>/result`. It can run more than once. See [background jobs](../guide/background-jobs.md) |
@@ -94,7 +94,7 @@ CREATE ROUTE get_doc GET '/documents/:id'
 -- 1 row → {…}; 0 rows → 404 {"detail":"Not Found"}
 ```
 
-**Long-running handler (extends socket IO past the serve default):**
+**A handler that needs longer than 30 seconds:**
 
 ```sql
 CREATE ROUTE chrome_exhaust POST '/chrome/exhaust'
@@ -411,7 +411,10 @@ CREATE [OR REPLACE] ROW ACCESS POLICY <name>
   USING (<boolean expression>);
 
 ALTER TABLE <table>
-  ADD ROW ACCESS POLICY <name> ON (<col> [, ...]);
+  ADD [OR REPLACE] ROW ACCESS POLICY <name> ON (<col> [, ...]);
+
+ALTER TABLE <table>
+  DROP ROW ACCESS POLICY <name>;
 
 DROP ROW ACCESS POLICY <name>;
 ```
@@ -440,6 +443,9 @@ CREATE [OR REPLACE] MASKING POLICY <name>
 
 ALTER TABLE <table>
   MODIFY COLUMN <col> SET MASKING POLICY <name>;
+
+ALTER TABLE <table>
+  MODIFY COLUMN <col> UNSET MASKING POLICY;
 
 DROP MASKING POLICY <name>;
 ```

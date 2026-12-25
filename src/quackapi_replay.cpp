@@ -649,7 +649,7 @@ void RegisterQuackapiReplayFunction(ExtensionLoader &loader) {
 	TableFunctionSet functions("quackapi_replay");
 	functions.AddFunction(WithoutPositionalArguments(from_source));
 	functions.AddFunction(from_source);
-	loader.RegisterFunction(functions);
+	QuackapiRegister(loader, functions);
 }
 
 } // namespace duckdb

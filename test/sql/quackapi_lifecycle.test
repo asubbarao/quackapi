@@ -194,6 +194,46 @@ SELECT count(*) FROM quackapi_routes() WHERE starts_with(name, '__quackapi_healt
 statement ok
 SELECT * FROM quackapi_stop(29451);
 
+# An app's own GET /health takes the place of the built-in one, whichever comes first.
+statement ok
+SELECT * FROM quackapi_serve(29451, host := '127.0.0.1');
+
+statement ok
+CREATE ROUTE health GET '/health' AS SELECT 'mine' AS status;
+
+query II
+SELECT status, contains(body, 'mine') FROM quackapi_get('http://127.0.0.1:29451/health');
+----
+200	true
+
+query I
+SELECT name FROM quackapi_routes() WHERE starts_with(pattern, '/health') ORDER BY pattern;
+----
+health
+__quackapi_healthz
+
+statement ok
+SELECT * FROM quackapi_stop(29451);
+
+statement ok
+SELECT * FROM quackapi_serve(29451, host := '127.0.0.1');
+
+query II
+SELECT status, contains(body, 'mine') FROM quackapi_get('http://127.0.0.1:29451/health');
+----
+200	true
+
+query II
+SELECT status, contains(body, 'uptime_sec') FROM quackapi_get('http://127.0.0.1:29451/healthz');
+----
+200	true
+
+statement ok
+SELECT * FROM quackapi_stop(29451);
+
+statement ok
+DROP ROUTE health;
+
 # OpenAPI after DROP ROUTE: path must vanish (live snapshot — regression lock).
 statement ok
 CREATE ROUTE oa GET '/oa' AS SELECT 1 AS n;

@@ -95,6 +95,9 @@ statement ok
 CREATE GRAPHQL RELATION subject ON notes (item) REFERENCES items (id) INVERSE notes;
 
 statement ok
+CREATE WEBHOOK partner URL 'https://example.com/in' SECRET 'whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=';
+
+statement ok
 CREATE GRAPHQL ROUTE notes_graph POST '/notes' FROM notes WRITABLE (CREATE, DELETE), items, ROUTE checked WITH (max_depth = 4, max_rows = 5000, introspection = false);
 
 query I
@@ -105,7 +108,7 @@ SELECT decode(body) FROM quackapi_request('GET', '/checked', headers := MAP {'X-
 query I
 FROM quackapi_save();
 ----
-Saved 18 definitions in quackapi_saved. Later CREATE and DROP statements update them. Not saved: the secret of site
+Saved 20 definitions in quackapi_saved. Later CREATE and DROP statements update them. Not saved: the secret of site, partner
 
 # The file has neither the secret nor the raw key. The listing has no key hash either.
 query II
@@ -114,6 +117,15 @@ SELECT count(*) FILTER (contains(definition, 'saved-test-secret') OR contains(de
 FROM _quackapi.definitions;
 ----
 0	1
+
+query II
+SELECT kind, name FROM quackapi_saved() WHERE starts_with(kind, 'graphql') OR kind = 'webhook' ORDER BY ALL;
+----
+graphql relation	notes.subject
+graphql route	items_graph
+graphql route	notes_graph
+graphql table	items
+webhook	partner
 
 query III
 SELECT kind, name, regexp_replace(definition, ',"(id|created_at|quota_group)":("qk_[A-Za-z0-9]+"|[0-9]+)', '', 'g') FROM quackapi_saved() WHERE kind IN ('auth', 'api key', 'group', 'stream') ORDER BY kind, name;
@@ -140,7 +152,7 @@ SELECT count(*) FROM quackapi_routes();
 query I
 SELECT count(*) FROM quackapi_saved();
 ----
-18
+20
 
 # Saving now would throw away what is in the file.
 statement ok
@@ -163,6 +175,7 @@ query III
 SELECT kind, name, problem FROM quackapi_restore() WHERE problem IS NOT NULL;
 ----
 auth	site	its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again
+webhook	partner	its secret is not saved, so nothing is sent until CREATE OR REPLACE WEBHOOK sets it again
 
 # Every definition came back exactly as it was saved: write them again and compare.
 statement ok
@@ -298,7 +311,7 @@ SELECT count(*) FROM quackapi_saved() WHERE kind = 'graphql route' AND name = 'i
 0
 
 query III
-SELECT name, max_attempts, visibility_timeout_sec FROM quackapi_queues();
+SELECT name, max_attempts, visibility_timeout_sec FROM quackapi_queues() WHERE name = 'mail';
 ----
 mail	5	120
 
