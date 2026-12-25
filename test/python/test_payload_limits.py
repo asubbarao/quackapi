@@ -110,6 +110,8 @@ SELECT * FROM quackapi_serve({port}, host := '127.0.0.1', access_log := false,
             assert status(request(port, "/default", large, header_only=True)) == 413
             assert status(request(port, "/small", json_body(2048), header_only=True)) == 413
             assert status(request(port, "/small", json_body(2048), chunked=True)) == 413
+            refused = request(port, "/small", json_body(2048), header_only=True)
+            assert refused.endswith(b'{"detail":"Request body too large: the limit is 1024 bytes"}'), refused
             # Builds without httplib's request gzip support reject the encoding
             # outright (415); enabled builds enforce the decoded size (413).
             gzip_status = status(request(port, "/small", gzip.compress(json_body(4096)), content_encoding="gzip"))

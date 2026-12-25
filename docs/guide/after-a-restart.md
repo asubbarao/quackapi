@@ -52,7 +52,7 @@ CREATE OR REPLACE AUTH site AS JWT (SECRET 'your-secret');
 FROM quackapi_serve(8000);
 ```
 
-The secrets of `HMAC` schemes and of [webhooks](webhooks.md) are left out too. Until you create them again, the scheme refuses every request and the webhook's messages are not sent.
+The secrets of `HMAC` schemes and of [webhooks](webhooks.md) are left out too. Until you create them again, the scheme refuses every request and the webhook's messages are not sent. So are the headers of a [mount](from-fastapi.md), which answers 503 until you create it again.
 
 If only people you trust can read the file, `FROM quackapi_save(include_secrets := true)` stores secrets in it as plain text, and a restart needs no extra step. The file remembers this choice. `FROM quackapi_save(include_secrets := false)` takes them out again, but change the secret too: a copy can remain in unused parts of the file.
 

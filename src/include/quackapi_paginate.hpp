@@ -1,12 +1,13 @@
 #pragma once
 
 #include "duckdb/common/string.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector.hpp"
 
 namespace duckdb {
 class Connection;
+class DataChunk;
 class LogicalType;
-class Value;
 struct QuackapiRoute;
 
 //! One key of PAGINATE BY: an output column of the handler and its direction.
@@ -31,6 +32,29 @@ bool QuackapiIsPageKeyParameter(const string &name);
 string QuackapiEncodeCursor(const vector<Value> &keys);
 //! The text of each value, or NULL. False when `cursor` is not one with `count` values.
 bool QuackapiDecodeCursor(const string &cursor, idx_t count, vector<Value> &keys);
+
+//! Ends the page before the additional row, which only says that there is a next page.
+class QuackapiPageCut {
+public:
+	//! `columns` are those of the keys in the handler's answer. Without any there are no pages.
+	QuackapiPageCut(vector<idx_t> columns, idx_t page_rows);
+	//! How many rows of the next chunk belong to the page. Throws when the next page would leave a row out.
+	idx_t Take(DataChunk &chunk);
+	//! Drops the other rows of the next chunk.
+	void Cut(DataChunk &chunk);
+	//! The cursor of the next page. Empty: this is the last one.
+	const string &NextCursor() const {
+		return cursor;
+	}
+
+private:
+	vector<Value> KeysAt(DataChunk &chunk, idx_t row) const;
+
+	vector<idx_t> columns;
+	idx_t left;
+	vector<Value> last_keys;
+	string cursor;
+};
 
 //! The Link header that names the next page: the same query with another cursor. Relative, so that it also holds
 //! behind a proxy that changes the path.

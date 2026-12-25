@@ -345,7 +345,8 @@ curl -sI http://127.0.0.1:8000/health/
 ```
 
 - Wrong method → **405** with an **`Allow`** header.
-- GET routes auto-answer **HEAD** (empty body).
+- GET routes auto-answer **HEAD** (empty body). The handler runs as it does for GET, its writes included, so a link
+  preview can count as a download. A `HEAD` route on the same path answers in its place.
 - Extra trailing slash → **307** to the registered form (Starlette-style).
 - OPTIONS without CORS → **405** + `Allow` (same as FastAPI without middleware). With CORS enabled, OPTIONS can return **204** preflight — see serve `cors_origins` in [functions reference](../reference/functions.md).
 

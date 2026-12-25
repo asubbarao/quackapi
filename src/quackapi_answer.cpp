@@ -20,34 +20,47 @@ constexpr const char *BODY_KEY = "quackapi_body";
 //! An error keeps its details in an unordered map, so header names carry their position.
 constexpr const char *HEADER_KEY = "quackapi_header_";
 
-//! Name and value pairs of a MAP or a STRUCT. NULL values leave the header out.
+//! A list gives the header once for each element. NULL leaves it out.
+void AddHeader(const string &name, const Value &value, vector<std::pair<string, string>> &headers) {
+	if (value.IsNull()) {
+		return;
+	}
+	if (value.type().id() == LogicalTypeId::LIST) {
+		for (auto &element : ListValue::GetChildren(value)) {
+			AddHeader(name, element, headers);
+		}
+		return;
+	}
+	if (value.type().id() == LogicalTypeId::ARRAY) {
+		for (auto &element : ArrayValue::GetChildren(value)) {
+			AddHeader(name, element, headers);
+		}
+		return;
+	}
+	auto text = value.ToString();
+	if (value.type().IsNested() || !QuackapiIsSafeResponseHeader(name, text)) {
+		throw InvalidInputException("quackapi: a handler cannot set the response header \"%s\" to this value", name);
+	}
+	headers.emplace_back(name, std::move(text));
+}
+
+//! Name and value pairs of a MAP or a STRUCT.
 vector<std::pair<string, string>> HeaderPairs(const Value &value) {
 	vector<std::pair<string, string>> pairs;
-	auto add = [&](const string &name, const Value &header) {
-		if (header.IsNull()) {
-			return;
-		}
-		auto text = header.ToString();
-		if (!QuackapiIsSafeResponseHeader(name, text)) {
-			throw InvalidInputException("quackapi: a handler cannot set the response header \"%s\" to this value",
-			                            name);
-		}
-		pairs.emplace_back(name, std::move(text));
-	};
 	if (value.IsNull()) {
 		return pairs;
 	}
 	if (value.type().id() == LogicalTypeId::MAP) {
 		for (auto &entry : MapValue::GetChildren(value)) {
 			auto &fields = StructValue::GetChildren(entry);
-			add(fields[0].ToString(), fields[1]);
+			AddHeader(fields[0].ToString(), fields[1], pairs);
 		}
 		return pairs;
 	}
 	if (value.type().id() == LogicalTypeId::STRUCT) {
 		auto &fields = StructValue::GetChildren(value);
 		for (idx_t i = 0; i < fields.size(); i++) {
-			add(StructType::GetChildName(value.type(), i).GetIdentifierName(), fields[i]);
+			AddHeader(StructType::GetChildName(value.type(), i).GetIdentifierName(), fields[i], pairs);
 		}
 		return pairs;
 	}
@@ -177,7 +190,7 @@ const char *ResponseModeContentType(ResponseMode mode) {
 }
 
 QuackapiControlColumns::QuackapiControlColumns(const vector<string> &names)
-    : location_col(names.size()), set_cookie_col(names.size()), status_col(names.size()), headers_col(names.size()) {
+    : location_col(names.size()), status_col(names.size()), headers_col(names.size()) {
 	for (idx_t col = 0; col < names.size(); col++) {
 		if (!IsControl(names[col])) {
 			data_columns.push_back(col);
@@ -192,7 +205,7 @@ QuackapiControlColumns::QuackapiControlColumns(const vector<string> &names)
 		} else if (lower == "response_headers") {
 			headers_col = col;
 		} else {
-			set_cookie_col = col;
+			set_cookie_cols.push_back(col);
 		}
 	}
 }
@@ -206,10 +219,9 @@ void QuackapiControlColumns::Read(const DataChunk &chunk, idx_t row) {
 			has_location = true;
 		}
 	}
-	if (set_cookie_col < count) {
-		auto value = chunk.GetValue(set_cookie_col, row);
-		if (!value.IsNull()) {
-			headers.emplace_back("Set-Cookie", value.ToString());
+	for (auto col : set_cookie_cols) {
+		if (col < count) {
+			AddHeader("Set-Cookie", chunk.GetValue(col, row), headers);
 		}
 	}
 	if (status_col < count && status == 0) {

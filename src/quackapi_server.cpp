@@ -1666,6 +1666,11 @@ bool BindUpload(const quackapi_httplib::Request &req, const QuackapiParamSpec &s
 		issue = {ValidationLocJson("body", spec.name), "Field required", "missing"};
 		return false;
 	}
+	if (many && req.form.has_field(wire_name)) {
+		issue = {ValidationLocJson("body", spec.name), "Input should be a list of uploaded files, and one is text",
+		         "value_error"};
+		return false;
+	}
 	if (!many) {
 		// The last one, as for any field that is there once.
 		out = std::move(files.back());
@@ -2353,11 +2358,6 @@ static BodyFormat NegotiateBodyFormat(const QuackapiRoute &route, const quackapi
 
 BodyFormat ResolveBodyFormat(const QuackapiRoute &route, const quackapi_httplib::Request &req) {
 	auto format = NegotiateBodyFormat(route, req);
-	// Pages are cut while rows are written as text.
-	const bool columnar = format == BodyFormat::ARROW || format == BodyFormat::PARQUET;
-	if (columnar && !route.page_keys.empty()) {
-		return BodyFormat::JSON;
-	}
 	// A Parquet file can only be read once it is complete.
 	return format == BodyFormat::PARQUET && route.stream ? BodyFormat::JSON : format;
 }
@@ -2472,7 +2472,8 @@ struct ParquetRequestStopped {};
 //! asynchronously; the route SQL is never repeated, and no per-row Values are reconstructed.
 ParquetResponseData SerializeResultParquet(Connection &con, QueryResult &result, const vector<string> &names,
                                            const vector<LogicalType> &types, QuackapiControlColumns &control,
-                                           idx_t max_response_bytes, const std::function<bool()> &stop) {
+                                           QuackapiPageCut &page, idx_t max_response_bytes,
+                                           const std::function<bool()> &stop) {
 	auto &data_cols = control.DataColumns();
 	if (data_cols.empty()) {
 		throw InvalidInputException("parquet serialize: no data columns");
@@ -2497,6 +2498,7 @@ ParquetResponseData SerializeResultParquet(Connection &con, QueryResult &result,
 				result.Close();
 				throw ParquetRequestStopped {};
 			}
+			page.Cut(*chunk);
 			if (chunk->size() == 0) {
 				continue;
 			}
@@ -2553,8 +2555,11 @@ string SerializeResultArrow(Connection &con, QueryResult &result, const vector<s
 		if (chunk->size() == 0) {
 			break;
 		}
-		row_count += chunk->size();
 		visit(*chunk);
+		if (chunk->size() == 0) {
+			continue;
+		}
+		row_count += chunk->size();
 		writer.Append(*chunk, body);
 		if (body.size() > max_response_bytes) {
 			throw ResponseTooLarge {};
@@ -2677,6 +2682,12 @@ bool BindStreamParams(PreparedStatement &prepared, const string &pattern,
 	return true;
 }
 
+//! The query as the client wrote it, without the "?".
+string QueryString(const quackapi_httplib::Request &req) {
+	const auto question = req.target.find('?');
+	return question == string::npos ? string() : QuackapiValidUtf8(req.target.substr(question + 1));
+}
+
 //! Values a stream handler can bind: query, path captures and request identity.
 case_insensitive_map_t<string> StreamProvidedParams(const quackapi_httplib::Request &req,
                                                     const vector<std::pair<string, string>> &path_params,
@@ -2686,6 +2697,7 @@ case_insensitive_map_t<string> StreamProvidedParams(const quackapi_httplib::Requ
 	for (auto &kv : req.params) {
 		provided[kv.first] = kv.second;
 	}
+	provided["query_string"] = QueryString(req);
 	for (auto &kv : path_params) {
 		provided[kv.first] = kv.second;
 	}
@@ -3047,6 +3059,9 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		request_ring = make_uniq<QuackapiRequestRing>(static_cast<size_t>(options.request_ring));
 	}
 
+	server->set_error_handler([this](const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+		AnswerUnreadRequest(req, res);
+	});
 	server->set_post_routing_handler([this](const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
 		QuackapiApplySecurityHeaders(options.edge, req, res);
 	});
@@ -3597,7 +3612,7 @@ static QuackapiRequestRecord MakeRequestRecord(const quackapi_httplib::Request &
 	QuackapiRequestRecord entry;
 	entry.request_id = request_id;
 	entry.received_at_micros = received_at_micros;
-	entry.method = req.method;
+	entry.method = QuackapiValidUtf8(req.method);
 	entry.path = QuackapiValidUtf8(req.path);
 	entry.route_name = route_name;
 	entry.route_path = route_path;
@@ -3769,6 +3784,16 @@ void QuackapiHttpServer::ApplyCorsHeaders(const quackapi_httplib::Request &req, 
 	QuackapiApplyCors(options.edge, Origins(route_cors), req, res);
 }
 
+//! A compressed answer has other bytes, so it can no longer have the strong ETag of the plain one, nor its ranges.
+static void WeakenValidators(quackapi_httplib::Response &res) {
+	const auto etag = res.get_header_value("ETag");
+	if (!etag.empty() && !StringUtil::StartsWith(etag, "W/")) {
+		res.headers.erase("ETag");
+		res.set_header("ETag", "W/" + etag);
+	}
+	res.headers.erase("Accept-Ranges");
+}
+
 void QuackapiHttpServer::MaybeCompressResponse(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
 	if (compression == QuackapiCompressionMode::OFF) {
 		return;
@@ -3818,6 +3843,7 @@ void QuackapiHttpServer::MaybeCompressResponse(const quackapi_httplib::Request &
 	}
 	res.body = std::move(compressed);
 	res.set_header("Content-Encoding", encoding_name);
+	WeakenValidators(res);
 	// Content-Length is recomputed by httplib from body; strip any stale value.
 	res.headers.erase("Content-Length");
 }
@@ -4557,8 +4583,9 @@ bool QuackapiHttpServer::AnswerFailure(const quackapi_httplib::Request &req, qua
 	auto db = db_ptr.lock();
 	QuackapiErrorPage page;
 	if (!db || !QuackapiHandleError(*db,
-	                                {res.status, QuackapiErrorDetail(res.body), req.method, QuackapiValidUtf8(req.path),
-	                                 route_name, request_id, QuackapiValidUtf8(req.get_header_value("Accept"))},
+	                                {res.status, QuackapiErrorDetail(res.body), QuackapiValidUtf8(req.method),
+	                                 QuackapiValidUtf8(req.path), route_name, request_id,
+	                                 QuackapiValidUtf8(req.get_header_value("Accept"))},
 	                                options.query_timeout_ms, options.max_response_bytes, tenant, page)) {
 		return false;
 	}
@@ -4589,6 +4616,50 @@ static void AnswerConditionalRequest(const quackapi_httplib::Request &req, quack
 	    QuackapiETagMatches(req.get_header_value("If-None-Match"), res.get_header_value("ETag"))) {
 		res.status = 304;
 	}
+}
+
+static string BodyTooLarge(size_t limit) {
+	return "{\"detail\":\"Request body too large: the limit is " + std::to_string(limit) + " bytes\"}";
+}
+
+void QuackapiHttpServer::AnswerUnreadRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+	ScopedQuackapiRequest request_scope;
+	const auto received_at = Timestamp::GetCurrentTimestamp().value;
+	if (res.status == 413) {
+		SetJson(res, 413, BodyTooLarge(req.payload_max_length));
+	} else if (res.status == 400) {
+		SetJson(res, 400,
+		        req.is_multipart_form_data() ? "{\"detail\":\"The form could not be read\"}"
+		                                     : "{\"detail\":\"The request could not be read\"}");
+	} else {
+		SetJson(res, res.status, string("{\"detail\":\"") + quackapi_httplib::status_message(res.status) + "\"}");
+	}
+	string request_id, route_name, route_path, route_cors;
+	if (auto db = db_ptr.lock()) {
+		request_id = SanitizeClientRequestId(req.get_header_value("X-Request-ID"));
+		if (request_id.empty()) {
+			request_id = NextRequestId(*db);
+		}
+		res.set_header("X-Request-ID", request_id);
+		const auto routes = QuackapiState::Get(*db).LiveRoutes();
+		vector<std::pair<string, string>> captures;
+		if (auto route = FindMostSpecific(*routes, req.method, req.path, captures)) {
+			route_name = route->name;
+			route_path = route->pattern;
+			route_cors = route->cors;
+		}
+	}
+	if (!AnswerFailure(req, res, request_id, route_name, string())) {
+		ApplyErrorFormat(req, res);
+	}
+	ApplyCorsHeaders(req, res, route_cors);
+	string trace_id, span_id, parent_span_id;
+	bool sampled = true;
+	MakeTraceContext(req, options, trace_id, span_id, parent_span_id, sampled);
+	const auto elapsed =
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req.start_time_).count();
+	EmitAccessLog(MakeRequestRecord(req, res, request_id.empty() ? string("-") : request_id, route_name, route_path,
+	                                elapsed, received_at, -1, trace_id, span_id, parent_span_id, sampled, options));
 }
 
 void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
@@ -4639,12 +4710,17 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 			res.headers.erase("Content-Encoding");
 			SetJson(res, 507, "{\"detail\":\"Response exceeds configured byte limit\"}");
 		}
+		AnswerConditionalRequest(req, res);
+		if (current_run && current_run->match.matched && !current_run->job &&
+		    current_run->match.route->response_format == "binary") {
+			QuackapiServeRanges(req, res);
+			own_answer = own_answer && res.status != 416;
+		}
 		const auto auth_result = current_run ? current_run->auth_result : nullptr;
 		const bool keep = keep_refusals && res.status < 500;
 		const bool replaced =
 		    res.status >= 400 && !own_answer && !keep &&
 		    AnswerFailure(req, res, request_id, route_name, auth_result ? auth_result->tenant_database : string());
-		AnswerConditionalRequest(req, res);
 		if (!replaced && !keep) {
 			ApplyErrorFormat(req, res);
 		}
@@ -4769,9 +4845,18 @@ void QuackapiHttpServer::ServeMount(QuackapiRequestRun &run, const QuackapiMount
 		finish();
 		return;
 	}
+	if (mount.headers_missing) {
+		SetJson(res, 503, "{\"detail\":\"The headers for the server behind this path were not saved\"}");
+		finish();
+		return;
+	}
+	QuackapiAuth checked;
+	const bool drop_credential = !mount.forward_credential && !mount.require_auth.empty() &&
+	                             QuackapiState::Get(*run.db).GetAuth(mount.require_auth, checked);
 	bool timed_out = false;
-	shared_ptr<QuackapiForwardedAnswer> answer(
-	    QuackapiForward(mount, req, auth, run.request_id, options.query_timeout_ms, timed_out).release());
+	shared_ptr<QuackapiForwardedAnswer> answer(QuackapiForward(mount, req, auth, drop_credential ? &checked : nullptr,
+	                                                           run.request_id, options.query_timeout_ms, timed_out)
+	                                               .release());
 	if (!answer) {
 		SetJson(res, timed_out ? 504 : 502,
 		        timed_out ? "{\"detail\":\"The server behind this path took too long\"}"
@@ -5302,7 +5387,7 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 	    match.matched && match.route->max_request_bytes > 0 ? match.route->max_request_bytes : default_body_limit;
 	const auto effective_body_limit = static_cast<size_t>(std::min(route_body_limit, hard_body_limit));
 	if (req.body.size() > effective_body_limit) {
-		SetJson(res, 413, "{\"detail\":\"Request body too large\"}");
+		SetJson(res, 413, BodyTooLarge(effective_body_limit));
 		finish();
 		return true;
 	}
@@ -6489,6 +6574,9 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 			if (!described.count(kv.first)) {
 				provided[kv.first] = {"query", kv.second};
 			}
+		}
+		if (!FindParamSpec(match.route->params, "query_string") && !described.count("query_string")) {
+			provided["query_string"] = {"server", QueryString(req)};
 		}
 		for (auto &kv : match.path_params) {
 			provided[kv.first] = {"path", kv.second};
@@ -7972,6 +8060,7 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 		if (encoding != NegotiatedEncoding::IDENTITY) {
 			compressor = make_shared_ptr<StreamCompressor>(encoding);
 			res.set_header("Content-Encoding", compressor->Name());
+			WeakenValidators(res);
 		}
 	}
 	StartStreaming(run.live_request);
@@ -8092,9 +8181,33 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		const bool object_envelope =
 		    StringUtil::Lower(match.route->response_envelope.empty() ? "array" : match.route->response_envelope) ==
 		    "object";
+		vector<idx_t> page_columns;
+		idx_t page_rows = 0;
+		if (!match.route->page_keys.empty()) {
+			page_rows = NumericCast<idx_t>(route.named_values->at(Identifier("limit")).GetValue().GetValue<int64_t>());
+			for (auto &key : match.route->page_keys) {
+				for (idx_t col = 0; col < names.size(); col++) {
+					if (StringUtil::CIEquals(names[col], key.column)) {
+						page_columns.push_back(col);
+					}
+				}
+			}
+			if (page_columns.size() != match.route->page_keys.size()) {
+				SetInternalError(options, res, "The handler no longer returns the columns of PAGINATE BY");
+				finish();
+				return true;
+			}
+		}
+		QuackapiPageCut page(std::move(page_columns), page_rows);
+		auto name_next_page = [&]() {
+			if (!page.NextCursor().empty()) {
+				res.set_header("Link", QuackapiNextPageLink(req.target, page.NextCursor()));
+			}
+		};
 		if (body_format == BodyFormat::ARROW && mode == ResponseMode::JSON && !data_cols.empty()) {
 			idx_t row_count = 0;
 			auto visit = [&](DataChunk &chunk) {
+				page.Cut(chunk);
 				for (idx_t row = 0; control.Any() && row < chunk.size(); row++) {
 					control.Read(chunk, row);
 				}
@@ -8109,6 +8222,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 				return true;
 			}
 			rows_out = static_cast<int64_t>(row_count);
+			name_next_page();
 			if (row_count == 0 && match.route->empty_status != 0) {
 				SetJson(res, match.route->empty_status, EmptyResultBody(*match.route));
 			} else {
@@ -8123,9 +8237,10 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		if (body_format == BodyFormat::PARQUET && !data_cols.empty()) {
 			ParquetResponseData parquet;
 			try {
-				parquet = SerializeResultParquet(
-				    con, *result, names, result->GetTypes(), control, NumericCast<idx_t>(options.max_response_bytes),
-				    [&deadline]() { return deadline.Expired() || deadline.Disconnected(); });
+				parquet = SerializeResultParquet(con, *result, names, result->GetTypes(), control, page,
+				                                 NumericCast<idx_t>(options.max_response_bytes), [&deadline]() {
+					                                 return deadline.Expired() || deadline.Disconnected();
+				                                 });
 			} catch (const ResponseTooLarge &) {
 				SetJson(res, 507, "{\"detail\":\"Response exceeds configured byte limit\"}");
 				finish();
@@ -8140,12 +8255,13 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 				if (deadline.Expired()) {
 					SetJson(res, 504, "{\"detail\":\"Query execution deadline exceeded\"}");
 				} else if (!deadline.Disconnected() && !SetHandlerError(res, ErrorData(ex))) {
-					SetInternalError(options, res, ex.what());
+					SetInternalError(options, res, ErrorData(ex).Message());
 				}
 				finish();
 				return true;
 			}
 			rows_out = NumericCast<int64_t>(parquet.row_count);
+			name_next_page();
 			if (parquet.row_count == 0 && match.route->empty_status != 0) {
 				SetJson(res, match.route->empty_status, EmptyResultBody(*match.route));
 			} else {
@@ -8173,32 +8289,6 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		    (body_format == BodyFormat::CSV || body_format == BodyFormat::NDJSON || body_format == BodyFormat::SSE);
 		QuackapiRowWriter writer(row_format, names, types, data_cols);
 		vector<vector<Value>> rows;
-		// PAGINATE BY: the handler returns one row more than the page holds when there is a next page.
-		idx_t page_rows = DConstants::INVALID_INDEX;
-		vector<idx_t> page_columns;
-		vector<Value> last_keys;
-		if (!match.route->page_keys.empty()) {
-			page_rows = NumericCast<idx_t>(route.named_values->at(Identifier("limit")).GetValue().GetValue<int64_t>());
-			for (auto &key : match.route->page_keys) {
-				for (idx_t col = 0; col < names.size(); col++) {
-					if (StringUtil::CIEquals(names[col], key.column)) {
-						page_columns.push_back(col);
-					}
-				}
-			}
-			if (page_columns.size() != match.route->page_keys.size()) {
-				SetInternalError(options, res, "The handler no longer returns the columns of PAGINATE BY");
-				finish();
-				return true;
-			}
-		}
-		auto page_keys_at = [&](DataChunk &chunk, idx_t row) {
-			vector<Value> keys;
-			for (auto col : page_columns) {
-				keys.push_back(chunk.GetValue(col, row));
-			}
-			return keys;
-		};
 		string body;
 		if (json_array) {
 			body = "[";
@@ -8223,27 +8313,8 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 			if (!binary && !data_cols.empty()) {
 				writer.SetChunk(*chunk);
 			}
-			for (idx_t row = 0; row < chunk->size(); row++) {
-				if (row_count == page_rows) {
-					auto next_keys = page_keys_at(*chunk, row);
-					bool same = true;
-					for (idx_t i = 0; i < next_keys.size(); i++) {
-						same = same && Value::NotDistinctFrom(next_keys[i], last_keys[i]);
-					}
-					if (same) {
-						// The next page would leave this row out.
-						SetInternalError(options, res,
-						                 "PAGINATE BY needs columns that no two rows have the same values in, and "
-						                 "two rows have the same. Add a unique column, such as an id, to the end");
-						finish();
-						return true;
-					}
-					res.set_header("Link", QuackapiNextPageLink(req.target, QuackapiEncodeCursor(last_keys)));
-					break;
-				}
-				if (row_count + 1 == page_rows) {
-					last_keys = page_keys_at(*chunk, row);
-				}
+			const auto taken = page.Take(*chunk);
+			for (idx_t row = 0; row < taken; row++) {
 				if (binary) {
 					vector<Value> cols;
 					for (idx_t col = 0; col < chunk->ColumnCount(); col++) {
@@ -8276,6 +8347,7 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 			}
 		}
 		rows_out = static_cast<int64_t>(row_count);
+		name_next_page();
 
 		// 0-row EMPTY STATUS: override success STATUS (any FORMAT / html/text).
 		if (row_count == 0 && match.route->empty_status != 0) {

@@ -114,5 +114,10 @@ CREATE ROUTE image GET '/image/:id' FORMAT binary AS
 
 The response body is the exact BLOB bytes. Omitting `content_type` uses
 `application/octet-stream`; binary responses require exactly one row.
+
+A `GET` that asks for a part with `Range` gets that part as a 206, so downloads resume and videos seek. The handler still
+runs and makes the whole body. `If-Range` is compared with the `ETag` or `Last-Modified` that the handler sets in
+`response_headers`. To cut the parts yourself, answer 206 with your own `Content-Range` and set `Accept-Ranges`; an
+answer with another status than 200, or with its own `Accept-Ranges`, is sent as it is. Other formats ignore `Range`.
 To pass on a file from another service, `read_blob(url)` is enough when you need only the bytes. When you also need
 the status or headers, use [`quackapi_get`](../curl_httpfs.md), whose `body_blob` holds the exact bytes.

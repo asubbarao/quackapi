@@ -55,6 +55,8 @@ CREATE ROUTE items_alt GET 'alt' GROUP v1 AS SELECT 1 AS n;
 -- served as GET /api/v1/alt
 ```
 
+An empty path is the prefix itself: `GET '' GROUP v1` answers `/api/v1`.
+
 Ungrouped routes still require an absolute path starting with `/`.
 
 ---

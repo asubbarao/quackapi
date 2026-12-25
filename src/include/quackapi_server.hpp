@@ -462,6 +462,8 @@ private:
 	                                const quackapi_httplib::Request &req, const case_insensitive_map_t<string> &headers,
 	                                const string &route_cors = string(), bool optional = false) const;
 	void ServeMount(QuackapiRequestRun &run, const QuackapiMount &mount);
+	//! Answers a request that httplib refused while it read it, so that no route ever saw it.
+	void AnswerUnreadRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	bool AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res, const string &request_id,
 	                   const string &route_name, const string &tenant) const;
 	bool OpenStream(DatabaseInstance &db, const QuackapiStream &stream, const quackapi_httplib::Request &req,

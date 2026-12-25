@@ -46,6 +46,9 @@ bool QuackapiConsumeParens(string &rest, string &inner);
 //! an empty string.
 string QuackapiConsumeOptions(string &rest, const std::function<string(const string &key, const string &value)> &apply);
 
+//! Reads the value of an option that is true or false. Returns an error message, or an empty string.
+string QuackapiParseFlag(const string &key, const string &value, bool &flag);
+
 //! What a duration clause accepts and how its errors read.
 struct QuackapiDurationRule {
 	//! "timeout", "interval": the subject of the error messages.

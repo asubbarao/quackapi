@@ -206,6 +206,12 @@ struct QuackapiMount {
 	string require_scope;
 	//! As on a route.
 	string cors;
+	//! Headers for the other server, which may be secrets: "<name>: <value>" lines. They replace the client's.
+	string headers;
+	//! Restored from a file that does not hold them. Nothing is sent on without them.
+	bool headers_missing = false;
+	//! Also send on the credential that REQUIRE checked.
+	bool forward_credential = false;
 };
 
 //! CREATE ERROR HANDLER: what answers a request that failed.

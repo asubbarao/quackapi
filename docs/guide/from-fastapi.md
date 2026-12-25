@@ -25,13 +25,15 @@ mount can be written in anything that speaks HTTP.
 
 ```sql
 CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
-  [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>' | CORS 'none'];
+  [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>' | CORS 'none']
+  [WITH (header = '<name>: <value>' [, …], forward_credential = true)];
 
 DROP MOUNT <name>;
 FROM quackapi_mounts();
 ```
 
-`AT '/v1' TO 'http://127.0.0.1:9000/api'` sends `/v1/books?page=2` to `/api/books?page=2`.
+`AT '/v1' TO 'http://127.0.0.1:9000/api'` sends `/v1/books?page=2` to `/api/books?page=2`, and `/v1` to `/api`. A redirect
+of the app to a path below `/api` reaches the client as one below `/v1`.
 
 - A route or stream of yours always wins. A mount gets what none of them answers, also another method of the same path.
   When several mounts fit, the longest path wins, and `//private/x` gets past none of them: it is a 404 when there is a
@@ -43,6 +45,12 @@ FROM quackapi_mounts();
   WebSockets do not.
 - `REQUIRE` checks the sign-in here, and the [scopes, quotas and usage](api-keys.md) of an API key. The app then finds who it is in `X-Auth-Subject`, and can trust that header if only
   quackapi can reach it, because one that a client sends is removed.
+- The key, token or password that `REQUIRE` checked is not sent on, because the app could use it here.
+  `forward_credential = true` sends it. A sign-in of the app's own passes: with `REQUIRE keys`, where `keys` reads
+  `X-API-Key`, the app still gets `Authorization`.
+- `header = 'Authorization: Bearer …'` adds a header of your own to every request, in place of the client's. Repeat it
+  for more. The values are treated as secrets: `quackapi_mounts()` shows only the names, and
+  [`quackapi_save()`](after-a-restart.md#secrets) leaves them out.
 - The app also gets `X-Request-ID`, `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` and
   `X-Forwarded-Prefix`. Start uvicorn with `--proxy-headers`, which it needs behind any proxy.
 - `CORS`, `trusted_hosts`, `security_headers`, the request log and the request size limit hold for a mount too.

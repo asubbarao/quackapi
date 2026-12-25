@@ -144,9 +144,6 @@ ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &q
 		return ParserExtensionParseResult("Expected quoted '<path>' after " + method);
 	}
 	// A stream in a group may leave the slash out, as a route may; checked again at CREATE.
-	if (stream.pattern.empty()) {
-		return ParserExtensionParseResult("Stream path must start with '/'");
-	}
 	auto access_error = ParseStreamAccess(rest, stream);
 	if (!access_error.empty()) {
 		return ParserExtensionParseResult(access_error);
@@ -191,7 +188,7 @@ string StreamStatement::Apply(ClientContext &context) {
 		if (stream.cors.empty()) {
 			stream.cors = group.cors;
 		}
-	} else if (stream.pattern[0] != '/') {
+	} else if (!StringUtil::StartsWith(stream.pattern, "/")) {
 		throw InvalidInputException("Stream path must start with '/'");
 	}
 	Connection con(*context.db);

@@ -153,6 +153,13 @@ curl -i -X POST http://127.0.0.1:8000/login \
 # [{"ok":true}]
 ```
 
+A list sends one cookie for each element:
+
+```sql
+CREATE ROUTE login_twice POST '/login-twice' ENVELOPE object AS
+SELECT ['access=a; HttpOnly', 'refresh=r; HttpOnly; Path=/refresh'] AS set_cookie, true AS ok;
+```
+
 ---
 
 ## Redirects
@@ -185,6 +192,21 @@ curl -i http://127.0.0.1:8000/moved
 # [{"note":"gone"}]
 ```
 
+`$query_string` is the query as the client wrote it, without the `?`, and empty when there is none. A route that moved
+passes it on:
+
+```sql
+CREATE ROUTE genres GET '/v1/genres' STATUS 308 AS
+SELECT concat_ws('?', '/v1/styles', nullif($query_string, '')) AS location;
+```
+
+```sh
+curl -i 'http://127.0.0.1:8000/v1/genres?limit=5&sort=name'
+# Location: /v1/styles?limit=5&sort=name
+```
+
+A route with a `PARAM query_string` of its own gets that one instead.
+
 ---
 
 ## Status codes
@@ -209,9 +231,9 @@ A column can set the status per answer. These columns set the answer and are lef
 | Column | Sets |
 |---|---|
 | `location` | the `Location` header |
-| `set_cookie` | a cookie; one per row when there are several |
+| `set_cookie` | a cookie, or a list of them. Those of all rows and columns of this name add up |
 | `response_status` | the status, instead of the route's `STATUS` |
-| `response_headers` | more headers, from a `MAP` or `STRUCT` of names and values |
+| `response_headers` | more headers, from a `MAP` or `STRUCT` of names and values. A list as the value sends the header several times |
 
 ```sql
 CREATE ROUTE put_item PUT '/items/:id' ENVELOPE object AS
@@ -279,7 +301,8 @@ set `type`, `title` and fields of your own. The setting applies to servers that 
 
 ## Your own error pages
 
-`CREATE ERROR HANDLER` replaces the body of failed requests, also those that no route ever saw:
+`CREATE ERROR HANDLER` replaces the body of failed requests, also those that no route ever saw, such as a body
+that is too large (413):
 
 ```sql
 CREATE ERROR HANDLER FOR 404 AS
