@@ -380,6 +380,8 @@ and testing the code that no test reached ([#135]).
   - A login provider that takes connections and says nothing cost each request five seconds, one after the other. Only
     one request asks it now, and the others are refused at once until it answers.
   - A request that starts a `block := true` server in place of its own no longer waits for itself.
+  - A server kept about 13 KB for every route it ever answered, also after the route was dropped. Its counters now go
+    after a minute. That matters to an app that keeps creating routes under new names.
 - **Saved definitions**:
   - One route that needs a type that is gone kept every other route from coming back after a restart. Now only that
     route answers 500, and the reason is printed at the start.

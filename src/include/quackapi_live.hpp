@@ -18,6 +18,7 @@ namespace duckdb {
 
 class QuackapiQueryDeadline;
 struct QuackapiDeadlineState;
+struct QuackapiRoute;
 
 //! Where a request is right now. A worker is busy in every one of them.
 enum class QuackapiRequestStage : uint8_t {
@@ -94,6 +95,9 @@ public:
 	void CountRequest(const string &route_name, const string &route_path, int status, double duration_ms,
 	                  const QuackapiStageTimes &stages);
 	std::vector<QuackapiRouteStats> RouteStats() const;
+	//! What was counted for a dropped route goes a minute later, with the next change. Until then, whoever reads the
+	//! counters still sees its last requests.
+	void RoutesChanged(const vector<string> &dropped, const vector<QuackapiRoute> &added);
 
 private:
 	static constexpr idx_t SLICE_SEC = 5;
@@ -110,6 +114,8 @@ private:
 	};
 	struct Route {
 		string path;
+		//! The slice in which it was dropped, or -1.
+		int64_t dropped = -1;
 		idx_t requests = 0, client_errors = 0, server_errors = 0;
 		double duration_ms = 0;
 		std::array<double, QUACKAPI_STAGES> stage_ms {};

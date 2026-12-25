@@ -740,6 +740,8 @@ public:
 private:
 	void AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes, bool or_replace);
 	void PublishRoutes();
+	//! What the servers counted for dropped routes can go. Called without a lock.
+	void TellServers(const vector<string> &dropped, const vector<QuackapiRoute> &added);
 	void PublishStreams();
 
 	struct RateLimitEntry {
