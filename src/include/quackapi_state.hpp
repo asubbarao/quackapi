@@ -623,7 +623,7 @@ public:
 	bool GetAuth(const string &name, QuackapiAuth &out);
 	//! Another number after every CREATE, REPLACE or DROP of this scheme. 0 when it is not registered.
 	idx_t AuthVersion(const string &name);
-	//! Changes with every change to any scheme.
+	//! Changes with every change to any scheme, and with every new key that has a quota.
 	idx_t AuthVersion();
 	vector<QuackapiAuth> SnapshotAuths();
 

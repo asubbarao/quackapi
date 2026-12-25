@@ -685,6 +685,10 @@ void QuackapiState::AddApiKey(QuackapiApiKeyEntry &entry) {
 		}
 		entry.auth_name = auth.name;
 		api_keys.Add(entry);
+		if (entry.quota_period != QuackapiQuotaPeriod::NONE) {
+			// The OpenAPI document says which schemes have quotas.
+			++last_auth_version;
+		}
 		return;
 	}
 	throw InvalidInputException("Auth \"%s\" does not exist", entry.auth_name);
