@@ -227,39 +227,53 @@ static bool IsHarmlessBeforeParenthesis(const string &word) {
 
 //! Whether nothing in `sql` suggests that it leaves something behind in its session. It errs on the side of no:
 //! a statement that is wrongly suspected only gets its connection reset, as every statement did before.
-static bool LeavesSessionAlone(const string &sql) {
+static bool LeavesSessionAlone(const string &sql, bool mysql) {
 	auto text = StringUtil::Lower(sql);
 	for (auto &c : text) {
 		if (StringUtil::CharacterIsSpace(c)) {
 			c = ' ';
 		}
 	}
-	for (auto suspect : {"set_config",
-	                     "advisory",
-	                     "get_lock",
-	                     "@",
-	                     "temp",
-	                     "prepare",
-	                     "listen",
-	                     "declare",
-	                     "cursor",
-	                     "lock ",
-	                     "set ",
-	                     "search_path",
-	                     "last_insert_id",
-	                     "found_rows",
-	                     "row_count",
-	                     "begin",
-	                     "start transaction",
-	                     "savepoint",
-	                     "use ",
-	                     "load ",
-	                     "discard",
-	                     "reset ",
-	                     "/*",
-	                     "--",
-	                     "#"}) {
+	// Every statement that sets, prepares, locks or begins something starts with its own keyword, so a statement
+	// that starts as a read or a write of rows, and stands alone, is none of them wherever else such a word occurs:
+	// OFFSET, UPDATE ... SET and a column called "begin" are no reason for a reset.
+	idx_t start = 0;
+	while (start < text.size() && (text[start] == ' ' || text[start] == '(')) {
+		start++;
+	}
+	idx_t stop = start;
+	while (stop < text.size() && StringUtil::CharacterIsAlpha(text[stop])) {
+		stop++;
+	}
+	static const unordered_set<string> ROW_STATEMENTS {"select", "insert", "update",  "delete",
+	                                                   "with",   "values", "replace", "table"};
+	if (ROW_STATEMENTS.count(text.substr(start, stop - start)) == 0) {
+		return false;
+	}
+	auto semicolon = text.find(';');
+	if (semicolon != string::npos && text.find_first_not_of(' ', semicolon + 1) != string::npos) {
+		return false;
+	}
+	// What a row statement can still do to its session: functions and variables that set something, SELECT ... INTO
+	// TEMP, and whatever a comment hides from this check. In MySQL @ is a variable and # a comment; in Postgres both
+	// are operators.
+	vector<string> suspects {"set_config", "advisory",  "get_lock", "search_path", "last_insert_id",
+	                         "found_rows", "row_count", "/*",       "--"};
+	if (mysql) {
+		suspects.push_back("@");
+		suspects.push_back("#");
+	}
+	for (auto &suspect : suspects) {
 		if (text.find(suspect) != string::npos) {
+			return false;
+		}
+	}
+	for (idx_t at = text.find("temp"); at != string::npos; at = text.find("temp", at + 1)) {
+		auto is_word_part = [&text](idx_t i) {
+			return i < text.size() && (StringUtil::CharacterIsAlphaNumeric(text[i]) || text[i] == '_');
+		};
+		auto end = at + (text.compare(at, 9, "temporary") == 0 ? 9 : 4);
+		if ((at == 0 || !is_word_part(at - 1)) && !is_word_part(end)) {
 			return false;
 		}
 	}
@@ -336,7 +350,7 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 	}
 	call->database = std::move(positional[0]);
 	call->sql = std::move(positional[1]);
-	call->leaves_session_alone = LeavesSessionAlone(call->sql);
+	call->leaves_session_alone = LeavesSessionAlone(call->sql, call->extension == "mysql");
 	if (call->extension == "sqlite") {
 		return std::move(call);
 	}
