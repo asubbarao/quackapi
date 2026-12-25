@@ -7,6 +7,7 @@ namespace duckdb {
 class ClientContext;
 class Connection;
 class DatabaseInstance;
+class ExtensionLoader;
 
 //===--------------------------------------------------------------------===//
 // One database per tenant: CREATE AUTH ... JWT ( ..., TENANT_CLAIM 'org_id' )
@@ -32,7 +33,7 @@ string QuackapiGetTenant(ClientContext &context);
 //! connection without a tenant.
 string QuackapiSharedPrefix(Connection &connection);
 
-//! Install the check on every statement.
-void RegisterQuackapiTenant(DatabaseInstance &db);
+//! Install the check on every statement, and on the names that query_table() is given.
+void RegisterQuackapiTenant(ExtensionLoader &loader);
 
 } // namespace duckdb

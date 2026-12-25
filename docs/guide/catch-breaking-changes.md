@@ -115,7 +115,7 @@ The recording is in memory. It is gone when the process ends or when you start a
 Secrets are replaced by `[left out]` before anything is stored, and `left_out` lists what was replaced:
 
 - The `Authorization`, `Cookie` and API key headers. Of the headers, only `Accept`, `Content-Type` and those that the route declares as parameters are kept at all.
-- Values under a name that says password, secret, token, API key, credential, session, signature, PIN or similar, in the query, the path, JSON and form bodies, and answers. In the query also `key` and `code`.
+- Values under a name that says password, secret, token, API key, credential, session, signature, PIN or similar, in the query, the path, JSON and form bodies, and answers. In the query, also that of a redirect, `key` and `code` too.
 - JSON Web Tokens, `Bearer …` values and addresses with a password in them, under any name.
 - Any copy of such a value elsewhere in the same request or answer, such as in an error message.
 

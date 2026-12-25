@@ -6,6 +6,36 @@ What changed for people who use quackapi, newest first. Numbers in brackets are 
 
 In this repository, but not in version 0.2.0. To use these, [build from source](docs/guide/install.md#from-source).
 
+### Security
+
+An audit of the whole server. Each hole was tried out before it was closed, and each has a test ([#126]).
+
+- **Row policies**: errors and column statistics no longer reveal rows that a policy hides, such as a failed cast that
+  quoted another customer's value. With a database per tenant, the policies on several tenants' tables all apply, not
+  only the first.
+- **Masking policies**: a caller who sees a table API's key masked can no longer write by guessing it.
+- **Tenants**: `query_table($name)` no longer reads files, DuckDB's lists of databases, or quackapi's own tables.
+- **Streams**: the most specific one answers, as with routes. A public `/ev/:topic` used to answer for `/ev/admin`,
+  which had `REQUIRE`.
+- **Mounts**: another spelling of a path, such as `//private/x` or `/./private/x`, no longer gets past a mount's
+  `REQUIRE`. `X_Auth_Subject` and other underscore spellings of the headers that quackapi sets are dropped.
+- **Requests**: an invalid `Content-Length` is a 400 and closes the connection, so that nothing can be hidden behind it.
+  Thousands of body fields whose names share a hash no longer keep a worker busy, and validation answers list at most
+  100 problems.
+- **Body checks**: a field that `BODY TYPE` or `BODY SCHEMA` describes only comes from the checked body, not from a
+  query value or another spelling. Numeric limits refuse `NaN`.
+- **Sign-in**: users of different `CREATE LOGIN` providers with the same `sub` no longer share idempotent answers, jobs
+  or rate limits. Refusing a password takes equally long whether or not the user exists, and a `RATE LIMIT` by address
+  refuses `BASIC` guesses before the password is checked. A JWT signature has one accepted spelling.
+- **Webhooks**: `IDEMPOTENT` on a signature in hex ignores letter case, so a repeated message stays a repeat.
+- **GraphQL**: a request is limited in how much there is to check and in the size of its arguments. With introspection
+  off, errors suggest no names. `quackapi_graphql_allow_all` leaves out quackapi's own tables.
+- **Middleware**: `AFTER` middleware can refuse a streamed answer with an empty body.
+- **Outgoing calls** keep their time and size limits across redirects and error answers.
+- **Recordings and the access log** leave out secrets in more places: API keys in the query, tokens inside text, and
+  redirects.
+- `hide_errors` also covers the close reason of WebSockets, and `trusted_hosts` a `/health` route of your own.
+
 ### Added
 
 - A route that is one `postgres_query`, `mysql_query` or `sqlite_query` call skips DuckDB's planner also when its select
@@ -122,6 +152,10 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Changed
 
+- **`PATTERN` tells upper and lower case apart**, as RE2 and Pydantic do. `PATTERN '^[a-z]+$'` used to
+  accept `ABC`; write `(?i)` in front to keep that ([#126]).
+- `{name:path}` does not match a path with a `.` segment, and `$path` in middleware has single slashes ([#126]).
+- In a tenant's route, `query_table('file.csv')` is refused. `FROM 'file.csv'` works ([#126]).
 - **`TIMEOUT` on a route also limits its SQL**, whether that is shorter or longer than the server's `query_timeout_ms`.
   A route with `TIMEOUT '3m'` was still stopped after the server's 30 seconds ([#122]).
 - **A table or column that a policy protects can't be renamed** until the policy is taken off. The rename used to work,

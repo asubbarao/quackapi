@@ -114,7 +114,7 @@ jobs:
           sudo apt-get install -y ninja-build ccache libpq-dev postgresql-client
 
       - name: Setup Ccache
-        uses: hendrikmuhs/ccache-action@main
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
         continue-on-error: true
         with:
           key: ccache-quackapi-pg-sqllogic-linux-amd64-v2.0.0
@@ -146,7 +146,9 @@ jobs:
         run: python3 test/python/test_write_deadline.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify request body limits
-        run: python3 test/python/test_payload_limits.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+        run: |
+          python3 test/python/test_payload_limits.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+          python3 test/python/test_body_field_collisions.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify uploads, CORS, trusted hosts and event streams over HTTP
         run: python3 test/python/test_web_edge.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
@@ -216,7 +218,7 @@ jobs:
         run: python3 test/python/test_sqlite_writes.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Set up uv for HTTP pool shutdown
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
       - name: Verify Arrow with pyarrow, pandas, Polars and JavaScript
         run: |
@@ -308,7 +310,7 @@ jobs:
 
       # run.sh decodes Arrow responses with pyarrow through uv.
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
       - name: Verify real HTTP contracts
         run: bash test/conformance/run.sh
@@ -349,7 +351,7 @@ jobs:
           test "$(find release_assets -type f | wc -l)" -gt 0
 
       - name: Upload assets to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: release_assets/*
           fail_on_unmatched_files: true

@@ -798,3 +798,52 @@ query I
 SELECT status FROM quackapi_request('GET', '/vault');
 ----
 403
+
+# A masked key cannot be guessed by trying to write to it.
+
+statement ok
+CREATE TABLE people (ssn VARCHAR PRIMARY KEY, name VARCHAR);
+
+statement ok
+INSERT INTO people VALUES ('123', 'cy');
+
+statement ok
+CREATE MASKING POLICY hide_ssn ON VARCHAR USING (CASE WHEN $claims_sub = 'bob' THEN val ELSE '***' END);
+
+statement ok
+ALTER TABLE people MODIFY COLUMN ssn SET MASKING POLICY hide_ssn;
+
+statement ok
+CREATE API FOR TABLE people KEY 'ssn' WRITABLE REQUIRE keys;
+
+foreach method PATCH PUT DELETE
+
+query II
+SELECT status, decode(body) FROM quackapi_request('{method}', '/people/123', '{"name":"x"}', headers := MAP {'X-API-Key': 'k-ann'});
+----
+404	{"detail":"Not Found"}
+
+endloop
+
+query II
+SELECT status, decode(body) FROM quackapi_request('PATCH', '/people/123', '{"name":"x"}', headers := MAP {'X-API-Key': 'k-bob'});
+----
+200	{"ssn":"123","name":"x"}
+
+query I
+SELECT status FROM quackapi_request('DELETE', '/people/123', headers := MAP {'X-API-Key': 'k-bob'});
+----
+204
+
+# A long body that is wrong throughout gets an answer of a readable size.
+statement ok
+CREATE TABLE notes_long (id INTEGER PRIMARY KEY, body VARCHAR);
+
+statement ok
+CREATE API FOR TABLE notes_long WRITABLE;
+
+query II
+SELECT status, len(decode(body)::JSON->'detail'->>'$[*].loc')
+FROM quackapi_request('PATCH', '/notes_long/1', '{' || array_to_string(['"x' || i || '":1' FOR i IN range(500)], ',') || '}');
+----
+422	100

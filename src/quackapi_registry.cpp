@@ -298,17 +298,20 @@ bool QuackapiState::DropMount(const string &name) {
 }
 
 bool QuackapiState::FindMount(const string &path, QuackapiMount &out) {
+	// The server behind may read //private/x as /private/x, so the mount at /private decides about both.
+	const auto plain = QuackapiSingleSlashes(path);
 	std::lock_guard<std::mutex> lock(mounts_mutex);
 	const QuackapiMount *best = nullptr;
 	for (auto &mount : mounts) {
-		if (QuackapiMountCovers(mount, path) && (!best || mount.path.size() > best->path.size())) {
+		if (QuackapiMountCovers(mount, plain) && (!best || mount.path.size() > best->path.size())) {
 			best = &mount;
 		}
 	}
-	if (best) {
-		out = *best;
+	if (!best || !QuackapiMountCovers(*best, path)) {
+		return false;
 	}
-	return best != nullptr;
+	out = *best;
+	return true;
 }
 
 vector<QuackapiMount> QuackapiState::SnapshotMounts() {

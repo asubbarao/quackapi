@@ -38,6 +38,8 @@ CREATE TABLE notes AS SELECT 'shared-leak' AS note;
 CREATE TABLE seen (who VARCHAR);
 ATTACH ':memory:' AS shared;
 CREATE TABLE shared.products AS SELECT 'anvil' AS name;
+CREATE SCHEMA _quackapi;
+CREATE TABLE _quackapi.definitions AS SELECT 'globex-secret' AS definition;
 """
 
 ROUTES = """
@@ -82,6 +84,7 @@ SELECT o.item FROM orders o WHERE EXISTS (SELECT 1 FROM tenant_globex.orders g W
 CREATE ROUTE named_view GET '/x/view' REQUIRE staff AS SELECT item FROM shared.globex_orders;
 CREATE ROUTE named_macro GET '/x/macro' REQUIRE staff AS SELECT * FROM shared.globex_macro();
 CREATE ROUTE named_table GET '/x/table' REQUIRE staff AS SELECT * FROM query_table($name);
+CREATE ROUTE named_with GET '/x/cte' REQUIRE staff AS WITH w AS (SELECT 1 AS mine) SELECT * FROM query_table('w');
 CREATE ROUTE named_query GET '/x/query' REQUIRE staff AS SELECT * FROM query($name);
 CREATE ROUTE named_lookup GET '/x/lookup/:id' REQUIRE staff AS SELECT item FROM tenant_globex.orders WHERE id = $id;
 CREATE ROUTE named_insert POST '/x/insert' REQUIRE staff AS
@@ -419,6 +422,22 @@ def check_jobs():
         check(status >= 400 and "globex-" not in body, f"a job that names globex is refused ({status} {body})")
 
 
+def check_names_of_shared_data():
+    """query_table($name) reaches tables, not files and not what quackapi keeps for all tenants."""
+    check(items("/x/table?name=orders", ACME) == ["acme-1", "acme-2"], "query_table() with the own table")
+    check(answers("/x/table?name=shared.products", ACME) == (200, [{"name": "anvil"}]), "and with a shared one")
+    check(answers("/x/cte", ACME) == (200, [{"mine": 1}]), "and with the name of a WITH")
+    with tempfile.TemporaryDirectory() as folder:
+        file = Path(folder, "globex.csv")
+        file.write_text("item\nglobex-export\n")
+        names = [str(file), "memory._quackapi.definitions", "duckdb_databases", "information_schema.tables"]
+        names += [f"memory.main.{table}" for table in ("quackapi_async_jobs", "QUACKAPI_IDEMPOTENCY_KEYS")]
+        for name in names:
+            for path in ("table", "lines"):
+                status, _, body = bearer(f"/x/{path}?name={name}", ACME)
+                check(status >= 400 and "globex-" not in body, f"/x/{path}?name={name} ({status} {body[:90]!r})")
+
+
 def check_idempotency():
     def send(path, token, body, key="same-key"):
         return request(
@@ -603,6 +622,7 @@ CREATE MACRO shared.globex_macro() AS TABLE SELECT item FROM tenant_globex.order
         check_naming()
         check_jobs()
         check_idempotency()
+        check_names_of_shared_data()
         check_together()
         check_policy(run)
         check_writes()
