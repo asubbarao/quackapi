@@ -302,7 +302,7 @@ A second audit found these, also each with a test:
 - Routes with `IDEMPOTENT` run again after a write conflict, like other routes.
 - `UPDATE … RETURNING` of a row that another table refers to: the 409 says to leave out `RETURNING` and `SELECT` the
   row.
-- How to write updates and checks that hold when requests write at the same time. The stock example no longer loses
+- The guides say how to write updates and checks that hold when requests write at the same time. The stock example no longer loses
   updates next to a table API.
 - Handlers that run again after a write conflict take turns, so fewer requests run out of time when many change one
   row.
