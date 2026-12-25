@@ -28,7 +28,7 @@
 #include "quackapi_table_routes.hpp"
 
 namespace duckdb_re2 {
-class Regex;
+class RE2;
 } // namespace duckdb_re2
 
 namespace duckdb {
@@ -153,7 +153,7 @@ struct QuackapiParamSpec {
 	bool hidden = false;
 	//! Set from type_name and pattern when the route is created.
 	LogicalType type;
-	shared_ptr<duckdb_re2::Regex> regex;
+	shared_ptr<const duckdb_re2::RE2> regex;
 };
 
 //! What the API docs say about a route beyond its SQL.

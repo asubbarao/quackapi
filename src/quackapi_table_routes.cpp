@@ -230,7 +230,8 @@ BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 		field.text = string(yyjson_get_raw(value), yyjson_get_len(value));
 		// A cast makes a number too large for a DOUBLE infinite, which JSON cannot answer with.
 		const bool is_float = type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE;
-		field.kind_matches = type.IsNumeric() && (!is_float || std::isfinite(std::strtod(field.text.c_str(), nullptr)));
+		field.kind_matches = (type.IsNumeric() || type.id() == LogicalTypeId::BIGNUM) &&
+		                     (!is_float || std::isfinite(std::strtod(field.text.c_str(), nullptr)));
 	} else {
 		field.text = yyjson_is_true(value) ? "true" : "false";
 		field.kind_matches = type.id() == LogicalTypeId::BOOLEAN;

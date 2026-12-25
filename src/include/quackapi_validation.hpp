@@ -50,6 +50,21 @@ Value QuackapiCastJson(ClientContext &context, const Value &json, const LogicalT
 vector<QuackapiValidationIssue> QuackapiNestedIssues(const string &json, const LogicalType &type,
                                                      const string &loc_json, bool fields_required);
 
+//! Rewrites `json` to the exact shape of `type`: the fields of each STRUCT and no others, by their declared names, and
+//! text as QuackapiNormalizeText leaves it. `add_missing` gives an absent field the value null. False when nothing
+//! had to change, or the text is not JSON.
+bool QuackapiFitJson(string &json, const LogicalType &type, bool add_missing);
+
+//! DuckDB's JSON cast rounds a fraction to a whole number and drops the time of a DATE and the offset of a TIMESTAMP.
+//! Reports such values, or rewrites `json` so that nothing is lost. Costs one look at the text when there are none.
+bool QuackapiCheckJsonValues(string &json, const LogicalType &type, const string &loc_json, bool add_missing,
+                             vector<QuackapiValidationIssue> &issues);
+
+//! A nested value of a JSON body as `type`. A STRUCT may leave out fields, which are then NULL, and have others, which
+//! are ignored. When it is false, `issues` names every part that is wrong.
+bool QuackapiReadJson(ClientContext &context, string json, const LogicalType &type, const string &loc_json, Value &out,
+                      vector<QuackapiValidationIssue> &issues);
+
 //! Convert DuckDB's json_transform structure syntax into the compatible
 //! OpenAPI schema fragment. The declaration remains the runtime source of
 //! truth; this only projects its native STRUCT/LIST/scalar shape for clients.

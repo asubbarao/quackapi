@@ -187,7 +187,7 @@ string DuckTypeToOas(const LogicalType &type) {
 
 string ParamTypeToOas(const LogicalType &type) {
 	// Path/query params are always strings on the wire; surface concrete types when known.
-	if (type.id() == LogicalTypeId::UNKNOWN || type.id() == LogicalTypeId::VARCHAR) {
+	if (type.id() == LogicalTypeId::UNKNOWN || (type.id() == LogicalTypeId::VARCHAR && !type.IsJSONType())) {
 		return "{\"type\":\"string\"}";
 	}
 	return DuckTypeToOas(type);
@@ -557,12 +557,14 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 			const bool string_body_variant = !text_wire && ptype.id() == LogicalTypeId::VARIANT && spec &&
 			                                 !HasNumericParamBounds(*spec) &&
 			                                 (spec->has_min_length || spec->has_max_length);
-			auto schema = impossible_text_numeric_variant                     ? string("{\"not\":{}}")
-			              : impossible_body_variant                           ? string("{\"not\":{}}")
-			              : numeric_body_variant                              ? string("{\"type\":\"number\"}")
-			              : string_body_variant                               ? string("{\"type\":\"string\"}")
-			              : text_wire && ptype.id() == LogicalTypeId::VARIANT ? string("{\"type\":\"string\"}")
-			                                                                  : ParamTypeToOas(ptype);
+			// JSON in a query, header or form is text that spells it. In a JSON body it is any value.
+			const bool json_as_text = text_wire && (ptype.id() == LogicalTypeId::VARIANT || ptype.IsJSONType());
+			auto schema = impossible_text_numeric_variant ? string("{\"not\":{}}")
+			              : impossible_body_variant       ? string("{\"not\":{}}")
+			              : numeric_body_variant          ? string("{\"type\":\"number\"}")
+			              : string_body_variant           ? string("{\"type\":\"string\"}")
+			              : json_as_text                  ? string("{\"type\":\"string\"}")
+			                                              : ParamTypeToOas(ptype);
 			if (!spec || schema.empty() || schema.back() != '}')
 				return schema;
 			schema.pop_back();
@@ -596,6 +598,8 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 						AppendOasProperty(schema, "default", value);
 				} else if (spec->default_is_null)
 					AppendOasProperty(schema, "default", "null");
+				else if (ptype.IsJSONType() && !text_wire && QuackapiIsJson(spec->default_raw))
+					AppendOasProperty(schema, "default", spec->default_raw);
 				else if (ptype.id() == LogicalTypeId::VARCHAR)
 					AppendOasProperty(schema, "default", JsonString(spec->default_raw));
 				else {

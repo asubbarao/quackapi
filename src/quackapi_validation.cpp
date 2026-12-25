@@ -3,11 +3,14 @@
 #include "quackapi_param.hpp"
 #include "quackapi_util.hpp"
 
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "utf8proc_wrapper.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace duckdb {
@@ -190,6 +193,7 @@ private:
 		}
 		if (input.compare(position, 4, "true") == 0 || input.compare(position, 5, "false") == 0) {
 			result.kind = JsonNodeKind::BOOL;
+			result.scalar = input.compare(position, 4, "true") == 0 ? "true" : "false";
 			position += input.compare(position, 4, "true") == 0 ? 4 : 5;
 			return true;
 		}
@@ -227,6 +231,12 @@ private:
 			return true;
 		}
 		while (true) {
+			// DuckDB's reader allows a comma after the last element too.
+			SkipWhitespace();
+			if (!result.children.empty() && position < input.size() && input[position] == ']') {
+				position++;
+				return true;
+			}
 			JsonNode child;
 			if (!ParseValue(child, depth + 1)) {
 				return false;
@@ -258,6 +268,11 @@ private:
 			return true;
 		}
 		while (true) {
+			SkipWhitespace();
+			if (!result.members.empty() && position < input.size() && input[position] == '}') {
+				position++;
+				return true;
+			}
 			string key;
 			if (!ParseString(key) || !Consume(':')) {
 				return false;
@@ -540,20 +555,132 @@ void FindNestedIssues(const JsonNode &node, const LogicalType &type, const strin
 		}
 		return;
 	}
-	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::MAP:
+		for (auto &member : node.members) {
+			FindNestedIssues(member.second, MapType::ValueType(type),
+			                 inner_loc("\"" + QuackapiJsonEscape(member.first) + "\""), fields_required, issues);
+		}
+		return;
+	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::UNION:
 	case LogicalTypeId::VARIANT:
 		return;
 	default:
 		break;
 	}
-	Value value;
-	string message;
-	const bool scalar = node.kind != JsonNodeKind::OBJECT && node.kind != JsonNodeKind::ARRAY;
-	// The reader keeps no text for true and false, and both cast to every type that a number does.
-	if (!scalar || (node.kind != JsonNodeKind::BOOL && !QuackapiTryCast(Value(node.scalar), type, value, &message))) {
-		issues.push_back({loc, QuackapiTypeMessage(type), "type_error"});
+	QuackapiValidationIssue issue {loc, string(), "type_error"};
+	if (node.kind == JsonNodeKind::OBJECT || node.kind == JsonNodeKind::ARRAY) {
+		issue.message = QuackapiTypeMessage(type);
+	} else if (node.kind == JsonNodeKind::BOOL) {
+		// true and false become a value of every type that a number does.
+		return;
+	} else if (type.IsIntegral() || type.id() == LogicalTypeId::BIGNUM) {
+		// 5.0 is a whole number, as in FastAPI. 1.5 is not, and DuckDB would round it.
+		Value value, number;
+		if (node.scalar.find_first_of(".eE") != string::npos &&
+		    QuackapiTryCast(Value(node.scalar), LogicalType::DOUBLE, number) &&
+		    std::floor(number.GetValue<double>()) != number.GetValue<double>()) {
+			issue.message = "Input should be a valid integer";
+		} else if (!QuackapiTryCast(Value(node.scalar), type, value)) {
+			issue.message = QuackapiTypeMessage(type);
+		}
+	} else {
+		Value value;
+		QuackapiCastText(node.scalar, type, value, issue);
+	}
+	if (!issue.message.empty()) {
+		issues.push_back(std::move(issue));
+	}
+}
+
+//! What a type holds that DuckDB's JSON cast changes without an error.
+struct ChangeableValues {
+	bool numbers = false;
+	bool dates = false;
+	bool timestamps = false;
+
+	explicit ChangeableValues(const LogicalType &type) {
+		TypeVisitor::Contains(type, [&](const LogicalType &part) {
+			numbers = numbers || part.IsIntegral() || part.id() == LogicalTypeId::BIGNUM ||
+			          part.id() == LogicalTypeId::DECIMAL;
+			dates = dates || part.id() == LogicalTypeId::DATE;
+			timestamps = timestamps || part.id() == LogicalTypeId::TIMESTAMP ||
+			             part.id() == LogicalTypeId::TIMESTAMP_SEC || part.id() == LogicalTypeId::TIMESTAMP_MS ||
+			             part.id() == LogicalTypeId::TIMESTAMP_NS;
+			return false;
+		});
+	}
+};
+
+//! False when no value in `json` can be a fraction for a whole number, a DATE with a time or a TIMESTAMP with an
+//! offset. A quick look at the text, so that an ordinary body is not read twice.
+bool MayChange(const string &json, const LogicalType &type) {
+	const ChangeableValues values(type);
+	if (!values.numbers && !values.dates && !values.timestamps) {
+		return false;
+	}
+	for (idx_t i = 1; i + 1 < json.size(); i++) {
+		const char c = json[i];
+		if (StringUtil::CharacterIsDigit(c) || c == ',' || c == '"') {
+			continue;
+		}
+		const bool after_digit = StringUtil::CharacterIsDigit(json[i - 1]);
+		if (values.numbers && after_digit && (c == '.' || c == 'e' || c == 'E')) {
+			return true;
+		}
+		// The colon of a time, which has a digit on both sides.
+		if ((values.dates || values.timestamps) && c == ':' && after_digit &&
+		    StringUtil::CharacterIsDigit(json[i + 1])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! See QuackapiFitJson.
+void FitNode(JsonNode &node, const LogicalType &type, bool add_missing) {
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT: {
+		if (node.kind != JsonNodeKind::OBJECT) {
+			return;
+		}
+		vector<pair<string, JsonNode>> members;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			auto &name = child.first.GetIdentifierName();
+			// The last one, as everywhere else when a name is repeated.
+			auto member =
+			    std::find_if(node.members.rbegin(), node.members.rend(), [&](const pair<string, JsonNode> &entry) {
+				    return StringUtil::CIEquals(entry.first, name);
+			    });
+			if (member != node.members.rend()) {
+				FitNode(member->second, child.second, add_missing);
+				members.emplace_back(name, std::move(member->second));
+			} else if (add_missing) {
+				members.emplace_back(name, JsonNode());
+			}
+		}
+		node.members = std::move(members);
+		return;
+	}
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY: {
+		auto &child_type =
+		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		for (auto &child : node.children) {
+			FitNode(child, child_type, add_missing);
+		}
+		return;
+	}
+	case LogicalTypeId::MAP:
+		for (auto &member : node.members) {
+			FitNode(member.second, MapType::ValueType(type), add_missing);
+		}
+		return;
+	default:
+		if (node.kind == JsonNodeKind::STRING) {
+			QuackapiValidationIssue issue;
+			QuackapiNormalizeText(type, node.scalar, issue);
+		}
 	}
 }
 
@@ -567,6 +694,57 @@ vector<QuackapiValidationIssue> QuackapiNestedIssues(const string &json, const L
 		FindNestedIssues(root, type, loc_json, fields_required, issues);
 	}
 	return issues;
+}
+
+bool QuackapiFitJson(string &json, const LogicalType &type, bool add_missing) {
+	JsonNode root;
+	if (!JsonReader(json).ParseDocument(root)) {
+		return false;
+	}
+	FitNode(root, type, add_missing);
+	auto fitted = SerializeTransformNode(root, false);
+	if (fitted == json) {
+		return false;
+	}
+	json = std::move(fitted);
+	return true;
+}
+
+bool QuackapiCheckJsonValues(string &json, const LogicalType &type, const string &loc_json, bool add_missing,
+                             vector<QuackapiValidationIssue> &issues) {
+	if (!MayChange(json, type)) {
+		return true;
+	}
+	auto found = QuackapiNestedIssues(json, type, loc_json, false);
+	if (!found.empty()) {
+		issues.insert(issues.end(), found.begin(), found.end());
+		return false;
+	}
+	QuackapiFitJson(json, type, add_missing);
+	return true;
+}
+
+bool QuackapiReadJson(ClientContext &context, string json, const LogicalType &type, const string &loc_json, Value &out,
+                      vector<QuackapiValidationIssue> &issues) {
+	if (!QuackapiCheckJsonValues(json, type, loc_json, true, issues)) {
+		return false;
+	}
+	do {
+		try {
+			out = QuackapiCastJson(context, Value(json).CastAs(context, LogicalType::JSON()), type, false);
+			if (!out.IsNull()) {
+				return true;
+			}
+		} catch (std::exception &) {
+			// DuckDB's cast wants every field of a STRUCT and no other. It is explained below if that is not it.
+		}
+	} while (QuackapiFitJson(json, type, true));
+	auto found = QuackapiNestedIssues(json, type, loc_json, false);
+	if (found.empty()) {
+		found.push_back({loc_json, QuackapiTypeMessage(type), "type_error"});
+	}
+	issues.insert(issues.end(), found.begin(), found.end());
+	return false;
 }
 
 string QuackapiValidationBodyPointerLoc(const string &pointer, const string &json_body) {

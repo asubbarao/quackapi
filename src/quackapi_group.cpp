@@ -152,6 +152,8 @@ string GroupStatement::Apply(ClientContext &context) {
 	if (group.require_auth.empty() && !group.require_scope.empty()) {
 		throw InvalidInputException("Group \"%s\": a scope needs an auth scheme too", group.name);
 	}
+	// With a segment after it, because that is how routes use it.
+	QuackapiCheckPath(group.prefix + "/...");
 	state.AddGroup(group, or_replace);
 	return StringUtil::Format("Group %s: %s", group.name, group.prefix);
 }

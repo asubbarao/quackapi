@@ -96,3 +96,21 @@ SELECT decode(body) FROM quackapi_request('POST', '/essay', 'text=' || repeat('a
   headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
 ----
 [{"n":50000}]
+
+# Of several parts with one name it is the last, name and content together.
+statement ok
+CREATE ROUTE repeated POST '/repeated' AS SELECT $v::VARCHAR AS v, $file::VARCHAR AS content, $file_filename::VARCHAR AS file_filename, $filename::VARCHAR AS filename;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/repeated', '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="v"' || chr(13) || chr(10) || '' || chr(13) || chr(10) || 'a' || chr(13) || chr(10) || '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="v"' || chr(13) || chr(10) || '' || chr(13) || chr(10) || 'b' || chr(13) || chr(10) || '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="file"; filename="a.txt"' || chr(13) || chr(10) || '' || chr(13) || chr(10) || 'A' || chr(13) || chr(10) || '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="file"; filename="b.txt"' || chr(13) || chr(10) || '' || chr(13) || chr(10) || 'B' || chr(13) || chr(10) || '--XX--', headers := as_form());
+----
+200	[{"v":"b","content":"B","file_filename":"b.txt","filename":"b.txt"}]
+
+# A form in which nothing was filled in is only its closing boundary.
+statement ok
+CREATE ROUTE blank POST '/blank' PARAM a VARCHAR DEFAULT 'none' AS SELECT $a AS a;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/blank', '--XX--', headers := as_form());
+----
+200	[{"a":"none"}]

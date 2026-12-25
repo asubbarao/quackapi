@@ -43,9 +43,13 @@ community json_schema extension is used only when that clause is declared.
 | Several missing or invalid handler parameters | One 422 containing every independent field error; locations retain body, path, query, header, or cookie. |
 | Nested BODY SCHEMA failure | A validator JSON Pointer such as /items/0/qty becomes ["body","items",0,"qty"]. |
 | Field absent | PARAM ... DEFAULT ... applies its declared default; DEFAULT NULL binds SQL NULL. |
-| Explicit JSON null | Distinct from a missing member and from the string "null". It binds SQL NULL when a BODY SCHEMA accepts null, the parameter declares DEFAULT NULL, or the parameter is an unconstrained VARIANT. |
+| Explicit JSON null | Distinct from a missing member and from the string "null". It binds SQL NULL when a BODY SCHEMA accepts null, the parameter declares DEFAULT NULL, or the parameter is JSON or VARIANT without constraints. |
 | JSON string "null" | Remains a string and is type-checked normally. |
 | Query/path integers | Reject decimal and scientific spellings that DuckDB would otherwise round; constraints run after a successful native cast. |
+| Integers inside lists, structs and `BODY TYPE` | `5.0` is 5, as in Pydantic; `1.5` is refused. |
+| Decimals | More decimal places than the type has are refused (`decimal_max_places`). |
+| Dates and timestamps | A `DATE` refuses a time other than midnight. A `TIMESTAMP` has no offset, so one that is sent is applied and the value is in UTC; use `TIMESTAMPTZ` to say so in the type. |
+| `PARAM ... JSON` | Any JSON value, bound as `JSON`: `"12"` stays a string and `12` a number. In a query, header or form it is JSON text. |
 
 Declare `PARAM value VARIANT` when a request field accepts arbitrary JSON. For a
 JSON body field, QuackAPI binds the JSON token as a native DuckDB `VARIANT`,

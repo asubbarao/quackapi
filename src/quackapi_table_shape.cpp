@@ -18,6 +18,7 @@
 #include "duckdb/storage/table_storage_info.hpp"
 
 #include "quackapi_clause.hpp"
+#include "quackapi_param.hpp"
 #include "quackapi_validation.hpp"
 
 namespace duckdb {
@@ -135,12 +136,6 @@ optional_ptr<CatalogEntry> LookupTable(ClientContext &context, const string &tab
 }
 
 //! DuckDB rounds 1.5 to 2 when it casts text to an integer.
-bool IsIntegerText(const string &text) {
-	idx_t start = !text.empty() && text[0] == '-' ? 1 : 0;
-	return text.size() > start && std::all_of(text.begin() + static_cast<int64_t>(start), text.end(),
-	                                          [](char c) { return StringUtil::CharacterIsDigit(c); });
-}
-
 string EnumMessage(const LogicalType &type) {
 	auto count = EnumType::GetSize(type);
 	if (count == 0 || count > MAX_LISTED_ENUM_VALUES) {
@@ -290,7 +285,8 @@ QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalTyp
 			}
 		}
 	} else {
-		valid = (!type.IsIntegral() || IsIntegerText(text)) && Value(text).TryCastAs(context, type, nullptr, true);
+		valid =
+		    (!type.IsIntegral() || QuackapiIsWholeNumber(text)) && Value(text).TryCastAs(context, type, nullptr, true);
 	}
 	return valid ? QuackapiValueProblem() : QuackapiTypeProblem(type);
 }

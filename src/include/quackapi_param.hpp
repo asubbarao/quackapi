@@ -1,6 +1,7 @@
 #pragma once
 
 #include "quackapi_state.hpp"
+#include "quackapi_validation.hpp"
 
 namespace duckdb {
 
@@ -23,9 +24,26 @@ LogicalType QuackapiParamType(const QuackapiParamSpec *spec, const LogicalType &
 //! bytes.
 bool QuackapiIsUpload(const QuackapiParamSpec &spec);
 
+//! For CREATE only: refuses what no request could ever satisfy, a DEFAULT that is not a value of the parameter's type
+//! and a numeric limit on a type that has no numbers.
+void QuackapiCheckParams(const vector<QuackapiParamSpec> &params);
+
 bool QuackapiMatchesPattern(const QuackapiParamSpec &spec, const string &text);
 
 //! What a value of this type should have looked like, for a 422.
 string QuackapiTypeMessage(const LogicalType &type);
+
+//! Rewrites text from a client that DuckDB's cast to `type` does not read, or would change without a word: the offset
+//! of a TIMESTAMP is applied, so that it stays the same moment in UTC, a TIMETZ may end in Z, and a BOOLEAN may be the
+//! "on" that a browser sends for a ticked checkbox. False, with the message and type of `issue` set, for a DECIMAL with
+//! more decimal places than the type has and for a DATE with a time of day.
+bool QuackapiNormalizeText(const LogicalType &type, string &text, QuackapiValidationIssue &issue);
+
+//! Only an optional minus and digits: no fraction, exponent, hexadecimal, plus sign or space.
+bool QuackapiIsWholeNumber(const string &text);
+
+//! Text from a client, valid UTF-8, as a value of `type`. A whole number is written in digits only: DuckDB would round
+//! 1.5. When it is false, `issue` has the message and the type; the caller knows the place.
+bool QuackapiCastText(const string &text, const LogicalType &type, Value &out, QuackapiValidationIssue &issue);
 
 } // namespace duckdb
