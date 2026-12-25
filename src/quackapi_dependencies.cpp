@@ -525,7 +525,7 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 			FreshSearchPath search_path(context, handler.tenant_database);
 			write = QuackapiTableWriteSql(context, *handler.table_api);
 		} catch (std::exception &ex) {
-			return Broken(QuackapiWithoutSqlLine(ErrorData(ex).Message()));
+			return Broken(QuackapiWithoutSql(ErrorData(ex).Message()));
 		}
 		return PlanStatement(context, handler, write);
 	}
@@ -557,7 +557,7 @@ static QuackapiHandlerPlan PlanStatement(ClientContext &context, const QuackapiH
 			parser.ParseQuery(sql);
 		} catch (std::exception &ex) {
 			// Extensions can add statements, and there is no public way to parse those without running them.
-			return Unknown("is not in DuckDB's own syntax: " + QuackapiWithoutSqlLine(ErrorData(ex).Message()));
+			return Unknown("is not in DuckDB's own syntax: " + QuackapiWithoutSql(ErrorData(ex).Message()));
 		}
 		if (parser.statements.size() != 1) {
 			return Unknown("is not a single statement");
@@ -577,7 +577,7 @@ static QuackapiHandlerPlan PlanStatement(ClientContext &context, const QuackapiH
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		if (!typed_parameters || NamesSomethingMissing(error)) {
-			return Broken(QuackapiWithoutSqlLine(error.Message()));
+			return Broken(QuackapiWithoutSql(error.Message()));
 		}
 	}
 	return Unknown("needs the type of a parameter: declare it with PARAM");

@@ -42,6 +42,8 @@ struct QuackapiStaticFolder {
 	bool download = false;
 	//! How long a browser may reuse a file without asking. 0: it asks each time.
 	int64_t max_age_sec = 0;
+	//! The group's list of sites. Empty = the server's.
+	string cors;
 
 	//! Whether `path` is this folder's to answer.
 	bool Covers(const string &path) const;

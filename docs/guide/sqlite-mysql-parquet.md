@@ -71,8 +71,15 @@ ATTACH 'host=127.0.0.1 user=shop database=shop compress=false' AS shop (TYPE mys
 ```
 
 `mysql_query` keeps the column types. The attached table works too: the extension passes `WHERE`, `ORDER BY` and `LIMIT` on to MySQL.
+The extension does not escape a backslash there, which would let a caller add SQL of their own. So when a handler compares with a text that
+has a backslash, or with one that DuckDB only knows while the query runs, quackapi has DuckDB filter the rows and MySQL sends the whole table.
+`mysql_query` with `params` has no such exception.
 
 A route that is one `mysql_query` call hands its MySQL connection to the next request as it is, which saves the three round trips of a reset. A statement that uses a user variable (`@name`), a lock or a temporary table still gets its connection reset. [Routes over PostgreSQL](postgres.md#the-fastest-way-to-write-a-route) says when else it is, and how to turn this off.
+
+MySQL stops the statement of such a route when the request's time is up. MySQL itself only does so for a `SELECT`, MariaDB for every
+statement. A handler that DuckDB plans gets no such limit, and its HTTP worker is busy until the statement ends. Set `max_execution_time`
+(`max_statement_time` in MariaDB) on the MySQL server to limit those too.
 
 ## Parquet files
 

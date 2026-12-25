@@ -234,3 +234,9 @@ statement error
 CREATE OR REPLACE GROUP moving PREFIX '/{shop}';
 ----
 Group "moving" cannot be this, because of "in_moving" in it: The path has two parameters called {shop}: /{shop}/events/{shop}
+
+# An option that did nothing.
+statement error
+CREATE GROUP guarded WITH (prefix = '/guarded', policy = own_rows);
+----
+GROUP has no policy

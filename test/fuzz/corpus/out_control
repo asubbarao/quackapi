@@ -1,0 +1,4 @@
+GET /out/control?s=6&v=hello&e=%22tag%22 HTTP/1.1
+Host: x
+If-None-Match: "tag"
+

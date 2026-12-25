@@ -1,0 +1,3 @@
+GET /stream/events?q=a HTTP/1.1
+Host: x
+

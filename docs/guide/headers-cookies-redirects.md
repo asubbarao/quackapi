@@ -142,16 +142,19 @@ Project a column named `set_cookie` (or `set-cookie`). It becomes a `Set-Cookie`
 
 ```sql
 CREATE ROUTE login POST '/login' AS
-SELECT 'session=sess-abc; Path=/' AS set_cookie, true AS ok;
+SELECT 'session=sess-abc; Path=/; HttpOnly; Secure; SameSite=Lax' AS set_cookie, true AS ok;
 ```
 
 ```sh
 curl -i -X POST http://127.0.0.1:8000/login \
   -H 'Content-Type: application/json' -d '{}'
 # HTTP 200
-# Set-Cookie: session=sess-abc; Path=/
+# Set-Cookie: session=sess-abc; Path=/; HttpOnly; Secure; SameSite=Lax
 # [{"ok":true}]
 ```
+
+A cookie that signs somebody in needs those attributes, and a value that nobody can guess: see
+[your own sessions](auth.md#your-own-sessions).
 
 ---
 
@@ -319,8 +322,8 @@ SELECT 'Something broke. Quote ' || $request_id || ' when you ask us.' AS detail
 `html_escape` from DuckDB's `inet` extension. `DROP ERROR HANDLER FOR 404` removes
 one, and `quackapi_error_handlers()` lists them.
 
-By default a 500 says what went wrong in the SQL, which helps while you build. `hide_errors := true` on
-`quackapi_serve` sends `Internal Server Error` instead; the log keeps the details.
+By default a 500 says what went wrong in the SQL, without quoting it, which helps while you build. `hide_errors := true` on
+`quackapi_serve` sends `Internal Server Error` instead; the log keeps the details and the SQL.
 
 ---
 

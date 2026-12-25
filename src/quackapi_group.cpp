@@ -46,7 +46,6 @@ void QuackapiApplyGroup(const QuackapiGroup &group, QuackapiRoute &route) {
 	route.require_scope = MemberScope(group, route.require_auth, own);
 	route.docs.tags = OwnOr(own.tags, group.tags);
 	route.cors = OwnOr(own.cors, group.cors);
-	// policy seam: group.policy reserved for future shared policy; unused in v1.
 }
 
 void QuackapiApplyGroup(const QuackapiGroup &group, QuackapiStream &stream) {
@@ -66,6 +65,7 @@ void QuackapiApplyGroup(const QuackapiGroup &group, QuackapiStaticFolder &folder
 	folder.prefix = own.path == "/" && !prefix.empty() ? prefix : prefix + own.path;
 	folder.require_auth = OwnOr(own.require_auth, group.require_auth);
 	folder.require_scope = QuackapiNormalizeScopes(own.require_scope + " " + group.require_scope);
+	folder.cors = group.cors;
 }
 
 void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route) {
@@ -99,7 +99,7 @@ struct GroupStatement {
 	string Apply(ClientContext &context);
 };
 
-//! WITH (prefix='/abs', auth=<name>, tags='csv', policy=<name>)
+//! WITH (prefix='/abs', auth=<name>, tags='csv')
 string ParseGroupOptions(string &rest, QuackapiGroup &group) {
 	auto error = QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
 		if (key == "prefix") {
@@ -121,10 +121,10 @@ string ParseGroupOptions(string &rest, QuackapiGroup &group) {
 			auto error = StringUtil::CIEquals(value, "none") ? string() : QuackapiCheckOrigins(value);
 			return error.empty() ? error : "GROUP cors: " + error;
 		} else if (key == "policy") {
-			// Seam for future shared policy; stored, unused at request time in v1.
-			group.policy = value;
+			return "GROUP has no policy: bind a row or masking policy to the table with ALTER TABLE ... ADD ROW ACCESS "
+			       "POLICY";
 		} else {
-			return "Unknown GROUP option \"" + key + "\" — expected prefix, auth, scope, tags, cors, policy";
+			return "Unknown GROUP option \"" + key + "\" — expected prefix, auth, scope, tags, cors";
 		}
 		return string();
 	});

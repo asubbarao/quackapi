@@ -452,6 +452,34 @@ vector<QuackapiRecordedRequest> QuackapiRecorder::Snapshot() const {
 	return vector<QuackapiRecordedRequest>(requests.begin(), requests.end());
 }
 
+string QuackapiRedactPath(const string &asked, const string &pattern) {
+	if (pattern.find_first_of(":{") == string::npos) {
+		return asked;
+	}
+	static const QuackapiRedactor NAMES({});
+	const auto path = QuackapiSingleSlashes(asked);
+	string result, name;
+	bool rest = false;
+	idx_t copied = 0;
+	idx_t at = 0;
+	// Both start with a slash, and a parameter is always a whole segment.
+	for (idx_t start = 0; !rest && start < pattern.size() && at < path.size();) {
+		const auto end = MinValue<idx_t>(pattern.find('/', start + 1), pattern.size());
+		auto value_end = MinValue<idx_t>(path.find('/', at + 1), path.size());
+		if ((pattern[start + 1] == ':' || pattern[start + 1] == '{') &&
+		    QuackapiPathCapture(pattern.substr(start + 1, end - start - 1), name, rest)) {
+			value_end = rest ? path.size() : value_end;
+			if (NAMES.IsSecretName(name) || LooksSecret(path.substr(at + 1, value_end - at - 1))) {
+				result += path.substr(copied, at + 1 - copied) + QUACKAPI_LEFT_OUT;
+				copied = value_end;
+			}
+		}
+		start = end;
+		at = value_end;
+	}
+	return copied == 0 ? asked : result + path.substr(copied);
+}
+
 namespace {
 
 //! The path with the values of secret parameters left out.

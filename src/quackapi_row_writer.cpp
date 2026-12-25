@@ -440,6 +440,16 @@ struct QuackapiColumnWriter {
 		}
 	}
 
+	//! DuckDB does not cast a VARIANT object to text when two of its names differ only in case. Such an object is
+	//! written as JSON, so that one stored value does not break every answer it is in.
+	static string VariantText(const Value &value) {
+		try {
+			return value.ToString();
+		} catch (NotImplementedException &) {
+			return QuackapiValueToJson(value);
+		}
+	}
+
 	void SetVector(const Vector &input, idx_t count) {
 		source = &input;
 		if (count == 0 || kind == Kind::ALWAYS_NULL || kind == Kind::VALUE) {
@@ -450,7 +460,17 @@ struct QuackapiColumnWriter {
 			// The same cast Value::ToString runs, once per vector instead of once per cell.
 			auto castable = Vector::Ref(input);
 			text = make_uniq<Vector>(LogicalType::VARCHAR, count);
-			VectorOperations::DefaultCast(castable, *text, count);
+			try {
+				VectorOperations::DefaultCast(castable, *text, count);
+			} catch (NotImplementedException &) {
+				if (input.GetType().id() != LogicalTypeId::VARIANT) {
+					throw;
+				}
+				text = make_uniq<Vector>(LogicalType::VARCHAR, count);
+				for (idx_t i = 0; i < count; i++) {
+					text->SetValue(i, Value(VariantText(input.GetValue(i))));
+				}
+			}
 			text->ToUnifiedFormat(text_format);
 		} else if (kind == Kind::LIST || kind == Kind::MAP || kind == Kind::ARRAY) {
 			SetListChild(input, count);

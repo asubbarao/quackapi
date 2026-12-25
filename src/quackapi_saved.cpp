@@ -388,7 +388,8 @@ void Fields(V &v, QuackapiStream &stream) {
 
 template <class V>
 void Fields(V &v, QuackapiStaticFolder &folder) {
-	auto &[name, prefix, directory, require_auth, require_scope, group_name, own, fallback, download, max_age_sec] =
+	auto &[name, prefix, directory, require_auth, require_scope, group_name, own, fallback, download, max_age_sec,
+	       cors] =
 	    folder;
 	v.Field("name", name);
 	v.Field("prefix", prefix);
@@ -400,6 +401,7 @@ void Fields(V &v, QuackapiStaticFolder &folder) {
 	v.Field("fallback", fallback);
 	v.Field("download", download);
 	v.Field("max_age_sec", max_age_sec);
+	v.Field("cors", cors);
 }
 
 template <class V>
@@ -1421,7 +1423,9 @@ string Problem(DatabaseInstance &, Connection &con, const QuackapiAuth &auth) {
 	if (!auth.NeedsSecret()) {
 		return string();
 	}
-	return "its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again";
+	return "its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again, together "
+	       "with "
+	       "the scheme's other options";
 }
 string Problem(DatabaseInstance &, Connection &, const QuackapiWebhook &webhook) {
 	if (!webhook.secret.empty()) {

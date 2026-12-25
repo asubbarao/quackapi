@@ -163,6 +163,8 @@ struct QuackapiServeOptions {
 	int32_t max_streams = 1000;
 	//! Jobs of ASYNC routes that run at the same time. 0: this server runs no background work and sends no webhooks.
 	int32_t job_workers = 2;
+	//! Jobs that may wait in the queue of an ASYNC route. Past it the route answers 503.
+	int32_t max_queued_jobs = 10000;
 	//! Keep-alive max requests per connection. Default 10000.
 	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
 	//! Keep-alive idle timeout seconds. Default 10.

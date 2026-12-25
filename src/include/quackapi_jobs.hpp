@@ -96,6 +96,8 @@ struct QuackapiAsyncJobStatus {
 
 //! Creates the table and the route's queue. For CREATE ROUTE ... ASYNC.
 void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route);
+//! Whether `limit` jobs or more already wait in the queue.
+bool QuackapiQueueIsFull(Connection &con, const QuackapiQueue &queue, idx_t limit);
 //! Stores the job in the transaction of `con`, and sets its id.
 void QuackapiSubmitAsyncJob(Connection &con, const QuackapiQueue &queue, QuackapiAsyncJob &job);
 //! `path` as /jobs/<id> or /jobs/<id>/result. Looks only at its form.

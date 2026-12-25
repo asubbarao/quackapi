@@ -1,0 +1,6 @@
+POST /body/nested HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 193
+
+{"s": {"a": 1, "b": {"c": "x", "d": [1.25, null]}, "e": "happy"}, "l": [{"k": "a", "v": "2026-01-01T00:00:00"}], "m": {"a": [1, 2], "b": null}, "a": [1, 2, 3], "j": {"z": [1]}, "u": {"num": 1}}

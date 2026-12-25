@@ -23,9 +23,6 @@ string QuackapiTrim(const string &input);
 //! JSON string escape including control bytes as \u00XX (auth + OpenAPI + responses).
 string QuackapiJsonEscape(const string &input);
 
-//! DuckDB's message without the part that shows a line of the SQL.
-string QuackapiWithoutSqlLine(string message);
-
 bool QuackapiIsJson(const string &text);
 bool QuackapiIsJsonObject(const string &text);
 //! `patch` merged into `json` as RFC 7396 says: objects merge, null removes, anything else replaces.
@@ -159,6 +156,14 @@ bool QuackapiCheckPath(const string &pattern);
 
 //! A request path as routes read it: one slash between segments.
 string QuackapiSingleSlashes(const string &path);
+
+//! `error` without the connection string of a Postgres or MySQL database that could not be reached. DuckDB's extensions
+//! put it in the message, password included, and most errors are the client's to read.
+string QuackapiWithoutConnection(string error);
+
+//! DuckDB's message for a client: without the SQL that it quotes, and without connection strings.
+string QuackapiWithoutSql(const string &message);
+
 //! True when a segment is "." or "..", which a file system or another server takes for a different path.
 bool QuackapiHasDotSegment(const string &path);
 

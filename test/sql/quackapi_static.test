@@ -180,6 +180,27 @@ SELECT status, headers['Cache-Control'] FROM ask('/private/digits.txt', h := MAP
 200	private, max-age=60
 
 statement ok
+CREATE GROUP pages WITH (prefix = '/pages', cors = 'https://pages.example');
+
+statement ok
+CREATE STATIC page_files '/files' FROM 'test/fixtures/static_site' GROUP pages;
+
+query II
+SELECT status, headers['Access-Control-Allow-Origin']
+FROM quackapi_request('GET', '/pages/files/', headers := MAP {'Origin': 'https://pages.example'});
+----
+200	https://pages.example
+
+query II
+SELECT status, headers['Access-Control-Allow-Origin']
+FROM quackapi_request('OPTIONS', '/pages/files/', headers := MAP {'Origin': 'https://pages.example', 'Access-Control-Request-Method': 'GET'});
+----
+204	https://pages.example
+
+statement ok
+DROP STATIC page_files;
+
+statement ok
 CREATE GROUP team PREFIX '/team' REQUIRE keys;
 
 statement ok

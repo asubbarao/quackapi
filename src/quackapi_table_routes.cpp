@@ -761,7 +761,7 @@ unique_ptr<QueryResult> QuackapiRunTableWrite(Connection &con, const string &sql
 }
 
 bool QuackapiTableError(QueryResult &result, int &status, string &body) {
-	auto error = result.GetError();
+	auto error = QuackapiWithoutSql(result.GetError());
 	if (StringUtil::Contains(error, POLICY_DENIED)) {
 		status = 403;
 		body = Detail(POLICY_DENIED);

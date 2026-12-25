@@ -211,6 +211,8 @@ Constraints:
 `GE`, `GT`, `LE`, `LT` and `MULTIPLE_OF` compare numbers, so a `DATE` cannot have them. On a list, every rule but
 `MIN_ITEMS` and `MAX_ITEMS` holds for each element.
 
+For a list, every limit but `MIN_ITEMS` and `MAX_ITEMS` holds for each value.
+
 `WITH (extra := 'forbid')` on the route refuses every query value or body field that the route does not use, with
 `extra_forbidden`. Without it they are ignored.
 

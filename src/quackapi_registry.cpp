@@ -243,6 +243,10 @@ void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vect
                                       bool or_replace) {
 	for (const auto &route : new_routes) {
 		CheckAccess("Route", route.name, route.auth_optional, route.require_auth, route.require_scope);
+		if (IsBuiltInRoute(route) && route.name != "__quackapi_health" && route.name != "__quackapi_healthz") {
+			// It would give way to other routes and be left out when definitions are saved.
+			throw InvalidInputException("Route \"%s\": names that start with __quackapi_ are reserved", route.name);
+		}
 		// A built-in route gives way to one of the user's, whichever comes first.
 		auto same_path = [&](const QuackapiRoute &other) {
 			return !QuackapiSameName(other.name, route.name) && other.method == route.method &&
@@ -349,8 +353,17 @@ bool QuackapiState::DropMount(const string &name) {
 }
 
 bool QuackapiState::FindMount(const string &path, QuackapiMount &out) {
-	// The server behind may read //private/x as /private/x, so the mount at /private decides about both.
-	const auto plain = QuackapiSingleSlashes(path);
+	// The server behind may read //private/x, /\private/x and, if it is written in Java, /private;v=1/x as /private/x.
+	// So the mount at /private decides about them all.
+	string plain;
+	bool in_parameters = false;
+	for (auto c : StringUtil::Replace(path, "\\", "/")) {
+		in_parameters = c == ';' || (in_parameters && c != '/');
+		if (!in_parameters) {
+			plain += c;
+		}
+	}
+	plain = QuackapiSingleSlashes(plain);
 	std::lock_guard<std::mutex> lock(mounts_mutex);
 	const QuackapiMount *best = nullptr;
 	for (auto &mount : mounts) {
@@ -360,6 +373,17 @@ bool QuackapiState::FindMount(const string &path, QuackapiMount &out) {
 	}
 	if (!best || !QuackapiMountCovers(*best, path)) {
 		return false;
+	}
+	// The server behind may ignore case, so another spelling of a longer mount's path goes nowhere.
+	for (auto &mount : mounts) {
+		if (mount.require_auth.empty() || mount.path.size() <= best->path.size()) {
+			continue;
+		}
+		QuackapiMount folded;
+		folded.path = StringUtil::Lower(mount.path);
+		if (QuackapiMountCovers(folded, StringUtil::Lower(plain))) {
+			return false;
+		}
 	}
 	out = *best;
 	return true;

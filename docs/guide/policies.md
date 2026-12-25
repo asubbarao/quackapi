@@ -106,6 +106,8 @@ quackapi reads the SQL of every route, stream and middleware before it runs. Tab
 | Writes to a table whose trigger reads or writes a protected table | **403** |
 | Uses something quackapi cannot look inside: a view, a macro, most table functions, a recursive CTE, `CREATE`, `ALTER`, `DROP`, or SQL from the request (`AS $sql`) | **403**, even when no protected table is involved |
 
+A view that lives in an attached Postgres, MySQL or SQLite database is the exception: DuckDB shows it as a table of its own, so a policy on the table it reads does not reach it. Add the policy to such a view as well, or keep it out of routes.
+
 `unnest`, `range`, `generate_series`, `json_each` and `json_tree` are the table functions that are allowed. `quackapi_selfdispatch` answers 403 in its receipt.
 
 ```sql

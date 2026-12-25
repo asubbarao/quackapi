@@ -1,0 +1,6 @@
+POST /body/fields?problem HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 23
+
+{"name": 1, "age": "x"}

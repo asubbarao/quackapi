@@ -26,6 +26,7 @@
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_validation.hpp"
 
 namespace duckdb {
 
@@ -1127,6 +1128,26 @@ void ValidateBodySchema(Connection &con, const QuackapiRoute &route) {
 	}
 }
 
+//! Refuses a BODY TYPE that is not JSON, names no type, or names one that DuckDB cannot read from JSON, such as BIGNUM.
+//! Every request to the route would fail.
+void ValidateBodyType(Connection &con, const QuackapiRoute &route) {
+	auto structure = route.body_type;
+	StringUtil::Trim(structure);
+	if (structure.empty() || con.Query("LOAD json")->HasError()) {
+		return;
+	}
+	const string sample = structure[0] == '{' ? "{}" : structure[0] == '[' ? "[]" : "null";
+	string without_variants;
+	if (QuackapiDuckdbTransformVariantLeavesAsJson(structure, without_variants)) {
+		structure = without_variants;
+	}
+	auto result = con.Query("SELECT json_transform(?::JSON, ?::JSON)", Value(sample), Value(structure));
+	if (result->HasError()) {
+		throw InvalidInputException("Invalid BODY TYPE for route \"%s\": %s", route.name,
+		                            result->GetErrorObject().RawMessage());
+	}
+}
+
 void ValidateHandler(Connection &con, QuackapiRoute &route) {
 	// An exec route (`AS $sql`) has no SQL of its own to validate: the
 	// request supplies it, and each request reports its own errors.
@@ -1153,9 +1174,12 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 	}
 	string exec_param;
 	QuackapiEnterExampleTenant(con, route.require_auth);
-	// Without the json extension the route can be created, and the extension loaded later.
-	if (!route.body_type.empty() && ExtensionHelper::TryAutoLoadExtension(*con.context, "json")) {
-		QuackapiBodySqlType(con, route.body_type); // throws for a type that does not exist
+	ValidateBodyType(con, route);
+	// Checking a handler takes a connection from the pool, which has none left if it has a hard limit by now and the
+	// connections that earlier requests left waiting use it up.
+	auto &kept = QuackapiState::Get(*con.context->db).KeptConnections();
+	if (kept.Any()) {
+		con.context->RunFunctionInTransaction([&]() { kept.CloseAll(*con.context); });
 	}
 	if (QuackapiScript::Is(route.handler_sql)) {
 		if (route.stream) {

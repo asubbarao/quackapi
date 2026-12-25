@@ -788,3 +788,72 @@ SELECT status FROM quackapi_request('GET', '/whole-number?n=1e2');
 422
 
 endloop
+
+# With extra := 'forbid' such a query value is refused, not ignored.
+statement ok
+CREATE ROUTE typed_strict POST '/typed-strict' BODY TYPE '{"n":"INTEGER"}' WITH (extra := 'forbid') AS SELECT $n AS n;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/typed-strict?n=100', '{"n":1}');
+----
+422	{"detail":[{"loc":["query","n"],"msg":"Extra inputs are not permitted","type":"extra_forbidden"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/typed-strict', '{"n":1}');
+----
+200	[{"n":1}]
+
+# The limits of a list hold for each value, however the list is sent.
+statement ok
+CREATE ROUTE limited_list POST '/limited-list' PARAM n INTEGER[] GE 1 LE 9 MAX_ITEMS 3 PARAM t VARCHAR[] DEFAULT NULL PATTERN '^[a-z]+$' MAX_LENGTH 3
+AS SELECT $n AS n, $t AS t;
+
+foreach values {"n":[1,9]} {"n":[1,null],"t":["a","bcd"]}
+
+query I
+SELECT status FROM quackapi_request('POST', '/limited-list', '${values}');
+----
+200
+
+endloop
+
+query II
+SELECT status, array_to_string(decode(body)::JSON->'detail'->>'$[*].loc', ' ')
+FROM quackapi_request('POST', '/limited-list', '{"n":[1,10,0],"t":["a","B"]}');
+----
+422	["body","n",1] ["body","n",2] ["body","t",1]
+
+query II
+SELECT status, array_to_string(decode(body)::JSON->'detail'->>'$[*].type', ' ') FROM quackapi_request('POST', '/limited-list', '{"n":[1,2,3,4]}');
+----
+422	too_long
+
+statement ok
+CREATE ROUTE limited_query GET '/limited-list' PARAM n INTEGER[] GE 1 LE 9 AS SELECT $n AS n;
+
+query II
+SELECT status, array_to_string(decode(body)::JSON->'detail'->>'$[*].loc', ' ') FROM quackapi_request('GET', '/limited-list?n=[1,10]');
+----
+422	["query","n",1]
+
+query I
+SELECT status FROM quackapi_request('GET', '/limited-list?n=[1,2]');
+----
+200
+
+# A BODY TYPE with which every request would fail is refused when the route is created.
+foreach structure {"b":"NOTATYPE"} {"b": {"b":"BIGNUM"} [{"b":["BIT"]}]
+
+statement error
+CREATE ROUTE never POST '/never' BODY TYPE '${structure}' AS SELECT 1 AS n;
+----
+Invalid BODY TYPE for route "never"
+
+endloop
+
+foreach structure {"b":"VARIANT","c":["INTEGER"]} ["INTEGER"] {"b":{"c":"DECIMAL(18,3)"}}
+
+statement ok
+CREATE OR REPLACE ROUTE often POST '/often' BODY TYPE '${structure}' AS SELECT 1 AS n;
+
+endloop

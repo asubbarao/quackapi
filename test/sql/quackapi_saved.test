@@ -105,6 +105,12 @@ SELECT decode(body) FROM quackapi_request('GET', '/checked', headers := MAP {'X-
 ----
 [{"qty":2,"price":1.5,"label":"it's é","trace":null,"sid":"none"}]
 
+# A name of quackapi's own routes would be left out of what is saved, and the route behind it would answer instead.
+statement error
+CREATE ROUTE __quackapi_private GET '/files/private' AS SELECT 1 AS a;
+----
+are reserved
+
 query I
 FROM quackapi_save();
 ----
@@ -174,7 +180,7 @@ DROP ROUTE early;
 query III
 SELECT kind, name, problem FROM quackapi_restore() WHERE problem IS NOT NULL;
 ----
-auth	site	its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again
+auth	site	its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again, together with the scheme's other options
 webhook	partner	its secret is not saved, so nothing is sent until CREATE OR REPLACE WEBHOOK sets it again
 
 # Every definition came back exactly as it was saved: write them again and compare.
