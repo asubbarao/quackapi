@@ -175,6 +175,49 @@ SELECT decode(body) FROM quackapi_request('GET', '/users/7/pets');
 ----
 [{"who":"rest users/7/pets"}]
 
+# The same goes for streams, or a public one would answer for one that asks for a sign-in.
+statement ok
+CREATE AUTH staff AS API_KEY;
+
+statement ok
+CREATE STREAM topic GET '/events/:topic' AS SELECT 'about ' || $topic AS news;
+
+statement ok
+CREATE STREAM payroll GET '/events/payroll' REQUIRE staff AS SELECT 'raise' AS news;
+
+statement ok
+CREATE ROUTE one_event GET '/events/:topic/:id' AS SELECT $id AS id;
+
+statement ok
+CREATE STREAM payroll_event GET '/events/payroll/:id' REQUIRE staff AS SELECT $id AS id;
+
+foreach method GET HEAD
+
+query I
+SELECT list(status ORDER BY path) FROM (
+  SELECT '1' AS path, status FROM quackapi_request('${method}', '/events/weather')
+  UNION ALL SELECT '2', status FROM quackapi_request('${method}', '/events/payroll')
+  UNION ALL SELECT '3', status FROM quackapi_request('${method}', '/events/weather/7')
+  UNION ALL SELECT '4', status FROM quackapi_request('${method}', '/events/payroll/7'));
+----
+[200, 401, 200, 401]
+
+endloop
+
+# No spelling of a path reaches past the route that asks for a sign-in: the file is the same one with /./ in its name.
+statement ok
+CREATE ROUTE private_files GET '/files/private/{name:path}' REQUIRE staff AS SELECT $name AS name;
+
+query I
+SELECT list(status ORDER BY nr) FROM (
+  SELECT 1 AS nr, status FROM quackapi_request('GET', '/files/private/a')
+  UNION ALL SELECT 2, status FROM quackapi_request('GET', '/files//private/a')
+  UNION ALL SELECT 3, status FROM quackapi_request('GET', '/files/./private/a')
+  UNION ALL SELECT 4, status FROM quackapi_request('GET', '/files/%2e/private/a')
+  UNION ALL SELECT 5, status FROM quackapi_request('GET', '/files/.hidden/a.'));
+----
+[401, 401, 404, 404, 200]
+
 # Mistakes inside a nested body are named at their own place, all of them.
 statement ok
 CREATE ROUTE order_items POST '/orders' BODY TYPE '{"customer":"VARCHAR","items":[{"id":"INTEGER","due":"DATE"}]}'
@@ -586,11 +629,54 @@ SELECT decode(body)::JSON->'$.detail[0].loc' FROM quackapi_request('GET', '/rena
 ["query","from"]
 
 # NaN is not at least anything.
-
 statement ok
 CREATE ROUTE not_a_number GET '/not-a-number' PARAM x DOUBLE GE 0 AS SELECT $x AS x;
 
 query II
 SELECT status, decode(body)->>'$.detail[0].type' FROM quackapi_request('GET', '/not-a-number?x=nan');
 ----
-422	greater_than_equal
+422	finite_number
+
+# PATTERN tells upper and lower case apart, as OpenAPI clients do, unless it starts with (?i).
+statement ok
+CREATE ROUTE slug GET '/slug' PARAM s VARCHAR PATTERN '^[a-z]+$' PARAM any VARCHAR PATTERN '(?i)^[a-z]+$' DEFAULT 'x' AS SELECT $s AS s, $any AS a;
+
+query I
+SELECT status FROM quackapi_request('GET', '/slug?s=abc&any=ABC');
+----
+200
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/slug?s=ABC');
+----
+422	{"detail":[{"loc":["query","s"],"msg":"String should match pattern '^[a-z]+$'","type":"string_pattern_mismatch"}]}
+
+# A long list that is wrong throughout gets an answer of a readable size.
+statement ok
+CREATE ROUTE many GET '/many' PARAM n INTEGER[] WITH (extra := 'forbid') AS SELECT len($n) AS n;
+
+query II
+SELECT status, len(decode(body)::JSON->'detail'->>'$[*].loc') FROM quackapi_request('GET', '/many?n=x' || repeat('&n=x', 500));
+----
+422	100
+
+query II
+SELECT status, len(decode(body)::JSON->'detail'->>'$[*].loc')
+FROM quackapi_request('GET', '/many?n=1' || array_to_string(['&x' || i || '=1' FOR i IN range(500)], ''));
+----
+422	100
+
+# A field that BODY TYPE describes comes from the body alone, so $n and $body.n are the same value.
+statement ok
+CREATE ROUTE typed_only POST '/typed-only' BODY TYPE '{"n":"INTEGER"}' AS SELECT $n AS n, $body.n AS body_n, $dry AS dry;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/typed-only?n=100&dry=yes', '{"n":1}');
+----
+200	[{"n":1,"body_n":1,"dry":"yes"}]
+
+# Nor can a member named "body" replace the body.
+query I
+SELECT status FROM quackapi_request('POST', '/typed-only?dry=yes', '{"n":1,"body":{"n":100}}');
+----
+422

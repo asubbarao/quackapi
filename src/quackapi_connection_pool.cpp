@@ -1,4 +1,5 @@
 #include "quackapi_connection_pool.hpp"
+#include "quackapi_memory.hpp"
 
 #ifdef QUACKAPI_EVENT_CONNECTIONS
 
@@ -26,6 +27,8 @@ static constexpr int EXPIRY_INTERVAL_MS = 1000;
 
 //! A worker that has been on one request for longer than this is held up, and another thread stands in.
 static constexpr int HELD_UP_MS = 250;
+//! The same for one that reads the body of a request, which takes longer than this only when the client is slow.
+static constexpr int RECEIVING_MS = 25;
 //! How long a worker that is no longer needed stays, in case the next stream needs it. It takes no requests then.
 static constexpr int REST_MS = 250;
 //! How often to look for workers that are held up.
@@ -97,6 +100,7 @@ static size_t AllowFiles(size_t wanted) {
 
 //! The pool and thread that serve the current request.
 static thread_local std::function<void()> *start_stream = nullptr;
+static thread_local std::function<void(bool)> *receive_body = nullptr;
 
 QuackapiConnectionPool::QuackapiConnectionPool(QuackapiPoolLimits limits_p, size_t max_requests,
                                                time_t idle_timeout_sec, ServeRequest serve_p,
@@ -148,15 +152,22 @@ QuackapiConnectionPool::~QuackapiConnectionPool() {
 
 size_t QuackapiConnectionPool::Wanted() const {
 	const auto open_streams = streams.load(std::memory_order_acquire);
-	size_t held_up = 0;
-	if (limits.max_workers > limits.workers) {
-		const auto since = Now() - Ticks(std::chrono::milliseconds(HELD_UP_MS));
-		for (auto &worker : staff) {
-			const auto busy_since = worker.busy_since.load(std::memory_order_relaxed);
-			held_up += busy_since != 0 && busy_since < since && !worker.streaming.load(std::memory_order_relaxed);
+	size_t held_up = 0, receiving = 0;
+	const auto now = Now();
+	for (auto &worker : staff) {
+		const auto busy_since = worker.busy_since.load(std::memory_order_relaxed);
+		if (busy_since == 0 || worker.streaming.load(std::memory_order_relaxed)) {
+			continue;
+		}
+		if (worker.receiving.load(std::memory_order_relaxed)) {
+			receiving += busy_since < now - Ticks(std::chrono::milliseconds(RECEIVING_MS));
+		} else {
+			held_up += busy_since < now - Ticks(std::chrono::milliseconds(HELD_UP_MS));
 		}
 	}
-	return std::min(limits.workers + held_up, limits.max_workers) + open_streams;
+	// Threads that wait for a client do no work, so there may be as many of them as there may be streams.
+	receiving = std::min(receiving, limits.max_streams - std::min(open_streams, limits.max_streams));
+	return std::min(limits.workers + held_up, limits.max_workers) + open_streams + receiving;
 }
 
 void QuackapiConnectionPool::Staff() {
@@ -164,6 +175,13 @@ void QuackapiConnectionPool::Staff() {
 	{
 		std::lock_guard<std::mutex> guard(staff_mutex);
 		gone.swap(left);
+	}
+	// First, because hiring throws when the system has no thread to spare. These make room, too.
+	for (auto &worker : gone) {
+		worker.thread.join();
+	}
+	{
+		std::lock_guard<std::mutex> guard(staff_mutex);
 		if (!stopping.load(std::memory_order_acquire)) {
 			for (auto wanted = Wanted(); staff.size() < wanted;) {
 				if (!resting.empty()) {
@@ -185,9 +203,6 @@ void QuackapiConnectionPool::Staff() {
 			extra.store(staff.size() > limits.workers, std::memory_order_release);
 			staffed.store(staff.size(), std::memory_order_release);
 		}
-	}
-	for (auto &worker : gone) {
-		worker.thread.join();
 	}
 }
 
@@ -235,6 +250,42 @@ void QuackapiConnectionPool::CurrentRequestStreams() {
 	if (start_stream) {
 		(*start_stream)();
 	}
+}
+
+void QuackapiConnectionPool::CurrentRequestReceives(bool receiving) {
+	if (receive_body) {
+		(*receive_body)(receiving);
+	}
+}
+
+void QuackapiConnectionPool::TakePlace(Worker &self) {
+	// The manager counted this one out and may have started another thread instead. What works on requests at the same
+	// time stays within the limit all the same. The wait is no longer than for any request: a worker that finds one
+	// thread too many leaves after its request.
+	self.busy_since.store(Now(), std::memory_order_relaxed);
+	while (!stopping.load(std::memory_order_acquire)) {
+		{
+			std::lock_guard<std::mutex> guard(staff_mutex);
+			// From here on no thread stands in for this one.
+			self.receiving.store(false, std::memory_order_relaxed);
+			self.waiting = true;
+			size_t working = 0;
+			for (auto &worker : staff) {
+				working += !worker.waiting && worker.busy_since.load(std::memory_order_relaxed) != 0 &&
+				           !worker.receiving.load(std::memory_order_relaxed) &&
+				           !worker.streaming.load(std::memory_order_relaxed);
+			}
+			const bool free = working < limits.max_workers;
+			if (free) {
+				self.waiting = false;
+				break;
+			}
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	std::lock_guard<std::mutex> guard(staff_mutex);
+	self.waiting = false;
+	self.busy_since.store(Now(), std::memory_order_relaxed);
 }
 
 bool QuackapiConnectionPool::enqueue(std::function<void()> fn) {
@@ -343,6 +394,18 @@ void QuackapiConnectionPool::Work(Worker &self) {
 		}
 	};
 	start_stream = &become_stream;
+	std::function<void(bool)> receive = [this, &self](bool receiving) {
+		if (receiving) {
+			self.receiving.store(true, std::memory_order_relaxed);
+		} else if (self.receiving.load(std::memory_order_relaxed)) {
+			if (Now() - self.busy_since.load(std::memory_order_relaxed) >
+			    Ticks(std::chrono::milliseconds(RECEIVING_MS))) {
+				TakePlace(self);
+			}
+			self.receiving.store(false, std::memory_order_relaxed);
+		}
+	};
+	receive_body = &receive;
 	ReadyConnection ready[2];
 	while (!stopping.load(std::memory_order_acquire) && (!Leave(self) || Rest(self))) {
 		// One at a time: a second connection would wait behind this one's query.
@@ -352,6 +415,7 @@ void QuackapiConnectionPool::Work(Worker &self) {
 			Serve(*ready[0].connection, ready[0].client_done);
 			busy.fetch_sub(1, std::memory_order_acq_rel);
 			self.busy_since.store(0, std::memory_order_relaxed);
+			self.receiving.store(false, std::memory_order_relaxed);
 			if (self.streaming.exchange(false)) {
 				streams.fetch_sub(1);
 			}
@@ -360,6 +424,7 @@ void QuackapiConnectionPool::Work(Worker &self) {
 			std::this_thread::yield();
 		}
 		ExpireIdle();
+		QuackapiReturnThreadMemory(self.memory_releases);
 	}
 	// Requests that arrived before the stop still get an answer, with Connection: close.
 	// Room for two, because the wake-up event stays ready next to them.
@@ -439,6 +504,7 @@ void QuackapiConnectionPool::ExpireIdle() {
 	                     due, now + Ticks(std::chrono::milliseconds(EXPIRY_INTERVAL_MS)), std::memory_order_relaxed)) {
 		return;
 	}
+	QuackapiReturnFreedMemory();
 	std::lock_guard<std::mutex> guard(table->mutex);
 	for (auto &entry : table->connections) {
 		auto &connection = *entry.second;

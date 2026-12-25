@@ -159,6 +159,7 @@ updates when only one side does.
 - A write that would make a row the caller cannot see answers 403.
 - The answer to a write is masked. A caller who sees a masked value cannot overwrite it, by `PATCH` or by a `PUT`
   that leaves it out.
+- `PUT`, `PATCH` and `DELETE` answer 404 to a caller who sees the key masked, whether or not the row exists.
 - A table with a policy answers 403 to requests without a login.
 - A write that fires a trigger which reads or writes a table with a policy answers 403, with or without a login.
 

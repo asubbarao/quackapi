@@ -540,7 +540,9 @@ QuackapiJwtResult QuackapiVerifyJwt(DatabaseInstance &db, const QuackapiAuth &au
 	}
 	string header_json, payload_json, signature;
 	if (!QuackapiBase64UrlDecode(parts[0], header_json) || !QuackapiBase64UrlDecode(parts[1], payload_json) ||
-	    !QuackapiBase64UrlDecode(parts[2], signature)) {
+	    !QuackapiBase64UrlDecode(parts[2], signature) ||
+	    // One spelling only: the signature does not cover itself, and the token can stand for its caller.
+	    QuackapiBase64UrlEncode(signature) != parts[2]) {
 		return Invalid("the token is not base64url");
 	}
 

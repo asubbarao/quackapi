@@ -131,6 +131,8 @@ def checks():
             "X-Mine": "yes",
             "X-Forwarded-For": "6.6.6.6",
             "X-Auth-Subject": "root",
+            "X_Auth_Subject": "root",
+            "X_Forwarded_For": "6.6.6.6",
             "Connection": "close, X-Mine",
         },
     )
@@ -145,6 +147,8 @@ def checks():
     check(sent["host"] == f"127.0.0.1:{BEHIND}" and sent["x-forwarded-host"] == f"127.0.0.1:{PORT}", sent)
     check(sent["x-forwarded-for"] == "127.0.0.1", "a client cannot choose its address")
     check("x-auth-subject" not in sent, "a client cannot say who it is")
+    # CGI and WSGI servers give these the same name as the ones with dashes.
+    check("x_auth_subject" not in sent and "x_forwarded_for" not in sent, "nor with underscores")
     check(sent["x-request-id"] == response.headers["X-Request-ID"], "both servers log the same request id")
 
     # Methods of one path can live on both sides.
@@ -179,6 +183,10 @@ def checks():
     check(json.loads(ask("OPTIONS", "/any")[1])["method"] == "OPTIONS", "without CORS here, OPTIONS goes on")
 
     check(ask("GET", "/private/x")[0].status == 401, "REQUIRE")
+    # The other server may read each of these as /private/x, so the mount at / must not pass them on.
+    for path in ("//private/x", "/./private/x", "/%2Fprivate/x", "/%2e/private/x"):
+        check(ask("GET", path)[0].status == 404, f"{path} does not get past REQUIRE")
+    check(json.loads(ask("GET", "/any//b")[1])["path"] == "/any//b", "other doubled slashes stay as they are")
     seen = json.loads(ask("GET", "/private/x", headers={"X-API-Key": "k1"})[1])
     check(seen["path"] == "/x" and seen["headers"]["x-auth-subject"] == "ada", seen)
 

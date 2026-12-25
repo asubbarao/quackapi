@@ -184,11 +184,12 @@ void Fields(V &v, QuackapiParamSpec &param) {
 
 template <class V>
 void Fields(V &v, QuackapiQueue &queue) {
-	auto &[name, max_attempts, visibility_timeout_sec, backoff_base_sec] = queue;
+	auto &[name, max_attempts, visibility_timeout_sec, backoff_base_sec, keep_sec] = queue;
 	v.Field("name", name);
 	v.Field("max_attempts", max_attempts);
 	v.Field("visibility_timeout_sec", visibility_timeout_sec);
 	v.Field("backoff_base_sec", backoff_base_sec);
+	v.Field("keep_sec", keep_sec);
 }
 
 template <class V>

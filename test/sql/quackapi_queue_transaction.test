@@ -18,7 +18,7 @@ INSERT INTO tx_orders VALUES (42);
 
 statement ok
 INSERT INTO quackapi_jobs (id, queue, payload, status, attempts, max_attempts, visible_at, created_at, updated_at)
-VALUES (nextval('quackapi_job_seq'), 'txqueue', '{}', 'pending', 0, 3, now()::TIMESTAMP, now()::TIMESTAMP, now()::TIMESTAMP);
+VALUES (nextval('quackapi_job_seq'), 'txqueue', '{}', 'pending', 0, 3, make_timestamp(epoch_us(now())), make_timestamp(epoch_us(now())), make_timestamp(epoch_us(now())));
 
 statement ok
 ROLLBACK;
@@ -36,7 +36,7 @@ INSERT INTO tx_orders VALUES (43);
 
 statement ok
 INSERT INTO quackapi_jobs (id, queue, payload, status, attempts, max_attempts, visible_at, created_at, updated_at)
-VALUES (nextval('quackapi_job_seq'), 'txqueue', '{}', 'pending', 0, 3, now()::TIMESTAMP, now()::TIMESTAMP, now()::TIMESTAMP);
+VALUES (nextval('quackapi_job_seq'), 'txqueue', '{}', 'pending', 0, 3, make_timestamp(epoch_us(now())), make_timestamp(epoch_us(now())), make_timestamp(epoch_us(now())));
 
 statement ok
 COMMIT;
@@ -45,3 +45,22 @@ query II
 SELECT (SELECT count(*) FROM tx_orders), (SELECT count(*) FROM quackapi_dequeue('txqueue'));
 ----
 1	1
+
+# keep: how long done and dead jobs stay
+query I
+CREATE QUEUE short WITH (keep='168h');
+----
+Queue short: max_attempts=3 visibility_timeout=30s
+
+statement error
+CREATE QUEUE bad WITH (keep='0s');
+----
+keep must be at least 1 second
+
+statement error
+CREATE QUEUE bad WITH (kept='1h');
+----
+backoff_base_seconds, keep
+
+statement ok
+DROP QUEUE short;

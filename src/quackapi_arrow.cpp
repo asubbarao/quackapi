@@ -301,6 +301,109 @@ void CheckRanges(const ArrowArrayView &view, const ArrowSchema &schema, const st
 	}
 }
 
+//! Every field costs a vector of at least 2,048 values, however few bytes describe it.
+constexpr idx_t MAX_BODY_FIELDS = 4096;
+
+//! DuckDB converts most of Arrow's encodings, but fails an internal check on a few nested ones, and then refuses every
+//! later query of every client until a restart. Those are refused here. What pandas, Polars and DuckDB write passes.
+struct SchemaCheck {
+	void Column(const ArrowSchema &schema, const string &column_p) {
+		column = column_p;
+		Field(schema, true, 1);
+	}
+
+private:
+	void Refuse(const char *what) const {
+		throw InvalidInputException("column \"%s\" holds %s, which quackapi_body() can't read", column, what);
+	}
+
+	static bool IsRunEndEncoded(const ArrowSchema &schema) {
+		return StringUtil::Equals(schema.format, "+r");
+	}
+
+	void Encoded(const ArrowSchema &values, bool encoding_allowed) {
+		if (!encoding_allowed) {
+			Refuse("encoded values inside a list");
+		}
+		if (values.dictionary || values.n_children > 0 || values.format[0] == '+') {
+			Refuse("encoded values that are not simple ones");
+		}
+	}
+
+	//! `encoding_allowed`: only structs are around it. `array_values`: how many values of it one row has.
+	void Field(const ArrowSchema &schema, bool encoding_allowed, idx_t array_values) {
+		if (++fields > MAX_BODY_FIELDS) {
+			throw InvalidInputException("the data has more than %llu columns and nested fields", MAX_BODY_FIELDS);
+		}
+		if (schema.dictionary) {
+			Encoded(*schema.dictionary, encoding_allowed);
+			return;
+		}
+		if (IsRunEndEncoded(schema)) {
+			Encoded(*schema.children[1], encoding_allowed);
+			return;
+		}
+		if (StringUtil::StartsWith(schema.format, "+w:")) {
+			array_values *= MaxValue<idx_t>(std::strtoull(schema.format + 3, nullptr, 10), 1);
+			if (array_values > ArrayType::MAX_ARRAY_SIZE) {
+				Refuse("an array that is too long");
+			}
+		}
+		for (int64_t child = 0; child < schema.n_children; child++) {
+			Field(*schema.children[child], encoding_allowed && StringUtil::Equals(schema.format, "+s"), array_values);
+		}
+	}
+
+	string column;
+	idx_t fields = 0;
+};
+
+//! Values that take no bytes, such as those of a column of NULLs: a short body can hold any number of them. Each counts
+//! as one byte.
+void CountEmptyValues(const ArrowArrayView &view, idx_t &left) {
+	int64_t bytes = 0;
+	for (idx_t i = 0; i < NANOARROW_MAX_FIXED_BUFFERS; i++) {
+		bytes += view.buffer_views[i].size_bytes;
+	}
+	bool has_values = view.storage_type != NANOARROW_TYPE_RUN_END_ENCODED;
+	if (!has_values && view.length > 0 && view.children[0]->length == 0) {
+		throw InvalidInputException("the data has rows without a run");
+	}
+	if (has_values) {
+		has_values = bytes > 0;
+		for (int64_t child = 0; child < view.n_children; child++) {
+			has_values = has_values || view.children[child]->length > 0;
+		}
+	}
+	if (!has_values && view.length > 0) {
+		if (NumericCast<idx_t>(view.length) > left) {
+			throw InvalidInputException("the data has too many rows for its size");
+		}
+		left -= NumericCast<idx_t>(view.length);
+	}
+	for (int64_t child = 0; child < view.n_children; child++) {
+		CountEmptyValues(*view.children[child], left);
+	}
+	if (view.dictionary) {
+		CountEmptyValues(*view.dictionary, left);
+	}
+}
+
+//! Checks skip the rows that the validity bitmap calls NULL, but DuckDB only reads the bitmap when null_count isn't 0.
+//! A client that sends 0 with a bitmap that has NULLs would get unchecked values and dictionary indexes read. -1 means
+//! that the bitmap has to be counted.
+void TrustOnlyBitmaps(const ArrowArrayView &view, ArrowArray &array) {
+	if (view.layout.buffer_type[0] == NANOARROW_BUFFER_TYPE_VALIDITY && array.n_buffers > 0 && array.buffers[0]) {
+		array.null_count = -1;
+	}
+	for (int64_t child = 0; child < view.n_children; child++) {
+		TrustOnlyBitmaps(*view.children[child], *array.children[child]);
+	}
+	if (view.dictionary && array.dictionary) {
+		TrustOnlyBitmaps(*view.dictionary, *array.dictionary);
+	}
+}
+
 struct StreamHolder {
 	StreamHolder() {
 		stream.release = nullptr;
@@ -359,6 +462,12 @@ QuackapiArrowBody::QuackapiArrowBody(const string &body, idx_t max_bytes) {
 			throw InvalidInputException("the data has no columns");
 		}
 		DropUncheckedExtensions(schema);
+		SchemaCheck check;
+		for (int64_t column = 0; column < schema.n_children; column++) {
+			auto name = schema.children[column]->name;
+			check.Column(*schema.children[column], name ? name : "");
+		}
+		idx_t empty_values = max_bytes;
 		while (true) {
 			auto batch = make_shared_ptr<ArrowArrayWrapper>();
 			if (reader.stream.get_next(&reader.stream, &batch->arrow_array) != 0) {
@@ -384,6 +493,8 @@ QuackapiArrowBody::QuackapiArrowBody(const string &body, idx_t max_bytes) {
 				auto name = schema.children[column]->name;
 				CheckRanges(*rows.view.children[column], *schema.children[column], name ? name : "");
 			}
+			CountEmptyValues(rows.view, empty_values);
+			TrustOnlyBitmaps(rows.view, batch->arrow_array);
 			batches.push_back(std::move(batch));
 		}
 	} catch (...) {

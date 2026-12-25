@@ -504,13 +504,8 @@ quackapi_httplib::Headers ToHttplibHeaders(const unordered_map<string, string> &
 	return headers;
 }
 
-QuackapiHttpFetchResult FromHttplibResult(const quackapi_httplib::Result &res) {
+QuackapiHttpFetchResult FromHttplibResponse(const quackapi_httplib::Response &response) {
 	QuackapiHttpFetchResult out;
-	if (res.error() != quackapi_httplib::Error::Success) {
-		out.request_error = quackapi_httplib::to_string(res.error());
-		return out;
-	}
-	auto &response = res.value();
 	out.status = HTTPUtil::ToStatusCode(response.status);
 	out.body = response.body;
 	out.reason = response.reason;
@@ -521,11 +516,58 @@ QuackapiHttpFetchResult FromHttplibResult(const quackapi_httplib::Result &res) {
 	return out;
 }
 
-//! Run `call` against a pooled plain-HTTP client for `origin`, then return the
+QuackapiHttpFetchResult FromHttplibResult(const quackapi_httplib::Result &res) {
+	if (res.error() == quackapi_httplib::Error::Success) {
+		return FromHttplibResponse(res.value());
+	}
+	QuackapiHttpFetchResult out;
+	out.request_error = quackapi_httplib::to_string(res.error());
+	return out;
+}
+
+int64_t PositiveSetting(ClientContext &context, const string &name, int64_t fallback);
+
+constexpr const char *BODY_TOO_LARGE = "response body exceeds quackapi_max_response_bytes";
+
+//! The largest answer that a call made by this query may bring back.
+idx_t MaxResponseBytes(ClientContext &context) {
+	int64_t serving_timeout = 0, response_limit = 0;
+	if (!QuackapiGetServingBudget(context, serving_timeout, response_limit)) {
+		response_limit = PositiveSetting(context, "quackapi_max_response_bytes", 16 * 1024 * 1024);
+	}
+	return NumericCast<idx_t>(response_limit);
+}
+
+//! Send `request` on a pooled plain-HTTP client for `origin`, then return the
 //! client to the pool. The client is only recycled when the transport stayed
 //! healthy — a broken socket must not be handed to the next request.
-template <class CALL>
-QuackapiHttpFetchResult WithPlainClient(const string &origin, CALL &&call) {
+QuackapiHttpFetchResult SendPooled(const string &origin, quackapi_httplib::Request request) {
+	for (auto &header : request.headers) {
+		// httplib refuses these too, but only after waiting for an answer to what it did not send.
+		if (!quackapi_httplib::detail::fields::is_field_valid(header.first, header.second)) {
+			QuackapiHttpFetchResult out;
+			out.request_error = quackapi_httplib::to_string(quackapi_httplib::Error::InvalidHeaders);
+			return out;
+		}
+	}
+	// Counted as it arrives and after decompression: a small answer can unpack to a huge one.
+	const auto max_bytes = outbound_context ? MaxResponseBytes(*outbound_context) : CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
+	string body;
+	bool too_large = false;
+	quackapi_httplib::Response head;
+	request.response_handler = [&](const quackapi_httplib::Response &response) {
+		head.status = response.status;
+		head.reason = response.reason;
+		head.headers = response.headers;
+		return true;
+	};
+	request.content_receiver = [&](const char *data, size_t size, size_t, size_t) {
+		too_large = size > max_bytes - body.size();
+		if (!too_large) {
+			body.append(data, size);
+		}
+		return !too_large;
+	};
 	unique_ptr<quackapi_httplib::Client> client;
 	bool reused = false;
 	{
@@ -560,10 +602,16 @@ QuackapiHttpFetchResult WithPlainClient(const string &origin, CALL &&call) {
 		if (outbound_context) {
 			cancellation = make_uniq<QuackapiCancellationGuard>(*outbound_context, [&client]() { client->stop(); });
 		}
-		auto res = call(*client);
+		request.start_time_ = std::chrono::steady_clock::now(); // the time limit counts from here
+		auto res = client->send(request);
 		healthy =
 		    res.error() == quackapi_httplib::Error::Success && !(outbound_context && outbound_context->IsInterrupted());
-		result = FromHttplibResult(res);
+		result = too_large ? FromHttplibResponse(head) : FromHttplibResult(res);
+		if (too_large) {
+			result.request_error = BODY_TOO_LARGE;
+		} else {
+			result.body = std::move(body);
+		}
 	} catch (...) {
 		// Drop the client on the floor; a half-written socket is not reusable.
 		throw;
@@ -638,10 +686,13 @@ QuackapiHttpFetchResult QuackapiHttpFetch::PostPlain(const string &url, const st
 	// extension at all — unlike the HTTPUtil path in Post().
 	string origin, path;
 	SplitURL(url, origin, path);
-	auto headers = ToHttplibHeaders(extra_headers);
-	const auto &ct = content_type.empty() ? string("application/octet-stream") : content_type;
-	return WithPlainClient(origin,
-	                       [&](quackapi_httplib::Client &client) { return client.Post(path, headers, body, ct); });
+	quackapi_httplib::Request request;
+	request.method = "POST";
+	request.path = path;
+	request.headers = ToHttplibHeaders(extra_headers);
+	request.set_header("Content-Type", content_type.empty() ? "application/octet-stream" : content_type);
+	request.body = body;
+	return SendPooled(origin, std::move(request));
 }
 
 QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const string &url, const string &body,
@@ -708,10 +759,12 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Get(DatabaseInstance &db, const strin
 	if (IsPlainHTTP(fetch_url)) {
 		// The vendored httplib implements GET, so plain HTTP needs no companion
 		// extension at all — unlike the HTTPUtil path below.
-		string origin, path;
-		SplitURL(fetch_url, origin, path);
-		auto headers = ToHttplibHeaders(extra_headers);
-		return WithPlainClient(origin, [&](quackapi_httplib::Client &client) { return client.Get(path, headers); });
+		string origin;
+		quackapi_httplib::Request request;
+		request.method = "GET";
+		SplitURL(fetch_url, origin, request.path);
+		request.headers = ToHttplibHeaders(extra_headers);
+		return SendPooled(origin, std::move(request));
 	}
 
 	// The vendored httplib is built without OpenSSL, so the Built-In client
@@ -879,12 +932,13 @@ Value ToValue(const QuackapiHttpFetchResult &result) {
 	vector<Value> header_keys;
 	vector<Value> header_values;
 	for (auto &entry : result.headers) {
-		header_keys.emplace_back(entry.first);
-		header_values.emplace_back(entry.second);
+		// The other server's bytes, which need not be UTF-8.
+		header_keys.emplace_back(QuackapiValidUtf8(entry.first));
+		header_values.emplace_back(QuackapiValidUtf8(entry.second));
 	}
 	child_list_t<Value> children;
 	children.emplace_back("status", Value::INTEGER(static_cast<int32_t>(result.status)));
-	children.emplace_back("reason", Value(result.reason));
+	children.emplace_back("reason", Value(QuackapiValidUtf8(result.reason)));
 	children.emplace_back("body", Utf8Proc::IsValid(result.body.data(), result.body.size())
 	                                  ? Value(result.body)
 	                                  : Value(LogicalType::VARCHAR));
@@ -1157,6 +1211,15 @@ int64_t PositiveSetting(ClientContext &context, const string &name, int64_t fall
 
 void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHttpFetchResult &response,
                         ResponseFormat format, std::chrono::steady_clock::time_point deadline) {
+	if (!response.request_error.empty()) {
+		return;
+	}
+	const auto max_bytes = MaxResponseBytes(context);
+	if (response.body.size() > max_bytes) {
+		response.request_error = BODY_TOO_LARGE;
+		response.body.clear();
+		return;
+	}
 	if (static_cast<int>(response.status) < 200 || static_cast<int>(response.status) >= 300) {
 		return;
 	}
@@ -1168,17 +1231,6 @@ void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHt
 		return;
 	}
 	try {
-		// The response cap applies to every 2xx response, including raw: it used
-		// to be checked only on the typed-decode path, so a raw GET/POST could
-		// pull an unbounded body into memory despite quackapi_max_response_bytes.
-		int64_t serving_timeout = 0, response_limit = 0;
-		if (!QuackapiGetServingBudget(context, serving_timeout, response_limit)) {
-			response_limit = PositiveSetting(context, "quackapi_max_response_bytes", 16 * 1024 * 1024);
-		}
-		const auto max_bytes = NumericCast<idx_t>(response_limit);
-		if (response.body.size() > max_bytes) {
-			throw InvalidInputException("response body exceeds quackapi_max_response_bytes");
-		}
 		if (format == ResponseFormat::RAW) {
 			return;
 		}

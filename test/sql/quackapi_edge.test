@@ -196,6 +196,24 @@ SELECT status FROM quackapi_request('GET', '/health', headers := MAP {'Host': '1
 ----
 200
 
+# But a route of your own there is like any other.
+statement ok
+CREATE ROUTE own_health GET '/health' AS SELECT 'mine' AS body;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/health', headers := MAP {'Host': 'evil.example'},
+  trusted_hosts := 'api.example');
+----
+400	{"detail":"Invalid host header"}
+
+query I
+SELECT status FROM quackapi_request('GET', '/healthz', headers := MAP {'Host': '10.0.0.7'}, trusted_hosts := 'api.example');
+----
+200
+
+statement ok
+DROP ROUTE own_health;
+
 statement error
 SELECT * FROM quackapi_request('GET', '/plain', trusted_hosts := 'https://api.example');
 ----

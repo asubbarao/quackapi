@@ -324,6 +324,21 @@ string QuackapiJsonEscape(const string &input) {
 	return result;
 }
 
+string QuackapiSingleSlashes(const string &path) {
+	string result;
+	for (auto c : path) {
+		if (c != '/' || result.empty() || result.back() != '/') {
+			result += c;
+		}
+	}
+	return result;
+}
+
+bool QuackapiHasDotSegment(const string &path) {
+	const auto framed = "/" + StringUtil::Replace(path, "\\", "/") + "/";
+	return StringUtil::Contains(framed, "/../") || StringUtil::Contains(framed, "/./");
+}
+
 vector<string> QuackapiSplitPath(const string &path) {
 	vector<string> segments;
 	// By hand, because every request does this and StringUtil::Split goes through a stream.

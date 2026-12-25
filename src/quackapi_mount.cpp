@@ -24,9 +24,10 @@ bool IsConnectionHeader(const string &name) {
 	       lower == "transfer-encoding" || lower == "upgrade" || lower == "content-length" || lower == "expect";
 }
 
-//! Headers that this server writes itself, so that nobody else can.
+//! Headers that this server writes itself, so that nobody else can. Many servers, all of WSGI and CGI among them, read
+//! X_Auth_Subject and X-Auth-Subject as the same header.
 bool IsOwnHeader(const string &name) {
-	const auto lower = StringUtil::Lower(name);
+	const auto lower = StringUtil::Replace(StringUtil::Lower(name), "_", "-");
 	return lower == "host" || StringUtil::StartsWith(lower, "x-forwarded-") || lower == "forwarded" ||
 	       lower == "x-auth-subject" || lower == "x-request-id";
 }
@@ -224,15 +225,8 @@ string MountStatement::Apply(ClientContext &context) {
 
 bool QuackapiMountCovers(const QuackapiMount &mount, const string &path) {
 	const auto prefix = WithoutSlash(mount.path);
-	if (!StringUtil::StartsWith(path, prefix) || (path.size() > prefix.size() && path[prefix.size()] != '/')) {
-		return false;
-	}
-	for (auto &segment : StringUtil::Split(StringUtil::Replace(path, "\\", "/"), '/')) {
-		if (segment == "..") {
-			return false;
-		}
-	}
-	return true;
+	return StringUtil::StartsWith(path, prefix) && (path.size() == prefix.size() || path[prefix.size()] == '/') &&
+	       !QuackapiHasDotSegment(path);
 }
 
 unique_ptr<QuackapiForwardedAnswer> QuackapiForward(const QuackapiMount &mount, const quackapi_httplib::Request &req,

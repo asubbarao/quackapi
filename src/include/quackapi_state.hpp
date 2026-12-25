@@ -193,6 +193,8 @@ struct QuackapiQueue {
 	int32_t visibility_timeout_sec = 30;
 	//! Base delay in seconds for exponential nack backoff: base^min(attempts,6).
 	int32_t backoff_base_sec = 2;
+	//! How long done and dead jobs are kept. 0: until somebody deletes them.
+	int64_t keep_sec = 0;
 };
 
 //! CREATE MOUNT: a path below which another server answers what no route here does.
@@ -597,6 +599,8 @@ public:
 	bool DropAuth(const string &name);
 	//! Lookup by name. Returns false if not registered.
 	bool GetAuth(const string &name, QuackapiAuth &out);
+	//! Another number after every CREATE, REPLACE or DROP of this scheme. 0 when it is not registered.
+	idx_t AuthVersion(const string &name);
 	vector<QuackapiAuth> SnapshotAuths();
 
 	//! Store an issued key. Throws if its scheme is missing or not API_KEY. Fills in what the caller left out.
@@ -754,6 +758,8 @@ private:
 
 	std::mutex auths_mutex;
 	vector<QuackapiAuth> auths;
+	case_insensitive_map_t<idx_t> auth_versions;
+	idx_t last_auth_version = 0;
 	QuackapiApiKeys api_keys;
 
 	std::mutex queues_mutex;

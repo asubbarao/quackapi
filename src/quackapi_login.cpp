@@ -17,6 +17,7 @@
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_validation.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -85,7 +86,8 @@ public:
 	}
 
 	void Fail(string reason) {
-		// Part of it may come from the query string.
+		// Part of it may come from the query string, and be cut inside a character.
+		reason = QuackapiValidUtf8(std::move(reason));
 		for (auto &c : reason) {
 			if (static_cast<unsigned char>(c) < ' ' || c == 0x7f) {
 				c = '?';

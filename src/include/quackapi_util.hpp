@@ -150,6 +150,11 @@ bool QuackapiIsParameterName(const string &name);
 //! twice, {name:path} before the end, and '?' or '#'. True when the path has captures.
 bool QuackapiCheckPath(const string &pattern);
 
+//! A request path as routes read it: one slash between segments.
+string QuackapiSingleSlashes(const string &path);
+//! True when a segment is "." or "..", which a file system or another server takes for a different path.
+bool QuackapiHasDotSegment(const string &path);
+
 //! Value::DefaultTryCastAs with an out-parameter (2.0 returns an optional).
 inline bool QuackapiTryCast(const Value &value, const LogicalType &type, Value &out, string *error = nullptr) {
 	auto cast = value.DefaultTryCastAs(type, error);

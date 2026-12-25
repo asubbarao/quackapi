@@ -133,14 +133,9 @@ void QuackapiCheckEdgeOptions(const QuackapiEdgeOptions &options, const string &
 	}
 }
 
-bool QuackapiRefuseAtEdge(const QuackapiEdgeOptions &options, bool health_routes, const quackapi_httplib::Request &req,
+bool QuackapiRefuseAtEdge(const QuackapiEdgeOptions &options, const quackapi_httplib::Request &req,
                           quackapi_httplib::Response &res) {
 	if (options.trusted_hosts.empty() && !options.https_redirect) {
-		return false;
-	}
-	// A load balancer checks these by IP address and over plain HTTP.
-	if (health_routes && (req.method == "GET" || req.method == "HEAD") &&
-	    (req.path == "/health" || req.path == "/healthz")) {
 		return false;
 	}
 	auto host = req.get_header_value("Host");

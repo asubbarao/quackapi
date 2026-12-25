@@ -53,6 +53,21 @@ SELECT status, decode(body) FROM quackapi_request(
 ----
 200	{"data":{"secrets":[{"id":99}]}}
 
+# Quackapi keeps answers that were meant for one caller in its own tables.
+statement ok
+CREATE TABLE quackapi_async_jobs (id INTEGER, result VARCHAR);
+
+query I
+SELECT decode(body) LIKE '%Cannot query field%quackapi_async_jobs%' FROM quackapi_request(
+  'POST', '/graphql',
+  '{"query":"{ quackapi_async_jobs { result } }"}'
+);
+----
+true
+
+statement ok
+DROP TABLE quackapi_async_jobs;
+
 statement ok
 SET GLOBAL quackapi_graphql_allow_all = false;
 

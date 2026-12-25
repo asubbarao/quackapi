@@ -453,12 +453,9 @@ LogicalType RestoreVariantLeaves(const LogicalType &intermediate_type, const Jso
 	return intermediate_type;
 }
 
-//! A large body that is wrong throughout gets an answer of a readable size.
-constexpr idx_t MAX_NESTED_ISSUES = 100;
-
 void FindNestedIssues(const JsonNode &node, const LogicalType &type, const string &loc, bool fields_required,
                       vector<QuackapiValidationIssue> &issues) {
-	if (node.kind == JsonNodeKind::NIL || issues.size() >= MAX_NESTED_ISSUES) {
+	if (node.kind == JsonNodeKind::NIL || issues.size() >= QUACKAPI_MAX_BODY_ISSUES) {
 		return;
 	}
 	auto inner_loc = [&](const string &segment) {
@@ -476,7 +473,7 @@ void FindNestedIssues(const JsonNode &node, const LogicalType &type, const strin
 			auto member = FindTransformMember(node, name);
 			if (member) {
 				FindNestedIssues(*member, child.second, child_loc, fields_required, issues);
-			} else if (fields_required && issues.size() < MAX_NESTED_ISSUES) {
+			} else if (fields_required && issues.size() < QUACKAPI_MAX_BODY_ISSUES) {
 				issues.push_back({child_loc, "Field required", "missing"});
 			}
 		}

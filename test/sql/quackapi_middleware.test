@@ -176,3 +176,47 @@ FROM audit;
 
 statement ok
 DROP MIDDLEWARE audited;
+
+# ---------------------------------------------------------------------------
+# A check on $path sees the path as the route was matched, whatever was sent.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE admin_stats GET '/admin/stats' AS SELECT 'secret' AS value;
+
+statement ok
+CREATE STREAM admin_feed GET '/admin/feed' AS SELECT 'secret' AS value;
+
+statement ok
+CREATE MIDDLEWARE admin_only BEFORE AS SELECT NOT starts_with($path, '/admin/') AS allow;
+
+foreach path /admin/stats //admin/stats /%2fadmin//stats /admin/feed //admin//feed
+
+query I
+SELECT status FROM quackapi_request('GET', '${path}');
+----
+403
+
+endloop
+
+# ---------------------------------------------------------------------------
+# AFTER refuses an answer that is sent in pieces, also with an empty body.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE GROUP held WITH (prefix='/held');
+
+statement ok
+CREATE ROUTE held_rows GET '/rows' GROUP held FORMAT ndjson WITH (stream := true) AS SELECT 'secret' AS value FROM range(3);
+
+statement ok
+CREATE MIDDLEWARE hold AFTER GROUP held AS SELECT false AS allow, 403 AS status, '' AS body;
+
+statement ok
+SELECT * FROM quackapi_serve(29271, access_log := false);
+
+query II
+SELECT status, body FROM quackapi_get('http://127.0.0.1:29271/held/rows');
+----
+403	(empty)
+
+statement ok
+SELECT * FROM quackapi_stop(29271);

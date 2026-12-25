@@ -10,14 +10,12 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/query_result.hpp"
 
+#include "quackapi_memory.hpp"
 #include "quackapi_state.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#ifdef __GLIBC__
-#include <malloc.h>
-#endif
 
 namespace duckdb {
 
@@ -79,29 +77,6 @@ void ApplyQuackapiServeThreads(ClientContext &context, const string &threads) {
 }
 
 //! Fit the connection pools of attached Postgres databases to a server.
-//! Stops glibc from handing request-sized memory back to the kernel after every request.
-static void KeepFreedMemory(vector<string> &applied) {
-#ifdef __GLIBC__
-	// WHY: a request body, its copies and the response are each one allocation. Above 128 KB glibc maps
-	// fresh pages for every one and unmaps them on free, and it shrinks the heap whenever 128 KB at its top
-	// is free, so a server pays page faults on every large request for memory it had a moment ago. With the
-	// limits raised, a 1 MB JSON body went from 269 to 492 requests a second and a 1 MB upload from 195 to 419.
-	// The cost is that up to 128 MB of freed memory stays with the process. Process-wide, like the allocator.
-	auto tunables = std::getenv("GLIBC_TUNABLES");
-	if (tunables && (strstr(tunables, "mmap_threshold") || strstr(tunables, "trim_threshold"))) {
-		applied.push_back("malloc thresholds=<GLIBC_TUNABLES> (WHY: set by the operator)");
-		return;
-	}
-	if (mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024) == 1 && mallopt(M_TRIM_THRESHOLD, 128 * 1024 * 1024) == 1 &&
-	    mallopt(M_TOP_PAD, 16 * 1024 * 1024) == 1) {
-		applied.push_back("malloc mmap_threshold=32MB trim_threshold=128MB top_pad=16MB (WHY: large requests "
-		                  "reuse memory without page faults; GLIBC_TUNABLES overrides)");
-	}
-#else
-	(void)applied;
-#endif
-}
-
 static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts, vector<string> &applied) {
 	string err;
 	const auto workers =
@@ -158,6 +133,201 @@ static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts,
 			fprintf(stderr, "quackapi: could not configure the Postgres pool of %s: %s\n", name.c_str(), err.c_str());
 		}
 	}
+}
+
+static void SetUpLogging(ClientContext &context, Connection &con, const QuackapiServeOptions &opts,
+                         vector<string> &applied) {
+	// DuckDB's own logging is off unless it was on already.
+	// WHY: QueryLog-per-handler-SQL to stdout is a multi-ms tax under load and
+	// serializes workers. HTTP ops use access_log (structured stderr). Opt in
+	// with enable_logging:=true when debugging query plans / errors; preserve an
+	// operator-enabled logger unless enable_logging:=false was explicit.
+	string err;
+	const auto log_config = context.db->GetLogManager().GetConfig();
+	if (opts.enable_logging && opts.log_level != QuackapiLogLevel::SILENT) {
+		const char *level = LogLevelDuckDBName(opts.log_level);
+		// Prefer CALL enable_logging (current DuckDB API) — sets storage + level.
+		auto call = con.Query(StringUtil::Format("CALL enable_logging(level:='%s', storage:='stdout')", level));
+		if (call->HasError()) {
+			// Fall back to SET surface if CALL signature differs.
+			RunSet(con, "SET enable_logging = true", err);
+			RunSet(con, StringUtil::Format("SET logging_level = '%s'", level), err);
+			RunSet(con, "SET logging_storage = 'stdout'", err);
+			applied.push_back(StringUtil::Format("enable_logging=true logging_level=%s logging_storage=stdout "
+			                                     "(WHY: built-in query/error capture for server ops; CALL failed: %s)",
+			                                     level, call->GetError()));
+		} else {
+			applied.push_back(StringUtil::Format("CALL enable_logging(level:='%s', storage:='stdout') "
+			                                     "(WHY: DuckDB built-in logger ON — queries + errors to stdout)",
+			                                     level));
+		}
+		// Deprecated but still present: keep HTTP client logging on (already true
+		// by default on v1.5.4 — re-assert for older forks).
+		if (RunSet(con, "SET enable_http_logging = true", err)) {
+			applied.push_back("enable_http_logging=true (WHY: outbound HTTP client request log; "
+			                  "deprecated DuckDB setting, still effective)");
+		}
+	} else if (log_config.enabled && !opts.enable_logging_explicit) {
+		applied.push_back("enable_logging=<operator/prior> (WHY: non-clobber; left alone)");
+		if (log_config.enabled_log_types.find("QueryLog") != log_config.enabled_log_types.end()) {
+			fprintf(stderr,
+			        "quackapi: WARN DuckDB QueryLog is enabled; per-request logging can reduce HTTP throughput\n");
+		}
+	} else {
+		// Force OFF when logging was not already enabled, or when the operator
+		// explicitly requested false; QueryLog serializes every handler SQL.
+		if (RunSet(con, "SET enable_logging = false", err)) {
+			applied.push_back("enable_logging=false (WHY: default — QueryLog-per-request kills HTTP RPS; "
+			                  "opt in with enable_logging:=true; use access_log for ops)");
+		} else {
+			applied.push_back(StringUtil::Format("enable_logging=<could not disable: %s>", err));
+		}
+		RunSet(con, "SET enable_http_logging = false", err);
+	}
+}
+
+static void SetUpQuackLog(ClientContext &context, Connection &con, vector<string> &applied) {
+	// WHY: when duckdb-quack is loaded, share one log surface with REST.
+	auto &config = DBConfig::GetConfig(*context.db);
+	Value existing;
+	string err;
+	const bool has_level = config.TryGetCurrentSetting("quack_log_level", existing);
+	const bool has_logging = config.TryGetCurrentSetting("quack_logging", existing);
+	// Best-effort: set to a verbose-enough value when present.
+	if (has_level) {
+		RunSet(con, "SET quack_log_level = 'info'", err);
+		applied.push_back("quack_log_level=info (WHY: wire quack transport log when present)");
+	}
+	if (has_logging) {
+		RunSet(con, "SET quack_logging = true", err);
+		applied.push_back("quack_logging=true (WHY: wire quack transport log when present)");
+	}
+	if (!has_level && !has_logging) {
+		applied.push_back("quack transport log=<n/a> (WHY: quack not loaded; no settings to wire)");
+	}
+}
+
+//! Loads curl_httpfs, installing it when it has to. False with the reason in `failure`.
+static bool LoadCurlHttpfs(Connection &con, bool give_up_offline, string &failure) {
+	// Best-effort: ensure core httpfs first (curl_httpfs is 100% compatible
+	// with it and usually loads it, but explicit order matches the README).
+	// httpfs failure is non-fatal here — curl_httpfs may still provide the layer.
+	string httpfs_error;
+	if (!RunSet(con, "LOAD httpfs", httpfs_error) && RunSet(con, "INSTALL httpfs", httpfs_error)) {
+		httpfs_error.clear();
+		RunSet(con, "LOAD httpfs", failure);
+	}
+	if (RunSet(con, "LOAD curl_httpfs", failure)) {
+		return true;
+	}
+	if (give_up_offline && httpfs_error.find("Could not establish connection") != string::npos) {
+		// The download host cannot be reached. Trying again takes seconds, on every start.
+		failure = httpfs_error;
+		return false;
+	}
+	return RunSet(con, "INSTALL curl_httpfs FROM community", failure) && RunSet(con, "LOAD curl_httpfs", failure);
+}
+
+static void ChooseHttpClient(Connection &con, QuackapiServeOptions &opts, vector<string> &applied) {
+	// Outbound HTTP client: prefer curl_httpfs (pooled libcurl + HTTP/2 + async).
+	// WHY: routes that read remote https (read_json/read_parquet/read_csv/read_text)
+	// or proxy upstream APIs collapse under concurrency on DuckDB's default
+	// per-request httplib client. curl_httpfs is a drop-in httpfs client layer.
+	// CLIENT only — does not replace the inbound httplib SERVER.
+	// Platform matrix (community description.yml excluded_platforms): unavailable on
+	// wasm_* and windows_*; available on linux_* and osx_*.
+	//
+	// Preference semantics:
+	//   auto    — prefer curl_httpfs; fall back to httplib with LOUD reason on
+	//             healthz / quackapi_servers() / stderr (never silent)
+	//   curl    — REQUIRE curl_httpfs; fail serve if INSTALL/LOAD fails
+	//   httplib — operator forced stock client (no curl_httpfs install)
+	string pref = StringUtil::Lower(opts.http_client);
+	StringUtil::Trim(pref);
+	if (pref.empty()) {
+		pref = "auto";
+	}
+	if (pref != "auto" && pref != "curl" && pref != "httplib") {
+		throw InvalidInputException("quackapi_serve: http_client must be 'auto', 'curl', or 'httplib' (got '%s')",
+		                            opts.http_client);
+	}
+
+	string ignored;
+	if (pref == "httplib") {
+		// Operator forced stock client — do not INSTALL/LOAD curl_httpfs.
+		// If curl_httpfs was already LOADed earlier in the process, flip the
+		// backend back to httplib so this serve matches the knob. The setting may
+		// not exist until httpfs/curl_httpfs is loaded, which is fine.
+		RunSet(con, "SET httpfs_client_implementation = 'httplib'", ignored);
+		opts.http_client_active = "httplib";
+		opts.http_client_reason = "operator_forced";
+		fprintf(stderr, "quackapi.http_client=httplib reason=operator_forced\n");
+		applied.push_back("http_client=httplib (WHY: operator forced stock httplib client; "
+		                  "no curl_httpfs install)");
+		return;
+	}
+
+	string failure;
+	if (LoadCurlHttpfs(con, pref == "auto", failure)) {
+		// Toggle the shared httpfs client backend. 'curl' selects the
+		// curl-based implementation (MultiCurl / HTTPFS-Curl depending on
+		// curl_httpfs version). Some builds expose only curl_httpfs_client_implementation.
+		// Still loaded when all fail: the default after LOAD is already MultiCurl.
+		RunSet(con, "SET httpfs_client_implementation = 'curl'", ignored) ||
+		    RunSet(con, "SET curl_httpfs_client_implementation = 'curl'", ignored) ||
+		    RunSet(con, "SET curl_httpfs_client_implementation = 'multi_curl'", ignored);
+		opts.http_client_active = "curl";
+		opts.http_client_reason.clear();
+		fprintf(stderr, "quackapi.http_client=curl\n");
+		applied.push_back("http_client=curl (WHY: curl_httpfs — libcurl pool + HTTP/2 + async IO for "
+		                  "outbound https reads from handlers; 100% httpfs-compatible)");
+		return;
+	}
+	const string detail = failure.empty() ? string("unknown") : StringUtil::Replace(failure, "\n", " ");
+	if (pref == "curl") {
+		// Production guarantee: no silent httplib when operator required curl.
+		fprintf(stderr, "quackapi.http_client=curl FAILED reason=curl_httpfs_unavailable detail=%s\n", detail.c_str());
+		throw InvalidInputException("quackapi_serve: http_client='curl' requires curl_httpfs but INSTALL/LOAD failed "
+		                            "(platform excluded, offline catalog, or load error). "
+		                            "Use http_client:='auto' for graceful fallback, or install curl_httpfs. detail=%s",
+		                            detail);
+	}
+	// auto — graceful but LOUD fallback (healthz + servers + stderr carry reason).
+	opts.http_client_active = "httplib";
+	opts.http_client_reason = "curl_httpfs_unavailable";
+	fprintf(stderr,
+	        "quackapi.http_client=httplib reason=curl_httpfs_unavailable "
+	        "WARN=auto_fallback production_should_force_curl_or_ensure_curl_httpfs "
+	        "detail=%s\n",
+	        detail.c_str());
+	applied.push_back(
+	    StringUtil::Format("http_client=httplib reason=curl_httpfs_unavailable (WHY: auto fallback — "
+	                       "curl_httpfs not installable/loadable; /healthz + quackapi_servers report reason; "
+	                       "production: http_client:='curl' or ensure curl_httpfs; detail=%s)",
+	                       detail));
+}
+
+static void DescribeTransport(const QuackapiServeOptions &opts, vector<string> &applied) {
+	// Transport knobs are applied in QuackapiHttpServer ctor (httplib SERVER).
+	applied.push_back(StringUtil::Format("http keep_alive_max_count=%d keep_alive_timeout_sec=%d "
+	                                     "(WHY: connection reuse cuts TCP/TLS handshake cost)",
+	                                     opts.keep_alive_max_count, opts.keep_alive_timeout_sec));
+	applied.push_back(StringUtil::Format("http read_timeout_sec=%d write_timeout_sec=%d "
+	                                     "(WHY: bound stalled clients so workers are not pinned forever)",
+	                                     opts.read_timeout_sec, opts.write_timeout_sec));
+	applied.push_back(StringUtil::Format(
+	    "http worker_threads=%d (WHY: concurrent request handlers; cap prevents "
+	    "unbounded thread spawn under load)",
+	    opts.worker_threads > 0 ? opts.worker_threads : static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS)));
+	applied.push_back(StringUtil::Format("http payload_max_length=%llu (WHY: body size DoS guard — 413 above cap)",
+	                                     (unsigned long long)opts.max_request_bytes));
+	const string access_log_destination =
+	    opts.access_log_table.empty() ? (opts.access_log ? "stderr" : "off") : opts.access_log_table;
+	applied.push_back(StringUtil::Format("access_log=%s log_level=%s (WHY: every request → structured access log "
+	                                     "for correlation with X-Request-ID)",
+	                                     access_log_destination, LogLevelDuckDBName(opts.log_level)));
+	applied.push_back(StringUtil::Format("health_routes=%s (WHY: /health liveness + /healthz readiness out of the box)",
+	                                     opts.health_routes ? "true" : "false"));
 }
 
 string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions &opts) {
@@ -223,7 +393,7 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 	}
 
 	TunePostgresPools(con, opts, applied);
-	KeepFreedMemory(applied);
+	QuackapiKeepFreedMemory(applied);
 
 	// --- enable_http_metadata_cache ---
 	// WHY: outbound HTTP (httpfs / curl_httpfs companions) reuses ETag /
@@ -252,222 +422,10 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 		applied.push_back("threads=<DuckDB default=all cores> (WHY: max parallel query work for server)");
 	}
 
-	// --- DuckDB built-in logging (OFF by default unless already enabled) ---
-	// WHY: QueryLog-per-handler-SQL to stdout is a multi-ms tax under load and
-	// serializes workers. HTTP ops use access_log (structured stderr). Opt in
-	// with enable_logging:=true when debugging query plans / errors; preserve an
-	// operator-enabled logger unless enable_logging:=false was explicit.
-	const auto log_config = context.db->GetLogManager().GetConfig();
-	if (opts.enable_logging && opts.log_level != QuackapiLogLevel::SILENT) {
-		const char *level = LogLevelDuckDBName(opts.log_level);
-		// Prefer CALL enable_logging (current DuckDB API) — sets storage + level.
-		auto call = con.Query(StringUtil::Format("CALL enable_logging(level:='%s', storage:='stdout')", level));
-		if (call->HasError()) {
-			// Fall back to SET surface if CALL signature differs.
-			RunSet(con, "SET enable_logging = true", err);
-			RunSet(con, StringUtil::Format("SET logging_level = '%s'", level), err);
-			RunSet(con, "SET logging_storage = 'stdout'", err);
-			applied.push_back(StringUtil::Format("enable_logging=true logging_level=%s logging_storage=stdout "
-			                                     "(WHY: built-in query/error capture for server ops; CALL failed: %s)",
-			                                     level, call->GetError()));
-		} else {
-			applied.push_back(StringUtil::Format("CALL enable_logging(level:='%s', storage:='stdout') "
-			                                     "(WHY: DuckDB built-in logger ON — queries + errors to stdout)",
-			                                     level));
-		}
-		// Deprecated but still present: keep HTTP client logging on (already true
-		// by default on v1.5.4 — re-assert for older forks).
-		if (RunSet(con, "SET enable_http_logging = true", err)) {
-			applied.push_back("enable_http_logging=true (WHY: outbound HTTP client request log; "
-			                  "deprecated DuckDB setting, still effective)");
-		}
-	} else if (log_config.enabled && !opts.enable_logging_explicit) {
-		applied.push_back("enable_logging=<operator/prior> (WHY: non-clobber; left alone)");
-		if (log_config.enabled_log_types.find("QueryLog") != log_config.enabled_log_types.end()) {
-			fprintf(stderr,
-			        "quackapi: WARN DuckDB QueryLog is enabled; per-request logging can reduce HTTP throughput\n");
-		}
-	} else {
-		// Force OFF when logging was not already enabled, or when the operator
-		// explicitly requested false; QueryLog serializes every handler SQL.
-		if (RunSet(con, "SET enable_logging = false", err)) {
-			applied.push_back("enable_logging=false (WHY: default — QueryLog-per-request kills HTTP RPS; "
-			                  "opt in with enable_logging:=true; use access_log for ops)");
-		} else {
-			applied.push_back(StringUtil::Format("enable_logging=<could not disable: %s>", err));
-		}
-		RunSet(con, "SET enable_http_logging = false", err);
-	}
-
-	// --- Compose quack transport log if the option exists ---
-	// WHY: when duckdb-quack is loaded, share one log surface with REST.
-	{
-		auto &config = DBConfig::GetConfig(*context.db);
-		Value existing;
-		if (config.TryGetCurrentSetting("quack_log_level", existing) ||
-		    config.TryGetCurrentSetting("quack_logging", existing)) {
-			// Best-effort: set to a verbose-enough value when present.
-			if (config.TryGetCurrentSetting("quack_log_level", existing)) {
-				RunSet(con, "SET quack_log_level = 'info'", err);
-				applied.push_back("quack_log_level=info (WHY: wire quack transport log when present)");
-			}
-			if (config.TryGetCurrentSetting("quack_logging", existing)) {
-				RunSet(con, "SET quack_logging = true", err);
-				applied.push_back("quack_logging=true (WHY: wire quack transport log when present)");
-			}
-		} else {
-			applied.push_back("quack transport log=<n/a> (WHY: quack not loaded; no settings to wire)");
-		}
-	}
-
-	// --- Outbound HTTP client: prefer curl_httpfs (pooled libcurl + HTTP/2 + async) ---
-	// WHY: routes that read remote https (read_json/read_parquet/read_csv/read_text)
-	// or proxy upstream APIs collapse under concurrency on DuckDB's default
-	// per-request httplib client. curl_httpfs is a drop-in httpfs client layer.
-	// CLIENT only — does not replace the inbound httplib SERVER.
-	// Platform matrix (community description.yml excluded_platforms): unavailable on
-	// wasm_* and windows_*; available on linux_* and osx_*.
-	//
-	// Preference semantics:
-	//   auto    — prefer curl_httpfs; fall back to httplib with LOUD reason on
-	//             healthz / quackapi_servers() / stderr (never silent)
-	//   curl    — REQUIRE curl_httpfs; fail serve if INSTALL/LOAD fails
-	//   httplib — operator forced stock client (no curl_httpfs install)
-	{
-		string pref = StringUtil::Lower(opts.http_client);
-		StringUtil::Trim(pref);
-		if (pref.empty()) {
-			pref = "auto";
-		}
-		if (pref != "auto" && pref != "curl" && pref != "httplib") {
-			throw InvalidInputException("quackapi_serve: http_client must be 'auto', 'curl', or 'httplib' (got '%s')",
-			                            opts.http_client);
-		}
-
-		if (pref == "httplib") {
-			// Operator forced stock client — do not INSTALL/LOAD curl_httpfs.
-			// If curl_httpfs was already LOADed earlier in the process, flip the
-			// backend back to httplib so this serve matches the knob.
-			string set_err;
-			if (RunSet(con, "SET httpfs_client_implementation = 'httplib'", set_err)) {
-				// ok
-			} else {
-				// Setting may not exist until httpfs/curl_httpfs is loaded — fine.
-				(void)set_err;
-			}
-			opts.http_client_active = "httplib";
-			opts.http_client_reason = "operator_forced";
-			fprintf(stderr, "quackapi.http_client=httplib reason=operator_forced\n");
-			applied.push_back("http_client=httplib (WHY: operator forced stock httplib client; "
-			                  "no curl_httpfs install)");
-		} else {
-			// auto | curl — probe curl_httpfs. auto falls back; curl fails hard.
-			string fail_detail;
-			bool loaded = false;
-			// Set when the download host cannot be reached. Trying again takes seconds, on every start.
-			string offline_error;
-
-			// Best-effort: ensure core httpfs first (curl_httpfs is 100% compatible
-			// with it and usually loads it, but explicit order matches the README).
-			auto httpfs_load = con.Query("LOAD httpfs");
-			if (httpfs_load->HasError()) {
-				auto httpfs_inst = con.Query("INSTALL httpfs");
-				if (!httpfs_inst->HasError()) {
-					httpfs_load = con.Query("LOAD httpfs");
-				} else if (httpfs_inst->GetError().find("Could not establish connection") != string::npos) {
-					offline_error = httpfs_inst->GetError();
-				}
-			}
-			// httpfs failure is non-fatal here — curl_httpfs may still provide the layer.
-
-			auto curl_load = con.Query("LOAD curl_httpfs");
-			if (curl_load->HasError() && !offline_error.empty() && pref == "auto") {
-				fail_detail = offline_error;
-			} else if (curl_load->HasError()) {
-				auto curl_inst = con.Query("INSTALL curl_httpfs FROM community");
-				if (curl_inst->HasError()) {
-					fail_detail = curl_inst->GetError();
-				} else {
-					curl_load = con.Query("LOAD curl_httpfs");
-					if (curl_load->HasError()) {
-						fail_detail = curl_load->GetError();
-					} else {
-						loaded = true;
-					}
-				}
-			} else {
-				loaded = true;
-			}
-
-			if (loaded) {
-				// Toggle the shared httpfs client backend. 'curl' selects the
-				// curl-based implementation (MultiCurl / HTTPFS-Curl depending on
-				// curl_httpfs version); leave multi_curl default if SET fails.
-				string set_err;
-				if (!RunSet(con, "SET httpfs_client_implementation = 'curl'", set_err)) {
-					// Some builds expose only curl_httpfs_client_implementation.
-					if (!RunSet(con, "SET curl_httpfs_client_implementation = 'curl'", set_err) &&
-					    !RunSet(con, "SET curl_httpfs_client_implementation = 'multi_curl'", set_err)) {
-						// Still loaded — default after LOAD is already MultiCurl.
-						(void)set_err;
-					}
-				}
-				opts.http_client_active = "curl";
-				opts.http_client_reason.clear();
-				fprintf(stderr, "quackapi.http_client=curl\n");
-				applied.push_back("http_client=curl (WHY: curl_httpfs — libcurl pool + HTTP/2 + async IO for "
-				                  "outbound https reads from handlers; 100% httpfs-compatible)");
-			} else if (pref == "curl") {
-				// Production guarantee: no silent httplib when operator required curl.
-				const string detail =
-				    fail_detail.empty() ? string("unknown") : StringUtil::Replace(fail_detail, "\n", " ");
-				fprintf(stderr, "quackapi.http_client=curl FAILED reason=curl_httpfs_unavailable detail=%s\n",
-				        detail.c_str());
-				throw InvalidInputException(
-				    "quackapi_serve: http_client='curl' requires curl_httpfs but INSTALL/LOAD failed "
-				    "(platform excluded, offline catalog, or load error). "
-				    "Use http_client:='auto' for graceful fallback, or install curl_httpfs. detail=%s",
-				    detail);
-			} else {
-				// auto — graceful but LOUD fallback (healthz + servers + stderr carry reason).
-				opts.http_client_active = "httplib";
-				opts.http_client_reason = "curl_httpfs_unavailable";
-				const string detail =
-				    fail_detail.empty() ? string("unknown") : StringUtil::Replace(fail_detail, "\n", " ");
-				fprintf(stderr,
-				        "quackapi.http_client=httplib reason=curl_httpfs_unavailable "
-				        "WARN=auto_fallback production_should_force_curl_or_ensure_curl_httpfs "
-				        "detail=%s\n",
-				        detail.c_str());
-				applied.push_back(StringUtil::Format(
-				    "http_client=httplib reason=curl_httpfs_unavailable (WHY: auto fallback — "
-				    "curl_httpfs not installable/loadable; /healthz + quackapi_servers report reason; "
-				    "production: http_client:='curl' or ensure curl_httpfs; detail=%s)",
-				    detail));
-			}
-		}
-	}
-
-	// Transport knobs are applied in QuackapiHttpServer ctor (httplib SERVER).
-	applied.push_back(StringUtil::Format("http keep_alive_max_count=%d keep_alive_timeout_sec=%d "
-	                                     "(WHY: connection reuse cuts TCP/TLS handshake cost)",
-	                                     opts.keep_alive_max_count, opts.keep_alive_timeout_sec));
-	applied.push_back(StringUtil::Format("http read_timeout_sec=%d write_timeout_sec=%d "
-	                                     "(WHY: bound stalled clients so workers are not pinned forever)",
-	                                     opts.read_timeout_sec, opts.write_timeout_sec));
-	applied.push_back(StringUtil::Format(
-	    "http worker_threads=%d (WHY: concurrent request handlers; cap prevents "
-	    "unbounded thread spawn under load)",
-	    opts.worker_threads > 0 ? opts.worker_threads : static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS)));
-	applied.push_back(StringUtil::Format("http payload_max_length=%llu (WHY: body size DoS guard — 413 above cap)",
-	                                     (unsigned long long)opts.max_request_bytes));
-	const string access_log_destination =
-	    opts.access_log_table.empty() ? (opts.access_log ? "stderr" : "off") : opts.access_log_table;
-	applied.push_back(StringUtil::Format("access_log=%s log_level=%s (WHY: every request → structured access log "
-	                                     "for correlation with X-Request-ID)",
-	                                     access_log_destination, LogLevelDuckDBName(opts.log_level)));
-	applied.push_back(StringUtil::Format("health_routes=%s (WHY: /health liveness + /healthz readiness out of the box)",
-	                                     opts.health_routes ? "true" : "false"));
+	SetUpLogging(context, con, opts, applied);
+	SetUpQuackLog(context, con, applied);
+	ChooseHttpClient(con, opts, applied);
+	DescribeTransport(opts, applied);
 
 	string summary = StringUtil::Join(applied, "\n");
 	if (opts.log_level >= QuackapiLogLevel::INFO) {

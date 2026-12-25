@@ -775,12 +775,14 @@ public:
 		con.context->RunFunctionInTransaction([&]() {
 			QueryPlanner planner(*con.context, schema, execution);
 			vector<string> expressions;
+			idx_t bytes_left = execution.max_response_bytes;
 			for (idx_t i = 0; i < fields.size(); i++) {
 				auto &field = fields[i];
 				if (field.field->kind == GraphqlFieldKind::TYPENAME) {
 					answers[i] = GraphqlQuoteJson(field.parent);
 				} else if (field.field->kind == GraphqlFieldKind::INTROSPECTION) {
-					answers[i] = GraphqlIntrospect(schema, field, execution.max_response_bytes);
+					answers[i] = GraphqlIntrospect(schema, field, bytes_left);
+					bytes_left -= MinValue<idx_t>(bytes_left, answers[i].size());
 				} else if (field.field->kind != GraphqlFieldKind::ROUTE) {
 					positions.push_back(i);
 					parts.push_back(planner.Root(field));
