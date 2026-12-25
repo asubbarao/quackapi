@@ -147,6 +147,6 @@ and the job runs again, but the exit code says that something went wrong.
 - `quackapi_cancel_request('job_…')` cancels a job for good, whether it waits, waits for another try, or runs. It is
   then `failed` with the error `Job cancelled`. What its handler had already committed elsewhere stays.
 - `SELECT * FROM quackapi_async_jobs() WHERE status = 'failed'` lists the jobs that failed, with their id, route,
-  subject, attempts and error.
+  subject, attempts and error. A request that runs in a [tenant's database](tenant-databases.md) gets a 403 for it.
 - `ASYNC` cannot be combined with `stream := true`, `MCP TOOL`, or a route that runs its caller's SQL.
 - To accept a repeated request once, add [`IDEMPOTENT`](idempotency.md). The repeat gets the same job id.

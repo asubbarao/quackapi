@@ -1,4 +1,5 @@
 #include "quackapi_jobs.hpp"
+#include "quackapi_answer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -948,6 +949,9 @@ bool QuackapiJobRunner::SendWebhook(const shared_ptr<DatabaseInstance> &db) {
 namespace {
 
 vector<vector<Value>> ListAsyncJobs(ClientContext &context, const vector<Value> &) {
+	if (!QuackapiGetTenant(context).empty()) {
+		QuackapiThrowAnswer(403, "quackapi_async_jobs() lists the jobs of every tenant");
+	}
 	vector<vector<Value>> jobs;
 	QuackapiUpgradeJobTables(*context.db);
 	Connection con(*context.db);
@@ -989,6 +993,8 @@ void JobProgressScalar(DataChunk &args, ExpressionState &state, Vector &result) 
 		if (!(value >= 0 && value <= 100)) {
 			throw InvalidInputException("quackapi_job_progress: the progress must be between 0 and 100");
 		}
+		// Cancelling the job writes the same row, and must not lose to this.
+		std::lock_guard<std::mutex> lock(QuackapiState::Get(*state.GetContext().db).DequeueClaimMutex());
 		// The request is cleared when the job ends, and then its progress stays as it is.
 		const bool stored =
 		    has_table && Checked(con.Query("UPDATE quackapi_async_jobs SET progress = ?, progress_message = ? "

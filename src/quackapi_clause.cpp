@@ -190,6 +190,10 @@ string QuackapiConsumeOptions(string &rest,
 		string value;
 		if (options[pos] != '\'') {
 			value = read_until(",");
+			if (value == "-") { // DuckDB hands over -5 as two tokens
+				skip_space();
+				value += read_until(",");
+			}
 		} else if (!QuackapiReadQuoted(options, pos, value, pos)) {
 			return "Unterminated quoted value for \"" + key + "\"";
 		}

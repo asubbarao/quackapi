@@ -53,6 +53,7 @@ bool OnlyGeneratesValues(const string &function_name) {
 	                                           "error",
 	                                           "quackapi_error",
 	                                           "quackapi_sign_token",
+	                                           "quackapi_verify_auth",
 	                                           "quackapi_hash_password"};
 	return NAMES.count(function_name) > 0;
 }

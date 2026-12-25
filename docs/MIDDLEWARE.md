@@ -63,6 +63,7 @@ INSERT INTO audit VALUES (now(), $auth_subject, $client_ip, $method, $path, $sta
 For a refused request it can only record: the answer stays as it was, whatever the middleware returns. `$auth_subject`
 is NULL after a 401, and names the caller after a 403 for a missing scope. `$route` and `$group` are NULL when no route
 matched, and then only an `AFTER ALL` without `GROUP` runs. Anyone can cause such rows, so delete old ones now and then.
+Of a [mount](guide/from-fastapi.md), only what quackapi itself refuses is recorded, not what the server behind it answers.
 
 Streams run it too, once per session. `BEFORE` runs before the stream opens and
 can refuse it or add headers (a WebSocket's handshake answer carries none).

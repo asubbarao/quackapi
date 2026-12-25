@@ -446,6 +446,7 @@ FROM quackapi_restore(api_keys := ['customers']);
 ----
 auth	customers	NULL
 api key	c1	NULL
+auth	ops	not in api_keys, so it is not restored, and the next change removes its 1 saved API key from the file
 
 statement ok
 CREATE OR REPLACE AUTH customers AS API_KEY;

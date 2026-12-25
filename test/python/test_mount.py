@@ -33,6 +33,11 @@ CREATE AUTH anywhere AS API_KEY (QUERY 'key', COOKIE 'visit');
 SELECT * FROM quackapi_add_api_key('anywhere', 'k2', 'bob');
 CREATE MOUNT keyed AT '/keyed' TO 'http://127.0.0.1:{BEHIND}' REQUIRE anywhere
   WITH (header = 'Authorization: Bearer own', header = 'X-Plan: a, b');
+CREATE TABLE callers (path VARCHAR, who VARCHAR, status INTEGER);
+CREATE MIDDLEWARE audit AFTER ALL AS
+  INSERT INTO callers SELECT $path, $claims_sub, $status WHERE $path LIKE '/admins/%';
+CREATE MOUNT admins AT '/admins' TO 'http://127.0.0.1:{BEHIND}' REQUIRE login SCOPE 'admin';
+CREATE ROUTE callers GET '/callers' AS FROM callers;
 CREATE MOUNT gone AT '/gone' TO 'http://127.0.0.1:{CLOSED}';
 """
 
@@ -220,6 +225,11 @@ def checks():
     seen = json.loads(ask("GET", "/private/x", headers={"X-API-Key": "k1"})[1])
     check(seen["path"] == "/x" and seen["headers"]["x-auth-subject"] == "ada", seen)
     check("x-api-key" not in seen["headers"], "the key that REQUIRE checked is not sent on")
+    ask("GET", "/admins/a", headers={"X-API-Key": "k1"})
+    ask("GET", "/admins/b")
+    rows = {(row["path"], row["who"], row["status"]) for row in json.loads(ask("GET", "/callers")[1])}
+    expected = {("/admins/a", "ada", 403), ("/admins/b", None, 401)}
+    check(rows == expected, f"AFTER ALL knows who was refused: {rows}")
     own = {"X-API-Key": "k1", "Authorization": "Bearer the-apps-own", "Cookie": "theirs=1"}
     sent = json.loads(ask("GET", "/private/x", headers=own)[1])["headers"]
     check(sent["authorization"] == "Bearer the-apps-own" and sent["cookie"] == "theirs=1", sent)

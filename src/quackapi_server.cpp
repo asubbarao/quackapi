@@ -4353,7 +4353,22 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		}
 		if (!pending->takes_message) {
 			// While the upgrade can still be refused with a status.
+			QuackapiActiveRequest named;
+			named.request_id = pending->request_id;
+			named.method = "WS";
+			named.path = req.path;
+			named.client_ip = req.remote_addr;
+			named.route_name = pending->stream.name;
+			named.route_path = pending->stream.pattern;
+			QuackapiServingScope::Identify(named);
+			QuackapiServingScope::Querying(deadline);
 			pending->first_result = pending->prepared->Execute(pending->named_values);
+			if (QuackapiServingScope::Cancelled()) {
+				return reject(503, "{\"detail\":\"Request cancelled\"}");
+			}
+			if (deadline.Expired()) {
+				return reject(504, "{\"detail\":\"Query execution deadline exceeded\"}");
+			}
 			if (pending->first_result->HasError()) {
 				pending->first_result->GetErrorObject().Throw();
 			}
@@ -5091,6 +5106,7 @@ void QuackapiHttpServer::ServeMount(QuackapiRequestRun &run, const QuackapiMount
 		return;
 	}
 	auto auth = Authenticate(*run.db, mount.require_auth, req, CollectHeaders(req), mount.cors, mount.auth_optional);
+	run.auth_result = &auth;
 	if (!QuackapiAuthorize(auth, mount.require_scope, mount.name)) {
 		SetAuthError(res, auth);
 		finish();
@@ -5101,6 +5117,7 @@ void QuackapiHttpServer::ServeMount(QuackapiRequestRun &run, const QuackapiMount
 		finish();
 		return;
 	}
+	run.let_in = true;
 	QuackapiAuth checked;
 	const bool drop_credential = !mount.forward_credential && !mount.require_auth.empty() &&
 	                             QuackapiState::Get(*run.db).GetAuth(mount.require_auth, checked);

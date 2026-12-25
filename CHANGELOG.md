@@ -12,14 +12,16 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   hold SQL and stored values.
 - `ROLLBACK` takes back what `CREATE`, `ALTER` and `DROP` of routes, policies, logins and every other definition
   changed in the transaction. A dry run that dropped a row policy used to leave the rows open. With `quackapi_save()`,
-  the file is updated at `COMMIT`.
+  the file is updated at `COMMIT`. One connection at a time can have such changes open.
 - With a policy, `FROM 'other.db'` in a route is refused: it read a protected table out of a database file.
 - `IDEMPOTENT` on a webhook's signature header recognises a repeat however the signature is written (upper and lower
   case, extra list entries), for every HMAC style.
 - `quackapi_webhook_secret` and `quackapi_send_webhook` take an endpoint ID, so two customers who enter the same
   address get different secrets. Secrets without an ID stay the same.
+- `quackapi_async_jobs()` lists the jobs of every tenant, so a tenant's request gets a 403 for it.
 - `quackapi_verify_password` answers `false`, never `NULL`, for a missing hash or password, so that a check written as
   `NOT quackapi_verify_password(...)` refuses too.
+
 An audit of the whole server. Each hole was tried out before it was closed, and each has a test ([#128]).
 
 - **Row policies**: errors and column statistics no longer reveal rows that a policy hides, such as a failed cast that

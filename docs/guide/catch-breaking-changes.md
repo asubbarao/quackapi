@@ -65,7 +65,7 @@ CREATE OR REPLACE ROUTE add_item POST '/items' STATUS 201 AS
 ALTER TABLE items DROP COLUMN price;                                       -- 3. remove the old column
 ```
 
-`CREATE`, `ALTER` and `DROP` statements of quackapi hold for every request at once, also inside a transaction. `ROLLBACK` takes them back. Do not try out the `DROP` of a [policy](policies.md) or a login on a live server: the data is open until the `ROLLBACK`.
+`CREATE`, `ALTER` and `DROP` statements of quackapi hold for every request at once, also inside a transaction. `ROLLBACK` takes them back. While the transaction is open, such statements on other connections are refused, so keep it short. Do not try out the `DROP` of a [policy](policies.md) or a login on a live server: the data is open until the `ROLLBACK`.
 
 ### Try several changes
 

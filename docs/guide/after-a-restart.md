@@ -52,7 +52,7 @@ FROM quackapi_save();
 FROM quackapi_serve(8000);
 ```
 
-Give keys that the script adds a scheme of their own, like `ops` here, and leave it out of the list: keys of a restored scheme stay valid until you revoke them. A plain `quackapi_restore()` brings everything back that was ever saved and not dropped, also what the script no longer creates.
+Give keys that the script adds a scheme of their own, like `ops` here, and leave it out of the list. The result then names it, and its old keys leave the file with the next change: keys of a restored scheme stay valid until you revoke them. A plain `quackapi_restore()` brings everything back that was ever saved and not dropped, also what the script no longer creates.
 
 ## Files from someone else
 

@@ -273,18 +273,34 @@ SELECT (SELECT status FROM quackapi_request('GET', '/kept')), count(*) FROM quac
 ----
 200	1
 
-# What another connection changed in the meantime stays.
+# While a transaction that changed definitions is open, nobody else changes any: the end of either one could otherwise
+# put back what the other had not committed.
 statement ok con1
 BEGIN;
 
 statement ok con1
 CREATE OR REPLACE ROUTE kept GET '/kept' AS SELECT 2 AS n;
 
-statement ok con2
-CREATE OR REPLACE ROUTE kept GET '/kept' AS SELECT 3 AS n;
+statement error con2
+DROP ROUTE kept;
+----
+Another connection has changed routes, policies or other definitions in a transaction that is still open
 
 statement ok con2
+BEGIN;
+
+statement error con2
 CREATE ROUTE other GET '/other' AS SELECT 4 AS n;
+----
+Try again after its COMMIT or ROLLBACK
+
+statement ok con2
+ROLLBACK;
+
+statement error con2
+FROM quackapi_save();
+----
+Save after its COMMIT or ROLLBACK
 
 statement ok con1
 ROLLBACK;
@@ -292,12 +308,30 @@ ROLLBACK;
 query I
 SELECT decode(body) FROM quackapi_request('GET', '/kept');
 ----
-[{"n":3}]
+[{"n":1}]
+
+statement ok con2
+CREATE ROUTE other GET '/other' AS SELECT 4 AS n;
 
 query I
 SELECT decode(body) FROM quackapi_request('GET', '/other');
 ----
 [{"n":4}]
+
+# A statement that fails does not keep the others out.
+statement ok con1
+BEGIN;
+
+statement error con1
+DROP ROUTE no_such_route;
+----
+no_such_route
+
+statement ok con2
+CREATE OR REPLACE ROUTE other GET '/other' AS SELECT 5 AS n;
+
+statement ok con1
+ROLLBACK;
 
 # A connection that closes with an open transaction rolls it back.
 statement ok

@@ -159,6 +159,23 @@ report	failed	0	Job cancelled	true
 statement ok
 DELETE FROM quackapi_jobs;
 
+statement ok
+CREATE ROUTE unhurried POST '/unhurried' ASYNC (priority = -5, keep = '1h') AS SELECT 1 AS n;
+
+statement ok
+FROM quackapi_request('POST', '/unhurried');
+
+query I
+SELECT priority FROM quackapi_jobs;
+----
+-5
+
+statement ok
+DELETE FROM quackapi_jobs;
+
+statement ok
+DROP ROUTE unhurried;
+
 statement error
 CREATE ROUTE bad GET '/bad' ASYNC (priority = high) AS SELECT 1;
 ----

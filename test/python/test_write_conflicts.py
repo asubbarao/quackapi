@@ -59,6 +59,9 @@ UPDATE counter SET n = n + 1 FROM (SELECT count(*) FROM unnest($ids)) WHERE id =
 CREATE ROUTE signs POST '/count/signs' AS $$
   LET changed AS UPDATE counter SET n = n + 1 WHERE id = 1 RETURNING n;
   SELECT n, quackapi_sign_token('tokens', '{"sub":"a"}', 60) AS token FROM changed; $$;
+CREATE ROUTE verifies POST '/count/verifies' AS $$
+  LET changed AS UPDATE counter SET n = n + 1 WHERE id = 1 RETURNING n;
+  SELECT n, (quackapi_verify_auth('tokens', 'none')).ok AS ok FROM changed; $$;
 CREATE ROUTE keyed POST '/count/keyed' IDEMPOTENT (shared_keys = true) AS
 UPDATE counter SET n = n + 1 WHERE id = 1 RETURNING n;
 CREATE ROUTE keyed_script POST '/count/keyed-script' IDEMPOTENT (shared_keys = true) AS $$
@@ -153,7 +156,7 @@ def check_counting(shell, port):
     """Handlers that are safe to run again, also with an idempotency key."""
     # Fewer clients than elsewhere: with a key more of the work is in the transaction, and none may run out of time.
     pool = ThreadPoolExecutor(4)
-    for name in ("typed-let", "unnest-let", "range-let", "unnest-from", "signs", "keyed", "keyed-script"):
+    for name in ("typed-let", "unnest-let", "range-let", "unnest-from", "signs", "verifies", "keyed", "keyed-script"):
         shell.run("UPDATE counter SET n = 0 WHERE id = 1 RETURNING n;")
         answers = list(pool.map(lambda key: keyed(port, f"/count/{name}", key), range(96)))
         assert {answer[0] for answer in answers} == {200}, (name, [a[:2] for a in answers if a[0] != 200][:3])

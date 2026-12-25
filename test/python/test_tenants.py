@@ -86,6 +86,7 @@ CREATE ROUTE named_macro GET '/x/macro' REQUIRE staff AS SELECT * FROM shared.gl
 CREATE ROUTE named_table GET '/x/table' REQUIRE staff AS SELECT * FROM query_table($name);
 CREATE ROUTE table_values GET '/x/values' REQUIRE staff AS SELECT stats FROM pragma_storage_info($name);
 CREATE ROUTE table_sample GET '/x/sample' REQUIRE staff AS SELECT s::VARCHAR AS row FROM duckdb_table_sample($name) s;
+CREATE ROUTE all_jobs GET '/x/jobs' REQUIRE staff AS SELECT job_id FROM quackapi_async_jobs();
 CREATE ROUTE named_with GET '/x/cte' REQUIRE staff AS WITH w AS (SELECT 1 AS mine) SELECT * FROM query_table('w');
 CREATE ROUTE named_query GET '/x/query' REQUIRE staff AS SELECT * FROM query($name);
 CREATE ROUTE named_lookup GET '/x/lookup/:id' REQUIRE staff AS SELECT item FROM tenant_globex.orders WHERE id = $id;
@@ -430,6 +431,7 @@ def check_names_of_shared_data():
     check(answers("/x/table?name=shared.products", ACME) == (200, [{"name": "anvil"}]), "and with a shared one")
     check(answers("/x/cte", ACME) == (200, [{"mine": 1}]), "and with the name of a WITH")
     check("acme-1" in str(answers("/x/values?name=orders", ACME)), "pragma_storage_info() with the own table")
+    check(answers("/x/jobs", ACME)[0] == 403, "quackapi_async_jobs() lists the jobs of every tenant")
     with tempfile.TemporaryDirectory() as folder:
         file = Path(folder, "globex.csv")
         file.write_text("item\nglobex-export\n")

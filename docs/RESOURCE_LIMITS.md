@@ -78,8 +78,8 @@ once: one that calls `quackapi_post`, `quackapi_selfdispatch`,
 `quackapi_enqueue` or another volatile function, or a table function, such as
 `read_csv`. These are allowed, because they only make values: `random`, `uuid`
 and its variants, `nextval`, `currval`, `error`, `quackapi_error`,
-`quackapi_sign_token` and `quackapi_hash_password`, and the table functions
-`range`, `generate_series`, `unnest`, `json_each` and `json_tree`. SQL sent to
+`quackapi_sign_token`, `quackapi_verify_auth` and `quackapi_hash_password`, and
+the table functions `range`, `generate_series`, `unnest`, `json_each` and `json_tree`. SQL sent to
 an exec route or to `quackapi_selfdispatch` is never run again.
 
 DuckDB misses some conflicts, and then an update is lost. See

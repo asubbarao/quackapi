@@ -37,6 +37,11 @@ CREATE TABLE salaries (who VARCHAR);
 INSERT INTO salaries VALUES ('secret');
 CREATE STREAM broken GET '/broken' AS SELECT who::INTEGER AS n FROM salaries;
 CREATE STREAM ws_broken WS '/ws-broken' AS SELECT who::INTEGER AS n FROM salaries;
+CREATE STREAM ws_slow WS '/ws-slow' AS
+  SELECT count(*) AS n FROM range(1000000) a, range(1000000) b WHERE a.range + b.range = 7;
+CREATE ROUTE cancel_slow POST '/cancel-slow' AS
+  SELECT coalesce(bool_or(quackapi_cancel_request(request_id)), false) AS ok
+  FROM quackapi_active_requests() WHERE route_name = 'ws_slow';
 CREATE ROUTE two POST '/two' FORMAT sse AS
   SELECT 'sources' AS step UNION ALL SELECT (quackapi_post('http://127.0.0.1:{SLOW}/', '{{}}')).body;
 CREATE ROUTE steps GET '/steps' FORMAT sse AS
@@ -182,6 +187,18 @@ def refused_upgrades_are_recorded():
     check([row for row in expected if row not in seen] == [], f"AFTER ALL saw {seen}")
 
 
+def a_first_query_can_be_cancelled():
+    answers = []
+    waiting = threading.Thread(target=lambda: answers.append(Socket("/ws-slow").status))
+    waiting.start()
+    for _ in range(100):
+        if json.loads(request("POST", "/cancel-slow").read())[0]["ok"]:
+            break
+        time.sleep(0.05)
+    waiting.join(10)
+    check(answers == [503], f"a cancelled first query refuses the upgrade: {answers}")
+
+
 def main():
     upstream = ThreadingHTTPServer(("127.0.0.1", SLOW), Slow)
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
@@ -207,6 +224,7 @@ FROM quackapi_serve({HIDDEN}, http_client := 'httplib', access_log := false, hid
             a_failed_stream_says_why()
             events_arrive_one_by_one()
             refused_upgrades_are_recorded()
+            a_first_query_can_be_cancelled()
         finally:
             db.kill()
     print("Streams: ok")

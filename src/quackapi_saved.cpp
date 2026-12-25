@@ -1340,6 +1340,17 @@ public:
 	bool include_secrets = false;
 	//! The last change is in effect but not in the table, because writing it failed.
 	bool unsaved = false;
+	//! The connection whose open transaction changed definitions. Nobody else may change them until it ends, because
+	//! ROLLBACK puts them back as they were, and they are not saved until then. INVALID_INDEX when there is none.
+	idx_t changing = DConstants::INVALID_INDEX;
+
+	bool Changing() const {
+		return changing != DConstants::INVALID_INDEX;
+	}
+	void EndChange() {
+		std::lock_guard<std::mutex> lock(mutex);
+		changing = DConstants::INVALID_INDEX;
+	}
 };
 
 //! Writes what was counted since the last call. Called with the state's mutex held.
@@ -1426,6 +1437,7 @@ public:
 	void TransactionCommit(MetaTransaction &, ClientContext &context) override {
 		if (Pending()) {
 			Clear();
+			SavedState::Get(*context.db).EndChange();
 			QuackapiKeepSaved(context);
 		}
 	}
@@ -1433,6 +1445,7 @@ public:
 		if (Pending()) {
 			Undo(*context.db);
 			Clear();
+			SavedState::Get(*context.db).EndChange();
 			QuackapiKeepSaved(context);
 		}
 	}
@@ -1631,8 +1644,7 @@ string Problem(DatabaseInstance &, Connection &con, const QuackapiAuth &auth) {
 	}
 	if (auth.secret.variable.empty()) {
 		return "its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again, "
-		       "together "
-		       "with the scheme's other options";
+		       "together with the scheme's other options";
 	}
 	return UnreadProblem(auth.secret, "every request is refused");
 }
@@ -1791,6 +1803,11 @@ vector<vector<Value>> Save(ClientContext &context, const FunctionData &data) {
 	auto &db = *context.db;
 	auto &state = SavedState::Get(db);
 	std::lock_guard<std::mutex> lock(state.mutex);
+	if (state.Changing()) {
+		throw InvalidInputException(
+		    "quackapi_save: a transaction that changed definitions is still open. Save after its "
+		    "COMMIT or ROLLBACK");
+	}
 	SavedTable table(db);
 	if (!state.in_use && !options.replace && table.Read().size() > 1) {
 		throw InvalidInputException("quackapi_save: this file already has saved definitions that this session has not "
@@ -1944,8 +1961,21 @@ vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, cons
 	for (idx_t i = 1; i < saved.size(); i++) {
 		DecodeRow(saved[i], definitions);
 	}
+	vector<QuackapiRestoredDefinition> left_out;
 	if (options.only_keys) {
 		Definitions kept;
+		map<string, idx_t> others;
+		for (auto &key : definitions.api_keys) {
+			if (!options.schemes.count(key.auth_name)) {
+				others[key.auth_name]++;
+			}
+		}
+		for (auto &other : others) {
+			left_out.push_back({"auth", other.first,
+			                    "not in api_keys, so it is not restored, and the next change removes its " +
+			                        std::to_string(other.second) + " saved API key" + (other.second == 1 ? "" : "s") +
+			                        " from the file"});
+		}
 		for (auto &auth : definitions.auths) {
 			if (auth.kind == QuackapiAuthKind::API_KEY && options.schemes.count(auth.name)) {
 				kept.auths.push_back(auth);
@@ -1998,7 +2028,9 @@ vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, cons
 		// CREATE QUEUE and CREATE ROUTE ... ASYNC would have done it.
 		QuackapiUpgradeJobTables(db);
 	}
-	return DescribeDefinitions(db, table.GetConnection(), definitions);
+	auto restored = DescribeDefinitions(db, table.GetConnection(), definitions);
+	restored.insert(restored.end(), left_out.begin(), left_out.end());
+	return restored;
 }
 
 } // namespace
@@ -2011,31 +2043,53 @@ string QuackapiApplyStatement(ClientContext &context, const std::function<string
 	auto &db = *context.db;
 	auto &state = QuackapiState::Get(db);
 	std::lock_guard<std::recursive_mutex> lock(state.StatementMutex());
+	auto &saved = SavedState::Get(db);
+	const bool autocommit = context.transaction.IsAutoCommit();
+	{
+		std::lock_guard<std::mutex> saved_lock(saved.mutex);
+		if (saved.Changing() && saved.changing != context.GetConnectionId()) {
+			throw TransactionException("Another connection has changed routes, policies or other definitions in a "
+			                           "transaction that is still open. Try again after its COMMIT or ROLLBACK");
+		}
+		if (!autocommit) {
+			saved.changing = context.GetConnectionId();
+		}
+	}
 	string message;
-	if (context.transaction.IsAutoCommit()) {
+	if (autocommit) {
 		message = apply();
 	} else {
-		auto before = SnapshotDefinitions(db);
-		before.routes = state.SnapshotRoutes();
-		auto usage = state.ApiKeys().SnapshotUsage();
-		message = apply();
-		context.registered_state->GetOrCreate<DefinitionUndo>(DefinitionUndo::STATE)
-		    ->Remember(db, before, std::move(usage));
+		auto undo = context.registered_state->GetOrCreate<DefinitionUndo>(DefinitionUndo::STATE);
+		try {
+			auto before = SnapshotDefinitions(db);
+			before.routes = state.SnapshotRoutes();
+			auto usage = state.ApiKeys().SnapshotUsage();
+			message = apply();
+			undo->Remember(db, before, std::move(usage));
+		} catch (...) {
+			if (!undo->Pending()) {
+				saved.EndChange();
+			}
+			throw;
+		}
+		if (!undo->Pending()) {
+			saved.EndChange();
+		}
 	}
 	QuackapiKeepSaved(context);
 	return message;
 }
 
 void QuackapiKeepSaved(ClientContext &context) {
-	auto undo = context.registered_state->Get<DefinitionUndo>(DefinitionUndo::STATE);
-	if (undo && undo->Pending()) {
-		// The transaction may still be rolled back.
-		return;
-	}
 	auto &db = *context.db;
 	auto &state = SavedState::Get(db);
 	std::lock_guard<std::mutex> lock(state.mutex);
 	if (!state.in_use || state.read_only) {
+		return;
+	}
+	if (state.Changing()) {
+		// The transaction may still be rolled back. Its end saves everything.
+		state.unsaved = true;
 		return;
 	}
 	try {
@@ -2068,7 +2122,7 @@ struct QuackapiUsageSaver::Shared {
 		try {
 			auto &state = SavedState::Get(*live);
 			std::lock_guard<std::mutex> lock(state.mutex);
-			if (state.unsaved && state.in_use && !state.read_only) {
+			if (state.unsaved && state.in_use && !state.read_only && !state.Changing()) {
 				auto definitions = SnapshotDefinitions(*live);
 				SavedTable table(*live);
 				table.Write(EncodeRows(definitions, state.include_secrets, table.Database()));
