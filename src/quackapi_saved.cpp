@@ -536,6 +536,9 @@ public:
 	void Field(const char *name, T &value) {
 		fields.emplace_back(name, Json(value));
 	}
+	void Secret(const char *name, string &value) {
+		fields.emplace_back(name, Json(mode == SecretMode::INCLUDE ? value : string()));
+	}
 	void Secret(const string &name, QuackapiSecret &secret) {
 		fields.emplace_back(name, Json(mode == SecretMode::INCLUDE && secret.Written() ? secret.value : string()));
 		fields.emplace_back(name + "_variable", Json(secret.variable));
@@ -626,6 +629,9 @@ public:
 		if (member && !Parse(member, value)) {
 			throw InvalidInputException("the value of \"%s\" is not one that this version of quackapi knows", name);
 		}
+	}
+	void Secret(const char *name, string &value) {
+		Field(name, value);
 	}
 	void Secret(const string &name, QuackapiSecret &secret) {
 		Field(name.c_str(), secret.value);
