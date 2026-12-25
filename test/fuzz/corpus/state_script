@@ -1,0 +1,6 @@
+POST /state/script HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 8
+
+{"n": 1}

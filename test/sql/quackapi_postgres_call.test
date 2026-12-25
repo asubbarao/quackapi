@@ -384,6 +384,55 @@ statement ok
 SELECT * FROM quackapi_stop(29471);
 
 # ---------------------------------------------------------------------------
+# Postgres stops the statement when the request's time is up, instead of the worker waiting for its end.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE qc_slow GET '/qc/slow' TIMEOUT '1s' AS SELECT * FROM postgres_query('qc_pg', 'SELECT pg_sleep(20)::VARCHAR AS slept');
+
+statement ok
+CREATE ROUTE qc_slow_auto GET '/qc/slow-auto' TIMEOUT '1s' AS SELECT * FROM postgres_query('qc_pg', 'SELECT pg_sleep(20)::VARCHAR AS slept', use_transaction := false);
+
+# These read the limit in a way that keeps the connection for the next request.
+statement ok
+CREATE ROUTE qc_limit GET '/qc/limit' AS SELECT * FROM postgres_query('qc_pg', 'SELECT setting FROM pg_settings WHERE name = ''statement_timeout''');
+
+statement ok
+CREATE ROUTE qc_limit_two GET '/qc/limit-two' TIMEOUT '2s' AS SELECT * FROM postgres_query('qc_pg', 'SELECT setting FROM pg_settings WHERE name = ''statement_timeout''', use_transaction := false);
+
+statement ok
+SET VARIABLE qc_started = epoch_ms(now());
+
+loop i 0 2
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/slow');
+----
+504
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/slow-auto');
+----
+504
+
+# Each route has its own limit, whatever the connection was used for before.
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/limit');
+----
+[{"setting":"30000"}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/limit-two');
+----
+[{"setting":"2000"}]
+
+endloop
+
+query I
+SELECT epoch_ms(now()) - getvariable('qc_started') < 15000;
+----
+true
+
+# ---------------------------------------------------------------------------
 # A pool with a hard limit is waited for as before.
 # ---------------------------------------------------------------------------
 statement ok

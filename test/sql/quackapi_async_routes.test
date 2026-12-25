@@ -118,6 +118,23 @@ SELECT queue, status FROM quackapi_jobs;
 ----
 async	pending
 
+# With as many waiting as allowed, the route stores no more.
+statement ok
+SET quackapi_max_queued_jobs = 1;
+
+query III
+SELECT status, headers['Retry-After'], decode(body) FROM quackapi_request('POST', '/report', '{"days": 8}');
+----
+503	10	{"detail":"Too many jobs are waiting"}
+
+query I
+SELECT count(*) FROM quackapi_jobs;
+----
+1
+
+statement ok
+RESET quackapi_max_queued_jobs;
+
 # ---------------------------------------------------------------------------
 # IDEMPOTENT
 # ---------------------------------------------------------------------------

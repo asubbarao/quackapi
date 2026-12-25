@@ -74,3 +74,59 @@ query I
 DROP ROUTE sql;
 ----
 Dropped route sql
+
+# A Postgres or MySQL database that cannot be reached: DuckDB's extensions put the connection string in the error.
+statement ok
+CREATE ROUTE unreachable GET '/unreachable' AS SELECT error('Unable to connect to Postgres at "host=db password=a": b": connection refused') AS x WHERE $n::INTEGER > 0;
+
+statement ok
+CREATE ROUTE unreachable_mysql GET '/unreachable-mysql' AS SELECT error('Binder Error: Failed to connect to MySQL database with parameters "host=db password=secret": Access denied') AS x WHERE $n::INTEGER > 0;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/unreachable?n=1');
+----
+500	{"detail":"Invalid Input Error: Unable to connect to Postgres at (hidden): connection refused"}
+
+query II
+SELECT status, decode(body) LIKE '%with parameters (hidden): Access denied%' FROM quackapi_request('GET', '/unreachable-mysql?n=1');
+----
+500	true
+
+# The same in a 422, which blames a value that the error mentions.
+query II
+SELECT status, decode(body) LIKE '%secret%' FROM quackapi_request('GET', '/unreachable-mysql?n=1&host=db');
+----
+500	false
+
+# The message says what was wrong with the value, not how the handler is written.
+statement ok
+CREATE ROUTE quoted GET '/quoted' AS SELECT $n::VARCHAR::INTEGER AS n, 'written by us' AS note;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/quoted?n=abc');
+----
+422	{"detail":[{"loc":["query","n"],"msg":"Conversion Error: Could not convert string 'abc' to INT32","type":"type_error"}]}
+
+statement ok
+CREATE TABLE soon_gone AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE orphan GET '/orphan' AS SELECT n, 'written by us' AS note FROM soon_gone;
+
+statement ok
+DROP TABLE soon_gone;
+
+query III
+SELECT status, contains(decode(body), 'soon_gone does not exist'), contains(decode(body), 'written by us')
+FROM quackapi_request('GET', '/orphan');
+----
+500	true	false
+
+# The caller's own SQL is quoted back to the caller.
+statement ok
+CREATE ROUTE own_sql POST '/own-sql' AS $sql;
+
+query II
+SELECT status, contains(decode(body), 'LINE 1: SELECT nothing') FROM quackapi_request('POST', '/own-sql', '{"sql":"SELECT nothing"}');
+----
+422	true

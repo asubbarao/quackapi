@@ -1,0 +1,7 @@
+POST /hook/stripe HTTP/1.1
+Host: x
+Stripe-Signature: t=1767225600,v1=0000000000000000000000000000000000000000000000000000000000000000
+Content-Type: application/json
+Content-Length: 7
+
+{"n":1}

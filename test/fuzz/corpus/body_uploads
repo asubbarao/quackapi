@@ -1,0 +1,24 @@
+POST /body/uploads HTTP/1.1
+Host: x
+Content-Type: multipart/form-data; boundary=b
+Content-Length: 340
+
+--b
+Content-Disposition: form-data; name="photos"; filename="a.txt"
+Content-Type: text/plain
+
+hi
+--b
+Content-Disposition: form-data; name="photos"; filename="b.txt"
+
+ho
+--b
+Content-Disposition: form-data; name="cover"; filename="c.png"
+Content-Type: image/png
+
+
+--b
+Content-Disposition: form-data; name="title"
+
+T
+--b--

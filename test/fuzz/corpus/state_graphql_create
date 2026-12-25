@@ -1,0 +1,6 @@
+POST /state/gql HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 195
+
+{"query": "mutation($i: rows_create_input!) { create_rows(input: $i) { id title lines { id } } }", "variables": {"i": {"id": 9, "title": "n", "spec": {"a": 1}, "tags": ["a"], "props": {"k": 1}}}}

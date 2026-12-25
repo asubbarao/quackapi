@@ -99,8 +99,10 @@ Access-log headers are opt-in through the `log_headers` allowlist (empty by
 default). Sensitive names such as `Authorization`, `Cookie`, `Set-Cookie`,
 `X-API-Key`, and names containing `token`, `secret`, or `password` remain
 redacted even if allowlisted. Sensitive query keys are redacted when query
-logging is enabled. Avoid putting credentials in request bodies or paths, and
-only allowlist headers needed for operations.
+logging is enabled. In a path, the value of a parameter with such a name, as in
+`/reset/:token`, is logged as `[left out]`, and so is a value that is a token.
+Avoid putting credentials in paths all the same, and only allowlist headers
+needed for operations.
 
 To log the SQL that DuckDB runs as well, see [SQL execution logging](../../QUERY_LOGGING.md).
 

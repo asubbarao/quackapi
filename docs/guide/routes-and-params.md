@@ -192,6 +192,8 @@ Constraints:
 | `MIN_ITEMS n` / `MAX_ITEMS n` | number of values in a list → `too_short`, `too_long` |
 | `PATTERN 'regex'` | the text matches → `string_pattern_mismatch`. RE2 syntax; write `^…$` to match all of it |
 
+For a list, every limit but `MIN_ITEMS` and `MAX_ITEMS` holds for each value.
+
 `WITH (extra := 'forbid')` on the route refuses every query value or body field that the route does not use, with
 `extra_forbidden`. Without it they are ignored.
 

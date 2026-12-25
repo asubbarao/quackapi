@@ -1,0 +1,6 @@
+PATCH /state/rows/2 HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 19
+
+{"xy": "[1, 2, 3]"}

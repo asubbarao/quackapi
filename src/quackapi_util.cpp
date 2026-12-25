@@ -8,6 +8,7 @@
 #include "duckdb/parser/parser.hpp"
 
 #include <cstdio>
+#include <cstring>
 
 namespace duckdb {
 
@@ -362,6 +363,35 @@ Value QuackapiTextOrNull(const string &text) {
 
 Value QuackapiTextList(const vector<string> &texts) {
 	return Value::LIST(LogicalType::VARCHAR, vector<Value>(texts.begin(), texts.end()));
+}
+
+string QuackapiWithoutConnection(string error) {
+	for (auto marker : {"Unable to connect to Postgres at ", "Failed to connect to MySQL database with parameters "}) {
+		auto start = error.find(marker);
+		if (start == string::npos) {
+			continue;
+		}
+		start += strlen(marker);
+		if (error.compare(start, 8, "(hidden)") == 0) {
+			continue;
+		}
+		// A password can hold a quote, so up to the last place that can be the end of the string.
+		const auto end = error.rfind("\": ");
+		error.replace(start, end == string::npos || end < start ? string::npos : end + 1 - start, "(hidden)");
+	}
+	return error;
+}
+
+string QuackapiWithoutSql(const string &message) {
+	auto result = QuackapiWithoutConnection(message.substr(0, message.find("\nLINE ")));
+	StringUtil::RTrim(result);
+	// The extensions for other databases quote what they sent: Failed to execute query "SELECT ...": no such table.
+	const auto query = result.find(" query \"");
+	const auto end = result.rfind("\": ");
+	if (query != string::npos && end != string::npos && end > query) {
+		result.erase(query + 6, end + 1 - (query + 6));
+	}
+	return result;
 }
 
 bool QuackapiPathCapture(const string &segment, string &name, bool &rest) {

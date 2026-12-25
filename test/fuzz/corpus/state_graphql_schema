@@ -1,0 +1,6 @@
+POST /state/gql HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 195
+
+{"query": "{ __type(name: \"mutation\") { name } __schema { mutationType { fields { name args { name type { name ofType { name } } } } } types { name inputFields { name } } } }", "variables": {}}

@@ -47,21 +47,26 @@ public:
 		string database;
 		idx_t catalog = 0;
 		uint64_t id = 0;
+		//! How long its server lets a statement run, in milliseconds. 0 when no limit was sent.
+		int64_t limit_ms = 0;
 		Clock::time_point pinned;
 		Clock::time_point given;
 	};
 
-	//! A connection for that database, most recently used first. Without a server, those that waited too long are moved
-	//! to `expired`, for the caller to give back to the pool.
-	bool Take(const string &extension, const string &database, idx_t catalog, Kept &result, vector<Kept> &expired);
-	//! False when it is too old or `limit` connections of its database wait already, and the caller gives it back
+	//! A connection for that database with that limit, most recently used first. Without a server, those that waited
+	//! too long are moved to `expired`, for the caller to give back to the pool. So is one with another limit when
+	//! there is no other: the reset undoes its limit, and routes with different limits need no more connections than
+	//! others.
+	bool Take(const string &extension, const string &database, idx_t catalog, int64_t limit_ms, Kept &result,
+	          vector<Kept> &expired);
+	//! False when it is too old or `most` connections of its database wait already, and the caller gives it back
 	//! to the pool.
 	//!
-	//! WHY a limit: a waiting connection is still one of its pool's, and a pool whose connections are all out opens
+	//! WHY no more: a waiting connection is still one of its pool's, and a pool whose connections are all out opens
 	//! a new one for every request and closes it afterwards. With half of the pool waiting here, the other half is
 	//! there for requests that this class never sees: handlers over attached tables. Without it such a route went
 	//! from 2,290 to 540 requests a second once another route had filled this.
-	bool Give(Kept kept, idx_t limit);
+	bool Give(Kept kept, idx_t most);
 	//! Called now and then by a server's thread, between Attend(1) and Attend(-1): gives back connections that waited
 	//! too long, and has the extensions forget the tables they remember, which may have changed in the other database.
 	void Tend(DatabaseInstance &db, const std::atomic<bool> &stopping);
@@ -148,8 +153,10 @@ private:
 //!
 //! What Postgres sees is what it sees from a planned handler: a connection from the attached database's pool, the
 //! attached isolation level and access mode, and BEGIN ... COMMIT around the statement unless the handler says
-//! use_transaction := false. The connection is kept for the next request without a reset (QuackapiKeptConnections)
-//! unless the statement's text suggests that it changes the session, or quackapi_keep_database_sessions is off.
+//! use_transaction := false. The server is told to stop the statement when the request's time is up, because nothing
+//! here can: the extensions wait for its answer whatever happens to the request. The connection is kept for the next
+//! request without a reset (QuackapiKeptConnections) unless the statement's text suggests that it changes the session,
+//! or quackapi_keep_database_sessions is off.
 struct QuackapiPostgresCall {
 	//! One value of row(...): a handler parameter or a constant, optionally cast.
 	struct Argument {

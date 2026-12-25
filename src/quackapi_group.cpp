@@ -30,7 +30,7 @@ struct GroupStatement {
 	string Apply(ClientContext &context);
 };
 
-//! WITH (prefix='/abs', auth=<name>, tags='csv', policy=<name>)
+//! WITH (prefix='/abs', auth=<name>, tags='csv')
 string ParseGroupOptions(string &rest, QuackapiGroup &group) {
 	auto error = QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
 		if (key == "prefix") {
@@ -49,10 +49,10 @@ string ParseGroupOptions(string &rest, QuackapiGroup &group) {
 			auto error = StringUtil::CIEquals(value, "none") ? string() : QuackapiCheckOrigins(value);
 			return error.empty() ? error : "GROUP cors: " + error;
 		} else if (key == "policy") {
-			// Seam for future shared policy; stored, unused at request time in v1.
-			group.policy = value;
+			return "GROUP has no policy: bind a row or masking policy to the table with ALTER TABLE ... ADD ROW ACCESS "
+			       "POLICY";
 		} else {
-			return "Unknown GROUP option \"" + key + "\" — expected prefix, auth, scope, tags, cors, policy";
+			return "Unknown GROUP option \"" + key + "\" — expected prefix, auth, scope, tags, cors";
 		}
 		return string();
 	});

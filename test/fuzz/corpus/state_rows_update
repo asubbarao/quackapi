@@ -1,0 +1,6 @@
+PATCH /state/rows/2 HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 46
+
+{"title": "other", "tags": [], "price": "2.5"}

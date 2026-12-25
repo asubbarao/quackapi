@@ -545,6 +545,14 @@ def test_two_servers(start, directory):
     path = app.request("POST", "/quick", {"n": 1}, ANN).headers["Location"]
     time.sleep(1.5)
     assert app.request("GET", path, headers=ANN).json()["status"] == "queued"
+    # A job that anyone could make does not run the SQL of a route that needs sign-in by now.
+    app.sql("CREATE ROUTE private POST '/private' ASYNC AS SELECT 'hello' AS answer;")
+    path = app.request("POST", "/private", {}).headers["Location"]
+    app.sql("CREATE OR REPLACE ROUTE private POST '/private' REQUIRE api ASYNC AS SELECT 'secret' AS answer;")
+    app.serve(free_port())
+    job = app.job(path)
+    assert job["status"] == "failed" and "secret" not in str(job), job
+    assert b"secret" not in app.request("GET", path + "/result").body
     app.close()
 
 

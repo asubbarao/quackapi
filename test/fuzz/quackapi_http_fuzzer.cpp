@@ -6,7 +6,7 @@
 //   - no answer within ANSWER_TIMEOUT_SEC
 //   - bytes that are not a well-formed HTTP response
 //   - a 500: no route in routes.sql can fail, so client input got through as a server error
-//   - an application/json body that is not JSON (which includes text that is not UTF-8)
+//   - an application/json or application/problem+json body that is not JSON (which includes text that is not UTF-8)
 //   - another response after one that said Connection: close
 //   - a redirect to another host that the client's path chose
 
@@ -45,6 +45,8 @@ constexpr int STREAM_PAUSE_MS = 50;
 
 duckdb::DuckDB *database = nullptr;
 sockaddr_in server_address;
+//! The same routes with the options that change every answer: error_format := 'problem' and hide_errors.
+sockaddr_in problem_address;
 
 std::atomic<bool> stack_printed(false);
 
@@ -93,6 +95,10 @@ std::string Lower(std::string text) {
 	return text;
 }
 
+bool Contains(const uint8_t *data, size_t size, const std::string &text) {
+	return std::search(data, data + size, text.begin(), text.end()) != data + size;
+}
+
 void Run(duckdb::Connection &con, const std::string &sql) {
 	auto result = con.Query(sql);
 	if (result->HasError()) {
@@ -126,6 +132,22 @@ void StopServer() {
 	}).join();
 }
 
+//! Undo what the routes under /state/ change, so that an input does the same on its own as in a long run.
+void ResetState() {
+	static duckdb::Connection con(*database);
+	static size_t resets = 0;
+	// A request whose client went away may still hold a row. Then the next reset puts it back.
+	con.Query("BEGIN; DELETE FROM rows; INSERT INTO rows FROM reset.rows; DELETE FROM lines; "
+	          "INSERT INTO lines SELECT i, i % 4, NULL, i, NULL, NULL FROM range(6) t(i); DELETE FROM done; "
+	          "DELETE FROM quackapi_idempotency_keys; COMMIT");
+	if (!con.IsAutoCommit()) {
+		con.Query("ROLLBACK");
+	}
+	if (++resets % 1000 == 0) {
+		con.Query("CHECKPOINT"); // Deleted rows take space until then.
+	}
+}
+
 //! Repeat a socket call that a signal interrupts. libFuzzer has a timer signal for its time limit, and the kernel does
 //! not restart a call on a socket that has a timeout.
 template <class CALL>
@@ -139,8 +161,8 @@ auto Uninterrupted(CALL call) -> decltype(call()) {
 }
 
 //! Connect to the server. A connect() that a signal interrupts goes on in the background, so wait for how it ends.
-bool Connect(int sock) {
-	if (connect(sock, reinterpret_cast<sockaddr *>(&server_address), sizeof(server_address)) == 0) {
+bool Connect(int sock, sockaddr_in &address) {
+	if (connect(sock, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
 		return true;
 	}
 	if (errno != EINTR) {
@@ -172,7 +194,7 @@ std::string Exchange(const uint8_t *request, size_t size) {
 	timeout.tv_sec = ANSWER_TIMEOUT_SEC;
 	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-	if (!Connect(sock)) {
+	if (!Connect(sock, Contains(request, size, "problem") ? problem_address : server_address)) {
 		Fail(std::string("the server stopped accepting connections: ") + strerror(errno));
 	}
 	size_t sent = 0;
@@ -189,8 +211,7 @@ std::string Exchange(const uint8_t *request, size_t size) {
 	}
 	std::string answer;
 	char buffer[65536];
-	static const std::string stream_path = "/stream/";
-	if (std::search(request, request + size, stream_path.begin(), stream_path.end()) != request + size) {
+	if (Contains(request, size, "/stream/")) {
 		pollfd readable {sock, POLLIN, 0};
 		while (Uninterrupted([&] { return poll(&readable, 1, STREAM_PAUSE_MS); }) > 0) {
 			auto count = Uninterrupted([&] { return recv(sock, buffer, sizeof(buffer), 0); });
@@ -273,7 +294,8 @@ ResponseHead ParseHead(const std::string &head, const std::string &answer) {
 }
 
 void CheckBody(const ResponseHead &head, const std::string &body, const std::string &answer) {
-	if (head.encoded || head.content_type.compare(0, 16, "application/json") != 0) {
+	if (head.encoded || (head.content_type.compare(0, 16, "application/json") != 0 &&
+	                     head.content_type.compare(0, 24, "application/problem+json") != 0)) {
 		return;
 	}
 	auto document = duckdb_yyjson::yyjson_read(body.data(), body.size(), 0);
@@ -384,15 +406,24 @@ extern "C" int LLVMFuzzerInitialize(int *, char ***) {
 	duckdb::Connection con(*database);
 	Run(con, "LOAD quackapi");
 	Run(con, routes.str());
-	const int port = FreePort();
-	Run(con, "SELECT * FROM quackapi_serve(" + std::to_string(port) + ", host := '127.0.0.1', static_dir := '" +
-	             directory +
-	             "/static', cors_origins := '*', access_log := false, log_headers := 'user-agent,cookie', "
-	             "log_query := true, request_ring := 100, worker_threads := 4, compression_min_bytes := 256, "
-	             "http_client := 'httplib', read_timeout_sec := 5)");
-	server_address.sin_family = AF_INET;
-	server_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	server_address.sin_port = htons(static_cast<uint16_t>(port));
+	Run(con, "CREATE STATIC files '/files' FROM '" + directory + "/static' WITH (fallback = true, max_age = '1h')");
+	auto serve = [&](const std::string &options) {
+		const int port = FreePort();
+		Run(con, "SELECT * FROM quackapi_serve(" + std::to_string(port) + ", host := '127.0.0.1', static_dir := '" +
+		             directory +
+		             "/static', cors_origins := '*', access_log := false, log_headers := 'user-agent,cookie', "
+		             "log_query := true, request_ring := 100, compression_min_bytes := 256, "
+		             "http_client := 'httplib', read_timeout_sec := 5, " +
+		             options + ")");
+		sockaddr_in address {};
+		address.sin_family = AF_INET;
+		address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		address.sin_port = htons(static_cast<uint16_t>(port));
+		return address;
+	};
+	server_address = serve("worker_threads := 4");
+	problem_address = serve("worker_threads := 2, job_workers := 0, error_format := 'problem', hide_errors := true");
+	ResetState();
 	atexit(StopServer);
 	return 0;
 }
@@ -400,5 +431,10 @@ extern "C" int LLVMFuzzerInitialize(int *, char ***) {
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	auto answer = Exchange(data, size);
 	CheckAnswer(std::string(reinterpret_cast<const char *>(data), size), answer);
+	const bool writes = Contains(data, size, "POST ") || Contains(data, size, "PUT ") ||
+	                    Contains(data, size, "PATCH ") || Contains(data, size, "DELETE ");
+	if (writes && Contains(data, size, "/state/") && answer.find("HTTP/1.1 2") != std::string::npos) {
+		ResetState();
+	}
 	return 0;
 }

@@ -283,19 +283,20 @@ QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalTyp
 		return {"Input should be valid UTF-8 text", "type_error"};
 	}
 	bool valid;
-	if (is_json) {
-		auto json = Value(text).TryCastAs(context, LogicalType::JSON());
-		valid = json.has_value();
-		if (valid) {
-			try {
+	try {
+		if (is_json) {
+			auto json = Value(text).TryCastAs(context, LogicalType::JSON());
+			valid = json.has_value();
+			if (valid) {
 				QuackapiCastJson(context, *json, type, true);
-			} catch (std::exception &) {
-				valid = false;
 			}
+		} else {
+			valid = (!QuackapiIsWholeNumber(type) || IsIntegerText(text)) &&
+			        Value(text).TryCastAs(context, type, nullptr, true);
 		}
-	} else {
-		valid = (!QuackapiIsWholeNumber(type) || IsIntegerText(text)) &&
-		        Value(text).TryCastAs(context, type, nullptr, true);
+	} catch (std::exception &) {
+		// Text with the wrong number of elements for an ARRAY makes even a try cast throw.
+		valid = false;
 	}
 	return valid ? QuackapiValueProblem() : QuackapiTypeProblem(type);
 }
