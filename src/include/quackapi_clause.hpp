@@ -70,6 +70,9 @@ bool QuackapiConsumeParens(string &rest, string &inner);
 //! empty string. Returns the first error, or an empty string.
 string QuackapiConsumeOptions(string &rest, const std::function<string(const string &key, const string &value)> &apply);
 
+//! Digits only, with an optional minus in front, that fit. False for 200.9, 3.7 and 99999999999.
+bool QuackapiParseWholeNumber(const string &text, int32_t &number);
+
 //! What a duration clause accepts and how its errors read.
 struct QuackapiDurationRule {
 	//! "timeout", "interval": the subject of the error messages.

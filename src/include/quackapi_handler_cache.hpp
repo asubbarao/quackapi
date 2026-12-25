@@ -51,8 +51,10 @@ struct QuackapiHandlerSignature {
 struct QuackapiHandlerNames {
 	//! In order, and as often as they stand there, outside literals and comments.
 	vector<string> all;
-	//! The names whose every use is a cast to text, as in $q::VARCHAR. Any text is a valid value for these.
+	//! The names whose every use reads text, as in $q::VARCHAR. Any text is a valid value for these.
 	case_insensitive_set_t text;
+	//! The names cast to text and then to something else, as in $q::VARCHAR::INTEGER.
+	case_insensitive_set_t text_then_cast;
 };
 
 //! Handler signatures by SQL text, with the declared columns of a BODY ARROW route in front.

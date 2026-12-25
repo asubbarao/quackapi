@@ -168,7 +168,7 @@ string DuckTypeToOas(const LogicalType &type) {
 
 string ParamTypeToOas(const LogicalType &type) {
 	// Path/query params are always strings on the wire; surface concrete types when known.
-	if (type.id() == LogicalTypeId::UNKNOWN || type.id() == LogicalTypeId::VARCHAR) {
+	if (type.id() == LogicalTypeId::UNKNOWN || (type.id() == LogicalTypeId::VARCHAR && !type.IsJSONType())) {
 		return "{\"type\":\"string\"}";
 	}
 	return DuckTypeToOas(type);
@@ -347,12 +347,15 @@ void AppendValueLimits(string &schema, const QuackapiParamSpec &spec) {
 }
 
 //! The DEFAULT of a parameter as JSON. Empty when it has no JSON form.
-string DefaultJson(const QuackapiParamSpec &spec, const LogicalType &type) {
+string DefaultJson(const QuackapiParamSpec &spec, const LogicalType &type, bool text_wire) {
 	if (type.id() == LogicalTypeId::VARIANT) {
 		return VariantDefaultJson(spec);
 	}
 	if (spec.default_is_null) {
 		return "null";
+	}
+	if (type.IsJSONType() && !text_wire && QuackapiIsJson(spec.default_raw)) {
+		return spec.default_raw;
 	}
 	if (type.id() == LogicalTypeId::VARCHAR) {
 		return JsonString(spec.default_raw);
@@ -403,7 +406,10 @@ string ParamSchema(LogicalType type, const QuackapiParamSpec *spec, bool text_wi
 		return schema + "}";
 	}
 	const bool variant = type.id() == LogicalTypeId::VARIANT;
-	auto schema = variant ? VariantToOas(spec, text_wire) : ParamTypeToOas(type);
+	// JSON in a query, header or form is text that spells it. In a JSON body it is any value.
+	auto schema = variant                          ? VariantToOas(spec, text_wire)
+	              : text_wire && type.IsJSONType() ? ParamTypeToOas(LogicalType::VARCHAR)
+	                                               : ParamTypeToOas(type);
 	if (!spec) {
 		return schema;
 	}
@@ -419,7 +425,7 @@ string ParamSchema(LogicalType type, const QuackapiParamSpec *spec, bool text_wi
 		} else if (spec->default_is_null) {
 			AppendOasProperty(schema, "nullable", "true");
 		}
-		auto value = DefaultJson(*spec, type);
+		auto value = DefaultJson(*spec, type, text_wire);
 		if (!value.empty()) {
 			AppendOasProperty(schema, "default", value);
 		}

@@ -143,6 +143,13 @@ Value QuackapiTextList(const vector<string> &texts);
 //! because it takes the rest of the path, slashes included.
 bool QuackapiPathCapture(const string &segment, string &name, bool &rest);
 
+//! Letters, digits and '_', not starting with a digit: a name that SQL can write as $name.
+bool QuackapiIsParameterName(const string &name);
+
+//! Refuses a path that can never work: text around a capture, a type such as {id:int}, a name that is empty or used
+//! twice, {name:path} before the end, and '?' or '#'. True when the path has captures.
+bool QuackapiCheckPath(const string &pattern);
+
 //! Value::DefaultTryCastAs with an out-parameter (2.0 returns an optional).
 inline bool QuackapiTryCast(const Value &value, const LogicalType &type, Value &out, string *error = nullptr) {
 	auto cast = value.DefaultTryCastAs(type, error);

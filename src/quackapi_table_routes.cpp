@@ -230,7 +230,8 @@ BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 		field.text = string(yyjson_get_raw(value), yyjson_get_len(value));
 		// A cast makes a number too large for a DOUBLE infinite, which JSON cannot answer with.
 		const bool is_float = type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE;
-		field.kind_matches = type.IsNumeric() && (!is_float || std::isfinite(std::strtod(field.text.c_str(), nullptr)));
+		field.kind_matches = (type.IsNumeric() || type.id() == LogicalTypeId::BIGNUM) &&
+		                     (!is_float || std::isfinite(std::strtod(field.text.c_str(), nullptr)));
 	} else {
 		field.text = yyjson_is_true(value) ? "true" : "false";
 		field.kind_matches = type.id() == LogicalTypeId::BOOLEAN;
@@ -305,10 +306,12 @@ Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const 
 			}
 			continue;
 		}
-		auto problem = field.kind_matches ? QuackapiCheckValue(context, column.type, field.text, field.is_json)
-		                                  : QuackapiTypeProblem(column.type);
-		if (!problem.message.empty()) {
+		if (!field.kind_matches) {
+			auto problem = QuackapiTypeProblem(column.type);
 			issues.push_back({location, problem.message, problem.type});
+			continue;
+		}
+		if (!QuackapiReadStored(context, column.type, field.text, field.is_json, location, issues)) {
 			continue;
 		}
 		if (is_key && !create) {
@@ -317,7 +320,8 @@ Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const 
 					continue;
 				}
 				// A path that is not a valid key is reported where the path is bound.
-				auto in_path = Value(path_param.second).TryCastAs(context, column.type, nullptr, true);
+				auto in_path = Value(QuackapiCastableText(column.type, path_param.second))
+				                   .TryCastAs(context, column.type, nullptr, true);
 				auto in_body = Value(field.text).TryCastAs(context, column.type, nullptr, true);
 				if (in_path && in_body && *in_path != *in_body) {
 					issues.push_back({location, "The key cannot be changed; it must match the path", "value_error"});

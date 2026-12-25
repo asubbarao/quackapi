@@ -123,16 +123,16 @@ string ParseVisibilityTimeout(const string &value, int32_t &seconds) {
 
 string ApplyQueueOption(QuackapiQueue &queue, const string &key, const string &value) {
 	if (key == "max_attempts") {
-		queue.max_attempts = atoi(value.c_str());
-		return queue.max_attempts < 1 || queue.max_attempts > 1000 ? "max_attempts must be between 1 and 1000"
-		                                                           : string();
+		const bool valid = QuackapiParseWholeNumber(value, queue.max_attempts);
+		return !valid || queue.max_attempts < 1 || queue.max_attempts > 1000 ? "max_attempts must be between 1 and 1000"
+		                                                                     : string();
 	}
 	if (key == "visibility_timeout" || key == "visibility_timeout_sec") {
 		return ParseVisibilityTimeout(value, queue.visibility_timeout_sec);
 	}
 	if (key == "backoff_base_seconds" || key == "backoff_base") {
-		queue.backoff_base_sec = atoi(value.c_str());
-		return queue.backoff_base_sec < 0 || queue.backoff_base_sec > 3600
+		const bool valid = QuackapiParseWholeNumber(value, queue.backoff_base_sec);
+		return !valid || queue.backoff_base_sec < 0 || queue.backoff_base_sec > 3600
 		           ? "backoff_base_seconds must be between 0 and 3600"
 		           : string();
 	}

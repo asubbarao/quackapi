@@ -189,6 +189,7 @@ string StreamStatement::Apply(ClientContext &context) {
 	} else if (stream.pattern[0] != '/') {
 		throw InvalidInputException("Stream path must start with '/'");
 	}
+	QuackapiCheckPath(stream.pattern);
 	Connection con(*context.db);
 	QuackapiEnterExampleTenant(con, stream.require_auth);
 	auto prepared = con.Prepare(stream.handler_sql);

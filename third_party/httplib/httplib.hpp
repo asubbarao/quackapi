@@ -11,7 +11,7 @@
 // reading every X-Forwarded-For line, one allocation for an uploaded file, a
 // suffix range longer than the body, finishing answers in pieces when the
 // server stops, and in open_stream honoring set_decompress(false) and waiting
-// for data with a limit.
+// for data with a limit, and accepting a multipart form without any part.
 
 //
 //  httplib.h
@@ -8927,6 +8927,12 @@ public:
     while (buf_size() > 0) {
       switch (state_) {
       case 0: { // Initial boundary
+        // quackapi: a form without any part is the closing boundary alone.
+        if (buf_start_with(dash_ + boundary_ + dash_)) {
+          is_valid_ = true;
+          buf_erase(buf_size());
+          return true;
+        }
         auto pos = buf_find(dash_boundary_crlf_);
         if (pos == buf_size()) { return true; }
         buf_erase(pos + dash_boundary_crlf_.size());

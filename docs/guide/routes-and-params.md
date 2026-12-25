@@ -73,6 +73,9 @@ CREATE ROUTE files GET '/files/{name:path}' AS SELECT $name AS name;
 -- GET /files/2026/report.pdf → [{"name":"2026/report.pdf"}]
 ```
 
+A path parameter is a whole segment: `/items/{id}`, not `/items/{id}.json` or `/items/{id:int}`. Give it a type with a
+cast or with [`PARAM`](#param-types-defaults-constraints). `CREATE ROUTE` refuses a path that could never work.
+
 When more than one pattern fits, the one that says more about the path wins, whichever was created first:
 `/users/me` before `/users/:id`, and `/users/:id` before `/{rest:path}`.
 
@@ -158,7 +161,10 @@ PARAM <name> [<type>] [HEADER|COOKIE|QUERY [wire-name]]
 ```
 
 The type is any DuckDB type: `INTEGER`, `DATE`, `TIMESTAMPTZ`, `UUID`, `DECIMAL(10, 2)`, an `ENUM` you created,
-a list such as `VARCHAR[]`, or a `STRUCT`.
+a list such as `VARCHAR[]`, a `STRUCT`, or `JSON` for any JSON value.
+
+A `DEFAULT` is a literal, in quotes when it is a list or an object, and `CREATE ROUTE` checks that it fits the type. The
+rules below are not applied to it, so `DEFAULT '' MIN_LENGTH 3` is a search text that may be left out.
 
 ```sql
 CREATE TYPE genre AS ENUM ('fiction', 'science', 'poetry');
@@ -177,6 +183,13 @@ AS SELECT $genre AS genre, $since AS since, $isbn AS isbn;
 | `?since=2026-02-31` | **422**: there is no such date |
 | `?isbn=12` | **422** `string_pattern_mismatch` |
 
+A value is never changed to make it fit. A `DECIMAL(10, 2)` refuses `1.255`, a `DATE` refuses a time other than midnight,
+and an `INTEGER` refuses `1.5`, also inside a list or a `STRUCT` in a JSON body. A `TIMESTAMP` with an offset is converted
+to UTC: `10:20+05:00` arrives as `05:20`. A `BOOLEAN` also takes `on` and `off`, because `on` is what a browser sends for a
+ticked checkbox.
+
+A `STRUCT` in a JSON body may leave out fields, which are then `NULL`, and fields that the type does not have are ignored.
+
 All mistakes in a request come back in one answer, in the order the parameters are declared.
 
 Constraints:
@@ -190,7 +203,10 @@ Constraints:
 | `MIN_LENGTH n` / `MAX_LENGTH n` | string length |
 | `MULTIPLE_OF n` | `multiple_of` |
 | `MIN_ITEMS n` / `MAX_ITEMS n` | number of values in a list → `too_short`, `too_long` |
-| `PATTERN 'regex'` | the text matches → `string_pattern_mismatch`. RE2 syntax; write `^…$` to match all of it |
+| `PATTERN 'regex'` | the text matches → `string_pattern_mismatch`. RE2 syntax; write `^…$` to match all of it, and `(?i)` in front to ignore upper and lower case |
+
+`GE`, `GT`, `LE`, `LT` and `MULTIPLE_OF` compare numbers, so a `DATE` cannot have them. On a list, every rule but
+`MIN_ITEMS` and `MAX_ITEMS` holds for each element.
 
 `WITH (extra := 'forbid')` on the route refuses every query value or body field that the route does not use, with
 `extra_forbidden`. Without it they are ignored.

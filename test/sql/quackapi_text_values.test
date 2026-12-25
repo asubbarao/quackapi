@@ -69,3 +69,31 @@ SELECT status FROM quackapi_request('GET', '/text/{path}?q=2');
 200
 
 endloop
+
+# A text column takes any text, without a cast in the handler.
+statement ok
+CREATE TABLE versions AS FROM (VALUES ('1.5'), ('2.0')) t(v);
+
+statement ok
+CREATE ROUTE text_column GET '/text/column' AS SELECT v AS q FROM versions WHERE v = $q;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/text/column?q=1.5');
+----
+200	[{"q":"1.5"}]
+
+statement ok
+CREATE ROUTE text_insert POST '/text/insert' AS INSERT INTO versions VALUES ($q) RETURNING v AS q;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/text/insert', '{"q":"2.1"}');
+----
+200	[{"q":"2.1"}]
+
+statement ok
+CREATE ROUTE text_calls GET '/text/calls' AS SELECT upper($q) AS a, $q || '%' AS b, '%' || $q AS c;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/text/calls?q=1e3');
+----
+200	[{"a":"1E3","b":"1e3%","c":"%1e3"}]

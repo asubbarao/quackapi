@@ -798,3 +798,53 @@ query I
 SELECT status FROM quackapi_request('GET', '/vault');
 ----
 403
+
+# A value is stored as the client wrote it, or refused, and a row that was read can be written back.
+
+statement ok
+CREATE TABLE exact (id INTEGER PRIMARY KEY, z TIMETZ, d DATE, p DECIMAL(5, 2), t TIMESTAMP,
+  s STRUCT(a INTEGER, d DATE), l DATE[]);
+
+statement ok
+INSERT INTO exact VALUES (1, '12:34:56+00', '2024-01-02', 1.25, '2024-01-01 10:00:00',
+  {'a': 1, 'd': DATE '2024-01-01'}, [DATE '2024-01-01']);
+
+statement ok
+CREATE API FOR TABLE exact WRITABLE;
+
+statement ok
+SET VARIABLE row_read = (SELECT body FROM quackapi_request('GET', '/exact/1'));
+
+query II
+SELECT status, body = getvariable('row_read')
+FROM quackapi_request('PUT', '/exact/1', getvariable('row_read'));
+----
+200	true
+
+query IIII
+SELECT p.status, decode(p.body)->>'$.detail[0].msg', d.status, decode(d.body)->>'$.detail[0].msg'
+FROM quackapi_request('PATCH', '/exact/1', '{"p":1.255}') p,
+     quackapi_request('PATCH', '/exact/1', '{"d":"2024-01-01T10:00:00"}') d;
+----
+422	Decimal input should have no more than 2 decimal places	422	Datetimes provided to dates should have zero time - e.g. be exact dates
+
+query II
+SELECT status, decode(body)->>'t' FROM quackapi_request('PATCH', '/exact/1', '{"t":"2024-01-01T10:00:00+02:00","p":1.250}');
+----
+200	2024-01-01T08:00:00
+
+# Inside a STRUCT or a list the location says where, and a field that the STRUCT does not have is never dropped.
+
+query III
+SELECT decode(a.body)->'$.detail[0].loc', decode(l.body)->'$.detail[0].loc', x.status
+FROM quackapi_request('PATCH', '/exact/1', '{"s":{"a":1.5,"d":"2024-01-01"}}') a,
+     quackapi_request('PATCH', '/exact/1', '{"l":["2024-01-01T10:00:00"]}') l,
+     quackapi_request('PATCH', '/exact/1', '{"s":{"a":1,"d":"2024-01-01T00:00:00","x":2}}') x;
+----
+["body","s","a"]	["body","l",0]	422
+
+query II
+SELECT (SELECT json_array_length(decode(body)) FROM quackapi_request('GET', '/exact?z=12:34:56Z')),
+       (SELECT json_array_length(decode(body)) FROM quackapi_request('GET', '/exact?t=2024-01-01T10:00:00%2B02:00'));
+----
+1	1

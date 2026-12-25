@@ -8,7 +8,8 @@ All examples run against `build/release/duckdb -unsigned` with `LOAD quackapi;`.
 
 ## JSON body
 
-Fields of a JSON object become parameters when the client sends `Content-Type: application/json`.
+Fields of a JSON object become parameters when the client sends `Content-Type: application/json`, on `POST`, `PUT`,
+`PATCH` and `DELETE`.
 
 ```sql
 CREATE ROUTE create_user POST '/users' STATUS 201 AS
@@ -187,7 +188,8 @@ curl -X POST http://127.0.0.1:8000/form-submit \
 # HTTP 200
 ```
 
-`+` and `%20` decode as spaces.
+`+` and `%20` decode as spaces. A browser sends a blank input as an empty value. For a `PARAM` with a `DEFAULT` that is
+not text, such as `PARAM age INTEGER DEFAULT NULL`, that means the default.
 
 ---
 
@@ -197,6 +199,9 @@ Multipart fields and files bind by part name. File content is `$file` (or the pa
 
 - `$file_filename` — filename for the part named `file`
 - `$filename` — convenience alias used in common handlers
+
+When several fields or files have one name, the last one counts. [`UPLOAD[]`](#several-files-their-names-and-types) takes
+them all.
 
 ```sql
 CREATE ROUTE upload POST '/upload' AS

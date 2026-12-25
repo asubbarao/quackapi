@@ -18,6 +18,7 @@
 #include "duckdb/storage/table_storage_info.hpp"
 
 #include "quackapi_clause.hpp"
+#include "quackapi_param.hpp"
 #include "quackapi_validation.hpp"
 
 namespace duckdb {
@@ -135,12 +136,6 @@ optional_ptr<CatalogEntry> LookupTable(ClientContext &context, const string &tab
 }
 
 //! DuckDB rounds 1.5 to 2 when it casts text to an integer.
-bool IsIntegerText(const string &text) {
-	idx_t start = !text.empty() && text[0] == '-' ? 1 : 0;
-	return text.size() > start && std::all_of(text.begin() + static_cast<int64_t>(start), text.end(),
-	                                          [](char c) { return StringUtil::CharacterIsDigit(c); });
-}
-
 string EnumMessage(const LogicalType &type) {
 	auto count = EnumType::GetSize(type);
 	if (count == 0 || count > MAX_LISTED_ENUM_VALUES) {
@@ -273,6 +268,33 @@ QuackapiValueProblem QuackapiTypeProblem(const LogicalType &type) {
 	return {"Input should be a valid " + name, "type_error"};
 }
 
+string QuackapiCastableText(const LogicalType &type, const string &text) {
+	auto result = text;
+	QuackapiValidationIssue ignored;
+	return QuackapiNormalizeText(type, result, ignored) ? result : text;
+}
+
+bool QuackapiReadStored(ClientContext &context, const LogicalType &type, string &text, bool is_json,
+                        const string &loc_json, vector<QuackapiValidationIssue> &issues) {
+	if (is_json) {
+		if (!QuackapiCheckJsonValues(text, type, loc_json, QuackapiJsonFields::KEEP, issues)) {
+			return false;
+		}
+	} else {
+		QuackapiValidationIssue issue {loc_json, "", ""};
+		if (!QuackapiNormalizeText(type, text, issue)) {
+			issues.push_back(std::move(issue));
+			return false;
+		}
+	}
+	auto problem = QuackapiCheckValue(context, type, text, is_json);
+	if (!problem.message.empty()) {
+		issues.push_back({loc_json, problem.message, problem.type});
+		return false;
+	}
+	return true;
+}
+
 QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalType &type, const string &text,
                                         bool is_json) {
 	if (!Value::StringIsValid(text)) {
@@ -290,7 +312,8 @@ QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalTyp
 			}
 		}
 	} else {
-		valid = (!type.IsIntegral() || IsIntegerText(text)) && Value(text).TryCastAs(context, type, nullptr, true);
+		valid = (!type.IsIntegral() || QuackapiIsWholeNumber(text)) &&
+		        Value(QuackapiCastableText(type, text)).TryCastAs(context, type, nullptr, true);
 	}
 	return valid ? QuackapiValueProblem() : QuackapiTypeProblem(type);
 }
@@ -354,7 +377,7 @@ string QuackapiTableParameters::Add(const string &text) {
 }
 
 string QuackapiTableParameters::AddTyped(const LogicalType &type, const string &text) {
-	auto parameter = Add(text);
+	auto parameter = Add(QuackapiCastableText(type, text));
 	if (QuackapiIsText(type) || type.id() == LogicalTypeId::ENUM) {
 		return parameter;
 	}

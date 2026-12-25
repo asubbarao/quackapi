@@ -1210,7 +1210,7 @@ private:
 				throw GraphqlException({{problem.message + ", for " + GraphqlQuoteJson(column.name) + ".", key.location,
 				                         JsonPath({field.key}), GRAPHQL_BAD_USER_INPUT}});
 			}
-			value = Value(key.text).CastAs(*con.context, column.type);
+			value = Value(QuackapiCastableText(column.type, key.text)).CastAs(*con.context, column.type);
 		});
 		return value;
 	}

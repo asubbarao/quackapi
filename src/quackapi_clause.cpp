@@ -1,6 +1,7 @@
 #include "quackapi_clause.hpp"
 
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
@@ -242,6 +243,12 @@ bool QuackapiIsHttpToken(const string &name) {
 		}
 	}
 	return true;
+}
+
+bool QuackapiParseWholeNumber(const string &text, int32_t &number) {
+	const idx_t first = !text.empty() && text[0] == '-' ? 1 : 0;
+	return text.find_first_not_of("0123456789", first) == string::npos &&
+	       TryCast::Operation<string_t, int32_t>(string_t(text), number);
 }
 
 bool QuackapiConsumeParens(string &rest, string &inner) {

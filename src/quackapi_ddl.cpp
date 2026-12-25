@@ -105,21 +105,6 @@ idx_t ParseLengthParamBound(const string &literal_text) {
 	return unsigned_value->GetValue<uint64_t>();
 }
 
-bool HasRoutePathParams(const string &pattern) {
-	bool found = false;
-	bool rest = false;
-	for (auto &segment : StringUtil::Split(pattern, '/')) {
-		string name;
-		if (rest && !segment.empty()) {
-			throw InvalidInputException("{name:path} takes the rest of the path, so it must come last: %s", pattern);
-		}
-		if (!segment.empty() && QuackapiPathCapture(segment, name, rest)) {
-			found = true;
-		}
-	}
-	return found;
-}
-
 //! Refuses what no cron could read. The extension that runs the schedule may be stricter.
 bool ValidateRouteSchedule(const string &schedule, string &error) {
 	struct Field {
@@ -306,8 +291,7 @@ string RouteClauses::Status() {
 	if (token.empty()) {
 		return "Expected AS <select> after STATUS <n>";
 	}
-	route.status = atoi(token.c_str());
-	if (route.status < 100 || route.status > 599) {
+	if (!QuackapiParseWholeNumber(token, route.status) || route.status < 100 || route.status > 599) {
 		return "STATUS must be a valid HTTP status code";
 	}
 	return string();
@@ -322,8 +306,7 @@ string RouteClauses::RateLimit() {
 	if (token.empty()) {
 		return "RATE LIMIT expects a positive integer count";
 	}
-	route.rate_limit_n = atoi(token.c_str());
-	if (route.rate_limit_n <= 0) {
+	if (!QuackapiParseWholeNumber(token, route.rate_limit_n) || route.rate_limit_n <= 0) {
 		return "RATE LIMIT count must be a positive integer";
 	}
 	if (!QuackapiConsumeKeyword(rest, "PER")) {
@@ -333,8 +316,7 @@ string RouteClauses::RateLimit() {
 	if (token.empty()) {
 		return "RATE LIMIT PER expects a positive seconds window";
 	}
-	route.rate_limit_per_sec = atoi(token.c_str());
-	if (route.rate_limit_per_sec <= 0) {
+	if (!QuackapiParseWholeNumber(token, route.rate_limit_per_sec) || route.rate_limit_per_sec <= 0) {
 		return "RATE LIMIT window (PER seconds) must be positive";
 	}
 	route.rate_limit_by = "ip";
@@ -406,8 +388,7 @@ string RouteClauses::Empty() {
 	if (token.empty()) {
 		return "EMPTY STATUS expects a valid HTTP status code";
 	}
-	route.empty_status = atoi(token.c_str());
-	if (route.empty_status < 100 || route.empty_status > 599) {
+	if (!QuackapiParseWholeNumber(token, route.empty_status) || route.empty_status < 100 || route.empty_status > 599) {
 		return "EMPTY STATUS must be a valid HTTP status code";
 	}
 	// BODY BLOB, BODY ARROW and BODY TYPE are clauses of the route, not of EMPTY STATUS.
@@ -620,6 +601,10 @@ string RouteClauses::Body() {
 	return QuackapiConsumeQuoted(rest, text) ? string() : clause + " expects a quoted JSON string";
 }
 
+static string CommaBetweenParams(const QuackapiParamSpec &spec) {
+	return "PARAM " + spec.name + ": separate parameters with a space, not a comma";
+}
+
 //! PARAM <name> [<type>] followed by any of HEADER|COOKIE|QUERY [wire-name], DEFAULT <literal>,
 //! GE|GT|LE|LT|MIN_LENGTH|MAX_LENGTH <n>, PATTERN '<regular expression>'
 string RouteClauses::Param() {
@@ -627,13 +612,18 @@ string RouteClauses::Param() {
 		return "PARAM expects a parameter name";
 	}
 	QuackapiParamSpec spec;
-	spec.name = QuackapiConsumeToken(rest);
+	if (!QuackapiConsumeIdentifier(rest, spec.name) || !QuackapiIsParameterName(spec.name)) {
+		return "PARAM expects a name of letters, digits and _, without the $ it has in the handler";
+	}
 	spec.type_name = QuackapiTakeParamType(rest);
 	if (IsParamTypeName(spec.type_name)) {
 		spec.type_name = QuackapiCanonicalTypeName(StringUtil::Upper(spec.type_name));
 	}
 	QuackapiClausesSeen seen;
 	while (!rest.empty()) {
+		if (rest[0] == ',') {
+			return CommaBetweenParams(spec);
+		}
 		auto key = StringUtil::Upper(rest.substr(0, QuackapiTokenLength(rest)));
 		if (IsRouteClause(key)) {
 			break;
@@ -714,6 +704,9 @@ string RouteClauses::ParamDefault(QuackapiParamSpec &spec) {
 		spec.default_variant = Value(spec.default_raw);
 		return string();
 	}
+	if (rest[0] == '[' || rest[0] == '{') {
+		return "PARAM " + spec.name + ": put a list or an object in quotes, as in DEFAULT '[1, 2]'";
+	}
 	auto literal = QuackapiConsumeToken(rest);
 	// A sign is a token of its own.
 	if (literal == "-" || literal == "+") {
@@ -724,6 +717,13 @@ string RouteClauses::ParamDefault(QuackapiParamSpec &spec) {
 		spec.default_raw.clear();
 		spec.default_variant = Value();
 		return string();
+	}
+	// An operator, a bracket or the '...' of DATE '2026-01-31'.
+	if (!rest.empty() && !StringUtil::CharacterIsAlphaNumeric(rest[0]) && rest[0] != '_' && rest[0] != ',') {
+		return "PARAM " + spec.name + ": DEFAULT takes one literal, not an expression";
+	}
+	if (literal.back() == ',') {
+		return CommaBetweenParams(spec);
 	}
 	spec.default_raw = literal;
 	auto parser = Parser::GetBuiltinParser();
@@ -1294,7 +1294,7 @@ void ValidateKeptAnswers(const QuackapiRoute &route) {
 
 void QuackapiCheckRouteAccess(DatabaseInstance &db, const QuackapiRoute &route) {
 	// Also rejects a path that is not well formed.
-	const bool has_path_params = HasRoutePathParams(route.pattern);
+	const bool has_path_params = QuackapiCheckPath(route.pattern);
 	if (!route.schedule.empty() && has_path_params) {
 		throw InvalidInputException("Scheduled route \"%s\" cannot have path parameters; use a parameter-free route",
 		                            route.name);
@@ -1337,6 +1337,7 @@ string RouteStatement::Apply(ClientContext &context) {
 		}
 	}
 	QuackapiResolveParams(context, route.params);
+	QuackapiCheckParams(route.params);
 	QuackapiResolveReturns(context, route.returns);
 	if (!route.body_schema.empty()) {
 		ValidateBodySchema(con, route);
