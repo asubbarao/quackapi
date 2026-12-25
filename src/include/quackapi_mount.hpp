@@ -32,9 +32,11 @@ public:
 //! `path` is the mount's own path or below it, and holds no "..", which could leave what the mount shows.
 bool QuackapiMountCovers(const QuackapiMount &mount, const string &path);
 
-//! Sends the request on to mount.target. NULL when that server did not answer; `timed_out` says why.
+//! Sends the request on to mount.target, without the credential of the scheme `checked` when there is one. NULL when
+//! that server did not answer; `timed_out` says why.
 unique_ptr<QuackapiForwardedAnswer> QuackapiForward(const QuackapiMount &mount, const quackapi_httplib::Request &req,
-                                                    const QuackapiAuthResult &auth, const string &request_id,
+                                                    const QuackapiAuthResult &auth,
+                                                    optional_ptr<const QuackapiAuth> checked, const string &request_id,
                                                     int64_t timeout_ms, bool &timed_out);
 
 //! CREATE [OR REPLACE] MOUNT / DROP MOUNT

@@ -117,7 +117,7 @@ CREATE ROUTE everyone_route GET '/everyone' REQUIRE keys AS SELECT id FROM every
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/everyone', headers := MAP {'X-API-Key': 'ann-key'});
 ----
-403	{"detail":"Policy denies unauthenticated access"}
+403	{"detail":"This endpoint is not allowed to read or write protected data"}
 
 query II
 FROM ask('ann-key', '{ everyone { id salary } }');

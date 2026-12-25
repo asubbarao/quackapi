@@ -112,8 +112,7 @@ CREATE ROUTE me GET '/me' REQUIRE people ENVELOPE object AS SELECT $claims_sub A
 CREATE ROUTE token POST '/token' ENVELOPE object PARAM username VARCHAR PARAM password VARCHAR AS
 SELECT CASE WHEN quackapi_verify_password($password, (SELECT password FROM users WHERE name = $username))
             THEN quackapi_sign_token('session', {'sub': $username}::JSON, 3600)
-            ELSE quackapi_error(401, 'Wrong name or password') END AS access_token,
-  'bearer' AS token_type;
+            ELSE quackapi_error(401, 'Wrong name or password') END AS access_token, 'bearer' AS token_type;
 CREATE ROUTE hello GET '/hello' REQUIRE session OPTIONAL ENVELOPE object AS
 SELECT 'hello ' || coalesce($claims_sub, 'stranger') AS message;
 

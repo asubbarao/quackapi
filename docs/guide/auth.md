@@ -134,8 +134,28 @@ sig = b64url(hmac.new(secret, f"{header}.{payload}".encode(), hashlib.sha256).di
 print(f"{header}.{payload}.{sig}")
 ```
 
-Use a random secret of at least 32 bytes: anyone who guesses it can sign tokens. To sign tokens in SQL instead,
+Use a random secret of at least 32 bytes, such as the output of `openssl rand -hex 32`: anyone who guesses it can sign
+tokens. To sign tokens in SQL instead,
 see [Your own sessions](#your-own-sessions).
+
+### Keep the secret out of your SQL
+
+The file with your routes ends up in git, so take the secret from an environment variable:
+
+```sql
+CREATE AUTH staff AS JWT ( SECRET getenv('JWT_SECRET') );
+```
+
+```sh
+JWT_SECRET=$(cat /run/secrets/jwt) duckdb app.db -f app.sql
+```
+
+- It works for every secret in a statement: `SECRET` and `PREVIOUS_SECRET` here and in [webhooks](webhooks.md), and the
+  `CLIENT_SECRET` of a [login](#signing-in-from-a-browser).
+- A variable that is not set, or is empty, is an error that names it.
+- [`quackapi_save()`](after-a-restart.md#secrets) keeps the variable's name, never its value, and reads the variable again
+  at the next start. To change the secret, change the variable and restart.
+- `SET enable_external_access = false` forbids it, as it does DuckDB's own `getenv()`, so create or restore first.
 
 `ISSUER '<iss>'` and `AUDIENCE '<aud>'` are optional here. When given, a token must carry them.
 
@@ -202,11 +222,11 @@ SELECT name, keys_loaded, keys_error FROM quackapi_auths();
 authorization code flow with PKCE, and ends with a session cookie of your own:
 
 ```sql
-CREATE AUTH session AS JWT ( SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session' );
+CREATE AUTH session AS JWT ( SECRET getenv('SESSION_SECRET'), COOKIE '__Host-session' );
 
 CREATE LOGIN google AT '/login' (
   ISSUER 'https://accounts.google.com',
-  CLIENT_ID '<client id>', CLIENT_SECRET '<client secret>',
+  CLIENT_ID '<client id>', CLIENT_SECRET getenv('GOOGLE_CLIENT_SECRET'),
   CALLBACK 'https://orders.example/login/callback',
   SESSION session
 );
@@ -258,7 +278,7 @@ a browser signs in to pages, [event streams and WebSockets](stream.md): those ca
 `CREATE LOGIN` does this for browsers. An app that already has a provider's token can swap it for a session:
 
 ```sql
-CREATE AUTH session AS JWT ( SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session' );
+CREATE AUTH session AS JWT ( SECRET getenv('SESSION_SECRET'), COOKIE '__Host-session' );
 
 CREATE ROUTE sign_in POST '/session' REQUIRE login AS
 SELECT true AS ok,
@@ -291,7 +311,7 @@ ATTACH 'acme.db' AS tenant_acme;       -- for tokens with "org": "acme"
 ATTACH 'globex.db' AS tenant_globex;   -- for tokens with "org": "globex"
 -- each has its own table: CREATE TABLE tenant_acme.orders (id INTEGER, item VARCHAR), and so on
 
-CREATE AUTH staff AS JWT ( SECRET 'at-least-32-random-bytes-go-here', TENANT_CLAIM 'org' );
+CREATE AUTH staff AS JWT ( SECRET getenv('JWT_SECRET'), TENANT_CLAIM 'org' );
 
 CREATE ROUTE orders GET '/orders' REQUIRE staff AS
 SELECT id, item FROM orders ORDER BY id;     -- tenant_acme.orders for acme, tenant_globex.orders for globex
@@ -300,10 +320,20 @@ SELECT id, item FROM orders ORDER BY id;     -- tenant_acme.orders for acme, ten
 The tenant comes only from the verified token, never from a header or a parameter. A token whose claim is missing or
 names no attached database gets **403** `{"detail":"No database for this account"}`.
 
+[API keys](api-keys.md) work too. A key has no claims of its own, so its subject is the tenant, and the only value for
+`TENANT_CLAIM` is `'sub'`:
+
+```sql
+CREATE AUTH ingest AS API_KEY ( TENANT_CLAIM 'sub' );
+FROM quackapi_create_api_key('ingest', 'acme', name := 'nightly import');   -- works in tenant_acme
+```
+
+`BASIC` and `HMAC` schemes have no tenants.
+
 - A claim value may use letters, digits, `_` and `-`, up to 64 characters, and must match the attached name exactly,
   capitals included.
-- **Another tenant's database is refused** wherever the SQL names it, also through a parameter, as in
-  `query_table($name)`. This holds for routes, streamed answers, event streams, WebSockets, GraphQL, table APIs,
+- **Another tenant's database is refused** with **403** wherever the SQL names it, also through a parameter, as in
+  `query_table($name)`. The answer does not say whether there is such a database. This holds for routes, streamed answers, event streams, WebSockets, GraphQL, table APIs,
   AI assistants' tools and nested `quackapi_selfdispatch` calls.
 - Tables outside the tenants' databases are shared. Name them in full, such as `memory.main.products`: a bare name
   only ever means the tenant's own table.
@@ -344,8 +374,8 @@ SELECT CASE WHEN quackapi_verify_password($password, (SELECT password FROM users
             ELSE quackapi_error(401, 'Wrong name or password') END AS message;
 ```
 
-Look the hash up inside the call, as here. For a name that does not exist it is then `NULL`, which takes as long to
-refuse as a wrong password. With `WHERE name = $name AND quackapi_verify_password(...)` the quick answer would show
+Look the hash up inside the call, as here. For a name that does not exist it is then `NULL`, which answers `false` after
+as long as a wrong password takes. With `WHERE name = $name AND quackapi_verify_password(...)` the quick answer would show
 which names exist.
 
 Send passwords in the body, never in the URL, and put a [`RATE LIMIT`](../reference/ddl.md) on the route: a hash is

@@ -66,10 +66,13 @@ bool QuackapiIsHttpToken(const string &name);
 //! count.
 bool QuackapiConsumeParens(string &rest, string &inner);
 //! Consumes `(key = value, ...)` after WITH (`:=` works too) and passes each pair to `apply`, the key in lower case and
-//! a quoted value or name without its quotes. A key given twice is an error. `apply` returns an error message, or an
-//! empty string. Returns the first error, or an empty string.
-string QuackapiConsumeOptions(string &rest, const std::function<string(const string &key, const string &value)> &apply);
+//! a quoted value or name without its quotes. A key given twice is an error, except `repeatable`. `apply` returns an
+//! error message, or an empty string. Returns the first error, or an empty string.
+string QuackapiConsumeOptions(string &rest, const std::function<string(const string &key, const string &value)> &apply,
+                              const string &repeatable = string());
 
+//! Reads the value of an option that is true or false. Returns an error message, or an empty string.
+string QuackapiParseFlag(const string &key, const string &value, bool &flag);
 //! Digits only, with an optional minus in front, that fit. False for 200.9, 3.7 and 99999999999.
 bool QuackapiParseWholeNumber(const string &text, int32_t &number);
 

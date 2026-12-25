@@ -69,7 +69,7 @@ DROP ROUTE <name>;
 | **TIMEOUT** / **WITH (timeout_sec)** | How long the handler may run before the client gets a 504, and how long one socket read or write may take, in seconds (also `'30s'` / `'5m'` / `'1h'`, max 24h). Without it the server's `query_timeout_ms`, `read_timeout_sec` and `write_timeout_sec` apply, 30 seconds each. Synonyms: `TIMEOUT 180` or `WITH (timeout_sec := 180)`. |
 | **GROUP / IN GROUP** | Join group prefix + inherit auth/tags |
 | **MCP TOOL** | Offer the route to AI assistants at `POST /mcp`. The description is required. See [routes as tools](../guide/mcp-tools.md) |
-| **ASYNC** | Answer 202 with a job id at once and run the handler in the background. Status at `/jobs/<id>`, answer at `/jobs/<id>/result`. It can run more than once. See [background jobs](../guide/background-jobs.md) |
+| **ASYNC** | Answer 202 with a job id at once and run the handler in the background. Status at `/jobs/<id>`, answer at `/jobs/<id>/result`; `DELETE /jobs/<id>` cancels it. Options: `queue`, `timeout`, `keep`, `priority`. It can run more than once. See [background jobs](../guide/background-jobs.md) |
 | **IDEMPOTENT** | A repeated request with the same `Idempotency-Key` gets the first answer. `POST`, `PUT`, `PATCH`, `DELETE`; needs `REQUIRE` unless `shared_keys = true`. See [repeating a request safely](../guide/idempotency.md) |
 | **BODY SCHEMA** | Quoted JSON Schema string; the `json_schema` extension is loaded when the route is created (from [Query.Farm's repository](../guide/install.md#extensions-that-quackapi-can-use)); may appear before or after PARAM |
 | **BODY TYPE** | Quoted DuckDB `json_transform` structure; native typed body validation; may appear before or after PARAM |
@@ -122,7 +122,7 @@ CREATE ROUTE chrome_exhaust POST '/chrome/exhaust'
 ## 2. CREATE AUTH
 
 ```sql
-CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER|QUERY|COOKIE '<name>' [, …] ) ];
+CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER|QUERY|COOKIE '<name>' | TENANT_CLAIM 'sub' [, …] ) ];
 
 -- user name and password, checked against your own table
 CREATE [OR REPLACE] AUTH <name> AS BASIC ( SELECT <hash> [, <claim>, …] FROM … WHERE … = $username );
@@ -164,11 +164,14 @@ DROP AUTH <name>;
 | `ISSUER`, `AUDIENCE` | `iss` must equal the first, `aud` must be or contain the second. Required with `JWKS` |
 | `AUDIENCE_CLAIM` | Check this claim in place of `aud` (Cognito access tokens: `client_id`) |
 | `COOKIE` | Read the token from this cookie when there is no bearer token. Writes and WebSockets then need a known `Origin` |
-| `TENANT_CLAIM` | Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
+| `TENANT_CLAIM` | Also for `API_KEY`, as `'sub'`. Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
 | `LEEWAY` | Clock difference allowed on `exp` and `nbf`, 0 to 300 seconds, default 0 |
 | `TOKEN_URL` | Your route that gives out tokens, for [the Authorize button of `/docs`](../guide/auth.md#the-authorize-button-of-docs) |
 | `REFRESH` | Fetch the keys again after this many seconds, 1 to 86400, default 600 |
 | `SCOPE` | With `JWKS`: scopes that [AI assistants](../guide/mcp-tools.md#signing-in-with-oauth) ask the provider for. Not checked on tokens |
+
+Every secret here, in `CREATE LOGIN` and in `CREATE WEBHOOK` is a quoted string or `getenv('<NAME>')`, which reads an
+environment variable. See [keep the secret out of your SQL](../guide/auth.md#keep-the-secret-out-of-your-sql).
 
 See the [auth guide](../guide/auth.md).
 
@@ -378,7 +381,7 @@ DROP WEBHOOK <name>;
 ```
 
 The secret is 24 to 64 bytes in base64. Without `URL`, each message names its address. Send with
-`quackapi_send_webhook`. See [webhooks](../guide/webhooks.md#sending).
+`quackapi_send_webhook`. Attempts are listed in the table `quackapi_webhook_attempts`. See [webhooks](../guide/webhooks.md#sending).
 
 **Example:**
 
@@ -485,14 +488,15 @@ ALTER TABLE pol_users
 
 ```sql
 CREATE [OR REPLACE] MIDDLEWARE <name>
-  BEFORE|AFTER [GROUP <group>]
+  BEFORE | AFTER [ALL] [GROUP <group>]
   AS <select>;
 
 DROP MIDDLEWARE <name>;
 ```
 
 `BEFORE` runs after route matching and authentication and before an ordinary
-route handler or a stream. `AFTER` runs after the handler, or when the stream ends. Middleware returns an `allow`
+route handler or a stream. `AFTER` runs after the handler, or when the stream ends, and
+`AFTER ALL` also for requests that were refused before that, such as a 401 or 404. Middleware returns an `allow`
 boolean plus optional `status`, `body`, `header_name`, and `header_value`
 control columns. See [SQL middleware](../MIDDLEWARE.md) for limits and the
 execution paths that are intentionally separate.
@@ -517,7 +521,8 @@ of the failed request. See [your own error pages](../guide/headers-cookies-redir
 
 ```sql
 CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
-  [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>'];
+  [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>']
+  [WITH (header = '<name>: <value>' [, …], forward_credential = true)];
 
 DROP MOUNT <name>;
 ```

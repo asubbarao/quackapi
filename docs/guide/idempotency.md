@@ -59,7 +59,9 @@ caller's SQL.
   [the insert that is part of your transaction](webhooks.md#in-the-same-transaction-as-your-data).
 - The key is stored as a hash. The kept answer is stored as it was sent, in the table `quackapi_idempotency_keys`.
 - With a database file, keys survive a restart. In memory, they do not.
-- A write conflict with another request answers 409 instead of being tried again. Send the same key again.
+- After a write conflict with another request, the handler
+  [runs again](routes-and-params.md#when-requests-write-at-the-same-time) as on any other route: the conflict has undone
+  its writes. If the answer is still 409 with `Retry-After`, send the same key again.
 
 With [`ASYNC`](background-jobs.md), a repeated request gets the same job id, so one key makes one job. The job itself
 can still run more than once.

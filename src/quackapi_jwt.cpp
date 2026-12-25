@@ -567,10 +567,10 @@ QuackapiJwtResult QuackapiVerifyJwt(DatabaseInstance &db, const QuackapiAuth &au
 	const string signing_input = parts[0] + "." + parts[1];
 	if (auth.kind == QuackapiAuthKind::JWT_HS256) {
 		// Anyone can sign with an empty secret.
-		if (auth.secret.empty()) {
+		if (auth.secret.Empty()) {
 			return Invalid("the scheme has no secret");
 		}
-		if (!QuackapiConstantTimeEquals(QuackapiHmacSha256(auth.secret, signing_input), signature)) {
+		if (!QuackapiConstantTimeEquals(QuackapiHmacSha256(auth.secret.value, signing_input), signature)) {
 			return Invalid("the signature is wrong");
 		}
 	} else {
@@ -627,7 +627,7 @@ string QuackapiSignJwt(const QuackapiAuth &auth, const string &claims_json, int6
 		                            "sign with",
 		                            auth.name);
 	}
-	if (auth.secret.empty()) {
+	if (auth.secret.Empty()) {
 		throw InvalidInputException("quackapi_sign_token: auth \"%s\" has no secret", auth.name);
 	}
 	if (expires_in_seconds <= 0 || expires_in_seconds > MAX_LIFETIME_SECONDS) {
@@ -669,7 +669,7 @@ string QuackapiSignJwt(const QuackapiAuth &auth, const string &claims_json, int6
 	}
 	auto signing_input = QuackapiBase64UrlEncode(R"({"alg":"HS256","typ":"JWT"})") + "." +
 	                     QuackapiBase64UrlEncode(string(json.get(), size));
-	return signing_input + "." + QuackapiBase64UrlEncode(QuackapiHmacSha256(auth.secret, signing_input));
+	return signing_input + "." + QuackapiBase64UrlEncode(QuackapiHmacSha256(auth.secret.value, signing_input));
 }
 
 bool QuackapiProviderUrlAllowed(const string &option, const string &url, string &error) {

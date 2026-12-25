@@ -267,9 +267,6 @@ string RouteClauses::Target() {
 	if (!QuackapiConsumeQuoted(rest, route.pattern)) {
 		return "Expected quoted '<pattern>' after method";
 	}
-	if (route.pattern.empty()) {
-		return "Route pattern must not be empty";
-	}
 	return string();
 }
 
@@ -840,7 +837,7 @@ string ParseOptionFlag(const string &key, const string &value, bool &flag) {
 
 constexpr int64_t MAX_KEEP_SEC = 366 * 86400;
 
-//! ASYNC [(queue = <name>, timeout = '1h', keep = '24h')]
+//! ASYNC [(queue = <name>, timeout = '1h', keep = '24h', priority = 5)]
 string RouteClauses::Async() {
 	if (!route.async_queue.empty()) {
 		return "ASYNC specified more than once";
@@ -860,7 +857,14 @@ string RouteClauses::Async() {
 		if (key == "keep") {
 			return ParseOptionSeconds(key, value, MAX_KEEP_SEC, route.async_keep_sec);
 		}
-		return "Unknown ASYNC option \"" + key + "\" — expected queue, timeout or keep";
+		if (key == "priority") {
+			const auto digits = value.substr(value[0] == '-' ? 1 : 0);
+			route.async_priority = atoi(value.c_str());
+			return digits.empty() || digits.size() > 6 || digits.find_first_not_of("0123456789") != string::npos
+			           ? "priority must be a whole number of at most 6 digits"
+			           : string();
+		}
+		return "Unknown ASYNC option \"" + key + "\" — expected queue, timeout, keep or priority";
 	});
 }
 
@@ -981,8 +985,8 @@ string RouteClauses::Parse() {
 	if (route.response_envelope == "object" && route.response_format != "json") {
 		return "ENVELOPE object requires FORMAT json (default)";
 	}
-	// A grouped route may give a path relative to the group's prefix.
-	if (route.group_name.empty() && route.pattern[0] != '/') {
+	// A grouped route may give a path relative to the group's prefix, or '' for the prefix itself.
+	if (route.group_name.empty() && !StringUtil::StartsWith(route.pattern, "/")) {
 		return "Route pattern must start with '/'";
 	}
 
@@ -1251,6 +1255,12 @@ void PrepareCache(ClientContext &context, Connection &con, const QuackapiRoute &
 		}
 		return "$" + name;
 	});
+	if (route.cache_ttl_ms == 0 && QuackapiScript::Is(route.handler_sql)) {
+		throw InvalidInputException(
+		    "CACHE keeps an answer until the data changes, which it can tell only for a handler "
+		    "that is one SELECT, not for a $$ handler. Say how old an answer may be instead, "
+		    "for example CACHE TTL '30s'");
+	}
 	if (route.cache_ttl_ms == 0) {
 		// Without a type a parameter hides the rest of the query. The first request, which has values, checks again.
 		identifier_map_t<BoundParameterData> values;

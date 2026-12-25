@@ -1,0 +1,146 @@
+# name: test/sql/quackapi_policy_functions.test
+# description: Which table functions a handler may use while a policy exists
+# group: [sql]
+
+require quackapi
+
+require json
+
+require parquet
+
+load {TEST_DIR}/quackapi_policy_functions.db
+
+statement ok
+CREATE TABLE notes (owner VARCHAR);
+
+statement ok
+INSERT INTO notes VALUES ('ann'), ('bob');
+
+statement ok
+COPY (SELECT 7 AS n) TO '{TEST_DIR}/quackapi_policy_functions.parquet';
+
+statement ok
+COPY (SELECT 8 AS n) TO '{TEST_DIR}/quackapi_policy_functions.csv' (HEADER);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CREATE AUTH k AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('k', 'kkk', 'ann');
+
+# These cannot reach the table.
+statement ok
+CREATE ROUTE ok_parquet GET '/ok_parquet' AS SELECT n FROM read_parquet('{TEST_DIR}/quackapi_policy_functions.parquet');
+
+statement ok
+CREATE ROUTE ok_list GET '/ok_list' AS SELECT n FROM read_parquet(['{TEST_DIR}/quackapi_policy_functions.parquet', '{TEST_DIR}/quackapi_policy_functions.parquet'], filename = true);
+
+statement ok
+CREATE ROUTE ok_csv GET '/ok_csv' AS SELECT n FROM read_csv('{TEST_DIR}/quackapi_policy_functions.csv', header := true, columns = {'n': 'INTEGER'});
+
+statement ok
+CREATE ROUTE ok_keys GET '/ok_keys' REQUIRE k AS SELECT count(*) AS n FROM quackapi_api_keys();
+
+statement ok
+CREATE ROUTE ok_tree GET '/ok_tree' AS WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT max(n) AS n FROM t;
+
+# In the first part of a recursive query its own name is the table.
+statement ok
+CREATE ROUTE ok_filtered GET '/ok_filtered' REQUIRE k AS WITH RECURSIVE notes AS (SELECT owner FROM notes UNION SELECT owner || '!' FROM notes WHERE length(owner) < 4) SELECT string_agg(owner, ' ' ORDER BY owner) AS n FROM notes;
+
+# These can, or might.
+statement ok
+CREATE ROUTE no_param GET '/no_param' REQUIRE k PARAM f VARCHAR DEFAULT 'x' AS SELECT count(*) AS n FROM read_text($f);
+
+statement ok
+CREATE ROUTE no_blob GET '/no_blob' REQUIRE k AS SELECT size AS n FROM read_blob('{TEST_DIR}/quackapi_policy_functions.db');
+
+statement ok
+CREATE ROUTE no_csv GET '/no_csv' REQUIRE k AS SELECT count(*) AS n FROM read_csv('{TEST_DIR}/quackapi_policy_functions.db', columns := {'a': 'VARCHAR'}, auto_detect := false, ignore_errors := true);
+
+statement ok
+CREATE ROUTE no_named GET '/no_named' REQUIRE k AS SELECT count(*) AS n FROM read_csv('{TEST_DIR}/quackapi_policy_functions.c*', header := true);
+
+statement ok
+CREATE ROUTE no_request GET '/no_request' REQUIRE k AS SELECT count(*) AS n FROM quackapi_request('GET', '/ok_keys');
+
+statement ok
+CREATE ROUTE no_query GET '/no_query' REQUIRE k AS SELECT count(*) AS n FROM query('FROM notes');
+
+statement ok
+CREATE ROUTE no_table GET '/no_table' REQUIRE k AS SELECT count(*) AS n FROM query_table('notes');
+
+statement ok
+CREATE MACRO read_ndjson(f) AS TABLE SELECT * FROM notes;
+
+statement ok
+CREATE ROUTE no_macro GET '/no_macro' REQUIRE k AS SELECT count(*) AS n FROM read_ndjson('a.json');
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+# Binding the policy names what stops.
+query I
+ALTER TABLE notes ADD ROW ACCESS POLICY own ON (owner);
+----
+Bound row access policy own on notes. These now answer 403, see quackapi_check(): no_param, no_blob, no_csv, no_named, no_request, no_query, no_table, no_macro
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/ok_parquet', headers := MAP {'X-API-Key': 'kkk'});
+----
+[{"n":7}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/ok_csv', headers := MAP {'X-API-Key': 'kkk'});
+----
+[{"n":8}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/ok_keys', headers := MAP {'X-API-Key': 'kkk'});
+----
+[{"n":1}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/ok_tree', headers := MAP {'X-API-Key': 'kkk'});
+----
+[{"n":3}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/ok_list');
+----
+[{"n":7},{"n":7}]
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/ok_filtered', headers := MAP {'X-API-Key': 'kkk'});
+----
+[{"n":"ann ann!"}]
+
+foreach route no_param no_blob no_csv no_named no_request no_query no_table no_macro
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/{route}', headers := MAP {'X-API-Key': 'kkk'});
+----
+403	{"detail":"This endpoint is not allowed to read or write protected data"}
+
+endloop
+
+# DuckDB reads a database file by its name in FROM, so that is refused too.
+statement ok
+ATTACH '{TEST_DIR}/quackapi_policy_copy.db' AS copy;
+
+statement ok
+CREATE TABLE copy.notes AS FROM notes;
+
+statement ok
+DETACH copy;
+
+statement ok
+CREATE ROUTE no_file GET '/no_file' REQUIRE k AS SELECT count(*) AS n FROM '{TEST_DIR}/quackapi_policy_copy.db';
+
+query I
+SELECT status FROM quackapi_request('GET', '/no_file', headers := MAP {'X-API-Key': 'kkk'});
+----
+403

@@ -235,3 +235,5 @@ python3 test/conformance/render_scorecard.py
 `test/ultra/` sends the same requests to a FastAPI app and a quackapi server side by side and compares the answers.
 
 To bring over an existing app, start with [reading its routes and models](from-fastapi.md).
+[`examples/from-fastapi`](../examples/from-fastapi/README.md) is a FastAPI app of 19 endpoints next to its port, with a
+test that compares every answer.

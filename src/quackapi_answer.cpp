@@ -29,34 +29,47 @@ string OneLine(const char *column, const Value &value) {
 	return text;
 }
 
-//! Name and value pairs of a MAP or a STRUCT. NULL values leave the header out.
+//! A list gives the header once for each element. NULL leaves it out.
+void AddHeader(const string &name, const Value &value, vector<std::pair<string, string>> &headers) {
+	if (value.IsNull()) {
+		return;
+	}
+	if (value.type().id() == LogicalTypeId::LIST) {
+		for (auto &element : ListValue::GetChildren(value)) {
+			AddHeader(name, element, headers);
+		}
+		return;
+	}
+	if (value.type().id() == LogicalTypeId::ARRAY) {
+		for (auto &element : ArrayValue::GetChildren(value)) {
+			AddHeader(name, element, headers);
+		}
+		return;
+	}
+	auto text = value.ToString();
+	if (value.type().IsNested() || !QuackapiIsSafeResponseHeader(name, text)) {
+		throw InvalidInputException("quackapi: a handler cannot set the response header \"%s\" to this value", name);
+	}
+	headers.emplace_back(name, std::move(text));
+}
+
+//! Name and value pairs of a MAP or a STRUCT.
 vector<std::pair<string, string>> HeaderPairs(const Value &value) {
 	vector<std::pair<string, string>> pairs;
-	auto add = [&](const string &name, const Value &header) {
-		if (header.IsNull()) {
-			return;
-		}
-		auto text = header.ToString();
-		if (!QuackapiIsSafeResponseHeader(name, text)) {
-			throw InvalidInputException("quackapi: a handler cannot set the response header \"%s\" to this value",
-			                            name);
-		}
-		pairs.emplace_back(name, std::move(text));
-	};
 	if (value.IsNull()) {
 		return pairs;
 	}
 	if (value.type().id() == LogicalTypeId::MAP) {
 		for (auto &entry : MapValue::GetChildren(value)) {
 			auto &fields = StructValue::GetChildren(entry);
-			add(fields[0].ToString(), fields[1]);
+			AddHeader(fields[0].ToString(), fields[1], pairs);
 		}
 		return pairs;
 	}
 	if (value.type().id() == LogicalTypeId::STRUCT) {
 		auto &fields = StructValue::GetChildren(value);
 		for (idx_t i = 0; i < fields.size(); i++) {
-			add(StructType::GetChildName(value.type(), i).GetIdentifierName(), fields[i]);
+			AddHeader(StructType::GetChildName(value.type(), i).GetIdentifierName(), fields[i], pairs);
 		}
 		return pairs;
 	}
@@ -100,7 +113,14 @@ string FieldBody(const string &column, const string &message, const string &type
 
 } // namespace
 
-bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer) {
+void QuackapiThrowAnswer(int status, const string &detail) {
+	unordered_map<string, string> extra;
+	extra[STATUS_KEY] = std::to_string(status);
+	extra[BODY_KEY] = DetailBody(detail);
+	throw InvalidInputException(extra, "HTTP " + std::to_string(status) + ": " + detail);
+}
+
+bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer, bool hide_message) {
 	auto &extra = error.ExtraInfo();
 	auto status = extra.find(STATUS_KEY);
 	if (status != extra.end()) {
@@ -126,7 +146,17 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer)
 	    StringUtil::Contains(lower, "violates foreign key constraint") ||
 	    StringUtil::Contains(lower, "violates exclusion constraint")) {
 		answer.status = 409;
-		answer.body = DetailBody(message);
+		// DuckDB's last sentence sends the reader to its own documentation.
+		const auto hint = message.find(" If this is an unexpected constraint violation");
+		if (hide_message) {
+			answer.body = DetailBody("This conflicts with data that is already there");
+		} else if (hint == string::npos || !StringUtil::Contains(lower, "still referenced")) {
+			answer.body = DetailBody(message);
+		} else {
+			answer.body = DetailBody(message.substr(0, hint) +
+			                         " DuckDB refuses UPDATE ... RETURNING on such a row too: leave out RETURNING and "
+			                         "SELECT the row in the next statement");
+		}
 		return true;
 	}
 	if (constraint && StringUtil::Contains(lower, "not null constraint failed")) {
@@ -141,14 +171,14 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer)
 			column = dot == string::npos ? string() : message.substr(dot + 1);
 		}
 		answer.status = 422;
-		answer.body = FieldBody(column, message, "not_null");
+		answer.body = FieldBody(column, hide_message ? "Input should not be null" : message, "not_null");
 		return true;
 	}
 	if ((constraint && StringUtil::Contains(lower, "check constraint failed")) ||
 	    StringUtil::Contains(lower, "violates check constraint") ||
 	    StringUtil::Contains(lower, "violates not-null constraint")) {
 		answer.status = 422;
-		answer.body = FieldBody(string(), message, "value_error");
+		answer.body = FieldBody(string(), hide_message ? "A value is not allowed" : message, "value_error");
 		return true;
 	}
 	return false;
@@ -216,9 +246,8 @@ void QuackapiControlColumns::Read(const DataChunk &chunk, idx_t row) {
 		}
 	}
 	for (auto col : set_cookie_cols) {
-		auto value = chunk.GetValue(col, row);
-		if (!value.IsNull()) {
-			headers.emplace_back("Set-Cookie", OneLine("set_cookie", value));
+		if (col < count) {
+			AddHeader("Set-Cookie", chunk.GetValue(col, row), headers);
 		}
 	}
 	if (status_col < count && status == 0) {

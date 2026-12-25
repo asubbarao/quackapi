@@ -59,6 +59,27 @@ SELECT decode(body) FROM quackapi_request('GET', '/count', headers := getvariabl
 ----
 [{"n":2}]
 
+# Another tenant's database is refused in the same words whether or not there is one.
+statement ok
+CREATE ROUTE by_name GET '/by_name' REQUIRE staff AS SELECT count(*) AS n FROM query_table($name);
+
+foreach name tenant_acme.main.orders tenant_acme.orders tenant_nobody.main.orders tenant_nobody.orders
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/by_name?name={name}', headers := getvariable('globex'));
+----
+403	{"detail":"This request may not use another tenant's database"}
+
+endloop
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/by_name?name=tenant_globex.main.orders', headers := getvariable('globex'));
+----
+200	[{"n":2}]
+
+statement ok
+DROP ROUTE by_name;
+
 # An error handler works in the caller's database once the caller is known.
 statement ok
 CREATE ROUTE broken GET '/broken' REQUIRE staff AS SELECT error('no') AS x;

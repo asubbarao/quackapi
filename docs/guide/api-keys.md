@@ -135,3 +135,5 @@ Here `session` is how a person signs in, for example [with Google](auth.md#signi
 Keys live in memory, like routes. After [`FROM quackapi_save()`](after-a-restart.md) they are kept in the database file
 as hashes, with revoked ones, and so is their usage: a monthly quota does not start again with the server. Usage is
 written every few seconds and when the server stops, so a crash can lose the last few seconds of it.
+
+If a script creates your routes at every start, [restore only the keys](after-a-restart.md#when-your-api-is-in-a-script).

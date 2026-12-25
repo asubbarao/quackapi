@@ -33,7 +33,11 @@ TableFunction GetQuackapiPoliciesFunction();
 //! `tenant_database` is the caller's own database (QuackapiAuthResult::tenant_database), where unqualified names
 //! resolve; empty without tenants. A policy on one tenant's table holds for every tenant's table of that name.
 string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &handler_sql, bool authenticated,
-                                  bool &deny_unauthenticated, string &policy_error, const string &tenant_database);
+                                  bool &deny_unauthenticated, string &policy_error, const string &tenant_database,
+                                  bool log_refusal = true);
+
+//! What a client is told when a policy refused its request. The reason is only logged.
+string QuackapiPolicyDenied(bool authenticated);
 
 //! The policies on one table, as SQL over its columns. $claims_* stay parameters for the claims binder.
 struct QuackapiTablePolicy {

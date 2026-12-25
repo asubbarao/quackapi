@@ -131,6 +131,10 @@ ROLLBACK;
 statement ok
 CREATE TABLE shop.items(id INTEGER, owner VARCHAR);
 
+# The policy was rolled back with the table.
+statement ok
+ALTER TABLE shop.items ADD ROW ACCESS POLICY own ON (owner);
+
 statement error
 ALTER DATABASE shop SET ALIAS TO store;
 ----

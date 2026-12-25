@@ -135,6 +135,79 @@ SELECT count(*) FROM quackapi_jobs;
 statement ok
 RESET quackapi_max_queued_jobs;
 
+# A waiting job can be cancelled, once.
+query II
+SELECT status, decode(body)::JSON->>'$.error.detail' FROM quackapi_request('DELETE', getvariable('address'));
+----
+200	Job cancelled
+
+query II
+SELECT status, decode(body) FROM quackapi_request('DELETE', getvariable('address'));
+----
+409	{"detail":"The job has already ended"}
+
+query I
+SELECT quackapi_cancel_request(getvariable('address')[7:]);
+----
+false
+
+query IIIII
+SELECT route, status, attempts, error, finished_at IS NOT NULL FROM quackapi_async_jobs();
+----
+report	failed	0	Job cancelled	true
+
+statement ok
+DELETE FROM quackapi_jobs;
+
+statement ok
+CREATE ROUTE unhurried POST '/unhurried' ASYNC (priority = -5, keep = '1h') AS SELECT 1 AS n;
+
+statement ok
+FROM quackapi_request('POST', '/unhurried');
+
+query I
+SELECT priority FROM quackapi_jobs;
+----
+-5
+
+statement ok
+DELETE FROM quackapi_jobs;
+
+statement ok
+DROP ROUTE unhurried;
+
+statement error
+CREATE ROUTE bad GET '/bad' ASYNC (priority = high) AS SELECT 1;
+----
+priority must be a whole number
+
+statement error
+SELECT quackapi_job_progress('job_00000000000000000000000000000000', 101);
+----
+between 0 and 100
+
+query I
+SELECT quackapi_job_progress('job_00000000000000000000000000000000', 50, 'half');
+----
+false
+
+# Many jobs from SQL, for nobody.
+statement ok
+CREATE ROUTE work POST '/work/:id' REQUIRE keys ASYNC (priority = 5) AS SELECT $id AS id, $job_id AS job, $job_attempt AS attempt;
+
+query I
+SELECT count(DISTINCT quackapi_run_route('work', json_object('id', i))::JSON->>'job_id') FROM range(3) t(i);
+----
+3
+
+query III
+SELECT priority, status, count(*) FROM quackapi_jobs GROUP BY ALL;
+----
+5	pending	3
+
+statement ok
+DELETE FROM quackapi_jobs;
+
 # ---------------------------------------------------------------------------
 # IDEMPOTENT
 # ---------------------------------------------------------------------------
@@ -183,6 +256,12 @@ query II
 SELECT paths->'$."/orders".post'->'$.parameters[*].name', json_exists(paths->'$."/orders".post'->'responses', '$."409"') FROM api;
 ----
 ["Idempotency-Key"]	true
+
+# What the worker fills in is not the client's to send.
+query II
+SELECT json_keys(paths->'$."/jobs/{job_id}"'), paths::VARCHAR LIKE '%job_attempt%' FROM api;
+----
+[get, delete]	false
 
 query I
 SELECT list_filter(json_keys(paths), lambda p: p LIKE '/jobs%') FROM api;

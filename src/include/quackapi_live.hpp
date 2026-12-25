@@ -148,6 +148,8 @@ public:
 	static bool Cancelled();
 	//! The same, and until `deadline` ends a cancellation also interrupts the query of this stream that starts now.
 	static void Querying(const QuackapiQueryDeadline &deadline);
+	//! Names the request before its handling begins, for a query that runs while a WebSocket upgrade is decided.
+	static void Identify(const QuackapiActiveRequest &named);
 };
 
 //! Describes the request being handled to the live view, on every way out of the handler.

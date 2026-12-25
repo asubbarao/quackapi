@@ -27,6 +27,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Answers kept in memory until the data changes, `ETag` and 304 | [Cache](guide/cache.md) | `quackapi_response_cache.test`, `test/python/test_cache_files_pages.py` |
 | RFC 9457 problem details, when switched on | [Errors](guide/headers-cookies-redirects.md#errors-as-problemjson) | `quackapi_problem.test` |
 | Many rows in one request as Arrow, from pyarrow, pandas, Polars or JavaScript | [Request bodies](guide/request-bodies.md#arrow-many-rows-at-once) | `quackapi_arrow_body.test`, `test/python/test_arrow.py` |
+| Secrets from environment variables | [Auth](guide/auth.md#keep-the-secret-out-of-your-sql) | `quackapi_secret_env.test`, `test/python/test_saved_definitions.py` |
 | Password hashing | [Auth](guide/auth.md#passwords) | `quackapi_passwords.test` |
 | Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
 | Sign-in with a name and password, optional sign-in, API keys in the address or a cookie | [Auth](guide/auth.md#user-name-and-password-http-basic) | `quackapi_sign_in.test` |
@@ -35,7 +36,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Tokens from Auth0, Okta, Google, Cognito and similar (RS256, ES256), with issuer and audience checks | [Auth](guide/auth.md#tokens-from-an-identity-provider) | `test/python/test_identity_provider.py`, `quackapi_jwt_provider.test` |
 | Browser sign-in through those providers (OpenID Connect) | [Auth](guide/auth.md#signing-in-from-a-browser) | `test/python/test_browser_login.py`, `quackapi_login.test` |
 | Browser sessions in a cookie, with an `Origin` check on writes | [Auth](guide/auth.md#your-own-sessions) | `test/python/test_identity_provider.py` |
-| One database per tenant, chosen by a claim in the token | [Auth](guide/auth.md#one-database-per-tenant) | `test/python/test_tenants.py` |
+| One database per tenant, chosen by a claim in the token or the subject of an API key | [Auth](guide/auth.md#one-database-per-tenant) | `test/python/test_tenants.py` |
 | `REQUIRE`, groups and middleware on event streams and WebSockets | [Streams](guide/stream.md#who-may-open-a-stream) | `test/python/test_identity_provider.py` |
 | Row access and masking policies | [Policies](guide/policies.md) | `quackapi_policy.test` |
 | Route groups with a shared prefix and sign-in | [Groups](guide/groups.md) | `quackapi_group.test` |
@@ -89,7 +90,6 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Issuing OAuth tokens to AI assistants without an identity provider | Use a provider, or an API key |
 | Sign-in with SAML, or OAuth2 without OpenID Connect (GitHub) | Sign in at a proxy or another service that issues JWTs |
 | HTTPS | Put nginx, Caddy or similar in front |
-| Create, update and delete endpoints made from a table | Write the route yourself, as in the [orders example](../examples/orders/README.md) |
 | GraphQL subscriptions, Relay connections and stored queries | A [stream](guide/stream.md) for live data; `limit` and `after` for pages |
 | Sending a Parquet file piece by piece | Use JSON, CSV, NDJSON or Arrow [`WITH (stream := true)`](guide/response-formats.md) |
 

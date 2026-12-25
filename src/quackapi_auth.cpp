@@ -410,7 +410,7 @@ static QuackapiAuthResult VerifyAuthScheme(DatabaseInstance &db, const QuackapiA
 			ok.claims["scope"] = std::move(match.scopes);
 		}
 		ok.api_key = std::move(match.meter);
-		return ok;
+		return ChooseTenant(db, auth, std::move(ok));
 	}
 
 	if (auth.NeedsSecret()) {
@@ -656,7 +656,8 @@ void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader) {
 }
 
 string QuackapiParseOptions(string &rest, const string &noun, const vector<string> &quoted, const vector<string> &bare,
-                            unordered_map<string, string> &options) {
+                            unordered_map<string, string> &options,
+                            const unordered_map<string, QuackapiSecret *> &secrets) {
 	auto listed = [](const vector<string> &names, const string &name) {
 		return std::find(names.begin(), names.end(), name) != names.end();
 	};
@@ -672,9 +673,27 @@ string QuackapiParseOptions(string &rest, const string &noun, const vector<strin
 			pos++;
 		}
 		const auto name = StringUtil::Upper(rest.substr(name_start, pos - name_start));
+		const auto secret = secrets.find(name);
+		if (secret != secrets.end()) {
+			rest = QuackapiTrim(rest.substr(pos));
+			pos = 0;
+			auto error = QuackapiConsumeSecret(rest, name, *secret->second);
+			if (!error.empty()) {
+				return error;
+			}
+			if (!options.emplace(name, string()).second) {
+				return name + " specified more than once";
+			}
+			continue;
+		}
 		const bool is_quoted = listed(quoted, name);
 		if (!is_quoted && !listed(bare, name)) {
-			auto known = quoted;
+			vector<string> known;
+			for (auto &entry : secrets) {
+				known.push_back(entry.first);
+			}
+			std::sort(known.begin(), known.end());
+			known.insert(known.end(), quoted.begin(), quoted.end());
 			known.insert(known.end(), bare.begin(), bare.end());
 			return noun + " has no option " + rest.substr(name_start, QuackapiTokenLength(rest.substr(name_start))) +
 			       "; it has " + QuackapiJoinNames(known);
@@ -746,15 +765,20 @@ struct AuthStatement {
 	string Apply(ClientContext &context);
 };
 
-//! API_KEY [ ( HEADER '<name>' | QUERY '<name>' | COOKIE '<name>' [, ...] ) ]
+//! API_KEY [ ( HEADER '<name>' | QUERY '<name>' | COOKIE '<name>' | TENANT_CLAIM 'sub' [, ...] ) ]
 string ParseApiKey(string &rest, QuackapiAuth &auth) {
 	auth.kind = QuackapiAuthKind::API_KEY;
 	if (!rest.empty() && rest[0] == '(') {
 		unordered_map<string, string> options;
-		auto error = QuackapiParseOptions(rest, "API_KEY", {"HEADER", "QUERY", "COOKIE"}, {}, options);
+		auto error = QuackapiParseOptions(rest, "API_KEY", {"HEADER", "QUERY", "COOKIE", "TENANT_CLAIM"}, {}, options);
 		if (!error.empty()) {
 			return error;
 		}
+		auth.tenant_claim = options["TENANT_CLAIM"];
+		if (!auth.tenant_claim.empty() && auth.tenant_claim != "sub") {
+			return "TENANT_CLAIM of API_KEY must be 'sub': a key names its tenant by its subject";
+		}
+		options.erase("TENANT_CLAIM");
 		if (!options.empty()) {
 			// Only the places that are named.
 			auth.header = options["HEADER"];
@@ -787,9 +811,8 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 	}
 	unordered_map<string, string> options;
 	auto parse_error = QuackapiParseOptions(
-	    rest, "JWT",
-	    {"SECRET", "JWKS", "ISSUER", "AUDIENCE", "AUDIENCE_CLAIM", "COOKIE", "TENANT_CLAIM", "SCOPE", "TOKEN_URL"},
-	    {"ALGORITHM", "LEEWAY", "REFRESH"}, options);
+	    rest, "JWT", {"JWKS", "ISSUER", "AUDIENCE", "AUDIENCE_CLAIM", "COOKIE", "TENANT_CLAIM", "SCOPE", "TOKEN_URL"},
+	    {"ALGORITHM", "LEEWAY", "REFRESH"}, options, {{"SECRET", &auth.secret}});
 	if (!parse_error.empty()) {
 		return parse_error;
 	}
@@ -810,7 +833,6 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 			return "REFRESH applies to JWKS only";
 		}
 		auth.kind = QuackapiAuthKind::JWT_HS256;
-		auth.secret = options["SECRET"];
 	} else {
 		// One algorithm per scheme, chosen here and never by the token.
 		if (algorithm != "RS256" && algorithm != "ES256") {
@@ -860,17 +882,19 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 }
 
 //! Grammar:
-//!   CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER | QUERY | COOKIE '<name>' [, ...] ) ];
+//!   CREATE [OR REPLACE] AUTH <name> AS API_KEY [ ( HEADER | QUERY | COOKIE '<name>' | TENANT_CLAIM 'sub'
+//!                                                [, ...] ) ];
 //!   CREATE [OR REPLACE] AUTH <name> AS BASIC ( SELECT <hash> [, <claim> ...] FROM ... WHERE ... = $username );
-//!   CREATE [OR REPLACE] AUTH <name> AS JWT ( SECRET '<secret>' [, ALGORITHM HS256 ] [, <check> ...] );
+//!   CREATE [OR REPLACE] AUTH <name> AS JWT ( SECRET <secret> [, ALGORITHM HS256 ] [, <check> ...] );
 //!   CREATE [OR REPLACE] AUTH <name> AS JWT ( JWKS '<address>', ALGORITHM RS256 | ES256, ISSUER '<iss>',
 //!                                            AUDIENCE '<aud>' [, REFRESH <seconds> ] [, SCOPE '<scopes>' ] [, <check>
 //!                                            ...] );
 //!     <check>: ISSUER '<iss>' | AUDIENCE '<aud>' | AUDIENCE_CLAIM '<claim>' | COOKIE '<name>' | LEEWAY <seconds>
 //!              | TENANT_CLAIM '<claim>' | TOKEN_URL '<path>'
-//!   CREATE [OR REPLACE] AUTH <name> AS HMAC ( STYLE standard | stripe | github | slack, SECRET '<secret>'
-//!                                            [, PREVIOUS_SECRET '<secret>' ] [, HEADER '<hdr>' ]
+//!   CREATE [OR REPLACE] AUTH <name> AS HMAC ( STYLE standard | stripe | github | slack, SECRET <secret>
+//!                                            [, PREVIOUS_SECRET <secret> ] [, HEADER '<hdr>' ]
 //!                                            [, TOLERANCE '5m' ] );
+//!     <secret>: '<text>' | getenv('<NAME>')
 //!   DROP AUTH <name>;
 ParserExtensionParseResult AuthDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -938,6 +962,11 @@ string AuthStatement::Apply(ClientContext &context) {
 	}
 	if (auth.kind == QuackapiAuthKind::BASIC) {
 		CheckUsersQuery(*context.db, auth);
+	}
+	auth.ReadSecrets(*context.db);
+	auto error = QuackapiCheckHmacSecrets(auth);
+	if (!error.empty()) {
+		throw InvalidInputException(error);
 	}
 	state.AddAuth(auth, or_replace);
 	return StringUtil::Format("Auth %s: %s", auth.name, QuackapiAuthKindName(auth.kind));

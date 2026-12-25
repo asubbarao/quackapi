@@ -62,6 +62,8 @@ struct QuackapiAuthResult {
 	bool from_cookie = false;
 	//! The credential is a password that a browser remembers and also sends for other sites' pages.
 	bool from_password = false;
+	//! HMAC: a hash of what the signature covers. The same for every way to write the signature of one message.
+	string signed_hash;
 	//! Nobody signed in: `ok` because sign-in is optional or not asked for.
 	bool anonymous = false;
 	//! The caller's own database, for a scheme with TENANT_CLAIM. Everything the request runs must go through
@@ -128,9 +130,11 @@ TableFunction GetQuackapiAuthsFunction();
 void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader);
 
 //! Read `( NAME 'value', NAME value, ... )` at the start of `rest`, and leave `rest` after it. `quoted` options take
-//! a string, `bare` ones a word or number. Returns an error, or "".
+//! a string, `bare` ones a word or number, and `secrets` go where they point, with an empty text in `options`. Returns
+//! an error, or "".
 string QuackapiParseOptions(string &rest, const string &noun, const vector<string> &quoted, const vector<string> &bare,
-                            unordered_map<string, string> &options);
+                            unordered_map<string, string> &options,
+                            const unordered_map<string, QuackapiSecret *> &secrets = {});
 //! Read a number of seconds from the options into `out`, unchanged when absent. False when it is out of range.
 bool QuackapiReadSeconds(const unordered_map<string, string> &options, const string &name, int64_t min, int64_t max,
                          int64_t &out);

@@ -84,6 +84,27 @@ curl http://127.0.0.1:8000/results
 
 ---
 
+**`quackapi_ack` commits at once, on its own connection.** `/drain` above only reads, so that is fine. In a handler that
+also writes, the write can fail after the ack, and the job is `done` although its work was undone. Then claim the job in
+one request, and in the next one finish it with an `UPDATE` in the same `$$` handler as the writes:
+
+```sql
+CREATE ROUTE claim POST '/claim' AS
+SELECT id, delivery_generation, payload FROM quackapi_dequeue('default', 1);
+
+CREATE ROUTE finish POST '/finish' PARAM id BIGINT PARAM delivery_generation BIGINT AS $$
+  LET held AS UPDATE quackapi_jobs SET status = 'done', updated_at = make_timestamp(epoch_us(now()))
+    WHERE id = $id AND delivery_generation = $delivery_generation AND status = 'running' RETURNING id;
+  INSERT INTO sent SELECT id FROM held;
+  SELECT count(*) = 1 AS finished FROM held;
+$$;
+```
+
+Both happen or neither. When the lease has gone to another worker, `held` is empty and nothing is written. An
+[`ASYNC` route](background-jobs.md) does all of this for you, except that its writes can happen twice.
+
+---
+
 ## SQL API (no HTTP)
 
 ```sql
@@ -109,11 +130,16 @@ SELECT quackapi_renew('default', 1, 1);
 
 Payload is stored as **VARCHAR** (JSON text). You may also pass `JSON` when the json extension is loaded.
 
-Per-job max attempts override:
+Per-job max attempts override, and a priority:
 
 ```sql
 SELECT quackapi_enqueue('default', '{"z":1}', 1);
+SELECT quackapi_enqueue('default', '{"urgent":true}', NULL, 9);   -- NULL: as the queue says
 ```
+
+`quackapi_dequeue` hands out the job with the highest priority first, and among equals the oldest. The default is 0, and
+a priority can be negative. It never interrupts a job that is running, and jobs of low priority wait for as long as
+there are others. `UPDATE quackapi_jobs SET priority = …` changes it for a job that waits.
 
 ---
 

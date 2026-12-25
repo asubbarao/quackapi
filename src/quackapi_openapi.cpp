@@ -22,6 +22,7 @@
 
 #include "quackapi_api_keys.hpp"
 #include "quackapi_auth.hpp"
+#include "quackapi_jobs.hpp"
 #include "quackapi_handler_statuses.hpp"
 #include "quackapi_row_writer.hpp"
 #include "quackapi_script.hpp"
@@ -33,6 +34,7 @@
 #include "quackapi_yyjson.hpp"
 
 #include <algorithm>
+#include <set>
 
 namespace duckdb {
 
@@ -810,7 +812,8 @@ private:
 string JobPaths(OasDocument &document, const string &security, bool sign_in, vector<string> &operation_ids) {
 	static const char *const PARAMETER =
 	    R"("parameters":[{"name":"job_id","in":"path","required":true,"schema":{"type":"string"}}])";
-	const auto operation = [&](const string &name, const string &summary, OasResponses &responses) {
+	const auto operation = [&](const string &method, const string &name, const string &summary,
+	                           OasResponses &responses) {
 		if (sign_in) {
 			document.AddError(responses, "401", "Not signed in, or the credential is refused");
 			responses.AddHeader("401", "WWW-Authenticate", "string");
@@ -822,22 +825,26 @@ string JobPaths(OasDocument &document, const string &security, bool sign_in, vec
 			id = name + "_" + std::to_string(number);
 		}
 		operation_ids.push_back(id);
-		return "{\"get\":{\"operationId\":" + JsonString(id) + ",\"summary\":" + JsonString(summary) + "," + PARAMETER +
-		       ",\"responses\":" + responses.Json() + ",\"security\":" + security + "}}";
+		return "\"" + method + "\":{\"operationId\":" + JsonString(id) + ",\"summary\":" + JsonString(summary) + "," +
+		       PARAMETER + ",\"responses\":" + responses.Json() + ",\"security\":" + security + "}";
 	};
-	OasResponses status, result;
-	status.Add(
-	    "200", "The job", "application/json",
+	const string job =
 	    R"({"type":"object","properties":{"job_id":{"type":"string"},"route":{"type":"string"},)"
 	    R"("status":{"type":"string","enum":["queued","running","done","failed"]},"attempts":{"type":"integer"},)"
 	    R"("created_at":{"type":"string","format":"date-time"},"finished_at":{"type":["string","null"],"format":"date-time"},"status_url":{"type":"string"},)"
-	    R"("error":{"type":"string"},"response_status":{"type":"integer"},"result_url":{"type":"string"},)"
-	    R"("result":{}}})");
+	    R"("progress":{"type":"number"},"message":{"type":"string"},"error":{"type":"object"},"response_status":{"type":"integer"},"result_url":{"type":"string"},)"
+	    R"("result":{}}})";
+	OasResponses status, cancelled, result;
+	status.Add("200", "The job", "application/json", job);
+	cancelled.Add("200", "The job, which is now failed", "application/json", job);
+	document.AddError(cancelled, "409", "The job had ended");
 	result.Add("200", "The route's own answer, with its own status");
 	result.Add("202", "Not finished; try again after Retry-After seconds", "application/json", JOB_ACCEPTED_SCHEMA);
 	result.AddHeader("202", "Retry-After", "integer");
-	auto paths = "\"/jobs/{job_id}\":" + operation("job_status", "How a background job is doing", status);
-	return paths + ",\"/jobs/{job_id}/result\":" + operation("job_result", "The answer of a background job", result);
+	return "\"/jobs/{job_id}\":{" + operation("get", "job_status", "How a background job is doing", status) + "," +
+	       operation("delete", "cancel_job", "Cancels a background job that has not ended", cancelled) +
+	       "},\"/jobs/{job_id}/result\":{" + operation("get", "job_result", "The answer of a background job", result) +
+	       "}";
 }
 
 //! The columns of an answer, without the ones that shape it (status, headers, ...).
@@ -1051,12 +1058,13 @@ private:
 
 	//! Whether the handler gets this parameter from something other than what the client names.
 	bool IsInternal(const string &name) const {
-		if (IsClaimsParamName(name) || name == "request_id" || name == "trace_id" || name == "span_id" ||
-		    (!route.page_keys.empty() && QuackapiIsPageKeyParameter(name))) {
+		if (IsClaimsParamName(name) ||
+		    (!route.async_queue.empty() && !FindSpec(name) && QuackapiIsJobParameter(name)) || name == "request_id" ||
+		    name == "trace_id" || name == "span_id" || (!route.page_keys.empty() && QuackapiIsPageKeyParameter(name))) {
 			return true;
 		}
 		auto spec = FindSpec(name);
-		return spec && spec->hidden;
+		return spec ? spec->hidden : name == "query_string" && !ListContains(path_params, name);
 	}
 
 	//! Whether this is $body, the body as it was sent. PARAM body is a field of that name.
@@ -1643,9 +1651,28 @@ string QuackapiKeptDocuments::Get(DatabaseInstance &db, const string &key, const
 	return current.text;
 }
 
+//! What else the description depends on: the error handlers, and the schemes with a key that has a quota.
+static string OtherDefinitions(DatabaseInstance &db) {
+	auto &state = QuackapiState::Get(db);
+	string result;
+	for (auto &handler : state.SnapshotErrorHandlers()) {
+		result += " " + handler.name;
+	}
+	std::set<string> quotas;
+	for (auto &key : state.ApiKeys().Snapshot()) {
+		if (key.quota_period != QuackapiQuotaPeriod::NONE && key.revoked_at == 0) {
+			quotas.insert(JsonString(key.auth_name));
+		}
+	}
+	for (auto &scheme : quotas) {
+		result += scheme;
+	}
+	return result;
+}
+
 string QuackapiOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 	const auto key = "openapi" + JsonString(info.title) + JsonString(info.version) + JsonString(info.description) +
-	                 JsonString(info.openapi) + (info.problem_errors ? "problem" : "");
+	                 JsonString(info.openapi) + (info.problem_errors ? "problem" : "") + OtherDefinitions(db);
 	return QuackapiState::Get(db).Documents().Get(db, key, [&]() { return BuildOpenApiDocument(db, info); });
 }
 

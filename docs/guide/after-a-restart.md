@@ -22,7 +22,7 @@ FROM quackapi_serve(8000, restore := true);
 
 `restore := true` does nothing when the file has no saved definitions, so the same start command works the first time too.
 
-After a save or a restore, every `CREATE`, `CREATE OR REPLACE`, `DROP` and change to an API key also updates the file. You do not have to save again.
+After a save or a restore, every `CREATE`, `CREATE OR REPLACE`, `DROP` and change to an API key also updates the file. You do not have to save again. Between `BEGIN` and `COMMIT` the file waits for the `COMMIT`.
 
 ## The four functions
 
@@ -35,6 +35,25 @@ After a save or a restore, every `CREATE`, `CREATE OR REPLACE`, `DROP` and chang
 
 Restore first, then create. `quackapi_restore()` refuses to mix the saved definitions with ones that this session already made, and `quackapi_save()` refuses to overwrite saved definitions that you have not restored. `quackapi_save(replace := true)` overwrites them on purpose.
 
+## When your API is in a script
+
+Many projects keep their routes in a file such as `app.sql` that runs at every start, and only the API keys are made while the server runs. Restore just those keys. A route that you deleted from the script, or a key that you replaced in it, is then gone after a restart:
+
+```sql
+LOAD quackapi;
+FROM quackapi_restore(api_keys := ['customers']);   -- the keys of this scheme, with their usage
+
+CREATE OR REPLACE AUTH customers AS API_KEY;
+CREATE OR REPLACE AUTH ops AS API_KEY;
+FROM quackapi_add_api_key('ops', getenv('OPS_KEY'), 'ops');
+CREATE OR REPLACE ROUTE items GET '/items' REQUIRE customers AS SELECT * FROM items;
+
+FROM quackapi_save();
+FROM quackapi_serve(8000);
+```
+
+Give keys that the script adds a scheme of their own, like `ops` here, and leave it out of the list. The result then names it, and its old keys leave the file with the next change: keys of a restored scheme stay valid until you revoke them. A plain `quackapi_restore()` brings everything back that was ever saved and not dropped, also what the script no longer creates.
+
 ## Files from someone else
 
 Saved definitions are SQL that runs when a request arrives. That is why `LOAD quackapi` never restores them, and why `quackapi_serve(8000)` without `restore := true` serves only what this session created. It prints a line when the file has saved definitions that are not in use.
@@ -43,7 +62,15 @@ Before you restore a file that you did not make, read it with `FROM quackapi_sav
 
 ## Secrets
 
-**JWT secrets are not saved.** A database file gets copied and shared, and the secret would let anyone who has it sign in as any user. After a restore the scheme exists and refuses every token until you set the secret again:
+**Take secrets from the environment, and a restart needs no extra step:**
+
+```sql
+CREATE AUTH site AS JWT (SECRET getenv('JWT_SECRET'));
+```
+
+The file then holds the name `JWT_SECRET` and never the value. Each restore reads the variable again, for the secrets of [JWT schemes](auth.md#keep-the-secret-out-of-your-sql), [logins](auth.md#signing-in-from-a-browser) and [webhooks](webhooks.md). If it is not set by then, `quackapi_restore()` names it and everything that needs it is refused.
+
+**A secret written in the statement is not saved.** A database file gets copied and shared, and the secret would let anyone who has it sign in as any user. After a restore the scheme exists and refuses every request, a login refuses every sign-in, and a webhook's messages are not sent, until you set the secret again:
 
 ```sql
 LOAD quackapi;
@@ -56,9 +83,9 @@ FROM quackapi_serve(8000);
 `ISSUER` accepts tokens meant for others, and one that loses its `TENANT_CLAIM` no longer keeps tenants apart.
 `FROM quackapi_saved()` shows the options, also after a restore.
 
-The secrets of `HMAC` schemes and of [webhooks](webhooks.md) are left out too. Until you create them again, the scheme refuses every request and the webhook's messages are not sent.
+The headers that a [mount](from-fastapi.md) sends are secrets as well. A mount restored without them answers 503 until you create it again.
 
-If only people you trust can read the file, `FROM quackapi_save(include_secrets := true)` stores secrets in it as plain text, and a restart needs no extra step. The file remembers this choice. `FROM quackapi_save(include_secrets := false)` takes them out again, but change the secret too: a copy can remain in unused parts of the file.
+If only people you trust can read the file, `FROM quackapi_save(include_secrets := true)` stores those secrets in it as plain text, and a restart needs no extra step. The file remembers this choice. `FROM quackapi_save(include_secrets := false)` takes them out again, but change the secret too: a copy can remain in unused parts of the file.
 
 **API keys are saved as SHA-256 hashes**, with their settings and their [usage](api-keys.md#after-a-restart). A long random key cannot be found from its hash. A short or guessable one can, so use random keys.
 

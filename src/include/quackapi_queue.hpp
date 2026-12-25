@@ -43,6 +43,8 @@ struct QuackapiDelivery {
 	int64_t job_id = 0;
 	string payload;
 	int64_t generation = 0;
+	//! 1 for the first.
+	int32_t attempt = 0;
 	//! The job's own, which can differ from the queue's.
 	int32_t max_attempts = 0;
 	//! While this exists, the job is not taken for one whose worker is gone, whatever the clock says
@@ -57,9 +59,15 @@ using quackapi_delivery_step_t = std::function<void(Connection &con)>;
 string QuackapiJobsToClaim(DatabaseInstance &db);
 //! Creates the jobs table, and the queue with these options unless one of that name exists.
 void QuackapiEnsureQueue(DatabaseInstance &db, const QuackapiQueue &defaults);
+//! Adds the columns that a jobs table of an earlier version lacks, if there is one.
+void QuackapiUpgradeJobsTable(DatabaseInstance &db);
 //! Adds a job in the transaction of `con`. Returns its id.
-int64_t QuackapiInsertJob(Connection &con, const QuackapiQueue &queue, const string &payload);
-//! Claims the oldest job that is due and meets `condition`, SQL over the columns of quackapi_jobs.
+int64_t QuackapiInsertJob(Connection &con, const QuackapiQueue &queue, const string &payload, int32_t priority = 0);
+//! Makes a job dead that has not ended, whoever holds it, and runs `also` in the same transaction. False when it had
+//! ended.
+bool QuackapiCancelJob(DatabaseInstance &db, int64_t job_id, const string &error, const quackapi_delivery_step_t &also);
+//! Claims the job of the highest priority, and of those the oldest, that is due and meets `condition`, SQL over the
+//! columns of quackapi_jobs.
 bool QuackapiClaimJob(DatabaseInstance &db, const QuackapiQueue &queue, const string &condition,
                       QuackapiDelivery &delivery);
 //! Marks the job done. False when the delivery is void; `also` did not run then.

@@ -63,8 +63,12 @@ Each option needs the other. See [the admin page](../guide/admin-page.md).
 **Outbound HTTP client:** default `auto` INSTALL/LOADs community `curl_httpfs` and sets
 `httpfs_client_implementation='curl'` (connection pool, HTTP/2, async). If unavailable
 (Windows/WASM/offline), logs `quackapi.http_client=httplib reason=curl_httpfs_unavailable`
-and continues. Override with `http_client := 'httplib'` or `SET quackapi_http_client`.
+and continues. Override with `http_client := 'httplib'` or `SET quackapi_http_client`: quackapi then installs
+nothing and leaves the choice of client to DuckDB.
 Inbound server remains httplib. See [curl_httpfs.md](../curl_httpfs.md).
+
+**Start log:** one line with the address on stderr. `log_level := 'debug'` also lists every setting that the server
+applied and why, and `'warn'` prints nothing.
 
 **Access log:** a table destination is written asynchronously in batches of up to
 100 rows or one second. `quackapi_telemetry_flush` drains pending rows without
@@ -233,6 +237,9 @@ FROM quackapi_active_requests() WHERE age_ms > 1000 ORDER BY age_ms DESC;
 | **Kind** | Scalar function |
 | **Returns** | `BOOLEAN`: `true` if a request with this ID was running its query or streaming, `false` if not |
 
+With the ID of a [background job](../guide/background-jobs.md), `job_…`, it cancels that job, also while it waits. `false`
+means that the job has ended or never was.
+
 Interrupts the request's SQL. The client gets `503 {"detail":"Request cancelled"}`; a stream or WebSocket ends
 once the query it is running, if any, has finished. A request
 that sent its own `X-Request-ID` keeps it, so two requests can share an ID, and both are cancelled.
@@ -345,7 +352,7 @@ SELECT name, pattern, transport, interval_ms FROM quackapi_streams();
 
 | | |
 |--|--|
-| **Returns** | `name`, `path`, `target`, `require_auth`, `auth_optional`, `cors`, `require_scope` |
+| **Returns** | `name`, `path`, `target`, `require_auth`, `auth_optional`, `cors`, `require_scope`, `headers` (the names only), `forward_credential` |
 
 ---
 
@@ -415,6 +422,7 @@ Writes every definition to the database file. Later `CREATE`, `DROP` and changes
 | | |
 |--|--|
 | **Kind** | Table function |
+| **Args** | `api_keys VARCHAR[]` (default: everything is restored) restores only the API keys of these auth schemes, with the schemes and the usage. [When to use it](../guide/after-a-restart.md#when-your-api-is-in-a-script) |
 | **Returns** | `kind VARCHAR`, `name VARCHAR`, `problem VARCHAR` (NULL when nothing is wrong) |
 
 Registers all saved definitions, or none and an error. Must run before the session creates any of its own.
@@ -622,8 +630,8 @@ Scalar. A salted PBKDF2-SHA256 hash in Django's `pbkdf2_sha256` format, 600,000 
 
 ### `quackapi_verify_password(password, hash)`
 
-Scalar. `true` when the password made the hash. `NULL` when the hash is `NULL`, after as long as a wrong password takes.
-A malformed hash is an error.
+Scalar. `true` when the password made the hash, otherwise `false`, also when either is `NULL`. A `NULL` hash takes as long
+as a wrong password. Text that is not a hash, such as a password stored as it is, is an error.
 
 ---
 
@@ -644,18 +652,20 @@ INSERT INTO items SELECT * FROM quackapi_body();
 ### `quackapi_error(status, detail [, headers])`
 
 Scalar that never returns: it ends the request with this status (400 to 599) and `{"detail": detail}`. `headers` is a
-`MAP` or `STRUCT`. See [Errors from a handler](../guide/headers-cookies-redirects.md#errors-from-a-handler).
+`MAP` or `STRUCT`. See [Errors from a handler](../guide/headers-cookies-redirects.md#errors-from-a-handler), and
+[how to check something first](../guide/headers-cookies-redirects.md#check-something-first): DuckDB can skip a check
+that is joined to the data.
 
 ---
 
 ## Queue
 
-### `quackapi_enqueue(queue, payload [, max_attempts])`
+### `quackapi_enqueue(queue, payload [, max_attempts [, priority]])`
 
 | | |
 |--|--|
 | **Kind** | Scalar |
-| **Args** | `queue VARCHAR`, `payload VARCHAR` or `JSON`, optional `max_attempts INTEGER` |
+| **Args** | `queue VARCHAR`, `payload VARCHAR` or `JSON`, optional `max_attempts INTEGER` (`NULL`: the queue's), optional `priority INTEGER` (default 0; higher runs first) |
 | **Returns** | `job_id BIGINT` |
 
 ```sql
@@ -722,19 +732,41 @@ SELECT quackapi_renew('default', 1, 1);
 
 ---
 
+### `quackapi_async_jobs()`
+
+The [background jobs](../guide/background-jobs.md) of `ASYNC` routes → `job_id, route, subject, status, attempts,
+max_attempts, error, progress, message, created_at, finished_at, queue, queue_job_id`. `status` is `queued`, `running`,
+`done` or `failed`, as at `/jobs/<id>`. `queue_job_id` is the row's `id` in `quackapi_jobs`. Times are UTC.
+
+### `quackapi_job_progress(job_id, percent [, message])`
+
+Scalar for an `ASYNC` handler: stores how far `$job_id` is, from 0 to 100, for `GET /jobs/<id>`. Seen at once, before the
+handler ends. `false` when the job has ended.
+
+### `quackapi_run_route(name [, params [, claims]])`
+
+Scalar: runs a route by its name without a sign-in, scope or rate limit, and returns the body of its answer as
+`VARCHAR`. A 4xx or 5xx is an error. `params` and `claims` are JSON objects. Without `claims`, nobody is signed in. For
+an `ASYNC` route it starts the job. It runs on its own connection and commits by itself. See
+[scheduled routes](../guide/scheduled-routes.md).
+
+---
+
 ## Webhooks
 
 See [webhooks](../guide/webhooks.md).
 
-### `quackapi_send_webhook(webhook, payload [, url])`
+### `quackapi_send_webhook(webhook, payload [, url [, endpoint]])`
 
-Stores a message for a running server to sign and send. `payload` is JSON. `url` is for a webhook created without one.
+Stores a message for a running server to sign and send. `payload` is JSON. `url` is for a webhook created without one,
+and `endpoint` is your own ID of the receiver there.
 Returns the job's id in `quackapi_jobs`. Delivered at least once. The message is stored even if the calling
 transaction rolls back.
 
-### `quackapi_webhook_secret(webhook, url)`
+### `quackapi_webhook_secret(webhook, url [, endpoint])`
 
-The secret for one address of a webhook created without `URL`. Show it to the owner of that address.
+The secret for one address of a webhook created without `URL`. Pass an `endpoint` ID when customers enter addresses
+themselves: without it, all who enter the same address get [the same secret](../guide/webhooks.md#addresses-that-your-customers-choose).
 
 ### `quackapi_webhooks()`
 
@@ -757,6 +789,7 @@ Created on first `CREATE QUEUE`. Ordinary catalog table:
 | `attempts`, `max_attempts` | Retry bookkeeping |
 | `visible_at` | Lease / backoff timestamp |
 | `last_error` | Last nack message |
+| `priority` | Higher runs first; default 0 |
 
 ```sql
 SELECT id, payload, status FROM quackapi_jobs WHERE status = 'done';
@@ -764,7 +797,18 @@ SELECT id, payload, status FROM quackapi_jobs WHERE status = 'done';
 
 ---
 
+### `quackapi_webhook_attempts`
+
+Created on first `CREATE WEBHOOK`. One row for each attempt to send a message: `job_id, attempt, webhook, url, sent_at,
+status, duration_ms, error, answer`. Rows go when their message does.
+
+---
+
 ## Outbound POST and local execution
+
+The scalar forms of these functions return a struct. Do not write `unnest(quackapi_post(…))`: DuckDB copies the call for
+every field, so **it runs once per field**. Use the table form, `FROM quackapi_post(…)`, or keep the struct first:
+`WITH r AS MATERIALIZED (SELECT quackapi_post(…) AS r) SELECT unnest(r) FROM r`.
 
 ### `quackapi_post(url, body[, content_type[, headers]], response_format := 'raw', timeout_ms := …)`
 

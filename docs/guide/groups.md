@@ -55,6 +55,8 @@ CREATE ROUTE items_alt GET 'alt' GROUP v1 AS SELECT 1 AS n;
 -- served as GET /api/v1/alt
 ```
 
+An empty path is the prefix itself: `GET '' GROUP v1` answers `/api/v1`.
+
 Ungrouped routes still require an absolute path starting with `/`.
 
 ---
@@ -136,6 +138,8 @@ CREATE GROUP v2 WITH (prefix='/api/v2', auth=api, tags='v2');
 CREATE ROUTE items_v1 GET '/items' GROUP v1 AS SELECT …;
 CREATE ROUTE items_v2 GET '/items' GROUP v2 AS SELECT …;  -- new shape
 ```
+
+A table has one [generated API](table-api.md). Give the second version a view of its own, or routes written by hand.
 
 Clients pin a version by path. Tags flow into OpenAPI.
 

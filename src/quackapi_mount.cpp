@@ -1,11 +1,14 @@
 #include "quackapi_mount.hpp"
 
 #include <chrono>
+#include <functional>
+#include <iterator>
 
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include "httplib.hpp"
+#include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_edge.hpp"
 #include "quackapi_listing.hpp"
@@ -30,6 +33,11 @@ bool IsOwnHeader(const string &name) {
 	const auto lower = StringUtil::Replace(StringUtil::Lower(name), "_", "-");
 	return lower == "host" || StringUtil::StartsWith(lower, "x-forwarded-") || lower == "forwarded" ||
 	       lower == "x-auth-subject" || lower == "x-request-id";
+}
+
+//! Whether the other server may take both names for one.
+bool SameHeader(const string &left, const string &right) {
+	return StringUtil::CIEquals(StringUtil::Replace(left, "_", "-"), StringUtil::Replace(right, "_", "-"));
 }
 
 //! 'http://host:port/path' as "http://host:port" and "/path" without a slash at the end.
@@ -71,21 +79,96 @@ string MultipartBody(const quackapi_httplib::Request &req, string &content_type)
 	return body + "--" + boundary + "--\r\n";
 }
 
+//! Whether a segment of `location` ends at `position`.
+bool EndsPath(const string &location, idx_t position) {
+	return position == location.size() || string("/?#").find(location[position]) != string::npos;
+}
+
+//! `text` split at `separator`, without the parts that `drop` names.
+string WithoutParts(const string &text, char separator, const std::function<bool(const string &part)> &drop) {
+	string result;
+	for (auto &part : StringUtil::Split(text, separator)) {
+		if (!drop(part)) {
+			result += (result.empty() ? "" : string(1, separator)) + part;
+		}
+	}
+	return result;
+}
+
+//! Whether `part` is a value of `name`: "name=value".
+bool IsValueOf(const string &part, const string &name) {
+	return !name.empty() && StringUtil::CIEquals(QuackapiTrim(part.substr(0, part.find('='))), name);
+}
+
+//! Takes out what `auth` was given to check, so that the other server cannot use it here. An Authorization header that
+//! `auth` did not read is the other server's own.
+void DropCredential(const QuackapiAuth &auth, const quackapi_httplib::Request &req, quackapi_httplib::Headers &headers,
+                    string &query) {
+	if (auth.kind == QuackapiAuthKind::HMAC) {
+		return; // a signature of this one request, not a secret
+	}
+	case_insensitive_map_t<string> sent;
+	for (auto &header : req.headers) {
+		sent.emplace(header.first, header.second);
+	}
+	const auto credential =
+	    ExtractAuthString(auth, sent, [&](const string &name) { return string(req.get_param_value(name)); });
+	const auto authorization = QuackapiTrim(req.get_header_value("Authorization"));
+	if (!credential.empty() &&
+	    (auth.kind == QuackapiAuthKind::BASIC || authorization.substr(authorization.rfind(' ') + 1) == credential)) {
+		headers.erase("Authorization");
+	}
+	if (auth.kind == QuackapiAuthKind::API_KEY) {
+		headers.erase(auth.header);
+	}
+	if (!auth.query_param.empty()) {
+		query = WithoutParts(query, '&', [&](const string &part) {
+			return IsValueOf(quackapi_httplib::decode_query_component(part, true), auth.query_param);
+		});
+	}
+	if (!auth.cookie.empty() && headers.count("Cookie")) {
+		const auto cookies = WithoutParts(req.get_header_value("Cookie"), ';',
+		                                  [&](const string &part) { return IsValueOf(part, auth.cookie); });
+		headers.erase("Cookie");
+		if (!cookies.empty()) {
+			headers.emplace("Cookie", QuackapiTrim(cookies));
+		}
+	}
+}
+
+//! Adds "<name>: <value>" to the headers for the other server. Returns an error message, or an empty string.
+string AddHeader(const string &line, string &headers) {
+	const auto colon = line.find(':');
+	const auto name = line.substr(0, colon);
+	const auto value = colon == string::npos ? string() : QuackapiTrim(line.substr(colon + 1));
+	if (value.empty() || !quackapi_httplib::detail::fields::is_field_name(name) ||
+	    !quackapi_httplib::detail::fields::is_field_value(value)) {
+		return "header expects '<name>: <value>'";
+	}
+	if (IsConnectionHeader(name) || IsOwnHeader(name)) {
+		return "The server sets the header " + name + " itself";
+	}
+	headers += (headers.empty() ? "" : "\n") + name + ": " + value;
+	return string();
+}
+
 //! A redirect that names the other server, said in this server's paths.
 string MapLocation(const QuackapiMount &mount, const string &origin, const string &path, const string &location) {
 	auto rest = location;
-	if (StringUtil::StartsWith(rest, origin) && (rest.size() == origin.size() || rest[origin.size()] == '/')) {
+	if (StringUtil::StartsWith(rest, origin) && EndsPath(rest, origin.size())) {
 		rest = rest.substr(origin.size());
+		rest = rest.empty() || rest[0] == '/' ? rest : "/" + rest;
 	} else if (rest.empty() || rest[0] != '/' || StringUtil::StartsWith(rest, "//")) {
 		return location;
 	}
 	if (!path.empty()) {
-		if (!StringUtil::StartsWith(rest, path + "/") && rest != path) {
+		if (!StringUtil::StartsWith(rest, path) || !EndsPath(rest, path.size())) {
 			return location;
 		}
 		rest = rest.substr(path.size());
 	}
-	return WithoutSlash(mount.path) + (rest.empty() ? "/" : rest);
+	auto mapped = WithoutSlash(mount.path) + rest;
+	return mapped.empty() || mapped[0] != '/' ? "/" + mapped : mapped;
 }
 
 class HttpAnswer : public QuackapiForwardedAnswer {
@@ -173,9 +256,25 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 			if (!error.empty()) {
 				return error;
 			}
+		} else if (QuackapiConsumeKeyword(rest, "WITH")) {
+			auto error = QuackapiConsumeOptions(
+			    rest,
+			    [&](const string &key, const string &value) -> string {
+				    if (key == "header") {
+					    return AddHeader(value, mount.headers);
+				    }
+				    if (key == "forward_credential") {
+					    return QuackapiParseFlag(key, value, mount.forward_credential);
+				    }
+				    return "Unknown MOUNT option \"" + key + "\", expected header or forward_credential";
+			    },
+			    "header");
+			if (!error.empty()) {
+				return error;
+			}
 		} else {
-			return "Unexpected token in CREATE MOUNT, expected REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>' or "
-			       "CORS '<origins>'";
+			return "Unexpected token in CREATE MOUNT, expected REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>', "
+			       "CORS '<origins>' or WITH (header = '<name>: <value>', forward_credential = true)";
 		}
 	}
 	return "";
@@ -183,7 +282,8 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 
 //! Grammar:
 //!   CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
-//!     [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scopes>'] [CORS '<origins>'|'none'];
+//!     [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scopes>'] [CORS '<origins>'|'none']
+//!     [WITH (header = '<name>: <value>' [, ...], forward_credential = true)];
 //!   DROP MOUNT <name>;
 ParserExtensionParseResult MountParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -230,7 +330,8 @@ bool QuackapiMountCovers(const QuackapiMount &mount, const string &path) {
 }
 
 unique_ptr<QuackapiForwardedAnswer> QuackapiForward(const QuackapiMount &mount, const quackapi_httplib::Request &req,
-                                                    const QuackapiAuthResult &auth, const string &request_id,
+                                                    const QuackapiAuthResult &auth,
+                                                    optional_ptr<const QuackapiAuth> checked, const string &request_id,
                                                     int64_t timeout_ms, bool &timed_out) {
 	string origin, path;
 	SplitTarget(mount.target, origin, path);
@@ -255,9 +356,24 @@ unique_ptr<QuackapiForwardedAnswer> QuackapiForward(const QuackapiMount &mount, 
 		headers.emplace("X-Auth-Subject", subject->second);
 	}
 
+	const auto question = req.target.find('?');
+	auto query = question == string::npos ? string() : req.target.substr(question + 1);
+	if (checked) {
+		DropCredential(*checked, req, headers, query);
+	}
+	for (auto &line : StringUtil::Split(mount.headers, '\n')) {
+		const auto name = line.substr(0, line.find(':'));
+		for (auto header = headers.begin(); header != headers.end();) {
+			header = SameHeader(header->first, name) ? headers.erase(header) : std::next(header);
+		}
+	}
+	for (auto &line : StringUtil::Split(mount.headers, '\n')) {
+		const auto colon = line.find(':');
+		headers.emplace(line.substr(0, colon), line.substr(colon + 2));
+	}
+
 	// The undecoded path, so that %2F stays one. The prefix itself needs no encoding, or AT could not hold it.
-	const auto query = req.target.find('?');
-	auto below = req.target.substr(0, query);
+	auto below = req.target.substr(0, question);
 	const auto prefix = WithoutSlash(mount.path);
 	if (StringUtil::StartsWith(below, prefix)) {
 		below = below.substr(prefix.size());
@@ -265,7 +381,9 @@ unique_ptr<QuackapiForwardedAnswer> QuackapiForward(const QuackapiMount &mount, 
 		// The client encoded a letter of the prefix.
 		below = quackapi_httplib::detail::encode_path(req.path.substr(prefix.size()));
 	}
-	auto target = path + (below.empty() ? "/" : below) + (query == string::npos ? "" : req.target.substr(query));
+	auto target = path + below;
+	target = target.empty() ? "/" : target;
+	target += query.empty() ? "" : "?" + query;
 
 	string rebuilt;
 	auto body = &req.body;
@@ -326,18 +444,27 @@ void RegisterQuackapiMountFunctions(ExtensionLoader &loader) {
 	                              {"require_auth", LogicalType::VARCHAR},
 	                              {"auth_optional", LogicalType::BOOLEAN},
 	                              {"cors", LogicalType::VARCHAR},
-	                              {"require_scope", LogicalType::VARCHAR}},
+	                              {"require_scope", LogicalType::VARCHAR},
+	                              {"headers", LogicalType::LIST(LogicalType::VARCHAR)},
+	                              {"forward_credential", LogicalType::BOOLEAN}},
 	                             [](ClientContext &context, const vector<Value> &) {
 		                             return QuackapiState::Get(*context.db).SnapshotMounts();
 	                             },
 	                             [](const QuackapiMount &mount) -> vector<Value> {
+		                             // Their values may be secrets.
+		                             vector<Value> headers;
+		                             for (auto &line : StringUtil::Split(mount.headers, '\n')) {
+			                             headers.emplace_back(line.substr(0, line.find(':')));
+		                             }
 		                             return {Value(mount.name),
 		                                     Value(mount.path),
 		                                     Value(mount.target),
 		                                     Value(mount.require_auth),
 		                                     Value::BOOLEAN(mount.auth_optional),
 		                                     Value(mount.cors),
-		                                     Value(mount.require_scope)};
+		                                     Value(mount.require_scope),
+		                                     Value::LIST(LogicalType::VARCHAR, std::move(headers)),
+		                                     Value::BOOLEAN(mount.forward_credential)};
 	                             }));
 }
 

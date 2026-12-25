@@ -26,9 +26,13 @@ struct QuackapiErrorAnswer {
 	vector<std::pair<string, string>> headers;
 };
 
+//! Throws what quackapi_error(status, detail) throws.
+[[noreturn]] void QuackapiThrowAnswer(int status, const string &detail);
+
 //! True when the error came from quackapi_error(), or from a constraint the request's data broke:
-//! 409 for a duplicate or a missing/referenced row, 422 for NOT NULL and CHECK.
-bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer);
+//! 409 for a duplicate or a missing/referenced row, 422 for NOT NULL and CHECK. `hide_message` keeps the database's
+//! words about a constraint out of the answer; what quackapi_error() says is always meant for the client.
+bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer, bool hide_message = false);
 
 //! The result columns that shape the answer instead of appearing in it:
 //! location, set_cookie, response_status and response_headers.
@@ -54,7 +58,7 @@ public:
 
 private:
 	idx_t location_col;
-	//! One cookie per column and row
+	//! A cookie, or a list of them, per column and row
 	vector<idx_t> set_cookie_cols;
 	idx_t status_col;
 	idx_t headers_col;

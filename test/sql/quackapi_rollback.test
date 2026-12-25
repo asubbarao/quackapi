@@ -1,0 +1,348 @@
+# name: test/sql/quackapi_rollback.test
+# description: ROLLBACK takes back what CREATE, ALTER and DROP changed in the registries, and COMMIT keeps it
+# group: [sql]
+
+require quackapi
+
+require json
+
+load {TEST_DIR}/quackapi_rollback.db
+
+statement ok
+CREATE TABLE t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, 'ann'), (2, 'bob');
+
+statement ok
+CREATE AUTH k AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('k', 'secret-1', 'ann', quota := 5, quota_per := 'day');
+
+statement ok
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+
+statement ok
+ALTER TABLE t ADD ROW ACCESS POLICY own ON (owner);
+
+statement ok
+CREATE ROUTE t GET '/t' REQUIRE k AS SELECT * FROM t;
+
+statement ok
+SET VARIABLE key = MAP {'X-API-Key': 'secret-1'};
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
+----
+[{"id":1,"owner":"ann"}]
+
+statement ok
+FROM quackapi_save();
+
+statement ok
+CREATE TEMP TABLE before AS FROM quackapi_saved();
+
+# Every way to make the table more open, rolled back. The answer, the listings and the saved copy are as before.
+statement ok
+BEGIN;
+
+statement ok
+ALTER TABLE t DROP ROW ACCESS POLICY own;
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
+----
+200	[{"id":1,"owner":"ann"}]
+
+query I
+SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
+----
+0
+
+statement ok
+BEGIN;
+
+statement ok
+DROP ROW ACCESS POLICY own;
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
+----
+200	[{"id":1,"owner":"ann"}]
+
+query I
+SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
+----
+0
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (true);
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
+----
+200	[{"id":1,"owner":"ann"}]
+
+query I
+SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
+----
+0
+
+statement ok
+BEGIN;
+
+statement ok
+DROP AUTH k;
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
+----
+200	[{"id":1,"owner":"ann"}]
+
+query I
+SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
+----
+0
+
+# The quota goes on where it was, also for a key that was gone for a moment.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
+----
+429	{"detail":"API key quota exceeded"}
+
+statement ok
+CREATE OR REPLACE AUTH k AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('k', 'secret-1', 'ann');
+
+statement ok
+CREATE OR REPLACE TEMP TABLE before AS FROM quackapi_saved();
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE AUTH k AS JWT (SECRET 'x');
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
+----
+200	[{"id":1,"owner":"ann"}]
+
+query I
+SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
+----
+0
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE ROUTE t GET '/t' AS SELECT 7 AS id;
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
+----
+200	[{"id":1,"owner":"ann"}]
+
+query I
+SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
+----
+0
+
+statement ok
+BEGIN;
+
+statement ok
+DROP ROUTE t;
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
+----
+200	[{"id":1,"owner":"ann"}]
+
+query I
+SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
+----
+0
+
+# Several statements at once, with the order of what stays. Requests see them before the end of the transaction.
+statement ok
+CREATE MIDDLEWARE m1 BEFORE AS SELECT true AS allow;
+
+statement ok
+CREATE MIDDLEWARE m2 BEFORE AS SELECT true AS allow;
+
+statement ok
+BEGIN;
+
+statement ok
+DROP MIDDLEWARE m1;
+
+statement ok
+CREATE GROUP g WITH (prefix='/g');
+
+statement ok
+CREATE ROUTE ghost GET '/ghost' GROUP g AS SELECT 1 AS n;
+
+statement ok
+CREATE OR REPLACE ROUTE ghost GET '/ghost' GROUP g AS SELECT 2 AS n;
+
+statement ok
+CREATE API FOR TABLE t AT '/rows';
+
+statement ok
+CREATE STREAM s GET '/s' AS SELECT 1 AS n;
+
+statement ok
+CREATE QUEUE q;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/g/ghost');
+----
+[{"n":2}]
+
+# The file only changes when the transaction ends.
+query I
+SELECT count(*) FROM quackapi_saved() WHERE name = 'ghost';
+----
+0
+
+# An error ends the transaction as well.
+statement error
+SELECT error('no');
+----
+no
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT status FROM quackapi_request('GET', '/g/ghost');
+----
+404
+
+query I
+SELECT string_agg(name, ' ') FROM quackapi_middlewares();
+----
+m1 m2
+
+query III
+SELECT (SELECT count(*) FROM quackapi_routes() WHERE NOT starts_with(name, '__')), (SELECT count(*) FROM quackapi_groups()), (SELECT count(*) FROM quackapi_streams()) + (SELECT count(*) FROM quackapi_queues());
+----
+1	0	0
+
+# COMMIT keeps the change, here and in the file.
+statement ok
+BEGIN;
+
+statement ok
+CREATE ROUTE kept GET '/kept' AS SELECT 1 AS n;
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT status FROM quackapi_request('GET', '/kept')), count(*) FROM quackapi_saved() WHERE name = 'kept';
+----
+200	1
+
+# While a transaction that changed definitions is open, nobody else changes any: the end of either one could otherwise
+# put back what the other had not committed.
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE OR REPLACE ROUTE kept GET '/kept' AS SELECT 2 AS n;
+
+statement error con2
+DROP ROUTE kept;
+----
+Another connection has changed routes, policies or other definitions in a transaction that is still open
+
+statement ok con2
+BEGIN;
+
+statement error con2
+CREATE ROUTE other GET '/other' AS SELECT 4 AS n;
+----
+Try again after its COMMIT or ROLLBACK
+
+statement ok con2
+ROLLBACK;
+
+statement error con2
+FROM quackapi_save();
+----
+Save after its COMMIT or ROLLBACK
+
+statement ok con1
+ROLLBACK;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/kept');
+----
+[{"n":1}]
+
+statement ok con2
+CREATE ROUTE other GET '/other' AS SELECT 4 AS n;
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/other');
+----
+[{"n":4}]
+
+# A statement that fails does not keep the others out.
+statement ok con1
+BEGIN;
+
+statement error con1
+DROP ROUTE no_such_route;
+----
+no_such_route
+
+statement ok con2
+CREATE OR REPLACE ROUTE other GET '/other' AS SELECT 5 AS n;
+
+statement ok con1
+ROLLBACK;
+
+# A connection that closes with an open transaction rolls it back.
+statement ok
+DROP ROW ACCESS POLICY own;
+
+query I
+SELECT (quackapi_selfdispatch('BEGIN; DROP ROUTE other')).status;
+----
+200
+
+query I
+SELECT status FROM quackapi_request('GET', '/other');
+----
+200

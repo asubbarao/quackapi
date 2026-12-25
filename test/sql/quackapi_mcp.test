@@ -534,6 +534,34 @@ CREATE ROUTE all_rows GET '/all' FORMAT csv MCP TOOL 'Everything' WITH (stream :
 ----
 a tool result comes all at once
 
+# What a parameter means is part of the tool: the model has nothing else to go by.
+statement ok
+CREATE ROUTE described GET '/described/:id' MCP TOOL 'Find'
+  PARAM id INTEGER DESCRIPTION 'The number on the box'
+  PARAM meta VARCHAR DESCRIPTION 'A "key:value" filter' EXAMPLE 'team:core'
+  PARAM least INTEGER DEFAULT 1 EXAMPLE '5'
+  AS SELECT $id AS id, $meta AS meta, $least AS least;
+
+query III
+SELECT p -> 'id' ->> 'description', p -> 'meta', p -> 'least' -> 'examples'
+FROM (SELECT unnest((decode(body)::JSON -> '$.result.tools')::JSON[]) -> '$.inputSchema.properties' AS p
+      FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'))) WHERE (p -> 'meta') IS NOT NULL;
+----
+The number on the box	{"type":"string","description":"A \"key:value\" filter","examples":["team:core"]}	[5]
+
+# So it is for the fields of a body.
+statement ok
+CREATE ROUTE described_body POST '/described' MCP TOOL 'Add'
+  PARAM label VARCHAR DESCRIPTION 'What to write on it'
+  AS SELECT $label AS label;
+
+query I
+SELECT p -> 'label' ->> 'description'
+FROM (SELECT unnest((decode(body)::JSON -> '$.result.tools')::JSON[]) -> '$.inputSchema.properties' AS p
+      FROM quackapi_request('POST', '/mcp', rpc('tools/list', '{}'))) WHERE (p -> 'label') IS NOT NULL;
+----
+What to write on it
+
 # Revision 2025-03-26 has batches, and no header yet that names it.
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/mcp',

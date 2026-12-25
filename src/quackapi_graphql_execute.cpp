@@ -1049,12 +1049,15 @@ private:
 			if (StringUtil::StartsWith(message, prefix)) {
 				message = message.substr(prefix.size());
 			}
+			if (execution.hide_errors) {
+				message = status == 409 ? "This conflicts with data that is already there" : "A value is not allowed";
+			}
 			throw GraphqlException(
 			    {{message, GraphqlLocation(), path, status == 409 ? GRAPHQL_CONFLICT : GRAPHQL_BAD_USER_INPUT}});
 		}
 		if (QuackapiIsWriteConflict(result.GetErrorObject())) {
 			throw GraphqlException(
-			    {{QuackapiWithoutSql(result.GetError()), GraphqlLocation(), path, GRAPHQL_CONFLICT}});
+			    {{string(QUACKAPI_WRITE_CONFLICT_DETAIL) + ".", GraphqlLocation(), path, GRAPHQL_CONFLICT}});
 		}
 		fprintf(stderr, "quackapi: internal error: %s\n", result.GetError().c_str());
 		throw GraphqlException(

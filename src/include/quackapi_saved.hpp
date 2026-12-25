@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <thread>
 
@@ -34,7 +35,11 @@ struct QuackapiRestoredDefinition {
 //! database is read-only. Returns no rows when nothing was saved.
 vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db);
 
-//! Called after a statement changed a registry: updates the copy if this session saved or restored it.
+//! Runs one statement that changes definitions and returns its message. The change holds for every connection at once.
+//! After BEGIN, ROLLBACK takes it back, and the copy in the file is only updated when the transaction ends.
+string QuackapiApplyStatement(ClientContext &context, const std::function<string()> &apply);
+
+//! Called after a registry changed: updates the copy if this session saved or restored it.
 void QuackapiKeepSaved(ClientContext &context);
 
 //! True when the database file has definitions that this session has not restored.

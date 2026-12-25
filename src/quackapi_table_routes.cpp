@@ -486,7 +486,8 @@ string WriteSql(ClientContext &context, const QuackapiTableApi &api, const Quack
 }
 
 //! What quackapi_routes() shows for a write, and what CREATE prepares to prove that the table takes such a write.
-string ExampleWriteSql(ClientContext &context, const QuackapiTableApi &api, const QuackapiTableShape &shape) {
+string ExampleWriteSql(ClientContext &context, const QuackapiTableApi &api, const QuackapiTableShape &shape,
+                       unordered_map<string, string> &parameter_columns) {
 	QuackapiTableParameters parameters(api.key);
 	Assignments assignments;
 	auto key = shape.FindKey(api.key);
@@ -494,6 +495,7 @@ string ExampleWriteSql(ClientContext &context, const QuackapiTableApi &api, cons
 		if (!column.generated && (&column != key || api.operation == QuackapiTableOperation::CREATE)) {
 			assignments.emplace_back(&column,
 			                         parameters.AddStored(column.type, string(), QuackapiIsJsonShaped(column.type)));
+			parameter_columns[parameters.Values().back().first] = column.name;
 		}
 	}
 	if (assignments.empty() && api.operation != QuackapiTableOperation::REMOVE) {
@@ -529,10 +531,10 @@ TriggerEventType WriteEvent(QuackapiTableOperation operation) {
 	}
 }
 
-QuackapiTablePlan PolicyDenied() {
+QuackapiTablePlan PolicyDenied(bool authenticated) {
 	QuackapiTablePlan plan;
 	plan.status = 403;
-	plan.error_body = Detail("Policy denies unauthenticated access");
+	plan.error_body = Detail(QuackapiPolicyDenied(authenticated));
 	return plan;
 }
 
@@ -542,8 +544,9 @@ bool QuackapiTableRouteWrites(const QuackapiTableApi &api) {
 	return api.operation != QuackapiTableOperation::LIST && api.operation != QuackapiTableOperation::GET;
 }
 
-string QuackapiTableWriteSql(ClientContext &context, const QuackapiTableApi &api) {
-	return ExampleWriteSql(context, api, QuackapiReadTable(context, api.table, api.key));
+string QuackapiTableWriteSql(ClientContext &context, const QuackapiTableApi &api,
+                             unordered_map<string, string> &parameter_columns) {
+	return ExampleWriteSql(context, api, QuackapiReadTable(context, api.table, api.key), parameter_columns);
 }
 
 bool QuackapiTableWriteAllowed(DatabaseInstance &db, const QuackapiTableApi &api, bool authenticated,
@@ -559,7 +562,13 @@ vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &tab
 	try {
 		con.context->RunFunctionInTransaction([&]() { shape = QuackapiReadTable(*con.context, table, key); });
 	} catch (std::exception &ex) {
-		throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", table, ErrorData(ex).Message());
+		ErrorData error(ex);
+		if (error.Type() == ExceptionType::CATALOG) {
+			throw InvalidInputException("CREATE API FOR TABLE: there is no table \"%s\" in the schema main of the "
+			                            "database in use",
+			                            table);
+		}
+		throw InvalidInputException("Invalid handler SQL for API table \"%s\": %s", table, error.Message());
 	}
 	auto key_column = shape.FindKey(key);
 	if (!key_column) {
@@ -638,7 +647,8 @@ vector<QuackapiRoute> QuackapiMakeTableRoutes(Connection &con, const string &tab
 			break;
 		}
 		if (route.handler_sql.empty()) {
-			route.handler_sql = ExampleWriteSql(*con.context, *api, shape);
+			unordered_map<string, string> parameter_columns;
+			route.handler_sql = ExampleWriteSql(*con.context, *api, shape, parameter_columns);
 		}
 		// Before the registry changes, so that a table which cannot serve the API leaves no routes behind.
 		auto prepared = con.Prepare(route.handler_sql);
@@ -661,7 +671,7 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 	QuackapiTablePolicy policy;
 	if (!is_read && !QuackapiGetTableWritePolicy(db, api.table, WriteEvent(api.operation), request.authenticated,
 	                                             QuackapiGetTenant(*con.context), policy)) {
-		return PolicyDenied();
+		return PolicyDenied(request.authenticated);
 	}
 	plan.sql = route.handler_sql;
 	bool needs_columns = !is_read;
@@ -717,7 +727,7 @@ QuackapiTablePlan QuackapiPlanTableRequest(Connection &con, const QuackapiRoute 
 		read_sql = RewriteHandlerWithPolicies(db, read_sql, request.authenticated, deny, policy_error,
 		                                      QuackapiGetTenant(*con.context));
 		if (deny || !policy_error.empty()) {
-			return PolicyDenied();
+			return PolicyDenied(request.authenticated);
 		}
 	}
 	return plan;

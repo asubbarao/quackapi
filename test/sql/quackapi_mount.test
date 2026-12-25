@@ -12,10 +12,46 @@ CREATE AUTH login AS API_KEY;
 statement ok
 CREATE MOUNT legacy AT '/legacy' TO 'http://127.0.0.1:9/v1' REQUIRE login OPTIONAL CORS 'https://app.example.com';
 
-query IIIIIII
+query IIIIIIIII
 SELECT * FROM quackapi_mounts();
 ----
-legacy	/legacy	http://127.0.0.1:9/v1	login	true	https://app.example.com	(empty)
+legacy	/legacy	http://127.0.0.1:9/v1	login	true	https://app.example.com	(empty)	[]	false
+
+# The headers for the other server may be secrets, so only their names are shown.
+statement ok
+CREATE MOUNT keyed AT '/keyed' TO 'http://127.0.0.1:9'
+  WITH (header = 'Authorization: Bearer its-own', header = 'X-Plan: a, b', forward_credential = true);
+
+query II
+SELECT headers, forward_credential FROM quackapi_mounts() WHERE name = 'keyed';
+----
+[Authorization, X-Plan]	true
+
+statement ok
+DROP MOUNT keyed;
+
+foreach header Authorization :x A@B:x X-Empty:
+
+statement error
+CREATE MOUNT keyed AT '/keyed' TO 'http://127.0.0.1:9' WITH (header = '{header}');
+----
+header expects '<name>: <value>'
+
+endloop
+
+foreach name Host X-Auth-Subject Connection Content-Length
+
+statement error
+CREATE MOUNT keyed AT '/keyed' TO 'http://127.0.0.1:9' WITH (header = '{name}: x');
+----
+itself
+
+endloop
+
+statement error
+CREATE MOUNT keyed AT '/keyed' TO 'http://127.0.0.1:9' WITH (secret = 'x');
+----
+Unknown MOUNT option
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/legacy/x');

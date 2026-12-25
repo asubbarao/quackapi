@@ -270,8 +270,8 @@ bool QuackapiConsumeParens(string &rest, string &inner) {
 	return false;
 }
 
-string QuackapiConsumeOptions(string &rest,
-                              const std::function<string(const string &key, const string &value)> &apply) {
+string QuackapiConsumeOptions(string &rest, const std::function<string(const string &key, const string &value)> &apply,
+                              const string &repeatable) {
 	string options;
 	if (!QuackapiConsumeParens(rest, options)) {
 		return "WITH expects a parenthesized option list";
@@ -315,7 +315,7 @@ string QuackapiConsumeOptions(string &rest,
 			return "WITH options: expected key=value (got key \"" + key + "\"" +
 			       (previous.empty() ? ")" : " after the value of \"" + previous + "\")");
 		}
-		if (!seen.insert(key).second) {
+		if (!seen.insert(key).second && key != repeatable) {
 			return key + " specified more than once";
 		}
 		previous = key;
@@ -343,6 +343,15 @@ string QuackapiConsumeOptions(string &rest,
 			return error;
 		}
 	}
+}
+
+string QuackapiParseFlag(const string &key, const string &value, bool &flag) {
+	auto lower = StringUtil::Lower(value);
+	if (lower != "true" && lower != "false") {
+		return key + " must be true or false";
+	}
+	flag = lower == "true";
+	return string();
 }
 
 bool QuackapiParseDuration(const string &raw, const QuackapiDurationRule &rule, int64_t &milliseconds, string &error) {

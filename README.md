@@ -67,6 +67,12 @@ RETURNING *;
 
 The [Docker image](docs/guide/docker.md) runs a file like this too.
 
+Three larger apps, each tested on every change:
+
+- [`examples/shop`](examples/shop/README.md): an online shop API with accounts, carts, coupons, checkout and an admin side.
+- [`examples/chat`](examples/chat/README.md): a team chat with web pages, private channels and live updates.
+- [`examples/from-fastapi`](examples/from-fastapi/README.md): a FastAPI blogging API, and the same API in SQL next to it.
+
 ## What it can do
 
 | You want | You write | Guide |

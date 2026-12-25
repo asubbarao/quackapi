@@ -70,11 +70,20 @@ over session defaults.
 DuckDB does not wait for a row that another transaction is writing; it fails the
 later statement. A route handler that fails this way is run again until it
 succeeds, for up to 5 seconds within the request's time budget, and answers
-**409** if the row is still held. A handler whose work a rollback cannot undo
-runs once and answers 409 at once: one that calls `quackapi_post`,
-`quackapi_selfdispatch`, another volatile function, or a table function other
-than `range`. SQL sent to an exec route or to `quackapi_selfdispatch` is never
-run again.
+**409** with `Retry-After` if the row is still held. This includes routes with
+several statements and with `IDEMPOTENT`.
+
+A handler whose work a rollback might not undo runs once and answers 409 at
+once: one that calls `quackapi_post`, `quackapi_selfdispatch`,
+`quackapi_enqueue` or another volatile function, or a table function, such as
+`read_csv`. These are allowed, because they only make values: `random`, `uuid`
+and its variants, `nextval`, `currval`, `error`, `quackapi_error`,
+`quackapi_sign_token`, `quackapi_verify_auth` and `quackapi_hash_password`, and
+the table functions `range`, `generate_series`, `unnest`, `json_each` and `json_tree`. SQL sent to
+an exec route or to `quackapi_selfdispatch` is never run again.
+
+DuckDB misses some conflicts, and then an update is lost. See
+[how to write updates](guide/routes-and-params.md#when-requests-write-at-the-same-time).
 
 An attached SQLite file has one writer at a time, and its `database is locked`
 error is handled the same way. Put a file that requests write to in WAL mode

@@ -156,6 +156,13 @@ curl -i -X POST http://127.0.0.1:8000/login \
 A cookie that signs somebody in needs those attributes, and a value that nobody can guess: see
 [your own sessions](auth.md#your-own-sessions).
 
+A list sends one cookie for each element:
+
+```sql
+CREATE ROUTE login_twice POST '/login-twice' ENVELOPE object AS
+SELECT ['access=a; HttpOnly', 'refresh=r; HttpOnly; Path=/refresh'] AS set_cookie, true AS ok;
+```
+
 ---
 
 ## Redirects
@@ -191,6 +198,21 @@ curl -i http://127.0.0.1:8000/moved
 # [{"note":"gone"}]
 ```
 
+`$query_string` is the query as the client wrote it, without the `?`, and empty when there is none. A route that moved
+passes it on:
+
+```sql
+CREATE ROUTE genres GET '/v1/genres' STATUS 308 AS
+SELECT concat_ws('?', '/v1/styles', nullif($query_string, '')) AS location;
+```
+
+```sh
+curl -i 'http://127.0.0.1:8000/v1/genres?limit=5&sort=name'
+# Location: /v1/styles?limit=5&sort=name
+```
+
+A route with a `PARAM query_string` of its own gets that one instead.
+
 ---
 
 ## Status codes
@@ -215,9 +237,9 @@ A column can set the status per answer. These columns set the answer and are lef
 | Column | Sets |
 |---|---|
 | `location` | the `Location` header |
-| `set_cookie` | a cookie; one for each row and each column of this name |
+| `set_cookie` | a cookie, or a list of them. Those of all rows and columns of this name add up |
 | `response_status` | the status, instead of the route's `STATUS` |
-| `response_headers` | more headers, from a `MAP` or `STRUCT` of names and values |
+| `response_headers` | more headers, from a `MAP` or `STRUCT` of names and values. A list as the value sends the header several times |
 
 ```sql
 CREATE ROUTE put_item PUT '/items/:id' ENVELOPE object AS
@@ -233,7 +255,7 @@ sets itself such as `Content-Length`, is refused.
 
 ## Errors from a handler
 
-`quackapi_error(status, detail [, headers])` ends the request with that answer, wherever it is reached in the query.
+`quackapi_error(status, detail [, headers])` ends the request with that answer when the query reaches it.
 The status is 400 to 599. `detail` is text or any other value, such as a `STRUCT`, which becomes JSON.
 
 ```sql
@@ -274,9 +296,30 @@ A write that breaks a table's own rules answers without any of this:
 
 | The table says | Answer |
 |---|---|
-| `PRIMARY KEY`, `UNIQUE`, `REFERENCES` | **409** |
+| `PRIMARY KEY`, `UNIQUE`, `REFERENCES` | **409**, also for [`UPDATE … RETURNING`](routes-and-params.md#when-requests-write-at-the-same-time) of a row that another table refers to |
 | `NOT NULL` | **422** `not_null` at `["body","<column>"]` |
 | `CHECK` | **422** `value_error` at `["body"]` |
+
+### Check something first
+
+DuckDB skips the parts of a query that cannot change its rows, and a check can be such a part: in a CTE or a join, when
+the other side has no rows or nothing uses the column. The answer is then 200 with no rows. So do not join a check to
+the data. Give it a statement of its own, which always runs before the next one:
+
+```sql
+CREATE TABLE rooms (id INTEGER, private BOOLEAN);
+CREATE TABLE notes (room INTEGER, txt VARCHAR);
+INSERT INTO rooms VALUES (1, false), (2, true);
+
+CREATE ROUTE room_notes GET '/rooms/:room/notes' AS $$
+  LET allowed AS SELECT CASE WHEN EXISTS (FROM rooms WHERE id = $room::INTEGER AND NOT private)
+                             THEN true ELSE quackapi_error(404, 'No such room') END;
+  SELECT txt FROM notes WHERE room = $room::INTEGER;
+$$;
+```
+
+For a check that several routes share, and for a stream or a route with `PAGINATE`, which take one `SELECT`, use
+[`BEFORE` middleware](../MIDDLEWARE.md). It always runs first as well.
 
 ### Errors as problem+json
 
@@ -301,7 +344,8 @@ set `type`, `title` and fields of your own. The setting applies to servers that 
 
 ## Your own error pages
 
-`CREATE ERROR HANDLER` replaces the body of failed requests, also those that no route ever saw:
+`CREATE ERROR HANDLER` replaces the body of failed requests, also those that no route ever saw, such as a body
+that is too large (413):
 
 ```sql
 CREATE ERROR HANDLER FOR 404 AS
@@ -318,12 +362,13 @@ SELECT 'Something broke. Quote ' || $request_id || ' when you ask us.' AS detail
 - When it returns no row, as above for a client that did not ask for HTML, or fails itself, the answer stays as it was.
 - A status that a route sets itself with `response_status` is that route's answer, not a failure, and is left alone.
 
-`$path` and `$detail` can hold what a stranger typed, so escape them in HTML, for example with
-`html_escape` from DuckDB's `inet` extension. `DROP ERROR HANDLER FOR 404` removes
+`$path` and `$detail` can hold what a stranger typed, so escape them in HTML, with a
+[template](html-pages.md#errors-as-pages) or `html_escape` from DuckDB's `inet` extension. `DROP ERROR HANDLER FOR 404` removes
 one, and `quackapi_error_handlers()` lists them.
 
 By default a 500 says what went wrong in the SQL, without quoting it, which helps while you build. `hide_errors := true` on
-`quackapi_serve` sends `Internal Server Error` instead; the log keeps the details and the SQL.
+`quackapi_serve` sends `Internal Server Error` instead; the log keeps the details and the SQL. A 409 or 422 keeps its
+status and loses the database's words, which can hold values. What `quackapi_error` says is sent as it is.
 
 ---
 
@@ -358,6 +403,9 @@ curl -i http://127.0.0.1:8000/page
 # Content-Type: text/html; charset=utf-8
 # <h1>hi</h1>
 ```
+
+Never add a value to HTML with `||`: a visitor's text could then run as a script. [HTML pages](html-pages.md) shows
+templates, which escape it, and forms.
 
 ### Plain text
 

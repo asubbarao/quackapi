@@ -34,10 +34,8 @@ you up for free — see [curl_httpfs](../curl_httpfs.md).
 
 ### GET proxy via `read_text` / httpfs
 
-Runnable shape in-tree: [`examples/proxy_curl_httpfs.sql`](../../examples/proxy_curl_httpfs.sql).
-
 ```sql
-LOAD curl_httpfs;   -- optional; batteries also try this on serve
+LOAD httpfs;        -- or curl_httpfs
 LOAD quackapi;
 
 CREATE OR REPLACE ROUTE proxy GET '/proxy/{file:path}'
@@ -61,6 +59,8 @@ server's own files, such as `.env`, and addresses inside your network.
 curl -sS "http://127.0.0.1:18080/http_util"
 # [{"http_util":"MultiCurl"}]   # when curl_httpfs is active
 ```
+
+[`examples/proxy_curl_httpfs.sql`](../../examples/proxy_curl_httpfs.sql) is this as a file to run.
 
 `quackapi_get` and `quackapi_post` call other services and reuse connections ([outbound HTTP](../curl_httpfs.md)). For remote data
 files, DuckDB's `read_json`, `read_csv`, and `read_parquet` are alternatives
@@ -132,36 +132,43 @@ See [request budgets](../RESOURCE_LIMITS.md) for buffering and temporary-storage
 limits and the [function reference](../reference/functions.md#outbound-post-and-local-execution)
 for receipt and timeout details.
 
-### POST / partner call via community `http_client`
-
-When you need explicit POST + headers (not just GET of a URL):
+### POST with headers
 
 ```sql
-LOAD http_client;
-LOAD quackapi;
-
-CREATE OR REPLACE ROUTE proxy_score POST '/score' AS
-SELECT http_post(
-  'https://api.partner.com/v1/score',
-  map {
-    'Authorization': 'Bearer ' || getenv('PARTNER_TOKEN'),
-    'Content-Type': 'application/json'
-  },
-  $body::JSON
-) AS partner_response;
+CREATE ROUTE score POST '/score' ENVELOPE object AS
+SELECT quackapi_post('https://api.partner.com/v1/score', $body, 'application/json',
+                     MAP {'Authorization': 'Bearer ' || getenv('PARTNER_TOKEN')}).body::JSON AS answer;
 ```
 
-(Shape from the [handler bridge notes](../../bridges/from_x/docs/handler_bridge.md).
-Confirm `http_post` arity against the `http_client` extension you load.)
+With the community extension `http_client` the call is
+`http_post('https://…', MAP {'Authorization': …, 'Content-Type': 'application/json'}, $body::JSON)`, whose `status` and
+`body` are fields of the answer. `getenv` is a function of the DuckDB shell.
 
-Join local state the same way you always would:
+### An address or a file name from a table
+
+`quackapi_get` takes a column, so it can be called for each row:
 
 ```sql
+CREATE TABLE orders (id INTEGER, partner_url VARCHAR);
+
 CREATE ROUTE enrich GET '/orders/:id' AS
-SELECT o.*, r.content AS remote_blob
+SELECT o.*, quackapi_get(o.partner_url).body AS partner_says
 FROM orders o
-CROSS JOIN read_text(o.partner_url) r
 WHERE o.id = $id::INTEGER;
+```
+
+`read_text`, `read_csv` and most other functions that open files do not: DuckDB wants to know the name before the query
+starts. Put the statement together and run it with
+[`quackapi_selfdispatch`](sql-over-http.md#quackapi_selfdispatchsql-the-exec-route-without-http), with every quote in the
+name doubled:
+
+```sql
+CREATE TABLE documents (id INTEGER, path VARCHAR);
+
+CREATE ROUTE document_text GET '/documents/:id/text' ENVELOPE object EMPTY STATUS 404 AS
+SELECT quackapi_selfdispatch('SELECT content FROM read_text(''' || replace(path, '''', '''''') || ''')').body::JSON AS rows
+FROM documents WHERE id = $id::INTEGER;
+-- {"rows":[{"content":"…"}]}
 ```
 
 ---
@@ -241,7 +248,7 @@ Bridge layout and tests: [`bridges/from_x/`](../../bridges/from_x/README.md).
 
 ## Recipe 4 — Quack mesh
 
-**Composition, not a second server inside quackapi.** When the community **`quack`**
+**Composition, not a second server inside quackapi.** When DuckDB's **`quack`**
 extension is LOADed, a handler can fan out to another DuckDB process over the
 quack remote protocol — same pattern as any other TVF.
 
@@ -249,10 +256,7 @@ quack remote protocol — same pattern as any other TVF.
 LOAD quack;      -- separate extension; not bundled into quackapi
 LOAD quackapi;
 
--- Illustrative shape — use the quack version you actually install.
--- Common forms in the wild:
---   quack_query('quack:host:9494', 'SELECT …', token => '…')
---   ATTACH 'quack:host:9494' AS edge (DISABLE_SSL true);
+-- On the other machine: FROM quack_serve('quack:localhost:9494', token := 'your-token');
 
 CREATE ROUTE edge_health GET '/mesh/health' AS
 SELECT *
@@ -278,6 +282,8 @@ configure authentication for the separate core Quack RPC server:
 SELECT (quackapi_verify_auth('site', 'k-secret')).ok;
 ```
 
+The same extension also lets you [send SQL to a server that holds its shell](operating.md).
+
 Quack RPC uses DuckDB's `quack_authentication_function` and
 `quack_authorization_function` settings. Configure those core hooks explicitly
 when needed; `CREATE AUTH` and `quackapi_serve` do not modify them.
@@ -302,21 +308,15 @@ LOAD quackapi;
 --   read_pdf_words, pdf_redact, …
 -- Confirm against the pdf extension README for your DuckDB version.
 
-CREATE ROUTE doc_words GET '/docs/:id/words' AS
-SELECT *
-FROM read_pdf_words(d.path)
-JOIN documents d ON d.id = $id::INTEGER;
-
--- HTML page if tera is loaded:
--- LOAD tera;
--- CREATE ROUTE case_page GET '/cases/:id' AS
--- SELECT tera_render(template, ctx) AS html
--- FROM app_templates, … WHERE name = 'case.html';
+-- A table function gets the file's name as text: see "An address or a file name from a table" above.
+CREATE ROUTE doc_words GET '/docs/:id/words' ENVELOPE object EMPTY STATUS 404 AS
+SELECT quackapi_selfdispatch('FROM read_pdf_words(''' || replace(path, '''', '''''') || ''')').body::JSON AS words
+FROM documents WHERE id = $id::INTEGER;
 
 SELECT * FROM quackapi_serve(8000, memory_limit := '4GB');  -- headroom for PDF work
 ```
 
-Calling the “PDF service” is a function call in the same address space — not an RPC.
+For pages around it, see [HTML pages](html-pages.md). Calling the “PDF service” is a function call in the same address space — not an RPC.
 
 ---
 

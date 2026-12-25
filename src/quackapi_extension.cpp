@@ -48,7 +48,9 @@
 #include "quackapi_from_x.hpp"
 #include "quackapi_graphql.hpp"
 #include "quackapi_http_fetch.hpp"
+#include "quackapi_jobs.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_route_call.hpp"
 #include "quackapi_queue.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_saved.hpp"
@@ -695,7 +697,12 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		QuackapiRunStopHooks(*context.db, bind_data.host, bind_data.port);
 		throw;
 	}
-	output.SetValue(0, 0, Value(StringUtil::Format("http://%s:%d", bind_data.host, bind_data.port)));
+	const auto listen_url = StringUtil::Format("http://%s:%d", bind_data.host, bind_data.port);
+	if (opts.log_level >= QuackapiLogLevel::INFO) {
+		fprintf(stderr, "quackapi: serving on %s (http_client %s; log_level := 'debug' lists every setting)\n",
+		        listen_url.c_str(), opts.http_client_active.c_str());
+	}
+	output.SetValue(0, 0, Value(listen_url));
 	output.SetChildCardinality(1);
 	bind_data.started = true;
 	// Emit listen_url now; block on the next Exec so the row reaches the client
@@ -1391,6 +1398,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Backing store is the plain quackapi_jobs table; worker = compose cronjob.
 	RegisterQuackapiQueueFunctions(loader);
 	RegisterQuackapiWebhookFunctions(loader);
+	RegisterQuackapiJobFunctions(loader);
+	RegisterQuackapiRunRoute(loader);
 	RegisterQuackapiErrorFunction(loader);
 	RegisterQuackapiPasswordFunctions(loader);
 	QuackapiRegister(loader, GetQuackapiMiddlewaresFunction());

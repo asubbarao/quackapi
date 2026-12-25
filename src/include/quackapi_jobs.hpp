@@ -30,6 +30,7 @@ namespace duckdb {
 
 class Connection;
 class DatabaseInstance;
+class ExtensionLoader;
 
 //===--------------------------------------------------------------------===//
 // Shared by ASYNC and IDEMPOTENT, which both keep an answer and give it back later
@@ -76,6 +77,7 @@ struct QuackapiAsyncJob {
 	vector<std::pair<string, Value>> arguments;
 	string accept;
 	int64_t keep_sec = 86400;
+	int32_t priority = 0;
 };
 
 //! What GET /jobs/<id> tells.
@@ -88,6 +90,9 @@ struct QuackapiAsyncJobStatus {
 	string state;
 	int64_t attempts = 0;
 	string last_error;
+	//! What the handler reported with quackapi_job_progress(); NULL until it does.
+	Value progress;
+	Value progress_message;
 	Value created_at;
 	Value finished_at;
 	//! status 0 until there is one.
@@ -100,6 +105,16 @@ void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route)
 bool QuackapiQueueIsFull(Connection &con, const QuackapiQueue &queue, idx_t limit);
 //! Stores the job in the transaction of `con`, and sets its id.
 void QuackapiSubmitAsyncJob(Connection &con, const QuackapiQueue &queue, QuackapiAsyncJob &job);
+//! Adds the columns that the tables of an earlier version lack, if there are any.
+void QuackapiUpgradeJobTables(DatabaseInstance &db);
+//! Whether an ASYNC handler gets $<name> from quackapi: $job_id and $job_attempt.
+bool QuackapiIsJobParameter(const string &name);
+//! "job_" and 32 hex digits.
+bool QuackapiIsJobId(const string &id);
+//! Ends a job that is waiting or running, for good. False when there is none.
+bool QuackapiCancelAsyncJob(DatabaseInstance &db, const string &id);
+//! quackapi_async_jobs() and quackapi_job_progress().
+void RegisterQuackapiJobFunctions(ExtensionLoader &loader);
 //! `path` as /jobs/<id> or /jobs/<id>/result. Looks only at its form.
 bool QuackapiParseJobPath(const string &path, string &id, bool &result_only);
 bool QuackapiFindAsyncJob(Connection &con, const string &id, QuackapiAsyncJobStatus &job);

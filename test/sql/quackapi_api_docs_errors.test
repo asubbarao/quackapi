@@ -177,7 +177,7 @@ query II
 SELECT len(ids), len(list_distinct(ids))
 FROM (SELECT json_extract_string(decode(body), '$.paths.*.*.operationId') AS ids FROM quackapi_request('GET', '/openapi.json'));
 ----
-14	14
+15	15
 
 query II
 SELECT answers('/work', 'post'), answers('/jobs/{job_id}', 'get');

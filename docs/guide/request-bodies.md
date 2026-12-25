@@ -258,7 +258,8 @@ curl -X POST http://127.0.0.1:8000/photos -F photos=@cat.png -F photos=@dog.png
 ```
 
 A file has `filename`, `content_type`, `size` and `content`, a `BLOB` with the exact bytes. The name and type are what
-the client says, so do not trust them. `PARAM cover UPLOAD DEFAULT NULL` makes a file optional. `/docs` shows a file
+the client says, so do not trust them. `PARAM cover UPLOAD DEFAULT NULL` makes a file optional. A text value among the files of an
+`UPLOAD[]` is a 422. `/docs` shows a file
 picker for each.
 
 ---
@@ -321,7 +322,8 @@ route limit.
 
 ## Mutation pattern (INSERT … RETURNING)
 
-Handlers are ordinary SQL. Mutations are `INSERT` / `UPDATE` / `DELETE` with `RETURNING`:
+Handlers are ordinary SQL. Mutations are `INSERT` / `UPDATE` / `DELETE` with `RETURNING`. The exception is an `UPDATE` of a
+table that [another one refers to](routes-and-params.md#when-requests-write-at-the-same-time).
 
 ```sql
 CREATE TABLE decisions (
@@ -346,6 +348,34 @@ curl -X POST http://127.0.0.1:8000/api/suggestions/1/decision \
   -H 'Content-Type: application/json' \
   -d '{"status":"accepted"}'
 ```
+
+### Change only the fields that were sent
+
+In a `PATCH`, a field that is left out keeps its value, and `null` empties it. Both arrive as `NULL`, so ask the JSON
+body which one it was:
+
+```sql
+CREATE TABLE people (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, phone VARCHAR);
+INSERT INTO people VALUES (1, 'ann', '555-0100');
+
+CREATE ROUTE patch_person PATCH '/people/:id' ENVELOPE object EMPTY STATUS 404
+  PARAM name VARCHAR DEFAULT NULL MIN_LENGTH 1
+  PARAM phone VARCHAR DEFAULT NULL
+AS
+UPDATE people SET
+  name  = CASE WHEN json_exists($body, '$.name')  THEN $name  ELSE name  END,
+  phone = CASE WHEN json_exists($body, '$.phone') THEN $phone ELSE phone END
+WHERE id = $id::INTEGER
+RETURNING *;
+```
+
+```sh
+curl -X PATCH http://127.0.0.1:8000/people/1 -H 'Content-Type: application/json' -d '{"phone": null}'
+# {"id":1,"name":"ann","phone":null}
+```
+
+`{"name": null}` is a 422 here, because the column is `NOT NULL`. A
+[table API](table-api.md) with `WRITABLE` does all this by itself.
 
 ---
 

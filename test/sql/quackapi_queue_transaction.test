@@ -46,6 +46,100 @@ SELECT (SELECT count(*) FROM tx_orders), (SELECT count(*) FROM quackapi_dequeue(
 ----
 1	1
 
+# quackapi_ack commits by itself. The documented form that does not: finish the job in the transaction of the work.
+statement ok
+CREATE QUEUE work;
+
+statement ok
+CREATE TABLE sent (id BIGINT PRIMARY KEY);
+
+statement ok
+CREATE ROUTE finish POST '/finish' PARAM id BIGINT PARAM delivery_generation BIGINT AS $$
+  LET held AS UPDATE quackapi_jobs SET status = 'done', updated_at = make_timestamp(epoch_us(now()))
+    WHERE id = $id AND delivery_generation = $delivery_generation AND status = 'running' RETURNING id;
+  INSERT INTO sent SELECT id FROM held;
+  SELECT count(*) = 1 AS finished FROM held;
+$$;
+
+statement ok
+CREATE TABLE claimed AS SELECT quackapi_enqueue('work', 'x') AS id;
+
+query I
+SELECT delivery_generation FROM quackapi_dequeue('work');
+----
+1
+
+statement ok
+SET VARIABLE body = (SELECT '{"id":' || id || ',"delivery_generation":1}' FROM claimed);
+
+statement ok
+INSERT INTO sent SELECT id FROM claimed;
+
+# The work fails, so the job is not done.
+query I
+SELECT status FROM quackapi_request('POST', '/finish', getvariable('body'));
+----
+409
+
+query I
+SELECT status FROM quackapi_jobs WHERE queue = 'work';
+----
+running
+
+statement ok
+DELETE FROM sent;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/finish', getvariable('body'));
+----
+200	[{"finished":true}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/finish', getvariable('body'));
+----
+200	[{"finished":false}]
+
+query II
+SELECT (SELECT status FROM quackapi_jobs WHERE queue = 'work'), (SELECT count(*) FROM sent);
+----
+done	1
+
+# The highest priority first, and among equals the oldest
+statement ok
+CREATE QUEUE ranked;
+
+statement ok
+SELECT quackapi_enqueue('ranked', 'a'), quackapi_enqueue('ranked', 'low', 3, -1), quackapi_enqueue('ranked', 'high', NULL, 9), quackapi_enqueue('ranked', 'b');
+
+query I
+SELECT string_agg(payload, ' ') FROM quackapi_dequeue('ranked', 2);
+----
+high a
+
+query II
+SELECT payload, max_attempts FROM quackapi_dequeue('ranked', 2);
+----
+b	3
+low	3
+
+# A jobs table of an earlier version gets the column.
+statement ok
+DROP INDEX idx_quackapi_jobs_ready;
+
+statement ok
+ALTER TABLE quackapi_jobs DROP COLUMN priority;
+
+statement ok
+CREATE INDEX idx_quackapi_jobs_ready ON quackapi_jobs (queue, status, visible_at, id);
+
+statement ok
+CREATE QUEUE upgraded;
+
+query I
+SELECT count(*) FROM quackapi_jobs WHERE priority = 0;
+----
+6
+
 # keep: how long done and dead jobs stay
 query I
 CREATE QUEUE short WITH (keep='168h');

@@ -140,21 +140,17 @@ void HashPasswordFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	});
 }
 
-//! A NULL hash gives NULL, but only after as long as a wrong password takes: a sign-in route gets one for a name
-//! that does not exist.
+//! Never NULL, so that `NOT quackapi_verify_password(...)` refuses too. A NULL hash gives false only after as long as a
+//! wrong password takes: a sign-in route gets one for a name that does not exist.
 void VerifyPasswordFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &checker = QuackapiState::Get(*state.GetContext().db).passwords;
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto password = args.GetValue(0, row);
 		auto hash = args.GetValue(1, row);
-		Value matches(LogicalType::BOOLEAN);
-		if (!password.IsNull()) {
-			const bool verified =
-			    checker.Verify(StringValue::Get(password), hash.IsNull() ? "" : StringValue::Get(hash));
-			matches = hash.IsNull() ? matches : Value::BOOLEAN(verified);
-		}
-		result.SetValue(row, matches);
+		const bool matches = !password.IsNull() &&
+		                     checker.Verify(StringValue::Get(password), hash.IsNull() ? "" : StringValue::Get(hash));
+		result.SetValue(row, Value::BOOLEAN(matches));
 	}
 }
 

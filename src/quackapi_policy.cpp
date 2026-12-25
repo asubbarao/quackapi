@@ -1,6 +1,7 @@
 #include "quackapi_policy.hpp"
 
 #include <algorithm>
+#include <functional>
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -15,6 +16,7 @@
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
+#include "duckdb/function/replacement_scan.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
@@ -26,6 +28,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/window_expression.hpp"
@@ -33,6 +36,7 @@
 #include "duckdb/parser/query_node/delete_query_node.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/merge_query_node.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
@@ -61,6 +65,7 @@
 #include "duckdb/planner/planner_extension.hpp"
 
 #include "quackapi_clause.hpp"
+#include "quackapi_dependencies.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
@@ -455,6 +460,33 @@ string PolicyTableName(ClientContext &context, const string &table_name) {
 	return in_default ? QualifiedName(entry->name).ToString() : full_name.ToString();
 }
 
+//! The routes and other handlers that every request to is refused because of the policies.
+vector<string> StoppedHandlers(ClientContext &context) {
+	vector<string> stopped;
+	Connection requests(*context.db);
+	for (auto &handler : QuackapiRegisteredHandlers(*context.db)) {
+		string sql, error;
+		if (!QuackapiRequestSql(requests, handler, true, sql, error) && StringUtil::StartsWith(error, "answers 403")) {
+			stopped.push_back(handler.name);
+		}
+	}
+	return stopped;
+}
+
+//! Binds a policy and says which handlers it stops.
+string BindAndDescribe(ClientContext &context, const string &message, const std::function<void()> &bind) {
+	auto before = StoppedHandlers(context);
+	bind();
+	vector<string> stopped;
+	for (auto &name : StoppedHandlers(context)) {
+		if (std::find(before.begin(), before.end(), name) == before.end()) {
+			stopped.push_back(name);
+		}
+	}
+	return stopped.empty() ? message
+	                       : message + ". These now answer 403, see quackapi_check(): " + QuackapiJoinNames(stopped);
+}
+
 //! What a policy is bound to: the table, with the columns under the names the catalog has. Throws when either does not
 //! exist, because a policy on a misspelled name would leave the real table open.
 TableCatalogEntry &BoundTable(ClientContext &context, const string &table_name, vector<string> &columns) {
@@ -622,8 +654,10 @@ string PolicyStatement::Apply(ClientContext &context) {
 		if (state.GetRowAccessPolicy(name, policy)) {
 			CheckRowBinding(context, policy, table_name, arg_columns);
 		}
-		state.BindRowAccessPolicy({table_name, name, arg_columns}, or_replace);
-		return StringUtil::Format("Bound row access policy %s on %s", name, table_name);
+		return BindAndDescribe(context, StringUtil::Format("Bound row access policy %s on %s", name, table_name),
+		                       [&]() {
+			                       state.BindRowAccessPolicy({table_name, name, arg_columns}, or_replace);
+		                       });
 	}
 	case Action::UNBIND_ROW:
 		if (!state.UnbindRowAccessPolicy(table_name, name)) {
@@ -635,8 +669,10 @@ string PolicyStatement::Apply(ClientContext &context) {
 		if (state.GetMaskingPolicy(name, policy)) {
 			CheckMaskBinding(context, policy, table_name, column_name);
 		}
-		state.BindMaskingPolicy({table_name, column_name, name}, or_replace);
-		return StringUtil::Format("Set masking policy %s on %s.%s", name, table_name, column_name);
+		return BindAndDescribe(
+		    context, StringUtil::Format("Set masking policy %s on %s.%s", name, table_name, column_name), [&]() {
+			    state.BindMaskingPolicy({table_name, column_name, name}, or_replace);
+		    });
 	}
 	case Action::UNBIND_MASK:
 		if (!state.UnbindMaskingPolicy(table_name, column_name)) {
@@ -973,16 +1009,130 @@ bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &ident
 	return true;
 }
 
-//! Built-in table functions that turn their arguments into rows and read nothing else, and quackapi_body(),
-//! which reads the request. Any other table function may
-//! run SQL or read a table by name.
-bool ReadsOnlyItsArguments(const QualifiedName &name, PolicyRewriteContext &ctx) {
-	static const vector<string> functions = {"unnest",    "range",     "generate_series",
-	                                         "json_each", "json_tree", "quackapi_body"};
-	auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_FUNCTION_ENTRY, name);
-	return entry && entry->type == CatalogType::TABLE_FUNCTION_ENTRY && entry->ParentCatalog().IsSystemCatalog() &&
-	       std::any_of(functions.begin(), functions.end(),
-	                   [&](const string &function) { return entry->name == function; });
+//! Table functions that cannot reach a table: they turn their arguments into rows, or list what quackapi keeps in
+//! memory. Not here: quackapi_queues(), which counts the rows of a table, and what shows the answers or the SQL of
+//! other requests, such as quackapi_recorded() and quackapi_spans().
+bool ReadsNoTable(const string &function) {
+	static const case_insensitive_set_t functions = {"unnest",
+	                                                 "range",
+	                                                 "generate_series",
+	                                                 "json_each",
+	                                                 "json_tree",
+	                                                 "quackapi_body",
+	                                                 "quackapi_api_key_usage",
+	                                                 "quackapi_api_keys",
+	                                                 "quackapi_auths",
+	                                                 "quackapi_error_handlers",
+	                                                 "quackapi_graphql_relations",
+	                                                 "quackapi_graphql_routes",
+	                                                 "quackapi_graphql_tables",
+	                                                 "quackapi_groups",
+	                                                 "quackapi_hooks",
+	                                                 "quackapi_http_pool",
+	                                                 "quackapi_logins",
+	                                                 "quackapi_metrics",
+	                                                 "quackapi_middlewares",
+	                                                 "quackapi_mounts",
+	                                                 "quackapi_policies",
+	                                                 "quackapi_requests",
+	                                                 "quackapi_route_stats",
+	                                                 "quackapi_routes",
+	                                                 "quackapi_servers",
+	                                                 "quackapi_statics",
+	                                                 "quackapi_streams",
+	                                                 "quackapi_telemetry_status",
+	                                                 "quackapi_webhooks"};
+	return functions.count(function) > 0;
+}
+
+//! Readers of files that FROM '<file>' reads as well. Not read_text() and read_blob(), which take any file.
+bool ReadsDataFiles(const string &function) {
+	static const case_insensitive_set_t functions = {
+	    "read_parquet",       "parquet_scan",      "read_csv",    "read_csv_auto",          "read_json",
+	    "read_json_auto",     "read_json_objects", "read_ndjson", "read_json_objects_auto", "read_ndjson_auto",
+	    "read_ndjson_objects"};
+	return functions.count(function) > 0;
+}
+
+//! Whether DuckDB reads `path` as a database file, which holds protected tables without their policies.
+bool NamesDatabaseFile(const string &path) {
+	return ReplacementScan::CanReplace(path, {"db", "ddb", "duckdb"});
+}
+
+//! True for the name of a CSV, Parquet or JSON file that is written in the handler, or a list of them. A name from the
+//! request could be any file, and a CSV reader gets text out of a database file too.
+bool NamesDataFiles(const ParsedExpression &expression) {
+	if (expression.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		const auto path = expression.Cast<ConstantExpression>().GetLiteral().ToValue();
+		return path.type().id() == LogicalTypeId::VARCHAR && !path.IsNull() && !NamesDatabaseFile(path.ToString()) &&
+		       ReplacementScan::CanReplace(path.ToString(), {"parquet", "csv", "tsv", "json", "jsonl", "ndjson"});
+	}
+	if (expression.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &list = expression.Cast<FunctionExpression>();
+	auto &paths = list.GetArguments();
+	return list.GetQualifiedName().Path().size() == 1 && list.FunctionName() == "list_value" && !paths.empty() &&
+	       std::all_of(paths.begin(), paths.end(),
+	                   [](const FunctionArgument &path) { return NamesDataFiles(path.GetExpression()); });
+}
+
+//! Whether every policy is on a table of a DuckDB database that is there, so that none is on a table of another
+//! database system.
+bool ProtectsOnlyDuckDBTables(PolicyRewriteContext &ctx) {
+	auto in_duckdb = [&](const string &table_name) {
+		QualifiedName name;
+		string error;
+		if (!QualifiedName::TryParse(table_name, name, error)) {
+			return false;
+		}
+		auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_ENTRY, name);
+		return entry && entry->ParentCatalog().IsDuckCatalog();
+	};
+	return std::all_of(ctx.rap_bindings.begin(), ctx.rap_bindings.end(),
+	                   [&](const QuackapiRowAccessBinding &binding) { return in_duckdb(binding.table_name); }) &&
+	       std::all_of(ctx.mask_bindings.begin(), ctx.mask_bindings.end(),
+	                   [&](const QuackapiMaskingBinding &binding) { return in_duckdb(binding.table_name); });
+}
+
+//! Whether a table function in FROM cannot reach a protected table. Any that is not known to be harmless may run SQL
+//! or read a table by name.
+bool CheckTableFunction(const FunctionExpression &function, PolicyRewriteContext &ctx) {
+	auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_FUNCTION_ENTRY, function.GetQualifiedName());
+	if (!entry || entry->type != CatalogType::TABLE_FUNCTION_ENTRY || !entry->ParentCatalog().IsSystemCatalog()) {
+		ctx.Reject("policy enforcement rejects table macros and table functions that are not built in");
+		return false;
+	}
+	auto &name = entry->name.GetIdentifierName();
+	if (ReadsNoTable(name)) {
+		return true;
+	}
+	auto &arguments = function.GetArguments();
+	if (ReadsDataFiles(name)) {
+		if (arguments.empty() || arguments[0].HasName() || !NamesDataFiles(arguments[0].GetExpression())) {
+			ctx.Reject(name + "() needs the names of .parquet, .csv, .tsv or .json files written in the handler "
+			                  "while a policy exists");
+			return false;
+		}
+		return true;
+	}
+	if (StringUtil::CIEquals(name, "postgres_query") || StringUtil::CIEquals(name, "mysql_query")) {
+		auto is_text = [&](idx_t i) {
+			return i < arguments.size() && !arguments[i].HasName() &&
+			       arguments[i].GetExpression().GetExpressionClass() == ExpressionClass::CONSTANT;
+		};
+		if (!is_text(0) || !is_text(1)) {
+			ctx.Reject(name + "() needs its database and its SQL written in the handler while a policy exists");
+			return false;
+		}
+		if (!ProtectsOnlyDuckDBTables(ctx)) {
+			ctx.Reject(name + "() could read a table of another database system that has a policy");
+			return false;
+		}
+		return true;
+	}
+	ctx.Reject("policy enforcement rejects the table function " + name);
+	return false;
 }
 
 bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx) {
@@ -1003,6 +1153,14 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 		auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_ENTRY, name);
 		if (!entry) {
 			// No table or view: a file scan, or an error when the handler is planned.
+			string path;
+			for (auto &part : name.Path()) {
+				path += (path.empty() ? "" : ".") + part.GetIdentifierName();
+			}
+			if (NamesDatabaseFile(path)) {
+				ctx.Reject("policy enforcement rejects reading a database file");
+				return false;
+			}
 			return true;
 		}
 		if (entry->type != CatalogType::TABLE_ENTRY) {
@@ -1078,12 +1236,12 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 	case TableReferenceType::TABLE_FUNCTION: {
 		auto &table_function = ref->Cast<TableFunctionRef>();
 		if (table_function.subquery || !table_function.function ||
-		    table_function.function->GetExpressionClass() != ExpressionClass::FUNCTION ||
-		    !ReadsOnlyItsArguments(table_function.function->Cast<FunctionExpression>().GetQualifiedName(), ctx)) {
-			ctx.Reject("policy enforcement rejects table functions and table macros");
+		    table_function.function->GetExpressionClass() != ExpressionClass::FUNCTION) {
+			ctx.Reject("policy enforcement rejects a table function over a subquery");
 			return false;
 		}
-		return RewritePolicyExpression(*table_function.function, ctx);
+		return CheckTableFunction(table_function.function->Cast<FunctionExpression>(), ctx) &&
+		       RewritePolicyExpression(*table_function.function, ctx);
 	}
 	case TableReferenceType::CTE:
 	case TableReferenceType::EMPTY_FROM:
@@ -1353,6 +1511,16 @@ bool RewritePolicyQueryNode(QueryNode &node, PolicyRewriteContext &ctx) {
 		}
 		return RewritePolicyModifiers(node, ctx);
 	}
+	case QueryNodeType::RECURSIVE_CTE_NODE: {
+		auto &recursive = node.Cast<RecursiveCTENode>();
+		// Only the right side reads the rows so far. On the left the same name is a table.
+		if (!RewritePolicyQueryNode(*recursive.left, ctx)) {
+			return false;
+		}
+		ctx.cte_names.push_back(recursive.ctename.GetIdentifierName());
+		return RewritePolicyQueryNode(*recursive.right, ctx) && RewritePolicyExpressions(recursive.key_targets, ctx) &&
+		       RewritePolicyModifiers(node, ctx);
+	}
 	case QueryNodeType::INSERT_QUERY_NODE:
 		return RewritePolicyInsert(node.Cast<InsertQueryNode>(), ctx) && RewritePolicyModifiers(node, ctx);
 	case QueryNodeType::UPDATE_QUERY_NODE:
@@ -1395,7 +1563,7 @@ string RewritePolicySql(const string &sql, PolicyRewriteContext &ctx) {
 //! text. Callers receive an explicit error when a statement cannot be inspected or writes to a protected table.
 bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_sql, bool authenticated,
                                    bool &deny_unauthenticated, string &policy_error, const string &tenant_database,
-                                   string &rewritten_sql) {
+                                   bool log_refusal, string &rewritten_sql) {
 	deny_unauthenticated = false;
 	policy_error.clear();
 	auto &state = QuackapiState::Get(db);
@@ -1435,8 +1603,10 @@ bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_s
 		return true;
 	}
 	// The client only learns that a policy refused the request; the reason is for whoever wrote the handler.
-	fprintf(stderr, "quackapi: policy refused a handler: %s: %s\n",
-	        policy_error.empty() ? "a protected table needs a login" : policy_error.c_str(), handler_sql.c_str());
+	if (log_refusal) {
+		fprintf(stderr, "quackapi: policy refused a handler: %s: %s\n",
+		        policy_error.empty() ? "a protected table needs a login" : policy_error.c_str(), handler_sql.c_str());
+	}
 	rewritten_sql = handler_sql;
 	return true;
 }
@@ -1490,11 +1660,17 @@ bool QuackapiGetTableWritePolicy(DatabaseInstance &db, const string &table_name,
 	return allowed;
 }
 
+string QuackapiPolicyDenied(bool authenticated) {
+	return authenticated ? "This endpoint is not allowed to read or write protected data"
+	                     : "Policy denies unauthenticated access";
+}
+
 string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &handler_sql, bool authenticated,
-                                  bool &deny_unauthenticated, string &policy_error, const string &tenant_database) {
+                                  bool &deny_unauthenticated, string &policy_error, const string &tenant_database,
+                                  bool log_refusal) {
 	string parsed_rewrite;
 	RewriteHandlerWithPoliciesAst(db, handler_sql, authenticated, deny_unauthenticated, policy_error, tenant_database,
-	                              parsed_rewrite);
+	                              log_refusal, parsed_rewrite);
 	return parsed_rewrite;
 }
 

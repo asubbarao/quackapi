@@ -181,12 +181,6 @@ SELECT body = E'id\n1\n3\n', link FROM page('/lines');
 ----
 true	<?after=MToz>; rel="next"
 
-query I
-SELECT content_type FROM quackapi_request('GET', '/items',
-  headers := MAP {'Accept': 'application/vnd.apache.parquet'});
-----
-application/json
-
 # The description of the API.
 query III
 SELECT list_transform(p, lambda x: x->>'name'), p[1]->'schema'->>'maximum', p[2]->>'required'
@@ -217,9 +211,9 @@ CREATE ROUTE bad POST '/bad' PAGINATE BY id AS SELECT id FROM items;
 PAGINATE is for GET routes
 
 statement error
-CREATE ROUTE bad GET '/bad' FORMAT parquet PAGINATE BY id AS SELECT id FROM items;
+CREATE ROUTE bad GET '/bad' FORMAT binary PAGINATE BY id AS SELECT id FROM items;
 ----
-PAGINATE needs FORMAT json, ndjson or csv
+PAGINATE cannot be used with FORMAT binary
 
 statement error
 CREATE ROUTE bad GET '/bad' PAGINATE BY id WITH (stream := true) AS SELECT id FROM items;
@@ -298,3 +292,42 @@ SELECT decode(body) FROM quackapi_request('GET', '/letters?after=MTpB');
 
 statement ok
 RESET GLOBAL default_collation;
+
+statement error
+CREATE ROUTE steps GET '/steps' PAGINATE BY id AS $$ SELECT 1 AS id; SELECT 2 AS id; $$;
+----
+PAGINATE needs a handler that is one SELECT, not a $$ handler
+
+require parquet
+
+# Arrow and Parquet pages end at the same row and name the same next page.
+foreach format arrow.stream parquet
+
+query II
+SELECT content_type = 'application/vnd.apache.{format}', headers['Link'] FROM quackapi_request('GET', '/items?limit=2',
+  headers := MAP {'Accept': 'application/vnd.apache.{format}'});
+----
+true	<?limit=2&after=MToz>; rel="next"
+
+query I
+SELECT headers['Link'] FROM quackapi_request('GET', '/items?after=MTo0',
+  headers := MAP {'Accept': 'application/vnd.apache.{format}'});
+----
+NULL
+
+query I
+SELECT status FROM quackapi_request('GET', '/same',
+  headers := MAP {'Accept': 'application/vnd.apache.{format}'});
+----
+500
+
+endloop
+
+statement ok
+COPY (SELECT body FROM quackapi_request('GET', '/items?limit=2&after=MToz',
+  headers := MAP {'Accept': 'application/vnd.apache.parquet'})) TO '{TEST_DIR}/page.parquet' (FORMAT blob);
+
+query I
+SELECT list(id ORDER BY id) FROM '{TEST_DIR}/page.parquet';
+----
+[4, 5]

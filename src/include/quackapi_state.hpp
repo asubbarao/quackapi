@@ -27,6 +27,7 @@
 #include "quackapi_paginate.hpp"
 #include "quackapi_response_cache.hpp"
 #include "quackapi_recording.hpp"
+#include "quackapi_secret.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_static.hpp"
 #include "quackapi_table_routes.hpp"
@@ -69,7 +70,7 @@ struct QuackapiAuth {
 	//! Authorization: Bearer is always accepted as a fallback for API_KEY.
 	string header = "X-API-Key";
 	//! For JWT_HS256 and HMAC: the shared secret. Empty for the other kinds.
-	string secret;
+	QuackapiSecret secret;
 	//! For JWT_RS256 / JWT_ES256: address of the provider's JSON Web Key Set.
 	string jwks_url;
 	//! JWT: required `iss` and required member of `audience_claim`. Empty = not checked (JWT_HS256 only).
@@ -78,7 +79,8 @@ struct QuackapiAuth {
 	string audience_claim = "aud";
 	//! JWT and API_KEY: cookie to read the credential from when no header carries one. Empty = none.
 	string cookie;
-	//! JWT: claim that names the caller's tenant, whose own database the request then uses. Empty = no tenants.
+	//! JWT and API_KEY: claim that names the caller's tenant, whose own database the request then uses. Empty = no
+	//! tenants.
 	string tenant_claim;
 	//! JWT: clock difference accepted on exp and nbf.
 	int64_t leeway_seconds = 0;
@@ -87,7 +89,7 @@ struct QuackapiAuth {
 	//! JWKS: scopes an AI assistant asks the provider for when it signs its user in. Not checked on tokens.
 	string scope;
 	//! HMAC: also accepted, while a sender changes to a new secret.
-	string previous_secret;
+	QuackapiSecret previous_secret;
 	QuackapiSignatureStyle signature_style = QuackapiSignatureStyle::STANDARD;
 	//! HMAC: how far the signed time may be from now, in either direction.
 	int64_t tolerance_sec = 300;
@@ -102,7 +104,15 @@ struct QuackapiAuth {
 	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every request must be
 	//! refused: anyone can sign with an empty key.
 	bool NeedsSecret() const {
-		return (kind == QuackapiAuthKind::JWT_HS256 || kind == QuackapiAuthKind::HMAC) && secret.empty();
+		return (kind == QuackapiAuthKind::JWT_HS256 || kind == QuackapiAuthKind::HMAC) && secret.Empty();
+	}
+	void ReadSecrets(DatabaseInstance &db) {
+		secret.Read(db);
+		previous_secret.Read(db);
+	}
+	void TryReadSecrets(DatabaseInstance &db) {
+		secret.TryRead(db);
+		previous_secret.TryRead(db);
 	}
 };
 
@@ -214,6 +224,12 @@ struct QuackapiMount {
 	string require_scope;
 	//! As on a route.
 	string cors;
+	//! Headers for the other server, which may be secrets: "<name>: <value>" lines. They replace the client's.
+	string headers;
+	//! Restored from a file that does not hold them. Nothing is sent on without them.
+	bool headers_missing = false;
+	//! Also send on the credential that REQUIRE checked.
+	bool forward_credential = false;
 };
 
 //! CREATE ERROR HANDLER: what answers a request that failed.
@@ -366,6 +382,8 @@ struct QuackapiRoute {
 	//! How long the job may run, and how long it and its answer are kept once it has ended.
 	int64_t async_timeout_sec = 3600;
 	int64_t async_keep_sec = 86400;
+	//! Which of a queue's waiting jobs runs first.
+	int32_t async_priority = 0;
 	//! IDEMPOTENT: the request header with the key. Empty = the route runs every request.
 	string idempotency_header;
 	//! A request without a key gets 400 instead of running unprotected.
@@ -389,7 +407,7 @@ struct QuackapiWebhook {
 	//! Empty = every message names its own address, and each address has its own secret derived from `secret`.
 	string url;
 	//! "whsec_" and the key in base64, as Standard Webhooks writes it.
-	string secret;
+	QuackapiSecret secret;
 	string queue = "webhooks";
 	//! For one attempt, from connecting to the end of the answer.
 	int64_t timeout_sec = 10;
@@ -746,6 +764,69 @@ public:
 	void KeepGraphqlSchema(const string &key, const QuackapiCatalogStamp &stamp,
 	                       shared_ptr<const GraphqlSchema> schema);
 
+	//! Held while a statement runs, so that what changes meanwhile is known to be its work.
+	std::recursive_mutex &StatementMutex() {
+		return statement_mutex;
+	}
+	//! Calls `edit(vector<T> &)` for every registry, for ROLLBACK. It returns whether it changed the list, and requests
+	//! see all of its changes to one registry at once.
+	template <class EDIT>
+	void EditDefinitions(EDIT edit) {
+		{
+			std::lock_guard<std::mutex> lock(auths_mutex);
+			if (edit(auths)) {
+				auth_versions.clear();
+				for (auto &auth : auths) {
+					auth_versions[auth.name] = ++last_auth_version;
+				}
+			}
+		}
+		{
+			std::lock_guard<std::mutex> lock(policies_mutex);
+			edit(row_access_policies);
+			edit(row_access_bindings);
+			edit(masking_policies);
+			edit(masking_bindings);
+		}
+		auto edit_locked = [&](std::mutex &mutex, auto &list) {
+			std::lock_guard<std::mutex> lock(mutex);
+			edit(list);
+		};
+		edit_locked(error_handlers_mutex, error_handlers);
+		edit_locked(mounts_mutex, mounts);
+		edit_locked(groups_mutex, groups);
+		edit_locked(queues_mutex, queues);
+		edit_locked(webhooks_mutex, webhooks);
+		edit_locked(hooks_mutex, hooks);
+		edit_locked(graphql_mutex, graphql_tables);
+		edit_locked(graphql_mutex, graphql_relations);
+		edit_locked(graphql_mutex, graphql_routes);
+		{
+			std::lock_guard<std::mutex> lock(streams_mutex);
+			edit(streams);
+			PublishStreams();
+		}
+		{
+			std::lock_guard<std::mutex> lock(statics_mutex);
+			auto folders = *live_statics;
+			edit(folders);
+			live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(folders));
+		}
+		vector<string> dropped;
+		vector<QuackapiRoute> now;
+		{
+			std::lock_guard<std::mutex> lock(routes_mutex);
+			for (auto &route : routes) {
+				dropped.push_back(route.name);
+			}
+			edit(routes);
+			PublishRoutes();
+			now = routes;
+		}
+		// The servers note the routes that are there now last.
+		TellServers(dropped, now);
+	}
+
 private:
 	void AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes, bool or_replace);
 	void PublishRoutes();
@@ -765,6 +846,7 @@ private:
 		std::multimap<std::chrono::steady_clock::time_point, string> by_expiry;
 	};
 	static constexpr idx_t MAX_RATE_LIMIT_CLIENTS = 100000;
+	std::recursive_mutex statement_mutex;
 	std::mutex rate_limit_mutex;
 	unordered_map<string, RateLimitBuckets> rate_limits;
 

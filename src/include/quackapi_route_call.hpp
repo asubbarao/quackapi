@@ -55,6 +55,9 @@ QuackapiRouteCall QuackapiDescribeRoute(DatabaseInstance &db, const QuackapiRout
 //! Why a route cannot be called this way ("" when it can). `answer` names what would carry its answer: "a tool result".
 string QuackapiRouteCallError(const QuackapiRoute &route, const string &answer);
 
+//! quackapi_run_route().
+void RegisterQuackapiRunRoute(ExtensionLoader &loader);
+
 struct QuackapiRouteCaller {
 	DatabaseInstance &db;
 	//! Would this method and decoded path be answered by exactly this route?

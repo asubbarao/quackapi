@@ -23,6 +23,7 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/planner_extension.hpp"
+#include "quackapi_answer.hpp"
 #include "quackapi_clause.hpp"
 
 namespace duckdb {
@@ -40,24 +41,25 @@ struct TenantState : public ClientContextState {
 	const string database;
 };
 
+//! Refuses the database of another tenant, in the same words whether or not there is one.
+void CheckDatabase(const TenantState &state, const string &name) {
+	if (QuackapiIsTenantDatabase(name) && !StringUtil::CIEquals(name, state.database)) {
+		QuackapiThrowAnswer(403, "This request may not use another tenant's database");
+	}
+}
+
 //! Runs after every bind on every connection, and again whenever a statement is planned with new values.
 void CheckTenant(PlannerExtensionInput &input, BoundStatement &) {
 	auto state = input.context.registered_state->Get<TenantState>(TENANT_STATE);
 	if (!state) {
 		return;
 	}
-	auto check = [&](const Identifier &database) {
-		auto &name = database.GetIdentifierName();
-		if (QuackapiIsTenantDatabase(name) && !StringUtil::CIEquals(name, state->database)) {
-			throw PermissionException("This request may not use another tenant's database");
-		}
-	};
 	auto &properties = input.binder.GetStatementProperties();
 	for (auto &entry : properties.read_databases) {
-		check(entry.first);
+		CheckDatabase(*state, entry.first.GetIdentifierName());
 	}
 	for (auto &entry : properties.modified_databases) {
-		check(entry.first);
+		CheckDatabase(*state, entry.first.GetIdentifierName());
 	}
 }
 
@@ -70,8 +72,8 @@ bool HoldsOtherTenants(CatalogEntry &entry) {
 
 void CheckShared(CatalogEntry &entry) {
 	if (HoldsOtherTenants(entry)) {
-		throw PermissionException("This request may not read %s, which is not one tenant's",
-		                          entry.name.GetIdentifierName());
+		QuackapiThrowAnswer(403, "This request may not read " + entry.name.GetIdentifierName() +
+		                             ", which is not one tenant's");
 	}
 }
 
@@ -85,7 +87,8 @@ struct QueryTableInfo : public TableFunctionInfo {
 //! another tenant's database.
 unique_ptr<TableRef> BindQueryTable(ClientContext &context, TableFunctionBindInput &input) {
 	auto result = input.info->Cast<QueryTableInfo>().bind(context, input);
-	if (QuackapiGetTenant(context).empty()) {
+	auto state = context.registered_state->Get<TenantState>(TENANT_STATE);
+	if (!state) {
 		return result;
 	}
 	auto &binder = *input.binder;
@@ -99,6 +102,9 @@ unique_ptr<TableRef> BindQueryTable(ClientContext &context, TableFunctionBindInp
 		    auto &name = table.GetQualifiedName();
 		    if (binder.GetCTEBinding(BindingAlias(name.Schema(), table.Table()))) {
 			    return;
+		    }
+		    for (idx_t i = 0; i + 1 < name.Path().size(); i++) {
+			    CheckDatabase(*state, name.Path()[i].GetIdentifierName());
 		    }
 		    auto entry = binder.EntryRetriever().GetEntry(
 		        EntryLookupInfo(CatalogType::TABLE_ENTRY, binder.BindTableName(name)), OnEntryNotFound::RETURN_NULL);

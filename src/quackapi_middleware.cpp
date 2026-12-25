@@ -57,7 +57,7 @@ struct MiddlewareStatement {
 };
 
 //! Grammar:
-//!   CREATE [OR REPLACE] MIDDLEWARE <name> BEFORE|AFTER [GROUP <name>] AS <sql>
+//!   CREATE [OR REPLACE] MIDDLEWARE <name> BEFORE | AFTER [ALL] [GROUP <name>] AS <sql>
 //!   DROP MIDDLEWARE <name>
 ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -86,7 +86,8 @@ ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const strin
 	if (QuackapiConsumeKeyword(rest, "BEFORE")) {
 		middleware.phase = QuackapiMiddlewarePhase::BEFORE;
 	} else if (QuackapiConsumeKeyword(rest, "AFTER")) {
-		middleware.phase = QuackapiMiddlewarePhase::AFTER;
+		middleware.phase =
+		    QuackapiConsumeKeyword(rest, "ALL") ? QuackapiMiddlewarePhase::AFTER_ALL : QuackapiMiddlewarePhase::AFTER;
 	} else {
 		return ParserExtensionParseResult("MIDDLEWARE phase must be BEFORE or AFTER");
 	}
@@ -97,7 +98,7 @@ ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const strin
 		}
 	}
 	if (!QuackapiConsumeKeyword(rest, "AS")) {
-		return ParserExtensionParseResult("CREATE MIDDLEWARE <name> BEFORE|AFTER [GROUP <name>] AS <sql>");
+		return ParserExtensionParseResult("CREATE MIDDLEWARE <name> BEFORE | AFTER [ALL] [GROUP <name>] AS <sql>");
 	}
 	if (rest.empty()) {
 		return ParserExtensionParseResult("MIDDLEWARE AS requires SQL");
@@ -182,8 +183,9 @@ bool GetMiddlewareResultColumns(const vector<Identifier> &names, const vector<Lo
 //! The type of the request value a middleware reads as $name. INVALID when there is no such value.
 LogicalType RequestValueType(const string &name) {
 	string claim_key;
-	static const case_insensitive_set_t TEXT = {"request_id", "method",       "path",         "route",      "group",
-	                                            "client_ip",  "auth_subject", "headers_json", "query_json", "body"};
+	static const case_insensitive_set_t TEXT = {"request_id",   "method",     "path",         "route",
+	                                            "group",        "client_ip",  "auth_subject", "path_json",
+	                                            "headers_json", "query_json", "body"};
 	if (IsClaimsParameter(name, claim_key) || TEXT.find(name) != TEXT.end()) {
 		return LogicalType::VARCHAR;
 	}
@@ -239,7 +241,7 @@ string QuackapiMiddlewareProblem(Connection &con, const string &handler_sql) {
 	if (!unknown.empty()) {
 		return "it reads $" + unknown +
 		       ", which no request brings. There are $method, $path, $route, $group, $client_ip, $request_id, "
-		       "$auth_subject, $headers_json, $query_json, $body, $status, $elapsed_ms and $claims_*";
+		       "$auth_subject, $path_json, $headers_json, $query_json, $body, $status, $elapsed_ms and $claims_*";
 	}
 	prepared = con.Prepare(typed);
 	if (prepared->HasError() || prepared->GetStatementProperties().return_type != StatementReturnType::QUERY_RESULT) {
@@ -261,7 +263,9 @@ string QuackapiMiddlewareProblem(Connection &con, const string &handler_sql) {
 }
 
 string QuackapiMiddlewarePhaseName(QuackapiMiddlewarePhase phase) {
-	return phase == QuackapiMiddlewarePhase::AFTER ? "AFTER" : "BEFORE";
+	return phase == QuackapiMiddlewarePhase::BEFORE  ? "BEFORE"
+	       : phase == QuackapiMiddlewarePhase::AFTER ? "AFTER"
+	                                                 : "AFTER ALL";
 }
 
 QuackapiMiddlewareRegistry &QuackapiMiddlewareRegistry::Get(DatabaseInstance &db) {
@@ -314,7 +318,9 @@ vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::Snapshot(QuackapiMiddlewa
 	result.reserve(middlewares.size());
 	auto append_scope = [&](bool global) {
 		for (auto &middleware : middlewares) {
-			if (middleware.phase == phase &&
+			const bool runs = middleware.phase == phase || (phase == QuackapiMiddlewarePhase::AFTER &&
+			                                                middleware.phase == QuackapiMiddlewarePhase::AFTER_ALL);
+			if (runs &&
 			    (global ? middleware.group_name.empty() : StringUtil::CIEquals(middleware.group_name, group_name))) {
 				result.push_back(middleware);
 			}
@@ -354,7 +360,7 @@ static bool GetMiddlewareParameter(const string &name, const QuackapiMiddlewareC
 	} else if (lower == "path") {
 		value = Value(context.path);
 	} else if (lower == "route") {
-		value = Value(context.route_name);
+		value = QuackapiTextOrNull(context.route_name);
 	} else if (lower == "group") {
 		value = QuackapiTextOrNull(context.group_name);
 	} else if (lower == "client_ip") {
@@ -365,6 +371,8 @@ static bool GetMiddlewareParameter(const string &name, const QuackapiMiddlewareC
 		value = Value(context.headers_json);
 	} else if (lower == "query_json") {
 		value = Value(context.query_json);
+	} else if (lower == "path_json") {
+		value = Value(context.path_json);
 	} else if (lower == "body") {
 		value = context.body_blob ? Value::BLOB_RAW(context.request_body) : Value(context.request_body);
 	} else if (lower == "status") {
@@ -382,6 +390,7 @@ struct MiddlewareVerdict {
 	bool blocked = false;
 	int32_t status = 403;
 	string body;
+	bool own_body = false;
 	vector<std::pair<string, string>> headers;
 };
 
@@ -444,6 +453,7 @@ static string ReadMiddlewareVerdict(QueryResult &result, MiddlewareVerdict &verd
 				return "two rows refuse the request with different answers";
 			}
 			verdict.blocked = true;
+			verdict.own_body = !body.IsNull();
 			verdict.status = status_value;
 			verdict.body = std::move(body_value);
 		}
@@ -511,7 +521,7 @@ static bool RunMiddleware(Connection &connection, DatabaseInstance &db, const Qu
 	if (result->HasError() || deadline.Expired()) {
 		return deadline.Expired() ? fail(timed_out, 408) : fail(result->GetError());
 	}
-	if (prepared->GetStatementProperties().return_type == StatementReturnType::CHANGED_ROWS) {
+	if (result->GetStatementProperties().return_type != StatementReturnType::QUERY_RESULT) {
 		// An INSERT without RETURNING: its one row is a count, not an answer.
 		return true;
 	}
@@ -527,6 +537,7 @@ static bool RunMiddleware(Connection &connection, DatabaseInstance &db, const Qu
 	if (verdict.blocked) {
 		context.status = verdict.status;
 		context.response_body = std::move(verdict.body);
+		context.own_body = verdict.own_body;
 		return false;
 	}
 	return true;

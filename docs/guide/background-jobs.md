@@ -33,14 +33,47 @@ bad request is still a 401, 422 or 429, and stores nothing.
 |---|---|
 | `GET /jobs/<id>` | `status` is `queued`, `running`, `done` or `failed`. A finished job has `response_status` and `result_url`, and `result` when the answer is JSON and not too large. A failed one has `error` |
 | `GET /jobs/<id>/result` | The handler's own answer, with its status, headers and body. 202 while the job is not finished |
+| `DELETE /jobs/<id>` | Cancels the job, whether it waits or runs, and answers like `GET /jobs/<id>`. 409 when it has already ended |
 
-`Retry-After: 1` is set while there is something to wait for.
+`Retry-After: 1` is set while there is something to wait for. `error` is an object with `detail`, like the body of any
+other error.
 
-**Who may read it.** Only the caller that made the request: the same scheme and the same subject, or the same
+**Who may read and cancel it.** Only the caller that made the request: the same scheme and the same subject, or the same
 credential when it names no subject. With [one database per tenant](auth.md#one-database-per-tenant) it must also be
 the same tenant. Anyone else gets the same 404 as for a job that does not exist. On a public route there is no caller
-to compare, so **anyone who has the id can read the job**. The id has 128 random bits, but it can end up in logs. Use
+to compare, so **anyone who has the id can read and cancel the job**. The id has 128 random bits, but it can end up in logs. Use
 `REQUIRE` for anything private.
+
+## Progress
+
+A handler gets `$job_id`, and `$job_attempt`, which is 1 the first time. With them it can say how far it is:
+
+```sql
+CREATE ROUTE import POST '/import' ASYNC AS $$
+  INSERT INTO items SELECT * FROM read_csv('part1.csv');
+  SELECT quackapi_job_progress($job_id, 50, 'first file done');
+  INSERT INTO items SELECT * FROM read_csv('part2.csv');
+  SELECT count(*) AS items FROM items;
+$$;
+```
+
+`GET /jobs/<id>` then has `"progress": 50.0` and `"message": "first file done"`. The handler is one transaction, whose
+writes nobody sees until it ends; the progress is stored at once and stays even if the handler fails.
+
+A client cannot set these two parameters, unless the route has a `PARAM` or a path parameter with that name.
+
+## Starting a job from SQL
+
+`quackapi_run_route` starts a job without a client, once for each row:
+
+```sql
+SELECT quackapi_run_route('report', json_object('region', id)) FROM regions;
+-- {"job_id":"job_…","status":"queued","status_url":"/jobs/job_…"}
+```
+
+It skips `REQUIRE`, so no caller owns the job, and on a route with `REQUIRE` nobody can read it at `/jobs/<id>`. Pass the
+claims to run it for somebody: `quackapi_run_route('report', '{"region": 2}', json_object('sub', $claims_sub))`. The job
+is stored at once, even if the statement around it fails later. See [scheduled routes](scheduled-routes.md) for the rest.
 
 ## A job can run more than once
 
@@ -72,7 +105,7 @@ An in-memory database loses its jobs with the process.
 CREATE QUEUE reports WITH (max_attempts=5, visibility_timeout='1m');
 
 CREATE ROUTE yearly POST '/reports/yearly'
-  ASYNC (queue = reports, timeout = '2h', keep = '168h') …
+  ASYNC (queue = reports, timeout = '2h', keep = '168h', priority = 5) …
 ```
 
 | Option | Default | Meaning |
@@ -80,6 +113,7 @@ CREATE ROUTE yearly POST '/reports/yearly'
 | `queue` | `async` | Decides attempts, delay between them, and the length of the lease. Made for you when it does not exist: 3 attempts, 30 seconds |
 | `timeout` | `'1h'` | How long one attempt may run, up to 168 hours. Durations are in `s`, `m` or `h` |
 | `keep` | `'24h'` | How long a finished job and its answer can be read |
+| `priority` | `0` | Among the waiting jobs of one queue, the highest runs first, and among equals the oldest. Between queues there is no order |
 
 The lease is renewed while the handler runs, so `visibility_timeout` does not limit how long it may take. It decides
 how soon a job is picked up again after a crash.
@@ -110,7 +144,9 @@ and the job runs again, but the exit code says that something went wrong.
   drop it, they wait until a route with that name exists.
 - A job made before the route got another `REQUIRE` fails instead of running.
 - Row and masking policies are applied when the job runs, with the caller's claims from the request.
-- `quackapi_cancel_request('job_…')` stops a running job for good.
-- `SELECT * FROM quackapi_jobs WHERE status = 'dead'` lists the jobs that failed.
+- `quackapi_cancel_request('job_…')` cancels a job for good, whether it waits, waits for another try, or runs. It is
+  then `failed` with the error `Job cancelled`. What its handler had already committed elsewhere stays.
+- `SELECT * FROM quackapi_async_jobs() WHERE status = 'failed'` lists the jobs that failed, with their id, route,
+  subject, attempts and error. A request that runs in a [tenant's database](tenant-databases.md) gets a 403 for it.
 - `ASYNC` cannot be combined with `stream := true`, `MCP TOOL`, or a route that runs its caller's SQL.
 - To accept a repeated request once, add [`IDEMPOTENT`](idempotency.md). The repeat gets the same job id.

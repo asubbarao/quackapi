@@ -21,6 +21,8 @@ class Connection;
 enum class QuackapiMiddlewarePhase : uint8_t {
 	BEFORE = 0,
 	AFTER = 1,
+	//! AFTER, and also for requests that were refused before any handler ran: 401, 403, 404, 405, 429.
+	AFTER_ALL = 2,
 };
 
 //! A SQL middleware definition. `group_name` empty means every route.
@@ -58,12 +60,16 @@ struct QuackapiMiddlewareContext {
 	bool body_blob = false;
 	string headers_json;
 	string query_json;
+	//! What the path captured, as a JSON object.
+	string path_json;
 	string client_ip;
 	string auth_subject;
 	//! The response status/body visible to AFTER middleware. For BEFORE hooks,
 	//! status is 0 until the route produces a response.
 	int32_t status = 0;
 	string response_body;
+	//! The middleware wrote response_body itself, so no error handler replaces it.
+	bool own_body = false;
 	vector<std::pair<string, string>> response_headers;
 	//! Total request deadline selected by quackapi_serve. The executor always
 	//! inherits a tighter active deadline when one is already installed.
@@ -80,7 +86,7 @@ bool QuackapiIsSafeResponseHeader(const string &name, const string &value);
 //! code must never interpolate request values into handler_sql.
 //!
 //! Available in both phases: $request_id, $method, $path, $route, $group,
-//! $client_ip, $auth_subject, $headers_json, $query_json, $body.
+//! $client_ip, $auth_subject, $headers_json, $query_json, $path_json, $body.
 //! AFTER additionally receives $status and $elapsed_ms. Values that are not
 //! available (for example $auth_subject on a public route) bind SQL NULL.
 //!
@@ -127,10 +133,16 @@ public:
 	//! DROP MIDDLEWARE. Returns false if absent.
 	bool Drop(const string &name);
 	//! Applicable snapshot in deterministic lifecycle order. BEFORE runs global
-	//! then group middleware; AFTER runs group then global middleware.
+	//! then group middleware; AFTER runs group then global middleware, AFTER ALL included.
 	vector<QuackapiMiddleware> Snapshot(QuackapiMiddlewarePhase phase, const string &group_name);
 	//! Full registration-order snapshot for quackapi_middlewares().
 	vector<QuackapiMiddleware> SnapshotAll();
+	//! As QuackapiState::EditDefinitions.
+	template <class EDIT>
+	void EditDefinitions(EDIT edit) {
+		std::lock_guard<std::mutex> lock(mutex);
+		edit(middlewares);
+	}
 
 private:
 	std::mutex mutex;

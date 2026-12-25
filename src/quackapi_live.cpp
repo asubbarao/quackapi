@@ -278,6 +278,20 @@ bool QuackapiServingScope::Cancelled() {
 	return worker_slot->active && worker_slot->request.cancelled;
 }
 
+void QuackapiServingScope::Identify(const QuackapiActiveRequest &named) {
+	if (!worker_slot) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(worker_slot->mutex);
+	auto &request = worker_slot->request;
+	request.request_id = named.request_id;
+	request.method = named.method;
+	request.path = named.path;
+	request.client_ip = named.client_ip;
+	request.route_name = named.route_name;
+	request.route_path = named.route_path;
+}
+
 void QuackapiServingScope::Querying(const QuackapiQueryDeadline &deadline) {
 	auto query = deadline.State().lock();
 	if (!worker_slot || !query) {

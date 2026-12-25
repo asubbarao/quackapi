@@ -179,18 +179,21 @@ void QuackapiState::AddTableApi(const string &table, const vector<QuackapiRoute>
 	{
 		std::lock_guard<std::mutex> lock(routes_mutex);
 		auto proposed = routes;
+		auto existing = std::find_if(routes.begin(), routes.end(),
+		                             [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); });
 		if (or_replace) {
 			dropped = EraseTableApi(proposed, table);
+		} else if (existing != routes.end()) {
+			throw InvalidInputException(
+			    "Table \"%s\" already has an API, with %s %s, and can have only one. CREATE OR REPLACE API FOR TABLE "
+			    "takes its place. For a second one next to it, make a view of the table or write the routes yourself",
+			    table, existing->method, existing->pattern);
 		}
 		// OR REPLACE replaces the table's own routes, which are gone by now, and never another one.
 		for (auto &route : new_routes) {
 			auto other = FindNamed(proposed, route.name);
 			if (other == proposed.end()) {
 				continue;
-			}
-			if (IsTableApiRoute(*other, table)) {
-				throw InvalidInputException("Table \"%s\" already has an API — use CREATE OR REPLACE API FOR TABLE",
-				                            table);
 			}
 			throw InvalidInputException(
 			    "The API for table \"%s\" needs the route name \"%s\", which another route has: "

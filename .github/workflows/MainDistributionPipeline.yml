@@ -177,6 +177,12 @@ jobs:
       - name: Verify the README and example commands
         run: python3 test/python/test_examples.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify the shop example
+        run: python3 test/python/test_example_shop.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify the chat example
+        run: python3 test/python/test_example_chat.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify a port in use is reported
         run: python3 test/python/test_port_in_use.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
@@ -193,6 +199,9 @@ jobs:
 
       - name: Verify streamed rows
         run: python3 test/python/test_stream_rows.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify event streams and WebSockets
+        run: python3 test/python/test_streams.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify the cache, static files, pages and stopping
         run: python3 test/python/test_cache_files_pages.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
@@ -252,6 +261,11 @@ jobs:
         run: |
           uv run --with duckdb==2.0.0 python -c "import duckdb; con = duckdb.connect(); con.execute('INSTALL httpfs'); con.close()"
           uv run --with duckdb==2.0.0 python test/python/test_http_pool_shutdown.py build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify the FastAPI example against its port
+        run: >
+          uv run --no-project --with-requirements examples/from-fastapi/original/requirements.txt
+          python test/python/test_example_from_fastapi.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify the admin page in Chrome
         run: uv run --with playwright==1.56.0 python test/python/test_admin_page_browser.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension

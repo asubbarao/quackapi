@@ -51,6 +51,22 @@ Outside a transaction there is no "before", so only `ok`, `broken` and `unknown`
 
 It finds what DuckDB can know without running the query. A cast that fails on some rows, or a filter that now matches nothing, needs a replay.
 
+### Ship the change
+
+`CREATE ROUTE` checks its SQL against the committed tables, so a renamed column and the route that reads it cannot go live in one step. Go in three, and every request is answered throughout:
+
+```sql
+ALTER TABLE items ADD COLUMN price_cents INTEGER;                          -- 1. add the new column
+UPDATE items SET price_cents = price * 100;
+CREATE OR REPLACE ROUTE item GET '/items/:id' AS                           -- 2. move the routes
+  SELECT id, name, price_cents FROM items WHERE id = $id::INTEGER;
+CREATE OR REPLACE ROUTE add_item POST '/items' STATUS 201 AS
+  INSERT INTO items (id, name, price_cents) VALUES ($id, $name, $price_cents) RETURNING id, name;
+ALTER TABLE items DROP COLUMN price;                                       -- 3. remove the old column
+```
+
+`CREATE`, `ALTER` and `DROP` statements of quackapi hold for every request at once, also inside a transaction. `ROLLBACK` takes them back. While the transaction is open, such statements on other connections are refused, so keep it short. Do not try out the `DROP` of a [policy](policies.md) or a login on a live server: the data is open until the `ROLLBACK`.
+
 ### Try several changes
 
 Put the changes in a table and let one query try them. Each one runs in its own transaction, after the one before it is finished, and is never committed:

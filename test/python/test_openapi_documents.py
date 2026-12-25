@@ -10,6 +10,7 @@ Usage: uv run --with openapi-spec-validator==0.9.0 --with openapi-python-client=
 
 import http.client
 import json
+import os
 import re
 import socket
 import subprocess
@@ -21,8 +22,10 @@ from pathlib import Path
 import jsonschema
 from openapi_spec_validator import validate
 
-DUCKDB, EXTENSION = sys.argv[1:3]
+DUCKDB, EXTENSION = (str(Path(name).resolve()) for name in sys.argv[1:3])
 ROOT = Path(__file__).resolve().parents[2]
+# What the examples read from the environment.
+SECRETS = ("SHOP_ADMIN_EMAIL", "SHOP_ADMIN_PASSWORD", "SHOP_SECRET", "CHAT_SECRET", "CONDUIT_SECRET")
 
 ROUTES = """
 CREATE TYPE genre AS ENUM ('fiction', 'science');
@@ -83,7 +86,7 @@ REQUESTS = [
 
 
 class Server:
-    def __init__(self, sql, error_format):
+    def __init__(self, sql, error_format, folder=ROOT):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
@@ -94,6 +97,8 @@ class Server:
             stdout=self.log,
             stderr=self.log,
             text=True,
+            cwd=folder,
+            env={**os.environ, **{name: "at-least-32-characters-of-a-test-secret" for name in SECRETS}},
         )
         self.process.stdin.write(f"LOAD '{EXTENSION}';\n{sql}\nFROM quackapi_serve({self.port}, ")
         self.process.stdin.write(f"http_client := 'httplib', error_format := '{error_format}');\n")
@@ -180,11 +185,11 @@ def main():
             assert {"client.models.genre", "client.models.author"} <= set(modules), modules
             check_answers(server, document, error_format)
         print(f"ok: {len(REQUESTS)} answers are as described with error_format {error_format}")
-        for path in sorted(ROOT.glob("examples/**/*.sql")):
-            with Server(example_sql(path), error_format) as server:
+        for path in sorted([*ROOT.glob("examples/*.sql"), *ROOT.glob("examples/*/app.sql")]):
+            with Server(example_sql(path), error_format, path.parent) as server:
                 document = server.document()
-                check_document(document, path.name)
-                check_client(document, path.name)
+                check_document(document, str(path))
+                check_client(document, str(path))
             print(f"ok: {path.relative_to(ROOT)} with error_format {error_format}")
 
 

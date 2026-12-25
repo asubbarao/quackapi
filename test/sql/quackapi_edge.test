@@ -286,3 +286,42 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/broken', hide_errors 
 
 statement ok
 DROP ROUTE broken;
+
+# Neither do a 409 and a 422 tell what the SQL or another row looks like.
+statement ok
+CREATE TABLE hidden_people (who VARCHAR PRIMARY KEY, age INTEGER NOT NULL CHECK (age < 150));
+
+statement ok
+INSERT INTO hidden_people VALUES ('ann', 40);
+
+statement ok
+CREATE ROUTE hidden_cast GET '/hidden-cast/:n' AS SELECT (who || $n)::INTEGER AS n FROM hidden_people;
+
+statement ok
+CREATE ROUTE hidden_add POST '/hidden-add' PARAM age INTEGER DEFAULT NULL AS
+  INSERT INTO hidden_people SELECT who || CASE WHEN $age = 1 THEN '' ELSE 'x' END, $age FROM hidden_people RETURNING age;
+
+query II
+SELECT status, decode(body) LIKE '%annzz%' FROM quackapi_request('GET', '/hidden-cast/zz');
+----
+422	true
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/hidden-cast/zz', hide_errors := true);
+----
+422	{"detail":[{"loc":["path","n"],"msg":"Input should be a valid value for this field","type":"value_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/hidden-add', '{"age":1}', hide_errors := true);
+----
+409	{"detail":"This conflicts with data that is already there"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/hidden-add', '{"age":200}', hide_errors := true);
+----
+422	{"detail":[{"loc":["body"],"msg":"A value is not allowed","type":"value_error"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/hidden-add', '{}', hide_errors := true);
+----
+422	{"detail":[{"loc":["body","age"],"msg":"Input should not be null","type":"not_null"}]}

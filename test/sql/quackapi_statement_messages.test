@@ -343,7 +343,7 @@ LOGIN requires ISSUER, CLIENT_ID, CALLBACK and SESSION; missing CLIENT_ID
 statement error
 CREATE LOGIN l AT '/login' (NOPE 'x');
 ----
-LOGIN has no option NOPE; it has ISSUER, CLIENT_ID, CLIENT_SECRET, CALLBACK, SCOPE, CLAIMS, RETURN_TO, SESSION, ALGORITHM, EXPIRES
+LOGIN has no option NOPE; it has CLIENT_SECRET, ISSUER, CLIENT_ID, CALLBACK, SCOPE, CLAIMS, RETURN_TO, SESSION, ALGORITHM, EXPIRES
 
 statement error
 DROP LOGIN a b;
@@ -410,7 +410,7 @@ HEADER expects a quoted string that is not empty
 statement error
 CREATE AUTH x AS HMAC (STYLE github, SECRET 'x', PREVIOUS_SECRET '');
 ----
-PREVIOUS_SECRET expects a quoted string that is not empty
+PREVIOUS_SECRET must not be empty
 
 statement error
 DROP AUTH a b;
@@ -452,7 +452,7 @@ REQUIRE expects a name
 statement error
 CREATE MOUNT m AT '/m' TO 'http://x' NOPE;
 ----
-Unexpected token in CREATE MOUNT, expected REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>' or CORS '<origins>'
+Unexpected token in CREATE MOUNT, expected REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>', CORS '<origins>' or WITH (header = '<name>: <value>', forward_credential = true)
 
 statement error
 DROP MOUNT a b;
