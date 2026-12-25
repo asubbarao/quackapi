@@ -150,9 +150,15 @@ QuackapiConnectionPool::~QuackapiConnectionPool() {
 	shutdown();
 }
 
-size_t QuackapiConnectionPool::Wanted() const {
+constexpr std::chrono::seconds QuackapiConnectionPool::HELD_UP;
+
+size_t QuackapiConnectionPool::Most() const {
+	return limits.max_workers + (HeldUp() ? limits.reserve : 0);
+}
+
+size_t QuackapiConnectionPool::Wanted() {
 	const auto open_streams = streams.load(std::memory_order_acquire);
-	size_t held_up = 0, receiving = 0;
+	size_t held_up = 0, receiving = 0, hung = 0;
 	const auto now = Now();
 	for (auto &worker : staff) {
 		const auto busy_since = worker.busy_since.load(std::memory_order_relaxed);
@@ -163,11 +169,14 @@ size_t QuackapiConnectionPool::Wanted() const {
 			receiving += busy_since < now - Ticks(std::chrono::milliseconds(RECEIVING_MS));
 		} else {
 			held_up += busy_since < now - Ticks(std::chrono::milliseconds(HELD_UP_MS));
+			hung += busy_since < now - Ticks(HELD_UP);
 		}
 	}
 	// Threads that wait for a client do no work, so there may be as many of them as there may be streams.
 	receiving = std::min(receiving, limits.max_streams - std::min(open_streams, limits.max_streams));
-	return std::min(limits.workers + held_up, limits.max_workers) + open_streams + receiving;
+	const bool all_hang = limits.reserve > 0 && hung >= limits.max_workers;
+	hanging.store(all_hang, std::memory_order_relaxed);
+	return std::min(limits.workers + held_up, Most()) + open_streams + receiving;
 }
 
 void QuackapiConnectionPool::Staff() {
@@ -275,7 +284,7 @@ void QuackapiConnectionPool::TakePlace(Worker &self) {
 				           !worker.receiving.load(std::memory_order_relaxed) &&
 				           !worker.streaming.load(std::memory_order_relaxed);
 			}
-			const bool free = working < limits.max_workers;
+			const bool free = working < Most();
 			if (free) {
 				self.waiting = false;
 				break;

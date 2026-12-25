@@ -184,6 +184,8 @@ static void QuackapiBlockUntilStopped(ClientContext &context, int32_t port) {
 	const bool inside_request = InsideRequest(context);
 	auto &valid = ValidChecker::Get(*context.db);
 	string broken;
+	// A request may have stopped the server it runs on, and started another one on the same port.
+	const auto stopped_before = state.CountStoppedServers();
 	while (state.HasServerOnPort(port)) {
 		if (valid.IsInvalidated()) {
 			// For example after a full disk. DuckDB refuses every query until the file is opened again, so all that a
@@ -205,7 +207,7 @@ static void QuackapiBlockUntilStopped(ClientContext &context, int32_t port) {
 	}
 	// The caller may end the process as soon as this query returns. A worker still inside a request would then run in a
 	// database and shell that are being torn down. A request that serves cannot wait for the server it is running on.
-	state.WaitForStoppedServers(inside_request ? port : 0);
+	state.WaitForStoppedServers(inside_request ? port : 0, inside_request ? stopped_before : 0);
 	if (!broken.empty()) {
 		throw IOException("quackapi stopped, because DuckDB has to open the database again: %s", broken);
 	}

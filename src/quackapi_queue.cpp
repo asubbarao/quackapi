@@ -266,6 +266,7 @@ int64_t EnqueueJob(DatabaseInstance &db, const string &queue_name, const string 
 //! a queue-wide "live lease" gate: one active job must never delay recovery of
 //! another job whose lease already expired.
 void RecoverExpiredJobs(Connection &con, const string &queue_name) {
+	const auto others = QuackapiState::Get(*con.context->db).HeldJobs().Others();
 	// A legacy database can contain an exhausted pending row from the old expiry
 	// path. Dead-letter it before claiming so an upgrade cannot create attempt
 	// max_attempts + 1.
@@ -285,8 +286,8 @@ void RecoverExpiredJobs(Connection &con, const string &queue_name) {
 	                       "updated_at = " QUACKAPI_UTC_NOW ", worker_id = NULL, "
 	                       "last_error = 'visibility lease expired after maximum attempts' "
 	                       "WHERE queue = %s AND status = 'running' "
-	                       "AND visible_at <= " QUACKAPI_UTC_NOW " AND attempts >= max_attempts",
-	                       QuackapiQuoteLiteral(queue_name));
+	                       "AND visible_at <= " QUACKAPI_UTC_NOW " AND attempts >= max_attempts AND %s",
+	                       QuackapiQuoteLiteral(queue_name), others);
 	auto exhausted_running = con.Query(exhausted_running_sql);
 	CheckQuery(exhausted_running, "dequeue exhausted-running sweep");
 
@@ -294,8 +295,8 @@ void RecoverExpiredJobs(Connection &con, const string &queue_name) {
 	    StringUtil::Format("UPDATE quackapi_jobs SET status = 'pending', visible_at = " QUACKAPI_UTC_NOW ", "
 	                       "updated_at = " QUACKAPI_UTC_NOW ", worker_id = NULL "
 	                       "WHERE queue = %s AND status = 'running' "
-	                       "AND visible_at <= " QUACKAPI_UTC_NOW " AND attempts < max_attempts",
-	                       QuackapiQuoteLiteral(queue_name));
+	                       "AND visible_at <= " QUACKAPI_UTC_NOW " AND attempts < max_attempts AND %s",
+	                       QuackapiQuoteLiteral(queue_name), others);
 	auto retry = con.Query(retry_sql);
 	CheckQuery(retry, "dequeue expiry sweep");
 }
@@ -316,7 +317,7 @@ unique_ptr<QueryResult> ClaimPendingJobs(Connection &con, const string &queue_na
 	                       "  WHERE queue = %s "
 	                       "    AND status = 'pending' "
 	                       "    AND attempts < max_attempts "
-	                       "    AND visible_at <= " QUACKAPI_UTC_NOW " "
+	                       "    AND " QUACKAPI_JOB_DUE " "
 	                       "    AND (%s) "
 	                       "  ORDER BY id LIMIT %d"
 	                       ") "
@@ -608,6 +609,36 @@ vector<QueueEntry> SnapshotQueueEntries(ClientContext &context, const vector<Val
 // The same calls for quackapi's own workers
 //===--------------------------------------------------------------------===//
 
+std::shared_ptr<void> QuackapiHeldJobs::Hold(int64_t job_id) {
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		ids.insert(job_id);
+	}
+	auto self = shared_from_this();
+	return std::shared_ptr<void>(nullptr, [self, job_id](void *) {
+		std::lock_guard<std::mutex> guard(self->mutex);
+		self->ids.erase(job_id);
+	});
+}
+
+string QuackapiHeldJobs::Others() {
+	std::lock_guard<std::mutex> guard(mutex);
+	if (ids.empty()) {
+		return "true";
+	}
+	string list;
+	for (auto id : ids) {
+		list += (list.empty() ? "" : ", ") + std::to_string(id);
+	}
+	return "id NOT IN (" + list + ")";
+}
+
+string QuackapiJobsToClaim(DatabaseInstance &db) {
+	return "((status = 'pending' AND " QUACKAPI_JOB_DUE ") OR (status = 'running' AND visible_at <= " QUACKAPI_UTC_NOW
+	       " AND " +
+	       QuackapiState::Get(db).HeldJobs().Others() + "))";
+}
+
 void QuackapiEnsureQueue(DatabaseInstance &db, const QuackapiQueue &defaults) {
 	EnsureQuackapiJobsTable(db);
 	auto &state = QuackapiState::Get(db);
@@ -625,8 +656,8 @@ bool QuackapiClaimJob(DatabaseInstance &db, const QuackapiQueue &queue, const st
                       QuackapiDelivery &delivery) {
 	Connection con(db);
 	// Most polls find nothing: look before taking the lock and writing.
-	auto due = con.Query("SELECT 1 FROM quackapi_jobs WHERE queue = " + QuackapiQuoteLiteral(queue.name) +
-	                     " AND status IN ('pending', 'running') AND visible_at <= " QUACKAPI_UTC_NOW " LIMIT 1");
+	auto due = con.Query("SELECT 1 FROM quackapi_jobs WHERE queue = " + QuackapiQuoteLiteral(queue.name) + " AND " +
+	                     QuackapiJobsToClaim(db) + " LIMIT 1");
 	CheckQuery(due, "poll");
 	if (due->RowCount() == 0) {
 		return false;
@@ -642,6 +673,7 @@ bool QuackapiClaimJob(DatabaseInstance &db, const QuackapiQueue &queue, const st
 	delivery.payload = res->Collection().GetValue(2, 0).GetValue<string>();
 	delivery.generation = res->Collection().GetValue(8, 0).GetValue<int64_t>();
 	delivery.max_attempts = res->Collection().GetValue(5, 0).GetValue<int32_t>();
+	delivery.held = QuackapiState::Get(db).HeldJobs().Hold(delivery.job_id);
 	return true;
 }
 
@@ -687,6 +719,14 @@ bool QuackapiRenewJob(DatabaseInstance &db, const QuackapiDelivery &delivery) {
 // Public registration
 //===--------------------------------------------------------------------===//
 
+void QuackapiWritesElsewhere(ClientContext &, FunctionModifiedDatabasesInput &input) {
+	for (auto &entry : input.properties.modified_databases) {
+		if (entry.second.modifications.DeleteData()) {
+			entry.second.modifications |= DatabaseModificationType::SEQUENCE;
+		}
+	}
+}
+
 ParserExtension QueueDdlParserExtension() {
 	return QuackapiStatement<QueueStatement>::Extension<QueueDdlParse>();
 }
@@ -694,6 +734,7 @@ ParserExtension QueueDdlParserExtension() {
 // Mutations must run at execution time, never during planning or constant folding.
 static ScalarFunction QueueMutation(ScalarFunction function) {
 	function.SetVolatile();
+	function.SetModifiedDatabasesCallback(QuackapiWritesElsewhere);
 	return function;
 }
 

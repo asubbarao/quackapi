@@ -180,11 +180,13 @@ void QuackapiQueryDeadline::Start(Connection &connection, QuackapiClock::time_po
 	state->parent = parent;
 	state->deadline = deadline;
 	state->budget = BudgetFor(connection);
+	// First, because it throws when the system has no thread for the watchdog. This guard is then never destroyed,
+	// and the thread must not be left with its deadline.
+	Deadlines().Add(state);
 	state->budget_previous = state->budget->deadline.exchange(deadline.time_since_epoch().count());
 	if (thread_affine) {
 		current_deadline = state->deadline;
 	}
-	Deadlines().Add(state);
 }
 QuackapiQueryDeadline::~QuackapiQueryDeadline() {
 	{

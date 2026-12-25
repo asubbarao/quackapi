@@ -66,3 +66,28 @@ Postgres drops idle connections, a request takes a new one. The exception is a
 once, because DuckDB may already have run another part of it. Set
 `pg_pool_health_check_query` to any other query, such as `SELECT 2`, to keep the
 check.
+
+## When Postgres restarts, moves or hangs
+
+After a restart, requests take new connections. Every connection is replaced
+after ten minutes (`pg_pool_max_lifetime_millis`), and the host name is looked up
+again then, so a failover through DNS needs no restart of the server.
+
+DuckDB remembers the columns of an attached table. A running server has it look
+again every 30 seconds, and at once when a column is gone, so after an
+`ALTER TABLE` in Postgres a route over an attached table may show the old columns
+for that long. `postgres_query` always sees the table as it is.
+
+`TIMEOUT` and `query_timeout_ms` can't interrupt a statement that waits for
+Postgres: the client gets its 504 only when Postgres answers. Let Postgres end
+long statements, and let the connection notice a dead host:
+
+```sql
+ATTACH 'host=db dbname=shop connect_timeout=5 tcp_user_timeout=15000 options=''-c statement_timeout=30s'''
+  AS pg (TYPE postgres);
+```
+
+If Postgres accepts connections and never answers, requests wait. Once all
+128 threads do, further requests for the same routes get a 503 with `Retry-After: 5`,
+so that routes without Postgres still answer. A fixed `worker_threads` leaves no
+threads for that.

@@ -679,24 +679,33 @@ OperatorResultType KeyFunctionExec(ExecutionContext &context, TableFunctionInput
 	}
 	local.answered = true;
 	const auto count = arguments.size();
-	for (idx_t row = 0; row < count; row++) {
-		vector<string> positional;
-		for (idx_t i = 0; i < info.arguments.size(); i++) {
-			auto value = arguments.GetValue(i, row);
-			if (value.IsNull() || value.ToString().empty()) {
-				throw InvalidInputException("%s: %s must not be empty", bind_data.function, info.arguments[i]);
+	try {
+		for (idx_t row = 0; row < count; row++) {
+			vector<string> positional;
+			for (idx_t i = 0; i < info.arguments.size(); i++) {
+				auto value = arguments.GetValue(i, row);
+				if (value.IsNull() || value.ToString().empty()) {
+					throw InvalidInputException("%s: %s must not be empty", bind_data.function, info.arguments[i]);
+				}
+				positional.push_back(value.ToString());
 			}
-			positional.push_back(value.ToString());
+			auto values = bind_data.constants;
+			for (idx_t i = info.arguments.size(); i < arguments.ColumnCount(); i++) {
+				values.push_back(arguments.GetValue(i, row));
+			}
+			auto options = ReadOptions(bind_data.function, bind_data.options, values, NowMicros());
+			auto columns = info.run(context.client, positional, options);
+			for (idx_t i = 0; i < columns.size(); i++) {
+				output.SetValue(i, row, columns[i]);
+			}
 		}
-		auto values = bind_data.constants;
-		for (idx_t i = info.arguments.size(); i < arguments.ColumnCount(); i++) {
-			values.push_back(arguments.GetValue(i, row));
+	} catch (...) {
+		// The keys of the rows before it have changed, and must not change back at a restart.
+		try {
+			QuackapiKeepSaved(context.client);
+		} catch (const std::exception &) { // NOLINT: the server tries again
 		}
-		auto options = ReadOptions(bind_data.function, bind_data.options, values, NowMicros());
-		auto columns = info.run(context.client, positional, options);
-		for (idx_t i = 0; i < columns.size(); i++) {
-			output.SetValue(i, row, columns[i]);
-		}
+		throw;
 	}
 	output.SetChildCardinality(count);
 	QuackapiKeepSaved(context.client);

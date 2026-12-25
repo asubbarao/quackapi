@@ -76,103 +76,112 @@ bool ApplyQuackapiServeThreads(ClientContext &context, const string &threads) {
 	return false;
 }
 
-//! How many connections an attached database's pool keeps for a server with that many workers.
-static int32_t QuackapiPoolSize(int32_t workers) {
-	return workers * 2;
-}
+//! The connection pools of one of DuckDB's database extensions, and what it calls their settings.
+struct DatabasePools {
+	const char *title;
+	const char *extension;
+	const char *acquire_mode;
+	const char *size;
+	const char *lifetime;
+	//! What it runs before and after every use of a connection, or nullptr when that is nothing by default.
+	const char *health_check;
+};
 
-//! Fit the connection pools of attached Postgres databases to a server.
-static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts, vector<string> &applied) {
+static constexpr DatabasePools POSTGRES_POOLS = {"Postgres",
+                                                 "postgres",
+                                                 "pg_pool_acquire_mode",
+                                                 "pg_pool_max_connections",
+                                                 "pg_pool_max_lifetime_millis",
+                                                 "pg_pool_health_check_query"};
+static constexpr DatabasePools MYSQL_POOLS = {
+    "MySQL", "mysql", "mysql_pool_acquire_mode", "mysql_pool_size", "mysql_pool_connection_max_lifetime_millis",
+    nullptr};
+
+//! How long a connection to another database is used before a new one takes its place: ten minutes.
+static constexpr const char *POOLED_LIFETIME_MILLIS = "600000";
+
+//! Fit the connection pools of attached databases to a server.
+static void TunePools(Connection &con, const QuackapiServeOptions &opts, const DatabasePools &pools,
+                      vector<string> &applied) {
 	string err;
-	const auto workers =
-	    opts.worker_threads > 0 ? opts.worker_threads : static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS);
-
+	const string configure = string(pools.extension) + "_configure_pool";
 	// WHY: the pool keeps 1.5 connections per core, sized for a few parallel scans. A server with more concurrent
-	// requests than that opens a new Postgres connection and logs in for most of them, because a connection
+	// requests than that opens a new connection and logs in for most of them, because a connection
 	// returned to a full pool is closed. In the 'force' mode the number only says how many connections to keep,
 	// so raising it never opens one more. In the other modes it is a limit someone chose: leave it.
 	// Two per worker: QuackapiKeptConnections holds up to half of them back for the handlers that are one
-	// postgres_query call, and the other half is for every other request.
-	const auto wanted = QuackapiPoolSize(workers);
-	const string too_small =
-	    StringUtil::Format("acquire_mode = 'force' AND max_connections BETWEEN 1 AND %d", wanted - 1);
-	// WHY: each request pinged Postgres with this query up to four times. A connection that died while idle shows
-	// at its first statement instead, where the request takes another connection.
-	const string pinged = "health_check_query = 'SELECT 1'";
+	// postgres_query or mysql_query call, and the other half is for every other request.
+	const auto wanted =
+	    2 * (opts.worker_threads > 0 ? opts.worker_threads : static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS));
 
-	// Databases attached after this inherit the settings.
-	auto settings = con.Query("SELECT current_setting('pg_pool_acquire_mode') AS acquire_mode, "
-	                          "current_setting('pg_pool_max_connections') AS max_connections, "
-	                          "current_setting('pg_pool_health_check_query') AS health_check_query");
+	struct Change {
+		string setting;
+		string argument;
+		string value;
+		//! Of current_setting('x') or of a pool's column.
+		string when;
+		string pool_when;
+	};
+	auto setting = [](const char *name) {
+		return string("current_setting('") + name + "')";
+	};
+	vector<Change> changes;
+	const auto too_small = StringUtil::Format(" BETWEEN 1 AND %d", wanted - 1);
+	changes.push_back({pools.size, "max_connections", std::to_string(wanted),
+	                   setting(pools.acquire_mode) + " = 'force' AND " + setting(pools.size) + too_small,
+	                   "acquire_mode = 'force' AND max_connections" + too_small});
+	// WHY: a busy connection was never replaced, so after a switch to another host under the same name the server went
+	// on reading the old one for as long as that ran.
+	changes.push_back({pools.lifetime, "max_lifetime_millis", POOLED_LIFETIME_MILLIS, setting(pools.lifetime) + " = 0",
+	                   "coalesce(max_lifetime_millis, 0) = 0"});
+	if (pools.health_check) {
+		// WHY: each request pinged the database with this query up to four times. A connection that died while idle
+		// shows at its first statement instead, where the request takes another connection.
+		const string pinged = " = 'SELECT 1'";
+		changes.push_back({pools.health_check, "health_check_query", "''", setting(pools.health_check) + pinged,
+		                   "health_check_query" + pinged});
+	}
+
+	vector<string> settings_due, pool_due;
+	for (auto &change : changes) {
+		settings_due.push_back("coalesce(" + change.when + ", false)");
+		pool_due.push_back("coalesce(" + change.pool_when + ", false)");
+	}
+	auto settings = con.Query("SELECT " + StringUtil::Join(settings_due, ", "));
 	if (settings->HasError() || settings->RowCount() != 1) {
-		return; // The postgres extension is not loaded.
+		return; // The extension is not loaded.
 	}
-	auto current = settings->Fetch();
-	const auto max_connections = current->GetValue(1, 0).GetValue<int64_t>();
-	if (current->GetValue(0, 0).ToString() == "force" && max_connections >= 1 && max_connections < wanted) {
-		RunSet(con, StringUtil::Format("SET GLOBAL pg_pool_max_connections = %d", wanted), err);
-	}
-	if (current->GetValue(2, 0).ToString() == "SELECT 1") {
-		RunSet(con, "SET GLOBAL pg_pool_health_check_query = ''", err);
+	// Databases attached after this inherit the settings.
+	auto due = settings->Fetch();
+	for (idx_t i = 0; i < changes.size(); i++) {
+		if (due->GetValue(i, 0).GetValue<bool>()) {
+			RunSet(con, "SET GLOBAL " + changes[i].setting + " = " + changes[i].value, err);
+		}
 	}
 
-	auto pools = con.Query("SELECT catalog_name, " + too_small + ", " + pinged + " FROM postgres_configure_pool()");
-	if (pools->HasError()) {
+	auto attached = con.Query("SELECT catalog_name, " + StringUtil::Join(pool_due, ", ") + " FROM " + configure + "()");
+	if (attached->HasError()) {
 		return;
 	}
-	auto rows = pools->Collection().GetRows();
+	auto rows = attached->Collection().GetRows();
 	for (idx_t row = 0; row < rows.size(); row++) {
 		auto name = rows.GetValue(0, row).ToString();
-		string changes;
-		if (rows.GetValue(1, row).GetValue<bool>()) {
-			changes += StringUtil::Format(", max_connections := %d", wanted);
+		string arguments;
+		for (idx_t i = 0; i < changes.size(); i++) {
+			if (rows.GetValue(i + 1, row).GetValue<bool>()) {
+				arguments += ", " + changes[i].argument + " := " + changes[i].value;
+			}
 		}
-		if (rows.GetValue(2, row).GetValue<bool>()) {
-			changes += ", health_check_query := ''";
-		}
-		if (changes.empty()) {
+		if (arguments.empty()) {
 			continue;
 		}
-		if (RunSet(con, "FROM postgres_configure_pool(catalog_name := " + Value(name).ToSQLString() + changes + ")",
-		           err)) {
-			applied.push_back("postgres pool " + name + changes +
-			                  " (WHY: keep two connections per worker, without a ping before and after every use)");
+		if (RunSet(con, "FROM " + configure + "(catalog_name := " + Value(name).ToSQLString() + arguments + ")", err)) {
+			applied.push_back(string(pools.extension) + " pool " + name + arguments +
+			                  " (WHY: keep two connections per worker, follow the host name when it moves to another "
+			                  "server, and don't ping before and after every use)");
 		} else {
-			fprintf(stderr, "quackapi: could not configure the Postgres pool of %s: %s\n", name.c_str(), err.c_str());
-		}
-	}
-}
-
-//! The same for attached MySQL databases, whose pool keeps 1.5 connections per core too.
-static void TuneMySQLPools(Connection &con, const QuackapiServeOptions &opts, vector<string> &applied) {
-	string err;
-	const auto wanted = QuackapiPoolSize(
-	    opts.worker_threads > 0 ? opts.worker_threads : static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS));
-	auto settings = con.Query("SELECT current_setting('mysql_pool_acquire_mode') AS acquire_mode, "
-	                          "current_setting('mysql_pool_size') AS max_connections");
-	if (settings->HasError() || settings->RowCount() != 1) {
-		return; // The mysql extension is not loaded.
-	}
-	auto current = settings->Fetch();
-	const auto max_connections = current->GetValue(1, 0).GetValue<int64_t>();
-	if (current->GetValue(0, 0).ToString() == "force" && max_connections >= 1 && max_connections < wanted) {
-		RunSet(con, StringUtil::Format("SET GLOBAL mysql_pool_size = %d", wanted), err);
-	}
-	auto pools = con.Query(StringUtil::Format("SELECT catalog_name FROM mysql_configure_pool() WHERE acquire_mode = "
-	                                          "'force' AND max_connections BETWEEN 1 AND %d",
-	                                          wanted - 1));
-	if (pools->HasError()) {
-		return;
-	}
-	auto rows = pools->Collection().GetRows();
-	for (idx_t row = 0; row < rows.size(); row++) {
-		auto name = rows.GetValue(0, row).ToString();
-		const auto changes = StringUtil::Format(", max_connections := %d", wanted);
-		if (RunSet(con, "FROM mysql_configure_pool(catalog_name := " + Value(name).ToSQLString() + changes + ")",
-		           err)) {
-			applied.push_back("mysql pool " + name + changes + " (WHY: keep two connections per worker)");
-		} else {
-			fprintf(stderr, "quackapi: could not configure the MySQL pool of %s: %s\n", name.c_str(), err.c_str());
+			fprintf(stderr, "quackapi: could not configure the %s pool of %s: %s\n", pools.title, name.c_str(),
+			        err.c_str());
 		}
 	}
 }
@@ -433,8 +442,8 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 		                  "WHERE pushdown, not full ctid range scan)");
 	}
 
-	TunePostgresPools(con, opts, applied);
-	TuneMySQLPools(con, opts, applied);
+	TunePools(con, opts, POSTGRES_POOLS, applied);
+	TunePools(con, opts, MYSQL_POOLS, applied);
 	QuackapiKeepFreedMemory(applied);
 
 	// --- enable_http_metadata_cache ---
