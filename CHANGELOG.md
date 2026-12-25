@@ -8,6 +8,18 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Security
 
+- `hide_errors` also covers the database's words in 409 and 422 answers of routes, table APIs and GraphQL, which could
+  hold SQL and stored values.
+- `ROLLBACK` takes back what `CREATE`, `ALTER` and `DROP` of routes, policies, logins and every other definition
+  changed in the transaction. A dry run that dropped a row policy used to leave the rows open. With `quackapi_save()`,
+  the file is updated at `COMMIT`.
+- With a policy, `FROM 'other.db'` in a route is refused: it read a protected table out of a database file.
+- `IDEMPOTENT` on a webhook's signature header recognises a repeat however the signature is written (upper and lower
+  case, extra list entries), for every HMAC style.
+- `quackapi_webhook_secret` and `quackapi_send_webhook` take an endpoint ID, so two customers who enter the same
+  address get different secrets. Secrets without an ID stay the same.
+- `quackapi_verify_password` answers `false`, never `NULL`, for a missing hash or password, so that a check written as
+  `NOT quackapi_verify_password(...)` refuses too.
 An audit of the whole server. Each hole was tried out before it was closed, and each has a test ([#128]).
 
 - **Row policies**: errors and column statistics no longer reveal rows that a policy hides, such as a failed cast that
@@ -63,6 +75,33 @@ A second audit found these, also each with a test:
 
 ### Added
 
+- `CREATE MIDDLEWARE … AFTER ALL` also runs for requests that were refused before the handler, such as 401, 403, 404
+  and 429, so it can keep an audit log.
+- Middleware: `$path_json`, what the path captured. The names in `$headers_json` are in lower case now.
+- `$query_string` in a handler is the query as the client wrote it, for example to keep it in a redirect.
+- `CREATE ROUTE … GET '' GROUP g` answers at the prefix of the group.
+- `PAGINATE` works with `FORMAT arrow` and `parquet`, and with those types in `Accept`.
+- `set_cookie` and the values of `response_headers` can be lists: one header for each element. Two `set_cookie`
+  columns add up.
+- `quackapi_restore(api_keys := ['customers'])` restores only the API keys of these auth schemes, for an API whose
+  routes are in a script.
+- `quackapi_run_route('name', params, claims)` runs a route from SQL without a sign-in, for schedules and to start
+  `ASYNC` jobs per row; a 4xx or 5xx answer is an error.
+- `DELETE /jobs/<id>` cancels a background job, and `quackapi_cancel_request('job_…')` now also cancels one that
+  waits.
+- `$job_id`, `$job_attempt` and `quackapi_job_progress` in `ASYNC` handlers; `/jobs/<id>` shows `progress` and
+  `message`.
+- `quackapi_async_jobs()` lists background jobs with route, subject, status, attempts and error.
+- Priorities: `quackapi_enqueue(queue, payload, max_attempts, priority)` and `ASYNC (priority = 5)`.
+- The table `quackapi_webhook_attempts` logs every attempt to deliver a message.
+- Secrets from the environment: `SECRET getenv('NAME')` in `CREATE AUTH`, `CREATE LOGIN` (`CLIENT_SECRET`) and `CREATE
+  WEBHOOK`. A missing variable is an error that names it. `quackapi_save()` keeps the name, and a restart reads the
+  variable again ([guide](docs/guide/auth.md#keep-the-secret-out-of-your-sql)).
+- One database per tenant also for API keys: `CREATE AUTH … AS API_KEY (TENANT_CLAIM 'sub')`.
+- MCP tools have the descriptions and examples of their arguments.
+- New guides: [operating a running server](docs/guide/operating.md) and [HTML pages](docs/guide/html-pages.md). New
+  recipes: a `PATCH` that tells an absent field from `null`, a stored file under its own name, an LLM's answer while
+  it is written, and trying a busy service again.
 - A running server keeps a SQLite file open between the requests of a route that is one `sqlite_query` call, so the
   file's schema is not read again for every request. See [SQLite, MySQL and Parquet](docs/guide/sqlite-mysql-parquet.md).
 - `CREATE QUEUE … WITH (keep = '168h')` deletes `done` and `dead` jobs after that time.
@@ -180,6 +219,15 @@ A second audit found these, also each with a test:
 
 ### Changed
 
+- The 409 that remains after a write conflict has `Retry-After: 1` and says "Another request was writing the same data
+  at the same time. Send this request again". An error handler that matched DuckDB's own text needs a change.
+- `quackapi_error` in a stream answers with its own status before the first event. A WebSocket upgrade is refused with
+  that status; later it closes with 4000 plus the status, such as 4404.
+- `CREATE MOUNT … REQUIRE` no longer sends the key, token or password it checked on to the other server. `WITH
+  (forward_credential = true)` does. `WITH (header = '<name>: <value>')` sends a header of your own.
+- A server start prints one line. `log_level := 'debug'` lists every setting. `http_client := 'httplib'` no longer
+  prints DuckDB's deprecation warning.
+- `error` at `/jobs/<id>` is an object such as `{"detail": "try later"}`, no longer JSON inside text.
 - A server hands memory back to the system two seconds after requests or answers of a megabyte or more stop coming.
   It used to keep it for as long as it ran: 1.1 GB after 32 clients had each fetched a 12 MB answer, now 90 MB.
   See [Performance](docs/guide/performance.md#memory-after-large-requests).
@@ -248,6 +296,49 @@ A second audit found these, also each with a test:
 
 ### Fixed
 
+- Requests that meet a write conflict are now also run again when a `LET` unnests or adds a typed parameter, when the
+  handler reads `FROM unnest(…)`, `json_each` or `json_tree`, and when it calls `quackapi_sign_token` or
+  `quackapi_hash_password`.
+- Routes with `IDEMPOTENT` run again after a write conflict, like other routes.
+- `UPDATE … RETURNING` of a row that another table refers to: the 409 says to leave out `RETURNING` and `SELECT` the
+  row.
+- How to write updates and checks that hold when requests write at the same time. The stock example no longer loses
+  updates next to a table API.
+- Handlers that run again after a write conflict take turns, so fewer requests run out of time when many change one
+  row.
+- A WebSocket stream moves `$last_id` on after each row, as an event stream does, and no longer asks for it with a
+  422.
+- A browser that reconnects to a stream with `?last_id=` in its address goes on after the last event it got:
+  `Last-Event-ID` wins.
+- `FORMAT sse` sends each row as soon as DuckDB has it, instead of when many are ready.
+- `CREATE ERROR HANDLER` also answers for what middleware refuses, unless the middleware gives a `body` of its own.
+- `PAGINATE` and `CACHE` with a `$$` handler say what they need instead of reporting a syntax error.
+- How to check something before anything else in a handler, and why a check joined to the data can be skipped.
+- A middleware that writes, such as an audit `INSERT`, no longer needs `RETURNING`, and the log says why a middleware
+  failed.
+- `Range` works for `FORMAT binary` routes, with `If-Range`, and no longer changes any other answer. A handler that
+  answers 206 itself is sent as it is, and `Range` on a POST or one that makes no sense is ignored.
+- A 416 says how long the file is.
+- Uploaded files keep names with `;`, `=` or an escaped quote. A form without fields is accepted. A text value among
+  the files of an `UPLOAD[]` is a 422 instead of being dropped.
+- 400, 413, 414 and 416 have a JSON body like every other error, name the size limit for 413, are logged, and reach
+  `CREATE ERROR HANDLER`.
+- A compressed answer has a weak `ETag`.
+- `CREATE MOUNT` no longer adds a slash to its own path, and rewrites a `Location` with a query like any other.
+- With a row or masking policy, routes may use `read_parquet`, `read_csv` and `read_json` with file names written in
+  the route, `postgres_query` and `mysql_query`, quackapi's own lists such as `quackapi_api_keys()`, and recursive
+  queries.
+- The statement that binds a policy names the routes that it stops, and a signed-in client no longer reads that it is
+  unauthenticated.
+- A request that names another tenant's database gets 403 instead of 500, whether or not the database exists.
+- `CREATE API FOR TABLE` on a table of an attached database, or on a table that already has an API, says what to do
+  instead.
+- `quackapi_check()` names the column of a table API's parameter instead of `value_3`.
+- `quackapi_save()` makes the table for the use of API keys at once, so that cached answers are not dropped when the
+  first key is used.
+- `LET x AS SELECT quackapi_selfdispatch(…)` failed with "A table cannot be created with a 'TYPE' column".
+- Finishing a job in the same transaction as its work; `unnest(quackapi_selfdispatch(…))` runs the SQL once per field.
+- Examples in the guide to other extensions that did not run.
 - `CREATE ROUTE` refuses a `BODY TYPE` that is not JSON or has a type that does not exist or can't be read from JSON.
   It used to accept it, and every request failed.
 - `$n::UHUGEINT` and `$n::BIGNUM` refuse `1.5`, as the other whole number types do. They used to round it.

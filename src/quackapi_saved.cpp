@@ -1630,7 +1630,8 @@ string Problem(DatabaseInstance &, Connection &con, const QuackapiAuth &auth) {
 		           : UnreadProblem(auth.previous_secret, "only the new secret is accepted");
 	}
 	if (auth.secret.variable.empty()) {
-		return "its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again, together "
+		return "its secret is not saved, so every request is refused until CREATE OR REPLACE AUTH sets it again, "
+		       "together "
 		       "with the scheme's other options";
 	}
 	return UnreadProblem(auth.secret, "every request is refused");

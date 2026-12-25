@@ -302,7 +302,7 @@ CREATE ROUTE hidden_add POST '/hidden-add' PARAM age INTEGER DEFAULT NULL AS
   INSERT INTO hidden_people SELECT who || CASE WHEN $age = 1 THEN '' ELSE 'x' END, $age FROM hidden_people RETURNING age;
 
 query II
-SELECT status, decode(body) LIKE '%hidden_people%' FROM quackapi_request('GET', '/hidden-cast/zz');
+SELECT status, decode(body) LIKE '%annzz%' FROM quackapi_request('GET', '/hidden-cast/zz');
 ----
 422	true
 

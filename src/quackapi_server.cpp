@@ -4430,7 +4430,8 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 		}
 		fprintf(stderr, "quackapi: stream %s failed: %s\n", pending->stream.name.c_str(), error.Message().c_str());
 		ws.close(CloseStatus::InternalError,
-		         WebSocketCloseReason(options.edge.hide_errors ? string("Internal Server Error") : QuackapiWithoutSql(error.Message())));
+		         WebSocketCloseReason(options.edge.hide_errors ? string("Internal Server Error")
+		                                                       : QuackapiWithoutSql(error.Message())));
 	};
 	Value last_id;
 	// httplib waits 300 s for the rest of a started frame; a client stalled mid-frame
