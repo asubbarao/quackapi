@@ -119,6 +119,8 @@ const char *ScalarFor(const LogicalType &type) {
 	case LogicalTypeId::BIGINT:
 	case LogicalTypeId::UBIGINT:
 	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::BIGNUM:
 		return "BigInt";
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE:
@@ -128,6 +130,7 @@ const char *ScalarFor(const LogicalType &type) {
 	case LogicalTypeId::DATE:
 		return "Date";
 	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
 	case LogicalTypeId::TIME_TZ:
 		return "Time";
 	case LogicalTypeId::TIMESTAMP:
@@ -135,6 +138,7 @@ const char *ScalarFor(const LogicalType &type) {
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::TIMESTAMP_MS:
 	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
 		return "Timestamp";
 	case LogicalTypeId::UUID:
 		return "UUID";

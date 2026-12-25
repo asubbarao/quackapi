@@ -357,6 +357,10 @@ vector<string> QuackapiSplitPath(const string &path) {
 	return segments;
 }
 
+bool QuackapiIsWholeNumber(const LogicalType &type) {
+	return type.IsIntegral() || type.id() == LogicalTypeId::BIGNUM;
+}
+
 bool QuackapiMethodHasBody(const string &method) {
 	return method == "POST" || method == "PUT" || method == "PATCH";
 }

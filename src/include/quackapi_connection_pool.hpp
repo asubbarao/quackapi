@@ -60,6 +60,9 @@ struct QuackapiPoolLimits {
 	size_t workers;
 	//! The most there may be while others stand in for workers that a slow request holds up.
 	size_t max_workers;
+	//! On top of those, once all of them have hung for long: something they wait for does not answer, and no
+	//! interrupt reaches them. These still answer what does not wait for it, and refuse the rest (HeldUp).
+	size_t reserve = 0;
 	//! Connections beyond the workers.
 	size_t max_pending;
 	//! Open streams, which are on top of both.
@@ -94,6 +97,13 @@ public:
 	//! Called by a worker when it starts to read a request body, and when it has all of it. A client that takes long to
 	//! send one holds its thread, but not the place of a worker.
 	static void CurrentRequestReceives(bool receiving);
+
+	//! All of the workers have been on their requests for longer than HELD_UP. Another request of a kind that hangs
+	//! would only take one more.
+	bool HeldUp() const {
+		return hanging.load(std::memory_order_relaxed);
+	}
+	static constexpr std::chrono::seconds HELD_UP = std::chrono::seconds(5);
 
 	bool enqueue(std::function<void()> fn) override;
 	//! Answers the requests that already arrived, then joins the workers and closes the rest.
@@ -131,7 +141,9 @@ private:
 	//! the thread is to end. Short streams that follow one another would otherwise start a thread each.
 	bool Rest(Worker &self);
 	//! Threads to have now. The caller holds staff_mutex.
-	size_t Wanted() const;
+	size_t Wanted();
+	//! The most threads there may be on requests now, besides streams.
+	size_t Most() const;
 	//! Collects up to `capacity` (at most 2) readable connections; 0 on timeout, wake-up or error.
 	int Wait(ReadyConnection *ready, int capacity, int timeout_ms);
 	void Serve(QuackapiConnection &connection, bool client_done);
@@ -165,6 +177,7 @@ private:
 	std::atomic<size_t> streams {0};
 	//! More threads than `limits.workers` are running, so workers check whether to leave.
 	std::atomic<bool> extra {false};
+	std::atomic<bool> hanging {false};
 	std::thread manager;
 };
 

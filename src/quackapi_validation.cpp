@@ -526,7 +526,7 @@ void FindNestedIssues(const JsonNode &node, const LogicalType &type, const strin
 	} else if (node.kind == JsonNodeKind::BOOL) {
 		// true and false become a value of every type that a number does.
 		return;
-	} else if (type.IsIntegral() || type.id() == LogicalTypeId::BIGNUM) {
+	} else if (QuackapiIsWholeNumber(type)) {
 		// 5.0 is a whole number, as in FastAPI. 1.5 is not, and DuckDB would round it.
 		Value value;
 		if (!QuackapiIsWholeValue(node.scalar) || !QuackapiTryCast(Value(node.scalar), type, value)) {
@@ -549,7 +549,7 @@ struct ChangeableValues {
 
 	explicit ChangeableValues(const LogicalType &type) {
 		TypeVisitor::Contains(type, [&](const LogicalType &part) {
-			numbers = numbers || part.IsIntegral() || part.id() == LogicalTypeId::BIGNUM ||
+			numbers = numbers || QuackapiIsWholeNumber(part) ||
 			          part.id() == LogicalTypeId::DECIMAL;
 			dates = dates || part.id() == LogicalTypeId::DATE;
 			timestamps = timestamps || part.id() == LogicalTypeId::TIMESTAMP ||

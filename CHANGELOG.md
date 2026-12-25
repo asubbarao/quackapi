@@ -300,16 +300,21 @@ and testing the code that no test reached ([#130]).
 
 ### Fixed
 
+- `$n::UHUGEINT` and `$n::BIGNUM` refuse `1.5`, as the other whole number types do. They used to round it.
+- GraphQL describes `UHUGEINT` and `BIGNUM` columns as `BigInt`, `TIME_NS` as `Time` and `TIMESTAMPTZ_NS` as `Timestamp`.
+  They were `String`.
+- `TUPLE` columns are sent as JSON arrays, `[4,"x"]`, and can be written that way. They were text, `"(4, x)"`.
+- CSV answers write `ARRAY` and `TUPLE` columns as JSON, as they do lists and structs.
+- The table API takes a `BIGNUM` as a JSON number. Only a string worked.
+- OpenAPI describes a table API's `JSON`, `MAP` and `UNION` columns as they are sent, not as strings, and says what the
+  values of a `MAP` are.
+- The table API and GraphQL can filter and sort by `BIGNUM`, `TIME_NS` and `TIMESTAMPTZ_NS` columns.
 - A NULL port or start option, such as `quackapi_serve(health_routes := NULL)`, is refused. It used to end the whole
   DuckDB session with an internal error.
 - **Long runs under load.** These were found by reading the code for it and by keeping servers busy:
   - Clients that upload slowly used up the threads that answer everyone else.
   - Cancelling a request that was still connecting to a dead address held up all other requests until it gave up.
   - Requests that waited for a `CACHE` answer which could not be kept ran one after the other.
-  - A WebSocket client that read slowly got long messages cut off, and nonsense after them.
-  - A large upload through a `CREATE MOUNT` was cut off when the other server read slowly, and then waited for in vain.
-  - A download of several ranges could lose a few bytes when the client read slowly.
-  - A body with an invalid `Content-Length`, or one sent with a refused WebSocket request, was read as the next request.
   - Clients that lost their network kept their stream or WebSocket open for good.
   - `quackapi_cancel_request` and a stopping server did not interrupt the running query of a stream.
   - `quackapi_telemetry_flush` did not return while requests kept coming.
@@ -317,6 +322,34 @@ and testing the code that no test reached ([#130]).
     opened again. A `block := true` server now ends then, so that whatever started it can start it again, and `/health`
     answers 503. It used to answer 500 to everything, with `/health` still fine.
   - After a `block := true` server had ended, the process ignored SIGTERM and Ctrl-C.
+  - A `DELETE` whose statement also called `quackapi_enqueue` or `quackapi_selfdispatch` could wait for good, and every
+    later write with it.
+  - A login provider that takes connections and says nothing cost each request five seconds, one after the other. Only
+    one request asks it now, and the others are refused at once until it answers.
+  - A request that starts a `block := true` server in place of its own no longer waits for itself.
+- **Saved definitions**:
+  - One route that needs a type that is gone kept every other route from coming back after a restart. Now only that
+    route answers 500, and the reason is printed at the start.
+  - `CREATE OR REPLACE ROW ACCESS POLICY` refuses another number of columns while the policy is on a table. After that,
+    the saved definitions could not be restored.
+  - A change that could not be saved, for example because the disk was full, is saved later. API keys that were rotated
+    in one call are saved even if a later row of it fails.
+- **A Postgres or MySQL server that goes away and comes back**:
+  - After a restart, a route over an attached Postgres table could answer 500 once for each connection that had waited.
+    `GET` routes now take another connection, however they are written.
+  - A database that hangs took all threads, and with them the routes that don't need it. Once all threads hang, further
+    requests of a route that hangs get a 503 with `Retry-After`. This needs `worker_threads` to be left alone.
+  - A connection whose host was gone could hold up a request for another database.
+  - Connections are replaced after ten minutes, so the server follows a host name that moves to another machine.
+- **Attached Postgres and MySQL tables whose columns change**: DuckDB remembers an attached table's columns for good, so
+  a renamed column broke its routes until a restart, a new one stayed missing, and one whose type changed could be read
+  as wrong numbers. A server now looks again every 30 seconds, and at once when a column is gone.
+- A `mysql_query` route used the session time zone in `mysql_session_time_zone` for its first request only.
+- **`RATE LIMIT`**: after 100,000 clients within one window, every new client was refused, on all routes with a limit.
+  Now each route remembers its own 100,000, and the client whose window ends first makes room. IPv6 clients count by
+  their /64 network, so one of them can't get a new quota by changing its address.
+- When the system had no threads to spare: a server that could not start answering held its port without a word, a stop
+  could crash the process, and one worker could go on answering 504 for good.
 - **Background jobs**:
   - Old jobs, answers and idempotency keys are deleted in small steps, also with `job_workers := 0` and after the route
     that made them is gone.
@@ -324,7 +357,12 @@ and testing the code that no test reached ([#130]).
   - A job whose answer can't be stored for a moment, because of a write conflict or a full disk, waits for that
     and is not run again.
   - Jobs wait while the database of their tenant is detached. They used to fail.
+  - Setting the machine's clock ahead made running jobs run a second time. Setting it back made waiting jobs wait until
+    the clock was where it had been.
 - A request with an idempotency key whose commit another DuckDB database refused can be repeated with that key.
+- A route over an attached Postgres or MySQL table no longer opens a new connection for every request once a route
+  that is one `postgres_query` or `mysql_query` call has run. The pool keeps two connections per worker, and at most
+  half of them wait for those routes. MySQL pools are sized with the server now, as Postgres pools were.
 - The API docs left out a route whose path differs from another's only in upper and lower case.
 - `quackapi_save()` stored webhooks, GraphQL tables and GraphQL relations under each other's names, so
   `quackapi_saved()` listed them wrongly. If you saved any of the three with a build from before this change, create them

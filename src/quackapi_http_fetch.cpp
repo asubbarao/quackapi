@@ -1,4 +1,5 @@
 #include "quackapi_http_fetch.hpp"
+#include "quackapi_queue.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_util.hpp"
@@ -1998,6 +1999,7 @@ void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 	// Local execution preserves native result rows in addition to receipt metadata.
 	ScalarFunction exec("quackapi_selfdispatch", {LogicalType::VARCHAR}, FetchResultType(), ExecScalar);
 	exec.SetVolatile();
+	exec.SetModifiedDatabasesCallback(QuackapiWritesElsewhere);
 	RegisterFallible(loader, exec);
 
 	TableFunction exec_tf(

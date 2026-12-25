@@ -362,7 +362,7 @@ bool QuackapiCastText(const string &text, const LogicalType &type, Value &out, Q
 		out = Value(text);
 		return true;
 	}
-	if (type.IsIntegral() || type.id() == LogicalTypeId::BIGNUM) {
+	if (QuackapiIsWholeNumber(type)) {
 		const bool whole = kind == QuackapiInputKind::NUMBER ? QuackapiIsWholeValue(text) : QuackapiIsWholeNumber(text);
 		if (!whole || (type.IsUnsigned() && text[0] == '-')) {
 			issue = QuackapiTypeIssue(issue.loc_json, type, kind, text);

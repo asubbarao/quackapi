@@ -136,8 +136,9 @@ curl -X POST localhost:8000/tasks -H 'Content-Type: application/json' -d '{"id":
 - Values are stored as sent: numbers keep every digit, and text in a `JSON` column stays text, so `"123"` is stored as
   the string, not as a number. A value that the column cannot hold exactly is a 422: `1.255` for a `DECIMAL(10,2)`, or a
   time other than midnight for a `DATE`. A `TIMESTAMP` sent with an offset is stored in UTC.
-- What a `GET` answers can be sent back in a `PUT`. The exceptions are a `UNION` column, written as `{"tag": value}`, and
-  generated columns, which have to be left out.
+- What a `GET` answers can be sent back in a `PUT`. The exceptions are a `UNION` column, written as `{"tag": value}`,
+  a `BIGNUM` inside a list or struct, which DuckDB cannot read from JSON, and generated columns, which have to be left
+  out.
 
 | Answer | When |
 |--------|------|

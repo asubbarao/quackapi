@@ -364,13 +364,17 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 
 	// 'force' treats max_connections as how many connections to keep, so borrowing one directly breaks no promise.
 	// 'wait' and 'try' treat it as a limit, and a pool of size zero keeps nothing to borrow.
-	auto pool = con.Query("SELECT acquire_mode = 'force' AND max_connections > 0 FROM " + call->extension +
-	                          "_configure_pool() WHERE lower(catalog_name) = lower(?)",
+	auto pool = con.Query("SELECT acquire_mode = 'force' AND max_connections > 0, max_connections FROM " +
+	                          call->extension + "_configure_pool() WHERE lower(catalog_name) = lower(?)",
 	                      Value(call->database));
 	if (pool->HasError() || pool->RowCount() != 1) {
 		return nullptr;
 	}
-	auto usable = pool->Fetch()->GetValue(0, 0);
+	auto limits = pool->Fetch();
+	auto usable = limits->GetValue(0, 0);
+	if (!usable.IsNull() && BooleanValue::Get(usable)) {
+		call->kept_limit = NumericCast<idx_t>(limits->GetValue(1, 0).GetValue<int64_t>()) / 2;
+	}
 	if (usable.IsNull() || !BooleanValue::Get(usable)) {
 		// Connections that earlier requests left waiting would count against the limit this pool now has.
 		auto &context = *con.context;
@@ -552,13 +556,21 @@ void BackToPool(ClientContext &context, const QuackapiKeptConnections::Kept &kep
 //! Unless Keep() says the request went well, it goes back to the pool.
 class BorrowedConnection {
 public:
+	//! `limit` is how many connections of this database may wait in `kept`. With 0 this one comes from the pool and
+	//! goes back there.
 	BorrowedConnection(ClientContext &context, const string &extension, const string &database, idx_t catalog,
-	                   QuackapiKeptConnections *kept)
-	    : context(context), kept(kept) {
+	                   QuackapiKeptConnections *kept, idx_t limit)
+	    : context(context), kept(kept), limit(limit) {
 		vector<QuackapiKeptConnections::Kept> expired;
-		const bool taken = kept && kept->Take(extension, database, catalog, mine, expired);
+		bool taken = kept && kept->Take(extension, database, catalog, mine, expired);
 		for (auto &old : expired) {
 			BackToPool(context, old);
+		}
+		if (taken && limit == 0) {
+			// WHY: this request gets a connection that the pool has reset, as it always did. The waiting one goes
+			// back first, so that the pool has one to hand out and does not open a new one for every such request.
+			BackToPool(context, mine);
+			taken = false;
 		}
 		if (!taken) {
 			mine.extension = extension;
@@ -569,13 +581,13 @@ public:
 		}
 	}
 	~BorrowedConnection() {
-		if (!keep || !kept->Give(mine)) {
+		if (!keep || !kept->Give(mine, limit)) {
 			BackToPool(context, mine);
 		}
 	}
 	//! The request is over and left nothing open, so the next one may have the connection as it is.
 	void Keep() {
-		keep = kept != nullptr;
+		keep = kept != nullptr && limit != 0;
 	}
 	BorrowedConnection(const BorrowedConnection &) = delete;
 	BorrowedConnection &operator=(const BorrowedConnection &) = delete;
@@ -594,6 +606,7 @@ public:
 private:
 	ClientContext &context;
 	QuackapiKeptConnections *kept;
+	idx_t limit;
 	QuackapiKeptConnections::Kept mine;
 	bool keep = false;
 };
@@ -626,6 +639,7 @@ bool OnlyKeepsConnections(ClientContext &context, const string &extension) {
 constexpr std::chrono::seconds QuackapiKeptConnections::IDLE;
 constexpr std::chrono::seconds QuackapiKeptConnections::LIFETIME;
 constexpr idx_t QuackapiKeptConnections::MAX_KEPT;
+constexpr std::chrono::seconds QuackapiKeptConnections::TABLES_LIFETIME;
 
 bool QuackapiKeptConnections::Take(const string &extension, const string &database, idx_t catalog, Kept &result,
                                    vector<Kept> &expired) {
@@ -636,6 +650,11 @@ bool QuackapiKeptConnections::Take(const string &extension, const string &databa
 		auto &entry = waiting[i];
 		const bool same = entry.extension == extension && entry.database == database;
 		if (now - entry.given > IDLE || (same && entry.catalog != catalog)) {
+			// One that the server's thread did not get to: it may be stuck with a host that is gone. At most one, and
+			// only for a request that needs the same database.
+			if (attendants > 0 && (!same || !expired.empty() || now - entry.given < 3 * IDLE)) {
+				continue;
+			}
 			expired.push_back(std::move(entry));
 			waiting.erase(waiting.begin() + NumericCast<int64_t>(i));
 		} else if (same && !found) {
@@ -647,13 +666,17 @@ bool QuackapiKeptConnections::Take(const string &extension, const string &databa
 	return found;
 }
 
-bool QuackapiKeptConnections::Give(Kept kept) {
+bool QuackapiKeptConnections::Give(Kept kept, idx_t limit) {
 	kept.given = Clock::now();
 	if (kept.given - kept.pinned > LIFETIME) {
 		return false;
 	}
 	std::lock_guard<std::mutex> guard(mutex);
-	if (waiting.size() >= MAX_KEPT) {
+	idx_t same = 0;
+	for (auto &entry : waiting) {
+		same += entry.extension == kept.extension && entry.database == kept.database ? 1 : 0;
+	}
+	if (same >= limit || waiting.size() >= MAX_KEPT) {
 		return false;
 	}
 	waiting.push_back(std::move(kept));
@@ -787,6 +810,57 @@ static bool KeepsSessions(ClientContext &context) {
 	       BooleanValue::Get(keep_sessions);
 }
 
+void QuackapiKeptConnections::Tend(DatabaseInstance &db, const std::atomic<bool> &stopping) {
+	while (!stopping) {
+		Kept old;
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			const auto now = Clock::now();
+			auto entry =
+			    std::find_if(waiting.begin(), waiting.end(), [&](const Kept &kept) { return now - kept.given > IDLE; });
+			if (entry == waiting.end()) {
+				break;
+			}
+			old = std::move(*entry);
+			waiting.erase(entry);
+		}
+		Connection con(db);
+		con.context->RunFunctionInTransaction([&]() { BackToPool(*con.context, old); });
+	}
+	ForgetTables(db, Clock::now() - TABLES_LIFETIME);
+}
+
+bool QuackapiKeptConnections::ForgetTables(DatabaseInstance &db, Clock::time_point since) {
+	std::lock_guard<std::mutex> guard(tables_mutex);
+	if (tables_forgotten > since) {
+		return true;
+	}
+	if (Clock::now() - tables_forgotten < std::chrono::seconds(1)) {
+		// A route that is simply wrong fails like this on every request.
+		return false;
+	}
+	bool postgres = false, mysql = false;
+	for (auto &database : DatabaseManager::Get(db).GetDatabases()) {
+		if (!database->IsSystem() && !database->IsTemporary()) {
+			const auto type = database->GetCatalog().GetCatalogType();
+			postgres = postgres || type == "postgres";
+			mysql = mysql || type == "mysql";
+		}
+	}
+	tables_forgotten = Clock::now();
+	if (!postgres && !mysql) {
+		return false;
+	}
+	Connection con(db);
+	if (postgres) {
+		con.Query("FROM postgres_clear_cache()");
+	}
+	if (mysql) {
+		con.Query("FROM mysql_clear_cache()");
+	}
+	return true;
+}
+
 unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
                                                          const identifier_map_t<BoundParameterData> &values,
                                                          QuackapiKeptConnections *kept,
@@ -818,6 +892,12 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 	if (!con.IsAutoCommit() || con.HasActiveTransaction() || (pooled && !OnlyKeepsConnections(context, extension)) ||
 	    logger.ShouldLog(QueryLogType::NAME, QueryLogType::LEVEL) ||
 	    logger.ShouldLog(MetricsLogType::NAME, MetricsLogType::LEVEL)) {
+		return nullptr;
+	}
+	Value time_zone;
+	if (extension == "mysql" && context.TryGetCurrentSetting("mysql_session_time_zone", time_zone) &&
+	    !time_zone.IsNull() && !time_zone.ToString().empty()) {
+		// The extension sets it on the connections of its own transactions only.
 		return nullptr;
 	}
 
@@ -864,8 +944,8 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			unique_ptr<BorrowedConnection> connection;
 			if (pooled) {
 				const bool may_keep = leaves_session_alone && KeepsSessions(context);
-				connection = make_uniq<BorrowedConnection>(context, extension, database,
-				                                           attached->GetCatalog().GetOid(), may_keep ? kept : nullptr);
+				connection = make_uniq<BorrowedConnection>(
+				    context, extension, database, attached->GetCatalog().GetOid(), kept, may_keep ? kept_limit : 0);
 				named["connection"] = connection->Id();
 			}
 			if (use_transaction) {

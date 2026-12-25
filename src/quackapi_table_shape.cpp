@@ -20,6 +20,7 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_type_issue.hpp"
+#include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
 namespace duckdb {
@@ -185,13 +186,16 @@ bool QuackapiHasOrder(const LogicalType &type) {
 	switch (type.id()) {
 	case LogicalTypeId::DATE:
 	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
 	case LogicalTypeId::TIME_TZ:
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_TZ:
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::TIMESTAMP_MS:
 	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
 	case LogicalTypeId::UUID:
+	case LogicalTypeId::BIGNUM:
 		return true;
 	default:
 		return type.IsNumeric() || QuackapiIsText(type);
@@ -287,7 +291,7 @@ QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalTyp
 			}
 		}
 	} else {
-		valid = (!type.IsIntegral() || QuackapiIsWholeNumber(text)) &&
+		valid = (!QuackapiIsWholeNumber(type) || QuackapiIsWholeNumber(text)) &&
 		        Value(QuackapiCastableText(type, text)).TryCastAs(context, type, nullptr, true);
 	}
 	return valid ? QuackapiValueProblem() : problem(QuackapiTypeIssue(string(), type, kind, text));

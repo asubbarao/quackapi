@@ -263,7 +263,12 @@ public:
 			if (!fetching.try_lock()) {
 				return keys;
 			}
-		} else {
+		} else if (!fetching.try_lock()) {
+			if (SinceAttempt() != NumericLimits<int64_t>::Maximum()) {
+				// The provider did not answer before. Requests that all waited for it to fail again would take every
+				// worker from the routes that don't need it.
+				return nullptr;
+			}
 			fetching.lock();
 		}
 		if (Due(refresh_seconds) && SinceAttempt() >= MinValue(JWKS_RETRY_SECONDS, refresh_seconds)) {

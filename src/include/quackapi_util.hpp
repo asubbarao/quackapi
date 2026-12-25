@@ -135,6 +135,10 @@ inline TableFunction WithoutPositionalArguments(TableFunction fn) {
 //! The parts of a path between its slashes, without empty ones.
 vector<string> QuackapiSplitPath(const string &path);
 
+//! Whether the type holds whole numbers of any size. DuckDB rounds the text "1.5" when it casts it to one, so that is
+//! for the caller to refuse.
+bool QuackapiIsWholeNumber(const LogicalType &type);
+
 //! Whether requests with this method carry a body: POST, PUT and PATCH.
 bool QuackapiMethodHasBody(const string &method);
 

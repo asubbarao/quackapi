@@ -5,6 +5,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -26,9 +27,12 @@ class SQLStatement;
 //! Giving a connection back to the extension's pool after every request resets it, which is one round trip to
 //! Postgres (DISCARD ALL) and three to MySQL, more than the handler's own statement costs. A connection kept here
 //! skips that, as the pools of most database drivers do. Only a connection that a request gave back less than IDLE
-//! ago is used again. One that waited longer goes back to the extension's pool when the next request comes, and is
-//! reset and checked there. So does one that is older than LIFETIME or whose request failed, and all of them do on
-//! quackapi_stop() and when the pool gets a hard limit, which a waiting connection would count against.
+//! ago is used again. One that waited longer goes back to the extension's pool, and is reset and checked there. So does
+//! one that is older than LIFETIME or whose request failed, and all of them do on quackapi_stop() and when the pool
+//! gets a hard limit, which a waiting connection would count against.
+//!
+//! A server has a thread for that (Tend): resetting a connection whose host is gone can take minutes, which no request
+//! may have to wait for, least of all one for another database.
 class QuackapiKeptConnections {
 public:
 	using Clock = std::chrono::steady_clock;
@@ -47,11 +51,27 @@ public:
 		Clock::time_point given;
 	};
 
-	//! A connection for that database, most recently used first. Those that waited too long are moved to `expired`,
-	//! for the caller to give back to the pool.
+	//! A connection for that database, most recently used first. Without a server, those that waited too long are moved
+	//! to `expired`, for the caller to give back to the pool.
 	bool Take(const string &extension, const string &database, idx_t catalog, Kept &result, vector<Kept> &expired);
-	//! False when it is too old or there is no room, and the caller gives it back to the pool.
-	bool Give(Kept kept);
+	//! False when it is too old or `limit` connections of its database wait already, and the caller gives it back
+	//! to the pool.
+	//!
+	//! WHY a limit: a waiting connection is still one of its pool's, and a pool whose connections are all out opens
+	//! a new one for every request and closes it afterwards. With half of the pool waiting here, the other half is
+	//! there for requests that this class never sees: handlers over attached tables. Without it such a route went
+	//! from 2,290 to 540 requests a second once another route had filled this.
+	bool Give(Kept kept, idx_t limit);
+	//! Called now and then by a server's thread, between Attend(1) and Attend(-1): gives back connections that waited
+	//! too long, and has the extensions forget the tables they remember, which may have changed in the other database.
+	void Tend(DatabaseInstance &db, const std::atomic<bool> &stopping);
+	void Attend(int servers) {
+		attendants += servers;
+	}
+	//! Has DuckDB's Postgres and MySQL extensions look their attached databases' tables up again. They never do by
+	//! themselves. True when they have done so after `since`. Not more than once a second.
+	bool ForgetTables(DatabaseInstance &db, Clock::time_point since);
+	static constexpr std::chrono::seconds TABLES_LIFETIME = std::chrono::seconds(30);
 	bool Any();
 	//! Everything that is waiting, for the caller to give back to the pool.
 	vector<Kept> TakeAll();
@@ -61,6 +81,9 @@ public:
 private:
 	std::mutex mutex;
 	vector<Kept> waiting;
+	std::atomic<int> attendants {0};
+	std::mutex tables_mutex;
+	Clock::time_point tables_forgotten;
 };
 
 //! SQLite files that stay open between requests. DuckDB's SQLite extension opens the file for every DuckDB transaction
@@ -162,6 +185,8 @@ struct QuackapiPostgresCall {
 	//! a user variable, a temporary table, an advisory lock) or calls a function that is not known to be harmless,
 	//! such as one of the user's own. Its connection is then reset after every request.
 	bool leaves_session_alone = true;
+	//! How many connections of `database` may wait in QuackapiKeptConnections: half of what its pool keeps.
+	idx_t kept_limit = 0;
 
 	//! The call `statement` consists of, or nullptr when it has any other shape, or when the attached pool has a
 	//! hard connection limit, which only DuckDB's transaction manager waits for.

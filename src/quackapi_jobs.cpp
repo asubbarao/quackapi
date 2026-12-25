@@ -34,6 +34,7 @@ constexpr idx_t WEBHOOK_THREADS = 4;
 //! How often a worker looks for retries that have become due, and for jobs that SQL inserted.
 constexpr auto POLL_INTERVAL = std::chrono::seconds(1);
 constexpr auto PURGE_INTERVAL = std::chrono::minutes(1);
+constexpr auto TEND_INTERVAL = std::chrono::seconds(2);
 //! How long a worker tries to write down that a job has ended.
 constexpr auto CONCLUDE_TIME = std::chrono::seconds(30);
 constexpr auto RENEWAL_RETRY = std::chrono::seconds(1);
@@ -354,6 +355,9 @@ QuackapiJobRunner::QuackapiJobRunner(DatabaseInstance &db, idx_t async_threads, 
 		if (async_threads > 0) {
 			threads.emplace_back([this]() { KeepLeases(); });
 		}
+		auto started = std::make_shared<Tending>();
+		std::thread(TendConnections, started, db_ptr).detach();
+		tending = std::move(started);
 	} catch (...) {
 		// The system has no thread to spare. Those that are there use this object, which will not exist.
 		Stop();
@@ -377,6 +381,13 @@ void QuackapiJobRunner::RequestStop() {
 
 void QuackapiJobRunner::Stop() {
 	RequestStop();
+	if (tending) {
+		std::unique_lock<std::mutex> guard(tending->mutex);
+		tending->stopping = true;
+		tending->changed.notify_all();
+		// Not longer: it may wait for a host that is gone, which can take minutes. It uses nothing of this object.
+		tending->changed.wait_for(guard, std::chrono::seconds(2), [&]() { return tending->ended; });
+	}
 	for (auto &thread : threads) {
 		if (thread.joinable()) {
 			thread.join();
@@ -476,8 +487,7 @@ bool JobsAreDue(DatabaseInstance &db) {
 		return false;
 	}
 	Connection con(db);
-	auto due = con.Query("SELECT 1 FROM quackapi_jobs WHERE status IN ('pending', 'running') "
-	                     "AND visible_at <= " QUACKAPI_UTC_NOW " AND queue IN (" +
+	auto due = con.Query("SELECT 1 FROM quackapi_jobs WHERE " + QuackapiJobsToClaim(db) + " AND queue IN (" +
 	                     StringUtil::Join(queues, ", ") + ") LIMIT 1");
 	// On an error, the workers look for themselves and report it.
 	return due->HasError() || due->RowCount() > 0;
@@ -535,6 +545,31 @@ void QuackapiJobRunner::DeleteOld() {
 			return;
 		}
 	}
+}
+
+void QuackapiJobRunner::TendConnections(std::shared_ptr<Tending> tending, weak_ptr<DatabaseInstance> database) {
+	if (auto db = database.lock()) {
+		QuackapiState::Get(*db).KeptConnections().Attend(1);
+	}
+	std::unique_lock<std::mutex> guard(tending->mutex);
+	while (!tending->changed.wait_for(guard, TEND_INTERVAL, [&]() { return tending->stopping.load(); })) {
+		guard.unlock();
+		if (auto db = database.lock()) {
+			try {
+				QuackapiState::Get(*db).KeptConnections().Tend(*db, tending->stopping);
+			} catch (const std::exception &ex) {
+				fprintf(stderr, "quackapi: could not look after the connections to other databases: %s\n", ex.what());
+			}
+		}
+		guard.lock();
+	}
+	guard.unlock();
+	if (auto db = database.lock()) {
+		QuackapiState::Get(*db).KeptConnections().Attend(-1);
+	}
+	guard.lock();
+	tending->ended = true;
+	tending->changed.notify_all();
 }
 
 bool QuackapiJobRunner::Renew(const std::vector<std::shared_ptr<QuackapiJobLease>> &held) {

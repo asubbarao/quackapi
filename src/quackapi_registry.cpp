@@ -119,6 +119,7 @@ QuackapiHttpServer *SelectServer(SERVERS &servers, int port, const char *functio
 
 QuackapiState::~QuackapiState() {
 	StopAllServers();
+	RunLateClosers();
 }
 
 QuackapiState &QuackapiState::Get(DatabaseInstance &db) {
@@ -720,28 +721,55 @@ void QuackapiState::RetireServer(unique_ptr<QuackapiHttpServer> server) {
 	                                    }),
 	                     server_closers.end());
 	auto completed = std::make_shared<std::promise<void>>();
-	server_closers.push_back({server->Port(), completed->get_future().share()});
+	server_closers.push_back({server->Port(), completed->get_future().share(), stopped_servers++});
 	server->StopAccepting();
-	std::thread(
-	    [](unique_ptr<QuackapiHttpServer> srv, std::shared_ptr<std::promise<void>> completion) {
-		    // A route may stop its own listener before writing its response.
-		    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-		    srv->Drain();
-		    const auto host = srv->Host();
-		    const auto port = srv->Port();
-		    auto weak_db = srv->Database();
-		    srv.reset();
-		    // Gone when the whole database is closing, which nothing could still run SQL in.
-		    auto db = weak_db.lock();
-		    if (db) {
-			    QuackapiRunStopHooks(*db, host, port);
-		    }
-		    // Whoever waits for this may close the database next, and expects to hold the last reference.
-		    db.reset();
-		    completion->set_value();
-	    },
-	    std::move(server), std::move(completed))
-	    .detach();
+	// Shared with the thread, so that the server is still there when the system has no thread to spare.
+	auto retired = std::make_shared<unique_ptr<QuackapiHttpServer>>(std::move(server));
+	auto close = [retired, completed]() {
+		auto srv = std::move(*retired);
+		{
+			// A route may stop its own listener before writing its response.
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			srv->Drain();
+			const auto host = srv->Host();
+			const auto port = srv->Port();
+			auto weak_db = srv->Database();
+			srv.reset();
+			// Gone when the whole database is closing, which nothing could still run SQL in.
+			auto db = weak_db.lock();
+			if (db) {
+				QuackapiRunStopHooks(*db, host, port);
+			}
+			// Whoever waits for this may close the database next, and expects to hold the last reference.
+			db.reset();
+			completed->set_value();
+		}
+	};
+	late_closers.push_back(std::move(close));
+	StartLateClosers();
+}
+
+void QuackapiState::StartLateClosers() {
+	try {
+		while (!late_closers.empty()) {
+			std::thread(late_closers.back()).detach();
+			late_closers.pop_back();
+		}
+	} catch (const std::system_error &) {
+		// It takes no requests any more. The next stop, or whoever waits for this one, closes the rest of it.
+	}
+}
+
+void QuackapiState::RunLateClosers() {
+	vector<std::function<void()>> late;
+	{
+		std::lock_guard<std::mutex> lock(servers_mutex);
+		StartLateClosers();
+		late.swap(late_closers);
+	}
+	for (auto &close : late) {
+		close();
+	}
 }
 
 void QuackapiState::BeginNativeSqlCall() {
@@ -759,14 +787,20 @@ void QuackapiState::EndNativeSqlCall() {
 	native_sql_drained.notify_all();
 }
 
-void QuackapiState::WaitForStoppedServers(int port) {
+idx_t QuackapiState::CountStoppedServers() {
+	std::lock_guard<std::mutex> lock(servers_mutex);
+	return stopped_servers;
+}
+
+void QuackapiState::WaitForStoppedServers(int port, idx_t skip) {
+	RunLateClosers();
 	vector<ServerCloser> closers;
 	{
 		std::lock_guard<std::mutex> lock(servers_mutex);
 		closers = server_closers;
 	}
 	for (auto &closer : closers) {
-		if (port == 0 || closer.port == port) {
+		if (closer.number >= skip && (port == 0 || closer.port == port)) {
 			closer.done.wait();
 		}
 	}
@@ -788,8 +822,9 @@ bool QuackapiState::StopServer(int port) {
 	for (auto it = servers.begin(); it != servers.end(); ++it) {
 		if (it->second->Port() == port) {
 			QuackapiHttpFetch::ResetPool();
-			RetireServer(std::move(it->second));
+			auto server = std::move(it->second);
 			servers.erase(it);
+			RetireServer(std::move(server));
 			return true;
 		}
 	}
@@ -800,10 +835,11 @@ void QuackapiState::StopAllServers() {
 	// Idle outbound keep-alives must close before the listener pool can finish.
 	QuackapiHttpFetch::ResetPool();
 	std::lock_guard<std::mutex> lock(servers_mutex);
-	for (auto &entry : servers) {
-		RetireServer(std::move(entry.second));
+	while (!servers.empty()) {
+		auto server = std::move(servers.begin()->second);
+		servers.erase(servers.begin());
+		RetireServer(std::move(server));
 	}
-	servers.clear();
 }
 
 bool QuackapiState::HasServerOnPort(int port) {

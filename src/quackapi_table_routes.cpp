@@ -250,7 +250,8 @@ BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 	if (QuackapiIsJsonShaped(type)) {
 		field.is_json = true;
 		field.text = WriteJson(value);
-		if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
+		if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY ||
+		    type.id() == LogicalTypeId::TUPLE) {
 			field.kind_matches = yyjson_is_arr(value);
 		} else if (type.IsNested() && type.id() != LogicalTypeId::VARIANT) {
 			field.kind_matches = yyjson_is_obj(value);
@@ -265,7 +266,7 @@ BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 		field.text = string(yyjson_get_raw(value), yyjson_get_len(value));
 		// A cast makes a number too large for a DOUBLE infinite, which JSON cannot answer with.
 		const bool is_float = type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE;
-		field.kind_matches = (type.IsNumeric() || type.id() == LogicalTypeId::BIGNUM) &&
+		field.kind_matches = (type.IsNumeric() || QuackapiIsWholeNumber(type)) &&
 		                     (!is_float || std::isfinite(std::strtod(field.text.c_str(), nullptr)));
 	} else {
 		field.text = yyjson_is_true(value) ? "true" : "false";

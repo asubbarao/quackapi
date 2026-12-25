@@ -219,12 +219,10 @@ std::pair<string, string> TypeProblem(const LogicalType &type, QuackapiInputKind
 	if (type.IsJSONType()) {
 		return {"Input should be valid JSON", "json_invalid"};
 	}
-	if (type.IsIntegral()) {
+	if (QuackapiIsWholeNumber(type)) {
 		return IntegerProblem(type, kind, text);
 	}
 	switch (type.id()) {
-	case LogicalTypeId::BIGNUM:
-		return IntegerProblem(type, kind, text);
 	case LogicalTypeId::DECIMAL:
 		return DecimalProblem(type, kind, text);
 	case LogicalTypeId::ENUM:
