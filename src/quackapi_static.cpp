@@ -10,6 +10,7 @@
 #include "duckdb/main/database.hpp"
 
 #include "quackapi_clause.hpp"
+#include "quackapi_ddl.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_response_cache.hpp"
 #include "quackapi_state.hpp"
@@ -369,7 +370,10 @@ string ParseFlag(const string &key, const string &value, bool &flag) {
 //! [WITH (fallback = true, download = true, max_age = '1h')]
 string ParseStatic(string &rest, QuackapiStaticFolder &folder) {
 	const string expected = "CREATE STATIC <name> '/prefix' FROM '<directory>'";
-	folder.name = QuackapiConsumeToken(rest);
+	auto name_error = QuackapiConsumeName(rest, "CREATE STATIC", folder.name);
+	if (!name_error.empty()) {
+		return name_error;
+	}
 	if (!QuackapiConsumeQuoted(rest, folder.prefix)) {
 		return "Expected " + expected;
 	}
@@ -385,11 +389,16 @@ string ParseStatic(string &rest, QuackapiStaticFolder &folder) {
 	if (!QuackapiConsumeKeyword(rest, "FROM") || !QuackapiConsumeQuoted(rest, folder.directory)) {
 		return "Expected " + expected;
 	}
+	QuackapiClausesSeen seen;
 	while (!rest.empty()) {
+		auto repeated = seen.Repeats(rest);
+		if (!repeated.empty()) {
+			return repeated;
+		}
 		if (QuackapiConsumeKeyword(rest, "REQUIRE")) {
-			folder.require_auth = QuackapiConsumeToken(rest);
-			if (folder.require_auth.empty()) {
-				return "REQUIRE expects an auth name";
+			auto error = QuackapiConsumeName(rest, "REQUIRE", folder.require_auth);
+			if (!error.empty()) {
+				return error;
 			}
 		} else if (QuackapiConsumeKeyword(rest, "SCOPE")) {
 			auto error = QuackapiConsumeScopes(rest, folder.require_scope);
@@ -397,9 +406,9 @@ string ParseStatic(string &rest, QuackapiStaticFolder &folder) {
 				return error;
 			}
 		} else if (QuackapiConsumeKeyword(rest, "GROUP") || QuackapiConsumeKeyword(rest, "IN GROUP")) {
-			folder.group_name = QuackapiConsumeToken(rest);
-			if (folder.group_name.empty()) {
-				return "GROUP expects a group name";
+			auto error = QuackapiConsumeName(rest, "GROUP", folder.group_name);
+			if (!error.empty()) {
+				return error;
 			}
 		} else if (QuackapiConsumeKeyword(rest, "WITH")) {
 			auto error = QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
@@ -436,11 +445,11 @@ ParserExtensionParseResult StaticDdlParse(ParserExtensionInfo *, const string &q
 	auto rest = QuackapiTrim(query);
 	StaticStatement statement;
 	if (QuackapiConsumePrefix(rest, "DROP STATIC")) {
-		if (!QuackapiIsSingleName(rest)) {
-			return ParserExtensionParseResult("DROP STATIC expects a single name");
+		auto error = QuackapiConsumeLastName(rest, "DROP STATIC", statement.folder.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		statement.drop = true;
-		statement.folder.name = rest;
 	} else if (QuackapiConsumeCreate(rest, "STATIC", statement.or_replace)) {
 		auto error = ParseStatic(rest, statement.folder);
 		if (!error.empty()) {
@@ -467,19 +476,7 @@ string StaticStatement::Apply(ClientContext &context) {
 	}
 	folder.directory = QuackapiStaticDirectory(folder.directory);
 	if (!folder.group_name.empty()) {
-		QuackapiGroup group;
-		if (!state.GetGroup(folder.group_name, group)) {
-			throw InvalidInputException("Group \"%s\" does not exist", folder.group_name);
-		}
-		auto prefix = group.prefix;
-		while (!prefix.empty() && prefix.back() == '/') {
-			prefix.pop_back();
-		}
-		folder.prefix = folder.prefix == "/" && !prefix.empty() ? prefix : prefix + folder.prefix;
-		if (folder.require_auth.empty()) {
-			folder.require_auth = group.require_auth;
-		}
-		folder.require_scope = QuackapiNormalizeScopes(folder.require_scope + " " + group.require_scope);
+		QuackapiJoinGroup(state, folder);
 	}
 	state.AddStatic(folder, or_replace);
 	return StringUtil::Format("Static folder %s: %s from %s", folder.name, folder.prefix, folder.directory);

@@ -179,7 +179,7 @@ valid cookie name
 statement error
 CREATE AUTH broken AS API_KEY (BODY 'x');
 ----
-API_KEY options: HEADER, QUERY, COOKIE
+API_KEY has no option BODY; it has HEADER, QUERY, COOKIE
 
 # ---------------------------------------------------------------------------
 # REQUIRE ... OPTIONAL

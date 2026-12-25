@@ -1,3 +1,4 @@
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -54,6 +55,15 @@ bool IsParamTypeName(const string &tok) {
 	       u == "UBIGINT" || u == "UINTEGER" || u == "USMALLINT" || u == "UTINYINT" || u == "DOUBLE" || u == "FLOAT" ||
 	       u == "REAL" || u == "DECIMAL" || u == "NUMERIC" || u == "VARCHAR" || u == "TEXT" || u == "STRING" ||
 	       u == "BOOLEAN" || u == "BOOL" || u == "VARIANT";
+}
+
+//! The words that end a PARAM. DESCRIPTION, DEPRECATED and HIDDEN are missing: after a PARAM they are its own.
+bool IsRouteClause(const string &word) {
+	static const case_insensitive_set_t CLAUSES = {
+	    "PARAM", "BODY",     "AS",       "WITH",    "TIMEOUT", "SCHEDULE",   "STATUS", "RATE",    "REQUIRE",
+	    "SCOPE", "FORMAT",   "ENVELOPE", "EMPTY",   "GROUP",   "IN",         "ASYNC",  "SUMMARY", "TAGS",
+	    "CACHE", "PAGINATE", "MCP",      "RETURNS", "CORS",    "IDEMPOTENT", "OPENAPI"};
+	return CLAUSES.find(word) != CLAUSES.end();
 }
 
 Value ParseNumericParamBound(const string &literal_text) {
@@ -127,31 +137,6 @@ bool ValidateRouteSchedule(const string &schedule, string &error) {
 	}
 	return true;
 }
-
-} // namespace
-
-void QuackapiJoinGroup(QuackapiState &state, QuackapiRoute &route) {
-	QuackapiGroup group;
-	if (!state.GetGroup(route.group_name, group)) {
-		throw InvalidInputException("Group \"%s\" does not exist", route.group_name);
-	}
-	route.pattern = QuackapiJoinGroupPrefix(group.prefix, route.pattern);
-	if (route.require_auth.empty()) {
-		route.require_auth = group.require_auth;
-	}
-	if (StringUtil::CIEquals(route.require_auth, group.require_auth)) {
-		route.require_scope = QuackapiNormalizeScopes(route.require_scope + " " + group.require_scope);
-	}
-	if (route.docs.tags.empty()) {
-		route.docs.tags = group.tags;
-	}
-	if (route.cors.empty()) {
-		route.cors = group.cors;
-	}
-	// policy seam: group.policy reserved for future shared policy; unused in v1.
-}
-
-namespace {
 
 //! TIMEOUT and WITH (timeout_sec): 30 | '30' | '30s' | '5m' | '1h'. Max 24h.
 bool ParseRouteTimeoutSec(const string &raw, int32_t &seconds, string &error) {
@@ -241,6 +226,7 @@ private:
 	string ParamBound(const string &key, QuackapiParamSpec &spec);
 	string With();
 	string CheckRawBody() const;
+	bool Clause(string &error);
 
 	//! Runs `clause` when `rest` starts with `keyword`.
 	bool Consume(const char *keyword, string (RouteClauses::*clause)(), string &error) {
@@ -254,7 +240,10 @@ private:
 
 //! <name> <METHOD> '<pattern>'
 string RouteClauses::Target() {
-	route.name = QuackapiConsumeToken(rest);
+	auto error = QuackapiConsumeName(rest, "CREATE ROUTE", route.name);
+	if (!error.empty()) {
+		return error;
+	}
 	if (rest.empty()) {
 		return "CREATE ROUTE <name> <METHOD> '<pattern>' AS <select>";
 	}
@@ -265,11 +254,8 @@ string RouteClauses::Target() {
 	if (!IsHttpMethod(route.method)) {
 		return "Unknown HTTP method \"" + route.method + "\" — expected GET, POST, PUT, DELETE, PATCH or HEAD";
 	}
-	if (rest[0] != '\'') {
-		return "Expected quoted '<pattern>' after method";
-	}
 	if (!QuackapiConsumeQuoted(rest, route.pattern)) {
-		return "Unterminated route pattern";
+		return "Expected quoted '<pattern>' after method";
 	}
 	if (route.pattern.empty()) {
 		return "Route pattern must not be empty";
@@ -331,9 +317,9 @@ string RouteClauses::RateLimit() {
 
 //! REQUIRE <auth> [OPTIONAL]
 string RouteClauses::Require() {
-	route.require_auth = QuackapiConsumeToken(rest);
+	auto error = QuackapiConsumeName(rest, "REQUIRE", route.require_auth);
 	route.auth_optional = QuackapiConsumeKeyword(rest, "OPTIONAL");
-	return route.require_auth.empty() ? "Expected AS <select> after REQUIRE <auth>" : string();
+	return error;
 }
 
 //! SCOPE '<scope> [<scope> ...]'
@@ -426,15 +412,7 @@ string RouteClauses::Timeout() {
 
 //! GROUP <name>
 string RouteClauses::Group() {
-	auto name = QuackapiConsumeToken(rest);
-	if (name.empty()) {
-		return "GROUP expects a group name";
-	}
-	if (!route.group_name.empty()) {
-		return "GROUP specified more than once";
-	}
-	route.group_name = name;
-	return string();
+	return QuackapiConsumeName(rest, "GROUP", route.group_name);
 }
 
 //! SCHEDULE '<6-field cron, seconds first>'
@@ -597,10 +575,12 @@ string RouteClauses::Body() {
 	if (!is_schema && !QuackapiConsumeKeyword(rest, "TYPE")) {
 		return "Expected BODY BLOB, BODY ARROW, BODY SCHEMA '<json-schema>' or BODY TYPE '<duckdb-json-structure>'";
 	}
-	if (!QuackapiConsumeQuoted(rest, is_schema ? route.body_schema : route.body_type)) {
-		return string(is_schema ? "BODY SCHEMA" : "BODY TYPE") + " expects a quoted JSON string";
+	const string clause = is_schema ? "BODY SCHEMA" : "BODY TYPE";
+	auto &text = is_schema ? route.body_schema : route.body_type;
+	if (!text.empty()) {
+		return clause + " specified more than once";
 	}
-	return string();
+	return QuackapiConsumeQuoted(rest, text) ? string() : clause + " expects a quoted JSON string";
 }
 
 //! PARAM <name> [<type>] followed by any of HEADER|COOKIE|QUERY [wire-name], DEFAULT <literal>,
@@ -617,7 +597,7 @@ string RouteClauses::Param() {
 	}
 	while (!rest.empty()) {
 		auto key = StringUtil::Upper(rest.substr(0, QuackapiTokenLength(rest)));
-		if (key == "PARAM" || key == "BODY" || key == "AS" || key == "WITH" || key == "TIMEOUT" || key == "SCHEDULE") {
+		if (IsRouteClause(key)) {
 			break;
 		}
 		if (key == "HEADER" || key == "COOKIE" || key == "QUERY") {
@@ -782,12 +762,6 @@ string RouteClauses::With() {
 				return "stream must be true or false";
 			}
 			route.stream = flag == "true";
-			if (route.stream && route.response_envelope == "object") {
-				return "stream := true cannot be used with ENVELOPE object";
-			}
-			if (route.stream && (route.response_format == "parquet" || route.response_format == "binary")) {
-				return "stream := true needs FORMAT json, csv, ndjson, sse or arrow";
-			}
 		} else if (key == "extra") {
 			auto extra = StringUtil::Lower(value);
 			if (extra != "forbid" && extra != "ignore") {
@@ -925,23 +899,37 @@ string RouteClauses::CheckRawBody() const {
 	return string();
 }
 
+//! Reads the clause that `rest` starts with. False when there is none, which leaves AS.
+bool RouteClauses::Clause(string &error) {
+	return Consume("STATUS", &RouteClauses::Status, error) || Consume("RATE", &RouteClauses::RateLimit, error) ||
+	       Consume("REQUIRE", &RouteClauses::Require, error) || Consume("SCOPE", &RouteClauses::Scope, error) ||
+	       Consume("FORMAT", &RouteClauses::Format, error) || Consume("ENVELOPE", &RouteClauses::Envelope, error) ||
+	       Consume("EMPTY", &RouteClauses::Empty, error) || Consume("TIMEOUT", &RouteClauses::Timeout, error) ||
+	       Consume("GROUP", &RouteClauses::Group, error) || Consume("IN GROUP", &RouteClauses::Group, error) ||
+	       Consume("SCHEDULE", &RouteClauses::Schedule, error) || Consume("ASYNC", &RouteClauses::Async, error) ||
+	       Consume("IDEMPOTENT", &RouteClauses::Idempotent, error) ||
+	       Consume("SUMMARY", &RouteClauses::Summary, error) ||
+	       Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
+	       Consume("DEPRECATED", &RouteClauses::Deprecated, error) || Consume("CACHE", &RouteClauses::Cache, error) ||
+	       Consume("PAGINATE", &RouteClauses::Paginate, error) || Consume("MCP", &RouteClauses::McpTool, error) ||
+	       Consume("RETURNS", &RouteClauses::Returns, error) || Consume("CORS", &RouteClauses::Cors, error) ||
+	       Consume("HIDDEN", &RouteClauses::Hidden, error) || Consume("OPENAPI", &RouteClauses::OpenApi, error) ||
+	       Consume("BODY", &RouteClauses::Body, error) || Consume("PARAM", &RouteClauses::Param, error) ||
+	       Consume("WITH", &RouteClauses::With, error);
+}
+
 string RouteClauses::Parse() {
 	auto error = Target();
-	// Any order, before PARAM and BODY.
-	while (error.empty() &&
-	       (Consume("STATUS", &RouteClauses::Status, error) || Consume("RATE", &RouteClauses::RateLimit, error) ||
-	        Consume("REQUIRE", &RouteClauses::Require, error) || Consume("SCOPE", &RouteClauses::Scope, error) ||
-	        Consume("FORMAT", &RouteClauses::Format, error) || Consume("ENVELOPE", &RouteClauses::Envelope, error) ||
-	        Consume("EMPTY", &RouteClauses::Empty, error) || Consume("TIMEOUT", &RouteClauses::Timeout, error) ||
-	        Consume("GROUP", &RouteClauses::Group, error) || Consume("IN GROUP", &RouteClauses::Group, error) ||
-	        Consume("SCHEDULE", &RouteClauses::Schedule, error) || Consume("ASYNC", &RouteClauses::Async, error) ||
-	        Consume("IDEMPOTENT", &RouteClauses::Idempotent, error) ||
-	        Consume("SUMMARY", &RouteClauses::Summary, error) ||
-	        Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
-	        Consume("DEPRECATED", &RouteClauses::Deprecated, error) || Consume("CACHE", &RouteClauses::Cache, error) ||
-	        Consume("PAGINATE", &RouteClauses::Paginate, error) || Consume("MCP", &RouteClauses::McpTool, error) ||
-	        Consume("RETURNS", &RouteClauses::Returns, error) || Consume("CORS", &RouteClauses::Cors, error) ||
-	        Consume("HIDDEN", &RouteClauses::Hidden, error) || Consume("OPENAPI", &RouteClauses::OpenApi, error))) {
+	QuackapiClausesSeen seen;
+	while (error.empty()) {
+		// Each PARAM is another one, TAGS add up, and BODY looks for itself.
+		if (!QuackapiStartsWithKeyword(rest, "PARAM") && !QuackapiStartsWithKeyword(rest, "TAGS") &&
+		    !QuackapiStartsWithKeyword(rest, "BODY")) {
+			error = seen.Repeats(rest);
+		}
+		if (error.empty() && !Clause(error)) {
+			break;
+		}
 	}
 	if (!error.empty()) {
 		return error;
@@ -954,29 +942,20 @@ string RouteClauses::Parse() {
 		return "Route pattern must start with '/'";
 	}
 
-	// BODY may come before or after the PARAMs; SCHEDULE and TIMEOUT may also come last.
-	Consume("BODY", &RouteClauses::Body, error);
-	while (error.empty() && Consume("PARAM", &RouteClauses::Param, error)) {
+	if (route.stream && route.response_envelope == "object") {
+		return "stream := true cannot be used with ENVELOPE object";
 	}
-	if (error.empty()) {
-		Consume("BODY", &RouteClauses::Body, error);
+	if (route.stream && (route.response_format == "parquet" || route.response_format == "binary")) {
+		return "stream := true needs FORMAT json, csv, ndjson, sse or arrow";
 	}
-	if (error.empty()) {
-		error = CheckRawBody();
-	}
-	if (error.empty()) {
-		Consume("SCHEDULE", &RouteClauses::Schedule, error);
-	}
-	if (error.empty()) {
-		Consume("TIMEOUT", &RouteClauses::Timeout, error);
-	}
-	if (error.empty()) {
-		Consume("WITH", &RouteClauses::With, error);
-	}
+	error = CheckRawBody();
 	if (!error.empty()) {
 		return error;
 	}
-	if (!QuackapiConsumeKeyword(rest, "AS") || rest.empty()) {
+	if (!QuackapiConsumeKeyword(rest, "AS")) {
+		return QuackapiUnexpectedClause(rest, "CREATE ROUTE");
+	}
+	if (rest.empty()) {
 		return "Expected AS <select> in CREATE ROUTE";
 	}
 	route.handler_sql = rest;
@@ -1023,11 +1002,11 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 	auto rest = QuackapiTrim(query);
 	RouteStatement statement;
 	if (QuackapiConsumePrefix(rest, "DROP ROUTE")) {
-		if (!QuackapiIsSingleName(rest)) {
-			return ParserExtensionParseResult("DROP ROUTE expects a single route name");
+		auto error = QuackapiConsumeLastName(rest, "DROP ROUTE", statement.route.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		statement.drop = true;
-		statement.route.name = rest;
 	} else if (QuackapiConsumeCreate(rest, "ROUTE", statement.or_replace)) {
 		RouteClauses clauses(rest);
 		auto error = clauses.Parse();
@@ -1103,12 +1082,6 @@ void ValidateHandler(Connection &con, const QuackapiRoute &route) {
 		}
 	}
 	string exec_param;
-	if (QuackapiAuthHasTenants(*con.context->db, route.require_auth) &&
-	    QuackapiExecRouteParam(route.handler_sql, exec_param)) {
-		throw InvalidInputException("Route \"%s\" runs its caller's SQL, which auth \"%s\" cannot keep to one tenant's "
-		                            "database: SQL can open files",
-		                            route.name, route.require_auth);
-	}
 	QuackapiEnterExampleTenant(con, route.require_auth);
 	if (QuackapiScript::Is(route.handler_sql)) {
 		if (route.stream) {
@@ -1236,6 +1209,26 @@ void ValidateKeptAnswers(const QuackapiRoute &route) {
 	}
 }
 
+} // namespace
+
+void QuackapiCheckRouteAccess(DatabaseInstance &db, const QuackapiRoute &route) {
+	// Also rejects a path that is not well formed.
+	const bool has_path_params = HasRoutePathParams(route.pattern);
+	if (!route.schedule.empty() && has_path_params) {
+		throw InvalidInputException("Scheduled route \"%s\" cannot have path parameters; use a parameter-free route",
+		                            route.name);
+	}
+	string exec_param;
+	if (QuackapiAuthHasTenants(db, route.require_auth) && QuackapiExecRouteParam(route.handler_sql, exec_param)) {
+		throw InvalidInputException("Route \"%s\" runs its caller's SQL, which auth \"%s\" cannot keep to one tenant's "
+		                            "database: SQL can open files",
+		                            route.name, route.require_auth);
+	}
+	ValidateKeptAnswers(route);
+}
+
+namespace {
+
 string RouteStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
 	if (drop) {
@@ -1247,12 +1240,7 @@ string RouteStatement::Apply(ClientContext &context) {
 	if (!route.group_name.empty()) {
 		QuackapiJoinGroup(state, route);
 	}
-	// Also rejects a path that is not well formed.
-	const bool has_path_params = HasRoutePathParams(route.pattern);
-	if (!route.schedule.empty() && has_path_params) {
-		throw InvalidInputException("Scheduled route \"%s\" cannot have path parameters; use a parameter-free route",
-		                            route.name);
-	}
+	QuackapiCheckRouteAccess(*context.db, route);
 	// Validate the handler SQL now so a broken route fails at CREATE time,
 	// not at first request. Do this BEFORE mutating the registry so
 	// CREATE OR REPLACE does not leave a half-applied route on failure.
@@ -1267,7 +1255,6 @@ string RouteStatement::Apply(ClientContext &context) {
 		ValidateBodySchema(con, route);
 	}
 	ValidateHandler(con, route);
-	ValidateKeptAnswers(route);
 	if (route.cache) {
 		PrepareCache(context, con, route);
 	}

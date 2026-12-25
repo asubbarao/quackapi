@@ -310,6 +310,7 @@ struct QuackapiRoute {
 	string body_columns;
 	//! Group this route joined (empty if none). Pattern/auth already expanded.
 	string group_name;
+	QuackapiMemberAccess own;
 	//! Its tags fall back to the group's.
 	QuackapiRouteDocs docs;
 	//! Send rows as they are produced instead of collecting the answer first. Not for parquet and binary.
@@ -466,9 +467,22 @@ struct QuackapiStream {
 	string require_scope;
 	//! Group whose prefix and auth this stream took; its middleware runs too.
 	string group_name;
+	QuackapiMemberAccess own;
 	//! As for a route.
 	string cors;
 };
+
+//! While one lives, this thread takes names that differ only in case for two names. Only for restoring: older versions
+//! told such names apart, so a file can hold both.
+class QuackapiExactNames {
+public:
+	QuackapiExactNames();
+	~QuackapiExactNames();
+	QuackapiExactNames(const QuackapiExactNames &) = delete;
+	QuackapiExactNames &operator=(const QuackapiExactNames &) = delete;
+};
+//! Whether two definitions have the same name. Case does not count, as in SQL.
+bool QuackapiSameName(const string &left, const string &right);
 
 //! Per-database quackapi state: the route registry, auth registry, and running servers.
 //! Lives in the DatabaseInstance's ObjectCache (non-evictable), so LOAD never
@@ -562,12 +576,16 @@ public:
 	bool FindErrorHandler(int status, QuackapiErrorHandler &out);
 	vector<QuackapiErrorHandler> SnapshotErrorHandlers();
 
-	void AddGroup(const QuackapiGroup &group, bool or_replace);
-	//! DROP GROUP. Does NOT cascade-drop member routes. Returns false if missing.
+	//! Also gives the group's prefix, sign-in, scopes, tags and CORS to the routes, streams and static folders that are
+	//! in it already. All of them change, or nothing does.
+	void AddGroup(DatabaseInstance &db, const QuackapiGroup &group, bool or_replace);
+	//! DROP GROUP. Its members stay as they are. Returns false if missing.
 	bool DropGroup(const string &name);
 	//! Lookup by name. Returns false if not registered.
 	bool GetGroup(const string &name, QuackapiGroup &out);
 	vector<QuackapiGroup> SnapshotGroups();
+	//! The names of the routes, streams and static folders in a group.
+	vector<string> GroupMembers(const string &group_name);
 
 	//! CREATE [OR REPLACE] AUTH. Throws on duplicate name unless or_replace.
 	void AddAuth(const QuackapiAuth &auth, bool or_replace);

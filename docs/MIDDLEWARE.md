@@ -1,7 +1,7 @@
 # SQL middleware
 
 QuackAPI middleware runs parameterized SQL around a matched route. It is useful
-for request IDs, security headers, timing, audit inserts with `RETURNING`, and
+for request IDs, security headers, timing, audit inserts, and
 central rejection rules without duplicating them in every route.
 
 ```sql
@@ -33,6 +33,10 @@ The grammar is:
 CREATE [OR REPLACE] MIDDLEWARE name BEFORE|AFTER [GROUP group_name] AS sql;
 DROP MIDDLEWARE name;
 ```
+
+`CREATE MIDDLEWARE` refuses a group that does not exist, a parameter that no request brings, and SQL that answers with
+something else than the columns above. `allow` is the only one that has to be there. A statement that returns no rows,
+such as an `INSERT` without `RETURNING`, lets the request pass.
 
 Middleware names and group names use letters, digits, `_`, and `-`. Definitions
 are database-scoped, survive separately-loaded extension copies in the same

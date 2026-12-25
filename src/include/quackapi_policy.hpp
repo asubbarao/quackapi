@@ -13,6 +13,10 @@ class ExtensionLoader;
 //! ALTER TABLE … ADD/DROP ROW ACCESS POLICY, ALTER TABLE … SET/UNSET MASKING POLICY.
 ParserExtension PolicyDdlParserExtension();
 
+//! The first parameter of a policy's expression that is not a claim, as written, or an empty string. Its value would
+//! come from the request, so the caller would choose what the policy compares with.
+string QuackapiPolicyRequestParameter(const string &expression);
+
 //! Refuses ALTER statements that rename a table or column away from its policy.
 void RegisterQuackapiPolicyGuard(DatabaseInstance &db);
 

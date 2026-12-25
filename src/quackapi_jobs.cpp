@@ -566,8 +566,9 @@ bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 			UnpackRequest(get(5), job);
 			job.accept = get(6).GetValue<string>();
 			job.tenant = get(7).GetValue<string>();
-			auto route = std::find_if(routes->begin(), routes->end(),
-			                          [&](const QuackapiRoute &entry) { return entry.name == job.route; });
+			auto route = std::find_if(routes->begin(), routes->end(), [&](const QuackapiRoute &entry) {
+				return StringUtil::CIEquals(entry.name, job.route);
+			});
 			outcome = run_handler(db, *route, job, *lease);
 		} catch (const std::exception &ex) {
 			outcome.failed = true;

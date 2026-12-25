@@ -1202,8 +1202,8 @@ shared_ptr<const GraphqlSchema> GraphqlBuildSchema(Connection &con, const Graphq
 	unordered_set<string> seen;
 	for (auto &entry : endpoint.tables) {
 		for (auto &route : *endpoint.live_routes) {
-			if (entry.is_route && route.name == entry.name && QuackapiRouteCallError(route, "").empty() &&
-			    seen.insert(route.name).second) {
+			if (entry.is_route && StringUtil::CIEquals(route.name, entry.name) &&
+			    QuackapiRouteCallError(route, "").empty() && seen.insert(route.name).second) {
 				schema->routes.push_back({QuackapiDescribeRoute(*con.context->db, route), {}});
 			}
 		}

@@ -668,34 +668,28 @@ string QuackapiParseOptions(string &rest, const string &noun, const vector<strin
 		const auto name = StringUtil::Upper(rest.substr(name_start, pos - name_start));
 		const bool is_quoted = listed(quoted, name);
 		if (!is_quoted && !listed(bare, name)) {
-			return noun + " options: " + StringUtil::Join(quoted, ", ") + ", " + StringUtil::Join(bare, ", ");
+			auto known = quoted;
+			known.insert(known.end(), bare.begin(), bare.end());
+			return noun + " has no option " + rest.substr(name_start, QuackapiTokenLength(rest.substr(name_start))) +
+			       "; it has " + QuackapiJoinNames(known);
 		}
 		skip(false);
 		string value;
 		if (is_quoted) {
-			if (pos >= rest.size() || rest[pos] != '\'') {
+			if (pos >= rest.size() || !QuackapiReadQuoted(rest, pos, value, pos)) {
 				return name + " expects a quoted string";
 			}
-			for (pos++;; pos++) {
-				if (pos >= rest.size()) {
-					return "Unterminated " + name + " string";
-				}
-				if (rest[pos] == '\'') {
-					if (pos + 1 < rest.size() && rest[pos + 1] == '\'') {
-						pos++;
-					} else {
-						break;
-					}
-				}
-				value += rest[pos];
+		} else if (pos < rest.size() && !QuackapiReadQuoted(rest, pos, value, pos)) {
+			// A sign is a token of its own, with a space after it.
+			while (pos < rest.size() && (rest[pos] == '-' || rest[pos] == '+')) {
+				value += rest[pos++];
+				skip(false);
 			}
-			pos++;
-		} else {
 			const auto value_start = pos;
 			while (pos < rest.size() && (StringUtil::CharacterIsAlphaNumeric(rest[pos]) || rest[pos] == '_')) {
 				pos++;
 			}
-			value = rest.substr(value_start, pos - value_start);
+			value += rest.substr(value_start, pos - value_start);
 		}
 		if (value.empty()) {
 			return name + " must not be empty";
@@ -772,6 +766,10 @@ string ParseApiKey(string &rest, QuackapiAuth &auth) {
 		}
 		if (!IsCookieName(auth.cookie)) {
 			return "COOKIE must be a valid cookie name";
+		}
+		// The same characters as a cookie's name.
+		if (!IsCookieName(auth.header)) {
+			return "HEADER must be the name of a request header";
 		}
 	}
 	return rest.empty() ? string() : "Unexpected tokens after API_KEY";
@@ -883,25 +881,27 @@ ParserExtensionParseResult AuthDdlParse(ParserExtensionInfo *, const string &que
 	AuthStatement statement;
 	auto &auth = statement.auth;
 	if (QuackapiConsumePrefix(rest, "DROP AUTH")) {
-		if (!QuackapiIsSingleName(rest)) {
-			return ParserExtensionParseResult("DROP AUTH expects a single auth name");
+		auto error = QuackapiConsumeLastName(rest, "DROP AUTH", auth.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
 		}
 		statement.drop = true;
-		auth.name = rest;
 		return QuackapiStatement<AuthStatement>::Parsed(std::move(statement));
 	}
 	if (!QuackapiConsumeCreate(rest, "AUTH", statement.or_replace)) {
 		return ParserExtensionParseResult();
 	}
 
-	auth.name = QuackapiConsumeToken(rest);
+	auto error = QuackapiConsumeName(rest, "CREATE AUTH", auth.name);
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
+	}
 	if (rest.empty()) {
 		return ParserExtensionParseResult("CREATE AUTH <name> AS API_KEY | BASIC (...) | JWT (...) | HMAC (...)");
 	}
 	if (!QuackapiConsumeKeyword(rest, "AS")) {
 		return ParserExtensionParseResult("Expected AS API_KEY | BASIC | JWT | HMAC after auth name");
 	}
-	string error;
 	if (QuackapiConsumeKeyword(rest, "API_KEY")) {
 		error = ParseApiKey(rest, auth);
 	} else if (QuackapiConsumeKeyword(rest, "JWT")) {

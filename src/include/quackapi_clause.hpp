@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/vector.hpp"
 
@@ -27,23 +28,43 @@ bool QuackapiConsumeKeyword(string &rest, const string &keyword);
 idx_t QuackapiTokenLength(const string &text);
 //! The text up to the next whitespace; empty when nothing is left.
 string QuackapiConsumeToken(string &rest);
-//! What a DROP takes: exactly one name.
-bool QuackapiIsSingleName(const string &text);
 //! Letters, digits, '_' and '-' only.
 bool QuackapiIsDashedName(const string &text);
 
-//! A '...' literal starting at text[start], '' unescaped; `end` is the position after the closing quote.
+//! The position after the '...', E'...', $$...$$ or "..." that starts at text[start]: `start` when none does, the end
+//! of the text when it is not closed.
+idx_t QuackapiSkipLiteral(const string &text, idx_t start);
+//! The value of the '...', E'...' or $$...$$ that starts at text[start]; `end` is the position after it.
 bool QuackapiReadQuoted(const string &text, idx_t start, string &out, idx_t &end);
-//! Consumes a '...' literal, '' unescaped.
+//! Consumes a string literal of any of these forms.
 bool QuackapiConsumeQuoted(string &rest, string &out);
 //! Consumes a bare identifier (up to whitespace or a comma) or a "quoted" one, "" unescaped.
 bool QuackapiConsumeIdentifier(string &rest, string &out);
 
-//! Consumes a `( ... )` group and returns the trimmed text inside. Parentheses in '...' literals do not count.
+//! Consumes the name that `clause` takes, such as REQUIRE or CREATE ROUTE, bare or "quoted". Returns an error message,
+//! or an empty string.
+string QuackapiConsumeName(string &rest, const string &clause, string &name);
+//! The same for a name that ends the statement, as in a DROP.
+string QuackapiConsumeLastName(string &rest, const string &clause, string &name);
+
+//! The clauses a statement has had so far. Each may be given once: the last of two would silently win.
+class QuackapiClausesSeen {
+public:
+	//! Notes the clause that `rest` starts with. Returns an error message when it was there before, or an empty string.
+	string Repeats(const string &rest);
+
+private:
+	case_insensitive_set_t seen;
+};
+//! The message for a statement that has neither a clause nor AS where one is due.
+string QuackapiUnexpectedClause(const string &rest, const string &statement);
+
+//! Consumes a `( ... )` group and returns the trimmed text inside. Parentheses in literals and quoted names do not
+//! count.
 bool QuackapiConsumeParens(string &rest, string &inner);
 //! Consumes `(key = value, ...)` after WITH (`:=` works too) and passes each pair to `apply`, the key in lower case and
-//! a quoted value without its quotes. `apply` returns an error message, or an empty string. Returns the first error, or
-//! an empty string.
+//! a quoted value or name without its quotes. A key given twice is an error. `apply` returns an error message, or an
+//! empty string. Returns the first error, or an empty string.
 string QuackapiConsumeOptions(string &rest, const std::function<string(const string &key, const string &value)> &apply);
 
 //! What a duration clause accepts and how its errors read.

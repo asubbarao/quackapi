@@ -83,9 +83,10 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 	// <table>: bare ident OR "quoted""ident" (SQL standard). Quoted form is
 	// required when the name embeds double-quotes so the statement splitter
 	// sees balanced quotes.
-	if (!QuackapiConsumeIdentifier(rest, statement.table)) {
-		return ParserExtensionParseResult(
-		    "CREATE API FOR TABLE: invalid table name — use a bare identifier or \"quoted\"\"ident\"");
+	auto name_error =
+	    QuackapiConsumeName(rest, statement.drop ? "DROP API FOR TABLE" : "CREATE API FOR TABLE", statement.table);
+	if (!name_error.empty()) {
+		return ParserExtensionParseResult(name_error);
 	}
 	if (statement.table.find('\'') != string::npos) {
 		return ParserExtensionParseResult("CREATE API FOR TABLE: invalid table name");
@@ -96,7 +97,12 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 	}
 
 	// Optional clauses in any order.
+	QuackapiClausesSeen seen;
 	while (!rest.empty()) {
+		auto repeated = seen.Repeats(rest);
+		if (!repeated.empty()) {
+			return ParserExtensionParseResult("CREATE API FOR TABLE: " + repeated);
+		}
 		if (QuackapiConsumePrefix(rest, "AT")) {
 			if (!QuackapiConsumeQuoted(rest, statement.base_path) || statement.base_path.empty() ||
 			    statement.base_path[0] != '/') {
@@ -112,8 +118,9 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 				    "CREATE API FOR TABLE: WRITABLE expects nothing, or any of (CREATE, REPLACE, UPDATE, DELETE)");
 			}
 		} else if (QuackapiConsumePrefix(rest, "REQUIRE")) {
-			if (!QuackapiConsumeIdentifier(rest, statement.require_auth)) {
-				return ParserExtensionParseResult("CREATE API FOR TABLE: REQUIRE expects an auth name");
+			auto error = QuackapiConsumeName(rest, "REQUIRE", statement.require_auth);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
 			}
 		} else if (QuackapiConsumePrefix(rest, "SCOPE")) {
 			string scopes;
@@ -134,8 +141,9 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
 			}
 		} else if (QuackapiConsumePrefix(rest, "GROUP") || QuackapiConsumePrefix(rest, "IN GROUP")) {
-			if (!QuackapiConsumeIdentifier(rest, statement.group_name)) {
-				return ParserExtensionParseResult("CREATE API FOR TABLE: GROUP expects a group name");
+			auto error = QuackapiConsumeName(rest, "GROUP", statement.group_name);
+			if (!error.empty()) {
+				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
 			}
 		} else {
 			return ParserExtensionParseResult("CREATE API FOR TABLE: unexpected clause \"" + rest + "\"");
