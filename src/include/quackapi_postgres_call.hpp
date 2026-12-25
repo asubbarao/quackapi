@@ -98,8 +98,9 @@ struct QuackapiPostgresCall {
 	vector<Argument> arguments;
 	bool has_params = false;
 	bool use_transaction = true;
-	//! False when the statement's text mentions something that outlives the statement in its session: a setting,
-	//! a user variable, a temporary table, an advisory lock. Its connection is then reset after every request.
+	//! False when the statement's text mentions something that outlives the statement in its session (a setting,
+	//! a user variable, a temporary table, an advisory lock) or calls a function that is not known to be harmless,
+	//! such as one of the user's own. Its connection is then reset after every request.
 	bool leaves_session_alone = true;
 
 	//! The call `statement` consists of, or nullptr when it has any other shape, or when the attached pool has a

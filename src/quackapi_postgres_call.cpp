@@ -7,6 +7,7 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/function_binder.hpp"
@@ -160,10 +161,59 @@ static optional_ptr<const FunctionExpression> OnlyTableFunction(const SQLStateme
 	return &table.function->Cast<FunctionExpression>();
 }
 
+//! What may stand before a parenthesis in a statement that leaves its session alone: keywords, types, and functions
+//! of Postgres and MySQL that only compute. A function that is not here may be one that somebody wrote, and may
+//! change the session, for example to say which user the statements that follow are for.
+static bool IsHarmlessBeforeParenthesis(const string &word) {
+	static const unordered_set<string> WORDS {
+	    // Keywords
+	    "", "all", "and", "any", "array", "as", "between", "by", "case", "conflict", "distinct", "else", "except",
+	    "exists", "filter", "from", "having", "in", "intersect", "interval", "is", "join", "key", "lateral", "like",
+	    "limit", "materialized", "not", "offset", "on", "or", "over", "returning", "row", "select", "sets", "some",
+	    "then", "union", "using", "values", "when", "where", "within", "group",
+	    // Types
+	    "bit", "char", "character", "decimal", "numeric", "time", "timestamp", "timestamptz", "varchar", "varying",
+	    // Aggregates and window functions
+	    "array_agg", "avg", "bool_and", "bool_or", "count", "cume_dist", "dense_rank", "every", "first_value",
+	    "group_concat", "grouping", "json_agg", "json_arrayagg", "json_object_agg", "json_objectagg", "jsonb_agg",
+	    "jsonb_object_agg", "lag", "last_value", "lead", "max", "min", "mode", "nth_value", "ntile", "percent_rank",
+	    "percentile_cont", "percentile_disc", "rank", "row_number", "stddev", "stddev_pop", "stddev_samp", "string_agg",
+	    "sum", "var_pop", "var_samp", "variance",
+	    // Conditions, casts and numbers
+	    "abs", "cast", "ceil", "ceiling", "coalesce", "convert", "exp", "floor", "greatest", "if", "ifnull", "isnull",
+	    "least", "ln", "log", "mod", "nullif", "pow", "power", "random", "round", "sign", "sqrt", "trunc", "truncate",
+	    // Text
+	    "ascii", "btrim", "char_length", "character_length", "chr", "concat", "concat_ws", "format", "hex", "initcap",
+	    "instr", "left", "length", "locate", "lower", "lpad", "ltrim", "md5", "octet_length", "overlay", "position",
+	    "regexp_like", "regexp_match", "regexp_replace", "repeat", "replace", "reverse", "right", "rpad", "rtrim",
+	    "split_part", "starts_with", "strpos", "substr", "substring", "substring_index", "to_char", "to_number",
+	    "translate", "trim", "unhex", "upper",
+	    // Dates and times
+	    "age", "curdate", "current_date", "current_time", "current_timestamp", "date", "date_add", "date_bin",
+	    "date_format", "date_part", "date_sub", "date_trunc", "datediff", "day", "dayofmonth", "dayofweek", "extract",
+	    "from_unixtime", "hour", "last_day", "make_date", "make_interval", "make_timestamp", "minute", "month", "now",
+	    "quarter", "second", "str_to_date", "timestampdiff", "to_date", "to_timestamp", "unix_timestamp",
+	    "utc_timestamp", "week", "weekday", "year",
+	    // Arrays, JSON, search and the rest
+	    "array_length", "array_position", "array_to_string", "cardinality", "gen_random_uuid", "generate_series",
+	    "json_array", "json_array_elements", "json_array_elements_text", "json_array_length", "json_build_array",
+	    "json_build_object", "json_contains", "json_each", "json_extract", "json_extract_path_text", "json_length",
+	    "json_object", "json_unquote", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_array_length",
+	    "jsonb_build_array", "jsonb_build_object", "jsonb_each", "jsonb_extract_path_text", "jsonb_set", "match",
+	    "against", "plainto_tsquery", "row_to_json", "string_to_array", "to_json", "to_jsonb", "to_tsquery",
+	    "to_tsvector", "ts_rank", "unnest", "uuid", "websearch_to_tsquery"};
+	return WORDS.count(word) != 0;
+}
+
 //! Whether nothing in `sql` suggests that it leaves something behind in its session. It errs on the side of no:
 //! a statement that is wrongly suspected only gets its connection reset, as every statement did before.
 static bool LeavesSessionAlone(const string &sql) {
-	const auto text = StringUtil::Lower(sql);
+	auto text = StringUtil::Lower(sql);
+	for (auto &c : text) {
+		if (StringUtil::CharacterIsSpace(c)) {
+			c = ' ';
+		}
+	}
 	for (auto suspect : {"set_config",
 	                     "advisory",
 	                     "get_lock",
@@ -185,8 +235,33 @@ static bool LeavesSessionAlone(const string &sql) {
 	                     "use ",
 	                     "load ",
 	                     "discard",
-	                     "reset "}) {
+	                     "reset ",
+	                     "/*",
+	                     "--",
+	                     "#"}) {
 		if (text.find(suspect) != string::npos) {
+			return false;
+		}
+	}
+	auto word_before = [&text](idx_t &end) {
+		while (end > 0 && text[end - 1] == ' ') {
+			end--;
+		}
+		auto begin = end;
+		// A quoted or qualified name is one word, and never on the list.
+		while (begin > 0 && (StringUtil::CharacterIsAlphaNumeric(text[begin - 1]) ||
+		                     string("_$.\"`").find(text[begin - 1]) != string::npos ||
+		                     static_cast<unsigned char>(text[begin - 1]) >= 0x80)) {
+			begin--;
+		}
+		auto word = text.substr(begin, end - begin);
+		end = begin;
+		return word;
+	};
+	for (idx_t at = text.find('('); at != string::npos; at = text.find('(', at + 1)) {
+		auto end = at;
+		if (!IsHarmlessBeforeParenthesis(word_before(end)) && word_before(end) != "into") {
+			// Not the column list of INSERT INTO table (...) either.
 			return false;
 		}
 	}

@@ -30,13 +30,20 @@ It runs inside `BEGIN … COMMIT` like any other handler. Add
 `use_transaction := false` to let the one statement be its own transaction, which
 saves two round trips.
 
-Such a route hands its Postgres connection to the next request as it is, the way
-most database drivers' pools do, which saves the round trip of a reset
-(`DISCARD ALL`) after every request. A connection is reset first when its
-statement's text suggests that it changes the session (`set_config`, `SET`, a
-temporary table, an advisory lock and the like), when its request failed, and
-when it has waited more than five seconds for a request. If your statement calls
-a function of your own that changes the session, turn this off:
+Such a route hands its Postgres connection to the next request as it is, which
+saves the round trip of a reset (`DISCARD ALL`) after every request. The
+connection is still reset first when:
+
+- the statement calls a function that is not a common built-in one, such as a
+  function of your own, which might set the current user for later statements;
+- the statement's text suggests that it changes the session (`set_config`,
+  `SET`, a temporary table, an advisory lock and the like), which includes every
+  `UPDATE`;
+- the request failed, or the connection waited more than five seconds.
+
+A trigger or a view can also call a function that changes the session, and the
+statement does not show it. If yours do, and other routes read that setting,
+turn this off:
 
 ```sql
 SET GLOBAL quackapi_keep_database_sessions = false;
