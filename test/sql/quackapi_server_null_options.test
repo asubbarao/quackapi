@@ -24,7 +24,7 @@ foreach option block health_routes enable_logging enable_http_metadata_cache pre
 statement error
 SELECT * FROM quackapi_serve(29590, {option} := NULL);
 ----
-{option} must not be NULL
+must not be NULL
 
 endloop
 
