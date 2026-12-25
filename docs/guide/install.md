@@ -60,10 +60,11 @@ None is needed for ordinary routes. These features need one:
 |---|---|---|
 | `BODY SCHEMA` | `json_schema` | you, from Query.Farm, as below |
 | Routes that also run [on a schedule](scheduled-routes.md) | `cronjob` | you, from Query.Farm, as below |
+| [HTML templates](html-pages.md) | `tera` | you, from Query.Farm, as below |
 | `quack_from_routes`, `quack_from_models` | `sitting_duck` | quackapi, at first use |
 | Faster calls [to other services](../curl_httpfs.md) | `curl_httpfs` | quackapi, at each `quackapi_serve`. Without it, calls use DuckDB's own client |
 
-Query.Farm publishes the DuckDB 2.0 builds of the first two in its own repository. Add it once, then install:
+Query.Farm publishes the DuckDB 2.0 builds of the first three in its own repository. Add it once, then install:
 
 ```sql
 SET allow_extension_repositories = 'allowed';
@@ -72,3 +73,6 @@ CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm
 INSTALL json_schema FROM query_farm;
 LOAD json_schema FROM query_farm;
 ```
+
+DuckDB remembers the repository, but it finds these extensions only when `LOAD` names it too: write
+`LOAD tera FROM query_farm`, not `LOAD tera`.

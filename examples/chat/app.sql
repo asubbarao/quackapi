@@ -9,7 +9,7 @@
 --            5 pages and forms   6 JSON API   7 live updates   8 serve
 
 LOAD quackapi;
-LOAD tera;       -- fills in the HTML templates; INSTALL tera FROM community, once
+LOAD tera FROM query_farm;       -- fills in the HTML templates; README.md says how to install it, once
 
 -- Don't print a result for every statement below, and stop at the first error.
 .mode trash

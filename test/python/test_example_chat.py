@@ -2,7 +2,8 @@
 
 Usage: test_example_chat.py <duckdb binary> [<quackapi extension>]
 
-The pages need the community extension tera. Only when that can't be installed, the test says so and is skipped.
+The pages need the extension tera from Query.Farm. Only when that can't be installed, the test says so and is skipped;
+with QUACKAPI_NETWORK_TESTS set, as on GitHub, it fails instead.
 """
 
 import base64
@@ -656,15 +657,18 @@ def main(folder):
 
 def tera_is_missing():
     """Why tera can't be installed, or None when it is there."""
-    ran = subprocess.run(
-        [*test_examples.SHELL, "-c", "INSTALL tera FROM community"], capture_output=True, text=True, timeout=120
-    )
+    readme = (test_examples.REPO / "examples/chat/README.md").read_text()
+    install = next(block for block in readme.split("```sql\n")[1:] if "INSTALL tera" in block).split("```")[0]
+    install = install.replace("INSTALL quackapi FROM community;", "")
+    ran = subprocess.run([*test_examples.SHELL, "-c", install], capture_output=True, text=True, timeout=120)
     return ran.stderr.strip() if ran.returncode else None
 
 
 if __name__ == "__main__":
     use_binaries(sys.argv)
     if reason := tera_is_missing():
+        if os.environ.get("QUACKAPI_NETWORK_TESTS"):
+            sys.exit(f"examples/chat needs the extension tera, which can't be installed: {reason}")
         print(
             f"SKIPPED, nothing was tested: examples/chat needs the extension tera, which can't be installed: {reason}"
         )

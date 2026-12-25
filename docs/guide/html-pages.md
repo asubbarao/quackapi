@@ -1,11 +1,12 @@
 # HTML pages
 
-A route whose only column is `html` answers a web page. The [`tera`](https://duckdb.org/community_extensions/extensions/tera)
-extension fills in templates, so that the HTML stays out of your SQL.
+A route whose only column is `html` answers a web page. The [`tera`](https://query.farm/products/extensions/tera/)
+extension fills in templates, so that the HTML stays out of your SQL. It comes from
+[Query.Farm's repository](install.md#extensions-that-quackapi-can-use), which you add once.
 
 ```sql
-INSTALL tera FROM community;
-LOAD tera;
+INSTALL tera FROM query_farm;
+LOAD tera FROM query_farm;
 LOAD quackapi;
 
 CREATE ROUTE hello GET '/hello' HIDDEN AS

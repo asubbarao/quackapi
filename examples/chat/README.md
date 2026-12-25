@@ -3,13 +3,21 @@
 Channels, private channels, messages with edit and delete, mentions, reactions, unread counts, search, who is here and
 who types, and live updates in the browser. The server is one SQL file, [`app.sql`](app.sql). The pages are templates
 in [`templates/`](templates), filled in by the
-[`tera`](https://duckdb.org/community_extensions/extensions/tera) extension, with a small script,
+[`tera`](https://query.farm/products/extensions/tera/) extension, with a small script,
 [`static/chat.js`](static/chat.js).
 
 From this folder, with [DuckDB 2.0](https://duckdb.org/install):
 
+```sql
+-- once, in the DuckDB shell; tera for DuckDB 2.0 comes from its maker, Query.Farm
+INSTALL quackapi FROM community;
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm
+  WITH PREFIX 'https://duckdb-extensions.query.farm';
+INSTALL tera FROM query_farm;
+```
+
 ```sh
-duckdb -c "INSTALL quackapi FROM community; INSTALL tera FROM community"     # once
 export CHAT_SECRET="$(openssl rand -hex 32)"    # signs the sessions; keep it, or a restart signs everybody out
 duckdb chat.duckdb -f app.sql
 ```
