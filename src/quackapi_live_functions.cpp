@@ -9,6 +9,7 @@
 #include "quackapi_listing.hpp"
 #include "quackapi_live.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_util.hpp"
 
 namespace duckdb {
 
@@ -19,10 +20,6 @@ static TableFunction LiveListing(const char *name, vector<QuackapiColumn> column
                                  QuackapiListing<LiveRow>::snapshot_t rows) {
 	return QuackapiListing<LiveRow>::Function(name, {}, std::move(columns), rows,
 	                                          [](const LiveRow &row) -> vector<Value> { return row; });
-}
-
-static Value TextOrNull(const string &text) {
-	return text.empty() ? Value(LogicalType::VARCHAR) : Value(text);
 }
 
 static Value CountOrNull(int64_t count) {
@@ -53,11 +50,12 @@ static vector<LiveRow> ActiveRows(ClientContext &context, const vector<Value> &)
 	}
 	quackapi.ForEachServer([&](QuackapiHttpServer &server) {
 		for (auto &request : server.Live().ActiveRequests()) {
-			rows.push_back({Value::INTEGER(server.Port()), TextOrNull(request.request_id), TextOrNull(request.method),
-			                TextOrNull(request.path), TextOrNull(request.route_name), TextOrNull(request.route_path),
-			                TextOrNull(request.client_ip), Value(QuackapiRequestStageName(request.stage)),
+			rows.push_back({Value::INTEGER(server.Port()), QuackapiTextOrNull(request.request_id),
+			                QuackapiTextOrNull(request.method), QuackapiTextOrNull(request.path),
+			                QuackapiTextOrNull(request.route_name), QuackapiTextOrNull(request.route_path),
+			                QuackapiTextOrNull(request.client_ip), Value(QuackapiRequestStageName(request.stage)),
 			                Value::DOUBLE(request.age_ms), Value::DOUBLE(request.stage_ms),
-			                TextOrNull(sql[request.route_name]), Value::BOOLEAN(request.cancelled)});
+			                QuackapiTextOrNull(sql[request.route_name]), Value::BOOLEAN(request.cancelled)});
 		}
 	});
 	return rows;
@@ -72,8 +70,9 @@ static vector<LiveRow> RouteStatsRows(ClientContext &context, const vector<Value
 			auto measured = [&](double value) {
 				return route.requests == 0 ? Value(LogicalType::DOUBLE) : Value::DOUBLE(value);
 			};
-			rows.push_back({Value::INTEGER(server.Port()), TextOrNull(route.route_name), TextOrNull(route.route_path),
-			                Value::DOUBLE(route.window_sec), Value::BIGINT(NumericCast<int64_t>(route.requests)),
+			rows.push_back({Value::INTEGER(server.Port()), QuackapiTextOrNull(route.route_name),
+			                QuackapiTextOrNull(route.route_path), Value::DOUBLE(route.window_sec),
+			                Value::BIGINT(NumericCast<int64_t>(route.requests)),
 			                Value::DOUBLE(route.window_sec > 0 ? requests / route.window_sec : 0),
 			                Value::BIGINT(NumericCast<int64_t>(route.client_errors)),
 			                Value::BIGINT(NumericCast<int64_t>(route.server_errors)),

@@ -34,29 +34,10 @@ string JsonString(const string &s) {
 	return "\"" + QuackapiJsonEscape(s) + "\"";
 }
 
-vector<string> SplitPath(const string &path) {
-	vector<string> segments;
-	string current;
-	for (char c : path) {
-		if (c == '/') {
-			if (!current.empty()) {
-				segments.push_back(current);
-				current.clear();
-			}
-		} else {
-			current += c;
-		}
-	}
-	if (!current.empty()) {
-		segments.push_back(current);
-	}
-	return segments;
-}
-
 //! Extract path parameter names from :name / {name} segments.
 vector<string> PathParamNames(const string &pattern) {
 	vector<string> names;
-	for (auto &ps : SplitPath(pattern)) {
+	for (auto &ps : QuackapiSplitPath(pattern)) {
 		string name;
 		bool rest;
 		if (QuackapiPathCapture(ps, name, rest)) {
@@ -68,7 +49,7 @@ vector<string> PathParamNames(const string &pattern) {
 
 //! Convert /items/:id → /items/{id} for OpenAPI paths.
 string OasPath(const string &pattern) {
-	auto segments = SplitPath(pattern);
+	auto segments = QuackapiSplitPath(pattern);
 	string out;
 	if (pattern.empty() || pattern[0] != '/') {
 		out = "/";
@@ -509,7 +490,7 @@ class OpenApiOperation {
 public:
 	OpenApiOperation(Connection &con, const QuackapiRoute &route, bool problem_errors)
 	    : route(route), problem_errors(problem_errors), path_params(PathParamNames(route.pattern)),
-	      body_capable(route.method == "POST" || route.method == "PUT" || route.method == "PATCH") {
+	      body_capable(QuackapiMethodHasBody(route.method)) {
 		Describe(con);
 		described_body = !route.body_schema.empty() || !route.body_type.empty() ||
 		                 std::any_of(route.params.begin(), route.params.end(),
