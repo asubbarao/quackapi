@@ -25,7 +25,7 @@ SELECT unnest(json_transform(doc('"/kinds".get.responses."200".content."applicat
   '"MAP(VARCHAR, JSON)"')::MAP(VARCHAR, JSON).map_entries().list_transform(lambda e: e.key || ' ' || e.value));
 ----
 i {"type":["integer","null"]}
-e {"type":["string","null"],"enum":[null,"x","y"]}
+e {"anyOf":[{"$ref":"#/components/schemas/mood"},{"type":"null"}]}
 l {"type":["array","null"],"items":{"type":["integer","null"]}}
 s {"type":["object","null"],"properties":{"a":{"type":["string","null"]}}}
 m {"type":["object","null"],"additionalProperties":{"type":["integer","null"]}}
@@ -117,10 +117,10 @@ CREATE ROUTE clash_validation GET '/clash-validation' EMPTY STATUS 422 AS SELECT
 
 query III
 SELECT json_keys(doc('"/clash".get.responses')),
-       doc('"/clash".get.responses."200".content."application/json".schema.anyOf[1].properties.detail'),
+       doc('"/clash".get.responses."200".content."application/json".schema.anyOf[1]'),
        json_keys(doc('"/clash-validation".get.responses'));
 ----
-[200, 422]	{"type":"string"}	[200, 422]
+[200]	{"$ref":"#/components/schemas/HTTPError"}	[200, 422]
 
 # No body, no content.
 statement ok
@@ -164,7 +164,7 @@ CREATE ROUTE typed POST '/typed' BODY TYPE '{"m":"mood","l":"INTEGER[]","s":"STR
 query I
 SELECT doc('"/typed".post.requestBody.content."application/json".schema.properties');
 ----
-{"m":{"type":"string","enum":["x","y"]},"l":{"type":"array","items":{"type":["integer","null"]}},"s":{"type":"object","properties":{"x":{"type":["integer","null"]}}},"i":{"type":"integer","format":"int64"}}
+{"m":{"$ref":"#/components/schemas/mood"},"l":{"type":"array","items":{"type":["integer","null"]}},"s":{"type":"object","properties":{"x":{"type":["integer","null"]}}},"i":{"type":"integer","format":"int64"}}
 
 statement error
 CREATE ROUTE bad_type POST '/bad' BODY TYPE '{"a":"NOTATYPE"}' AS SELECT $body AS b;
@@ -194,3 +194,51 @@ query II
 SELECT status, json_exists(decode(body), '$.paths."/stale".post') FROM quackapi_request('GET', '/openapi.json');
 ----
 200	true
+
+# A type has its name once in the document. A name that is taken, by quackapi, by quackapi_serve(openapi := ...) or by a
+# different type, gets a number.
+statement ok
+CREATE TYPE "HTTPError" AS ENUM ('big', 'small');
+
+statement ok
+CREATE TYPE "in stock" AS STRUCT(place VARCHAR, mood mood);
+
+statement ok
+CREATE SCHEMA other;
+
+statement ok
+CREATE TYPE other.mood AS ENUM ('high', 'low');
+
+# Two names for the same type do not say which one a column has.
+statement ok
+CREATE TYPE twin_a AS ENUM ('1', '2');
+
+statement ok
+CREATE TYPE twin_b AS ENUM ('1', '2');
+
+statement ok
+CREATE ROUTE named POST '/named' PARAM m mood DEFAULT 'x' PARAM ms mood[] PARAM s "in stock" PARAM h other.mood
+  PARAM e "HTTPError" PARAM t twin_a AS SELECT $m AS m, $ms AS ms, $s AS s, $h AS h, $e AS e, $t AS t;
+
+query I
+SELECT unnest(json_transform(doc('"/named".post.requestBody.content."application/json".schema.properties'),
+  '"MAP(VARCHAR, JSON)"')::MAP(VARCHAR, JSON).map_entries().list_transform(lambda e: e.key || ' ' || e.value));
+----
+m {"$ref":"#/components/schemas/mood","default":"x"}
+ms {"type":"array","items":{"$ref":"#/components/schemas/mood"}}
+s {"$ref":"#/components/schemas/in_stock"}
+h {"$ref":"#/components/schemas/mood_2"}
+e {"$ref":"#/components/schemas/HTTPError_2"}
+t {"type":"string","enum":["1","2"]}
+
+query IIII
+SELECT s->'mood', s->'mood_2', s->'in_stock', s->'HTTPError_2'
+FROM (SELECT json_extract(decode(body), '$.components.schemas') AS s FROM quackapi_request('GET', '/openapi.json'));
+----
+{"type":"string","enum":["x","y"]}	{"type":"string","enum":["high","low"]}	{"type":"object","properties":{"place":{"type":["string","null"]},"mood":{"anyOf":[{"$ref":"#/components/schemas/mood"},{"type":"null"}]}}}	{"type":"string","enum":["big","small"]}
+
+# A form sends the same fields, but the document lists JSON alone: generated clients break on two kinds of body.
+query I
+SELECT json_keys(doc('"/named".post.requestBody.content'));
+----
+[application/json]

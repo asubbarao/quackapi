@@ -95,7 +95,8 @@ order, ascending or descending.
 | `DECIMAL` | `Decimal`, a JSON number with every digit |
 | `DATE`, `TIME`, `TIMESTAMP`, `UUID` | `Date`, `Time`, `Timestamp`, `UUID`, as text |
 | `ENUM` | an enum, when all its values are valid GraphQL names, else `String` |
-| `LIST`, `STRUCT`, `MAP`, `JSON` | `JSON` |
+| `LIST` of one of the types above, such as `VARCHAR[]` | a list, such as `[String]` |
+| other lists, `STRUCT`, `MAP`, `JSON` | `JSON` |
 | anything else | `String` |
 
 JavaScript rounds numbers beyond 2^53. A client that needs such a number exactly can send it as a string.
@@ -153,7 +154,8 @@ CREATE GRAPHQL FOR ROUTE top_authors;
 ```
 
 A `GET` route becomes a query field, and every other method a mutation field. Path, query and body parameters become
-arguments. The columns of the `SELECT` become the fields of the answer.
+arguments. The columns of the `SELECT` become the fields of the answer. Both have the [types](#types) of a table's columns;
+a `PARAM tags VARCHAR[]` takes `[String!]`, and a user-defined `ENUM` keeps its name.
 
 The route runs as it does for any request, with the caller's credentials: `REQUIRE`, rate limits, middleware,
 validation and row policies all apply. If it refuses, its field is null, `errors` says why, and the rest of the query
