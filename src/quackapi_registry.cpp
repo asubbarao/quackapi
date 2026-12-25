@@ -145,46 +145,72 @@ void QuackapiState::AddRoute(const QuackapiRoute &route, bool or_replace) {
 }
 
 void QuackapiState::AddRoutes(const vector<QuackapiRoute> &new_routes, bool or_replace) {
-	std::lock_guard<std::mutex> lock(routes_mutex);
-	AddRoutesInternal(routes, new_routes, or_replace);
+	{
+		std::lock_guard<std::mutex> lock(routes_mutex);
+		AddRoutesInternal(routes, new_routes, or_replace);
+	}
+	TellServers({}, new_routes);
+}
+
+void QuackapiState::TellServers(const vector<string> &dropped, const vector<QuackapiRoute> &added) {
+	ForEachServer([&](QuackapiHttpServer &server) { server.Live().RoutesChanged(dropped, added); });
 }
 
 static bool IsTableApiRoute(const QuackapiRoute &route, const string &table) {
 	return route.table_api && StringUtil::CIEquals(route.table_api->table, table);
 }
 
-void QuackapiState::AddTableApi(const string &table, const vector<QuackapiRoute> &new_routes, bool or_replace) {
-	std::lock_guard<std::mutex> lock(routes_mutex);
-	auto proposed = routes;
-	if (or_replace) {
-		proposed.erase(std::remove_if(proposed.begin(), proposed.end(),
-		                              [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); }),
-		               proposed.end());
-	}
-	// OR REPLACE replaces the table's own routes, which are gone by now, and never another one.
-	for (auto &route : new_routes) {
-		auto other = FindNamed(proposed, route.name);
-		if (other == proposed.end()) {
-			continue;
+//! Returns the names of the routes that it takes out.
+static vector<string> EraseTableApi(vector<QuackapiRoute> &routes, const string &table) {
+	vector<string> names;
+	for (auto &route : routes) {
+		if (IsTableApiRoute(route, table)) {
+			names.push_back(route.name);
 		}
-		if (IsTableApiRoute(*other, table)) {
-			throw InvalidInputException("Table \"%s\" already has an API — use CREATE OR REPLACE API FOR TABLE", table);
-		}
-		throw InvalidInputException("The API for table \"%s\" needs the route name \"%s\", which another route has: "
-		                            "%s %s. Drop that route, or create it under another name",
-		                            table, route.name, other->method, other->pattern);
 	}
-	AddRoutesInternal(std::move(proposed), new_routes, false);
-}
-
-idx_t QuackapiState::DropTableApi(const string &table) {
-	std::lock_guard<std::mutex> lock(routes_mutex);
-	const auto before = routes.size();
 	routes.erase(std::remove_if(routes.begin(), routes.end(),
 	                            [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); }),
 	             routes.end());
-	PublishRoutes();
-	return before - routes.size();
+	return names;
+}
+
+void QuackapiState::AddTableApi(const string &table, const vector<QuackapiRoute> &new_routes, bool or_replace) {
+	vector<string> dropped;
+	{
+		std::lock_guard<std::mutex> lock(routes_mutex);
+		auto proposed = routes;
+		if (or_replace) {
+			dropped = EraseTableApi(proposed, table);
+		}
+		// OR REPLACE replaces the table's own routes, which are gone by now, and never another one.
+		for (auto &route : new_routes) {
+			auto other = FindNamed(proposed, route.name);
+			if (other == proposed.end()) {
+				continue;
+			}
+			if (IsTableApiRoute(*other, table)) {
+				throw InvalidInputException("Table \"%s\" already has an API — use CREATE OR REPLACE API FOR TABLE",
+				                            table);
+			}
+			throw InvalidInputException(
+			    "The API for table \"%s\" needs the route name \"%s\", which another route has: "
+			    "%s %s. Drop that route, or create it under another name",
+			    table, route.name, other->method, other->pattern);
+		}
+		AddRoutesInternal(std::move(proposed), new_routes, false);
+	}
+	TellServers(dropped, new_routes);
+}
+
+idx_t QuackapiState::DropTableApi(const string &table) {
+	vector<string> dropped;
+	{
+		std::lock_guard<std::mutex> lock(routes_mutex);
+		dropped = EraseTableApi(routes, table);
+		PublishRoutes();
+	}
+	TellServers(dropped, {});
+	return dropped.size();
 }
 
 //! Without a credential there is nothing that could have a scope.
@@ -278,16 +304,20 @@ void QuackapiState::AddRoutesInternal(vector<QuackapiRoute> proposed, const vect
 }
 
 bool QuackapiState::DropRoute(const string &name) {
-	std::lock_guard<std::mutex> lock(routes_mutex);
-	auto existing = FindNamed(routes, name);
-	if (existing == routes.end()) {
-		return false;
+	string dropped;
+	{
+		std::lock_guard<std::mutex> lock(routes_mutex);
+		auto existing = FindNamed(routes, name);
+		if (existing == routes.end()) {
+			return false;
+		}
+		dropped = existing->name;
+		routes.erase(existing);
+		PublishRoutes();
+		ClearRouteRateLimit(dropped);
+		response_cache.Clear(dropped);
 	}
-	const auto dropped = existing->name;
-	routes.erase(existing);
-	PublishRoutes();
-	ClearRouteRateLimit(dropped);
-	response_cache.Clear(dropped);
+	TellServers({dropped}, {});
 	return true;
 }
 
