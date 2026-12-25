@@ -23,6 +23,7 @@
 #include "quackapi_limits.hpp"
 #include "quackapi_stages.hpp"
 #include "quackapi_openapi.hpp"
+#include "quackapi_postgres_call.hpp"
 #include "quackapi_saved.hpp"
 #include "quackapi_util.hpp"
 
@@ -489,6 +490,8 @@ private:
 	idx_t compression_min_bytes = 1024;
 	unique_ptr<quackapi_httplib::Server> server;
 	std::vector<std::thread> listen_threads;
+	//! SQLite files that requests of this server leave open for the next request.
+	QuackapiOpenFiles open_files;
 	std::atomic<bool> is_running {false};
 	std::atomic<idx_t> open_streams {0};
 	idx_t stream_limit = 1;
