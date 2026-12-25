@@ -364,13 +364,17 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 
 	// 'force' treats max_connections as how many connections to keep, so borrowing one directly breaks no promise.
 	// 'wait' and 'try' treat it as a limit, and a pool of size zero keeps nothing to borrow.
-	auto pool = con.Query("SELECT acquire_mode = 'force' AND max_connections > 0 FROM " + call->extension +
-	                          "_configure_pool() WHERE lower(catalog_name) = lower(?)",
+	auto pool = con.Query("SELECT acquire_mode = 'force' AND max_connections > 0, max_connections FROM " +
+	                          call->extension + "_configure_pool() WHERE lower(catalog_name) = lower(?)",
 	                      Value(call->database));
 	if (pool->HasError() || pool->RowCount() != 1) {
 		return nullptr;
 	}
-	auto usable = pool->Fetch()->GetValue(0, 0);
+	auto limits = pool->Fetch();
+	auto usable = limits->GetValue(0, 0);
+	if (!usable.IsNull() && BooleanValue::Get(usable)) {
+		call->kept_limit = NumericCast<idx_t>(limits->GetValue(1, 0).GetValue<int64_t>()) / 2;
+	}
 	if (usable.IsNull() || !BooleanValue::Get(usable)) {
 		// Connections that earlier requests left waiting would count against the limit this pool now has.
 		auto &context = *con.context;
@@ -552,13 +556,21 @@ void BackToPool(ClientContext &context, const QuackapiKeptConnections::Kept &kep
 //! Unless Keep() says the request went well, it goes back to the pool.
 class BorrowedConnection {
 public:
+	//! `limit` is how many connections of this database may wait in `kept`. With 0 this one comes from the pool and
+	//! goes back there.
 	BorrowedConnection(ClientContext &context, const string &extension, const string &database, idx_t catalog,
-	                   QuackapiKeptConnections *kept)
-	    : context(context), kept(kept) {
+	                   QuackapiKeptConnections *kept, idx_t limit)
+	    : context(context), kept(kept), limit(limit) {
 		vector<QuackapiKeptConnections::Kept> expired;
-		const bool taken = kept && kept->Take(extension, database, catalog, mine, expired);
+		bool taken = kept && kept->Take(extension, database, catalog, mine, expired);
 		for (auto &old : expired) {
 			BackToPool(context, old);
+		}
+		if (taken && limit == 0) {
+			// WHY: this request gets a connection that the pool has reset, as it always did. The waiting one goes
+			// back first, so that the pool has one to hand out and does not open a new one for every such request.
+			BackToPool(context, mine);
+			taken = false;
 		}
 		if (!taken) {
 			mine.extension = extension;
@@ -569,13 +581,13 @@ public:
 		}
 	}
 	~BorrowedConnection() {
-		if (!keep || !kept->Give(mine)) {
+		if (!keep || !kept->Give(mine, limit)) {
 			BackToPool(context, mine);
 		}
 	}
 	//! The request is over and left nothing open, so the next one may have the connection as it is.
 	void Keep() {
-		keep = kept != nullptr;
+		keep = kept != nullptr && limit != 0;
 	}
 	BorrowedConnection(const BorrowedConnection &) = delete;
 	BorrowedConnection &operator=(const BorrowedConnection &) = delete;
@@ -594,6 +606,7 @@ public:
 private:
 	ClientContext &context;
 	QuackapiKeptConnections *kept;
+	idx_t limit;
 	QuackapiKeptConnections::Kept mine;
 	bool keep = false;
 };
@@ -647,13 +660,17 @@ bool QuackapiKeptConnections::Take(const string &extension, const string &databa
 	return found;
 }
 
-bool QuackapiKeptConnections::Give(Kept kept) {
+bool QuackapiKeptConnections::Give(Kept kept, idx_t limit) {
 	kept.given = Clock::now();
 	if (kept.given - kept.pinned > LIFETIME) {
 		return false;
 	}
 	std::lock_guard<std::mutex> guard(mutex);
-	if (waiting.size() >= MAX_KEPT) {
+	idx_t same = 0;
+	for (auto &entry : waiting) {
+		same += entry.extension == kept.extension && entry.database == kept.database ? 1 : 0;
+	}
+	if (same >= limit || waiting.size() >= MAX_KEPT) {
 		return false;
 	}
 	waiting.push_back(std::move(kept));
@@ -864,8 +881,8 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			unique_ptr<BorrowedConnection> connection;
 			if (pooled) {
 				const bool may_keep = leaves_session_alone && KeepsSessions(context);
-				connection = make_uniq<BorrowedConnection>(context, extension, database,
-				                                           attached->GetCatalog().GetOid(), may_keep ? kept : nullptr);
+				connection = make_uniq<BorrowedConnection>(
+				    context, extension, database, attached->GetCatalog().GetOid(), kept, may_keep ? kept_limit : 0);
 				named["connection"] = connection->Id();
 			}
 			if (use_transaction) {

@@ -102,6 +102,11 @@ static void KeepFreedMemory(vector<string> &applied) {
 #endif
 }
 
+//! How many connections an attached database's pool keeps for a server with that many workers.
+static int32_t QuackapiPoolSize(int32_t workers) {
+	return workers * 2;
+}
+
 static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts, vector<string> &applied) {
 	string err;
 	const auto workers =
@@ -111,8 +116,11 @@ static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts,
 	// requests than that opens a new Postgres connection and logs in for most of them, because a connection
 	// returned to a full pool is closed. In the 'force' mode the number only says how many connections to keep,
 	// so raising it never opens one more. In the other modes it is a limit someone chose: leave it.
+	// Two per worker: QuackapiKeptConnections holds up to half of them back for the handlers that are one
+	// postgres_query call, and the other half is for every other request.
+	const auto wanted = QuackapiPoolSize(workers);
 	const string too_small =
-	    StringUtil::Format("acquire_mode = 'force' AND max_connections BETWEEN 1 AND %d", workers - 1);
+	    StringUtil::Format("acquire_mode = 'force' AND max_connections BETWEEN 1 AND %d", wanted - 1);
 	// WHY: each request pinged Postgres with this query up to four times. A connection that died while idle shows
 	// at its first statement instead, where the request takes another connection.
 	const string pinged = "health_check_query = 'SELECT 1'";
@@ -126,8 +134,8 @@ static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts,
 	}
 	auto current = settings->Fetch();
 	const auto max_connections = current->GetValue(1, 0).GetValue<int64_t>();
-	if (current->GetValue(0, 0).ToString() == "force" && max_connections >= 1 && max_connections < workers) {
-		RunSet(con, StringUtil::Format("SET GLOBAL pg_pool_max_connections = %d", workers), err);
+	if (current->GetValue(0, 0).ToString() == "force" && max_connections >= 1 && max_connections < wanted) {
+		RunSet(con, StringUtil::Format("SET GLOBAL pg_pool_max_connections = %d", wanted), err);
 	}
 	if (current->GetValue(2, 0).ToString() == "SELECT 1") {
 		RunSet(con, "SET GLOBAL pg_pool_health_check_query = ''", err);
@@ -142,7 +150,7 @@ static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts,
 		auto name = rows.GetValue(0, row).ToString();
 		string changes;
 		if (rows.GetValue(1, row).GetValue<bool>()) {
-			changes += StringUtil::Format(", max_connections := %d", workers);
+			changes += StringUtil::Format(", max_connections := %d", wanted);
 		}
 		if (rows.GetValue(2, row).GetValue<bool>()) {
 			changes += ", health_check_query := ''";
@@ -153,9 +161,43 @@ static void TunePostgresPools(Connection &con, const QuackapiServeOptions &opts,
 		if (RunSet(con, "FROM postgres_configure_pool(catalog_name := " + Value(name).ToSQLString() + changes + ")",
 		           err)) {
 			applied.push_back("postgres pool " + name + changes +
-			                  " (WHY: keep a connection per worker, without a ping before and after every use)");
+			                  " (WHY: keep two connections per worker, without a ping before and after every use)");
 		} else {
 			fprintf(stderr, "quackapi: could not configure the Postgres pool of %s: %s\n", name.c_str(), err.c_str());
+		}
+	}
+}
+
+//! The same for attached MySQL databases, whose pool keeps 1.5 connections per core too.
+static void TuneMySQLPools(Connection &con, const QuackapiServeOptions &opts, vector<string> &applied) {
+	string err;
+	const auto wanted = QuackapiPoolSize(
+	    opts.worker_threads > 0 ? opts.worker_threads : static_cast<int32_t>(QUACKAPI_DEFAULT_WORKER_THREADS));
+	auto settings = con.Query("SELECT current_setting('mysql_pool_acquire_mode') AS acquire_mode, "
+	                          "current_setting('mysql_pool_size') AS max_connections");
+	if (settings->HasError() || settings->RowCount() != 1) {
+		return; // The mysql extension is not loaded.
+	}
+	auto current = settings->Fetch();
+	const auto max_connections = current->GetValue(1, 0).GetValue<int64_t>();
+	if (current->GetValue(0, 0).ToString() == "force" && max_connections >= 1 && max_connections < wanted) {
+		RunSet(con, StringUtil::Format("SET GLOBAL mysql_pool_size = %d", wanted), err);
+	}
+	auto pools = con.Query(StringUtil::Format("SELECT catalog_name FROM mysql_configure_pool() WHERE acquire_mode = "
+	                                          "'force' AND max_connections BETWEEN 1 AND %d",
+	                                          wanted - 1));
+	if (pools->HasError()) {
+		return;
+	}
+	auto rows = pools->Collection().GetRows();
+	for (idx_t row = 0; row < rows.size(); row++) {
+		auto name = rows.GetValue(0, row).ToString();
+		const auto changes = StringUtil::Format(", max_connections := %d", wanted);
+		if (RunSet(con, "FROM mysql_configure_pool(catalog_name := " + Value(name).ToSQLString() + changes + ")",
+		           err)) {
+			applied.push_back("mysql pool " + name + changes + " (WHY: keep two connections per worker)");
+		} else {
+			fprintf(stderr, "quackapi: could not configure the MySQL pool of %s: %s\n", name.c_str(), err.c_str());
 		}
 	}
 }
@@ -222,6 +264,7 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 	}
 
 	TunePostgresPools(con, opts, applied);
+	TuneMySQLPools(con, opts, applied);
 	KeepFreedMemory(applied);
 
 	// --- enable_http_metadata_cache ---

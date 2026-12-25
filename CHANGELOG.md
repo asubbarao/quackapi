@@ -173,6 +173,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Fixed
 
+- A route over an attached Postgres or MySQL table no longer opens a new connection for every request once a route
+  that is one `postgres_query` or `mysql_query` call has run. The pool keeps two connections per worker, and at most
+  half of them wait for those routes. MySQL pools are sized with the server now, as Postgres pools were.
 - The API docs left out a route whose path differs from another's only in upper and lower case.
 - `quackapi_save()` stored webhooks, GraphQL tables and GraphQL relations under each other's names, so
   `quackapi_saved()` listed them wrongly. If you saved any of the three with a build from before this change, create them
