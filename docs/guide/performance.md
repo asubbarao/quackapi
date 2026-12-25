@@ -75,6 +75,16 @@ no measurable difference:
 GLIBC_TUNABLES=glibc.malloc.tcache_count=65535:glibc.malloc.mmap_threshold=4294967296:glibc.malloc.trim_threshold=4294967296:glibc.malloc.top_pad=67108864
 ```
 
+### Memory after large requests
+
+A request or an answer of a megabyte or more leaves freed memory with the thread that served it, so the
+next one is faster. While such requests keep coming the server keeps that memory. Two seconds after the last
+one it hands it back to the system: a server that 32 clients had each asked for a 12 MB answer held 1.6 GB,
+and went back to 90 MB. Before, it kept 1.1 GB for as long as it ran.
+
+If you set `mmap_threshold` or `trim_threshold` yourself in `GLIBC_TUNABLES`, as in the line above, glibc
+keeps what those settings tell it to keep.
+
 ### Settings that did not help
 
 - `glibc.malloc.arena_max=2` made the validated POST route slower.
