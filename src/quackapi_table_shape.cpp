@@ -18,6 +18,7 @@
 #include "duckdb/storage/table_storage_info.hpp"
 
 #include "quackapi_clause.hpp"
+#include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
 namespace duckdb {
@@ -132,11 +133,6 @@ QuackapiTableShape ReadEntry(ClientContext &context, CatalogEntry &entry, const 
 optional_ptr<CatalogEntry> LookupTable(ClientContext &context, const string &table_name, OnEntryNotFound missing) {
 	return Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table_name))),
 	                         missing);
-}
-
-//! A cast of "1.5" to one of these would round it.
-bool IsWholeNumber(const LogicalType &type) {
-	return type.IsIntegral() || type.id() == LogicalTypeId::BIGNUM;
 }
 
 //! DuckDB rounds 1.5 to 2 when it casts text to an integer.
@@ -269,7 +265,7 @@ QuackapiValueProblem QuackapiTypeProblem(const LogicalType &type) {
 		return {EnumMessage(type), "enum"};
 	}
 	string name = type.WithAlias("").ToString();
-	if (IsWholeNumber(type)) {
+	if (QuackapiIsWholeNumber(type)) {
 		name = "integer";
 	} else if (QuackapiIsText(type)) {
 		name = "string";
@@ -298,7 +294,8 @@ QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalTyp
 			}
 		}
 	} else {
-		valid = (!IsWholeNumber(type) || IsIntegerText(text)) && Value(text).TryCastAs(context, type, nullptr, true);
+		valid = (!QuackapiIsWholeNumber(type) || IsIntegerText(text)) &&
+		        Value(text).TryCastAs(context, type, nullptr, true);
 	}
 	return valid ? QuackapiValueProblem() : QuackapiTypeProblem(type);
 }

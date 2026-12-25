@@ -1273,7 +1273,7 @@ bool IsStrictIntegerString(const string &s, bool allow_negative) {
 }
 
 bool IsNumericType(const LogicalType &type) {
-	return type.IsIntegral() || type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE ||
+	return QuackapiIsWholeNumber(type) || type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE ||
 	       type.id() == LogicalTypeId::DECIMAL;
 }
 
@@ -1487,7 +1487,7 @@ bool CheckItemCount(const QuackapiParamSpec &spec, idx_t count, string &msg, str
 bool BindParamValue(const string &raw, const LogicalType &expected, const string &loc_kind, const string &param_name,
                     BoundParameterData &out, string &err_json, bool known_valid_text = false) {
 	// Strict integers: reject non-digit forms before DuckDB TryCast rounds them.
-	if (expected.IsIntegral()) {
+	if (QuackapiIsWholeNumber(expected)) {
 		if (!IsStrictIntegerString(raw, !expected.IsUnsigned())) {
 			err_json = ValidationErrorJson(loc_kind, param_name, "Input should be a valid integer", "type_error");
 			return false;
@@ -1579,7 +1579,7 @@ bool BindParamList(const QuackapiParamSpec *spec, const vector<string> &values, 
 			fail("Input should be valid UTF-8 text", "type_error");
 			continue;
 		}
-		if (child.IsIntegral() && !IsStrictIntegerString(values[i], !child.IsUnsigned())) {
+		if (QuackapiIsWholeNumber(child) && !IsStrictIntegerString(values[i], !child.IsUnsigned())) {
 			fail("Input should be a valid integer", "type_error");
 			continue;
 		}
@@ -7135,7 +7135,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			// When expected is integral we always require ^-?[0-9]+$.
 			// When expected is UNKNOWN, apply the same if raw fails strict int
 			// but DefaultTryCastAs to INTEGER succeeds (the FastAPI gap).
-			if (expected.IsIntegral()) {
+			if (QuackapiIsWholeNumber(expected)) {
 				if (!IsStrictIntegerString(raw, !expected.IsUnsigned())) {
 					validation_issues.push_back(
 					    {ValidationLocJson(loc_kind, param_name), "Input should be a valid integer", "type_error"});

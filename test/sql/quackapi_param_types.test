@@ -294,7 +294,7 @@ SELECT status FROM quackapi_request('POST', '/typed-only?dry=yes', '{"n":1,"body
 422
 
 # Every whole number type refuses a fraction, and the unsigned ones a minus. UHUGEINT used to round it.
-foreach type TINYINT BIGINT HUGEINT UTINYINT UBIGINT UHUGEINT
+foreach type TINYINT BIGINT HUGEINT UTINYINT UBIGINT UHUGEINT BIGNUM
 
 statement ok
 CREATE OR REPLACE ROUTE whole GET '/whole' AS SELECT $n::{type} AS n;

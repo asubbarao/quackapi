@@ -224,7 +224,7 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 
 ### Fixed
 
-- `$n::UHUGEINT` refuses `1.5` and `1e2`, as the other whole number types do. It used to round the first.
+- `$n::UHUGEINT` and `$n::BIGNUM` refuse `1.5`, as the other whole number types do. They used to round it.
 - GraphQL describes `UHUGEINT` and `BIGNUM` columns as `BigInt`, `TIME_NS` as `Time` and `TIMESTAMPTZ_NS` as `Timestamp`.
   They were `String`.
 - `TUPLE` columns are sent as JSON arrays, `[4,"x"]`, and can be written that way. They were text, `"(4, x)"`.
