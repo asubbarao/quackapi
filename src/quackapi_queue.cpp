@@ -376,7 +376,7 @@ vector<vector<Value>> DequeueJobs(ClientContext &context, const vector<Value> &a
 		jobs.push_back(std::move(job));
 	}
 	// Not a column of the function: only for the order.
-	constexpr idx_t PRIORITY = 9;
+	static constexpr idx_t PRIORITY = 9;
 	std::sort(jobs.begin(), jobs.end(), [](const vector<Value> &a, const vector<Value> &b) {
 		const auto left = a[PRIORITY].GetValue<int32_t>();
 		const auto right = b[PRIORITY].GetValue<int32_t>();

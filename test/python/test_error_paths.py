@@ -467,7 +467,7 @@ CREATE API FOR TABLE pets;
         assert answer == {
             "detail": [
                 {
-                    "loc": ["query", "tags_\ufffd_isnull"],
+                    "loc": ["query", "tags_?_isnull"],
                     "msg": "Unknown query parameter",
                     "type": "extra_forbidden",
                 }
@@ -480,7 +480,7 @@ CREATE API FOR TABLE pets;
             "detail": [
                 {
                     "loc": ["query", "sort"],
-                    "msg": 'Cannot sort by "\ufffd"',
+                    "msg": 'Cannot sort by "?"',
                     "type": "value_error",
                 }
             ]

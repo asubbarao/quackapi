@@ -2009,7 +2009,7 @@ TextUse FindTextUse(const string &sql, idx_t begin, idx_t end) {
 		}
 		at = skip_spaces(at + 1);
 	}
-	if (sql.compare(MinValue(at, sql.size()), 2, "::") == 0) {
+	if (sql.compare(MinValue<idx_t>(at, sql.size()), 2, "::") == 0) {
 		return TextUse::TEXT_THEN_CAST;
 	}
 	return at < sql.size() && (sql[at] == '[' || sql[at] == '(') ? TextUse::OTHER : TextUse::TEXT;
