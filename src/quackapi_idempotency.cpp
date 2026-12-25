@@ -1,19 +1,18 @@
 #include "quackapi_idempotency.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "quackapi_queue.hpp"
 #include "quackapi_tenant.hpp"
 
 namespace duckdb {
 
 namespace {
-
-//! The current time in UTC. now()::TIMESTAMP would be in the session's time zone, which can change between restarts.
-#define QUACKAPI_UTC_NOW "make_timestamp(epoch_us(now()))"
 
 unique_ptr<QueryResult> Checked(unique_ptr<QueryResult> result) {
 	if (result->HasError()) {
@@ -36,10 +35,17 @@ void Keep(Connection &con, const string &key, const string &fingerprint, optiona
 }
 
 //! The database that the transaction of `con` has written to, when that is not the one with the keys.
-bool WroteElsewhere(Connection &con) {
+shared_ptr<AttachedDatabase> WroteElsewhere(Connection &con) {
 	auto &context = *con.context;
 	auto modified = MetaTransaction::Get(context).ModifiedDatabase();
-	return modified && modified->GetName() != DatabaseManager::Get(context).GetDefaultDatabase();
+	return modified && modified->GetName() != DatabaseManager::Get(context).GetDefaultDatabase()
+	           ? modified->shared_from_this()
+	           : nullptr;
+}
+
+//! A commit that failed like this did nothing, and says so for certain.
+bool CommitDidNothing(const ErrorData &error) {
+	return error.Type() == ExceptionType::TRANSACTION || error.Type() == ExceptionType::CONSTRAINT;
 }
 
 } // namespace
@@ -57,8 +63,12 @@ void QuackapiPrepareIdempotentRoute(DatabaseInstance &db) {
 	                  "expires_at TIMESTAMP NOT NULL)"));
 }
 
-void QuackapiPurgeIdempotencyKeys(Connection &con) {
-	Checked(con.Query("DELETE FROM quackapi_idempotency_keys WHERE expires_at <= " QUACKAPI_UTC_NOW));
+idx_t QuackapiPurgeIdempotencyKeys(Connection &con, idx_t limit) {
+	return Checked(con.Query("DELETE FROM quackapi_idempotency_keys WHERE key_hash IN ("
+	                         "SELECT key_hash FROM quackapi_idempotency_keys WHERE expires_at <= " QUACKAPI_UTC_NOW
+	                         " LIMIT " +
+	                         std::to_string(limit) + ") RETURNING 1"))
+	    ->RowCount();
 }
 
 QuackapiIdempotentRequest::QuackapiIdempotentRequest(QuackapiState &state_p, string key_p, string fingerprint_p)
@@ -108,7 +118,8 @@ QuackapiKeyStatus QuackapiIdempotentRequest::Begin(Connection &con, QuackapiKept
 
 void QuackapiIdempotentRequest::Commit(Connection &con, DatabaseInstance &db, const QuackapiKeptAnswer &answer,
                                        int64_t keep_sec) {
-	if (!WroteElsewhere(con)) {
+	const auto other = WroteElsewhere(con);
+	if (!other) {
 		Keep(con, key, fingerprint, answer, keep_sec);
 		con.Commit();
 		return;
@@ -116,8 +127,17 @@ void QuackapiIdempotentRequest::Commit(Connection &con, DatabaseInstance &db, co
 	Connection keys(db);
 	Keep(keys, key, fingerprint, nullptr, keep_sec);
 	// From here to the second Keep, a crash leaves the mark. A commit that reports an error may still have happened in
-	// the other database (a lost connection does not say), so the mark stays then too.
-	con.Commit();
+	// another system (a lost connection does not say), so the mark stays then too.
+	try {
+		con.Commit();
+	} catch (std::exception &ex) {
+		if (other->GetCatalog().IsDuckCatalog() && CommitDidNothing(ErrorData(ex))) {
+			Checked(
+			    keys.Query("DELETE FROM " + QuackapiSharedPrefix(keys) + "quackapi_idempotency_keys WHERE key_hash = ?",
+			               Value(key)));
+		}
+		throw;
+	}
 	Keep(keys, key, fingerprint, answer, keep_sec);
 }
 

@@ -31,7 +31,7 @@ namespace {
 
 constexpr const char *SECRET_PREFIX = "whsec_";
 constexpr idx_t MAX_ANSWER_BYTES = 64 * 1024;
-constexpr int64_t KEEP_MESSAGES_SEC = 7 * 86400;
+constexpr int64_t MAX_CONNECT_SEC = 10;
 
 int64_t NowSeconds() {
 	return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
@@ -667,7 +667,8 @@ SendResult SendPlain(const WebhookAddress &address, const string &ip, const quac
 	client.set_keep_alive(false);
 	client.set_tcp_nodelay(true);
 	client.set_max_timeout(static_cast<time_t>(timeout_ms));
-	client.set_connection_timeout(static_cast<time_t>(timeout_ms / 1000), 0);
+	// A stop has to wait while the client connects.
+	client.set_connection_timeout(static_cast<time_t>(MinValue<int64_t>(timeout_ms / 1000, MAX_CONNECT_SEC)), 0);
 	SendResult result;
 	idx_t received = 0;
 	quackapi_httplib::Request request;
@@ -799,6 +800,10 @@ QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobL
 	headers.emplace("webhook-timestamp", timestamp);
 	headers.emplace("webhook-signature", StandardSignature(key, id, timestamp, body));
 
+	if (lease.Stopped()) {
+		outcome.error = "the server stopped";
+		return outcome;
+	}
 	const auto timeout_ms = webhook.timeout_sec * 1000;
 	auto result = address.https ? SendTls(db, url, headers, body, timeout_ms)
 	                            : SendPlain(address, ip, headers, body, timeout_ms, lease);
@@ -809,20 +814,6 @@ QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobL
 		outcome.retry = result.status != 410;
 	}
 	return outcome;
-}
-
-void QuackapiPurgeWebhookMessages(Connection &con, const vector<QuackapiWebhook> &webhooks) {
-	vector<string> queues;
-	for (auto &webhook : webhooks) {
-		queues.push_back(QuackapiQuoteLiteral(webhook.queue));
-	}
-	auto result = con.Query(StringUtil::Format(
-	    "DELETE FROM quackapi_jobs WHERE queue IN (%s) AND status IN ('done', 'dead') AND %s "
-	    "AND updated_at <= now()::TIMESTAMP - to_seconds(%lld)",
-	    StringUtil::Join(queues, ", "), QUACKAPI_IS_WEBHOOK_MESSAGE, static_cast<long long>(KEEP_MESSAGES_SEC)));
-	if (result->HasError()) {
-		result->ThrowError();
-	}
 }
 
 ParserExtension WebhookDdlParserExtension() {

@@ -16,7 +16,7 @@ namespace duckdb {
 
 //! Creates the table. For CREATE ROUTE ... IDEMPOTENT.
 void QuackapiPrepareIdempotentRoute(DatabaseInstance &db);
-void QuackapiPurgeIdempotencyKeys(Connection &con);
+idx_t QuackapiPurgeIdempotencyKeys(Connection &con, idx_t limit);
 
 enum class QuackapiKeyStatus : uint8_t {
 	//! First use, or the last answer has expired: run the handler.

@@ -211,6 +211,12 @@ jobs:
       - name: Verify signed webhooks in and out
         run: python3 test/python/test_webhooks.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify slow, vanishing and cancelled clients, a full disk and a missing database
+        run: python3 test/python/test_reliability.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify that two minutes of mixed load lose, repeat and break nothing, with the process killed in between
+        run: python3 test/soak/soak.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension --seconds 100 --round 15 --clients 20 --kill
+
       - name: Verify MCP tools refuse web pages
         run: python3 test/python/test_mcp_tools.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
@@ -219,6 +225,9 @@ jobs:
 
       - name: Keep a SQLite file open between requests
         run: python3 test/python/test_sqlite_open_files.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Memory goes back to the system after large answers
+        run: python3 test/python/test_memory_after_large_answers.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Set up uv for HTTP pool shutdown
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0

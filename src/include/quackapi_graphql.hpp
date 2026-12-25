@@ -41,6 +41,8 @@ struct GraphqlHttpRequest {
 	idx_t max_response_bytes = 16 * 1024 * 1024;
 	//! Keep DuckDB's own words about a failure out of the answer.
 	bool hide_errors = false;
+	//! Called when the request's SQL starts, so that it can be cancelled.
+	std::function<void(QuackapiQueryDeadline &)> querying;
 	//! Runs a route of the endpoint for whoever sent this request.
 	GraphqlRouteRunner call_route;
 	//! In-process calls enclosing this request.

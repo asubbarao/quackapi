@@ -46,6 +46,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
+#include "duckdb/main/valid_checker.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -68,6 +69,7 @@
 #include "quackapi_row_writer.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_mcp.hpp"
+#include "quackapi_memory.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_returns.hpp"
 #include "quackapi_script.hpp"
@@ -91,6 +93,18 @@ using namespace duckdb_yyjson; // NOLINT
 
 namespace duckdb {
 
+//! A request or an answer of this size leaves memory behind worth handing back; see QuackapiReturnFreedMemory.
+static constexpr size_t LARGE_REQUEST_BYTES = 1024 * 1024;
+
+//! What the client sent. A form's files are not in the body.
+static size_t ReceivedBytes(const quackapi_httplib::Request &req) {
+	auto bytes = req.body.size();
+	for (auto &file : req.form.files) {
+		bytes += file.second.content.size();
+	}
+	return bytes;
+}
+
 //! Who opened a stream, and the middleware context of its session.
 struct QuackapiStreamAccess {
 	QuackapiAuthResult auth;
@@ -98,6 +112,33 @@ struct QuackapiStreamAccess {
 	//! Set once BEFORE middleware has let the stream open; AFTER middleware runs when it ends.
 	std::unique_ptr<QuackapiMiddlewareContext> middleware;
 	std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+	//! What the stream was opened as: its definition, and the SQL that the policies of that moment made of it.
+	QuackapiStream stream;
+	string sql;
+	idx_t auth_version = 0;
+
+	//! The stream, its auth scheme or a policy on its tables was changed or dropped since. The client has to open it
+	//! again, and gets what holds now.
+	bool Changed(DatabaseInstance &db) const {
+		auto &state = QuackapiState::Get(db);
+		const auto streams = state.LiveStreams();
+		const auto now = std::find_if(streams->begin(), streams->end(),
+		                              [&](const QuackapiStream &other) { return other.name == stream.name; });
+		if (now == streams->end() || now->handler_sql != stream.handler_sql || now->pattern != stream.pattern ||
+		    now->method != stream.method || now->require_auth != stream.require_auth ||
+		    now->auth_optional != stream.auth_optional || now->require_scope != stream.require_scope ||
+		    now->interval_ms != stream.interval_ms) {
+			return true;
+		}
+		if (state.AuthVersion(stream.require_auth) != auth_version) {
+			return true;
+		}
+		bool denied = false;
+		string error;
+		return RewriteHandlerWithPolicies(db, stream.handler_sql, authenticated, denied, error, auth.tenant_database) !=
+		           sql ||
+		       denied || !error.empty();
+	}
 
 	//! The token or key that opened the stream has expired or was revoked since.
 	bool Expired() const {
@@ -135,6 +176,9 @@ struct ScopedQuackapiRequest {
 	}
 };
 
+//! How long an event stream may be silent before a comment is sent.
+constexpr std::chrono::seconds QUACKAPI_SSE_SILENCE {15};
+
 //! A WS stream bound before its upgrade. httplib runs the pre-routing handler
 //! and the WebSocket handler for one request on the same worker thread, so the
 //! prepared statement is handed between them here.
@@ -166,6 +210,12 @@ struct QuackapiPendingWebSocket {
 thread_local unique_ptr<QuackapiPendingWebSocket> quackapi_pending_ws;
 
 //! Read/write deadlines of one connection: the stream's poll timeouts and SO_*TIMEO.
+//! How long a client may take to acknowledge what was sent before the system gives the connection up, given how long a
+//! write may take. Larger than that, because Linux also counts the time in which a living client reads nothing.
+int SilenceMillis(time_t write_sec) {
+	return static_cast<int>(MinValue<int64_t>(MaxValue<int64_t>(write_sec, 0) + 60, 7 * 86400) * 1000);
+}
+
 void SetIoTimeouts(quackapi_httplib::Stream &strm, socket_t sock, time_t read_sec, time_t read_usec, time_t write_sec,
                    time_t write_usec) {
 	auto *stream = dynamic_cast<quackapi_httplib::detail::SocketStream *>(&strm);
@@ -175,6 +225,9 @@ void SetIoTimeouts(quackapi_httplib::Stream &strm, socket_t sock, time_t read_se
 	}
 	quackapi_httplib::detail::set_socket_opt_time(sock, SOL_SOCKET, SO_RCVTIMEO, read_sec, read_usec);
 	quackapi_httplib::detail::set_socket_opt_time(sock, SOL_SOCKET, SO_SNDTIMEO, write_sec, write_usec);
+#ifdef TCP_USER_TIMEOUT
+	quackapi_httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, SilenceMillis(write_sec));
+#endif
 }
 
 //! httplib Server subclass: stash the live Stream/socket for per-route IO timeouts.
@@ -2516,7 +2569,10 @@ string SerializeResultArrow(Connection &con, QueryResult &result, const vector<s
 
 void SetInternalError(const QuackapiServeOptions &options, quackapi_httplib::Response &res,
                       const string &server_side_detail) {
-	fprintf(stderr, "quackapi: internal error: %s\n", server_side_detail.c_str());
+	// A client that left, or a request that was stopped, is no error of ours.
+	if (!StringUtil::StartsWith(server_side_detail, "INTERRUPT Error")) {
+		fprintf(stderr, "quackapi: internal error: %s\n", server_side_detail.c_str());
+	}
 	// By default the answer holds DuckDB's diagnostic, so that a client can tell why a route failed.
 	SetJson(res, 500,
 	        "{\"detail\":\"" +
@@ -2908,7 +2964,11 @@ void QuackapiHttpServer::SetRequestPayloadLimit(quackapi_httplib::Request &req) 
 	const int64_t default_route_limit = std::min<int64_t>(QUACKAPI_PAYLOAD_MAX_LENGTH, hard_limit);
 	int64_t route_limit = default_route_limit;
 	// Without a body there is nothing to limit, so skip matching the route twice.
-	auto db = quackapi_httplib::detail::expect_content(req) ? db_ptr.lock() : nullptr;
+	const bool has_body = quackapi_httplib::detail::expect_content(req);
+#ifdef QUACKAPI_EVENT_CONNECTIONS
+	QuackapiConnectionPool::CurrentRequestReceives(has_body);
+#endif
+	auto db = has_body ? db_ptr.lock() : nullptr;
 	if (db) {
 		const auto routes = QuackapiState::Get(*db).LiveRoutes();
 		vector<std::pair<string, string>> captures;
@@ -3030,6 +3090,9 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	server->set_payload_max_length(static_cast<size_t>(options.max_request_bytes));
 
 	auto handler = [this](const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+#ifdef QUACKAPI_EVENT_CONNECTIONS
+		QuackapiConnectionPool::CurrentRequestReceives(false);
+#endif
 		Dispatch(req, res);
 	};
 	// Route matching happens against the live registry per request, so routes
@@ -3056,6 +3119,8 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		}
 		return Response::Unhandled;
 	});
+	// A client that is gone, or hangs, without closing the connection would keep its session for good.
+	server->set_websocket_max_missed_pongs(3);
 	server->WebSocket(".*", [this](const quackapi_httplib::Request &req, quackapi_httplib::ws::WebSocket &ws) {
 		HandleWebSocket(req, ws);
 	});
@@ -3073,7 +3138,25 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		throw InvalidInputException("quackapi_serve: reuse_port is not available on this platform");
 	}
 #endif
-	server->set_socket_options([reuse_port](socket_t sock) {
+	// Accepted connections take these over from the listening socket. A client that lost its network says no goodbye:
+	// without them its stream would stay open for good, and one that data is sent to for about 15 minutes.
+	const int silence_ms = SilenceMillis(static_cast<time_t>(options.write_timeout_sec));
+	server->set_socket_options([reuse_port, silence_ms](socket_t sock) {
+		quackapi_httplib::set_socket_opt(sock, SOL_SOCKET, SO_KEEPALIVE, 1);
+#ifdef TCP_KEEPIDLE
+		quackapi_httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_KEEPIDLE, 60);
+#endif
+#ifdef TCP_KEEPINTVL
+		quackapi_httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_KEEPINTVL, 15);
+#endif
+#ifdef TCP_KEEPCNT
+		quackapi_httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_KEEPCNT, 4);
+#endif
+#ifdef TCP_USER_TIMEOUT
+		quackapi_httplib::set_socket_opt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, silence_ms);
+#else
+		(void)silence_ms;
+#endif
 #ifdef _WIN32
 		(void)reuse_port;
 		quackapi_httplib::set_socket_opt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
@@ -3094,13 +3177,12 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 		throw IOException("quackapi: failed to bind to %s:%d (address in use, permission denied, or invalid host)",
 		                  host, port);
 	}
+	job_runner = make_uniq<QuackapiJobRunner>(
+	    db, static_cast<idx_t>(MaxValue<int64_t>(0, options.job_workers)),
+	    [this](const shared_ptr<DatabaseInstance> &job_db, const QuackapiRoute &route, const QuackapiAsyncJob &job,
+	           QuackapiJobLease &lease) { return RunAsyncJob(job_db, route, job, lease); });
+	// Last: from here on this object must not go away without Close().
 	listen_threads.emplace_back(ListenThread, this);
-	if (options.job_workers > 0) {
-		job_runner = make_uniq<QuackapiJobRunner>(
-		    db, static_cast<idx_t>(options.job_workers),
-		    [this](const shared_ptr<DatabaseInstance> &job_db, const QuackapiRoute &route, const QuackapiAsyncJob &job,
-		           QuackapiJobLease &lease) { return RunAsyncJob(job_db, route, job, lease); });
-	}
 }
 
 bool QuackapiHttpServer::AnswersHealth(const quackapi_httplib::Request &req) const {
@@ -3646,13 +3728,15 @@ std::vector<QuackapiTelemetryStatus> QuackapiHttpServer::SnapshotTelemetryStatus
 	return result;
 }
 
-void QuackapiHttpServer::FlushTelemetryPending() {
+std::vector<std::function<void()>> QuackapiHttpServer::PendingTelemetryFlushes() const {
+	std::vector<std::function<void()>> result;
 	for (auto &sink : telemetry_sinks) {
-		sink->FlushPending();
+		result.push_back(sink->PendingFlush());
 	}
 	if (trace_sink) {
-		trace_sink->FlushPending();
+		result.push_back(trace_sink->PendingFlush());
 	}
+	return result;
 }
 
 idx_t QuackapiHttpServer::AccessLogOverflowCount() const {
@@ -4031,6 +4115,9 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 		if (policy_denied || !policy_error.empty()) {
 			return reject(403, "{\"detail\":\"Policy denies unauthenticated access\"}");
 		}
+		access.stream = pending->stream;
+		access.sql = sql;
+		access.auth_version = QuackapiState::Get(*db).AuthVersion(pending->stream.require_auth);
 		pending->con = make_shared_ptr<Connection>(*db);
 		QuackapiEnterTenant(*pending->con, access.auth.tenant_database);
 		QuackapiQueryDeadline deadline(*pending->con, options.query_timeout_ms);
@@ -4108,13 +4195,24 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 	}
 	int64_t rows_sent = 0;
 	idx_t bytes_sent = 0;
+	auto ended_by_change = [&]() {
+		if (!pending->access.Changed(*pending->con->context->db)) {
+			return false;
+		}
+		ws.close(static_cast<CloseStatus>(1012), "the stream or a policy has changed");
+		return true;
+	};
 	// False once the session is over (send failed, or the SELECT failed and closed it).
 	auto send_rows = [&]() -> bool {
 		if (pending->access.Expired()) {
 			return false;
 		}
 		try {
+			if (ended_by_change()) {
+				return false;
+			}
 			QuackapiQueryDeadline deadline(*pending->con, options.query_timeout_ms);
+			QuackapiServingScope::Querying(deadline);
 			auto result = pending->prepared->Execute(pending->named_values);
 			if (result->HasError()) {
 				ws.close(CloseStatus::InternalError, hidden(result->GetError()));
@@ -4169,10 +4267,17 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 	try {
 		string message;
 		if (pending->takes_message) {
+			auto next_look = std::chrono::steady_clock::now();
 			while (serving()) {
 				auto read = ws.read(message);
 				if (read == qws::Fail) {
 					break;
+				}
+				if (read == qws::Timeout && std::chrono::steady_clock::now() >= next_look) {
+					next_look = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+					if (ended_by_change()) {
+						break;
+					}
 				}
 				if (read == qws::Timeout || !serving() || !bind_message(message)) {
 					continue;
@@ -4247,13 +4352,15 @@ struct QuackapiCacheClaim {
 	}
 	~QuackapiCacheClaim() {
 		if (!published) {
-			cache.Abandon(key);
+			cache.Abandon(key, not_kept);
 		}
 	}
 
 	QuackapiResponseCache &cache;
 	const string key;
 	bool published = false;
+	//! There is an answer, but it is not one to keep.
+	bool not_kept = false;
 	//! What is known before the handler ran.
 	shared_ptr<QuackapiCachedAnswer> answer = make_shared_ptr<QuackapiCachedAnswer>();
 	idx_t max_bytes = 0;
@@ -4513,6 +4620,9 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 	bool own_answer = false;
 	auto finish = [&]() {
 		stages.Enter(QuackapiStage::FINISH);
+		if (ReceivedBytes(req) + res.body.size() >= LARGE_REQUEST_BYTES) {
+			QuackapiNoteLargeRequest();
+		}
 		if (after_middleware) {
 			auto run_after = std::move(after_middleware);
 			after_middleware = nullptr;
@@ -4823,6 +4933,12 @@ bool QuackapiHttpServer::ServeGraphql(QuackapiRequestRun &run) {
 	request.max_response_bytes = options.max_response_bytes;
 	request.hide_errors = options.edge.hide_errors;
 	request.nesting = options.nesting;
+	request.querying = [&](QuackapiQueryDeadline &deadline) {
+		run.live_request.Querying(deadline);
+		if (options.cancel_on_disconnect && quackapi_tls_sock != INVALID_SOCKET && req.remote_port >= 0) {
+			deadline.WatchDisconnect(req.is_connection_closed);
+		}
+	};
 	auto routes = RouteCaller(*db, true);
 	request.call_route = [&](const QuackapiRouteCall &route, duckdb_yyjson::yyjson_val *arguments) {
 		quackapi_httplib::Response answer;
@@ -4922,7 +5038,12 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 			route_name = "health";
 			route_path = "/health";
 			// Object body (not row-array) — standard k8s/load-balancer shape.
-			SetJson(res, 200, "{\"status\":\"ok\"}");
+			// A supervisor that asks here restarts the process, and then DuckDB opens the database again.
+			if (ValidChecker::IsInvalidated(*db)) {
+				SetJson(res, 503, "{\"status\":\"failed\",\"detail\":\"the database has to be opened again\"}");
+			} else {
+				SetJson(res, 200, "{\"status\":\"ok\"}");
+			}
 			finish();
 			return true;
 		}
@@ -5386,6 +5507,10 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 				return true;
 			}
 
+			access->stream = stream_match.stream;
+			access->sql = stream_sql;
+			access->auth_version = QuackapiState::Get(*db).AuthVersion(stream_match.stream.require_auth);
+
 			// Bind path + query (+ Last-Event-ID → $last_id) before installing provider.
 			auto con = make_shared_ptr<Connection>(*db);
 			con->context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
@@ -5433,6 +5558,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 				string handler_sql;
 				identifier_map_t<BoundParameterData> named_values;
 				int64_t interval_ms = 0;
+				std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
 				//! The id of the last event sent.
 				Value last_id;
 				unique_ptr<PreparedStatement> prepared;
@@ -5488,6 +5614,11 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 				    }
 				    try {
 					    QuackapiQueryDeadline deadline(*state->con, state->query_timeout_ms);
+					    QuackapiServingScope::Querying(deadline);
+					    if (state->need_execute && access->Changed(*state->con->context->db)) {
+						    sink.done();
+						    return true;
+					    }
 					    if (state->need_execute) {
 						    // Each poll goes on where the last one ended, as a client that reconnects does.
 						    auto last_id = state->named_values.find(Identifier("last_id"));
@@ -5512,6 +5643,20 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 							    sink.done();
 							    return true;
 						    }
+						    // Something now and then, although there is no event: proxies close a connection that is
+						    // silent, and only sending shows that a client is gone when it could not say so.
+						    auto break_silence = [&]() {
+							    const auto now = std::chrono::steady_clock::now();
+							    if (now - state->last_write < QUACKAPI_SSE_SILENCE) {
+								    return true;
+							    }
+							    state->last_write = now;
+							    return sink.write(":\n\n", 3);
+						    };
+						    if (!break_silence()) {
+							    state->closed = true;
+							    return false;
+						    }
 						    // Polling interval: sleep then re-run SELECT (compose cron-style).
 						    // Split sleep so disconnect can surface via write fail next loop.
 						    auto remaining = state->interval_ms;
@@ -5522,7 +5667,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 							    if (QuackapiServingScope::Cancelled()) {
 								    return true; // the next call ends the stream
 							    }
-							    if ((server && !is_running.load()) || !sink.is_writable()) {
+							    if ((server && !is_running.load()) || !sink.is_writable() || !break_silence()) {
 								    state->closed = true;
 								    return false;
 							    }
@@ -5560,6 +5705,7 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 						    }
 					    }
 					    state->sent_bytes += buf.size();
+					    state->last_write = std::chrono::steady_clock::now();
 					    state->rows_sent += static_cast<int64_t>(chunk->size());
 					    if (!buf.empty() && !sink.write(buf.data(), buf.size())) {
 						    state->closed = true;
@@ -6274,7 +6420,8 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 	}
 
 	QuackapiAsyncOutcome outcome;
-	outcome.failed = !run.handler_answered && res.status >= 400;
+	// An interrupted handler may leave no status at all.
+	outcome.failed = !run.handler_answered && (res.status < 200 || res.status >= 400);
 	if (outcome.failed) {
 		// The answer of a failed attempt has nothing of the handler's own.
 		if (live_request.Cancelled()) {
@@ -7371,6 +7518,10 @@ static void KeepAnswer(void *argument) {
 		SetCacheHeaders(res, *run.match.route, answer->etag, "MISS");
 		claim->cache.Publish(claim->key, answer, claim->max_bytes);
 		claim->published = true;
+	} else {
+		// A request that was stopped says nothing about what the next one would get.
+		claim->not_kept = !QuackapiServingScope::Cancelled() && res.status != 504 &&
+		                  !(run.req.is_connection_closed && run.req.remote_port >= 0 && run.req.is_connection_closed());
 	}
 	claim.reset();
 	run.finish_step(run.finish_argument);
@@ -7440,6 +7591,7 @@ bool QuackapiHttpServer::AnswerFromCache(QuackapiRequestRun &run, QuackapiRouteR
 	if (until_change) {
 		auto reads = QuackapiReadSet::Of(con, *route.handler_sql, *route.named_values);
 		if (!reads.complete || !reads.untracked.empty()) {
+			claim->not_kept = true;
 			res.set_header("X-Cache", "BYPASS");
 			return false;
 		}
@@ -7824,11 +7976,14 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 	}
 	StartStreaming(run.live_request);
 	auto sent_bytes = make_shared_ptr<idx_t>(0);
+	auto made_bytes = make_shared_ptr<idx_t>(first.size());
 	const auto status = res.status;
 	res.set_chunked_content_provider(
 	    content_type,
-	    [this, source, compressor, sent_bytes, place, piece = std::move(first), more,
-	     query_timeout_ms = QueryTimeoutMs(run, options)](size_t, quackapi_httplib::DataSink &sink) mutable -> bool {
+	    [this, source, compressor, sent_bytes, made_bytes, place, piece = std::move(first), more,
+	     query_timeout_ms = QueryTimeoutMs(run, options),
+	     watched = options.cancel_on_disconnect ? quackapi_tls_sock : INVALID_SOCKET](
+	        size_t, quackapi_httplib::DataSink &sink) mutable -> bool {
 		    // Returning false drops the connection without the closing chunk, so that a client can tell a
 		    // failed answer from a complete one.
 		    // A stopping server finishes what it has begun, until the drain time is over and cancels it.
@@ -7840,8 +7995,14 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 				    unique_ptr<QuackapiQueryDeadline> deadline;
 				    if (auto connection = source->RunsOn()) {
 					    deadline = make_uniq<QuackapiQueryDeadline>(*connection, query_timeout_ms);
+					    QuackapiServingScope::Querying(*deadline);
+					    if (watched != INVALID_SOCKET) {
+						    deadline->WatchDisconnect(
+						        [watched]() { return !quackapi_httplib::detail::is_socket_alive(watched); });
+					    }
 				    }
 				    more = source->Next(piece);
+				    *made_bytes += piece.size();
 			    }
 			    if (compressor && (!piece.empty() || !more)) {
 				    piece = compressor->Add(piece, !more);
@@ -7860,8 +8021,12 @@ void QuackapiHttpServer::SendInPieces(QuackapiRequestRun &run, shared_ptr<Quacka
 		    }
 		    return true;
 	    },
-	    [this, source, sent_bytes, status, req, t0, received_at_micros, request_id, route_name, route_path, trace_id,
-	     span_id, parent_span_id, sampled, stages, execution_path](bool) mutable {
+	    [this, source, sent_bytes, made_bytes, status, req, t0, received_at_micros, request_id, route_name, route_path,
+	     trace_id, span_id, parent_span_id, sampled, stages, execution_path](bool) mutable {
+		    if (*made_bytes >= LARGE_REQUEST_BYTES) {
+			    // At its end, because an endless stream of small events would keep all other memory waiting.
+			    QuackapiNoteLargeRequest();
+		    }
 		    quackapi_httplib::Response completed;
 		    completed.status = status;
 		    completed.set_header("Content-Length", std::to_string(*sent_bytes));

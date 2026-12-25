@@ -247,6 +247,7 @@ shared_ptr<const QuackapiCachedAnswer>
 QuackapiResponseCache::FindOrClaim(const string &key, const std::function<bool()> &stop, bool &claimed) {
 	claimed = false;
 	std::unique_lock<std::mutex> lock(mutex);
+	shared_ptr<Computation> awaited;
 	while (true) {
 		auto entry = entries.find(key);
 		if (entry != entries.end()) {
@@ -256,11 +257,17 @@ QuackapiResponseCache::FindOrClaim(const string &key, const std::function<bool()
 				return entry->second.answer;
 			}
 			Remove(entry);
+		} else if (awaited && awaited->not_kept) {
+			return nullptr;
 		}
-		if (computing.emplace(key, clears).second) {
+		auto &computation = computing[key];
+		if (!computation) {
+			computation = make_shared_ptr<Computation>();
+			computation->clears = clears;
 			claimed = true;
 			return nullptr;
 		}
+		awaited = computation;
 		if (stop()) {
 			return nullptr;
 		}
@@ -279,8 +286,8 @@ void QuackapiResponseCache::Publish(const string &key, shared_ptr<const Quackapi
 		std::lock_guard<std::mutex> guard(mutex);
 		auto claim = computing.find(key);
 		// Somebody cleared the cache while this was computed, so it may be what they wanted gone.
-		const bool cleared = claim == computing.end() || claim->second != clears;
-		computing.erase(key);
+		const bool cleared = claim == computing.end() || claim->second->clears != clears;
+		Finish(key, bytes > max_bytes);
 		auto old = entries.find(key);
 		if (old != entries.end()) {
 			Remove(old);
@@ -297,10 +304,18 @@ void QuackapiResponseCache::Publish(const string &key, shared_ptr<const Quackapi
 	computed.notify_all();
 }
 
-void QuackapiResponseCache::Abandon(const string &key) {
+void QuackapiResponseCache::Finish(const string &key, bool not_kept) {
+	auto computation = computing.find(key);
+	if (computation != computing.end()) {
+		computation->second->not_kept = not_kept;
+		computing.erase(computation);
+	}
+}
+
+void QuackapiResponseCache::Abandon(const string &key, bool not_kept) {
 	{
 		std::lock_guard<std::mutex> guard(mutex);
-		computing.erase(key);
+		Finish(key, not_kept);
 	}
 	computed.notify_all();
 }

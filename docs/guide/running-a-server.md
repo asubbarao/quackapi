@@ -30,6 +30,10 @@ Every option and setting, with its default, is in the
 `/openapi.json` ([guide](openapi.md)), and `/health` and `/healthz` for a supervisor to poll. A `GET` route of
 your own at one of those two paths takes its place.
 
+When a disk is full, writes answer 500 and the rest goes on. If DuckDB could not finish a write to its database file, it
+refuses every query until the file is opened again. `/health` then answers 503, and a `block := true` server ends with
+an error, so let something start it again, such as systemd or Docker's `--restart`. Nothing that was confirmed is lost.
+
 ## How many requests at once
 
 | Option | Default | What it limits |
@@ -40,7 +44,8 @@ your own at one of those two paths takes its place.
 
 They hold for the whole server, not per route. When slow requests hold up the workers, more threads stand in for
 them, up to 128 workers, so a few heavy reports do not stop everyone else or the health check. If you set
-`worker_threads` yourself, that number is exact. Connections past the limit are closed without an answer.
+`worker_threads` yourself, that number is exact. A client that sends its request body slowly
+does not take a worker's place until all of it is there. Connections past the limit are closed without an answer.
 
 `quackapi_serve` raises the process's own limit on open files as far as the system lets it. If that still leaves too
 few for all these connections, it accepts fewer, so that DuckDB can always open the files it needs.

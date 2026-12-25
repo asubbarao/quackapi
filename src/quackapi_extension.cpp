@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 
@@ -19,6 +20,7 @@
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/valid_checker.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -62,40 +64,109 @@
 
 namespace duckdb {
 
-// Process-level stop request from SIGTERM (and SIGINT when we own the handler).
 // DuckDB CLI also sets ClientContext::interrupted on SIGINT — both are honored.
-static std::atomic<bool> quackapi_signal_stop {false};
+//! How many stop signals (SIGTERM, and SIGINT when we own the handler) came while a query was waiting for a server.
+//! A count and not a flag, so that every waiting query sees each of them.
+static std::atomic<uint64_t> quackapi_stop_signals {0};
 //! The last stop signal was SIGTERM: the whole process is asked to end, not one query.
 static std::atomic<bool> quackapi_signal_terminate {false};
-#ifndef _WIN32
-static std::atomic<bool> quackapi_signal_handlers_installed {false};
-static void (*quackapi_prev_sigint)(int) = SIG_DFL;
-static void (*quackapi_prev_sigterm)(int) = SIG_DFL;
 
-static void QuackapiSignalHandler(int sig) {
-	quackapi_signal_terminate.store(sig == SIGTERM);
-	quackapi_signal_stop.store(true);
-	if (sig == SIGINT && quackapi_prev_sigint && quackapi_prev_sigint != SIG_DFL && quackapi_prev_sigint != SIG_IGN) {
-		quackapi_prev_sigint(sig);
-	} else if (sig == SIGTERM && quackapi_prev_sigterm && quackapi_prev_sigterm != SIG_DFL &&
-	           quackapi_prev_sigterm != SIG_IGN) {
-		quackapi_prev_sigterm(sig);
+//! Takes the stop signals while a query waits for a server, and gives them back after the last one: a program that
+//! embeds DuckDB must still end when it is told to.
+class QuackapiSignalScope {
+public:
+#ifdef _WIN32
+	QuackapiSignalScope() : seen(quackapi_stop_signals) {
 	}
-}
-
-static void QuackapiEnsureSignalHandlers() {
-	bool expected = false;
-	if (!quackapi_signal_handlers_installed.compare_exchange_strong(expected, true)) {
-		return;
+#else
+	QuackapiSignalScope() : seen(quackapi_stop_signals) {
+		std::lock_guard<std::mutex> guard(Mutex());
+		if (waiting++ == 0) {
+			Take(SIGINT, previous_int);
+			Take(SIGTERM, previous_term);
+		}
 	}
-	quackapi_prev_sigint = std::signal(SIGINT, QuackapiSignalHandler);
-	quackapi_prev_sigterm = std::signal(SIGTERM, QuackapiSignalHandler);
-}
+	~QuackapiSignalScope() {
+		std::lock_guard<std::mutex> guard(Mutex());
+		if (--waiting == 0) {
+			GiveBack(SIGINT, previous_int);
+			GiveBack(SIGTERM, previous_term);
+		}
+	}
+	QuackapiSignalScope(const QuackapiSignalScope &) = delete;
+	QuackapiSignalScope &operator=(const QuackapiSignalScope &) = delete;
 #endif
 
-static bool QuackapiStopRequested(ClientContext &context) {
-	return context.IsInterrupted() || quackapi_signal_stop.load();
-}
+	bool Signalled() const {
+		return quackapi_stop_signals != seen;
+	}
+
+private:
+	const uint64_t seen;
+
+#ifndef _WIN32
+	static std::mutex &Mutex() {
+		static auto &mutex = *new std::mutex;
+		return mutex;
+	}
+	static bool IsOurs(const struct sigaction &action) {
+		return (action.sa_flags & SA_SIGINFO) && action.sa_sigaction == Handle;
+	}
+	//! With sigaction and not signal, which loses the flags of the previous handler. Python for one relies on them.
+	static void Take(int sig, struct sigaction &previous) {
+		struct sigaction current;
+		sigaction(sig, nullptr, &current);
+		if (IsOurs(current)) {
+			// Someone else put it back after the last wait. `previous` is still what it was.
+			return;
+		}
+		previous = current;
+		struct sigaction ours = current;
+		ours.sa_sigaction = Handle;
+		ours.sa_flags = (current.sa_flags & (SA_ONSTACK | SA_RESTART)) | SA_SIGINFO;
+		sigaction(sig, &ours, nullptr);
+	}
+	static void GiveBack(int sig, const struct sigaction &previous) {
+		struct sigaction current;
+		sigaction(sig, nullptr, &current);
+		if (IsOurs(current)) {
+			sigaction(sig, &previous, nullptr);
+		}
+		// Otherwise someone else took the signal in the meantime and keeps it.
+	}
+	static void Handle(int sig, siginfo_t *info, void *place) {
+		quackapi_signal_terminate.store(sig == SIGTERM);
+		quackapi_stop_signals++;
+		// The previous handler may have been put in place during an earlier wait, and call this one.
+		if (chaining.exchange(true)) {
+			return;
+		}
+		const auto &previous = sig == SIGINT ? previous_int : previous_term;
+		if (previous.sa_flags & SA_SIGINFO) {
+			previous.sa_sigaction(sig, info, place);
+		} else if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN) {
+			previous.sa_handler(sig);
+		} else if (previous.sa_handler == SIG_DFL && waiting == 0) {
+			// Nothing waits for it here any more.
+			std::signal(sig, SIG_DFL);
+			raise(sig);
+		}
+		chaining = false;
+	}
+
+	static std::atomic<int> waiting;
+	static std::atomic<bool> chaining;
+	static struct sigaction previous_int;
+	static struct sigaction previous_term;
+#endif
+};
+
+#ifndef _WIN32
+std::atomic<int> QuackapiSignalScope::waiting {0};
+std::atomic<bool> QuackapiSignalScope::chaining {false};
+struct sigaction QuackapiSignalScope::previous_int {};
+struct sigaction QuackapiSignalScope::previous_term {};
+#endif
 
 //! True while this query is part of an HTTP request or a self-dispatch, so waiting for every server could wait for
 //! itself.
@@ -108,14 +179,21 @@ static bool InsideRequest(ClientContext &context) {
 //! Hold until the server on port is gone, or SIGINT/SIGTERM / query interrupt.
 //! On signal/interrupt, stop the port (or all servers) so listen threads exit.
 static void QuackapiBlockUntilStopped(ClientContext &context, int32_t port) {
-#ifndef _WIN32
-	QuackapiEnsureSignalHandlers();
-#endif
+	const QuackapiSignalScope signals;
 	auto &state = QuackapiState::Get(*context.db);
 	const bool inside_request = InsideRequest(context);
+	auto &valid = ValidChecker::Get(*context.db);
+	string broken;
 	while (state.HasServerOnPort(port)) {
-		if (QuackapiStopRequested(context)) {
-			const bool terminate = quackapi_signal_stop.exchange(false) && quackapi_signal_terminate.load();
+		if (valid.IsInvalidated()) {
+			// For example after a full disk. DuckDB refuses every query until the file is opened again, so all that a
+			// server still can do is make room for the next one.
+			broken = valid.InvalidatedMessage();
+			state.StopAllServers();
+			break;
+		}
+		if (context.IsInterrupted() || signals.Signalled()) {
+			const bool terminate = signals.Signalled() && quackapi_signal_terminate.load();
 			if (port <= 0 || (terminate && !inside_request)) {
 				state.StopAllServers();
 			} else {
@@ -128,6 +206,9 @@ static void QuackapiBlockUntilStopped(ClientContext &context, int32_t port) {
 	// The caller may end the process as soon as this query returns. A worker still inside a request would then run in a
 	// database and shell that are being torn down. A request that serves cannot wait for the server it is running on.
 	state.WaitForStoppedServers(inside_request ? port : 0);
+	if (!broken.empty()) {
+		throw IOException("quackapi stopped, because DuckDB has to open the database again: %s", broken);
+	}
 	if (context.IsInterrupted()) {
 		throw InterruptException();
 	}
@@ -227,6 +308,30 @@ static T BindOptionValue(ClientContext &context, TableFunctionBindInput &input, 
 	return value;
 }
 
+//! Reads a named parameter into `target`, which keeps its value when the call does not name it. True when it does.
+//! NULL is refused: DuckDB ends the session with an internal error when a NULL is read as a number or a BOOLEAN.
+template <class T>
+static bool ReadNamed(const TableFunctionBindInput &input, const char *name, T &target) {
+	auto entry = input.named_parameters.find(name);
+	if (entry == input.named_parameters.end()) {
+		return false;
+	}
+	if (entry->second.IsNull()) {
+		throw InvalidInputException("%s must not be NULL", name);
+	}
+	target = entry->second.GetValue<T>();
+	return true;
+}
+
+//! The port a call names first.
+static int32_t ReadPort(const TableFunctionBindInput &input, const char *function) {
+	const auto port = input.inputs[0].IsNull() ? 0 : input.inputs[0].GetValue<int32_t>();
+	if (port < 1 || port > 65535) {
+		throw InvalidInputException("%s: port must be between 1 and 65535", function);
+	}
+	return port;
+}
+
 //! Options about origins, hosts, HTTPS and what answers give away. quackapi_request takes them too, for tests.
 static void AddEdgeParameters(TableFunction &function) {
 	for (auto name : {"cors_methods", "cors_headers", "cors_expose_headers", "trusted_hosts"}) {
@@ -240,26 +345,16 @@ static void AddEdgeParameters(TableFunction &function) {
 }
 
 static void BindEdgeOptions(TableFunctionBindInput &input, const string &cors_origins, QuackapiEdgeOptions &edge) {
-	auto read = [&](const char *name, auto &target) {
-		auto entry = input.named_parameters.find(name);
-		if (entry == input.named_parameters.end()) {
-			return;
-		}
-		if (entry->second.IsNull()) {
-			throw InvalidInputException("%s must not be NULL", name);
-		}
-		target = entry->second.GetValue<typename std::decay<decltype(target)>::type>();
-	};
-	read("cors_methods", edge.cors_methods);
-	read("cors_headers", edge.cors_headers);
-	read("cors_expose_headers", edge.cors_expose_headers);
-	read("cors_credentials", edge.cors_credentials);
-	read("cors_max_age", edge.cors_max_age_sec);
-	read("trusted_hosts", edge.trusted_hosts);
-	read("https_redirect", edge.https_redirect);
-	read("security_headers", edge.security_headers);
-	read("hide_errors", edge.hide_errors);
-	read("strict_content_type", edge.strict_content_type);
+	ReadNamed(input, "cors_methods", edge.cors_methods);
+	ReadNamed(input, "cors_headers", edge.cors_headers);
+	ReadNamed(input, "cors_expose_headers", edge.cors_expose_headers);
+	ReadNamed(input, "cors_credentials", edge.cors_credentials);
+	ReadNamed(input, "cors_max_age", edge.cors_max_age_sec);
+	ReadNamed(input, "trusted_hosts", edge.trusted_hosts);
+	ReadNamed(input, "https_redirect", edge.https_redirect);
+	ReadNamed(input, "security_headers", edge.security_headers);
+	ReadNamed(input, "hide_errors", edge.hide_errors);
+	ReadNamed(input, "strict_content_type", edge.strict_content_type);
 	QuackapiCheckEdgeOptions(edge, cors_origins);
 }
 
@@ -389,19 +484,10 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	BindResourceLimits(context, input, bind_data->limits);
 	BindAccessLogPrivacy(context, input, bind_data->limits);
 	if (!input.inputs.empty()) {
-		bind_data->port = input.inputs[0].GetValue<int32_t>();
+		bind_data->port = ReadPort(input, "quackapi_serve");
 	}
-	if (bind_data->port < 1 || bind_data->port > 65535) {
-		throw InvalidInputException("quackapi_serve: port must be between 1 and 65535");
-	}
-	auto host_entry = input.named_parameters.find("host");
-	if (host_entry != input.named_parameters.end()) {
-		bind_data->host = host_entry->second.GetValue<string>();
-	}
-	auto static_entry = input.named_parameters.find("static_dir");
-	if (static_entry != input.named_parameters.end()) {
-		bind_data->static_dir = static_entry->second.GetValue<string>();
-	}
+	ReadNamed(input, "host", bind_data->host);
+	ReadNamed(input, "static_dir", bind_data->static_dir);
 	bind_data->cors_origins = BindOptionValue<string>(context, input, "cors_origins", "quackapi_cors_origins", "");
 	BindEdgeOptions(input, bind_data->cors_origins, bind_data->limits.edge);
 	// memory_limit named param wins; else fall back to SET quackapi_memory_limit.
@@ -423,68 +509,31 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		string table;
 		ParseAccessLogString(bind_data->access_log, enabled, table);
 	}
-	auto enlog_entry = input.named_parameters.find("enable_logging");
-	if (enlog_entry != input.named_parameters.end()) {
-		bind_data->enable_logging = enlog_entry->second.GetValue<bool>();
-		bind_data->limits.enable_logging_explicit = true;
-	}
-	auto health_entry = input.named_parameters.find("health_routes");
-	if (health_entry != input.named_parameters.end()) {
-		bind_data->health_routes = health_entry->second.GetValue<bool>();
-	}
+	bind_data->limits.enable_logging_explicit = ReadNamed(input, "enable_logging", bind_data->enable_logging);
+	ReadNamed(input, "health_routes", bind_data->health_routes);
 	auto threads_entry = input.named_parameters.find("threads");
 	if (threads_entry != input.named_parameters.end()) {
 		// Accept INTEGER or VARCHAR.
-		if (threads_entry->second.type().id() == LogicalTypeId::VARCHAR) {
-			bind_data->threads = threads_entry->second.GetValue<string>();
-		} else {
-			bind_data->threads = threads_entry->second.ToString();
-		}
+		bind_data->threads = threads_entry->second.type().id() == LogicalTypeId::VARCHAR
+		                         ? threads_entry->second.GetValue<string>()
+		                         : threads_entry->second.ToString();
 	}
-	auto pio_entry = input.named_parameters.find("preserve_insertion_order");
-	if (pio_entry != input.named_parameters.end()) {
-		bind_data->preserve_insertion_order = pio_entry->second.GetValue<bool>();
-		bind_data->preserve_insertion_order_explicit = true;
-	}
-	auto http_meta_entry = input.named_parameters.find("enable_http_metadata_cache");
-	if (http_meta_entry != input.named_parameters.end()) {
-		bind_data->enable_http_metadata_cache = http_meta_entry->second.GetValue<bool>();
-	}
-	auto wt_entry = input.named_parameters.find("worker_threads");
-	if (wt_entry != input.named_parameters.end()) {
-		bind_data->worker_threads = wt_entry->second.GetValue<int32_t>();
-	}
-	auto kam_entry = input.named_parameters.find("keep_alive_max_count");
-	if (kam_entry != input.named_parameters.end()) {
-		bind_data->keep_alive_max_count = kam_entry->second.GetValue<int32_t>();
-	}
-	auto kat_entry = input.named_parameters.find("keep_alive_timeout_sec");
-	if (kat_entry != input.named_parameters.end()) {
-		bind_data->keep_alive_timeout_sec = kat_entry->second.GetValue<int32_t>();
-	}
-	auto rt_entry = input.named_parameters.find("read_timeout_sec");
-	if (rt_entry != input.named_parameters.end()) {
-		bind_data->read_timeout_sec = rt_entry->second.GetValue<int32_t>();
-	}
-	auto wrt_entry = input.named_parameters.find("write_timeout_sec");
-	if (wrt_entry != input.named_parameters.end()) {
-		bind_data->write_timeout_sec = wrt_entry->second.GetValue<int32_t>();
-	}
+	bind_data->preserve_insertion_order_explicit =
+	    ReadNamed(input, "preserve_insertion_order", bind_data->preserve_insertion_order);
+	ReadNamed(input, "enable_http_metadata_cache", bind_data->enable_http_metadata_cache);
+	ReadNamed(input, "worker_threads", bind_data->worker_threads);
+	ReadNamed(input, "keep_alive_max_count", bind_data->keep_alive_max_count);
+	ReadNamed(input, "keep_alive_timeout_sec", bind_data->keep_alive_timeout_sec);
+	ReadNamed(input, "read_timeout_sec", bind_data->read_timeout_sec);
+	ReadNamed(input, "write_timeout_sec", bind_data->write_timeout_sec);
 	auto comp_entry = input.named_parameters.find("compression");
-	if (comp_entry != input.named_parameters.end()) {
-		if (comp_entry->second.IsNull()) {
-			throw InvalidInputException("compression must not be NULL");
-		}
-		if (comp_entry->second.type().id() == LogicalTypeId::BOOLEAN) {
-			// Preserve the pre-enum boolean API: true means auto, false means off.
-			bind_data->compression = comp_entry->second.GetValue<bool>() ? "auto" : "off";
-		} else {
-			bind_data->compression = comp_entry->second.GetValue<string>();
-		}
+	if (comp_entry != input.named_parameters.end() && !comp_entry->second.IsNull() &&
+	    comp_entry->second.type().id() == LogicalTypeId::BOOLEAN) {
+		// Preserve the pre-enum boolean API: true means auto, false means off.
+		bind_data->compression = comp_entry->second.GetValue<bool>() ? "auto" : "off";
 	} else {
 		bind_data->compression = BindOptionValue<string>(context, input, "compression", "quackapi_compression", "auto");
 	}
-	// compression_min_bytes named param wins; else SET (default 1024).
 	// Keep legacy options recognizable, but never silently change their backend.
 	string legacy_pg_dsn;
 	auto pg_dsn_entry = input.named_parameters.find("pg_dsn");
@@ -498,37 +547,16 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	if (!legacy_pg_dsn.empty())
 		throw InvalidInputException(
 		    "pg_dsn was removed; use DuckDB ATTACH ... (TYPE postgres) and reference the attached catalog");
-	auto min_entry = input.named_parameters.find("compression_min_bytes");
-	if (min_entry != input.named_parameters.end()) {
-		auto v = min_entry->second.GetValue<int64_t>();
-		if (v < 0) {
-			throw InvalidInputException("quackapi_serve: compression_min_bytes must be >= 0");
-		}
-		bind_data->compression_min_bytes = static_cast<idx_t>(v);
-	} else {
-		auto v =
-		    BindOptionValue<int64_t>(context, input, "compression_min_bytes", "quackapi_compression_min_bytes", 1024);
-		if (v < 0) {
-			throw InvalidInputException("quackapi_serve: compression_min_bytes must be >= 0");
-		}
-		bind_data->compression_min_bytes = static_cast<idx_t>(v);
+	auto min_bytes =
+	    BindOptionValue<int64_t>(context, input, "compression_min_bytes", "quackapi_compression_min_bytes", 1024);
+	if (min_bytes < 0) {
+		throw InvalidInputException("quackapi_serve: compression_min_bytes must be >= 0");
 	}
+	bind_data->compression_min_bytes = static_cast<idx_t>(min_bytes);
 	bind_data->http_client =
 	    BindOptionValue<string>(context, input, "http_client", "quackapi_http_client", "auto", true);
-	auto cancel_entry = input.named_parameters.find("cancel_on_disconnect");
-	if (cancel_entry != input.named_parameters.end()) {
-		if (cancel_entry->second.IsNull()) {
-			throw InvalidInputException("cancel_on_disconnect must not be NULL");
-		}
-		bind_data->limits.cancel_on_disconnect = cancel_entry->second.GetValue<bool>();
-	}
-	auto reuse_port_entry = input.named_parameters.find("reuse_port");
-	if (reuse_port_entry != input.named_parameters.end()) {
-		if (reuse_port_entry->second.IsNull()) {
-			throw InvalidInputException("reuse_port must not be NULL");
-		}
-		bind_data->limits.reuse_port = reuse_port_entry->second.GetValue<bool>();
-	}
+	ReadNamed(input, "cancel_on_disconnect", bind_data->limits.cancel_on_disconnect);
+	ReadNamed(input, "reuse_port", bind_data->limits.reuse_port);
 	auto proxies_entry = input.named_parameters.find("trusted_proxies");
 	if (proxies_entry != input.named_parameters.end()) {
 		bind_data->limits.trusted_proxies = ParseQuackapiTrustedProxies(proxies_entry->second);
@@ -554,24 +582,9 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		}
 	}
 	BindDocsOptions(input, bind_data->limits);
-	auto cache_entry = input.named_parameters.find("handler_cache");
-	if (cache_entry != input.named_parameters.end()) {
-		if (cache_entry->second.IsNull()) {
-			throw InvalidInputException("handler_cache must not be NULL");
-		}
-		bind_data->limits.handler_cache = cache_entry->second.GetValue<bool>();
-	}
-	auto block_entry = input.named_parameters.find("block");
-	if (block_entry != input.named_parameters.end()) {
-		bind_data->block = block_entry->second.GetValue<bool>();
-	}
-	auto restore_entry = input.named_parameters.find("restore");
-	if (restore_entry != input.named_parameters.end()) {
-		if (restore_entry->second.IsNull()) {
-			throw InvalidInputException("restore must not be NULL");
-		}
-		bind_data->restore = restore_entry->second.GetValue<bool>();
-	}
+	ReadNamed(input, "handler_cache", bind_data->limits.handler_cache);
+	ReadNamed(input, "block", bind_data->block);
+	ReadNamed(input, "restore", bind_data->restore);
 	// Last, so that a call refused above changes nothing. ServeExec would be too late: it runs on a worker this
 	// resizes.
 	if (!bind_data->threads.empty() && !ApplyQuackapiServeThreads(context, bind_data->threads)) {
@@ -701,6 +714,9 @@ static unique_ptr<FunctionData> StopBind(ClientContext &, TableFunctionBindInput
 	if (bind_data->wait && !input.inputs.empty())
 		throw InvalidInputException("Blocking shutdown drains all servers; omit port");
 	if (!input.inputs.empty()) {
+		if (input.inputs[0].IsNull()) {
+			throw InvalidInputException("quackapi_stop: port must not be NULL. Leave it out to stop every server");
+		}
 		bind_data->port = input.inputs[0].GetValue<int32_t>();
 	}
 	return_types.emplace_back(LogicalType::VARCHAR);
@@ -760,10 +776,7 @@ static unique_ptr<FunctionData> WaitBind(ClientContext &, TableFunctionBindInput
 		throw InvalidInputException("quackapi_wait(port [, timeout_ms]) requires a port");
 	}
 	auto bind_data = make_uniq<WaitBindData>();
-	bind_data->port = input.inputs[0].GetValue<int32_t>();
-	if (bind_data->port < 1 || bind_data->port > 65535) {
-		throw InvalidInputException("quackapi_wait: port must be between 1 and 65535");
-	}
+	bind_data->port = ReadPort(input, "quackapi_wait");
 	if (input.inputs.size() >= 2 && !input.inputs[1].IsNull()) {
 		bind_data->timeout_ms = input.inputs[1].GetValue<int64_t>();
 	}
@@ -787,9 +800,7 @@ static void WaitExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	if (bind_data.finished) {
 		return;
 	}
-#ifndef _WIN32
-	QuackapiEnsureSignalHandlers();
-#endif
+	const QuackapiSignalScope signals;
 	// Prefer the in-process host when this DB already started the server.
 	string host = bind_data.host;
 	string registered_host;
@@ -802,11 +813,10 @@ static void WaitExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	                          : std::chrono::steady_clock::now() + std::chrono::milliseconds(bind_data.timeout_ms);
 	bool ready = false;
 	while (true) {
-		if (QuackapiStopRequested(context)) {
-			quackapi_signal_stop.store(false);
-			if (context.IsInterrupted()) {
-				throw InterruptException();
-			}
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		if (signals.Signalled()) {
 			break;
 		}
 		if (QuackapiPortIsAccepting(host, bind_data.port)) {

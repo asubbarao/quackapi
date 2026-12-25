@@ -33,3 +33,4 @@ bench/.venv/
 # Preserve raw benchmark runs locally; publish reviewed summaries in docs.
 bench/results/
 test/side_by_side/__pycache__/
+test/soak/__pycache__/
