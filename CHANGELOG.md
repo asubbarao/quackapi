@@ -224,6 +224,10 @@ An audit of the whole server. Each hole was tried out before it was closed, and 
 
 ### Fixed
 
+- `$n::UHUGEINT` refuses `1.5` and `1e2`, as the other whole number types do. It used to round the first.
+- GraphQL describes `UHUGEINT` and `BIGNUM` columns as `BigInt`, `TIME_NS` as `Time` and `TIMESTAMPTZ_NS` as `Timestamp`.
+  They were `String`.
+- The table API and GraphQL can filter and sort by `BIGNUM`, `TIME_NS` and `TIMESTAMPTZ_NS` columns.
 - A NULL port or start option, such as `quackapi_serve(health_routes := NULL)`, is refused. It used to end the whole
   DuckDB session with an internal error.
 - **Long runs under load.** These were found by reading the code for it and by keeping servers busy:

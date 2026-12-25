@@ -1,0 +1,47 @@
+# name: test/sql/quackapi_table_api_wide_types.test
+# description: Table API and GraphQL over whole numbers of any size and times in nanoseconds
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE wide (id INTEGER PRIMARY KEY, u UHUGEINT, b BIGNUM, t TIME_NS, z TIMESTAMPTZ_NS);
+
+statement ok
+INSERT INTO wide VALUES
+  (1, 340282366920938463463374607431768211455, 123456789012345678901234567890123456789012, '10:11:12.123456789', '2026-01-02 03:04:05.123456789+00'),
+  (2, 7, -9, '10:11:12.123456788', '2026-01-02 03:04:05.123456788+00');
+
+statement ok
+CREATE API FOR TABLE wide;
+
+statement ok
+CREATE GRAPHQL FOR TABLE wide;
+
+foreach filter b__gt=5 t=10:11:12.123456789 z__gt=2026-01-02T03:04:05.123456788Z u__gte=340282366920938463463374607431768211455 sort=-b&limit=1 sort=-t&limit=1 sort=-z&limit=1
+
+query II
+SELECT status, json_extract(decode(body), '$[*].id') FROM quackapi_request('GET', '/wide?{filter}');
+----
+200	[1]
+
+endloop
+
+query I
+SELECT status FROM quackapi_request('GET', '/wide?b=abc');
+----
+422
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql',
+  '{"query":"{ wide(where: {b: {gt: 5}, t: {eq: \"10:11:12.123456789\"}, z: {gt: \"2026-01-02T03:04:05.123456788Z\"}}) { id u b } }"}');
+----
+{"data":{"wide":[{"id":1,"u":340282366920938463463374607431768211455,"b":123456789012345678901234567890123456789012}]}}
+
+query I
+SELECT list_sort([f->>'name' || ' ' || coalesce(f->>'$.type.name', f->>'$.type.ofType.name') FOR f IN (decode(body)::JSON->'$.data.__type.fields')::JSON[]])
+FROM quackapi_request('POST', '/graphql', '{"query":"{ __type(name: \"wide\") { fields { name type { name ofType { name } } } } }"}');
+----
+[b BigInt, id Int, t Time, u BigInt, z Timestamp]

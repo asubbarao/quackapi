@@ -73,23 +73,8 @@ Value ParseNumericParamBound(const string &literal_text) {
 
 idx_t ParseLengthParamBound(const string &literal_text) {
 	auto literal = ParseNumericParamBound(literal_text);
-	switch (literal.type().id()) {
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::UHUGEINT:
-		break;
-	default:
-		throw InvalidInputException("PARAM MIN_LENGTH/MAX_LENGTH must be non-negative integers");
-	}
 	auto unsigned_value = literal.DefaultTryCastAs(LogicalType::UBIGINT);
-	if (!unsigned_value) {
+	if (!literal.type().IsIntegral() || !unsigned_value) {
 		throw InvalidInputException("PARAM MIN_LENGTH/MAX_LENGTH must be non-negative integers");
 	}
 	return unsigned_value->GetValue<uint64_t>();

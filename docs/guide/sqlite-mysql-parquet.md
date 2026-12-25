@@ -42,6 +42,11 @@ program wrote in between. A file that waited about five seconds is closed, also 
 detached. A new file that is moved to the same path is the one that the next request reads. Files are also closed when the server stops, and after a statement that is not a single `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `VALUES` or `WITH`.
 `SET GLOBAL quackapi_keep_database_sessions = false` opens the file for every request again.
 
+A limit on time, a client that leaves and `quackapi_cancel_request` stop a query between two of the rows it answers.
+SQLite can't be stopped while it works towards the next one, so a long `count(*)` or `ORDER BY` runs to its end, and keeps
+its worker for that long. This is so for every query that DuckDB sends to SQLite. Give such a query an index, or copy
+the table into DuckDB, where a query stops at once.
+
 Attach the file once with `JOURNAL_MODE 'WAL'` so that readers and a writer do not block each other.
 
 ## MySQL
