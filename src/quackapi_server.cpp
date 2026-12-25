@@ -6516,6 +6516,10 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 								uploaded[kv.first] = &kv.second.content;
 							}
 						}
+					}
+					// After all contents, so that a file's name wins over another file in a field called
+					// <field>_filename.
+					for (auto &kv : req.form.files) {
 						string fname_key = kv.first + "_filename";
 						provided[fname_key] = {"body", kv.second.filename};
 						uploaded.erase(fname_key);
