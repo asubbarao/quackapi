@@ -344,6 +344,34 @@ def rules():
     check(post("/my/notes", stream_bytes(pa.table({"owner": ["bob"], "note": ["x"]})), ann)[0] == 403)
 
 
+def encodings_that_duckdb_cannot_read():
+    """Each of these made DuckDB fail an internal check, after which it refused every query until a restart, or kept a
+    worker busy for minutes."""
+    one = pa.array([0, 0], pa.int32())
+    coded = pa.DictionaryArray.from_arrays(one, pa.array(["x"]))
+    runs = pa.RunEndEncodedArray.from_arrays(pa.array([2], pa.int32()), pa.array(["x"]))
+    tensor = pa.list_(pa.list_(pa.list_(pa.int8(), 1000), 1000), 1000)
+    refused = {
+        "a dictionary of structs": pa.DictionaryArray.from_arrays(one, pa.array([{"a": 1}])),
+        "a dictionary in lists": pa.ListArray.from_arrays(pa.array([0, 0, 0], pa.int32()), coded),
+        "runs in lists": pa.ListArray.from_arrays(pa.array([0, 0, 2], pa.int32()), runs),
+        "runs of a dictionary": pa.RunEndEncodedArray.from_arrays(pa.array([2, 5], pa.int32()), coded),
+        "a billion values a row": pa.array([], tensor),
+        "a billion NULLs": pa.Array.from_buffers(pa.null(), 10**9, [None], 10**9),
+    }
+    for name, column in refused.items():
+        status, answer = post("/anything", stream_bytes(pa.table({"c": column})))
+        check(status == 422 and "arrow_invalid" in json.dumps(answer), (name, status, answer))
+        check(post("/anything", stream_bytes(pa.table({"c": [1]})))[0] == 200, f"the server answers after {name}")
+    wide = pa.Table.from_arrays([pa.array([1])] * 20000, names=[f"c{i}" for i in range(20000)])
+    check(post("/anything", stream_bytes(wide))[0] == 422, "20,000 columns")
+    fine = pa.table(
+        {"runs": runs, "coded": coded, "both": pa.StructArray.from_arrays([coded], ["s"]), "n": pa.nulls(2)}
+    )
+    status, back = post("/anything", stream_bytes(fine))
+    check(status == 200 and back.to_pylist() == fine.to_pylist(), (status, back))
+
+
 def writers_at_once():
     body = stream_bytes(pa.table({"id": pa.array([1], pa.int32()), "step": [1]}))
     statuses = []
@@ -423,7 +451,15 @@ def main():
                 break
             except ConnectionError:
                 time.sleep(0.1)
-        parts = [lambda: answers(server.pid), bodies, refusals, rules, writers_at_once, broken_bytes]
+        parts = [
+            lambda: answers(server.pid),
+            bodies,
+            refusals,
+            rules,
+            writers_at_once,
+            encodings_that_duckdb_cannot_read,
+            broken_bytes,
+        ]
         if len(sys.argv) > 3:
             parts.append(lambda: javascript(sys.argv[3]))
         for part in parts:
