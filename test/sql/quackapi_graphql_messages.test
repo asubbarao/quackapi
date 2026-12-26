@@ -88,6 +88,11 @@ SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query($
 {"errors":[{"message":"There can be only one variable named \"$a\".","locations":[{"line":1,"column":16}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
 query I
+SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query($a: Int = \"x\") { authors(limit: $a) { id } }"}');
+----
+{"errors":[{"message":"Expected value of type \"Int\", found \"x\".","locations":[{"line":1,"column":17}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+
+query I
 SELECT decode(body) FROM quackapi_request('POST', '/graphql', '{"query":"query($a: authors) { authors { id } }"}');
 ----
 {"errors":[{"message":"Variable \"$a\" cannot be non-input type \"authors\".","locations":[{"line":1,"column":7}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Variable \"$a\" is never used.","locations":[{"line":1,"column":7}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}

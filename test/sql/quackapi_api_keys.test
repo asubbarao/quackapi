@@ -550,6 +550,26 @@ FROM quackapi_rotate_api_key((SELECT key_id FROM leaked));
 ----
 was revoked or has expired
 
+# Without a grace period too, the new key lives as long as the old one was meant to, or never ends.
+statement ok
+CREATE TABLE hugo AS FROM quackapi_create_api_key('site', 'hugo', expires_in := INTERVAL 30 DAY);
+
+statement ok
+FROM quackapi_rotate_api_key((SELECT key_id FROM hugo));
+
+query II
+SELECT status, (epoch_us(expires_at) - epoch_us(now())) // 86400000000 FROM quackapi_api_keys() WHERE subject = 'hugo' ORDER BY status;
+----
+active	29
+revoked	29
+
+# Its time begins now, not when the old one was made.
+query I
+SELECT max(expires_at) FILTER (WHERE status = 'active') > max(expires_at) FILTER (WHERE status = 'revoked')
+FROM quackapi_api_keys() WHERE subject = 'hugo';
+----
+true
+
 statement error
 FROM quackapi_rotate_api_key('qk_nothing');
 ----
@@ -658,3 +678,51 @@ statement error
 CREATE STREAM open GET '/open-ticks' SCOPE 'ticks:read' AS SELECT 1 AS n;
 ----
 SCOPE needs REQUIRE
+
+# ---------------------------------------------------------------------------
+# What happens to one scheme does nothing to the keys of another
+# ---------------------------------------------------------------------------
+foreach scheme east west
+
+statement ok
+CREATE AUTH {scheme} AS API_KEY;
+
+statement ok
+CREATE ROUTE of_{scheme} GET '/of/{scheme}' REQUIRE {scheme} AS SELECT $claims_sub AS subject;
+
+statement ok
+FROM quackapi_add_api_key('{scheme}', 'key-of-{scheme}', '{scheme}');
+
+endloop
+
+# Written another way, it is the same scheme with the same keys.
+statement ok
+CREATE OR REPLACE AUTH EAST AS API_KEY;
+
+query II
+SELECT auth_name, subject FROM quackapi_api_keys() WHERE subject IN ('east', 'west') ORDER BY subject;
+----
+EAST	east
+west	west
+
+statement ok
+DROP ROUTE of_east;
+
+statement ok
+DROP AUTH east;
+
+query II
+SELECT auth_name, subject FROM quackapi_api_keys() WHERE subject IN ('east', 'west');
+----
+west	west
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/of/west', headers := MAP {'X-API-Key': 'key-of-west'});
+----
+200	[{"subject":"west"}]
+
+# A key of another scheme opens nothing.
+query I
+SELECT status FROM quackapi_request('GET', '/of/west', headers := MAP {'X-API-Key': 'my-own-key'});
+----
+401
