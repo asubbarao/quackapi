@@ -50,18 +50,28 @@ In 15 of these 23, quackapi reaches at least 0.90 times FastAPI.
 | DuckDB | `new connections 1000/s` | 32 | 0.97 | 0.95 to 0.99 | 1.03 |
 | SQLite | `join 100k` | 32 | 0.98 | 0.95 to 1.00 | 0.89 |
 
-- **Uploads and 100 KB bodies on DuckDB.** `83229a5`, written after this run, closes the gap on uploads. `body 100 KB` was level with and without it. Since `35cda5a`, a check that runs before DuckDB's optimizer had
-  copied every value of a request twice more, also without any row policy. Side by side in 20 repeats (`2026-12-26-upload-fix`), with 32 connections:
-
-  | Test | Times FastAPI on `877c9df` | With the fix | 95% range | Verdict with the fix |
-  |---|---|---|---|---|
-  | `upload 1 MB` | 0.85 | 1.01 | 0.95 to 1.07 | too close to call |
-  | `body 100 KB` | 1.01 | 0.99 | 0.90 to 1.06 | too close to call |
-  | `body 1 MB` | 1.18 | 1.35 | 1.29 to 1.42 | faster |
-
+- **Uploads, large bodies and `every type` on Postgres.** Fixed after this run, see the next section.
 - **Small MySQL queries.** DuckDB's `mysql` extension prepares, executes and closes a statement for each request. asyncmy sends one query.
 - **`join 20` on Postgres.** Postgres plans the join again for every request (`pgbench` takes 0.22 ms this way and 0.11 ms with a prepared statement).
   DuckDB's `postgres` extension has no way to keep a prepared statement with parameters; asyncpg does.
+
+## Fixed after this run
+
+Three changes, each measured side by side with the build before it: 20 repeats, 32 connections, no failed requests.
+
+| Test | Fix | Run | Times FastAPI before | After | 95% range |
+|---|---|---|---|---|---|
+| `upload 1 MB`, DuckDB | `83229a5` | `2026-12-26-upload-fix` | 0.85 | 1.01 | 0.95 to 1.07 |
+| `upload 1 MB`, DuckDB | `e731811` | `2026-12-26-upload-content` | 0.97 | 1.27 | 1.21 to 1.56 |
+| `body 1 MB`, DuckDB | `83229a5` | `2026-12-26-upload-fix` | 1.18 | 1.35 | 1.29 to 1.42 |
+| `every type`, Postgres | `8a1556a` | `2026-12-26-pg-encode` | 0.91 | 1.34 | 1.17 to 1.56 |
+| `every type with NULLs`, Postgres | `8a1556a` | `2026-12-26-pg-encode` | 0.87 | 1.33 | 1.19 to 1.41 |
+
+- `83229a5`: a check that runs before DuckDB's optimizer copied every value of a request twice more, also without any row policy. It came with `35cda5a`.
+- `e731811`: DuckDB copied the whole file for each field of it that a route reads, such as `$file.filename`. `$file.content` is now a parameter of its own.
+- `8a1556a`: a route that calls `encode` reset its Postgres connection after each request. It now keeps it, as other routes do.
+
+`body 100 KB` was level with FastAPI in the same runs (0.98 to 1.01), with and without the fixes.
 
 ## What changed since the run of two days before
 
@@ -286,6 +296,5 @@ both get the same two cores, and FastAPI gets a process for each.
 
 ## Worth doing next
 
-1. Copy an uploaded file fewer times. Before `35cda5a`, copying memory was 30% of an upload's CPU time, most of it while DuckDB binds the file to the query.
-2. Profile `list 20` on MySQL (0.78). The larger gap, `join 20` on Postgres (0.72), needs prepared statements in the `postgres` extension.
-3. Repeat on a larger machine with the load generator on a second one. Here the generator limits the fastest test.
+1. Profile `list 20` on MySQL (0.78). The larger gap, `join 20` on Postgres (0.72), needs prepared statements in the `postgres` extension.
+2. Repeat on a larger machine with the load generator on a second one. Here the generator limits the fastest test.

@@ -91,6 +91,32 @@ QuackapiHandlerCache::ParameterNames(const string &sql, QuackapiHandlerNames (*s
 	return names;
 }
 
+shared_ptr<const QuackapiUploadFields>
+QuackapiHandlerCache::UploadFields(const string &sql, const vector<string> &uploads,
+                                   QuackapiUploadFields (*split)(const string &, const vector<string> &)) {
+	// Two routes may share a handler's text and differ in which of its parameters are files.
+	string key;
+	for (auto &upload : uploads) {
+		key += StringUtil::Lower(upload);
+		key += '\0';
+	}
+	key += sql;
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		auto entry = upload_fields.find(key);
+		if (entry != upload_fields.end()) {
+			return entry->second;
+		}
+	}
+	auto fields = make_shared_ptr<const QuackapiUploadFields>(split(sql, uploads));
+	std::lock_guard<std::mutex> guard(mutex);
+	if (upload_fields.size() >= MAX_ENTRIES) {
+		upload_fields.clear();
+	}
+	upload_fields[key] = fields;
+	return fields;
+}
+
 enum class CatalogTracking : uint8_t { VERSIONED, TIMED, NONE };
 
 //! How a change to the catalogs a handler uses would be noticed.
