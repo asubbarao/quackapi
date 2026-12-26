@@ -230,8 +230,6 @@ static bool IsHarmlessBeforeParenthesis(const string &word) {
 	return WORDS.count(word) != 0;
 }
 
-//! Whether nothing in `sql` suggests that it leaves something behind in its session. It errs on the side of no:
-//! a statement that is wrongly suspected only gets its connection reset, as every statement did before.
 //! A statement that starts as a read can only read, except WITH, which may come before a write.
 static bool MayWrite(const string &sql) {
 	auto text = StringUtil::Lower(sql);
@@ -251,6 +249,8 @@ static bool MayWrite(const string &sql) {
 	return first != "select" && first != "values" && first != "table";
 }
 
+//! Whether nothing in `sql` suggests that it leaves something behind in its session. It errs on the side of no:
+//! a statement that is wrongly suspected only gets its connection reset, as every statement did before.
 static bool LeavesSessionAlone(const string &sql, bool mysql) {
 	auto text = StringUtil::Lower(sql);
 	for (auto &c : text) {
@@ -1054,7 +1054,12 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			if (file.connection && writes) {
 				writers = files->Writers(file.identity);
 				writing = std::unique_lock<std::timed_mutex>(*writers, std::defer_lock);
-				writing.try_lock_for(std::chrono::milliseconds(limit_ms > 0 ? limit_ms : 5000));
+				const auto until =
+				    std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms > 0 ? limit_ms : 5000);
+				// In steps, so that a client that left, a deadline or a stop of the server ends the wait.
+				while (!writing.try_lock_for(std::chrono::milliseconds(20)) && !request_context.IsInterrupted() &&
+				       std::chrono::steady_clock::now() < until) {
+				}
 			}
 			{
 				PostgresFunctionCall call(context, postgres_query, database, sql, std::move(named));
