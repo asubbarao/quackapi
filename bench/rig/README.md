@@ -38,7 +38,7 @@ WITH picked_tests AS (
 
 - Servers of kind `tune` are the same servers with 2 to 32 request handlers. Use them to pick the best setting for
   each side, then put it in `setup.sql`. Servers of kind `allocator` use another memory allocator.
-- To measure a change to quackapi, build it, set `CANDIDATE_BIN` and `CANDIDATE_LABEL`, and add `'quackapi candidate'`
+- To measure a change to quackapi, build the extension, set `LOAD_CANDIDATE` and `CANDIDATE_LABEL`, and add `'quackapi candidate'`
   to the servers.
 - `REPEATS`, `SECONDS` per measurement, `WARMUP` and `RUN_ID` come from the environment.
 
@@ -235,6 +235,7 @@ It also lists any FastAPI route that has no SQL yet.
 | CPU | Pinned to the same two cores. The load generator and the runner have a core each; Postgres and MySQL share the runner's, which only waits during a measurement |
 | Data | `duckdb`: the same DuckDB file, read by DuckDB 2.0.0. `postgres`, `mysql`: the same SQL text to the same database. `sqlite`: the same SQL text on the same file. `parquet`: the same DuckDB views of the same files |
 | Concurrency | The best total for each side in a tuning run from 2 to 32 handlers: 8 for quackapi and 16 for FastAPI on DuckDB, 32 for both on Postgres |
+| DuckDB engine | The official build of DuckDB 2.0.0: quackapi's extension in the command line program, FastAPI's Python package. A DuckDB that you compile yourself can be slower |
 | DuckDB engine threads | 1 per process |
 | Extras | No access log, no compression except in the gzip test, no TLS, HTTP/1.1 keep-alive |
 
@@ -323,6 +324,7 @@ Linux, DuckDB 2.0 with quackapi, tera, shellfs, postgres, sqlite and mysql, [`oh
 uv venv venv
 uv pip install --python venv/bin/python fastapi==0.168.4 'uvicorn[standard]==0.58.0' pydantic==2.14.4 python-multipart==0.0.37 \
   asyncpg==0.32.0 'psycopg[binary]==3.3.10' psycopg_pool duckdb==2.0.0 pytz asyncmy==0.3.0
+uv venv cli && uv pip install --python cli/bin/python duckdb-cli==2.0.0   # QUACKAPI_BIN is duckdb_cli/duckdb in its site-packages, not cli/bin/duckdb
 "$RUNNER_BIN" "$BENCH_DB" -f seed.sql -f seed_rich.sql
 "$RUNNER_BIN" "$BIG_DB" -f seed_big.sql   # about 20 seconds and 800 MB
 "$RUNNER_BIN" "$BENCH_DB" -cmd "LOAD $LOAD_SQLITE" -cmd "ATTACH '$SQLITE_DB' AS lite (TYPE sqlite, JOURNAL_MODE 'WAL')" -f seed_sqlite.sql

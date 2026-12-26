@@ -44,6 +44,8 @@ SELECT * REPLACE (coalesce(environment, '') AS environment), concat(getenv('RIG_
        CASE backend WHEN 'duckdb writable' THEN concat(state_path, '.duckdb') WHEN 'duckdb big' THEN getenv('BIG_DB')
                     WHEN 'sqlite' THEN getenv('SQLITE_DB') WHEN 'sqlite writable' THEN concat(state_path, '.sqlite') WHEN 'parquet' THEN getenv('PARQUET_DB') ELSE getenv('BENCH_DB') END AS database,
        concat(getenv('MEMORY_CGROUP'), '/rig-', port) AS cgroup,
+       -- What a quackapi server loads: the extension file of its build, or 'quackapi' when `bin` has it built in.
+       coalesce(nullif(CASE setup WHEN 'quackapi candidate' THEN getenv('LOAD_CANDIDATE') ELSE getenv('LOAD_QUACKAPI') END, ''), 'quackapi') AS extension,
        -- Run just before the server starts: a fresh file for a server that writes, a memory limit for one that must not cache its table.
        CASE backend WHEN 'duckdb writable' THEN concat('rm -f ', database, '*; ', getenv('RUNNER_BIN'), ' -batch -no-agent -init /dev/null ', database, ' -f seed_writable.sql > /dev/null')
                     WHEN 'sqlite writable' THEN concat('rm -f ', database, '*; ', getenv('RUNNER_BIN'), ' -unsigned -batch -no-agent -init /dev/null -cmd "LOAD ', getenv('LOAD_SQLITE'), '" -cmd "ATTACH ''', database, ''' AS lite (TYPE sqlite, JOURNAL_MODE ''WAL'')" -f seed_sqlite_writable.sql > /dev/null')
@@ -51,7 +53,7 @@ SELECT * REPLACE (coalesce(environment, '') AS environment), concat(getenv('RIG_
                     ELSE 'true' END AS prepare,
        CASE backend WHEN 'duckdb big' THEN [concat('sh -c ''echo $$ > ', cgroup, '/cgroup.procs; exec "$@"'' sh')] ELSE [] END AS inside,
        CASE WHEN starts_with(server, 'quackapi') THEN list_concat(
-           inside, ['env', environment, bin, '-unsigned -batch -no-agent -init /dev/null :memory:', '-cmd "LOAD quackapi" -cmd "SET threads = 1"'],
+           inside, ['env', environment, bin, '-unsigned -batch -no-agent -init /dev/null :memory:', concat('-cmd "LOAD ', extension, '" -cmd "SET threads = 1"')],
            CASE WHEN memory IS NULL THEN [] ELSE [concat('-cmd "SET memory_limit = ''', memory, '''"')] END,
            CASE WHEN starts_with(backend, 'sqlite') THEN [concat('-cmd "LOAD ', getenv('LOAD_SQLITE'), '"'), concat('-cmd "ATTACH ''', database, ''' AS bench (TYPE sqlite', CASE backend WHEN 'sqlite' THEN ', READ_ONLY' ELSE '' END, ')"')]
                 -- asyncmy does not encrypt on its own, and the extension does.
@@ -68,7 +70,7 @@ SELECT * REPLACE (coalesce(environment, '') AS environment), concat(getenv('RIG_
              bin, '-m uvicorn fastapi_app:app --host 127.0.0.1 --no-access-log --log-level warning', concat('--port ', port), concat('--workers ', processes)])
        END AS start_words,
        CASE WHEN starts_with(server, 'quackapi')
-            THEN concat(bin, ' -unsigned -no-agent -batch -init /dev/null -noheader -list -cmd "LOAD quackapi" -c "SELECT concat(''quackapi '', extension_version, '', duckdb '', version()) FROM duckdb_extensions() WHERE extension_name = ''quackapi''"')
+            THEN concat(bin, ' -unsigned -no-agent -batch -init /dev/null -noheader -list -cmd "LOAD ', extension, '" -c "SELECT concat(''quackapi '', extension_version, '', duckdb '', version()) FROM duckdb_extensions() WHERE extension_name = ''quackapi''"')
             ELSE concat(bin, ' -c "import fastapi, duckdb; print(''fastapi'', fastapi.__version__ + '', duckdb'', duckdb.__version__)"') END AS version_command,
        CASE setup WHEN 'quackapi' THEN getenv('QUACKAPI_LABEL') WHEN 'quackapi candidate' THEN getenv('CANDIDATE_LABEL') ELSE '' END AS label
 FROM declared;
