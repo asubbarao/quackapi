@@ -62,13 +62,13 @@ Three changes, each measured side by side with the build before it: 20 repeats, 
 | Test | Fix | Run | Times FastAPI before | After | 95% range |
 |---|---|---|---|---|---|
 | `upload 1 MB`, DuckDB | `83229a5` | `2026-12-26-upload-fix` | 0.85 | 1.01 | 0.95 to 1.07 |
-| `upload 1 MB`, DuckDB | `97068aa` | `2026-12-26-upload-fields` | 0.95 | 1.34 | 1.25 to 1.37 |
+| `upload 1 MB`, DuckDB | `e731811` | `2026-12-26-upload-content` | 0.97 | 1.27 | 1.21 to 1.56 |
 | `body 1 MB`, DuckDB | `83229a5` | `2026-12-26-upload-fix` | 1.18 | 1.35 | 1.29 to 1.42 |
 | `every type`, Postgres | `8a1556a` | `2026-12-26-pg-encode` | 0.91 | 1.34 | 1.17 to 1.56 |
 | `every type with NULLs`, Postgres | `8a1556a` | `2026-12-26-pg-encode` | 0.87 | 1.33 | 1.19 to 1.41 |
 
 - `83229a5`: a check that runs before DuckDB's optimizer copied every value of a request twice more, also without any row policy. It came with `35cda5a`.
-- `97068aa`: DuckDB copied the whole file for each field of it that a route reads, such as `$file.filename`. Each field is now a parameter of its own.
+- `e731811`: DuckDB copied the whole file for each field of it that a route reads, such as `$file.filename`. `$file.content` is now a parameter of its own.
 - `8a1556a`: a route that calls `encode` reset its Postgres connection after each request. It now keeps it, as other routes do.
 
 `body 100 KB` was level with FastAPI in the same runs (0.98 to 1.01), with and without the fixes.
