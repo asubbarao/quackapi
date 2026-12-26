@@ -427,6 +427,10 @@ and testing the code that no test reached ([#135]).
 
 - A query parameter name that is not UTF-8, such as a raw byte in `?tags_<0xBD>_isnull=false`, made a table
   API's 422 answer carry that byte, so that it was not JSON. The byte is a question mark in the answer now.
+  A lead byte of a multi-byte sequence (for example `0xEB`) still broke the answer: the repair ran over the
+  whole body and read the lead byte together with the byte after it, so it swallowed the closing quote. The
+  escaping now replaces each bad byte with a question mark on its own, so the quote survives. Found by the
+  fuzzer again, the day after the first fix.
 - Building on macOS and Windows.
 - `quackapi_request` and `quackapi_run_route` inside one another ended the process on macOS after about 6 levels, long
   before `quackapi_max_nesting_depth` (32), because threads have a smaller stack there.

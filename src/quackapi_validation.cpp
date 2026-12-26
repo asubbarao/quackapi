@@ -869,7 +869,10 @@ string QuackapiValidationErrorsJson(const vector<QuackapiValidationIssue> &issue
 		          QuackapiJsonEscape(issue.type) + "\"}";
 	}
 	// A loc or a message can carry a client's own bytes, such as a query parameter name that is not UTF-8.
-	// The escaping leaves such bytes alone, and with them the answer is not JSON. Each becomes a question mark.
+	// QuackapiJsonEscape replaces each such byte with a question mark while escaping, one byte at a time, so
+	// the bytes after it — including the closing quote — survive. The repair below is only a backstop for a
+	// path that ever skips the escaping: on its own it was the bug, because it reads a lead byte together
+	// with the byte after it and so swallowed the closing quote after a 3-byte lead byte.
 	return QuackapiValidUtf8(result + "]}");
 }
 

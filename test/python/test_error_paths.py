@@ -452,6 +452,10 @@ def check_table_query_unicode(binary, extension, port):
     The name reaches the validation error twice: once in the loc of an unknown parameter, once inside the
     message for a sort by an unknown column. Either echo used to carry the raw byte into the body, so the
     answer claimed application/json and was not JSON. The fuzzer caught it as a crash.
+
+    A lone byte is not the whole story: a lead byte of a multi-byte sequence (0xEB here) used to eat the
+    byte after it when the body was repaired as a whole, including the closing quote, so the answer was
+    still not JSON. Each bad byte is a question mark now, and the quote survives.
     """
     setup = """
 CREATE TABLE pets (id INTEGER PRIMARY KEY, name VARCHAR, tags VARCHAR[]);
@@ -483,6 +487,35 @@ CREATE API FOR TABLE pets;
                     "msg": 'Cannot sort by "?"',
                     "type": "value_error",
                 }
+            ]
+        }, answer
+        status, _, body = raw_answer(port, b"GET /pets?title__iconatis\xeb=Tast HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert status == 422, (status, body)
+        answer = json.loads(body)
+        assert answer == {
+            "detail": [
+                {
+                    "loc": ["query", "title__iconatis?"],
+                    "msg": "Unknown query parameter",
+                    "type": "extra_forbidden",
+                }
+            ]
+        }, answer
+        status, _, body = raw_answer(port, b"GET /pets?title__icontai\xebs=Tast&sort=\xeb HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert status == 422, (status, body)
+        answer = json.loads(body)
+        assert answer == {
+            "detail": [
+                {
+                    "loc": ["query", "title__icontai?s"],
+                    "msg": "Unknown query parameter",
+                    "type": "extra_forbidden",
+                },
+                {
+                    "loc": ["query", "sort"],
+                    "msg": 'Cannot sort by "?"',
+                    "type": "value_error",
+                },
             ]
         }, answer
     finally:

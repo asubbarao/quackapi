@@ -285,41 +285,86 @@ string QuackapiJoinGroupPrefix(const string &prefix, const string &path) {
 	return p + r;
 }
 
+//! Escape a string for a JSON string value. A byte that is not UTF-8 becomes a question mark, one per byte:
+//! a lead byte of a multi-byte sequence must never eat the byte after it. The whole-body repair that used to
+//! do this swallowed the closing quote when a 3-byte lead byte sat right before it, so the answer was not JSON.
 string QuackapiJsonEscape(const string &input) {
 	string result;
 	result.reserve(input.size() + 2);
-	for (unsigned char c : input) {
-		switch (c) {
-		case '"':
-			result += "\\\"";
-			break;
-		case '\\':
-			result += "\\\\";
-			break;
-		case '\b':
-			result += "\\b";
-			break;
-		case '\f':
-			result += "\\f";
-			break;
-		case '\n':
-			result += "\\n";
-			break;
-		case '\r':
-			result += "\\r";
-			break;
-		case '\t':
-			result += "\\t";
-			break;
-		default:
-			if (c < 0x20) {
-				char buf[8];
-				snprintf(buf, sizeof(buf), "\\u%04x", c);
-				result += buf;
+	for (idx_t i = 0; i < input.size();) {
+		unsigned char c = static_cast<unsigned char>(input[i]);
+		if (c < 0x80) {
+			switch (c) {
+			case '"':
+				result += "\\\"";
+				break;
+			case '\\':
+				result += "\\\\";
+				break;
+			case '\b':
+				result += "\\b";
+				break;
+			case '\f':
+				result += "\\f";
+				break;
+			case '\n':
+				result += "\\n";
+				break;
+			case '\r':
+				result += "\\r";
+				break;
+			case '\t':
+				result += "\\t";
+				break;
+			default:
+				if (c < 0x20) {
+					char buf[8];
+					snprintf(buf, sizeof(buf), "\\u%04x", c);
+					result += buf;
+				} else {
+					result += static_cast<char>(c);
+				}
+			}
+			i++;
+			continue;
+		}
+		// A multi-byte character: only copy it through whole, when the bytes after the lead byte are the
+		// continuations the lead byte promises. Anything else is one bad byte, not a sequence to skip over.
+		idx_t len = 0;
+		if (c >= 0xC2 && c <= 0xDF) {
+			len = 2;
+		} else if (c >= 0xE0 && c <= 0xEF) {
+			len = 3;
+		} else if (c >= 0xF0 && c <= 0xF4) {
+			len = 4;
+		}
+		bool valid = len != 0 && i + len <= input.size();
+		if (valid) {
+			// The second byte also bounds the codepoint: no overlong form, no surrogate, nothing past U+10FFFF.
+			unsigned char second = static_cast<unsigned char>(input[i + 1]);
+			if (c == 0xE0) {
+				valid = second >= 0xA0 && second <= 0xBF;
+			} else if (c == 0xED) {
+				valid = second >= 0x80 && second <= 0x9F;
+			} else if (c == 0xF0) {
+				valid = second >= 0x90 && second <= 0xBF;
+			} else if (c == 0xF4) {
+				valid = second >= 0x80 && second <= 0x8F;
 			} else {
-				result += static_cast<char>(c);
+				valid = second >= 0x80 && second <= 0xBF;
+			}
+			for (idx_t j = 2; valid && j < len; j++) {
+				unsigned char cont = static_cast<unsigned char>(input[i + j]);
+				valid = cont >= 0x80 && cont <= 0xBF;
 			}
 		}
+		if (!valid) {
+			result += '?';
+			i++;
+			continue;
+		}
+		result.append(input, i, len);
+		i += len;
 	}
 	return result;
 }
