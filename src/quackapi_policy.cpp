@@ -1824,7 +1824,25 @@ bool SecureTables(unique_ptr<LogicalOperator> &plan, bool secure) {
 	return false;
 }
 
+bool HasPolicyFilter(const LogicalOperator &plan) {
+	if (IsPolicyFilter(plan)) {
+		return true;
+	}
+	for (auto &child : plan.children) {
+		if (HasPolicyFilter(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void SecurePolicies(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	// WHY: CanReveal copies every expression of the plan and computes its constants, and this runs for every
+	// statement of the database. A request that binds a 1 MB upload paid for two more copies of the file, 8% of
+	// its time, on a server with no policy at all. Without a policy's filter there is nothing to secure.
+	if (!HasPolicyFilter(*plan)) {
+		return;
+	}
 	SecureTables(plan, CanReveal(input.context, *plan, false));
 }
 
