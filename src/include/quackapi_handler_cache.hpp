@@ -57,6 +57,18 @@ struct QuackapiHandlerNames {
 	case_insensitive_set_t text_then_cast;
 };
 
+//! A handler whose uses of an uploaded file's fields, as in `$file.content`, each read a parameter of their own.
+//!
+//! Bound whole, a file is a STRUCT value, and DuckDB copies all of a constant STRUCT for every field that a
+//! statement reads from it: twice when it binds the field and once when it folds the constant. For a 1 MB file
+//! that was four copies of the file per request, a fifth of the request.
+struct QuackapiUploadFields {
+	//! The handler with the new parameters. Empty when it has none.
+	string sql;
+	//! By new parameter: the PARAM of type UPLOAD, and which field of UploadType().
+	case_insensitive_map_t<std::pair<string, idx_t>> fields;
+};
+
 //! Handler signatures by SQL text, with the declared columns of a BODY ARROW route in front.
 //!
 //! Without one, a request plans its handler twice: Prepare plans it to learn the parameter types,
@@ -93,12 +105,18 @@ public:
 	shared_ptr<const QuackapiHandlerNames> ParameterNames(const string &sql,
 	                                                      QuackapiHandlerNames (*scan)(const string &));
 
+	//! What `split` makes of `sql` for the PARAMs of type UPLOAD called `uploads`, kept like ParameterNames.
+	shared_ptr<const QuackapiUploadFields> UploadFields(const string &sql, const vector<string> &uploads,
+	                                                    QuackapiUploadFields (*split)(const string &,
+	                                                                                  const vector<string> &));
+
 private:
 	void Insert(const string &key, shared_ptr<const QuackapiHandlerSignature> signature);
 
 	std::mutex mutex;
 	unordered_map<string, shared_ptr<const QuackapiHandlerSignature>> entries;
 	unordered_map<string, shared_ptr<const QuackapiHandlerNames>> parameter_names;
+	unordered_map<string, shared_ptr<const QuackapiUploadFields>> upload_fields;
 	//! A BODY TYPE may name a user-defined type, so these depend on the catalog too.
 	unordered_map<string, std::pair<QuackapiCatalogStamp, shared_ptr<const Expression>>> body_transforms;
 };

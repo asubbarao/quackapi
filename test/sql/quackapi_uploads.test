@@ -50,6 +50,48 @@ SELECT decode(body) FROM quackapi_request('POST', '/raw', form(), headers := as_
 ----
 [{"n":2,"name":"c.bin"}]
 
+# Each field that a handler reads from a file is bound by itself, so that the file is not copied once per field.
+# The answers are the same: with a cast, in any case of letters, beside a literal and a comment that say the same.
+statement ok
+CREATE ROUTE fields POST '/fields' PARAM cover UPLOAD PARAM back UPLOAD DEFAULT NULL
+  AS SELECT '$cover.content' AS text, /* $cover.size */ decode($COVER.Content) AS body, $cover.content::VARCHAR AS cast_text,
+     octet_length($cover.content) AS n, $cover.size + 1 AS more, $cover.content_type AS kind, $back.content IS NULL AS no_back,
+     $back.size AS back_size;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/fields', form(), headers := as_form());
+----
+[{"text":"$cover.content","body":"xy","cast_text":"xy","n":2,"more":3,"kind":"","no_back":true,"back_size":null}]
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/fields', form(), headers := as_form());
+----
+[{"text":"$cover.content","body":"xy","cast_text":"xy","n":2,"more":3,"kind":"","no_back":true,"back_size":null}]
+
+# A handler that also reads the file whole gets it whole.
+statement ok
+CREATE ROUTE whole POST '/whole' PARAM cover UPLOAD AS SELECT $cover.filename AS name, struct_extract($cover, 'size') AS n, $cover['content']::VARCHAR AS body;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/whole', form(), headers := as_form());
+----
+[{"name":"c.bin","n":2,"body":"xy"}]
+
+# A parameter of your own may have any name.
+statement ok
+CREATE ROUTE named POST '/named' PARAM cover UPLOAD PARAM quackapi_upload_size_of_cover INTEGER DEFAULT 40 AS SELECT $cover.size + $quackapi_upload_size_of_cover AS n;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/named', form(), headers := as_form());
+----
+[{"n":42}]
+
+# A file that is missing or is text is refused as before, also when only its fields are read.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/fields', replace(form(), 'name="cover"; filename="c.bin"', 'name="cover"'), headers := as_form());
+----
+422	{"detail":[{"loc":["body","cover"],"msg":"Input should be an uploaded file","type":"value_error"}]}
+
 statement error
 CREATE ROUTE bad GET '/bad' PARAM f UPLOAD AS SELECT $f.size AS n;
 ----
