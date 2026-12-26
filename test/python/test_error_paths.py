@@ -427,6 +427,68 @@ def check_outbound(binary, extension, port):
         upstream.shutdown()
 
 
+def raw_answer(port, request):
+    """One raw request over a socket; returns (status, headers dict, body bytes)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=15) as client:
+        client.sendall(request)
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            part = client.recv(1)
+            if not part:
+                raise ConnectionError("closed before the head ended")
+            head += part
+        status = int(head.split(b" ", 2)[1])
+        headers = {}
+        for line in head.decode("latin-1").split("\r\n")[1:]:
+            if ": " in line:
+                name, value = line.split(": ", 1)
+                headers[name.lower()] = value
+        return status, headers, read_exactly(client, int(headers["content-length"]))
+
+
+def check_table_query_unicode(binary, extension, port):
+    """A query parameter name that is not UTF-8 still gets a 422 that is JSON.
+
+    The name reaches the validation error twice: once in the loc of an unknown parameter, once inside the
+    message for a sort by an unknown column. Either echo used to carry the raw byte into the body, so the
+    answer claimed application/json and was not JSON. The fuzzer caught it as a crash.
+    """
+    setup = """
+CREATE TABLE pets (id INTEGER PRIMARY KEY, name VARCHAR, tags VARCHAR[]);
+INSERT INTO pets VALUES (1, 'Ada', ['a']), (2, 'Bo', NULL);
+CREATE API FOR TABLE pets;
+"""
+    server = Server(binary, extension, port, setup)
+    try:
+        status, headers, body = raw_answer(port, b"GET /pets?tags_\xbd_isnull=false HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert status == 422, (status, body)
+        assert headers["content-type"].startswith("application/json"), headers
+        answer = json.loads(body)
+        assert answer == {
+            "detail": [
+                {
+                    "loc": ["query", "tags_?_isnull"],
+                    "msg": "Unknown query parameter",
+                    "type": "extra_forbidden",
+                }
+            ]
+        }, answer
+        status, _, body = raw_answer(port, b"GET /pets?sort=\xbd HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert status == 422, (status, body)
+        answer = json.loads(body)
+        assert answer == {
+            "detail": [
+                {
+                    "loc": ["query", "sort"],
+                    "msg": 'Cannot sort by "?"',
+                    "type": "value_error",
+                }
+            ]
+        }, answer
+    finally:
+        server.close()
+
+
 def main():
     binary, extension = sys.argv[1:3]
     port = int(sys.argv[3]) if len(sys.argv) > 3 else 18761
@@ -436,6 +498,7 @@ def main():
         check_static(binary, extension, port + 2, folder)
     check_outbound(binary, extension, port + 3)
     check_reasons(binary, extension, port + 4)
+    check_table_query_unicode(binary, extension, port + 5)
     print("PASS: WebSocket errors, replay verdicts, static file edges and outbound receipts")
 
 

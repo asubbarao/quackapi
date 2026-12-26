@@ -616,6 +616,10 @@ QuackapiReplayDatabase::~QuackapiReplayDatabase() {
 	replay_database = std::move(previous);
 }
 
+string QuackapiReplayDatabase::Name() {
+	return replay_database;
+}
+
 bool QuackapiReplayDatabase::Active() {
 	return !replay_database.empty();
 }

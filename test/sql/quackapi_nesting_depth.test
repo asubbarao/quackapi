@@ -205,3 +205,16 @@ quackapi_max_nesting_depth must be > 0
 
 statement ok
 RESET SESSION quackapi_max_nesting_depth;
+
+# On DuckDB's own threads, whose stack is only 512 KB on macOS, a chain of requests still ends at the limit.
+statement ok
+SET threads = 4;
+
+statement ok
+CREATE ROUTE down GET '/down' PARAM n INTEGER AS
+SELECT coalesce((SELECT (decode(body)::JSON -> 0 ->> 'levels')::INTEGER FROM quackapi_request('GET', '/down?n=' || ($n + 1)) WHERE status = 200), 0) + 1 AS levels;
+
+query II
+SELECT count(*), min((quackapi_run_route('down', '{"n": 0}') -> 0 ->> 'levels')::INTEGER) FROM range(40);
+----
+40	32

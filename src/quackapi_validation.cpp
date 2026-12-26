@@ -868,7 +868,9 @@ string QuackapiValidationErrorsJson(const vector<QuackapiValidationIssue> &issue
 		result += "{\"loc\":" + issue.loc_json + ",\"msg\":\"" + QuackapiJsonEscape(issue.message) + "\",\"type\":\"" +
 		          QuackapiJsonEscape(issue.type) + "\"}";
 	}
-	return result + "]}";
+	// A loc or a message can carry a client's own bytes, such as a query parameter name that is not UTF-8.
+	// The escaping leaves such bytes alone, and with them the answer is not JSON. Each becomes a question mark.
+	return QuackapiValidUtf8(result + "]}");
 }
 
 namespace {

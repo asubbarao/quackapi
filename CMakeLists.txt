@@ -100,6 +100,7 @@ set(EXTENSION_SOURCES
     src/quackapi_postgres_call.cpp
     src/quackapi_paginate.cpp
     src/quackapi_shell_exit.cpp
+    src/quackapi_stack.cpp
     src/quackapi_static.cpp
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp

@@ -79,6 +79,7 @@
 #include "quackapi_middleware.hpp"
 #include "quackapi_returns.hpp"
 #include "quackapi_script.hpp"
+#include "quackapi_stack.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_telemetry.hpp"
 #include "quackapi_trace.hpp"
@@ -2009,7 +2010,7 @@ TextUse FindTextUse(const string &sql, idx_t begin, idx_t end) {
 		}
 		at = skip_spaces(at + 1);
 	}
-	if (sql.compare(MinValue(at, sql.size()), 2, "::") == 0) {
+	if (sql.compare(MinValue<idx_t>(at, sql.size()), 2, "::") == 0) {
 		return TextUse::TEXT_THEN_CAST;
 	}
 	return at < sql.size() && (sql[at] == '[' || sql[at] == '(') ? TextUse::OTHER : TextUse::TEXT;
@@ -3011,6 +3012,18 @@ bool QuackapiInRequest() {
 	return quackapi_request_depth > 0;
 }
 
+void QuackapiContinueOnNewStack(const std::function<void()> &work) {
+	const auto depth = quackapi_request_depth;
+	const auto deadline = QuackapiCurrentDeadline();
+	const auto replayed = QuackapiReplayDatabase::Name();
+	QuackapiRunOnNewStack([&]() {
+		quackapi_request_depth = depth;
+		QuackapiSetCurrentDeadline(deadline);
+		QuackapiReplayDatabase replay(replayed);
+		work();
+	});
+}
+
 QuackapiExecResponse QuackapiExecSql(Connection &con, const string &sql, idx_t max_response_bytes,
                                      const QuackapiQueryDeadline &deadline, const string &loc, const string &param,
                                      const std::function<bool()> &cancelled, bool collect_typed_rows,
@@ -3445,6 +3458,12 @@ void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const 
                               int &status_out, string &body_out, string &content_type_out,
                               const unordered_map<string, string> *req_headers,
                               unordered_map<string, string> *headers_out, const QuackapiServeOptions *request_options) {
+	if (QuackapiStackRunsLow()) {
+		return QuackapiContinueOnNewStack([&]() {
+			QuackapiInProcessRequest(db, method, path_in, body, status_out, body_out, content_type_out, req_headers,
+			                         headers_out, request_options);
+		});
+	}
 	// Quiet defaults for SQL tests unless request_options explicitly enables logging.
 	QuackapiServeOptions opts;
 	if (request_options) {
@@ -3516,6 +3535,11 @@ void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const 
 
 string QuackapiRunRoute(DatabaseInstance &db, const QuackapiRouteCall &route, const string &arguments,
                         const QuackapiServeOptions &options) {
+	if (QuackapiStackRunsLow()) {
+		string answer;
+		QuackapiContinueOnNewStack([&]() { answer = QuackapiRunRoute(db, route, arguments, options); });
+		return answer;
+	}
 	const auto &name = route.route.name;
 	auto document = QuackapiReadJson(arguments.empty() ? "{}" : arguments);
 	auto values = document ? duckdb_yyjson::yyjson_doc_get_root(document.get()) : nullptr;
@@ -3541,6 +3565,10 @@ string QuackapiRunRoute(DatabaseInstance &db, const QuackapiRouteCall &route, co
 
 void QuackapiSendRecorded(DatabaseInstance &db, const QuackapiServeOptions &options, int &status, string &answer_type,
                           string &answer, string &location) {
+	if (QuackapiStackRunsLow()) {
+		return QuackapiContinueOnNewStack(
+		    [&]() { QuackapiSendRecorded(db, options, status, answer_type, answer, location); });
+	}
 	auto &recorded = *options.replay->recorded;
 	QuackapiHttpServer server(db, "127.0.0.1", 0, options, /*bind_and_listen=*/false);
 	quackapi_httplib::Request req;
