@@ -281,6 +281,7 @@ and testing the code that no test reached ([#135]).
 - `error` at `/jobs/<id>` is an object such as `{"detail": "try later"}`, no longer JSON inside text.
 - A server hands memory back to the system two seconds after requests or answers of a megabyte or more stop coming.
   It used to keep it for as long as it ran: 1.1 GB after 32 clients had each fetched a 12 MB answer, now 90 MB.
+  While they keep coming, it does so once a minute, so that a busy moment is not held on to.
   See [Performance](docs/guide/performance.md#memory-after-large-requests).
 - Times in `quackapi_jobs` are UTC. They were in the session's time zone, so jobs were late or early after that changed.
   If you insert jobs yourself, write `make_timestamp(epoch_us(now()))` instead of `now()::TIMESTAMP`. If your sessions

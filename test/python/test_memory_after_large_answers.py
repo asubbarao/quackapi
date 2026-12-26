@@ -58,6 +58,27 @@ def check(shell, name, request, small):
     assert fetch(request) == size
 
 
+def check_busy(shell, request, small):
+    """Memory also falls back after a busy moment when one client goes on fetching large answers."""
+    fetch(request)
+    time.sleep(6)
+    before = resident_megabytes(shell)
+    with ThreadPoolExecutor(WORKERS) as clients:
+        list(clients.map(fetch, [request] * (WORKERS * 4)))
+    after = resident_megabytes(shell)
+    settled = after
+    deadline = time.monotonic() + 80
+    while time.monotonic() < deadline:
+        fetch(request)
+        for _ in range(5):
+            fetch(small)
+            time.sleep(0.1)
+        settled = min(settled, resident_megabytes(shell))
+    print(f"one client goes on: before {before} MB, after large requests {after} MB, then down to {settled} MB")
+    assert after - before > 80, "the large requests left too little behind for this test to say anything"
+    assert settled - before < (after - before) / 2, (before, after, settled)
+
+
 def main(binary, extension):
     if platform.system() != "Linux" or platform.libc_ver()[0] != "glibc":
         print("skipped: not glibc")
@@ -81,6 +102,7 @@ def main(binary, extension):
         assert fetch(f"{root}/big") > 10_000_000
         check(shell, "answers", f"{root}/big", f"{root}/small")
         check(shell, "streamed answers", f"{root}/streamed", f"{root}/small")
+        check_busy(shell, f"{root}/big", f"{root}/small")
         check(shell, "file uploads", upload(f"{root}/upload"), f"{root}/small")
     finally:
         shell.close()
