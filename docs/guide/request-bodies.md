@@ -126,6 +126,17 @@ curl -X POST http://127.0.0.1:8000/echo-body \
 # body field contains the raw JSON text
 ```
 
+A route that reads only `$body` (no other field from the body) also takes a text body of its own type whole:
+`application/sdp`, as WebRTC's WHIP sends an offer, `application/xml`, `application/yaml`, and `text/` types such as
+`text/csv`. `text/plain` is refused like a body with no type, because a page of another site can send it without
+asking first, and so is a body that is not UTF-8.
+
+```sql
+CREATE ROUTE whip POST '/whip' STATUS 201 FORMAT binary AS
+SELECT encode(my_answer($body)) AS body, 'application/sdp' AS content_type,
+       MAP {'Location': '/whip/1'} AS response_headers;
+```
+
 A request without a body is a 422 at `["body"]`. `$body` can stand beside a `PARAM` for each field, and
 `WITH (extra := 'forbid')` then refuses the fields that have none.
 

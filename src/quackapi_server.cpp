@@ -753,6 +753,13 @@ bool IsJsonMediaType(const string &media) {
 	return media == "application/json" || StringUtil::EndsWith(media, "+json");
 }
 
+// Text a route can take whole as $body: SDP for WebRTC (WHIP, RFC 9725), XML, YAML, CSV and other text/ types.
+// Not text/plain: a page of another site can send that without asking first (CORS), as it can a body with no type.
+bool IsTextBodyMediaType(const string &media) {
+	return (StringUtil::StartsWith(media, "text/") && media != "text/plain") || media == "application/sdp" ||
+	       media == "application/xml" || media == "application/yaml" || StringUtil::EndsWith(media, "+xml");
+}
+
 bool IsFormUrlEncodedMediaType(const string &media) {
 	return media == "application/x-www-form-urlencoded";
 }
@@ -7492,6 +7499,15 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 					}
 					provide_whole_body();
 				}
+			} else if (has_body_named && !needs_json_field_extraction && match.route->body_schema.empty() &&
+			           match.route->body_type.empty() && IsTextBodyMediaType(media)) {
+				// A route that reads only $body takes a text body of its own kind as it was sent.
+				if (!Value::StringIsValid(req.body)) {
+					SetJson(res, 422, ValidationErrorJsonBody("The body is not valid UTF-8 text", "string_unicode"));
+					finish();
+					return true;
+				}
+				provide_whole_body();
 			} else if (media.empty() && !req.body.empty() && needs_body_fields) {
 				// A page of another site can send such a request without asking first (CORS), so its body is not read.
 				SetJson(res, 422,

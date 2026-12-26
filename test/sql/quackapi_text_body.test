@@ -1,0 +1,51 @@
+# name: test/sql/quackapi_text_body.test
+# description: A route that reads only $body takes a text body of its own type whole: SDP for WHIP, XML, CSV.
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE ROUTE whip POST '/whip' STATUS 201 FORMAT binary AS
+SELECT encode('answer to ' || $body) AS body, 'application/sdp' AS content_type,
+       MAP {'Location': '/whip/1'} AS response_headers;
+
+query III
+SELECT status, replace(decode(body), chr(13) || chr(10), '|'), headers['Location']
+FROM quackapi_request('POST', '/whip', 'v=0' || chr(13) || chr(10) || 'o=- 1 1 IN IP4 0.0.0.0',
+                      headers := MAP {'Content-Type': 'application/sdp'});
+----
+201	answer to v=0|o=- 1 1 IN IP4 0.0.0.0	/whip/1
+
+statement ok
+CREATE ROUTE echo_text POST '/echo-text' AS SELECT $body::VARCHAR AS body;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/echo-text', '<a>1</a>', headers := MAP {'Content-Type': 'application/xml; charset=utf-8'});
+----
+200	[{"body":"<a>1</a>"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/echo-text', 'a,b', headers := MAP {'Content-Type': 'text/csv'});
+----
+200	[{"body":"a,b"}]
+
+# text/plain stays refused: another site's page can send it without asking first.
+query I
+SELECT status FROM quackapi_request('POST', '/echo-text', 'hi', headers := MAP {'Content-Type': 'text/plain'});
+----
+422
+
+# Bytes that are not UTF-8 are not text.
+query I
+SELECT status FROM quackapi_request('POST', '/echo-text', '\xFF\xFE'::BLOB, headers := MAP {'Content-Type': 'application/sdp'});
+----
+422
+
+# A route that also needs a field from the body still needs JSON.
+statement ok
+CREATE ROUTE body_and_field POST '/body-and-field' PARAM name VARCHAR AS SELECT $name AS name, $body AS body;
+
+query I
+SELECT status FROM quackapi_request('POST', '/body-and-field', 'v=0', headers := MAP {'Content-Type': 'application/sdp'});
+----
+422
