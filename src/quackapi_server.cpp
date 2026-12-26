@@ -54,6 +54,16 @@
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/literal.hpp"
 
 #include "quackapi_answer.hpp"
@@ -1695,15 +1705,16 @@ bool BindParamList(const QuackapiParamSpec *spec, const vector<string> &values, 
 	return issues.size() == issues_before;
 }
 
-Value UploadValue(const LogicalType &type, const quackapi_httplib::FormData &file) {
-	return Value::STRUCT(type,
-	                     {Value(file.filename), Value(file.content_type),
-	                      Value::BIGINT(NumericCast<int64_t>(file.content.size())), Value::BLOB_RAW(file.content)});
+//! `with_content` is false for a handler that reads the content from a parameter of its own.
+Value UploadValue(const LogicalType &type, const quackapi_httplib::FormData &file, bool with_content = true) {
+	return Value::STRUCT(type, {Value(file.filename), Value(file.content_type),
+	                            Value::BIGINT(NumericCast<int64_t>(file.content.size())),
+	                            with_content ? Value::BLOB_RAW(file.content) : Value(LogicalType::BLOB)});
 }
 
-//! One field of the file sent for a PARAM of type UPLOAD, by its place in the type. NULL without a usable file:
-//! BindUpload says what is wrong with the request then.
-Value UploadFieldValue(const quackapi_httplib::Request &req, const QuackapiParamSpec &spec, idx_t field) {
+//! The content of the file sent for a PARAM of type UPLOAD. NULL without a usable file: BindUpload says what is
+//! wrong with the request then.
+Value UploadContent(const quackapi_httplib::Request &req, const QuackapiParamSpec &spec) {
 	auto &wire_name = spec.external_name.empty() ? spec.name : spec.external_name;
 	const quackapi_httplib::FormData *file = nullptr;
 	for (auto &entry : req.form.files) {
@@ -1713,24 +1724,15 @@ Value UploadFieldValue(const quackapi_httplib::Request &req, const QuackapiParam
 		}
 	}
 	if (!file || !Value::StringIsValid(file->filename) || !Value::StringIsValid(file->content_type)) {
-		return Value(StructType::GetChildType(spec.type, field));
+		return Value(LogicalType::BLOB);
 	}
-	switch (field) {
-	case 0:
-		return Value(file->filename);
-	case 1:
-		return Value(file->content_type);
-	case 2:
-		return Value::BIGINT(NumericCast<int64_t>(file->content.size()));
-	default:
-		return Value::BLOB_RAW(file->content);
-	}
+	return Value::BLOB_RAW(file->content);
 }
 
 //! Binds a PARAM of type UPLOAD or UPLOAD[] to the files sent under its name. Without `out` it only checks them,
 //! which copies no file.
 bool BindUpload(const quackapi_httplib::Request &req, const QuackapiParamSpec &spec, Value *out,
-                QuackapiValidationIssue &issue) {
+                QuackapiValidationIssue &issue, bool with_content = true) {
 	auto &wire_name = spec.external_name.empty() ? spec.name : spec.external_name;
 	issue.loc_json = ValidationLocJson("body", wire_name);
 	const bool many = spec.type.id() == LogicalTypeId::LIST;
@@ -1747,7 +1749,7 @@ bool BindUpload(const quackapi_httplib::Request &req, const QuackapiParamSpec &s
 		}
 		count++;
 		if (out) {
-			files.push_back(UploadValue(type, entry.second));
+			files.push_back(UploadValue(type, entry.second, with_content));
 		}
 	}
 	if (count == 0) {
@@ -2085,17 +2087,97 @@ QuackapiHandlerNames DollarNames(const string &sql) {
 	return names;
 }
 
-//! Gives each field that `sql` reads from the files called `uploads`, as in `$file.content`, a parameter of its
-//! own. See QuackapiUploadFields. A file that the handler also uses whole, as in `$file` or `$file['content']`,
-//! is left as it is, and so is everything in literals and comments.
+//! How often `expression` reads one of `parameters`, not counting its subqueries.
+static idx_t CountParameters(const ParsedExpression &expression, const case_insensitive_map_t<string> &parameters) {
+	if (expression.GetExpressionClass() == ExpressionClass::PARAMETER) {
+		return parameters.count(expression.Cast<ParameterExpression>().Identifier().GetIdentifierName());
+	}
+	idx_t count = 0;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expression, [&](const ParsedExpression &child) { count += CountParameters(child, parameters); });
+	return count;
+}
+
+//! How often `sql` reads one of `parameters` in a place where a parameter means what `$file.content` means there.
+//! That is not everywhere: a column without a name is called by its expression, which would then be the
+//! parameter's, and GROUP BY takes no bare parameter. So these are the places that are known to be the same: the
+//! named columns, WHERE, HAVING and QUALIFY of a SELECT, and what an INSERT or UPDATE stores. RETURNING takes no
+//! parameter at all.
+static idx_t CountPlainUses(const string &sql, const case_insensitive_map_t<string> &parameters) {
+	auto parser = Parser::GetBuiltinParser();
+	parser.ParseQuery(sql);
+	if (parser.statements.size() != 1) {
+		return 0;
+	}
+	idx_t count = 0;
+	auto in = [&](const unique_ptr<ParsedExpression> &expression) {
+		if (expression) {
+			count += CountParameters(*expression, parameters);
+		}
+	};
+	auto &statement = *parser.statements[0];
+	const QueryNode *node = nullptr;
+	// What an INSERT selects is stored, and its names are not seen.
+	bool names_show = true;
+	if (statement.type == StatementType::SELECT_STATEMENT) {
+		node = statement.Cast<SelectStatement>().node.get();
+	} else if (statement.type == StatementType::INSERT_STATEMENT) {
+		auto &insert = *statement.Cast<InsertStatement>().node;
+		if (insert.select_statement) {
+			node = insert.select_statement->node.get();
+			names_show = false;
+		}
+	} else if (statement.type == StatementType::UPDATE_STATEMENT) {
+		auto &update = *statement.Cast<UpdateStatement>().node;
+		if (update.set_info) {
+			in(update.set_info->condition);
+			for (auto &expression : update.set_info->expressions) {
+				in(expression);
+			}
+		}
+	}
+	if (!node || node->type != QueryNodeType::SELECT_NODE) {
+		return count;
+	}
+	auto &select = node->Cast<SelectNode>();
+	// Grouping and DISTINCT may take a column for a key, and a bare parameter is no key.
+	if (!select.groups.group_expressions.empty() || select.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
+		return count;
+	}
+	for (auto &modifier : select.modifiers) {
+		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+			return count;
+		}
+	}
+	for (auto &column : select.select_list) {
+		if (!names_show || column->HasAlias()) {
+			in(column);
+		}
+	}
+	in(select.where_clause);
+	in(select.having);
+	in(select.qualify);
+	if (!names_show && select.from_table && select.from_table->type == TableReferenceType::EXPRESSION_LIST) {
+		for (auto &row : select.from_table->Cast<ExpressionListRef>().values) {
+			for (auto &value : row) {
+				in(value);
+			}
+		}
+	}
+	return count;
+}
+
+//! Gives each place where `sql` reads the content of one of the files called `uploads`, as in `$file.content`, a
+//! parameter of its own. See QuackapiUploadFields. A file that the handler also uses whole, as in `$file` or
+//! `$file['content']`, is left as it is, and so is everything in literals and comments. So is a handler that reads
+//! the content anywhere but in the places of CountPlainUses.
 QuackapiUploadFields SplitUploadFields(const string &sql, const vector<string> &uploads) {
-	// The fields of an UPLOAD, in the order of its type.
-	static const char *const FIELDS[] = {"filename", "content_type", "size", "content"};
+	// The fields of an UPLOAD. Reading one of the others leaves the content alone.
+	static const char *const FIELDS[] = {"content", "filename", "content_type", "size"};
 	struct Use {
 		idx_t from;
 		idx_t to;
 		string upload;
-		idx_t field;
 	};
 	vector<Use> uses;
 	case_insensitive_set_t names;
@@ -2133,28 +2215,38 @@ QuackapiUploadFields SplitUploadFields(const string &sql, const vector<string> &
 			}
 			if (field == 4) {
 				used_whole.insert(upload);
-			} else {
-				uses.push_back({name_start, field_end, upload, field});
+			} else if (field == 0) {
+				uses.push_back({name_start, field_end, upload});
 				i = field_end - 1;
 			}
 		}
 	}
 	QuackapiUploadFields split;
+	idx_t replaced = 0;
 	idx_t copied = 0;
 	for (auto &use : uses) {
-		auto parameter = "quackapi_upload_" + string(FIELDS[use.field]) + "_of_" + use.upload;
+		auto parameter = "quackapi_upload_content_of_" + use.upload;
 		if (used_whole.count(use.upload) || names.count(parameter)) {
 			continue;
 		}
 		split.sql.append(sql, copied, use.from - copied);
 		split.sql += parameter;
 		copied = use.to;
-		split.fields[parameter] = {use.upload, use.field};
+		split.content_of[parameter] = use.upload;
+		split.uploads.insert(use.upload);
+		replaced++;
 	}
-	if (!split.fields.empty()) {
-		split.sql.append(sql, copied, string::npos);
+	if (split.content_of.empty()) {
+		return split;
 	}
-	return split;
+	split.sql.append(sql, copied, string::npos);
+	try {
+		if (CountPlainUses(split.sql, split.content_of) == replaced) {
+			return split;
+		}
+	} catch (std::exception &) { // NOLINT: preparing the handler as it is written reports what is wrong with it
+	}
+	return QuackapiUploadFields();
 }
 
 struct RouteMatch {
@@ -7050,7 +7142,8 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 	auto &exec_route = *route.exec_route;
 	auto &con = *route.con;
 	const bool script = QuackapiScript::Is(handler_sql);
-	if (!script && !exec_route && !match.route->table_api) {
+	// A background job runs the route's own text later, with the values that are bound here.
+	if (!script && !exec_route && !match.route->table_api && match.route->async_queue.empty()) {
 		vector<string> uploads;
 		bool name_taken = false;
 		for (auto &spec : match.route->params) {
@@ -7061,7 +7154,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 		}
 		if (!uploads.empty() && !name_taken) {
 			auto fields = qa_state.HandlerCache().UploadFields(handler_sql, uploads, SplitUploadFields);
-			if (!fields->fields.empty()) {
+			if (!fields->content_of.empty()) {
 				route.upload_handler_was_routes = handler_sql == match.route->handler_sql;
 				handler_sql = fields->sql;
 				route.upload_fields = std::move(fields);
@@ -7244,7 +7337,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 				needs_json_field_extraction = true;
 			};
 			for (auto &pname : route.names->all) {
-				if (route.upload_fields && route.upload_fields->fields.count(pname)) {
+				if (route.upload_fields && route.upload_fields->content_of.count(pname)) {
 					continue;
 				}
 				auto spec = FindParamSpec(match.route->params, pname);
@@ -7801,12 +7894,11 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			}
 
 			if (route.upload_fields) {
-				auto field = route.upload_fields->fields.find(param_name);
-				if (field != route.upload_fields->fields.end()) {
-					// The PARAM itself comes after the handler's names, and is checked there.
-					auto &upload = *FindParamSpec(match.route->params, field->second.first);
-					named_values[Identifier(param_name)] =
-					    BoundParameterData(UploadFieldValue(req, upload, field->second.second));
+				auto content = route.upload_fields->content_of.find(param_name);
+				if (content != route.upload_fields->content_of.end()) {
+					// The PARAM itself is checked where it is bound, or after the handler's names.
+					auto &upload = *FindParamSpec(match.route->params, content->second);
+					named_values[Identifier(param_name)] = BoundParameterData(UploadContent(req, upload));
 					continue;
 				}
 			}
@@ -7851,7 +7943,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				QuackapiValidationIssue issue;
 				// A file that the handler does not read whole is only checked.
 				const bool used = named_parameters.find(Identifier(param_name)) != named_parameters.end();
-				if (!BindUpload(req, *spec, used ? &files : nullptr, issue)) {
+				const bool with_content = !route.upload_fields || !route.upload_fields->uploads.count(param_name);
+				if (!BindUpload(req, *spec, used ? &files : nullptr, issue, with_content)) {
 					validation_issues.push_back(std::move(issue));
 				} else if (used) {
 					named_values[Identifier(param_name)] = BoundParameterData(std::move(files));

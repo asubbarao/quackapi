@@ -68,6 +68,54 @@ SELECT decode(body) FROM quackapi_request('POST', '/fields', form(), headers := 
 ----
 [{"text":"$cover.content","body":"xy","cast_text":"xy","n":2,"more":3,"kind":"","no_back":true,"back_size":null}]
 
+# A column without a name is called by its expression, so such a handler is left as it is written. So is one that
+# groups by the content, where DuckDB takes no parameter.
+statement ok
+CREATE ROUTE unnamed POST '/unnamed' PARAM cover UPLOAD AS SELECT $cover.filename, octet_length($cover.content), $cover.content::VARCHAR;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/unnamed', form(), headers := as_form());
+----
+[{"($cover).filename":"c.bin","octet_length(($cover).\"content\")":2,"CAST(($cover).\"content\" AS VARCHAR)":"xy"}]
+
+statement ok
+CREATE ROUTE grouped POST '/grouped' PARAM cover UPLOAD AS SELECT count(*) AS n, $cover.size AS size FROM range(3) GROUP BY $cover.content, $cover.filename ORDER BY $cover.size;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/grouped', form(), headers := as_form());
+----
+[{"n":3,"size":2}]
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/grouped', form(), headers := as_form());
+----
+[{"n":3,"size":2}]
+
+# What an INSERT or UPDATE stores is read the same way.
+statement ok
+CREATE TABLE kept_files (name VARCHAR, body BLOB, bytes BIGINT);
+
+statement ok
+CREATE ROUTE keep_file POST '/keep' PARAM cover UPLOAD AS INSERT INTO kept_files VALUES ($cover.filename, $cover.content, $cover.size) RETURNING name, bytes AS n;
+
+statement ok
+CREATE ROUTE change_file PUT '/keep' PARAM cover UPLOAD AS UPDATE kept_files SET body = $cover.content || $cover.content, bytes = 2 * $cover.size WHERE name = $cover.filename RETURNING bytes;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/keep', form(), headers := as_form());
+----
+[{"name":"c.bin","n":2}]
+
+query I
+SELECT decode(body) FROM quackapi_request('PUT', '/keep', form(), headers := as_form());
+----
+[{"bytes":4}]
+
+query III
+SELECT name, body::VARCHAR, bytes FROM kept_files;
+----
+c.bin	xyxy	4
+
 # A handler that also reads the file whole gets it whole.
 statement ok
 CREATE ROUTE whole POST '/whole' PARAM cover UPLOAD AS SELECT $cover.filename AS name, struct_extract($cover, 'size') AS n, $cover['content']::VARCHAR AS body;

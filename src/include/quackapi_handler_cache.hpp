@@ -57,16 +57,19 @@ struct QuackapiHandlerNames {
 	case_insensitive_set_t text_then_cast;
 };
 
-//! A handler whose uses of an uploaded file's fields, as in `$file.content`, each read a parameter of their own.
+//! A handler whose uses of an uploaded file's content, as in `$file.content`, each read a parameter of their own.
 //!
 //! Bound whole, a file is a STRUCT value, and DuckDB copies all of a constant STRUCT for every field that a
 //! statement reads from it: twice when it binds the field and once when it folds the constant. For a 1 MB file
-//! that was four copies of the file per request, a fifth of the request.
+//! that was four copies of the file per request, a fifth of the request. With the content apart, the STRUCT is
+//! bound with no content and is small.
 struct QuackapiUploadFields {
 	//! The handler with the new parameters. Empty when it has none.
 	string sql;
-	//! By new parameter: the PARAM of type UPLOAD, and which field of UploadType().
-	case_insensitive_map_t<std::pair<string, idx_t>> fields;
+	//! By new parameter: the PARAM of type UPLOAD whose content it is.
+	case_insensitive_map_t<string> content_of;
+	//! Those PARAMs.
+	case_insensitive_set_t uploads;
 };
 
 //! Handler signatures by SQL text, with the declared columns of a BODY ARROW route in front.
