@@ -50,10 +50,15 @@ In 15 of these 23, quackapi reaches at least 0.90 times FastAPI.
 | DuckDB | `new connections 1000/s` | 32 | 0.97 | 0.95 to 0.99 | 1.03 |
 | SQLite | `join 100k` | 32 | 0.98 | 0.95 to 1.00 | 0.89 |
 
-- **Uploads and 100 KB bodies on DuckDB.** quackapi copies an uploaded file several times on its way into the query. The build at `bec1ede` had
-  measured 1.12 for the upload. Side by side in 16 repeats (`2026-12-26-upload`), `877c9df` was 8% slower than that build on the upload (0.89 against
-  0.97 times FastAPI) and 7% slower on `body 100 KB`. A profile shows the same copies in both, with more time spent in them. Why they take
-  longer is not known. The rest of the change from 1.12 is not in quackapi: the same old build also fell from 1.12 to 0.97 between the two days.
+- **Uploads and 100 KB bodies on DuckDB.** `83229a5`, written after this run, closes the gap on uploads. `body 100 KB` was level with and without it. Since `35cda5a`, a check that runs before DuckDB's optimizer had
+  copied every value of a request twice more, also without any row policy. Side by side in 20 repeats (`2026-12-26-upload-fix`), with 32 connections:
+
+  | Test | Times FastAPI on `877c9df` | With the fix | 95% range | Verdict with the fix |
+  |---|---|---|---|---|
+  | `upload 1 MB` | 0.85 | 1.01 | 0.95 to 1.07 | too close to call |
+  | `body 100 KB` | 1.01 | 0.99 | 0.90 to 1.06 | too close to call |
+  | `body 1 MB` | 1.18 | 1.35 | 1.29 to 1.42 | faster |
+
 - **Small MySQL queries.** DuckDB's `mysql` extension prepares, executes and closes a statement for each request. asyncmy sends one query.
 - **`join 20` on Postgres.** Postgres plans the join again for every request (`pgbench` takes 0.22 ms this way and 0.11 ms with a prepared statement).
   DuckDB's `postgres` extension has no way to keep a prepared statement with parameters; asyncpg does.
@@ -281,6 +286,6 @@ both get the same two cores, and FastAPI gets a process for each.
 
 ## Worth doing next
 
-1. Copy an uploaded file fewer times. Copying memory is 30 to 36% of an upload's CPU time, most of it while DuckDB binds the file to the query.
+1. Copy an uploaded file fewer times. Before `35cda5a`, copying memory was 30% of an upload's CPU time, most of it while DuckDB binds the file to the query.
 2. Profile `list 20` on MySQL (0.78). The larger gap, `join 20` on Postgres (0.72), needs prepared statements in the `postgres` extension.
 3. Repeat on a larger machine with the load generator on a second one. Here the generator limits the fastest test.
