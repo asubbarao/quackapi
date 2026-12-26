@@ -207,11 +207,12 @@ static bool IsHarmlessBeforeParenthesis(const string &word) {
 	    "abs", "cast", "ceil", "ceiling", "coalesce", "convert", "exp", "floor", "greatest", "if", "ifnull", "isnull",
 	    "least", "ln", "log", "mod", "nullif", "pow", "power", "random", "round", "sign", "sqrt", "trunc", "truncate",
 	    // Text
-	    "ascii", "btrim", "char_length", "character_length", "chr", "concat", "concat_ws", "format", "hex", "initcap",
-	    "instr", "left", "length", "locate", "lower", "lpad", "ltrim", "md5", "octet_length", "overlay", "position",
-	    "regexp_like", "regexp_match", "regexp_replace", "repeat", "replace", "reverse", "right", "rpad", "rtrim",
-	    "split_part", "starts_with", "strpos", "substr", "substring", "substring_index", "to_char", "to_number",
-	    "translate", "trim", "unhex", "upper",
+	    "ascii", "bit_length", "btrim", "char_length", "character_length", "chr", "concat", "concat_ws", "crc32",
+	    "decode", "encode", "format", "from_base64", "hex", "initcap", "instr", "left", "length", "locate", "lower",
+	    "lpad", "ltrim", "md5", "octet_length", "overlay", "position", "regexp_like", "regexp_match", "regexp_replace",
+	    "repeat", "replace", "reverse", "right", "rpad", "rtrim", "sha1", "sha2", "sha224", "sha256", "sha384",
+	    "sha512", "split_part", "starts_with", "strpos", "substr", "substring", "substring_index", "to_base64",
+	    "to_char", "to_hex", "to_number", "translate", "trim", "unhex", "upper",
 	    // Dates and times
 	    "age", "curdate", "current_date", "current_time", "current_timestamp", "date", "date_add", "date_bin",
 	    "date_format", "date_part", "date_sub", "date_trunc", "datediff", "day", "dayofmonth", "dayofweek", "extract",

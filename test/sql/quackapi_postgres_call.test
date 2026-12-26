@@ -245,13 +245,18 @@ CREATE ROUTE qc_kept_page GET '/qc/kept-page' AS SELECT * FROM postgres_query('q
 statement ok
 CREATE ROUTE qc_kept_update PUT '/qc/kept-update' AS SELECT * FROM postgres_query('qc_pg', 'UPDATE qc_items SET name = name WHERE id = -1 RETURNING id AS qc_kept_update', use_transaction := false);
 
-foreach route page update
+# encode() and the other pure text functions set nothing either. A route that calls one reset its connection for every
+# request before.
+statement ok
+CREATE ROUTE qc_kept_encode GET '/qc/kept-encode' AS SELECT * FROM postgres_query('qc_pg', 'SELECT encode(sha256(name::bytea), ''base64'') AS qc_kept_encode FROM qc_items ORDER BY id LIMIT 1', use_transaction := false);
+
+foreach route page update encode
 
 statement ok
-SELECT * FROM quackapi_request(CASE '{route}' WHEN 'page' THEN 'GET' ELSE 'PUT' END, '/qc/kept-{route}');
+SELECT * FROM quackapi_request(CASE '{route}' WHEN 'update' THEN 'PUT' ELSE 'GET' END, '/qc/kept-{route}');
 
 statement ok
-SELECT * FROM quackapi_request(CASE '{route}' WHEN 'page' THEN 'GET' ELSE 'PUT' END, '/qc/kept-{route}');
+SELECT * FROM quackapi_request(CASE '{route}' WHEN 'update' THEN 'PUT' ELSE 'GET' END, '/qc/kept-{route}');
 
 query I
 SELECT n FROM postgres_query('qc_pg', 'SELECT count(*) AS n FROM pg_stat_activity WHERE query LIKE ''%AS qc_kept_{route}%'' AND pid <> pg_backend_pid()');

@@ -334,6 +334,9 @@ and testing the code that no test reached ([#135]).
 - Less work per request: handlers are planned once instead of twice, handlers that read no table skip planning, and
   rows and JSON bodies are converted without extra queries ([#74], [#77], [#81]). Lookups by an indexed column and
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
+- A route that is one `postgres_query` or `mysql_query` call keeps its connection for the next request also when its
+  statement calls `encode`, `decode`, `sha256` and the other functions that only turn text or bytes into text or bytes.
+  Such a route reset its connection after every request before.
 - Routes that are one `mysql_query` or `sqlite_query` call skip most of DuckDB's planning too, and may name, cast and
   rename columns instead of `SELECT *` ([#101]).
 - JSON bodies of 100 KB and more, and uploads, are read once and bound without another copy ([#101]).
