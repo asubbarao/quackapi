@@ -81,6 +81,17 @@ def check(binary, extension, load_sqlite, keep):
                 assert sorted(body[0]["n"] for _, body in answers) == list(range(4, 204))
                 assert sqlite.execute("SELECT n FROM items WHERE id = 2").fetchone() == (203,)
 
+                # Writers wait for each other and for another process that writes, and none is turned away.
+                sqlite.execute("BEGIN IMMEDIATE")
+                with ThreadPoolExecutor(8) as pool:
+                    waiting = [pool.submit(send, port, "PUT", "/items/2", b"") for _ in range(8)]
+                    time.sleep(0.3)
+                    sqlite.execute("COMMIT")
+                    answers = [answer.result() for answer in waiting]
+                assert {status for status, _ in answers} == {200}, answers
+                assert sorted(body[0]["n"] for _, body in answers) == list(range(204, 212))
+                assert send(port, "GET", "/items/2", b"") == (200, [{"id": 2, "n": 211}])
+
                 # A statement that fails leaves nothing behind for the requests after it.
                 for _ in range(3):
                     assert send(port, "POST", "/items/1", b"")[0] >= 400

@@ -232,6 +232,25 @@ static bool IsHarmlessBeforeParenthesis(const string &word) {
 
 //! Whether nothing in `sql` suggests that it leaves something behind in its session. It errs on the side of no:
 //! a statement that is wrongly suspected only gets its connection reset, as every statement did before.
+//! A statement that starts as a read can only read, except WITH, which may come before a write.
+static bool MayWrite(const string &sql) {
+	auto text = StringUtil::Lower(sql);
+	idx_t start = 0;
+	while (start < text.size() && (StringUtil::CharacterIsSpace(text[start]) || text[start] == '(')) {
+		start++;
+	}
+	idx_t stop = start;
+	while (stop < text.size() && StringUtil::CharacterIsAlpha(text[stop])) {
+		stop++;
+	}
+	const auto first = text.substr(start, stop - start);
+	if (first == "with") {
+		return text.find("insert") != string::npos || text.find("update") != string::npos ||
+		       text.find("delete") != string::npos || text.find("replace") != string::npos;
+	}
+	return first != "select" && first != "values" && first != "table";
+}
+
 static bool LeavesSessionAlone(const string &sql, bool mysql) {
 	auto text = StringUtil::Lower(sql);
 	for (auto &c : text) {
@@ -360,6 +379,7 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 	call->database = std::move(positional[0]);
 	call->sql = std::move(positional[1]);
 	call->leaves_session_alone = LeavesSessionAlone(call->sql, call->extension == "mysql");
+	call->writes = MayWrite(call->sql);
 	if (call->extension == "sqlite") {
 		return std::move(call);
 	}
@@ -821,6 +841,21 @@ void QuackapiOpenFiles::Give(File file) {
 	waiting.push_back(std::move(file));
 }
 
+shared_ptr<std::timed_mutex> QuackapiOpenFiles::Writers(const Identity &file) {
+	std::lock_guard<std::mutex> guard(mutex);
+	if (writers.size() >= MAX_FILES) {
+		// Those that no request holds.
+		for (auto entry = writers.begin(); entry != writers.end();) {
+			entry = entry->second.use_count() == 1 ? writers.erase(entry) : std::next(entry);
+		}
+	}
+	auto &entry = writers[file];
+	if (!entry) {
+		entry = make_shared_ptr<std::timed_mutex>();
+	}
+	return entry;
+}
+
 void QuackapiOpenFiles::CloseIdle() {
 	std::unique_lock<std::mutex> guard(mutex);
 	while (!closed) {
@@ -1012,6 +1047,15 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			}
 			unique_ptr<ColumnDataCollection> rows;
 			vector<Identifier> names;
+			// Held until the statement has committed. A writer that waited as long as its request may take goes on
+			// without, and SQLite decides.
+			shared_ptr<std::timed_mutex> writers;
+			std::unique_lock<std::timed_mutex> writing;
+			if (file.connection && writes) {
+				writers = files->Writers(file.identity);
+				writing = std::unique_lock<std::timed_mutex>(*writers, std::defer_lock);
+				writing.try_lock_for(std::chrono::milliseconds(limit_ms > 0 ? limit_ms : 5000));
+			}
 			{
 				PostgresFunctionCall call(context, postgres_query, database, sql, std::move(named));
 				// A column the statement no longer returns is the planner's error to report.
