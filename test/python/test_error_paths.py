@@ -452,6 +452,9 @@ def check_table_query_unicode(binary, extension, port):
     The name reaches the validation error twice: once in the loc of an unknown parameter, once inside the
     message for a sort by an unknown column. Either echo used to carry the raw byte into the body, so the
     answer claimed application/json and was not JSON. The fuzzer caught it as a crash.
+
+    A byte that starts a longer character, such as 0xEB, must not take the bytes after it along: at the end of
+    a name, the byte after it is the closing quote.
     """
     setup = """
 CREATE TABLE pets (id INTEGER PRIMARY KEY, name VARCHAR, tags VARCHAR[]);
@@ -485,6 +488,15 @@ CREATE API FOR TABLE pets;
                 }
             ]
         }, answer
+        for sent, answered in [
+            (b"tags\xeb", "tags?"),
+            (b"tags\xf0\x9f", "tags??"),
+            (b"\xeba", "?a"),
+            (b"\xc3\xa9\xc3", "\u00e9?"),
+        ]:
+            status, _, body = raw_answer(port, b"GET /pets?" + sent + b"=1 HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert status == 422, (sent, status, body)
+            assert json.loads(body)["detail"][0]["loc"] == ["query", answered], (sent, body)
     finally:
         server.close()
 

@@ -5,6 +5,7 @@
 #include "quackapi_util.hpp"
 
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/function/cast_rules.hpp"
@@ -14,6 +15,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
+#include "utf8proc.hpp"
 #include "utf8proc_wrapper.hpp"
 
 #include <algorithm>
@@ -771,8 +773,20 @@ bool QuackapiIsValidUtf8(const string &text) {
 }
 
 string QuackapiValidUtf8(string text) {
-	if (!QuackapiIsValidUtf8(text)) {
-		Utf8Proc::MakeValid(&text[0], text.size());
+	if (QuackapiIsValidUtf8(text)) {
+		return text;
+	}
+	// Not Utf8Proc::MakeValid: after a byte that starts a longer character it also replaces the bytes that
+	// should have continued it, such as the quote that ends a JSON string.
+	auto data = reinterpret_cast<const utf8proc_uint8_t *>(text.data());
+	for (idx_t i = 0; i < text.size();) {
+		utf8proc_int32_t codepoint;
+		const auto length = utf8proc_iterate(data + i, NumericCast<utf8proc_ssize_t>(text.size() - i), &codepoint);
+		if (length > 0) {
+			i += NumericCast<idx_t>(length);
+		} else {
+			text[i++] = '?';
+		}
 	}
 	return text;
 }
