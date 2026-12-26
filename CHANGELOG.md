@@ -426,7 +426,8 @@ and testing the code that no test reached ([#135]).
 ### Fixed
 
 - A query parameter name that is not UTF-8, such as a raw byte in `?tags_<0xBD>_isnull=false`, made a table
-  API's 422 answer carry that byte, so that it was not JSON. The byte is a question mark in the answer now.
+  API's 422 answer carry that byte, so that it was not JSON. The byte is a question mark in the answer now, and
+  the bytes after it stay: a name that ended in the start of a longer character took the closing quote along.
 - Building on macOS and Windows.
 - `quackapi_request` and `quackapi_run_route` inside one another ended the process on macOS after about 6 levels, long
   before `quackapi_max_nesting_depth` (32), because threads have a smaller stack there.
