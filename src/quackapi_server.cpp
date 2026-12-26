@@ -2187,6 +2187,10 @@ QuackapiUploadFields SplitUploadFields(const string &sql, const vector<string> &
 	};
 	auto protected_text = ProtectedSqlText(sql);
 	for (idx_t i = 0; i + 1 < sql.size(); i++) {
+		if (!protected_text[i] && sql[i] == '$' && sql[i + 1] == '"') {
+			// `$"file"` may be one of the files, and would read it without its content.
+			return QuackapiUploadFields();
+		}
 		if (protected_text[i] || sql[i] != '$' || !is_word(i + 1) || StringUtil::CharacterIsDigit(sql[i + 1])) {
 			continue;
 		}

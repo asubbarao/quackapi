@@ -116,7 +116,15 @@ SELECT name, body::VARCHAR, bytes FROM kept_files;
 ----
 c.bin	xyxy	4
 
-# A handler that also reads the file whole gets it whole.
+# A handler that also reads the file whole gets it whole. Its name may be quoted.
+statement ok
+CREATE ROUTE quoted POST '/quoted' PARAM cover UPLOAD AS SELECT $cover.content::VARCHAR AS a, $"cover".content::VARCHAR AS b;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/quoted', form(), headers := as_form());
+----
+[{"a":"xy","b":"xy"}]
+
 statement ok
 CREATE ROUTE whole POST '/whole' PARAM cover UPLOAD AS SELECT $cover.filename AS name, struct_extract($cover, 'size') AS n, $cover['content']::VARCHAR AS body;
 
