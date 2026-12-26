@@ -50,7 +50,7 @@ In 15 of these 23, quackapi reaches at least 0.90 times FastAPI.
 | DuckDB | `new connections 1000/s` | 32 | 0.97 | 0.95 to 0.99 | 1.03 |
 | SQLite | `join 100k` | 32 | 0.98 | 0.95 to 1.00 | 0.89 |
 
-- **Uploads and 100 KB bodies on DuckDB.** `83229a5`, written after this run, closes both. Since `35cda5a`, a check that runs before DuckDB's optimizer had
+- **Uploads and 100 KB bodies on DuckDB.** `83229a5`, written after this run, closes the gap on uploads. `body 100 KB` was level with and without it. Since `35cda5a`, a check that runs before DuckDB's optimizer had
   copied every value of a request twice more, also without any row policy. Side by side in 20 repeats (`2026-12-26-upload-fix`), with 32 connections:
 
   | Test | Times FastAPI on `877c9df` | With the fix | 95% range | Verdict with the fix |
