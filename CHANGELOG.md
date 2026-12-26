@@ -281,6 +281,7 @@ and testing the code that no test reached ([#135]).
 - `error` at `/jobs/<id>` is an object such as `{"detail": "try later"}`, no longer JSON inside text.
 - A server hands memory back to the system two seconds after requests or answers of a megabyte or more stop coming.
   It used to keep it for as long as it ran: 1.1 GB after 32 clients had each fetched a 12 MB answer, now 90 MB.
+  While they keep coming, it does so once a minute, so that a busy moment is not held on to.
   See [Performance](docs/guide/performance.md#memory-after-large-requests).
 - Times in `quackapi_jobs` are UTC. They were in the session's time zone, so jobs were late or early after that changed.
   If you insert jobs yourself, write `make_timestamp(epoch_us(now()))` instead of `now()::TIMESTAMP`. If your sessions
@@ -334,6 +335,10 @@ and testing the code that no test reached ([#135]).
 - Less work per request: handlers are planned once instead of twice, handlers that read no table skip planning, and
   rows and JSON bodies are converted without extra queries ([#74], [#77], [#81]). Lookups by an indexed column and
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
+- Requests that write to the same SQLite file through `sqlite_query` routes wait for each other inside the server and
+  go on the moment the one before has committed. They used to sleep and look again, as SQLite makes connections do,
+  which left the file unused most of the time: with eight workers, inserts, updates and deletes are about a third
+  faster, and the slowest 1% take 25 ms instead of 90.
 - An upload route that reads fields of its file, as in `$file.filename` and `$file.content`, no longer copies the whole
   file for each field it reads. A 1 MB upload is about 30% faster.
 - A route that is one `postgres_query` or `mysql_query` call keeps its connection for the next request also when its
