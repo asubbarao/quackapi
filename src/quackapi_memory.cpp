@@ -14,6 +14,8 @@ namespace duckdb {
 
 //! When the last large request finished, in steady clock ticks; 0 once its memory went back.
 static std::atomic<int64_t> last_large_request {0};
+//! The first large request since memory last went back, in steady clock ticks; 0 when there was none.
+static std::atomic<int64_t> first_large_request {0};
 //! When a release is over and glibc's limits go back up, in steady clock ticks; 0 outside a release.
 static std::atomic<int64_t> release_ends {0};
 //! Counts releases, so that each worker thread takes part in each of them once.
@@ -22,6 +24,8 @@ static std::atomic<uint64_t> releases {0};
 static std::atomic<bool> limits_raised {false};
 //! How long after the last large request its memory is kept for the next one.
 static constexpr std::chrono::seconds KEEP_FREED_MEMORY {2};
+//! How long it is kept when large requests never stop.
+static constexpr std::chrono::seconds KEEP_WHILE_BUSY {60};
 //! How long worker threads have to take part in a release. They wake at least once a second.
 static constexpr std::chrono::seconds RELEASE_LASTS {3};
 
@@ -40,14 +44,19 @@ static void SetKeptMemory(bool keep) {
 }
 
 void QuackapiNoteLargeRequest() {
-	last_large_request.store(SteadyTicks(), std::memory_order_relaxed);
+	const auto now = SteadyTicks();
+	last_large_request.store(now, std::memory_order_relaxed);
+	if (first_large_request.load(std::memory_order_relaxed) == 0) {
+		first_large_request.store(now, std::memory_order_relaxed);
+	}
 }
 
 void QuackapiReturnFreedMemory() {
 	// WHY: freed memory stays with the thread that used it, in glibc and in DuckDB's own allocator, and
 	// QuackapiKeepFreedMemory lets glibc keep more of it. After 32 clients fetched a 12 MB answer the process held
 	// 1.6 GB, of which 20 MB was in use, and it held that for good. Large requests in a row still reuse their
-	// memory; two seconds after the last one it goes back to the system.
+	// memory; two seconds after the last one it goes back to the system. A server that always has some gives it back
+	// once a minute: otherwise it held on to what its busiest moment took, 700 MB where 30 MB was in use.
 	const auto now = SteadyTicks();
 	auto ends = release_ends.load(std::memory_order_relaxed);
 	if (ends != 0) {
@@ -58,10 +67,13 @@ void QuackapiReturnFreedMemory() {
 		return;
 	}
 	auto at = last_large_request.load(std::memory_order_relaxed);
-	if (at == 0 || std::chrono::steady_clock::duration(now - at) < KEEP_FREED_MEMORY ||
-	    !last_large_request.compare_exchange_strong(at, 0, std::memory_order_relaxed)) {
+	auto since = first_large_request.load(std::memory_order_relaxed);
+	const bool stopped = at != 0 && std::chrono::steady_clock::duration(now - at) >= KEEP_FREED_MEMORY;
+	const bool busy_for_long = since != 0 && std::chrono::steady_clock::duration(now - since) >= KEEP_WHILE_BUSY;
+	if ((!stopped && !busy_for_long) || !last_large_request.compare_exchange_strong(at, 0, std::memory_order_relaxed)) {
 		return;
 	}
+	first_large_request.store(0, std::memory_order_relaxed);
 	if (limits_raised.load(std::memory_order_relaxed)) {
 		SetKeptMemory(false);
 	}
