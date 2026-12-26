@@ -52,12 +52,14 @@ In 15 of these 23, quackapi reaches at least 0.90 times FastAPI.
 
 - **Uploads, large bodies and `every type` on Postgres.** Fixed after this run, see the next section.
 - **Small MySQL queries.** DuckDB's `mysql` extension prepares, executes and closes a statement for each request. asyncmy sends one query.
+- **`lookup during a report` on Postgres.** The test counts only the lookups. Through quackapi, Postgres plans the report with its parameter's value and gives it a
+  parallel worker, so reports finish sooner and leave less of its core for the lookups.
 - **`join 20` on Postgres.** Postgres plans the join again for every request (`pgbench` takes 0.22 ms this way and 0.11 ms with a prepared statement).
   DuckDB's `postgres` extension has no way to keep a prepared statement with parameters; asyncpg does.
 
 ## Fixed after this run
 
-Three changes, each measured side by side with the build before it: 20 repeats, 32 connections, no failed requests.
+Four changes, each measured side by side with the build before it: 20 repeats, 32 connections, no failed requests.
 
 | Test | Fix | Run | Times FastAPI before | After | 95% range |
 |---|---|---|---|---|---|
@@ -66,12 +68,43 @@ Three changes, each measured side by side with the build before it: 20 repeats, 
 | `body 1 MB`, DuckDB | `83229a5` | `2026-12-26-upload-fix` | 1.18 | 1.35 | 1.29 to 1.42 |
 | `every type`, Postgres | `8a1556a` | `2026-12-26-pg-encode` | 0.91 | 1.34 | 1.17 to 1.56 |
 | `every type with NULLs`, Postgres | `8a1556a` | `2026-12-26-pg-encode` | 0.87 | 1.33 | 1.19 to 1.41 |
+| `delete a row`, SQLite | `95358b9` | `2026-12-26-sqlite-writes` | 0.86 | 1.77 | 1.58 to 1.85 |
+| `insert a row`, SQLite | `95358b9` | `2026-12-26-sqlite-writes` | 1.38 | 2.78 | 2.64 to 2.91 |
+| `update a row`, SQLite | `95358b9` | `2026-12-26-sqlite-writes` | 1.40 | 2.76 | 2.50 to 2.94 |
 
 - `83229a5`: a check that runs before DuckDB's optimizer copied every value of a request twice more, also without any row policy. It came with `35cda5a`.
 - `e731811`: DuckDB copied the whole file for each field of it that a route reads, such as `$file.filename`. `$file.content` is now a parameter of its own.
 - `8a1556a`: a route that calls `encode` reset its Postgres connection after each request. It now keeps it, as other routes do.
+- `95358b9`: SQLite lets one writer at a time in, and a writer that waits sleeps for longer than the write takes. Writers of one file now queue inside quackapi.
+  The other four tests on that file stayed where they were, and `moves are stored` and `deleted row is gone` give the right answers.
 
 `body 100 KB` was level with FastAPI in the same runs (0.98 to 1.01), with and without the fixes.
+
+## The engine build
+
+In the full run, quackapi ran inside a DuckDB that we compiled, and FastAPI used the official Python package. Both are DuckDB 2.0.0 from the same commit
+(`d54cbbe3df`), but ours is slower. People load the extension into the official DuckDB, so the rig now does the same. Run `2026-12-26-engine` has quackapi
+`95358b9` both ways, 20 repeats, 32 connections, no failed requests:
+
+| Data | Test | Times FastAPI, our build | Official build | 95% range |
+|---|---|---|---|---|
+| DuckDB | `json` | 1.13 | 1.41 | 1.30 to 1.57 |
+| DuckDB | `50 columns` | 0.97 | 1.19 | 1.13 to 1.29 |
+| DuckDB | `filtered search` | 0.99 | 1.14 | 1.07 to 1.24 |
+| DuckDB | `list 1000` | 1.87 | 2.14 | 1.92 to 2.26 |
+| DuckDB | `join 100k` | 1.04 | 1.16 | 1.01 to 1.20 |
+| DuckDB | `list 20` | 1.12 | 1.17 | 1.08 to 1.28 |
+| DuckDB | `upload 1 MB` | 1.16 | 1.17 | 1.12 to 1.27 |
+| DuckDB | `new connections 1000/s` | 0.99 | 1.00 | 0.89 to 1.07 |
+| DuckDB | `point lookup` | 3.11 | 2.89 | 2.65 to 3.23 |
+| Parquet | `50 columns` | 0.94 | 1.10 | 1.04 to 1.20 |
+| Parquet | `filtered search` | 0.94 | 1.06 | 1.02 to 1.11 |
+| Parquet | `join 100k` | 0.92 | 1.03 | 0.93 to 1.13 |
+| Parquet | `list 1000` | 2.00 | 2.15 | 1.99 to 2.25 |
+| Parquet | `list 20` | 1.06 | 1.12 | 0.99 to 1.18 |
+| Parquet | `point lookup` | 1.16 | 1.17 | 1.13 to 1.23 |
+
+The tables of the full run are still from our own build.
 
 ## What changed since the run of two days before
 
@@ -296,5 +329,6 @@ both get the same two cores, and FastAPI gets a process for each.
 
 ## Worth doing next
 
-1. Profile `list 20` on MySQL (0.78). The larger gap, `join 20` on Postgres (0.72), needs prepared statements in the `postgres` extension.
-2. Repeat on a larger machine with the load generator on a second one. Here the generator limits the fastest test.
+1. Run everything 100 times on the official DuckDB, with the fixes above.
+2. Profile `list 20` on MySQL (0.78). The larger gap, `join 20` on Postgres (0.72), needs prepared statements in the `postgres` extension.
+3. Repeat on a larger machine with the load generator on a second one. Here the generator limits the fastest test.
