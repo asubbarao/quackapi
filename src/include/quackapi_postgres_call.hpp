@@ -127,6 +127,12 @@ public:
 	void Give(File file);
 	//! Closes every file that is waiting. A request that is still running closes its own.
 	void Close();
+	//! Where this server's writers of one file wait for each other. SQLite lets one connection write at a time,
+	//! and a connection that finds the file taken sleeps and looks again: a millisecond at first, then longer, while
+	//! a short write holds the file for a tenth of that. Eight workers that deleted rows spent most of their time
+	//! asleep. A writer that waits here instead goes on the moment the one before it has committed. Another
+	//! process still makes SQLite wait its own way.
+	shared_ptr<std::timed_mutex> Writers(const Identity &file);
 
 private:
 	void CloseIdle();
@@ -134,6 +140,7 @@ private:
 	std::mutex mutex;
 	std::condition_variable wake;
 	vector<File> waiting;
+	map<Identity, shared_ptr<std::timed_mutex>> writers;
 	bool closed = false;
 	//! Closes files that waited too long. Started with the first one.
 	std::thread closer;
@@ -192,6 +199,8 @@ struct QuackapiPostgresCall {
 	//! a user variable, a temporary table, an advisory lock) or calls a function that is not known to be harmless,
 	//! such as one of the user's own. Its connection is then reset after every request.
 	bool leaves_session_alone = true;
+	//! The statement may change rows. See QuackapiOpenFiles::Writers.
+	bool writes = false;
 	//! How many connections of `database` may wait in QuackapiKeptConnections: half of what its pool keeps.
 	idx_t kept_limit = 0;
 
