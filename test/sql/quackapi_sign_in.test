@@ -15,7 +15,7 @@ CREATE TABLE users (name VARCHAR, password_hash VARCHAR, role VARCHAR);
 
 statement ok
 INSERT INTO users VALUES ('ada', quackapi_hash_password('love:lace'), 'admin'), ('bob', NULL, 'guest'),
-  ('eve', 'plain text', 'guest'), ('twin', 'a', 'a'), ('twin', 'b', 'b');
+  ('eve', 'plain text', 'guest'), ('twin', quackapi_hash_password('x'), 'a'), ('twin', quackapi_hash_password('x'), 'b');
 
 statement ok
 CREATE AUTH staff AS BASIC (SELECT password_hash, role FROM users WHERE name = $username);
@@ -78,6 +78,12 @@ query II
 SELECT v.ok, v.reason LIKE '%quackapi_hash_password%' FROM (SELECT quackapi_verify_auth('staff', 'eve:x') AS v);
 ----
 false	true
+
+# Two users of one name are refused also with a right password: nobody knows which one it is.
+query II
+SELECT v.ok, v.reason FROM (SELECT quackapi_verify_auth('staff', 'twin:x') AS v);
+----
+false	the query returned several users of that name
 
 query II
 SELECT v.claims_json->>'sub', v.claims_json->>'role' FROM (SELECT quackapi_verify_auth('staff', 'ada:new') AS v);
