@@ -330,6 +330,52 @@ static bool LeavesSessionAlone(const string &sql, bool mysql) {
 	return true;
 }
 
+constexpr uint32_t MAX_REFUSALS = 3;
+constexpr idx_t MAX_PREPARED = 100;
+constexpr idx_t MAX_LITERALS = 8192;
+
+//! `values` as the argument list of EXECUTE. False when one of them has to go to Postgres as a parameter.
+static bool WriteLiterals(const vector<Value> &values, string &result) {
+	for (auto &value : values) {
+		result += result.empty() ? "" : ", ";
+		if (value.IsNull()) {
+			result += "NULL";
+			continue;
+		}
+		switch (value.type().id()) {
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::FLOAT:
+		case LogicalTypeId::DOUBLE:
+			result += "'" + value.ToString() + "'";
+			break;
+		case LogicalTypeId::VARCHAR: {
+			auto &text = StringValue::Get(value);
+			// WHY no backslash: whether it escapes the next character depends on the session's settings, and in some
+			// client encodings it is the second half of a character. A quote is neither, so doubling it is enough.
+			if (text.size() > MAX_LITERALS || text.find('\\') != string::npos || text.find('\0') != string::npos) {
+				return false;
+			}
+			result += "'" + StringUtil::Replace(text, "'", "''") + "'";
+			break;
+		}
+		default:
+			return false;
+		}
+	}
+	return result.size() <= MAX_LITERALS;
+}
+
+//! Whether the user leaves it to the extension how values travel, which for a statement with parameters is binary.
+static bool SendsBinary(ClientContext &context) {
+	Value mode, text;
+	return (!context.TryGetCurrentSetting("pg_query_mode", mode) || mode.IsNull() ||
+	        StringUtil::CIEquals(mode.ToString(), "auto")) &&
+	       (!context.TryGetCurrentSetting("pg_use_text_protocol", text) || text.IsNull() || !BooleanValue::Get(text));
+}
+
 shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connection &con, const SQLStatement &statement) {
 	auto call = make_shared_ptr<QuackapiPostgresCall>();
 	auto function = OnlyTableFunction(statement, call->columns);
@@ -380,6 +426,10 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 	call->sql = std::move(positional[1]);
 	call->leaves_session_alone = LeavesSessionAlone(call->sql, call->extension == "mysql");
 	call->writes = MayWrite(call->sql);
+	if (call->extension == "postgres" && call->has_params && call->leaves_session_alone &&
+	    call->sql.find(';') == string::npos) {
+		call->prepared_name = "quackapi_" + std::to_string(Hash(call->sql.c_str(), call->sql.size()));
+	}
 	if (call->extension == "sqlite") {
 		return std::move(call);
 	}
@@ -615,6 +665,7 @@ public:
 			mine = QuackapiKeptConnections::Kept();
 			taken = false;
 		}
+		waited = taken;
 		if (!taken) {
 			mine.extension = extension;
 			mine.database = database;
@@ -638,6 +689,22 @@ public:
 		if (!sql.empty()) {
 			Execute(postgres_execute, sql);
 		}
+	}
+	//! Has Postgres prepare `sql` in this session, unless it did. False on a connection that is new to this class,
+	//! which may not be used again.
+	bool Prepare(const shared_ptr<const TableFunction> &postgres_execute, const string &name, const string &sql) {
+		if (!waited) {
+			return false;
+		}
+		if (mine.prepared.count(name) != 0) {
+			return true;
+		}
+		if (mine.prepared.size() >= MAX_PREPARED) {
+			return false;
+		}
+		Execute(postgres_execute, "PREPARE " + name + " AS " + sql);
+		mine.prepared.insert(name);
+		return true;
 	}
 	//! The request is over and left nothing open, so the next one may have the connection as it is.
 	void Keep() {
@@ -667,6 +734,7 @@ private:
 	QuackapiKeptConnections *kept;
 	idx_t most;
 	QuackapiKeptConnections::Kept mine;
+	bool waited = false;
 	bool keep = false;
 };
 
@@ -989,6 +1057,9 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 	}
 
 	bool started = false;
+	// The EXECUTE that was sent in place of `sql`, if any.
+	string execute;
+	std::chrono::steady_clock::time_point executed_at;
 	unique_ptr<QueryResult> result;
 	try {
 		context.RunFunctionInTransaction([&]() {
@@ -1009,6 +1080,9 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 				return;
 			}
 			named_argument_map_t named;
+			Value params;
+			string literals;
+			bool prepare = !prepared_name.empty() && proven && refusals < MAX_REFUSALS && SendsBinary(context);
 			if (has_params) {
 				vector<Value> row;
 				for (auto &argument : arguments) {
@@ -1025,7 +1099,8 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 					}
 					row.push_back(std::move(value));
 				}
-				named["params"] = Value::TUPLE(std::move(row));
+				prepare = prepare && WriteLiterals(row, literals);
+				params = Value::TUPLE(std::move(row));
 			}
 
 			unique_ptr<BorrowedConnection> connection;
@@ -1045,6 +1120,22 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			if (connection) {
 				connection->Begin(postgres_execute, use_transaction ? begin : string(), limit_ms);
 			}
+			prepare = prepare && connection;
+			if (prepare) {
+				try {
+					prepare = connection->Prepare(postgres_execute, prepared_name, sql);
+				} catch (std::exception &) {
+					refusals++;
+					throw;
+				}
+			}
+			if (prepare) {
+				execute = "EXECUTE " + prepared_name + "(" + literals + ")";
+				executed_at = std::chrono::steady_clock::now();
+				named["query_mode"] = Value("PLAIN_QUERY_BINARY");
+			} else if (has_params) {
+				named["params"] = std::move(params);
+			}
 			unique_ptr<ColumnDataCollection> rows;
 			vector<Identifier> names;
 			// Held until the statement has committed. A writer that waited as long as its request may take goes on
@@ -1062,7 +1153,8 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 				}
 			}
 			{
-				PostgresFunctionCall call(context, postgres_query, database, sql, std::move(named));
+				PostgresFunctionCall call(context, postgres_query, database, execute.empty() ? sql : execute,
+				                          std::move(named));
 				// A column the statement no longer returns is the planner's error to report.
 				if (!call.Select(columns)) {
 					if (use_transaction) {
@@ -1081,6 +1173,9 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			if (connection) {
 				connection->Keep();
 			}
+			if (has_params) {
+				proven = true;
+			}
 			if (file.connection) {
 				PostgresFunctionCall release(context, postgres_query, database, "COMMIT; BEGIN",
 				                             named_argument_map_t());
@@ -1091,10 +1186,27 @@ unique_ptr<QueryResult> QuackapiPostgresCall::TryExecute(Connection &con,
 			                                std::move(rows), context.GetClientProperties());
 		});
 	} catch (std::exception &ex) {
-		if (!started) {
+		ErrorData error(ex);
+		if (execute.empty()) {
+			return started ? make_uniq<QueryResult>(std::move(error)) : nullptr;
+		}
+		// Postgres says so before it runs anything: the statement returns other columns since its table changed, or
+		// something between here and Postgres gave this session to somebody else.
+		const auto &message = error.RawMessage();
+		const bool stale = message.find("cached plan must not change result type") != string::npos;
+		const bool unknown = message.find("prepared statement \"" + prepared_name) != string::npos;
+		if (unknown) {
+			refusals++;
+		}
+		// A read that failed at once is planned again, which reports the error as if there were no EXECUTE.
+		const bool quick = std::chrono::steady_clock::now() - executed_at < std::chrono::milliseconds(50);
+		if (!started || stale || unknown || (!writes && quick && !request_context.IsInterrupted())) {
 			return nullptr;
 		}
-		return make_uniq<QueryResult>(ErrorData(ex));
+		if (message.find(execute) == string::npos) {
+			return make_uniq<QueryResult>(std::move(error));
+		}
+		return make_uniq<QueryResult>(ErrorData(error.Type(), StringUtil::Replace(message, execute, sql)));
 	}
 	// Only after an answer: after anything else the file is closed, which rolls back what was left open.
 	if (result && file.connection) {

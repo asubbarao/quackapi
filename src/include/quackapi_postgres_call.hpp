@@ -2,6 +2,7 @@
 
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 
@@ -49,6 +50,8 @@ public:
 		uint64_t id = 0;
 		//! How long its server lets a statement run, in milliseconds. 0 when no limit was sent.
 		int64_t limit_ms = 0;
+		//! Names of the statements that Postgres has prepared in this session. See QuackapiPostgresCall::prepared_name.
+		unordered_set<string> prepared;
 		Clock::time_point pinned;
 		Clock::time_point given;
 	};
@@ -164,6 +167,10 @@ private:
 //! here can: the extensions wait for its answer whatever happens to the request. The connection is kept for the next
 //! request without a reset (QuackapiKeptConnections) unless the statement's text suggests that it changes the session,
 //! or quackapi_keep_database_sessions is off.
+//!
+//! On a connection that was kept, Postgres also keeps the statement's plan. The extension has Postgres parse a
+//! statement twice and plan it once for every call. With PREPARE sent once for each connection, what the extension
+//! sends from then on is EXECUTE with the values, which is quick to parse and needs no new plan.
 struct QuackapiPostgresCall {
 	//! One value of row(...): a handler parameter or a constant, optionally cast.
 	struct Argument {
@@ -203,6 +210,14 @@ struct QuackapiPostgresCall {
 	bool writes = false;
 	//! How many connections of `database` may wait in QuackapiKeptConnections: half of what its pool keeps.
 	idx_t kept_limit = 0;
+	//! The name `sql` is prepared under, or empty when it is not to be prepared. It comes from the text alone: behind
+	//! a proxy that shares sessions between clients, a name must never mean another statement.
+	string prepared_name;
+	//! Set once the statement has succeeded as the extension sends it. EXECUTE takes its values as text and is less
+	//! strict about their types, so without this a handler could work on some connections and fail on others.
+	mutable std::atomic<bool> proven {false};
+	//! How often Postgres refused to prepare the statement or no longer knew it. After a few, it is not tried again.
+	mutable std::atomic<uint32_t> refusals {0};
 
 	//! The call `statement` consists of, or nullptr when it has any other shape, or when the attached pool has a
 	//! hard connection limit, which only DuckDB's transaction manager waits for.

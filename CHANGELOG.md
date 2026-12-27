@@ -270,6 +270,9 @@ and testing the code that no test reached ([#135]).
 
 ### Changed
 
+- A route that is one `postgres_query` call with `params` has Postgres keep the statement's plan between requests. That
+  is less work for Postgres on every request, and its values show up in `pg_stat_activity` as `EXECUTE quackapi_…(…)`.
+  See [Postgres](docs/guide/postgres.md).
 - The 409 that remains after a write conflict has `Retry-After: 1` and says "Another request was writing the same data
   at the same time. Send this request again". An error handler that matched DuckDB's own text needs a change.
 - `quackapi_error` in a stream answers with its own status before the first event. A WebSocket upgrade is refused with

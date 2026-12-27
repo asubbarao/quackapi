@@ -385,6 +385,102 @@ SELECT decode(body) FROM quackapi_request('GET', '/qc/divide/5');
 
 endloop
 
+# ---------------------------------------------------------------------------
+# On a connection that was kept, Postgres also keeps the statement's plan: the handler's values then arrive in an
+# EXECUTE. They mean what they mean as parameters.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE qc_echo GET '/qc/echo' AS SELECT * FROM postgres_query('qc_pg', 'SELECT $1::TEXT AS text, $2::DOUBLE PRECISION AS number, $3::TEXT AS missing', params := row($text::VARCHAR, $number::DOUBLE, NULL::VARCHAR), use_transaction := false);
+
+statement ok
+CREATE ROUTE qc_prepared GET '/qc/prepared' AS SELECT * FROM postgres_query('qc_pg', 'SELECT count(*) AS n FROM pg_prepared_statements WHERE statement LIKE ''PREPARE quackapi_%$1::TEXT AS text%''', use_transaction := false);
+
+loop i 0 4
+
+# In hexadecimal: plain, O'Neil, ', '', ' || x || ', \, \', '); SELECT 1; --, $1, é日本, a;b\n
+foreach text 706c61696e 4f274e65696c 27 2727 27207c7c2078207c7c2027 5c 5c27 27293b2053454c45435420313b202d2d 2431 c3a9e697a5e69cac 613b620a
+
+query III
+SELECT decode(body)::JSON->>'$[0].text' = decode(unhex('{text}')), (decode(body)::JSON->>'$[0].number')::DOUBLE, decode(body)::JSON->>'$[0].missing'
+FROM quackapi_request('GET', '/qc/echo?number=-0.1&text=' || url_encode(decode(unhex('{text}'))));
+----
+true	-0.1	NULL
+
+endloop
+
+endloop
+
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/qc/prepared');
+----
+[{"n":1}]
+
+# A statement that returns other columns since its table changed: Postgres refuses the plan it kept.
+statement ok
+CREATE ROUTE qc_changes GET '/qc/changes/:id' AS SELECT * FROM postgres_query('qc_pg', 'SELECT * FROM qc_later WHERE id >= $1', params := row($id::INTEGER));
+
+statement ok
+CREATE ROUTE qc_changes_write POST '/qc/changes/:id' AS SELECT * FROM postgres_query('qc_pg', 'INSERT INTO qc_later (id) VALUES ($1) RETURNING *', params := row($id::INTEGER), use_transaction := false);
+
+loop i 0 4
+
+query I
+SELECT decode(body) = '[{"id":' || {i} || '}]' FROM quackapi_request('POST', '/qc/changes/{i}');
+----
+true
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/changes/0');
+----
+200
+
+endloop
+
+statement ok
+CALL postgres_execute('qc_pg', 'ALTER TABLE qc_later ADD COLUMN note TEXT DEFAULT ''new''');
+
+loop i 4 8
+
+query I
+SELECT decode(body) = '[{"id":' || {i} || ',"note":"new"}]' FROM quackapi_request('POST', '/qc/changes/{i}');
+----
+true
+
+query I
+SELECT decode(body) = '[{"id":' || {i} || ',"note":"new"}]' FROM quackapi_request('GET', '/qc/changes/{i}');
+----
+true
+
+endloop
+
+# A write that Postgres refuses is refused on every connection, and happens once on none.
+loop i 0 3
+
+query II
+SELECT status >= 400, contains(decode(body), 'EXECUTE') FROM quackapi_request('POST', '/qc/changes/7');
+----
+true	false
+
+endloop
+
+query II
+SELECT * FROM postgres_query('qc_pg', 'SELECT count(*), max(id) FROM qc_later');
+----
+8	7
+
+# Postgres does not take an INTEGER parameter for a BIGINT one, however often it is asked.
+statement ok
+CREATE ROUTE qc_strict GET '/qc/strict/:id' AS SELECT * FROM postgres_query('qc_pg', 'SELECT $1::BIGINT AS id', params := row($id::INTEGER), use_transaction := false);
+
+loop i 0 3
+
+query I
+SELECT status FROM quackapi_request('GET', '/qc/strict/1');
+----
+500
+
+endloop
+
 statement ok
 SELECT * FROM quackapi_stop(29471);
 
