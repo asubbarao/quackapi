@@ -28,8 +28,9 @@ on:
 permissions:
   contents: read
 
+# The event is part of the group, or a push to main would end the hours of fuzzing of the night.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: true
 
 env:
