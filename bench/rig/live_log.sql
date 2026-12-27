@@ -13,6 +13,13 @@ CREATE TABLE IF NOT EXISTS live_raw (reading BIGINT DEFAULT nextval('live_readin
 CREATE TABLE IF NOT EXISTS live_inside (
     run_id VARCHAR, backend VARCHAR, server VARCHAR, sampled_at TIMESTAMPTZ, status INTEGER, error VARCHAR, answer VARCHAR);
 
+-- live_stacks is where a Quackapi spends its CPU time right now: one second of samples. Only with LIVE=flame, because taking them slows the server.
+CREATE TABLE IF NOT EXISTS live_stacks (
+    run_id VARCHAR, backend VARCHAR, server VARCHAR, sampled_at TIMESTAMPTZ, stacks STRUCT(frames VARCHAR[], samples BIGINT)[]);
+
+-- Names as people write them.
+CREATE OR REPLACE MACRO shown_name(name) AS replace(replace(replace(replace(replace(replace(replace(name, 'quackapi candidate', 'Quackapi, new build'), 'quackapi', 'Quackapi'), 'fastapi', 'FastAPI'), 'duckdb', 'DuckDB'), 'postgres', 'Postgres'), 'mysql', 'MySQL'), 'sqlite', 'SQLite');
+
 -- Counters as rates, against the sample before. A connection set that was replaced in between starts from zero again.
 CREATE OR REPLACE VIEW live_rates AS
 WITH paired AS (
@@ -30,3 +37,14 @@ FROM paired;
 CREATE OR REPLACE VIEW live_inside_now AS
 SELECT * EXCLUDE (answer), from_json(answer, '[{"servers":[{"port":"INTEGER","worker_threads":"BIGINT","busy_workers":"BIGINT","open_connections":"BIGINT","waiting_requests":"BIGINT","rejected_connections":"BIGINT"}],"requests":[{"request_id":"VARCHAR","method":"VARCHAR","path":"VARCHAR","route_name":"VARCHAR","stage":"VARCHAR","age_ms":"DOUBLE","sql":"VARCHAR"}],"routes":[{"route_name":"VARCHAR","requests":"BIGINT","requests_per_sec":"DOUBLE","client_errors":"BIGINT","server_errors":"BIGINT","p50_ms":"DOUBLE","p99_ms":"DOUBLE","max_ms":"DOUBLE"}],"memory":[{"tag":"VARCHAR","bytes":"BIGINT"}]}]')[1] AS said
 FROM live_inside QUALIFY row_number() OVER (PARTITION BY run_id, backend, server ORDER BY sampled_at DESC) = 1;
+
+-- The newest samples of a server, in the shape that flame_layout reads. The unit is 1 sample, not a time.
+CREATE OR REPLACE VIEW live_stacks_now AS
+WITH newest AS (
+    FROM live_stacks SEMI JOIN (SELECT max_by(run_id, started_at) AS run_id FROM runs) USING (run_id) QUALIFY row_number() OVER (ORDER BY sampled_at DESC) = 1
+), split AS (
+    SELECT run_id, backend, server, sampled_at, UNNEST(stacks, recursive := true), generate_subscripts(stacks, 1) AS stack_id FROM newest
+)
+SELECT run_id, backend, strftime(timezone('UTC', sampled_at), '%H:%M:%S') AS test, 0 AS connections, server, 0 AS repeat_no, samples, stack_id, samples::DOUBLE AS us_per_request,
+       list_transform(frames, lambda f: regexp_replace(replace(f, '(anonymous namespace)', 'anon'), '[(\[].*$', '')) AS frames
+FROM split;

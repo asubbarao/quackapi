@@ -100,3 +100,35 @@ FROM calls GROUP BY ALL;
 CREATE OR REPLACE VIEW request_counts AS
 SELECT run_id, backend, test, connections, server, repeat_no, UNNEST(map_keys(per_request)) AS event, UNNEST(map_values(per_request)) AS per_request
 FROM profiled_loads;
+
+-- The layers in five groups, for people: what a chart calls them and the class that gives them their colour (templates/page.tera).
+CREATE OR REPLACE VIEW layer_groups AS
+SELECT UNNEST([
+    {place: 1, title: 'Plan the query', css: 'plan', layers: ['parse', 'bind', 'optimize', 'physical plan']},
+    {place: 2, title: 'Run the query', css: 'run', layers: ['execute']},
+    {place: 3, title: 'Talk to Postgres', css: 'postgres', layers: ['postgres client']},
+    {place: 4, title: 'Open connection, start and end query', css: 'session', layers: ['start and end query', 'open and close connection']},
+    {place: 5, title: 'HTTP and JSON', css: 'web', layers: ['http', 'quackapi', 'json']},
+    {place: 6, title: 'Other', css: 'rest', layers: ['other']}
+], recursive := true);
+
+-- The boxes of a flame graph, one graph per profiled load: every start of a stack is one box, as wide as the CPU time spent under it.
+-- Sorting the stacks puts the parts of every box side by side. `stack_table` has the columns of profiled_stacks.
+CREATE OR REPLACE MACRO flame_layout(stack_table) AS TABLE
+WITH placed AS (
+    SELECT * EXCLUDE (samples), sum(us_per_request) OVER (PARTITION BY run_id, backend, test, connections, server, repeat_no ORDER BY frames, stack_id) - us_per_request AS starts_at,
+           sum(us_per_request) OVER (PARTITION BY run_id, backend, test, connections, server, repeat_no) AS total_us
+    FROM query_table(stack_table)
+), boxes AS (
+    SELECT run_id, backend, test, connections, server, repeat_no, total_us, frames[:depth] AS path, depth, min(starts_at) AS starts_us, sum(us_per_request) AS width_us
+    FROM placed CROSS JOIN UNNEST(range(1, len(frames) + 1)) AS d(depth) GROUP BY ALL
+), steps AS (
+    SELECT *, UNNEST(path) AS step_frame, generate_subscripts(path, 1) AS step
+    FROM boxes WHERE width_us > total_us / 2000
+), known_frames AS (
+    SELECT f.frame, arg_max(l.layer, l.rule) AS layer
+    FROM (SELECT DISTINCT step_frame AS frame FROM steps) f JOIN (SELECT *, row_number() OVER () AS rule FROM layers) l ON regexp_matches(f.frame, l.frame) GROUP BY ALL
+)                                               -- a box takes the layer of the nearest frame below it that has one
+SELECT s.* EXCLUDE (path, step_frame, step), path[-1] AS frame, coalesce(arg_max(l.layer, step), 'other') AS layer
+FROM steps s LEFT JOIN known_frames l ON l.frame = s.step_frame GROUP BY ALL;
+CREATE OR REPLACE VIEW flame_boxes AS FROM flame_layout('profiled_stacks');

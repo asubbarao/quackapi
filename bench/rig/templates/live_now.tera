@@ -1,7 +1,11 @@
 {# What the live page shows at one moment. Row: the columns of live_page's last SELECT. Text is escaped; only the charts are HTML. #}
 <section>
-<h1>Run {{ run_id }}</h1>
-<p><span id="state">Sampled at {{ sampled }} UTC.</span> <span class="quiet">{{ calls_done }} calls finished.</span>{% for r in running %} Now: {{ r.test }}, {{ r.backend }}, {{ r.connections }} connections, {{ r.server }}, repeat {{ r.repeat_no }}.{% endfor %}</p>
+{% if running %}{% for r in running %}<p class="small quiet">Now measuring</p>
+<h1>{{ r.test }}, {{ r.backend }}</h1>
+<p>{{ r.server }}, {{ r.connections }} connections. Repeat {{ r.repeat_no }} of {{ r.repeats }}.</p>
+<div class="progress" role="progressbar" aria-valuenow="{{ r.done | round }}" aria-valuemin="0" aria-valuemax="100" aria-label="Repeats done"><i style="width: {{ r.done }}%"></i></div>{% endfor %}
+{% else %}<h1>No call is running</h1>{% endif %}
+<p class="small quiet">Run {{ run_id }}, {{ calls_done }} calls finished. <span id="state">Sampled at {{ sampled }} UTC.</span></p>
 <div class="scroll"><table>
 <tr><th>Server</th><th>State</th><th>Requests/s</th><th>Mean latency, ms</th><th>Connections</th><th>Waiting</th><th>CPU cores</th><th>Memory, MB</th><th>Threads</th></tr>
 {% for s in servers %}<tr><td><span class="dot" style="background: {{ s.color }}"></span>{{ s.server }}, {{ s.backend }}</td><td>{{ s.state }}</td><td>{{ s.rps }}</td><td>{{ s.mean_ms }}</td><td>{{ s.connections }}</td><td>{{ s.waiting }}</td><td>{{ s.cores }}</td><td>{{ s.memory }}</td><td>{{ s.threads }}</td></tr>
@@ -11,6 +15,13 @@
 <section><h2>The last two minutes</h2>
 <div class="charts">{% for c in charts %}<div><h3>{{ c.title }}</h3>{{ c.svg | safe }}</div>{% endfor %}</div>
 </section>
+{% if flame %}<section><h2>Where {{ flame_server }} spends its CPU time on {{ flame_backend }} data</h2>
+<p class="quiet">One second of samples, taken at {{ flame_sampled }} UTC. The width of a box is its share of the time, and a box sits on the function that called it.</p>
+<p class="keys small">{% for p in parts %}<span><i class="key {{ p.css }}"></i>{{ p.title }}</span>{% endfor %}</p>
+<div class="flame" style="height: {{ flame_height }}px">{% for b in flame %}<button type="button" class="{{ b.css }}" style="left:{{ b.x }}%;width:{{ b.w }}%;bottom:{{ b.y }}px" data-tip="{{ b.name }}
+Share&#9;{{ b.w }}%
+Part of&#9;{{ b.part }}">{% if b.wide %}{{ b.name }}{% endif %}</button>{% endfor %}</div>
+</section>{% endif %}
 {% for i in inside %}<section><h2>Inside {{ i.server }}, {{ i.backend }}</h2>
 <p>{{ i.workers.busy_workers }} of {{ i.workers.worker_threads }} workers busy, {{ i.workers.waiting_requests }} requests waiting for one, {{ i.workers.rejected_connections }} connections rejected.</p>
 <h3>Requests in progress</h3>
@@ -24,7 +35,7 @@
 <p class="small">DuckDB memory: {% for m in i.memory %}{{ m.tag }} {{ m.mb }} MB{% if not loop.last %}, {% endif %}{% endfor %}</p>
 </section>{% endfor %}
 <section><h2>Calls just finished</h2>
-<div class="scroll"><table><tr><th>Test</th><th>Connections</th><th>Server</th><th>Repeat</th><th>Requests/s</th><th>Median, ms</th><th>99th percentile, ms</th><th>CPU µs/request</th><th>Answers</th></tr>
-{% for c in calls %}<tr><td>{{ c.test }}, {{ c.backend }}</td><td>{{ c.connections }}</td><td>{{ c.server }}</td><td>{{ c.repeat_no }}</td><td>{{ c.rps }}</td><td>{{ c.p50 }}</td><td>{{ c.p99 }}</td><td>{{ c.cpu }}</td><td class="{{ c.css }}">{{ c.result }}</td></tr>
+<div class="scroll"><table><tr><th>Test</th><th>Connections</th><th class="who">Server</th><th>Repeat</th><th>Requests/s</th><th>Against FastAPI so far</th><th>Median, ms</th><th>99th percentile, ms</th><th>CPU µs/request</th><th>Answers</th></tr>
+{% for c in calls %}<tr><td>{{ c.test }}, {{ c.backend }}</td><td>{{ c.connections }}</td><td class="who"><span class="dot" style="background: {{ c.color }}"></span>{{ c.server }}</td><td>{{ c.repeat_no }}</td><td>{{ c.rps }}</td><td>{{ c.so_far }}</td><td>{{ c.p50 }}</td><td>{{ c.p99 }}</td><td>{{ c.cpu }}</td><td class="{{ c.css }}">{{ c.result }}</td></tr>
 {% endfor %}</table></div></section>
 {% for p in problems %}{% if loop.first %}<section><h2>Problems</h2>{% endif %}<p class="error">{{ p.server }}, {{ p.backend }}, {{ p.test }}: {{ p.problem }}</p>{% if loop.last %}</section>{% endif %}{% endfor %}

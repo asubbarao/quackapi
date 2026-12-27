@@ -1,0 +1,57 @@
+{# Part of charts.tera: the same tests across the kinds of data, more and more clients, and speed beside memory, latency and CPU. #}
+const shownServer = builds[0]
+const mine = t => t.servers.find(s => s.server === shownServer), theirs = t => t.servers.find(s => s.server.startsWith('fastapi') && s.server !== 'fastapi sync')
+const paired = tests.filter(t => !t.fixed_rate && mine(t)?.ratio != null)
+
+// The grid: a row for every test that ran on at least three kinds of data. The colour is the ratio, the number says it too.
+const stores = families.filter(f => paired.some(t => t.backend === f))
+const cellOf = (test, connections, backend) => paired.find(t => t.test === test && t.connections === connections && t.backend === backend)
+const groupsOfTests = [
+  ['Finding one row', t => /^point lookup/.test(t.test)],
+  ['Answer size', t => /^response/.test(t.test)],
+  ['Lists and joins', t => /^(list|join)/.test(t.test)],
+  ['Work inside the database', t => /^(aggregate|filtered|lookup during|mixed)/.test(t.test)],
+  ['Difficult values', t => true]]
+const bytes = text => { const [, n, unit] = text.match(/([\d.]+) (B|KB|MB)/) ?? [, 0, 'B']; return n * { B: 1, KB: 1e3, MB: 1e6 }[unit] }
+const gridTests = uniqueBy(paired, t => `${t.test} ${t.connections}`).filter(t => stores.filter(b => cellOf(t.test, t.connections, b)).length >= 3)
+const several = t => gridTests.filter(o => o.test === t.test).length > 1
+const tint = ratio => { const strength = Math.min(1, Math.abs(Math.log2(ratio)) / 2.2); return `background: color-mix(in oklab, var(--${ratio >= 1 ? 'quackapi' : 'fastapi'}) ${Math.round(12 + 58 * strength)}%, var(--ground))` }
+const compareTip = t => { const a = mine(t), b = theirs(t)
+  return `${testName(t)}, ${database(t.backend)}, ${clients(t)}\n[${colour(a.server)}] Quackapi\t${number(a.rps)} requests/s\n` + (b ? `[fastapi] FastAPI\t${number(b.rps)} requests/s\n` : '') + `Ratio\t${times(a.ratio)}, ${a.verdict}\n95% range\t${times(a.low)} to ${times(a.high)}` +
+    (b ? `\n99th percentile\t${number(a.p99)} against ${number(b.p99)} ms\nCPU per request\t${number(a.cpu)} against ${number(b.cpu)} µs` : '') }
+const gridCell = t => !t ? '<td class="none">–</td>' : `<td style="${mine(t).verdict === 'too close to call' ? 'background: var(--soft)' : tint(mine(t).ratio)}" data-tip="${escape(compareTip(t))}">${mine(t).ratio >= 10 ? mine(t).ratio.toFixed(0) : mine(t).ratio.toFixed(mine(t).ratio >= 3 ? 1 : 2)}</td>`
+let taken = []
+const gridRows = groupsOfTests.map(([title, fits]) => { const list = gridTests.filter(t => !taken.includes(t) && fits(t)); taken = taken.concat(list)
+  list.sort((a, b) => bytes(a.test) - bytes(b.test) || (a.test < b.test ? -1 : a.test > b.test ? 1 : a.connections - b.connections))
+  return list.length ? `<tr><th colspan="${stores.length + 1}" scope="rowgroup">${title}</th></tr>` + list.map(t => `<tr><td>${escape(testName(t))}${several(t) ? ` <span class="quiet">${clients(t)}</span>` : ''}</td>${stores.map(b => gridCell(cellOf(t.test, t.connections, b))).join('')}</tr>`).join('') : '' }).join('')
+const sized = stores.map(b => { const list = paired.filter(t => t.backend === b && /^response/.test(t.test)).sort((x, y) => bytes(x.test) - bytes(y.test)); return list.length > 1 ? { b, small: list[0], large: list[list.length - 1] } : null }).filter(Boolean)
+const gridWords = sized.length > 1 ? `<p>The larger the answer, the further ahead Quackapi is: ${sized.map(s => `${times(mine(s.small).ratio)} to ${times(mine(s.large).ratio)} on ${database(s.b)}`).join(', ')}, from ${escape(sized[0].small.test.replace('response ', ''))} to ${escape(sized[0].large.test.replace('response ', ''))}. It writes the rows as JSON itself, while FastAPI turns each one into Python objects first.</p>` : ''
+const gridSection = gridTests.length < 3 || stores.length < 3 ? '' : `<section id="grid"><h2>The same test on every kind of data</h2>${gridWords}<p class="quiet">Times FastAPI’s requests per second. Blue is faster, orange slower, gray too close to call.</p><div class="scroll"><table class="grid"><thead><tr><th></th>${stores.map(b => `<th>${database(b)}</th>`).join('')}</tr></thead><tbody>${gridRows}</tbody></table></div></section>`
+
+// More and more clients: both servers' own numbers, one measure at a time.
+const climbs = uniqueBy(paired, t => `${t.backend} ${t.test}`).map(t => paired.filter(o => o.backend === t.backend && o.test === t.test).sort((a, b) => a.connections - b.connections)).filter(list => list.length > 2 && list.every(theirs))
+const seen = [], climbing = climbs.filter(list => { const key = list[0].test === 'json' ? 'json' : `${list[0].test} ${list[0].backend}`; return seen.includes(key) ? false : seen.push(key) })
+const measures = [['rps', 'Requests per second', 'requests/s', false], ['p99', '99th percentile latency', 'ms', true], ['cpu', 'CPU per request', 'µs', false], ['memory', 'Memory', 'MB', false]]
+const climbSection = !climbing.length ? '' : `<section id="clients"><div class="heading"><h2>With more clients at once</h2><div class="switch" role="group" aria-label="Measure">${measures.map(([key, words], i) => `<button type="button" data-switch="climb" data-show="${key}" aria-pressed="${i === 0}">${words}</button>`).join('')}</div></div>` +
+  `<p class="keys small"><span><i class="key ${colour(shownServer)}"></i>Quackapi</span><span><i class="key fastapi"></i>FastAPI</span></p>` +
+  measures.map(([key, words, unit, log], i) => `<div class="figures" data-part="climb" data-key="${key}"${i ? ' hidden' : ''}>${climbing.map(list => plot({ title: `${testName(list[0])}${list[0].test === 'json' ? ', no database' : `, ${database(list[0].backend)}`}`, about: `${words} by number of connections`, labels: list.map(t => plural(t.connections, 'client').replace(/^(\d+) clients?$/, (all, n) => n === '1' ? '1 client' : n)), unit, log,
+    lines: [mine, theirs].map(side => ({ server: side(list[0]).server, values: list.map(t => side(t)[key]) })) })).join('')}</div>`).join('') + '</section>'
+
+// Every test as a dot: how much faster it is, against what it costs.
+const costMeasures = [['memory', 'Memory', 'MB', s => s.memory], ['p99', '99th percentile latency', 'ms', s => s.p99], ['cpu', 'CPU per request', 'µs', s => s.cpu]]
+const scatterOf = ([key, words, unit, get]) => {
+  const dots = paired.filter(theirs).map(t => ({ t, x: mine(t).ratio, y: get(theirs(t)) / get(mine(t)) })).filter(d => d.x > 0 && d.y > 0 && isFinite(d.y))
+  const span = list => [Math.floor(Math.min(-1, ...list.map(Math.log2))), Math.ceil(Math.max(1, ...list.map(Math.log2)))]
+  const [x0, x1] = span(dots.map(d => d.x)), [y0, y1] = span(dots.map(d => d.y))
+  const x = r => +(44 + 660 * (Math.log2(r) - x0) / (x1 - x0)).toFixed(1), y = r => +(336 - 316 * (Math.log2(r) - y0) / (y1 - y0)).toFixed(1)
+  const both = dots.filter(d => d.x > 1 && d.y > 1).length
+  return { words: `${both} of ${dots.length} tests are faster and use less${key === 'p99' ? ' time for the slowest 1% of requests' : key === 'cpu' ? ' CPU per request' : ' memory'}.`, svg: `<div class="scroll"><svg class="scatter" viewBox="0 0 720 376" role="img" aria-label="${escape(`Speed against ${words.toLowerCase()}, one dot per test`)}">` +
+    powers(x0, x1).map(p => `<line class="rule${p === 0 ? ' level' : ''}" x1="${x(2 ** p)}" x2="${x(2 ** p)}" y1="20" y2="336"/><text x="${x(2 ** p)}" y="353" text-anchor="middle">${powerName(p)}</text>`).join('') +
+    powers(y0, y1).map(p => `<line class="rule${p === 0 ? ' level' : ''}" x1="44" x2="704" y1="${y(2 ** p)}" y2="${y(2 ** p)}"/><text x="36" y="${y(2 ** p) + 4}" text-anchor="end">${powerName(p)}</text>`).join('') +
+    `<text class="corner" x="698" y="14" text-anchor="end">Quackapi faster, ${key === 'p99' ? 'and lower latency' : key === 'cpu' ? 'with less CPU' : 'with less memory'}</text><text class="corner" x="374" y="372" text-anchor="middle">requests per second, times FastAPI</text>` +
+    dots.map(d => { const a = mine(d.t), b = theirs(d.t); return `<circle class="${d.x > 1 && d.y > 1 ? 'quackapi' : d.x <= 1 && d.y <= 1 ? 'fastapi' : 'unclear'}" cx="${x(d.x)}" cy="${y(d.y)}" r="5.5" data-tip="${escape(`${testName(d.t)}, ${database(d.t.backend)}, ${clients(d.t)}\n\tQuackapi\tFastAPI\nRequests/s\t${number(a.rps)}\t${number(b.rps)}\n${words}, ${unit}\t${number(get(a))}\t${number(get(b))}`)}"/>` }).join('') + '</svg></div>' }
+}
+const scatters = costMeasures.map(m => ({ key: m[0], name: m[1], ...scatterOf(m) }))
+const scatterSection = paired.filter(theirs).length < 12 ? '' : `<section id="costs"><div class="heading"><h2>Speed, and what it costs</h2><div class="switch" role="group" aria-label="Cost">${scatters.map((s, i) => `<button type="button" data-switch="cost" data-show="${s.key}" aria-pressed="${i === 0}">${s.name}</button>`).join('')}</div></div>` +
+  scatters.map((s, i) => `<div data-part="cost" data-key="${s.key}"${i ? ' hidden' : ''}><p>${s.words}</p><p class="quiet small">Each dot is a test. To the right Quackapi is faster, and further up it uses less. 2× up means half of what FastAPI uses.</p>${s.svg}</div>`).join('') +
+  `<p class="keys small"><span><i class="key round quackapi"></i>better on both</span><span><i class="key round other"></i>one of the two</span><span><i class="key round fastapi"></i>FastAPI better on both</span></p></section>`

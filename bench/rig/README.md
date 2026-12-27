@@ -100,7 +100,8 @@ taskset -c "$RUNNER_CPUS" "$RUNNER_BIN" -unsigned "$RIG_DIR/rig.duckdb" -cmd "LO
 It picks tests and servers in its first two CTEs and logs its run, servers and statements like `rig.sql`. `perf` counts CPU time, context switches and system calls
 over the whole load and samples the server's stacks in the middle of it. The community extension
 [`quack_flamegraph`](https://github.com/kevintruong/quack-flamegraph) reads the stacks. `profiles`
-has the same key columns as `calls`, and these views read it:
+has the same key columns as `calls`, and these views read it. To see what a change took away, pick both builds in `picked_servers`: the page
+then puts their CPU time side by side.
 
 | View | What it shows |
 |---|---|
@@ -143,6 +144,7 @@ It is on by default: open http://127.0.0.1:8200/live during a run. `LIVE` in `en
 |---|---|
 | empty | Samples every server from outside |
 | `inside` | Also asks each quackapi about its running requests. For finding causes, not for numbers you publish |
+| `flame` | Also samples the stacks of the quackapi under load for a second at a time, and draws them as a flame graph. It needs `perf` (`PERF_BIN`) and `-cmd "LOAD $LOAD_FLAMEGRAPH"`, and it slows the server while it samples |
 | `off` | No samples |
 
 To open both pages after a run has ended, use the usual command without `-f serve.sql -f rig.sql`, and end it with
@@ -190,8 +192,20 @@ otherwise build it like `quack_flamegraph` above, with nothing to change in `Car
 ## The dashboard
 
 `dashboard.sql` adds a page that answers, for each run: is quackapi faster, on which tests, by how much, how sure is that, and
-how each build changed it. A test opens to its latency, errors, every repeat and where the CPU time went. It needs
-[`quickjs`](https://github.com/Query-farm/quickjs), which draws the charts, beside tera.
+what each fix changed. It needs [`quickjs`](https://github.com/Query-farm/quickjs), which draws the charts, beside tera.
+
+| Section | What it shows | Where its numbers come from |
+|---|---|---|
+| Overview | The same test on every kind of data, as a grid of ratios | `speeds_against_fastapi` |
+| History | Every full run (50 repeats or more), as bars, lines and in 3D | `milestones` |
+| Fixes | What each change did to every test it ran on, before and after | `fixes`, `fix_effects` |
+| Every test | Ratio and range, with a filter. A test opens to latency, errors and the ratio of every repeat | `dashboard_data` |
+| More clients, Cost | Both servers by number of connections, and speed beside memory, latency and CPU | `server_speeds` |
+| Flame graph | Where one request's CPU time goes, for the newest profiled run of each kind of data | `flame_boxes`, `layer_time` |
+
+A fix is one row in `fixes.sql` and one run that had both builds in it, `quackapi` without the change and `quackapi candidate` with it.
+Both ran in turns on one machine, so `fix_effects` compares them repeat by repeat, with the same 95% range as `comparison`. Runs from
+different days are only compared through their ratio to FastAPI, because the machines differ.
 
 The usual command serves it at `/`, and `/?run=<RUN_ID>` shows an older run. Every request reads the tables again, so a new run
 needs nothing more.

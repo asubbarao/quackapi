@@ -1,0 +1,6 @@
+{# Samples a server for one second into a folded file that live_flame.tera reads. Row: state_path, perf_bin. #}
+SELECT content FROM read_text($src$
+    {{ perf_bin }} record -q -e cpu-clock -F 99 --call-graph dwarf,32768 -m 16M -p "$(pgrep -d, -s "$(cat {{ state_path }}.pid)")" -o {{ state_path }}.live-perf -- sleep 1 >&2 &&
+    {{ perf_bin }} report -i {{ state_path }}.live-perf --no-inline --no-children -s comm -F sample --stdio -g folded,0,caller,function,count 2>/dev/null |
+        sed -nE 's/^([0-9]+) (.*)$/\2 \1/p' > {{ state_path }}.live-folded
+    rm -f {{ state_path }}.live-perf; echo done |$src$)
