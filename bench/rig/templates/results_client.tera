@@ -1,0 +1,165 @@
+{# What the results page does in the browser: switches, the filter, the 3D view and the flame graph. Plain text, no row. #}
+<script>
+{
+  const all = (query, root = document) => [...root.querySelectorAll(query)], one = id => document.getElementById(id)
+  const probe = document.body.appendChild(document.createElement('i'))
+  probe.hidden = true
+  const colourOf = name => { probe.style.color = `var(${name})`; return getComputedStyle(probe).color }      // a canvas needs the colour itself
+
+  for (const button of all('[data-pick]')) button.addEventListener('click', () => {
+    for (const other of all('[data-pick]')) other.setAttribute('aria-pressed', other === button)
+    for (const part of all('.for-build')) part.hidden = part.dataset.build !== button.dataset.pick
+  })
+  // A group of buttons that shows one part of several.
+  document.addEventListener('click', event => {
+    const button = event.target.closest('[data-switch]')
+    if (!button) return
+    for (const other of all(`[data-switch="${button.dataset.switch}"]`)) other.setAttribute('aria-pressed', other === button)
+    for (const part of all(`[data-part="${button.dataset.switch}"]`)) part.hidden = part.dataset.key !== button.dataset.show
+    if (button.dataset.show === '3d') landscape()
+  })
+
+  // The filter over the list of tests: words and a verdict.
+  const find = one('find-test')
+  if (find) {
+    let verdict = ''
+    const apply = () => {
+      const words = find.value.toLowerCase().split(/\s+/).filter(Boolean)
+      let shown = 0
+      for (const row of all('#tests [data-words]')) {
+        row.hidden = !(words.every(w => row.dataset.words.includes(w)) && (!verdict || row.dataset.verdict === verdict))
+        shown += row.hidden ? 0 : 1
+      }
+      for (const group of all('#tests [data-store]')) group.hidden = !all('[data-words]', group).some(row => !row.hidden)
+      one('found').textContent = words.length || verdict ? `${shown} ${shown === 1 ? 'test' : 'tests'}` : ''
+    }
+    find.addEventListener('input', apply)
+    for (const button of all('[data-verdict-pick]')) button.addEventListener('click', () => {
+      verdict = button.dataset.verdictPick
+      for (const other of all('[data-verdict-pick]')) other.setAttribute('aria-pressed', other === button)
+      apply()
+    })
+  }
+
+  // The 3D view: a column per test and full run. Drawn back to front, so nearer columns cover farther ones.
+  let started = false
+  function landscape() {
+    if (started) return
+    started = true
+    const canvas = one('landscape'), read = one('landscape-read'), { runs, tests } = JSON.parse(one('journeys').textContent)
+    let turn = -0.34, lift = 0.52, hover = null, faces = []
+    const wide = 10, deep = 1.5, high = 1.05, rowGap = deep * 1.35
+    const height = ratio => Math.max(-2, Math.min(4, Math.log2(ratio))) * high
+    const gaps = []; let at = 0
+    tests.forEach((t, i) => { if (i && t.f !== tests[i - 1].f) at += 3; gaps.push(at++) })
+    const step = wide * 1.5 / at, xOf = i => gaps[i] * step - wide * 0.75, zOf = r => (r - (runs.length - 1) / 2) * rowGap
+    const draw = () => {
+      const box = canvas.getBoundingClientRect(), scale = devicePixelRatio || 1
+      if (!box.width) return
+      canvas.width = box.width * scale; canvas.height = box.height * scale
+      const c = canvas.getContext('2d'); c.setTransform(scale, 0, 0, scale, 0, 0); c.clearRect(0, 0, box.width, box.height)
+      const cosT = Math.cos(turn), sinT = Math.sin(turn), cosL = Math.cos(lift), sinL = Math.sin(lift)
+      const left = xOf(0) - step, right = xOf(tests.length - 1) + 2 * step, back = zOf(0) - deep * 0.6, front = zOf(runs.length - 1) + deep * 0.6
+      const flat = (x, y, z) => [x * cosT + z * sinT, -y * cosL + (-x * sinT + z * cosT) * sinL]
+      // As large as the canvas allows from this side.
+      const corners = [left, right].flatMap(x => [-2 * high, 4 * high].flatMap(y => [back, front].map(z => flat(x, y, z)))), us = corners.map(p => p[0]), vs = corners.map(p => p[1])
+      const zoom = Math.min((box.width - 64) / (Math.max(...us) - Math.min(...us)), (box.height - 30) / (Math.max(...vs) - Math.min(...vs)))
+      const shiftX = box.width / 2 - 18 - zoom * (Math.max(...us) + Math.min(...us)) / 2, shiftY = box.height / 2 - zoom * (Math.max(...vs) + Math.min(...vs)) / 2
+      const spot = (x, y, z) => { const [u, v] = flat(x, y, z); return [shiftX + u * zoom, shiftY + v * zoom] }
+      const ink = colourOf('--ink'), quiet = colourOf('--quiet'), rule = colourOf('--rule'), ground = colourOf('--ground'), blue = colourOf('--quackapi'), orange = colourOf('--fastapi')
+      const shape = points => { c.beginPath(); points.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y)); c.closePath() }
+      const behind = cosT > 0 ? back : front
+      // Lines on the back wall say how high a column is.
+      c.font = '12px "IBM Plex Sans", sans-serif'; c.lineWidth = 1
+      for (const power of [-2, -1, 1, 2, 3, 4]) {
+        const [x1, y1] = spot(left, power * high, behind), [x2, y2] = spot(right, power * high, behind)
+        c.strokeStyle = rule; c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke()
+        c.fillStyle = quiet; c.textAlign = 'left'; c.fillText(power < 0 ? `1/${2 ** -power}×` : `${2 ** power}×`, Math.min(x1, x2) + 2, (x1 < x2 ? y1 : y2) - 3)
+      }
+      const columns = []
+      tests.forEach((t, i) => t.r.forEach((ratio, r) => { if (ratio != null) columns.push({ i, r, ratio, x: xOf(i), z: zOf(r) }) }))
+      const far = o => -o.x * sinT + o.z * cosT
+      columns.sort((a, b) => far(a) - far(b))
+      faces = []
+      const column = o => {
+        const h = height(o.ratio), x1 = o.x, x2 = o.x + step * 0.82, z1 = o.z - deep * 0.3, z2 = o.z + deep * 0.3, low = Math.min(0, h), top = Math.max(0, h)
+        const frontZ = cosT > 0 ? z2 : z1, sideX = sinT > 0 ? x1 : x2, colour = o.ratio >= 1 ? blue : orange, lit = hover && hover.i === o.i
+        const face = (points, shade) => { shape(points); c.fillStyle = colour; c.globalAlpha = 1; c.fill(); c.fillStyle = shade > 0 ? '#ffffff' : '#000000'; c.globalAlpha = Math.abs(shade); c.fill(); c.globalAlpha = 1 }
+        const faceFront = [spot(x1, low, frontZ), spot(x2, low, frontZ), spot(x2, top, frontZ), spot(x1, top, frontZ)]
+        const faceSide = [spot(sideX, low, z1), spot(sideX, low, z2), spot(sideX, top, z2), spot(sideX, top, z1)]
+        const faceTop = [spot(x1, top, z1), spot(x2, top, z1), spot(x2, top, z2), spot(x1, top, z2)]
+        face(faceSide, lit ? 0.1 : -0.3); face(faceFront, lit ? 0.35 : -0.08); face(faceTop, lit ? 0.6 : 0.28)
+        faces.push({ o, shapes: [faceSide, faceFront, faceTop] })
+      }
+      const floor = () => { shape([spot(left, 0, back), spot(right, 0, back), spot(right, 0, front), spot(left, 0, front)]); c.globalAlpha = 0.18; c.fillStyle = ground; c.fill(); c.globalAlpha = 1; c.strokeStyle = quiet; c.stroke() }
+      // From above, what hangs below the floor is seen through it.
+      columns.filter(o => o.ratio < 1).forEach(column); floor(); columns.filter(o => o.ratio >= 1).forEach(column)
+      c.fillStyle = ink; c.font = '500 12px "IBM Plex Sans", sans-serif'; c.textAlign = 'left'
+      runs.forEach((run, r) => { const [x, y] = spot(right + step, 0, zOf(r)), text = run.day; c.fillText(text, Math.min(x + 3, box.width - c.measureText(text).width - 2), y + 4) })
+      c.textAlign = 'center'
+      const written = []
+      for (const f of [...new Set(tests.map(t => t.f))]) { const list = tests.map((t, i) => [t, i]).filter(([t]) => t.f === f).map(([, i]) => i), [x, y] = spot((xOf(list[0]) + xOf(list[list.length - 1])) / 2, 0, (cosT > 0 ? front : back) + (cosT > 0 ? 1.1 : -1.1)); half = c.measureText(f).width / 2 + 3; if (!written.some(w => Math.abs(w[0] - x) < w[2] + half && Math.abs(w[1] - y) < 13)) { written.push([x, y, half]); c.fillText(f, x, y + 10) } }
+    }
+    const inside = ([x, y], points) => { let hit = false; for (let i = 0, j = points.length - 1; i < points.length; j = i++) if ((points[i][1] > y) !== (points[j][1] > y) && x < (points[j][0] - points[i][0]) * (y - points[i][1]) / (points[j][1] - points[i][1]) + points[i][0]) hit = !hit; return hit }
+    const point = event => {
+      const box = canvas.getBoundingClientRect(), spotAt = [event.clientX - box.left, event.clientY - box.top]
+      const hit = [...faces].reverse().find(f => f.shapes.some(points => inside(spotAt, points)))?.o ?? null
+      if ((hit?.i ?? -1) !== (hover?.i ?? -1)) { hover = hit; draw() }
+      const t = hit && tests[hit.i]
+      canvas.dataset.tip = t ? `${t.n}, ${t.f}\n${runs.map((run, r) => t.r[r] == null ? '' : `${run.day}, ${run.build}\t${t.r[r].toFixed(2)}×`).filter(Boolean).join('\n')}` : ''
+      read.textContent = t ? `${t.n}, ${t.f}: ${t.r.filter(v => v != null).map(v => v.toFixed(2) + '×').join(', then ')}` : ''
+    }
+    let drag = null
+    canvas.addEventListener('pointerdown', event => { drag = [event.clientX, event.clientY]; canvas.setPointerCapture(event.pointerId); point(event) })
+    canvas.addEventListener('pointerup', () => { drag = null })
+    canvas.addEventListener('pointercancel', () => { drag = null })
+    canvas.addEventListener('pointermove', event => {
+      if (!drag) return point(event)
+      turn += (event.clientX - drag[0]) * 0.006; lift = Math.max(0.12, Math.min(1.35, lift + (event.clientY - drag[1]) * 0.005)); drag = [event.clientX, event.clientY]; canvas.dataset.tip = ''; requestAnimationFrame(draw)
+    })
+    canvas.addEventListener('keydown', event => {
+      const move = { ArrowLeft: [-0.1, 0], ArrowRight: [0.1, 0], ArrowUp: [0, 0.08], ArrowDown: [0, -0.08] }[event.key]
+      if (move) { event.preventDefault(); turn += move[0]; lift = Math.max(0.12, Math.min(1.35, lift + move[1])); draw() }
+    })
+    new ResizeObserver(draw).observe(canvas)
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw)
+    draw()
+  }
+
+  // The flame graph: boxes as [depth, start, width, name, kind], in µs per request.
+  if (one('flame-data')) {
+    const { kinds, groups, names, flames } = JSON.parse(one('flame-data').textContent), graph = one('flame'), read = one('flame-read'), pick = one('flame-test'), search = one('flame-find')
+    let flame = flames[0], zoom = null
+    const µs = value => value >= 100 ? Math.round(value).toLocaleString('en') : +value.toPrecision(2)
+    const draw = () => {
+      const [from, width] = zoom ? [zoom[1], zoom[2]] : [0, flame.total], wanted = search.value.trim().toLowerCase(), narrow = graph.clientWidth
+      const seen = flame.b.filter(b => b[1] < from + width * 0.9999 && b[1] + b[2] > from + width * 0.0001 && b[2] / width * narrow > 1.2)
+      // Frames that every shown box sits on say nothing, so the graph starts where it first splits.
+      const base = zoom ? zoom[0] : Math.max(1, Math.min(...seen.filter(b => b[2] < flame.total * 0.97).map(b => b[0])) - 1), shown = seen.filter(b => b[0] >= base), top = Math.max(...shown.map(b => b[0]))
+      graph.style.height = (top - base + 1) * 20 + 'px'
+      let found = 0, foundTo = -1
+      graph.replaceChildren(...shown.map(b => {
+        const box = document.createElement('button'), left = Math.max(b[1], from), right = Math.min(b[1] + b[2], from + width), name = names[b[3]], hit = wanted && name.toLowerCase().includes(wanted)
+        if (hit && b[1] >= foundTo) { found += b[2]; foundTo = b[1] + b[2] }
+        box.type = 'button'; box.className = kinds[b[4]] + (wanted && !hit ? ' faint' : ''); box.textContent = (right - left) / width * narrow > 34 ? name : ''
+        box.style.cssText = `left:${100 * (left - from) / width}%;width:${100 * (right - left) / width}%;bottom:${(b[0] - base) * 20}px`
+        box.dataset.tip = `${name}\nCPU per request\t${µs(b[2])} µs\nShare\t${(100 * b[2] / flame.total).toFixed(1)}%\nPart of\t${groups[b[4]].toLowerCase()}`
+        box.setAttribute('aria-label', box.dataset.tip.replace(/[\n\t]/g, ' '))
+        box.onclick = () => { zoom = zoom && b[0] === zoom[0] ? null : b; draw() }
+        return box
+      }))
+      read.textContent = wanted ? (found ? `“${search.value.trim()}” takes ${µs(found)} of ${µs(flame.total)} µs, ${(100 * found / flame.total).toFixed(0)}%.` : `No function has “${search.value.trim()}” in its name.`)
+        : zoom ? `${names[zoom[3]]}: ${µs(zoom[2])} of ${µs(flame.total)} µs. Tap the bottom box to go back.` : `${µs(flame.total)} µs of CPU per request, build ${flame.build}${flame.label ? `, ${flame.label}` : ''}.`
+    }
+    const choose = keep => {
+      const list = flames.filter(f => f.test === pick.value)
+      flame = list.find(f => f.build === keep) ?? list[0]; zoom = null
+      one('flame-builds').replaceChildren(...(list.length < 2 ? [] : list.map(f => { const button = document.createElement('button'); button.type = 'button'; button.textContent = `${f.label || f.build}, ${µs(f.total)} µs`; button.setAttribute('aria-pressed', f === flame); button.onclick = () => choose(f.build); return button })))
+      draw()
+    }
+    pick.addEventListener('change', () => choose(flame.build)); search.addEventListener('input', draw)
+    new ResizeObserver(draw).observe(graph.parentElement)
+    choose()
+  }
+}
+</script>

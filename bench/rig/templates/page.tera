@@ -42,9 +42,13 @@ td { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap 
 th, td { padding: 6px 0 6px 14px; border-bottom: 1px solid var(--rule) }
 th:first-child, td:first-child { text-align: left; padding-left: 0 }
 code { font: .8rem/1.5 "IBM Plex Mono", monospace; overflow-wrap: anywhere }
+i.key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 7px } .keys { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 0 8px }
+.plan { background: #f2a600 } .run { background: #00b894 } .postgres { background: #ee7fac } .session { background: #9887ef } .web { background: #6fc276 } .rest { background: #aab3bf }
+.flame { position: relative; overflow: hidden } .flame button { position: absolute; height: 19px; border: 0; border-radius: 0; padding: 0 4px; margin: 0; overflow: hidden; white-space: nowrap; text-align: left; font: 11px/19px "IBM Plex Mono", monospace; color: #14181f; cursor: pointer; box-shadow: inset -1px 0 var(--ground) } .flame button:hover, .flame button:focus-visible { filter: brightness(1.18); outline: 2px solid var(--ink); outline-offset: -2px } .flame .faint { opacity: .22 }
 footer { padding: 48px 0 64px }
 :focus-visible { outline: 2px solid var(--quackapi); outline-offset: 2px }
-#tip { position: fixed; z-index: 9; pointer-events: none; background: var(--ink); color: var(--ground); font-size: .8rem; line-height: 1.4; padding: 6px 10px; border-radius: 4px; max-width: 260px; white-space: pre-line }
+#tip { position: fixed; z-index: 9; pointer-events: none; background: var(--ink); color: var(--ground); font-size: .8rem; line-height: 1.4; padding: 8px 12px; border-radius: 6px; max-width: min(340px, calc(100vw - 16px)); box-shadow: 0 4px 18px #00000033 }
+#tip b { display: block; font-weight: 600; margin-bottom: 2px } #tip table { width: auto; font-size: .8rem } #tip td { border: 0; padding: 1px 0 1px 14px; white-space: normal } #tip td:first-child { padding-left: 0; opacity: .78 } #tip i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px }
 </style>
 </head>
 <body>
@@ -53,17 +57,33 @@ footer { padding: 48px 0 64px }
 <div id="tip" role="status" hidden></div>
 <script>
 {
+// data-tip is text: the first line is the title, a tab splits a line into columns, and [fastapi] at its start draws that server's dot.
   const tip = document.getElementById('tip')
-  const show = event => {
-    const mark = event.target.closest('[data-tip]')
-    tip.hidden = !mark
-    if (!mark) return
-    tip.textContent = mark.dataset.tip
-    tip.style.left = Math.max(8, Math.min(event.clientX + 12, innerWidth - tip.offsetWidth - 8)) + 'px'
-    tip.style.top = (event.clientY > tip.offsetHeight + 24 ? event.clientY - tip.offsetHeight - 14 : event.clientY + 18) + 'px'
+  let shown = null
+  const fill = text => {
+    const [title, ...lines] = text.split('\n'), head = document.createElement('b'), table = document.createElement('table')
+    head.textContent = title
+    for (const line of lines) {
+      const [, server, rest] = line.match(/^(?:\[(\w+)\] )?(.*)$/), row = table.insertRow()
+      for (const cell of rest.split('\t')) row.insertCell().textContent = cell
+      if (server) { const dot = document.createElement('i'); dot.style.background = `var(--${server})`; row.cells[0].prepend(dot) }
+    }
+    tip.replaceChildren(head, table)
   }
-  addEventListener('pointermove', show)
-  addEventListener('pointerdown', show)
+  const place = (x, y) => {
+    tip.style.left = Math.max(8, Math.min(x + 14, innerWidth - tip.offsetWidth - 8)) + 'px'
+    tip.style.top = (y > tip.offsetHeight + 24 ? y - tip.offsetHeight - 14 : y + 18) + 'px'
+  }
+  const show = (mark, x, y) => {
+    const text = mark?.dataset.tip
+    tip.hidden = !text
+    if (!text) { shown = null; return }
+    if (text !== shown) { fill(text); shown = text }
+    place(x, y)
+  }
+  for (const kind of ['pointermove', 'pointerdown']) addEventListener(kind, event => show(event.target.closest?.('[data-tip]'), event.clientX, event.clientY))
+  addEventListener('focusin', event => { const mark = event.target.closest('[data-tip]'); if (mark?.matches(':focus-visible')) { const box = mark.getBoundingClientRect(); show(mark, box.left, box.top) } })
+  addEventListener('keydown', event => { if (event.key === 'Escape') tip.hidden = true })
   addEventListener('scroll', () => { tip.hidden = true }, { passive: true })
 }
 </script>

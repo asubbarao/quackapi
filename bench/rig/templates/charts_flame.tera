@@ -1,0 +1,13 @@
+{# Part of charts.tera: flame graphs of the profiled tests. The client script draws the picked one. #}
+const flames = data.flames ?? []
+const flameName = f => `${testName(f)}, ${/json|plaintext|post|key/.test(f.test) ? 'no table' : database(f.backend)}`
+const flameSection = (() => {
+  if (!flames.length) return ''
+  const names = [], kinds = groups.map(g => g[1]), index = new Map()
+  const nameAt = n => { if (!index.has(n)) { index.set(n, names.length); names.push(n) } return index.get(n) }
+  const packed = flames.map(f => ({ test: flameName(f), build: buildOf(f.version).slice(0, 7), label: f.build ?? '', total: f.total_us, b: f.boxes.map(b => [b.d, b.x, b.w, nameAt(b.n.replace(/^duckdb::/, '')), kinds.indexOf(groups.find(g => g[0] === groupOf(b.l))[1])]) }))
+  const inOrder = [...new Set(packed.map(f => f.test))]
+  return `<section id="flames"><h2>Inside one request</h2><p>A flame graph: the width of a box is CPU time per request, and a box sits on the function that called it. Wide boxes near the top are where the time goes. Tap one to zoom in.</p>` +
+    `<div class="controls"><label>Test <select id="flame-test">${inOrder.map(t => `<option>${escape(t)}</option>`).join('')}</select></label><div class="switch" id="flame-builds" role="group" aria-label="Build"></div><label>Find a function <input id="flame-find" type="search" placeholder="malloc" autocomplete="off"></label></div>` +
+    `${timeKey}<p class="small number" id="flame-read" aria-live="polite">&nbsp;</p><div id="flame" class="flame"></div><script type="application/json" id="flame-data">${JSON.stringify({ kinds, groups: groups.map(g => g[0]), names, flames: packed }).replace(/</g, '\\u003c')}</script></section>`
+})()
