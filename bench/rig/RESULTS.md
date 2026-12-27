@@ -33,8 +33,8 @@ interrupted repeat was thrown away and run again. Each pair ran on one machine, 
 
 - 114 comparisons are faster on both, and 10 are slower on both.
 - Three have opposite verdicts, all small reads on Postgres: `list 20` (1.12, then 0.87), `point lookup` with 32 connections (1.05, then 0.92) and with 256
-  (1.13, then 0.87). Call these level at best. We have not found
-  out why the second half favours FastAPI there. Postgres was restarted along with the machine.
+  (1.13, then 0.87). Call these level at best. See
+  [Fixed after this run](#fixed-after-this-run) for why.
 - For the rest, the ratio mostly moves by less than a quarter. The largest moves are `event stream` (1.16, then 1.66) and the latency tests at `2000/s`, where
   small times are divided (32, then 65 on DuckDB). The full table has both numbers.
 
@@ -60,11 +60,34 @@ In 9 of these 14, quackapi reaches at least 0.90 times FastAPI.
 | Postgres | `filtered search` | 32 | 0.98 | 0.96 to 0.99 | 0.95 | 0.99 | 0.98 |
 
 - **Small MySQL queries.** DuckDB's `mysql` extension prepares, executes and closes a statement for each request. asyncmy sends one query.
-- **`join 20` on Postgres.** Postgres plans the join again for every request (`pgbench` takes 0.22 ms this way and 0.11 ms with a prepared statement).
-  DuckDB's `postgres` extension has no way to keep a prepared statement with parameters; asyncpg does.
-- **`lookup during a report` on Postgres.** The test counts only the lookups. Through quackapi, Postgres plans the report with its parameter's value and gives it a
-  parallel worker, so reports finish sooner and leave less of its core for the lookups.
-- **`insert` and `filtered search` on Postgres, `join 100k` on SQLite.** Not profiled yet. `insert` was level on the first machine.
+- **`join 20`, `lookup during a report` and `insert` on Postgres.** Better since, see the next section.
+- **`filtered search` on Postgres, `join 100k` on SQLite.** Not profiled yet.
+
+## Fixed after this run
+
+Small Postgres reads fell behind on the second machine because of what Postgres had to do. DuckDB's `postgres` extension sends a statement in three round
+trips, and Postgres parses it twice and plans it every time. Postgres has one core here. On the second machine it was up to 98% busy with quackapi's
+requests, while quackapi left about a quarter of its own two cores idle. asyncpg keeps a prepared statement and sends one message.
+
+quackapi now has Postgres keep the statement on the connections it keeps. Run `2026-12-27-plan-small` has both builds side by side on the second machine,
+20 repeats, no failed requests:
+
+| Test | Connections | Times FastAPI before | After | 95% range |
+|---|---|---|---|---|
+| `point lookup` | 1 | 1.07 | 1.17 | 1.14 to 1.19 |
+| `point lookup` | 32 | 0.97 | 1.16 | 1.10 to 1.20 |
+| `point lookup` | 256 | 0.84 | 1.17 | 1.11 to 1.27 |
+| `lookup during a report` | 32 | 0.74 | 1.09 | 1.06 to 1.18 |
+| `list 20` | 32 | 0.90 | 1.08 | 1.00 to 1.17 |
+| `join 20` | 32 | 0.77 | 0.86 | 0.81 to 0.90 |
+| `insert` | 32 | 0.93 | 1.18 | 1.10 to 1.23 |
+| `response 120 B` | 32 | 0.84 | 1.07 | 0.96 to 1.11 |
+| `response 1 KB` | 32 | 1.02 | 1.19 | 1.07 to 1.24 |
+| `every type` | 32 | 1.23 | 1.37 | 1.30 to 1.49 |
+| `50 columns` | 32 | 1.02 | 1.03 | 0.96 to 1.14 |
+
+`aggregate 100k` and `filtered search` stayed level with FastAPI (run `2026-12-27-plan-heavy`). `join 20` is still behind: the extension still makes three
+round trips.
 
 ## What changed since the run of the day before
 
@@ -313,6 +336,6 @@ both get the same two cores, and FastAPI gets a process for each.
 
 ## Worth doing next
 
-1. Find out why small Postgres reads fall behind FastAPI on the second machine, starting with `list 20`.
-2. Profile `list 20` on MySQL (0.80). The larger gap, `join 20` on Postgres (0.74), needs prepared statements in the `postgres` extension.
+1. Run everything 100 times with the Postgres fix above, on one machine.
+2. Profile `list 20` on MySQL (0.80).
 3. Repeat on a larger machine that nobody else uses, with the load generator on a second one. Here the generator limits the fastest test.

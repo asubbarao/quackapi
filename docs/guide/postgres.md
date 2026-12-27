@@ -62,6 +62,14 @@ SET GLOBAL quackapi_keep_database_sessions = false;
 Every request then starts with a clean Postgres session, as routes over attached
 tables always do.
 
+On a connection that it keeps, quackapi also has Postgres prepare the statement of such a route, so that Postgres does
+not plan it again for every request. From then on the values arrive as `EXECUTE quackapi_…('42')`, so they can be
+seen in `pg_stat_activity` and in a log of statements.
+
+Behind a proxy that hands a session to another client after each transaction, such as PgBouncer with
+`pool_mode = transaction`, don't use `use_transaction := false`: DuckDB's extension sends a statement in several
+steps, and without a transaction around them they can land in different sessions and return another request's rows.
+
 Postgres stops the statement of such a route when the request's time is up: quackapi sets `statement_timeout` to the
 route's `TIMEOUT`, or to the server's `query_timeout_ms`, unless the session already has a shorter one. It can't do
 that for a handler that DuckDB plans, such as one over an attached table. There the client gets its `504` and the
