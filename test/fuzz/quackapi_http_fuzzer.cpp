@@ -127,8 +127,12 @@ void StopServer() {
 			duckdb::Connection con(*database);
 			Run(con, "SELECT * FROM quackapi_stop(wait := true)");
 		}
+		duckdb::weak_ptr<duckdb::DatabaseInstance> instance(database->instance);
 		delete database;
 		database = nullptr;
+		if (!instance.expired()) {
+			Fail("shutdown: something still holds the database, which would close later, on the main thread");
+		}
 	}).join();
 }
 
