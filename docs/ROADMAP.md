@@ -3,7 +3,7 @@
 What we are doing to quackapi, in what order, what we decided not to do, and what is done.
 The goal: the DuckDB community extension listing, with a rigorous FastAPI comparison as its evidence.
 
-Reviewed at main `e363a3b` on 2026-12-23. Statuses last updated on 2026-12-25 at main `7f7725a`.
+Reviewed at main `e363a3b` on 2026-12-23. Statuses last updated on 2026-12-30 at main `4dcafcc`.
 
 ## How to keep this file current
 
@@ -107,7 +107,7 @@ These went beyond FastAPI when they were planned. All are on main except A2.
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
 | A1 | Arrow both ways: streamed answers, and `BODY ARROW` with `quackapi_body()` | `INSERT INTO t SELECT * FROM quackapi_body()` loads an upload in one statement. Done, PR 109. | M | F7's streaming |
-| A2 | Parquet, CSV and NDJSON request bodies through `quackapi_body()` | The same for people who have files. DuckDB's readers want a file, so the body needs an in-memory one that only its own request can open. | M | A1 |
+| A2 | Parquet, CSV and NDJSON request bodies through `quackapi_body()` | Now part of [C3](#next-features-routes-that-do-more-than-a-query). | M | A1 |
 | G1 | GraphQL over tables and routes. Done. | Related rows, filters, paging, totals, groups, writes and introspection, read by one SQL statement per query. [Guide](guide/graphql.md). What was left out is [below](#left-out-of-graphql). | L | none |
 | N1 | Handlers with several statements in one transaction. Built (99): [`AS $$ …; … $$`](guide/routes-and-params.md#several-statements-in-one-route). | A handler is one statement, and DuckDB has no data-modifying CTEs, so "insert an order and its lines" cannot be one route. In FastAPI that is ordinary code. Check first what an exec route already does with several statements. | M | R1 |
 | N2 | API key lifecycle and usage. Done, PR 111. | Keys can only be added. Add expiry, scopes, revoke, rotate and a listing; quotas per key per day or month; and a usage table per key and route. FastAPI needs three add-ons for this. Here usage is a table anyone can query. | M | none |
@@ -132,6 +132,30 @@ These went beyond FastAPI when they were planned. All are on main except A2.
 | Types for `STRUCT`, `LIST` and `MAP` columns | They are `JSON`. Types for them would need names that nobody chose. |
 | Tables outside the schema `main` | A view in `main` does it. |
 | Federation | It joins the schemas of several services behind a gateway. Nobody has asked. |
+
+## Next features: routes that do more than a query
+
+Chosen on 2026-12-30, at main `4dcafcc`, after trying what a handler can do today with a shell command, another server and a
+posted body. All of it works with the `shellfs` extension and `quackapi_post`, and three things are wrong with it:
+
+- A value from the request becomes part of a shell command: `/host/:h` with `read_text('echo ' || $h || ' |')` runs
+  `id` when asked for `/host/$(id)`.
+- A command outlives its request: after a 504 at 1 second, `sleep 5` was still running.
+- The command and its error text go to the client, and its exit code and stderr cannot be read.
+
+Self-dispatch, lanes (shared rate and concurrency limits) and queues that run their own SQL are being built at the same time,
+as SD1 to SD3.
+
+| ID | Item | Why | Size | Status |
+|----|------|-----|------|--------|
+| C1 | Run a program from a handler: `quackapi_run(['git', 'log', …], stdin := $body)`, and its output line by line while it runs | A list of arguments and no shell, so no value can become a command. Off until the operator names the programs. Stopped with its request. Exit code, stdout and stderr come back as columns. | M | in progress |
+| C2 | Call another server with any method, try again when it is busy, and pass its answer on while it arrives | Only GET and POST exist. The guide says that an LLM's answer cannot be passed on as it is written; that is the most common AI route there is. | M | in progress |
+| C3 | Uploads kept on disk, and Parquet, CSV and NDJSON bodies through `quackapi_body()` (this is A2) | A body is held in memory, so a 2 GB video needs 2 GB. With C1, an upload can go straight to a program such as `ffmpeg`. | L | in progress |
+| C4 | Reload the API when its SQL file changes | `fastapi dev` does it. Here definitions follow a transaction, so a file with a mistake can leave the running API as it was, and no connection drops. | M | in progress |
+| C5 | Sign-in with GitHub, and other OAuth2 providers without OpenID Connect | Listed as not built. | S to M | in progress |
+| C6 | Sign-in for AI assistants without an identity provider | Hosted assistants only connect to MCP servers that offer OAuth. Today that needs Auth0 or similar; quackapi already has users, passwords, sessions and signed tokens. | M | in progress, after C5 |
+| C7 | SQL functions from another service's OpenAPI document | Point at the document and call `github.get_repo('duckdb', 'duckdb')` in any handler or query. The reverse of what quackapi does for its own routes. | M | in progress, after C2 |
+| C8 | One mount in front of several servers | Share requests between them, skip one that is down, try the next. For moving from FastAPI with more than one worker machine. | M | in progress |
 
 ## Refactor, release and upstream
 
@@ -220,6 +244,9 @@ Where FastAPI has no equivalent, record that as a row. Do not drop the test.
 | TPC-H, taxi trips or another public data set | They measure DuckDB, not the server in front of it, and need a download. The rig's own tables already cover joins, skew and size. |
 | 100 million rows or more | 10 million already reach the disk. More rows would measure the disk. |
 | Lookups after a long run of updates | Tried by hand: after 30,000 and 62,000 updates without a restart, lookups ran at 3,397 and 2,354 requests/s, against 2,085 and 2,790 before. That is noise, not a trend. |
+| A shell in a route by default | `quackapi_run` takes a list of arguments and runs only programs that the operator named (C1). Pipes and globs need a shell; `shellfs` has one for commands without request values. |
+| TLS to the servers behind a mount | It needs a TLS client in quackapi, see F14. A proxy next to it does it. |
+| Suggestions for slow routes | `quackapi_routes()` already says why a route is slow (F8). Turning that into changes belongs to the improvement loops, which are SQL on top. |
 
 ## Done
 
