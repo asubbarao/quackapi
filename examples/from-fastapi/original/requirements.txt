@@ -1,4 +1,4 @@
-fastapi>=0.115
+fastapi==0.170.8
 uvicorn>=0.30
 sqlalchemy>=2.0
 pyjwt>=2.8
