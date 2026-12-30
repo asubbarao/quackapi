@@ -339,15 +339,8 @@ jobs:
           c++ -std=c++17 -pthread -Wall -Wextra -Werror -isystem duckdb/src/include -isystem duckdb/third_party/re2 -Ithird_party/httplib test/cpp/quackapi_websocket_test.cpp -Lbuild/release/src -lduckdb -Wl,-rpath,"$PWD/build/release/src" -o /tmp/quackapi-websocket-test
           /tmp/quackapi-websocket-test
 
-      - name: Verify benchmark correctness gates
-        run: |
-          python3 bench/test_bench_config.py
-          bash bench/test_harness.sh
-          bash bench/test_report.sh
-          python3 test/conformance/test_driver.py
-
-      - name: Measure large JSON and Arrow responses
-        run: ./build/release/duckdb -no-agent -unsigned -bail -json -f bench/large_response.sql
+      - name: Verify the conformance driver
+        run: python3 test/conformance/test_driver.py
 
       # run.sh decodes Arrow responses with pyarrow through uv.
       - name: Install uv

@@ -1,5 +1,7 @@
 # DuckDB `postgres` ATTACH under concurrency
 
+> The scripts and `bench/` files named here were removed on 2026-12-30 with the first benchmark harness.
+
 Research note for the quackapi vs FastAPI bench. Question: does a naive
 `ATTACH … (TYPE postgres)` open a **single** Postgres connection and serialize
 all concurrent HTTP workers behind it?

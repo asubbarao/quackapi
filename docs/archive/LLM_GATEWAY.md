@@ -1,5 +1,7 @@
 # LLM gateway: the outbound-HTTP latency cliff
 
+> The scripts and `bench/` files named here were removed on 2026-12-30 with the first benchmark harness. Their routes are now tests of the benchmark: `bench/setup_upstream.sql`.
+
 Research note for the quackapi vs FastAPI bench. Question: why did the LLM-gateway
 route (`bench/llm_routes.sql`) reportedly show ~1235ms p50 against FastAPI's ~2.2ms —
 a gap three orders of magnitude wide, on a workload quackapi should win?
