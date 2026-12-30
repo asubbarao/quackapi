@@ -105,6 +105,10 @@ came between. Each was measured side by side with the build before it, 20 repeat
 | `insert a row`, SQLite | `95358b9` | 1.38 | 2.78 | 2.95 |
 | `update a row`, SQLite | `95358b9` | 1.40 | 2.76 | 2.83 |
 
+In the three DuckDB rows the build before had 32 workers and the build after had 8, because of a mistake in the setup that is now corrected. That alone is worth
+about 10% on `upload 1 MB` and 15% on `body 1 MB` (8 workers beside 32 on one build, 8 repeats on 2026-12-30, and about 7% on the middle one of 32 tests), so the
+changes did less than these rows show. The last column is not affected.
+
 - `83229a5`: a check that runs before DuckDB's optimizer copied every value of a request twice more, also without any row policy. It came with `35cda5a`.
 - `e731811`: DuckDB copied the whole file for each field of it that a route reads, such as `$file.filename`. `$file.content` is now a parameter of its own.
 - `8a1556a`: a route that calls `encode` reset its Postgres connection after each request. It now keeps it, as other routes do.
@@ -112,7 +116,7 @@ came between. Each was measured side by side with the build before it, 20 repeat
 
 **The engine build.** Until this run, quackapi ran inside a DuckDB that we compiled, and FastAPI used the official Python package. Both are DuckDB 2.0.0 from the
 same commit (`d54cbbe3df`), but ours is slower. People load the extension into the official DuckDB, so the rig now does the same. Run `2026-12-26-engine`
-has quackapi `95358b9` both ways, 20 repeats, 32 connections:
+has quackapi `95358b9` both ways, 20 repeats, 32 connections. On DuckDB data our build also had 32 workers and the official one 8, worth about 7%:
 
 <details>
 <summary>15 tests on both builds</summary>

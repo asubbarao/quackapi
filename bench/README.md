@@ -50,6 +50,15 @@ LOAD_CANDIDATE="'/tmp/new/quackapi.duckdb_extension'" CANDIDATE_LABEL='my change
 
 To put the change on the results page, add a row to `project_fixes` in `pages.sql` with the name of that run.
 
+## Check the answers
+
+`check_answers.sh` builds the data in a temporary folder, asks both sides every request once without load, and fails if an answer differs. CI runs it on
+every pull request, for all kinds of data except MySQL and the ten million rows.
+
+```bash
+PYTHON_BIN=venv/bin/python PG_DSN=postgresql://bench@127.0.0.1:5433/answers bench/check_answers.sh DUCKDB QUACKAPI_EXTENSION ../bench-runner/bench-runner
+```
+
 ## What is in this folder
 
 | | |
@@ -175,29 +184,17 @@ First [set up the runner](https://github.com/asubbarao/bench-runner#set-up). Thi
 
 ```bash
 uv venv venv
-uv pip install --python venv/bin/python fastapi==0.168.4 'uvicorn[standard]==0.58.0' pydantic==2.14.4 python-multipart==0.0.37 \
-  asyncpg==0.32.0 'psycopg[binary]==3.3.10' psycopg_pool duckdb==2.0.0 pytz asyncmy==0.3.0 aiohttp==3.14.5
+uv pip install --python venv/bin/python -r requirements.txt
 uv venv cli && uv pip install --python cli/bin/python duckdb-cli==2.0.0   # QUACKAPI_BIN is duckdb_cli/duckdb in its site-packages, not cli/bin/duckdb
 "$RUNNER_BIN" "$BENCH_DB" -f seed.sql -f seed_rich.sql
 "$RUNNER_BIN" "$BIG_DB" -f seed_big.sql   # about 20 seconds and 800 MB
 "$RUNNER_BIN" "$BENCH_DB" -cmd "LOAD $LOAD_SQLITE" -cmd "ATTACH '$SQLITE_DB' AS lite (TYPE sqlite, JOURNAL_MODE 'WAL')" -f seed_sqlite.sql
 "$RUNNER_BIN" "$BENCH_DB" -cmd "LOAD $LOAD_MYSQL" -cmd "ATTACH '$MYSQL_DSN' AS my (TYPE mysql)" -f seed_mysql.sql
+"$RUNNER_BIN" "$BENCH_DB" -cmd "LOAD $LOAD_POSTGRES" -cmd "ATTACH '$PG_DSN' AS pg (TYPE postgres)" -f seed_postgres.sql -f seed_rich_postgres.sql
 mkdir -p "$PARQUET_DIR"
 "$RUNNER_BIN" "$PARQUET_DB" -cmd "LOAD quackapi" -cmd "ATTACH '$BENCH_DB' AS source (READ_ONLY)" -f seed_parquet.sql
 ```
 
-Then copy the data to Postgres:
-
-```sql
-ATTACH 'postgresql://bench@127.0.0.1:5433/bench' AS pg (TYPE postgres);
-CREATE OR REPLACE TABLE pg.world AS FROM world;
-CREATE OR REPLACE TABLE pg.orders AS FROM orders;
-CREATE OR REPLACE TABLE pg.writes AS FROM writes;
-CALL postgres_execute('pg', 'ALTER TABLE world ADD PRIMARY KEY (id)');
-CALL postgres_execute('pg', 'ALTER TABLE orders ADD PRIMARY KEY (id)');
-CALL postgres_execute('pg', 'ANALYZE');
-```
-
-`seed_rich_postgres.sql` copies the richer tables the same way. Where DuckDB's own download site is blocked, PyPI carries its signed
+Where DuckDB's own download site is blocked, PyPI carries its signed
 extensions as `duckdb-extension-sqlite-scanner` and `duckdb-extension-mysql-scanner`; DuckDB checks the signature when it loads them. The `duckdb big` servers need root, or a memory cgroup you may write
 to (`MEMORY_CGROUP`), because the setup limits their memory and empties the page cache before each of their measurements.
