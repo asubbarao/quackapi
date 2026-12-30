@@ -12,6 +12,8 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 
 #include "quackapi_clause.hpp"
+#include "quackapi_jobs.hpp"
+#include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -65,7 +67,8 @@ void EnsureQuackapiJobsTable(DatabaseInstance &db) {
 	       "last_error VARCHAR, "
 	       "delivery_generation BIGINT NOT NULL DEFAULT 0, "
 	       "worker_id VARCHAR, "
-	       "priority INTEGER DEFAULT 0"
+	       "priority INTEGER DEFAULT 0, "
+	       "key VARCHAR"
 	       ")",
 	       "create table");
 	// Existing durable queue tables predate delivery fencing. The generation is
@@ -80,6 +83,7 @@ void EnsureQuackapiJobsTable(DatabaseInstance &db) {
 	RunSQL(con, "UPDATE quackapi_jobs SET delivery_generation = 0 WHERE delivery_generation IS NULL",
 	       "backfill delivery generation");
 	RunSQL(con, "ALTER TABLE quackapi_jobs ADD COLUMN IF NOT EXISTS priority INTEGER DEFAULT 0", "add priority");
+	RunSQL(con, "ALTER TABLE quackapi_jobs ADD COLUMN IF NOT EXISTS key VARCHAR", "add key");
 	RunSQL(con,
 	       "CREATE INDEX IF NOT EXISTS idx_quackapi_jobs_ready "
 	       "ON quackapi_jobs (queue, status, visible_at, id)",
@@ -91,6 +95,9 @@ namespace {
 //===--------------------------------------------------------------------===//
 // CREATE / DROP QUEUE
 //===--------------------------------------------------------------------===//
+
+//! For a queue WITH (run = 'sql') and without `keep`: it adds a row for every run, by itself.
+constexpr int64_t KEEP_SQL_JOBS_SEC = 86400LL * 7;
 
 struct QueueStatement {
 	static constexpr const char *FUNCTION = "quackapi_apply_queue";
@@ -148,14 +155,31 @@ string ApplyQueueOption(QuackapiQueue &queue, const string &key, const string &v
 		queue.keep_sec = milliseconds / 1000;
 		return queue.keep_sec < 1 ? "keep must be at least 1 second" : string();
 	}
+	if (key == "run") {
+		queue.runs_sql = StringUtil::CIEquals(value, "sql");
+		return queue.runs_sql ? string() : "run must be 'sql': the server then runs each payload as SQL";
+	}
+	if (key == "at_once") {
+		const bool valid = QuackapiParseWholeNumber(value, queue.at_once);
+		return !valid || queue.at_once < 1 || queue.at_once > 256 ? "at_once must be between 1 and 256" : string();
+	}
+	if (key == "lane") {
+		queue.lane = value;
+		return value.empty() ? "lane must be the name of a lane" : string();
+	}
+	if (key == "timeout") {
+		static const QuackapiDurationRule RULE {"duration", "timeout must be positive", true, 86400LL * 31};
+		string error;
+		return QuackapiParseDuration(value, RULE, queue.timeout_ms, error) ? string() : "timeout: " + error;
+	}
 	return "Unknown QUEUE option \"" + key +
-	       "\" — expected max_attempts, visibility_timeout, backoff_base_seconds, keep";
+	       "\" — expected max_attempts, visibility_timeout, backoff_base_seconds, keep, run, at_once, lane, timeout";
 }
 
 //! Grammar:
 //!   CREATE [OR REPLACE] QUEUE <name>
 //!     [WITH ( max_attempts=<n> , visibility_timeout='30s'|30 , backoff_base_seconds=<n> ,
-//!            keep='168h' )]
+//!            keep='168h' , run='sql' , at_once=<n> , lane=<name> , timeout='1h' )]
 //!   DROP QUEUE <name>
 ParserExtensionParseResult QueueDdlParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -180,10 +204,23 @@ ParserExtensionParseResult QueueDdlParse(ParserExtensionInfo *, const string &qu
 		return ParserExtensionParseResult("Queue name must be an identifier ([A-Za-z0-9_-]+)");
 	}
 	if (QuackapiConsumeKeyword(rest, "WITH")) {
-		auto error = QuackapiConsumeOptions(
-		    rest, [&](const string &key, const string &value) { return ApplyQueueOption(queue, key, value); });
+		string only_with_run;
+		auto error = QuackapiConsumeOptions(rest, [&](const string &key, const string &value) {
+			if (key == "at_once" || key == "lane" || key == "timeout") {
+				only_with_run = key;
+			}
+			return ApplyQueueOption(queue, key, value);
+		});
 		if (!error.empty()) {
 			return ParserExtensionParseResult(error);
+		}
+		if (!only_with_run.empty() && !queue.runs_sql) {
+			return ParserExtensionParseResult(only_with_run +
+			                                  " needs run = 'sql': other queues are worked by who calls "
+			                                  "quackapi_dequeue");
+		}
+		if (queue.runs_sql && queue.keep_sec == 0) {
+			queue.keep_sec = KEEP_SQL_JOBS_SEC;
 		}
 		if (!rest.empty()) {
 			return ParserExtensionParseResult("Unexpected tokens after WITH options");
@@ -205,9 +242,20 @@ string QueueStatement::Apply(ClientContext &context) {
 	}
 	// Durable jobs table lives in the user's catalog / .db file.
 	EnsureQuackapiJobsTable(*context.db);
+	if (queue.runs_sql) {
+		QuackapiEnsureQueueRunsTable(*context.db);
+		if (!queue.lane.empty()) {
+			state.Lanes().Get(queue.lane);
+		}
+	}
 	state.AddQueue(queue, or_replace);
-	return StringUtil::Format("Queue %s: max_attempts=%d visibility_timeout=%ds", queue.name, queue.max_attempts,
-	                          queue.visibility_timeout_sec);
+	auto message = StringUtil::Format("Queue %s: max_attempts=%d visibility_timeout=%ds", queue.name,
+	                                  queue.max_attempts, queue.visibility_timeout_sec);
+	if (queue.runs_sql) {
+		message += StringUtil::Format(" run=sql at_once=%d", queue.at_once);
+		state.JobSignal()->Notify();
+	}
+	return message;
 }
 
 //===--------------------------------------------------------------------===//
@@ -228,7 +276,7 @@ QuackapiQueue RequireQueue(DatabaseInstance &db, const Value &name) {
 }
 
 //===--------------------------------------------------------------------===//
-// quackapi_enqueue(queue, payload [, max_attempts [, priority]]) → job_id BIGINT
+// Adding a job
 //===--------------------------------------------------------------------===//
 
 int64_t InsertJob(Connection &con, const string &queue_name, const string &payload_json, int32_t max_att,
@@ -250,17 +298,6 @@ int64_t InsertJob(Connection &con, const string &queue_name, const string &paylo
 		throw InternalException("quackapi_enqueue: INSERT RETURNING produced no row");
 	}
 	return res->Collection().GetValue(0, 0).GetValue<int64_t>();
-}
-
-int64_t EnqueueJob(DatabaseInstance &db, const string &queue_name, const string &payload_json,
-                   int32_t max_attempts_override, int32_t priority) {
-	auto q = RequireQueue(db, queue_name);
-	int32_t max_att = max_attempts_override > 0 ? max_attempts_override : q.max_attempts;
-	if (max_att < 1) {
-		throw InvalidInputException("quackapi_enqueue: max_attempts must be >= 1");
-	}
-	Connection con(db);
-	return InsertJob(con, q.name, payload_json, max_att, priority);
 }
 
 //===--------------------------------------------------------------------===//
@@ -306,30 +343,36 @@ void RecoverExpiredJobs(Connection &con, const string &queue_name) {
 	CheckQuery(retry, "dequeue expiry sweep");
 }
 
+//! Its column in what ClaimPendingJobs() answers. Not a column of quackapi_dequeue: only for the order.
+constexpr idx_t PRIORITY = 9;
+
 //! `condition` narrows the claim: SQL over the columns of quackapi_jobs.
 unique_ptr<QueryResult> ClaimPendingJobs(Connection &con, const string &queue_name, int32_t visibility_timeout_sec,
                                          int32_t count, const string &condition = "true") {
-	string sql =
-	    StringUtil::Format("UPDATE quackapi_jobs SET "
-	                       "status = 'running', "
-	                       "attempts = attempts + 1, "
-	                       "delivery_generation = delivery_generation + 1, "
-	                       "visible_at = " QUACKAPI_UTC_NOW " + to_seconds(%d), "
-	                       "updated_at = " QUACKAPI_UTC_NOW ", "
-	                       "worker_id = NULL "
-	                       "WHERE id IN ("
-	                       "  SELECT id FROM quackapi_jobs "
-	                       "  WHERE queue = %s "
-	                       "    AND status = 'pending' "
-	                       "    AND attempts < max_attempts "
-	                       "    AND " QUACKAPI_JOB_DUE " "
-	                       "    AND (%s) "
-	                       "  ORDER BY priority DESC NULLS LAST, id LIMIT %d"
-	                       ") "
-	                       "AND status = 'pending' "
-	                       "RETURNING id, queue, payload, status, attempts, max_attempts, visible_at, last_error, "
-	                       "delivery_generation, coalesce(priority, 0)",
-	                       visibility_timeout_sec, QuackapiQuoteLiteral(queue_name), condition, count);
+	string sql = StringUtil::Format(
+	    "UPDATE quackapi_jobs SET "
+	    "status = 'running', "
+	    "attempts = attempts + 1, "
+	    "delivery_generation = delivery_generation + 1, "
+	    "visible_at = " QUACKAPI_UTC_NOW " + to_seconds(%d), "
+	    "updated_at = " QUACKAPI_UTC_NOW ", "
+	    "worker_id = NULL "
+	    "WHERE id IN ("
+	    "  SELECT id FROM quackapi_jobs "
+	    "  WHERE queue = %s "
+	    "    AND status = 'pending' "
+	    "    AND attempts < max_attempts "
+	    "    AND " QUACKAPI_JOB_DUE " "
+	    // Of the jobs with one key, only the first that has not ended.
+	    "    AND (key IS NULL OR id IN (SELECT min(id) FROM quackapi_jobs WHERE queue = %s AND key "
+	    "IS NOT NULL AND status IN ('pending', 'running') GROUP BY key)) "
+	    "    AND (%s) "
+	    "  ORDER BY priority DESC NULLS LAST, id LIMIT %d"
+	    ") "
+	    "AND status = 'pending' "
+	    "RETURNING id, queue, payload, status, attempts, max_attempts, visible_at, last_error, "
+	    "delivery_generation, coalesce(priority, 0)",
+	    visibility_timeout_sec, QuackapiQuoteLiteral(queue_name), QuackapiQuoteLiteral(queue_name), condition, count);
 	unique_ptr<QueryResult> res;
 	for (int attempt = 0; attempt < 8; attempt++) {
 		res = con.Query(sql);
@@ -375,8 +418,6 @@ vector<vector<Value>> DequeueJobs(ClientContext &context, const vector<Value> &a
 		}
 		jobs.push_back(std::move(job));
 	}
-	// Not a column of the function: only for the order.
-	static constexpr idx_t PRIORITY = 9;
 	std::sort(jobs.begin(), jobs.end(), [](const vector<Value> &a, const vector<Value> &b) {
 		const auto left = a[PRIORITY].GetValue<int32_t>();
 		const auto right = b[PRIORITY].GetValue<int32_t>();
@@ -528,13 +569,81 @@ void CallPerRow(DataChunk &args, ExpressionState &state, Vector &result, idx_t r
 	}
 }
 
-//! enqueue(queue, payload [, max_attempts [, priority]])
+//! enqueue(queue, payload [, max_attempts [, priority]], key :=, run_at :=). The jobs of all rows are added at once.
 void EnqueueScalar(DataChunk &args, ExpressionState &state, Vector &result) {
-	CallPerRow(args, state, result, 2, [](DatabaseInstance &db, const vector<Value> &a) {
-		auto max_attempts = a.size() > 2 && !a[2].IsNull() ? a[2].GetValue<int32_t>() : 0;
-		auto priority = a.size() > 3 && !a[3].IsNull() ? a[3].GetValue<int32_t>() : 0;
-		return Value::BIGINT(EnqueueJob(db, StringValue::Get(a[0]), StringValue::Get(a[1]), max_attempts, priority));
-	});
+	auto &context = state.GetContext();
+	auto &db = *context.db;
+	const auto positional = args.ColumnCount() - 2;
+	vector<idx_t> rows;
+	vector<Value> queues, payloads, max_attempts, priorities, keys, run_at;
+	bool runs_sql = false;
+	case_insensitive_map_t<QuackapiQueue> known;
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto argument = [&](idx_t column) {
+			return column < positional ? args.data[column].GetValue(row) : Value();
+		};
+		const auto name = argument(0);
+		const auto payload = argument(1);
+		if (name.IsNull() || payload.IsNull()) {
+			continue;
+		}
+		auto queue = known.find(StringValue::Get(name));
+		if (queue == known.end()) {
+			queue = known.emplace(StringValue::Get(name), RequireQueue(db, name)).first;
+			if (queue->second.runs_sql && !QuackapiGetTenant(context).empty()) {
+				// It would run in the shared database, with every tenant's data in reach.
+				throw InvalidInputException("Queue \"%s\" runs SQL, so a tenant cannot add to it", queue->second.name);
+			}
+			runs_sql = runs_sql || queue->second.runs_sql;
+		}
+		const auto attempts = argument(2);
+		const auto own_attempts = attempts.IsNull() ? 0 : attempts.GetValue<int32_t>();
+		const auto priority = argument(3);
+		rows.push_back(row);
+		queues.emplace_back(queue->second.name);
+		payloads.emplace_back(StringValue::Get(payload));
+		max_attempts.push_back(Value::INTEGER(own_attempts > 0 ? own_attempts : queue->second.max_attempts));
+		priorities.push_back(Value::INTEGER(priority.IsNull() ? 0 : priority.GetValue<int32_t>()));
+		keys.push_back(args.data[positional].GetValue(row));
+		run_at.push_back(args.data[positional + 1].GetValue(row));
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	for (idx_t row = 0; row < args.size(); row++) {
+		FlatVector::SetNull(result, row, true);
+	}
+	if (rows.empty()) {
+		return;
+	}
+	Connection con(db);
+	QuackapiCancellationGuard interrupted(context, [&]() { con.Interrupt(); });
+	const auto shared = QuackapiSharedPrefix(con);
+	auto numbers = con.Query("SELECT list(id ORDER BY id) FROM (SELECT nextval(" +
+	                         QuackapiQuoteLiteral(shared + "quackapi_job_seq") + ") AS id FROM range(" +
+	                         std::to_string(rows.size()) + "))");
+	CheckQuery(numbers, "enqueue");
+	const auto ids = numbers->Collection().GetValue(0, 0);
+	auto list = [](const LogicalType &type, vector<Value> &values) {
+		return Value::LIST(type, std::move(values));
+	};
+	auto added = con.Query(
+	    "INSERT INTO " + shared +
+	        "quackapi_jobs (id, queue, payload, status, attempts, max_attempts, priority, key, visible_at, created_at, "
+	        "updated_at) SELECT id, queue, payload, 'pending', 0, max_attempts, priority, key, "
+	        "coalesce(make_timestamp(epoch_us(run_at)), " QUACKAPI_UTC_NOW "), " QUACKAPI_UTC_NOW ", " QUACKAPI_UTC_NOW
+	        " FROM (SELECT unnest(?::BIGINT[]) AS id, unnest(?::VARCHAR[]) AS queue, unnest(?::VARCHAR[]) AS payload, "
+	        "unnest(?::INTEGER[]) AS max_attempts, unnest(?::INTEGER[]) AS priority, unnest(?::VARCHAR[]) AS key, "
+	        "unnest(?::TIMESTAMPTZ[]) AS run_at)",
+	    ids, list(LogicalType::VARCHAR, queues), list(LogicalType::VARCHAR, payloads),
+	    list(LogicalType::INTEGER, max_attempts), list(LogicalType::INTEGER, priorities),
+	    list(LogicalType::VARCHAR, keys), list(LogicalType::TIMESTAMP_TZ, run_at));
+	CheckQuery(added, "enqueue");
+	auto &numbered = ListValue::GetChildren(ids);
+	for (idx_t i = 0; i < rows.size(); i++) {
+		result.SetValue(rows[i], numbered[i]);
+	}
+	if (runs_sql) {
+		QuackapiState::Get(db).JobSignal()->Notify();
+	}
 }
 
 //! ack(queue, job_id, delivery_generation)
@@ -662,9 +771,8 @@ void QuackapiEnsureQueue(DatabaseInstance &db, const QuackapiQueue &defaults) {
 void QuackapiUpgradeJobsTable(DatabaseInstance &db) {
 	Connection con(db);
 	auto table = con.TableInfo("quackapi_jobs");
-	if (table && std::none_of(table->columns.begin(), table->columns.end(), [](const ColumnDefinition &column) {
-		    return column.GetName() == Identifier("priority");
-	    })) {
+	if (table && std::none_of(table->columns.begin(), table->columns.end(),
+	                          [](const ColumnDefinition &column) { return column.GetName() == Identifier("key"); })) {
 		EnsureQuackapiJobsTable(db);
 	}
 }
@@ -687,28 +795,47 @@ bool QuackapiCancelJob(DatabaseInstance &db, int64_t job_id, const string &error
 
 bool QuackapiClaimJob(DatabaseInstance &db, const QuackapiQueue &queue, const string &condition,
                       QuackapiDelivery &delivery) {
+	auto claimed = QuackapiClaimJobs(db, queue, condition, 1);
+	if (claimed.empty()) {
+		return false;
+	}
+	delivery = std::move(claimed[0]);
+	return true;
+}
+
+vector<QuackapiDelivery> QuackapiClaimJobs(DatabaseInstance &db, const QuackapiQueue &queue, const string &condition,
+                                           int32_t count) {
+	vector<QuackapiDelivery> claimed;
 	Connection con(db);
 	// Most polls find nothing: look before taking the lock and writing.
 	auto due = con.Query("SELECT 1 FROM quackapi_jobs WHERE queue = " + QuackapiQuoteLiteral(queue.name) + " AND " +
 	                     QuackapiJobsToClaim(db) + " LIMIT 1");
 	CheckQuery(due, "poll");
 	if (due->RowCount() == 0) {
-		return false;
+		return claimed;
 	}
 	std::lock_guard<std::mutex> claim_lock(QuackapiState::Get(db).DequeueClaimMutex());
 	RecoverExpiredJobs(con, queue.name);
-	auto res = ClaimPendingJobs(con, queue.name, queue.visibility_timeout_sec, 1, condition);
-	if (res->RowCount() == 0) {
-		return false;
+	auto res = ClaimPendingJobs(con, queue.name, queue.visibility_timeout_sec, count, condition);
+	for (idx_t row = 0; row < res->RowCount(); row++) {
+		auto get = [&](idx_t column) {
+			return res->Collection().GetValue(column, row);
+		};
+		QuackapiDelivery delivery;
+		delivery.queue = queue;
+		delivery.job_id = get(0).GetValue<int64_t>();
+		delivery.payload = get(2).GetValue<string>();
+		delivery.generation = get(8).GetValue<int64_t>();
+		delivery.attempt = get(4).GetValue<int32_t>();
+		delivery.max_attempts = get(5).GetValue<int32_t>();
+		delivery.priority = get(PRIORITY).GetValue<int32_t>();
+		delivery.held = QuackapiState::Get(db).HeldJobs().Hold(delivery.job_id);
+		claimed.push_back(std::move(delivery));
 	}
-	delivery.queue = queue;
-	delivery.job_id = res->Collection().GetValue(0, 0).GetValue<int64_t>();
-	delivery.payload = res->Collection().GetValue(2, 0).GetValue<string>();
-	delivery.generation = res->Collection().GetValue(8, 0).GetValue<int64_t>();
-	delivery.attempt = res->Collection().GetValue(4, 0).GetValue<int32_t>();
-	delivery.max_attempts = res->Collection().GetValue(5, 0).GetValue<int32_t>();
-	delivery.held = QuackapiState::Get(db).HeldJobs().Hold(delivery.job_id);
-	return true;
+	std::sort(claimed.begin(), claimed.end(), [](const QuackapiDelivery &a, const QuackapiDelivery &b) {
+		return a.priority != b.priority ? a.priority > b.priority : a.job_id < b.job_id;
+	});
+	return claimed;
 }
 
 bool QuackapiFinishJob(DatabaseInstance &db, const QuackapiDelivery &delivery, const quackapi_delivery_step_t &also) {
@@ -773,7 +900,7 @@ static ScalarFunction QueueMutation(ScalarFunction function) {
 }
 
 void RegisterQuackapiQueueFunctions(ExtensionLoader &loader) {
-	// enqueue(queue, payload [, max_attempts [, priority]])
+	// enqueue(queue, payload [, max_attempts [, priority]], key :=, run_at :=)
 	ScalarFunctionSet enqueue_set("quackapi_enqueue");
 	for (auto &payload : {LogicalType(LogicalType::VARCHAR), LogicalType::JSON()}) {
 		for (idx_t optional = 0; optional <= 2; optional++) {
@@ -783,6 +910,9 @@ void RegisterQuackapiQueueFunctions(ExtensionLoader &loader) {
 			    ScalarFunction("quackapi_enqueue", std::move(arguments), LogicalType::BIGINT, EnqueueScalar));
 			// NULL for max_attempts means the queue's.
 			enqueue.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+			enqueue.GetSignature().AddKeywordOnly("key", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+			enqueue.GetSignature().AddKeywordOnly("run_at", LogicalType::TIMESTAMP_TZ,
+			                                      Value(LogicalType::TIMESTAMP_TZ));
 			enqueue_set.AddFunction(std::move(enqueue));
 		}
 	}
@@ -820,24 +950,32 @@ void RegisterQuackapiQueueFunctions(ExtensionLoader &loader) {
 	                             LogicalType::BOOLEAN, RenewScalar)));
 
 	// queues() inspection
-	QuackapiRegister(loader, QuackapiListing<QueueEntry>::Function(
-	                             "quackapi_queues", {},
-	                             {{"name", LogicalType::VARCHAR},
-	                              {"depth", LogicalType::BIGINT},
-	                              {"in_flight", LogicalType::BIGINT},
-	                              {"dead", LogicalType::BIGINT},
-	                              {"max_attempts", LogicalType::INTEGER},
-	                              {"visibility_timeout_sec", LogicalType::INTEGER},
-	                              {"backoff_base_sec", LogicalType::INTEGER}},
-	                             SnapshotQueueEntries, [](const QueueEntry &entry) -> vector<Value> {
-		                             return {Value(entry.queue.name),
-		                                     Value::BIGINT(entry.depth),
-		                                     Value::BIGINT(entry.in_flight),
-		                                     Value::BIGINT(entry.dead),
-		                                     Value::INTEGER(entry.queue.max_attempts),
-		                                     Value::INTEGER(entry.queue.visibility_timeout_sec),
-		                                     Value::INTEGER(entry.queue.backoff_base_sec)};
-	                             }));
+	QuackapiRegister(loader,
+	                 QuackapiListing<QueueEntry>::Function(
+	                     "quackapi_queues", {},
+	                     {{"name", LogicalType::VARCHAR},
+	                      {"depth", LogicalType::BIGINT},
+	                      {"in_flight", LogicalType::BIGINT},
+	                      {"dead", LogicalType::BIGINT},
+	                      {"max_attempts", LogicalType::INTEGER},
+	                      {"visibility_timeout_sec", LogicalType::INTEGER},
+	                      {"backoff_base_sec", LogicalType::INTEGER},
+	                      {"run", LogicalType::VARCHAR},
+	                      {"at_once", LogicalType::INTEGER},
+	                      {"lane", LogicalType::VARCHAR}},
+	                     SnapshotQueueEntries, [](const QueueEntry &entry) -> vector<Value> {
+		                     const auto &queue = entry.queue;
+		                     return {Value(queue.name),
+		                             Value::BIGINT(entry.depth),
+		                             Value::BIGINT(entry.in_flight),
+		                             Value::BIGINT(entry.dead),
+		                             Value::INTEGER(queue.max_attempts),
+		                             Value::INTEGER(queue.visibility_timeout_sec),
+		                             Value::INTEGER(queue.backoff_base_sec),
+		                             queue.runs_sql ? Value("sql") : Value(LogicalType::VARCHAR),
+		                             queue.runs_sql ? Value::INTEGER(queue.at_once) : Value(LogicalType::INTEGER),
+		                             queue.lane.empty() ? Value(LogicalType::VARCHAR) : Value(queue.lane)};
+	                     }));
 }
 
 } // namespace duckdb

@@ -188,12 +188,27 @@ void Fields(V &v, QuackapiParamSpec &param) {
 
 template <class V>
 void Fields(V &v, QuackapiQueue &queue) {
-	auto &[name, max_attempts, visibility_timeout_sec, backoff_base_sec, keep_sec] = queue;
+	auto &[name, max_attempts, visibility_timeout_sec, backoff_base_sec, keep_sec, runs_sql, at_once, lane,
+	       timeout_ms] = queue;
 	v.Field("name", name);
 	v.Field("max_attempts", max_attempts);
 	v.Field("visibility_timeout_sec", visibility_timeout_sec);
 	v.Field("backoff_base_sec", backoff_base_sec);
 	v.Field("keep_sec", keep_sec);
+	v.Field("runs_sql", runs_sql);
+	v.Field("at_once", at_once);
+	v.Field("lane", lane);
+	v.Field("timeout_ms", timeout_ms);
+}
+
+template <class V>
+void Fields(V &v, QuackapiLane &lane) {
+	auto &[name, starts, window_ms, at_once, retry_refused] = lane;
+	v.Field("name", name);
+	v.Field("starts", starts);
+	v.Field("window_ms", window_ms);
+	v.Field("at_once", at_once);
+	v.Field("retry_refused", retry_refused);
 }
 
 template <class V>
@@ -817,6 +832,7 @@ struct Definitions {
 	vector<QuackapiErrorHandler> error_handlers;
 	vector<QuackapiMount> mounts;
 	vector<QuackapiGroup> groups;
+	vector<QuackapiLane> lanes;
 	vector<QuackapiQueue> queues;
 	vector<QuackapiWebhook> webhooks;
 	vector<QuackapiGraphqlTable> graphql_tables;
@@ -835,8 +851,8 @@ template <class F>
 void ForEachKind(Definitions &definitions, F f) {
 	// In the order of the struct, which nothing checks: two names the wrong way round swap two kinds.
 	auto &[auths, api_keys, row_access_policies, row_access_bindings, masking_policies, masking_bindings, middlewares,
-	       error_handlers, mounts, groups, queues, webhooks, graphql_tables, graphql_relations, graphql_routes, logins,
-	       streams, statics, hooks, routes] = definitions;
+	       error_handlers, mounts, groups, lanes, queues, webhooks, graphql_tables, graphql_relations, graphql_routes,
+	       logins, streams, statics, hooks, routes] = definitions;
 	f("auth", auths);
 	f("api key", api_keys);
 	f("row access policy", row_access_policies);
@@ -847,6 +863,7 @@ void ForEachKind(Definitions &definitions, F f) {
 	f("error handler", error_handlers);
 	f("mount", mounts);
 	f("group", groups);
+	f("lane", lanes);
 	f("queue", queues);
 	f("webhook", webhooks);
 	f("graphql table", graphql_tables);
@@ -878,6 +895,7 @@ Definitions SnapshotDefinitions(DatabaseInstance &db) {
 	result.error_handlers = state.SnapshotErrorHandlers();
 	result.mounts = state.SnapshotMounts();
 	result.groups = state.SnapshotGroups();
+	result.lanes = state.Lanes().Snapshot();
 	result.queues = state.SnapshotQueues();
 	result.webhooks = state.SnapshotWebhooks();
 	result.graphql_tables = state.SnapshotGraphqlTables();
@@ -926,6 +944,9 @@ void Register(DatabaseInstance &db, const QuackapiErrorHandler &handler) {
 }
 void Register(DatabaseInstance &db, const QuackapiGroup &group) {
 	QuackapiState::Get(db).AddGroup(db, group, false);
+}
+void Register(DatabaseInstance &db, const QuackapiLane &lane) {
+	QuackapiState::Get(db).Lanes().Add(lane, false);
 }
 void Register(DatabaseInstance &db, const QuackapiQueue &queue) {
 	QuackapiState::Get(db).AddQueue(queue, false);
@@ -1030,6 +1051,9 @@ void Unregister(DatabaseInstance &db) {
 	}
 	for (auto &queue : registered.queues) {
 		state.DropQueue(queue.name);
+	}
+	for (auto &lane : registered.lanes) {
+		state.Lanes().Drop(lane.name);
 	}
 	for (auto &mount : registered.mounts) {
 		state.DropMount(mount.name);

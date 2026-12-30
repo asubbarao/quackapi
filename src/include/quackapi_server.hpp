@@ -45,6 +45,7 @@ class DatabaseInstance;
 struct QuackapiRouteCall;
 struct QuackapiRouteCaller;
 class QuackapiQueryDeadline;
+class SQLStatement;
 struct QuackapiReplayedRequest;
 class Value;
 struct QuackapiAuthResult;
@@ -584,6 +585,9 @@ QuackapiExecResponse QuackapiExecSql(Connection &con, const string &sql, idx_t m
                                      const QuackapiQueryDeadline &deadline, const string &loc, const string &param,
                                      const std::function<bool()> &cancelled = nullptr, bool collect_typed_rows = false,
                                      const string &origin = "quackapi");
+//! Why SQL inside a call or a request cannot run this statement, or nothing when it can. It cannot change DuckDB's
+//! thread counts, because DuckDB would then wait for the thread that runs it.
+string QuackapiNestedStatementError(const SQLStatement &statement);
 //! The 504 an exec route answers past its deadline.
 QuackapiExecResponse QuackapiExecTimeoutResponse();
 //! The 403 an exec route answers while any row access or masking policy is bound.

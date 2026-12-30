@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "quackapi_auth.hpp"
+#include "quackapi_lane.hpp"
 #include "quackapi_queue.hpp"
 #include "quackapi_state.hpp"
 
@@ -161,6 +162,11 @@ struct QuackapiAsyncOutcome {
 	string error;
 };
 
+//! Creates the table in which queues WITH (run = 'sql') keep every run.
+void QuackapiEnsureQueueRunsTable(DatabaseInstance &db);
+//! quackapi_queue_runs().
+void RegisterQuackapiQueueRunFunctions(ExtensionLoader &loader);
+
 //! The background threads of one server.
 class QuackapiJobRunner {
 public:
@@ -182,6 +188,20 @@ private:
 	bool Renew(const std::vector<std::shared_ptr<QuackapiJobLease>> &held);
 	bool RunAsyncJob(const shared_ptr<DatabaseInstance> &db);
 	bool SendWebhook(const shared_ptr<DatabaseInstance> &db);
+	//! One thread for all queues WITH (run = 'sql'). It gives each job it claims a thread of its own, because these
+	//! jobs mostly wait: for another server, a shell command or a lane.
+	void RunSqlQueues();
+	struct SqlRun {
+		std::thread thread;
+		string queue;
+		std::atomic<bool> ended {false};
+	};
+	//! Starts what may start now. Returns when a lane allows the next one.
+	std::chrono::steady_clock::time_point StartSqlJobs(const shared_ptr<DatabaseInstance> &db,
+	                                                   std::vector<std::unique_ptr<SqlRun>> &runs);
+	void RunSqlJob(const shared_ptr<DatabaseInstance> &db, const std::shared_ptr<QuackapiJobLease> &lease,
+	               QuackapiLaneTurn &turn);
+	static void GiveBack(DatabaseInstance &db, const QuackapiDelivery &delivery, bool started);
 	std::shared_ptr<QuackapiJobLease> Hold(QuackapiDelivery delivery);
 	void Release(const std::shared_ptr<QuackapiJobLease> &lease);
 	struct LeaseEnd {
@@ -209,6 +229,8 @@ private:
 	const run_handler_t run_handler;
 	const std::shared_ptr<QuackapiJobSignal> signal;
 	std::atomic<bool> stopping {false};
+	//! An SQL job has ended since the thread that starts them last looked.
+	std::atomic<bool> sql_job_ended {false};
 	std::mutex leases_mutex;
 	std::condition_variable leases_changed;
 	uint64_t leases_changed_count = 0;

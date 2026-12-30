@@ -61,7 +61,10 @@
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/pragma_statement.hpp"
+#include "duckdb/parser/statement/prepare_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/statement/set_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/literal.hpp"
@@ -1856,6 +1859,12 @@ bool ExecuteRequestSqlInternal(Connection &con, const string &sql, unique_ptr<Qu
 	vector<unique_ptr<SQLStatement>> statements;
 	try {
 		statements = con.ExtractStatements(sql);
+		for (auto &statement : statements) {
+			error = QuackapiNestedStatementError(*statement);
+			if (!error.empty()) {
+				return false;
+			}
+		}
 	} catch (std::exception &ex) {
 		error = ErrorData(ex).Message();
 		return false;
@@ -3218,6 +3227,30 @@ void QuackapiLogSqlSubmission(Connection &con, const string &sql, timestamp_t st
 		logger->WriteLog(MetricsLogType::NAME, MetricsLogType::LEVEL,
 		                 MetricsLogType::ConstructLogMessage("request.error", Value(error)));
 	logger->Flush();
+}
+
+string QuackapiNestedStatementError(const SQLStatement &statement) {
+	string name;
+	switch (statement.type) {
+	case StatementType::SET_STATEMENT:
+		name = statement.Cast<SetStatement>().name.GetIdentifierName();
+		break;
+	case StatementType::PRAGMA_STATEMENT:
+		name = statement.Cast<PragmaStatement>().info->name.GetIdentifierName();
+		break;
+	case StatementType::PREPARE_STATEMENT:
+		return QuackapiNestedStatementError(*statement.Cast<PrepareStatement>().statement);
+	default:
+		return string();
+	}
+	for (auto setting : {"threads", "worker_threads", "external_threads", "async_threads"}) {
+		if (StringUtil::CIEquals(name, setting)) {
+			return string(setting) +
+			       " cannot be changed from inside a dispatch or a request, which runs on one of these "
+			       "threads. Set it on a connection of its own";
+		}
+	}
+	return string();
 }
 
 bool QuackapiInRequest() {
