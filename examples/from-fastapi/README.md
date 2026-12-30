@@ -86,11 +86,10 @@ The class `Explained` in the test checks both answers of each one.
 2. **One message has other words.** For `{"user": null}` it does not mention a dictionary. Status and field are the same.
 3. **Whole numbers are strict.** FastAPI takes `limit=1.0`, `limit=1_0` and a space in front. Here they are a 422.
 4. **A number beyond 64 bits** is a 422 here, and a 500 in the original.
-5. **`HEAD` works** on every `GET` route. FastAPI answers 405.
-6. **Two slashes in a row** count as one: `/api//tags` answers like `/api/tags`. FastAPI answers 404.
-7. **Slugs of rare letters.** Accents go away in both. Python also splits signs such as `ﬁ` and `½` into plain letters,
+5. **Two slashes in a row** count as one: `/api//tags` answers like `/api/tags`. FastAPI answers 404.
+6. **Slugs of rare letters.** Accents go away in both. Python also splits signs such as `ﬁ` and `½` into plain letters,
    which DuckDB leaves out.
-8. **`\s` in a pattern** means ASCII white space here and any white space in Pydantic, so an e-mail address with a
+7. **`\s` in a pattern** means ASCII white space here and any white space in Pydantic, so an e-mail address with a
    no-break space gets through.
 
 When two requests write the same thing at the same moment, such as two articles with one title, quackapi runs one of them
