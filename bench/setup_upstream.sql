@@ -10,10 +10,10 @@ CREATE OR REPLACE VIEW upstream_servers AS
 WITH declared AS (
     SELECT UNNEST([
         {server: 'quackapi', title: 'Quackapi', role: 'subject', backend: 'upstream', port: 9700, bin: getenv('QUACKAPI_BIN'), extension: getenv('LOAD_QUACKAPI'), label: getenv('QUACKAPI_LABEL'), processes: 1},
-        {server: 'quackapi candidate', title: 'Quackapi, new build', role: 'candidate', backend: 'upstream', port: 9701, bin: getenv('CANDIDATE_BIN'), extension: getenv('LOAD_CANDIDATE'), label: getenv('CANDIDATE_LABEL'), processes: 1},
+        {server: 'quackapi candidate', title: 'Quackapi, new build', role: 'candidate', backend: 'upstream', port: 9701, bin: CASE WHEN concat(getenv('CANDIDATE_BIN'), getenv('LOAD_CANDIDATE')) <> '' THEN coalesce(nullif(getenv('CANDIDATE_BIN'), ''), getenv('QUACKAPI_BIN')) END, extension: getenv('LOAD_CANDIDATE'), label: getenv('CANDIDATE_LABEL'), processes: 1},
         {server: 'fastapi', title: 'FastAPI', role: 'baseline', backend: 'upstream', port: 9702, bin: getenv('PYTHON_BIN'), extension: NULL, label: NULL, processes: 2},
         {server: 'quackapi', title: 'Quackapi', role: 'subject', backend: 'upstream logged', port: 9710, bin: getenv('QUACKAPI_BIN'), extension: getenv('LOAD_QUACKAPI'), label: getenv('QUACKAPI_LABEL'), processes: 1},
-        {server: 'quackapi candidate', title: 'Quackapi, new build', role: 'candidate', backend: 'upstream logged', port: 9711, bin: getenv('CANDIDATE_BIN'), extension: getenv('LOAD_CANDIDATE'), label: getenv('CANDIDATE_LABEL'), processes: 1},
+        {server: 'quackapi candidate', title: 'Quackapi, new build', role: 'candidate', backend: 'upstream logged', port: 9711, bin: CASE WHEN concat(getenv('CANDIDATE_BIN'), getenv('LOAD_CANDIDATE')) <> '' THEN coalesce(nullif(getenv('CANDIDATE_BIN'), ''), getenv('QUACKAPI_BIN')) END, extension: getenv('LOAD_CANDIDATE'), label: getenv('CANDIDATE_LABEL'), processes: 1},
         {server: 'fastapi', title: 'FastAPI', role: 'baseline', backend: 'upstream logged', port: 9712, bin: getenv('PYTHON_BIN'), extension: NULL, label: NULL, processes: 1}
     ], recursive := true)
 ), placed AS (

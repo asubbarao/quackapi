@@ -13,7 +13,7 @@ Reviewed at main `e363a3b` on 2026-12-23. Statuses last updated on 2026-12-25 at
   action outside this repository), `done`, `not doing`.
 - A new idea goes in as a row with a reason. A rejected idea moves to [Not doing](#not-doing) with the
   measurement or reason that rejected it, so nobody tries it again.
-- Numbers do not live here. They live in the testing rig's tables (`bench/rig/`), which is the only source for any
+- Numbers do not live here. They live in the results of the testing rig ([bench-runner](https://github.com/asubbarao/bench-runner) with the setup in `bench/`), which is the only source for any
   speed claim.
 
 ## The short version
@@ -149,7 +149,7 @@ These went beyond FastAPI when they were planned. All are on main except A2.
 
 ## The data set
 
-The data and its tests are in `bench/rig/`: `seed_rich.sql`, `seed_big.sql` and `seed_writable.sql` build it, `setup_data.sql`
+The data and its tests are in `bench/`: `seed_rich.sql`, `seed_big.sql` and `seed_writable.sql` build it, `setup_data.sql`
 declares the tests, and the README says what each table is for. Every test compares quackapi's answer with FastAPI's.
 Adding one is a table, a route on both servers and a row in `data_tests`.
 

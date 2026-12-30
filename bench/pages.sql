@@ -1,9 +1,27 @@
--- What each change to Quackapi did to its speed. Load after log.sql, before dashboard.sql.
--- A fix is a row here and a run that had both builds in it, side by side: 'quackapi' without the change and 'quackapi candidate' with it.
--- The numbers come from the run, so a new fix needs one row and one run. `kind` is 'fix', 'setback' (a change that cost speed),
--- 'benchmark' (the measurement changed, not Quackapi) or 'total' (all changes at once); `measure` is what the change was for, 'speed' or 'memory'.
-CREATE OR REPLACE VIEW fixes AS
+-- What the benchmark's pages say and draw about quackapi: the kinds of data, what each fix did, and the parts of a request.
+-- setup.sql reads this file. The runner's docs/SETUP.md explains the views.
+
+-- The kinds of data, in the order of the page. Backends of one family share a chart in the history.
+CREATE OR REPLACE VIEW project_backends AS
 SELECT UNNEST([
+    {place: 1, backend: 'duckdb', title: 'DuckDB', family: 'duckdb'},
+    {place: 2, backend: 'postgres', title: 'Postgres', family: 'postgres'},
+    {place: 3, backend: 'mysql', title: 'MySQL', family: 'mysql'},
+    {place: 4, backend: 'sqlite', title: 'SQLite', family: 'sqlite'},
+    {place: 5, backend: 'parquet', title: 'Parquet', family: 'parquet'},
+    {place: 6, backend: 'duckdb writable', title: 'Writable DuckDB', family: 'duckdb'},
+    {place: 7, backend: 'sqlite writable', title: 'Writable SQLite', family: 'sqlite'},
+    {place: 8, backend: 'duckdb big', title: 'Larger-than-memory DuckDB', family: 'duckdb'},
+    {place: 9, backend: 'upstream', title: 'Other services', family: 'upstream'},
+    {place: 10, backend: 'upstream logged', title: 'Other services, logged', family: 'upstream'}
+], recursive := true);
+
+-- What each change to quackapi did to its speed. A row names a run that had both builds in it, side by side: 'quackapi' without the change
+-- and 'quackapi candidate' with it. `kind` is 'fix', 'setback' (a change that cost speed), 'benchmark' (the measurement changed, not quackapi)
+-- or 'total' (all changes at once); `measure` is what the change was for, 'speed' or 'memory'.
+CREATE OR REPLACE VIEW project_fixes AS
+SELECT * REPLACE ('https://github.com/asubbarao/quackapi/pull/' || pull_request AS pull_request)
+FROM (SELECT UNNEST([
     {run_id: '2026-12-23-pr101', kind: 'fix', measure: 'speed', pull_request: 101, title: 'Large bodies are read once',
      story: 'The server looked at a request body one byte at a time and copied it four times on its way into the query. Now it reads the body once. Small requests also run in one transaction instead of two.'},
     {run_id: '2026-12-24-main', kind: 'fix', measure: 'speed', pull_request: 116, title: 'No thread for a short stream, no copy of the route',
@@ -32,27 +50,31 @@ SELECT UNNEST([
      story: 'Postgres read each query twice and planned it again for every request. It now does so once per connection, and later requests only send their values.'},
     {run_id: '2026-12-27-first', kind: 'total', measure: 'speed', pull_request: NULL, title: 'All of it together',
      story: 'The version from before this work beside today’s, on DuckDB data. This is more than the fixes above add up to, because the first round of speed work came before the benchmark could measure single fixes.'}
+], recursive := true));
+
+-- What each part of a quackapi request looks like in a stack. Where two rules match one function, the later rule wins.
+CREATE OR REPLACE VIEW project_layers AS
+SELECT UNNEST([
+    {layer: 'http', frame: '(Httplib|httplib)'},
+    {layer: 'quackapi', frame: '(QuackapiHttpServer::|duckdb::Quackapi)'},
+    {layer: 'json', frame: '(RowWriter|yyjson|JsonWrit)'},
+    {layer: 'start and end query', frame: 'duckdb::(ClientContext::|TransactionContext::|QueryResult::|PreparedStatement::)'},
+    {layer: 'open and close connection', frame: 'duckdb::(Connection::~?Connection|ClientContext::~?ClientContext|ClientContext::Destroy|ClientData::)'},
+    {layer: 'parse', frame: 'duckdb::(Parser::|ParseIterator::|StatementIterator::|ClientContext::ParseStatements)'},
+    {layer: 'bind', frame: 'duckdb::(Binder::|Planner::)'},
+    {layer: 'optimize', frame: 'duckdb::(Optimizer::|Planner::Optimize)'},
+    {layer: 'physical plan', frame: 'duckdb::PhysicalPlanGenerator::'},
+    {layer: 'execute', frame: 'duckdb::(Executor::|ExecutorTask::|PipelineTask::|PipelineExecutor::)'},
+    {layer: 'postgres client', frame: '(^PQ|^pq|duckdb::(anon::)?Postgres|QuackapiPostgres)'}
 ], recursive := true);
 
--- One row per fix and test: the build with the change against the build without it, from the pairs of each repeat, with the same
--- 95% range as `comparison`. Above 1 is better: more requests per second, a lower 99th percentile at a fixed rate, or less memory.
-CREATE OR REPLACE VIEW fix_effects AS
-WITH both_builds AS (
-    SELECT run_id, backend, test, connections, f.measure, contains(w.load_command, '--latency-correction') AS fixed_rate,
-           CASE WHEN f.measure = 'memory' THEN o.memory_mb / w.memory_mb WHEN fixed_rate THEN o.p99_ms / w.p99_ms ELSE w.rps / o.rps END AS gain,
-           CASE WHEN f.measure = 'memory' THEN o.memory_mb WHEN fixed_rate THEN o.p99_ms ELSE o.rps END AS value_before,
-           CASE WHEN f.measure = 'memory' THEN w.memory_mb WHEN fixed_rate THEN w.p99_ms ELSE w.rps END AS value_after
-    FROM fixes f JOIN measurements w USING (run_id) JOIN measurements o USING (run_id, backend, test, connections, repeat_no)
-    WHERE w.server = 'quackapi candidate' AND o.server = 'quackapi' AND w.all_correct AND o.all_correct AND w.rps IS NOT NULL
-), summed AS (
-    SELECT run_id, backend, test, connections, fixed_rate, CASE WHEN measure = 'memory' THEN 'MB' WHEN fixed_rate THEN 'ms, 99th percentile' ELSE 'requests per second' END AS unit,
-           count(gain) AS repeats, median(gain) AS gain, median(value_before) AS value_before, median(value_after) AS value_after,
-           array_agg(gain ORDER BY gain) AS gains, greatest(1, floor(count(gain) / 2 - 0.98 * sqrt(count(gain))))::INTEGER AS low_rank
-    FROM both_builds GROUP BY ALL HAVING count(gain) >= 6
-)
-SELECT s.* EXCLUDE (gains, low_rank), gains[low_rank] AS gain_low, gains[-low_rank] AS gain_high,
-       CASE WHEN gain_low > 1 THEN 'better' WHEN gain_high < 1 THEN 'worse' ELSE 'no clear change' END AS verdict,
-       o.times_fastapi AS ratio_before, w.times_fastapi AS ratio_after
-FROM summed s
-LEFT JOIN comparison o ON o.run_id = s.run_id AND o.backend = s.backend AND o.test = s.test AND o.connections = s.connections AND o.server = 'quackapi'
-LEFT JOIN comparison w ON w.run_id = s.run_id AND w.backend = s.backend AND w.test = s.test AND w.connections = s.connections AND w.server = 'quackapi candidate';
+-- The layers in groups, for people.
+CREATE OR REPLACE VIEW project_layer_groups AS
+SELECT UNNEST([
+    {place: 1, title: 'Plan the query', css: 'plan', layers: ['parse', 'bind', 'optimize', 'physical plan']},
+    {place: 2, title: 'Run the query', css: 'run', layers: ['execute']},
+    {place: 3, title: 'Talk to Postgres', css: 'database', layers: ['postgres client']},
+    {place: 4, title: 'Open connection, start and end query', css: 'session', layers: ['start and end query', 'open and close connection']},
+    {place: 5, title: 'HTTP and JSON', css: 'web', layers: ['http', 'quackapi', 'json']},
+    {place: 6, title: 'Other', css: 'rest', layers: ['other']}
+], recursive := true);

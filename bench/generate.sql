@@ -49,7 +49,7 @@ FROM written ORDER BY backend, start_line, path;
 
 CREATE OR REPLACE TABLE generated_files AS
 SELECT backend, trim(tera_render('routes.tera', {auths: list_filter(list(DISTINCT auth), lambda a: a IS NOT NULL), routes: list(g ORDER BY start_line, path)}::JSON,
-                                 autoescape := false, template_path := 'templates/*.tera'), chr(10)) AS text
+                                 autoescape := false, template_path := 'routes.tera'), chr(10)) AS text
 FROM generated g WHERE sql IS NOT NULL GROUP BY ALL;
 COPY (SELECT text FROM generated_files WHERE backend = 'duckdb') TO 'generated_duckdb.sql' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\0', ESCAPE '');
 COPY (SELECT text FROM generated_files WHERE backend = 'postgres') TO 'generated_postgres.sql' (FORMAT csv, HEADER false, QUOTE '', DELIMITER '\0', ESCAPE '');

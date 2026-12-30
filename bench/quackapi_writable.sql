@@ -24,7 +24,7 @@ CREATE ROUTE remove_stock DELETE '/stock/:id' STATUS 204 AS
 CREATE ROUTE total_moves GET '/stock-moves/total' ENVELOPE object AS
   SELECT count(*) AS moves, sum(stock_id)::BIGINT AS stock_ids, sum(change)::BIGINT AS changes FROM bench.stock_moves;
 
--- Not measured. The rig calls these before each repeat of a test that deletes or inserts, so the hundredth repeat finds the tables of the first,
+-- Not measured. The runner calls these before each repeat of a test that deletes or inserts, so the hundredth repeat finds the tables of the first,
 -- and the faster server isn't left with fewer rows to delete.
 CREATE ROUTE refill_stock POST '/stock/refill' ENVELOPE object AS
   INSERT INTO bench.stock SELECT range::INTEGER, 0 FROM range(1, 2000001) WHERE range::INTEGER NOT IN (SELECT id FROM bench.stock);
@@ -32,6 +32,6 @@ CREATE ROUTE refill_stock POST '/stock/refill' ENVELOPE object AS
 CREATE ROUTE clear_moves DELETE '/stock-moves' ENVELOPE object AS
   DELETE FROM bench.stock_moves;
 
--- The rig asks for /json to see that the server is up.
+-- The runner asks for /json to see that the server is up.
 CREATE ROUTE json_message GET '/json' ENVELOPE object AS
   SELECT 'Hello, World!' AS message;

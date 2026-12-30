@@ -3,7 +3,7 @@
 Run `2026-12-26-full`: 153 comparisons over eight sets of data, 100 repeats each, 30,600 measurements of one second after half
 a second of warmup. No request failed, and both sides gave the same answers. quackapi was main at commit `8669937`, loaded into the
 official DuckDB 2.0.0. FastAPI was 0.168.4 on uvicorn 0.58.0 with uvloop, with the official DuckDB Python package. The
-[README](README.md) says how the rig works, what is the same on both sides and what cannot be.
+[README](README.md) says what is the same on both sides and what cannot be.
 
 | Data | quackapi faster | FastAPI faster | Too close to call |
 |---|---|---|---|

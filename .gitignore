@@ -24,8 +24,7 @@ agent_signature/
 
 bench/__pycache__/
 bench/arrow/__pycache__/
-bench/rig/__pycache__/
-bench/rig/env
+bench/env
 bench/.venv/
 test/side_by_side/__pycache__/
 test/soak/__pycache__/

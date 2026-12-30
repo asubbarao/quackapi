@@ -284,7 +284,7 @@ def add_writable_routes(app: FastAPI, query) -> None:
     def total_moves() -> MoveTotal:
         return MoveTotal(**one(query(MOVES)))
 
-    # Not measured: the rig puts the tables back with these before each repeat.
+    # Not measured: the runner puts the tables back with these before each repeat.
     @app.post("/stock/refill")
     def refill_stock() -> Added:
         sql = (
@@ -331,7 +331,7 @@ def add_sqlite_writable_routes(app: FastAPI, query, connection) -> None:
     def total_moves() -> MoveTotal:
         return MoveTotal(**one(query(MOVES)))
 
-    # Not measured: the rig puts the tables back with these before each repeat.
+    # Not measured: the runner puts the tables back with these before each repeat.
     @app.post("/stock/refill")
     def refill_stock() -> Added:
         sql = (

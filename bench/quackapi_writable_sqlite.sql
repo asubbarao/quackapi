@@ -31,7 +31,7 @@ CREATE ROUTE total_moves GET '/stock-moves/total' ENVELOPE object AS
   SELECT moves::BIGINT AS moves, stock_ids::BIGINT AS stock_ids, changes::BIGINT AS changes FROM sqlite_query('bench',
        'SELECT count(*) AS moves, sum(stock_id) AS stock_ids, sum(change) AS changes FROM stock_moves');
 
--- Not measured. The rig puts the tables back with these before each repeat, as in quackapi_writable.sql.
+-- Not measured. The runner puts the tables back with these before each repeat, as in quackapi_writable.sql.
 CREATE ROUTE refill_stock POST '/stock/refill' ENVELOPE object AS
   SELECT rowcount AS "Count" FROM sqlite_query('bench',
     'WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 2000000) INSERT INTO stock SELECT id, 0 FROM ids WHERE id NOT IN (SELECT id FROM stock)');
@@ -39,6 +39,6 @@ CREATE ROUTE refill_stock POST '/stock/refill' ENVELOPE object AS
 CREATE ROUTE clear_moves DELETE '/stock-moves' ENVELOPE object AS
   SELECT rowcount AS "Count" FROM sqlite_query('bench', 'DELETE FROM stock_moves');
 
--- The rig asks for /json to see that the server is up.
+-- The runner asks for /json to see that the server is up.
 CREATE ROUTE json_message GET '/json' ENVELOPE object AS
   SELECT 'Hello, World!' AS message;
