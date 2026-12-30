@@ -238,6 +238,7 @@ SELECT $claims_sub AS id, $claims_email AS email, $claims_name AS name;
 1. At the provider, register an application with `CALLBACK` as its redirect address, character for character.
 2. Link to `/login`. Add `?return_to=/orders` to come back to a page; only paths on this server are followed.
 3. Use `REQUIRE session` on routes, streams and WebSockets.
+4. Say [who may enter](#who-may-enter). Without that, everyone with an account at the provider can sign in.
 
 `ISSUER` is the value from the table above. The provider's other addresses and keys come from its discovery document,
 `<issuer>/.well-known/openid-configuration`, under the same rules as `JWKS`.
@@ -246,7 +247,8 @@ SELECT $claims_sub AS id, $claims_email AS email, $claims_name AS name;
 |---|---|
 | `CLIENT_SECRET` | Leave out for a public client |
 | `SCOPE` | Default `openid email profile` |
-| `CLAIMS` | Claims copied from the ID token to the session, default `email, email_verified, name` |
+| `CLAIMS` | Claims copied from the ID token to the session, default `email, email_verified, name`. `'groups AS teams'` copies one under another name |
+| `ALLOW` | A query that says [who may enter](#who-may-enter) |
 | `EXPIRES` | Length of the session in seconds, default 3600 |
 | `RETURN_TO` | Where to go without `return_to`, default `/` |
 | `ALGORITHM` | `RS256` (default) or `ES256`, for the ID token |
@@ -256,7 +258,7 @@ SELECT $claims_sub AS id, $claims_email AS email, $claims_name AS name;
 - `sub` is the user's ID. Trust `email` only when `email_verified` is `true`.
 - Only the browser that started a login can finish it, within 10 minutes. Open the site at the host that `CALLBACK`
   names, or the cookie is not there on the way back.
-- A failed login answers 401, and 503 when the provider cannot be reached. The reason is in
+- A failed login answers 401, 403 for a user that `ALLOW` does not name, and 503 when the provider cannot be reached. The reason is in
   `SELECT name, last_error FROM quackapi_logins()` and on stderr.
 - `DROP LOGIN <name>` removes both routes. People who are signed in stay so until their session expires.
 
@@ -266,6 +268,69 @@ To sign out, clear the cookie. `REQUIRE session` on the route keeps other sites 
 CREATE ROUTE sign_out POST '/logout' REQUIRE session AS
 SELECT '__Host-session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax' AS set_cookie;
 ```
+
+### Who may enter
+
+`ALLOW` is a query that runs at each sign-in. It gets what the session would hold as `$claims_<name>`. A user for whom
+it returns a row may enter, and its columns become claims too. Everyone else gets **403**:
+
+```sql
+CREATE TABLE members (github_id BIGINT PRIMARY KEY, role VARCHAR);
+INSERT INTO members VALUES (583231, 'admin');
+
+CREATE LOGIN github AT '/login/github' (
+  PROVIDER github,
+  CLIENT_ID '<client id>', CLIENT_SECRET getenv('GITHUB_CLIENT_SECRET'),
+  CALLBACK 'https://orders.example/login/github/callback',
+  SESSION session,
+  ALLOW ( SELECT role FROM members WHERE github_id = $claims_sub )
+);
+
+CREATE ROUTE team GET '/team' REQUIRE session AS
+SELECT $claims_username AS name, $claims_role AS role;
+```
+
+- Compare `$claims_sub`, or `$claims_email` where `$claims_email_verified = 'true'`. A user name or a display name can
+  be changed, and someone else can then take it.
+- Every value is text, and `NULL` when the provider did not send it.
+- A query that fails, or that returns two rows, lets nobody in.
+- Someone who loses their row keeps a session that has already started until it expires. Lower `EXPIRES` to shorten
+  that.
+
+### GitHub
+
+GitHub signs people in with OAuth 2.0 but without OpenID Connect, so there is no `ISSUER`. `PROVIDER github`, as above,
+knows its addresses. Register an [OAuth app](https://github.com/settings/developers) with `CALLBACK` as its
+authorization callback URL.
+
+- `sub` is the number of the account, which never changes. `username` is the name on GitHub, which can.
+- `email` is the primary address, and only there if GitHub has verified it. `email_verified` is then `true`.
+- The scopes are `read:user user:email`, which only read. The access token is used for these two questions and then
+  dropped: it is not in the session, a log or an error.
+- For GitHub Enterprise Server, add `AUTHORIZE_URL`, `TOKEN_URL`, `USER_URL` and `EMAILS_URL` with your own addresses.
+
+### Other providers without OpenID Connect
+
+Describe them yourself. quackapi swaps the code for an access token and asks `USER_URL` who it belongs to:
+
+```sql
+CREATE LOGIN chat AT '/login/chat' (
+  AUTHORIZE_URL 'https://chat.example/oauth2/authorize',
+  TOKEN_URL 'https://chat.example/api/oauth2/token',
+  USER_URL 'https://chat.example/api/users/me',
+  SUBJECT 'id', CLAIMS 'username, profile.locale AS locale', SCOPE 'identify',
+  CLIENT_ID '<client id>', CLIENT_SECRET getenv('CHAT_CLIENT_SECRET'),
+  CALLBACK 'https://orders.example/login/chat/callback',
+  SESSION session
+);
+```
+
+- `SUBJECT` names the member of the answer that becomes `sub`. Take an ID that never changes and is never given to
+  another user, not a name or an address.
+- In `SUBJECT` and `CLAIMS`, `profile.locale` is the member `locale` of the object `profile`.
+- `SECRET_IN body` sends the client secret in the form instead of an `Authorization` header.
+- `EMAILS_URL` is for lists in GitHub's form: `email`, `primary` and `verified`.
+- Prefer `ISSUER` when the provider has both: an ID token is signed, and made for your application only.
 
 ---
 

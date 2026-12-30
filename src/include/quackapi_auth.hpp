@@ -130,11 +130,12 @@ TableFunction GetQuackapiAuthsFunction();
 void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader);
 
 //! Read `( NAME 'value', NAME value, ... )` at the start of `rest`, and leave `rest` after it. `quoted` options take
-//! a string, `bare` ones a word or number, and `secrets` go where they point, with an empty text in `options`. Returns
-//! an error, or "".
+//! a string, `bare` ones a word or number, and `secrets` and the text of `queries` (NAME ( SELECT ... )) go where they
+//! point, with an empty text in `options`. Returns an error, or "".
 string QuackapiParseOptions(string &rest, const string &noun, const vector<string> &quoted, const vector<string> &bare,
                             unordered_map<string, string> &options,
-                            const unordered_map<string, QuackapiSecret *> &secrets = {});
+                            const unordered_map<string, QuackapiSecret *> &secrets = {},
+                            const unordered_map<string, string *> &queries = {});
 //! Read a number of seconds from the options into `out`, unchanged when absent. False when it is out of range.
 bool QuackapiReadSeconds(const unordered_map<string, string> &options, const string &name, int64_t min, int64_t max,
                          int64_t &out);

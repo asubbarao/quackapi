@@ -333,17 +333,17 @@ CREATE LOGIN: AT expects a plain path such as '/login'
 statement error
 CREATE LOGIN l AT '/login';
 ----
-Expected ( ISSUER '<iss>', CLIENT_ID '<id>', ... ) after the path
+Expected ( ISSUER '<iss>' | PROVIDER github, CLIENT_ID '<id>', ... ) after the path
 
 statement error
 CREATE LOGIN l AT '/login' (ISSUER 'https://i');
 ----
-LOGIN requires ISSUER, CLIENT_ID, CALLBACK and SESSION; missing CLIENT_ID
+LOGIN requires CLIENT_ID, CALLBACK and SESSION; missing CLIENT_ID
 
 statement error
 CREATE LOGIN l AT '/login' (NOPE 'x');
 ----
-LOGIN has no option NOPE; it has CLIENT_SECRET, ISSUER, CLIENT_ID, CALLBACK, SCOPE, CLAIMS, RETURN_TO, SESSION, ALGORITHM, EXPIRES
+LOGIN has no option NOPE; it has CLIENT_SECRET, ISSUER, AUTHORIZE_URL, TOKEN_URL, USER_URL, EMAILS_URL, SUBJECT, CLIENT_ID, CALLBACK, SCOPE, CLAIMS, RETURN_TO, PROVIDER, SECRET_IN, SESSION, ALGORITHM, EXPIRES, ALLOW
 
 statement error
 DROP LOGIN a b;

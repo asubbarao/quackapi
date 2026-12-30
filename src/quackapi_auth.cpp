@@ -657,7 +657,8 @@ void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader) {
 
 string QuackapiParseOptions(string &rest, const string &noun, const vector<string> &quoted, const vector<string> &bare,
                             unordered_map<string, string> &options,
-                            const unordered_map<string, QuackapiSecret *> &secrets) {
+                            const unordered_map<string, QuackapiSecret *> &secrets,
+                            const unordered_map<string, string *> &queries) {
 	auto listed = [](const vector<string> &names, const string &name) {
 		return std::find(names.begin(), names.end(), name) != names.end();
 	};
@@ -674,12 +675,19 @@ string QuackapiParseOptions(string &rest, const string &noun, const vector<strin
 		}
 		const auto name = StringUtil::Upper(rest.substr(name_start, pos - name_start));
 		const auto secret = secrets.find(name);
-		if (secret != secrets.end()) {
+		const auto query = queries.find(name);
+		if (secret != secrets.end() || query != queries.end()) {
 			rest = QuackapiTrim(rest.substr(pos));
 			pos = 0;
-			auto error = QuackapiConsumeSecret(rest, name, *secret->second);
-			if (!error.empty()) {
-				return error;
+			if (query != queries.end()) {
+				if (!QuackapiConsumeParens(rest, *query->second) || query->second->empty()) {
+					return name + " expects ( SELECT ... )";
+				}
+			} else {
+				auto error = QuackapiConsumeSecret(rest, name, *secret->second);
+				if (!error.empty()) {
+					return error;
+				}
 			}
 			if (!options.emplace(name, string()).second) {
 				return name + " specified more than once";
@@ -695,6 +703,9 @@ string QuackapiParseOptions(string &rest, const string &noun, const vector<strin
 			std::sort(known.begin(), known.end());
 			known.insert(known.end(), quoted.begin(), quoted.end());
 			known.insert(known.end(), bare.begin(), bare.end());
+			for (auto &entry : queries) {
+				known.push_back(entry.first);
+			}
 			return noun + " has no option " + rest.substr(name_start, QuackapiTokenLength(rest.substr(name_start))) +
 			       "; it has " + QuackapiJoinNames(known);
 		}

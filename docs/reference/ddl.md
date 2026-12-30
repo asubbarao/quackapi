@@ -179,14 +179,21 @@ See the [auth guide](../guide/auth.md).
 
 ```text
 CREATE [OR REPLACE] LOGIN <name> AT '<path>' (
-  ISSUER '<iss>', CLIENT_ID '<id>' [, CLIENT_SECRET '<secret>'],
+  <provider>, CLIENT_ID '<id>' [, CLIENT_SECRET '<secret>'],
   CALLBACK '<full address>', SESSION <auth>
-  [, SCOPE '<scopes>'] [, CLAIMS '<a, b>'] [, RETURN_TO '<path>'] [, EXPIRES <seconds>] [, ALGORITHM RS256 | ES256]
+  [, ALLOW ( SELECT ... $claims_sub ... )]
+  [, SCOPE '<scopes>'] [, CLAIMS '<a, b AS c>'] [, RETURN_TO '<path>'] [, EXPIRES <seconds>]
 );
+-- <provider> is one of
+--   ISSUER '<iss>' [, ALGORITHM RS256 | ES256]
+--   PROVIDER github
+--   AUTHORIZE_URL '<address>', TOKEN_URL '<address>', USER_URL '<address>', SUBJECT '<member>'
+--     [, EMAILS_URL '<address>'] [, SECRET_IN header | body]
 DROP LOGIN <name>;
 ```
 
-Signs browsers in with an OpenID Connect provider. Adds the routes `<name>_login` at `AT` and `<name>_callback` at the
+Signs browsers in with an OpenID Connect provider (`ISSUER`), with GitHub, or with another OAuth 2.0 provider whose API
+says who the user is. `ALLOW` returns a row for a user who may enter. Adds the routes `<name>_login` at `AT` and `<name>_callback` at the
 path of `CALLBACK`. `SESSION` names a `JWT` scheme with a `SECRET` and a `COOKIE`. See
 [Signing in from a browser](../guide/auth.md#signing-in-from-a-browser).
 

@@ -95,7 +95,7 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
-| F13 | Browser login with an identity provider: OIDC code flow | F1 already gives cookie sessions and the `Origin` check; this adds the redirect, callback and token exchange. Done, PR 96. Not included: SAML, and OAuth2 providers without OpenID Connect, such as GitHub login. | M | F1 |
+| F13 | Browser login with an identity provider: OIDC code flow | F1 already gives cookie sessions and the `Origin` check; this adds the redirect, callback and token exchange. Done, PR 96. Not included: SAML. OAuth2 providers without OpenID Connect, such as GitHub, came with C5. | M | F1 |
 | F18 | HTTPS through a proxy | `trusted_proxies` gives rate limits and logs the visitor's address, and `/openapi.json` uses a relative URL so `/docs` works over https. Replaces F14. Done, PR 97, which makes small edits in `src/quackapi_server.cpp` on top of 87; R1 should expect them. | S | 87 |
 | F15 | Export traces as OpenTelemetry | Trace and span IDs are already recorded per request. Done, PR 107: `otlp_endpoint` on `quackapi_serve`, and `quackapi_spans()`. Left out: gRPC and protobuf, and spans for calls a handler makes. | M | I1 |
 | F16 | Serve routes as MCP tools | The OpenAPI description already has what a tool needs. `duckdb_mcp` does not cover it: by its docs it runs a separate server with one shared token, so quackapi's auth and row policies never apply. Done, PR 95. Includes OAuth sign-in for hosted assistants. Left out: resources and prompts. | M | none |
@@ -152,7 +152,7 @@ as SD1 to SD3.
 | C2 | Call another server with any method, try again when it is busy, and pass its answer on while it arrives | Only GET and POST exist. The guide says that an LLM's answer cannot be passed on as it is written; that is the most common AI route there is. | M | in progress |
 | C3 | Uploads kept on disk, and Parquet, CSV and NDJSON bodies through `quackapi_body()` (this is A2) | A body is held in memory, so a 2 GB video needs 2 GB. With C1, an upload can go straight to a program such as `ffmpeg`. | L | in progress |
 | C4 | Reload the API when its SQL file changes | `fastapi dev` does it. Here definitions follow a transaction, so a file with a mistake can leave the running API as it was, and no connection drops. | M | in progress |
-| C5 | Sign-in with GitHub, and other OAuth2 providers without OpenID Connect | Listed as not built. | S to M | in progress |
+| C5 | Sign-in with GitHub, and other OAuth2 providers without OpenID Connect | `CREATE LOGIN … (PROVIDER github, …)`, or the provider's addresses and the member that holds the user's ID. `ALLOW ( SELECT … )` says who may enter, also with OpenID Connect. | S to M | done |
 | C6 | Sign-in for AI assistants without an identity provider | Hosted assistants only connect to MCP servers that offer OAuth. Today that needs Auth0 or similar; quackapi already has users, passwords, sessions and signed tokens. | M | in progress, after C5 |
 | C7 | SQL functions from another service's OpenAPI document | Point at the document and call `github.get_repo('duckdb', 'duckdb')` in any handler or query. The reverse of what quackapi does for its own routes. | M | in progress, after C2 |
 | C8 | One mount in front of several servers | Share requests between them, skip one that is down, try the next. For moving from FastAPI with more than one worker machine. | M | in progress |
