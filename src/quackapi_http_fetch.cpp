@@ -955,8 +955,8 @@ public:
 unique_ptr<HTTPParams> QuackapiCheckedHttpParams(DatabaseInstance &db, HTTPUtil &http_util, const string &url,
                                                  int64_t timeout_ms) {
 	CheckingOpener opener(db);
-	FileOpenerInfo info;
-	info.file_path = url;
+	// Its member has another name since DuckDB 2.0.1.
+	FileOpenerInfo info {url};
 	auto params = http_util.InitializeParameters(&opener, &info);
 	if (!opener.checks) {
 		// httpfs refuses every request after this, so only for a client without those settings.
