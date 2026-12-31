@@ -665,6 +665,57 @@ def test_signals(start):
     assert app.process.wait(timeout=20) == -signal.SIGTERM, "the signal was swallowed"
 
 
+def cpu_seconds(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def test_blocking_costs_nothing(start, binary):
+    """A server that holds its query open uses no processor while idle and no old transaction holds the log back."""
+    with tempfile.TemporaryDirectory() as folder:
+        database, port = Path(folder) / "app.db", free_port()
+        setup = f"""CREATE TABLE t AS SELECT i, 0 AS n FROM range(100000) r(i);
+CREATE ROUTE up POST '/up' AS UPDATE t SET n = n + 1;
+CREATE ROUTE keep POST '/checkpoint' AS CHECKPOINT;
+CREATE ROUTE stop POST '/stop' AS FROM quackapi_stop();
+FROM quackapi_serve({port}, access_log := false, http_client := 'httplib', block := true);"""
+        server = subprocess.Popen(
+            [binary, "-unsigned", "-no-agent", "-bail", "-csv", str(database), "-c", setup, "-c", "SELECT 'over'"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+        def post(path):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            connection.request("POST", path)
+            response = connection.getresponse()
+            return response.status, response.read()
+
+        until(lambda: listening(port), "the server did not start")
+        before = cpu_seconds(server.pid)
+        time.sleep(2)
+        used = cpu_seconds(server.pid) - before
+        assert used < 0.4, f"{used:.2f} s of processor time in 2 idle seconds"
+        for _ in range(40):
+            assert post("/up")[0] == 200
+        log = Path(f"{database}.wal")
+        assert log.stat().st_size < 20_000_000, log.stat().st_size
+        assert post("/checkpoint")[0] == 200
+        assert not log.exists() or log.stat().st_size < 1000
+        assert post("/stop")[0] == 200
+        assert "over" in server.communicate(timeout=20)[0]
+
+    # DuckDB looks for work without a pause while one of its threads is inside a function.
+    waiting = start("")
+    waiting.process.stdin.write(f"FROM quackapi_wait({free_port()}, 2500);\n")
+    waiting.process.stdin.flush()
+    time.sleep(0.3)
+    before = cpu_seconds(waiting.process.pid)
+    time.sleep(2)
+    used = cpu_seconds(waiting.process.pid) - before
+    assert used < 0.4, f"{used:.2f} s of processor time in 2 s of quackapi_wait"
+
+
 def test_full_disk(start, binary):
     """When DuckDB gives the database up, a blocking server ends, so that whatever started it can start it again."""
     with tempfile.TemporaryDirectory() as folder:

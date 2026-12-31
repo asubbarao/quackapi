@@ -41,7 +41,9 @@ SELECT * FROM quackapi_serve(8000, block := true);
 **`block`:** default `false` — serve returns immediately after bind (backward compatible).
 With `block := true`, the query emits `listen_url` then waits until `quackapi_stop`
 (or SIGINT/SIGTERM / query interrupt). It returns once the requests that were running have finished; SIGTERM
-stops every server of the process. Prefer this over shell `sleep` / `lsof` keepalive loops.
+stops every server of the process. Prefer this over shell `sleep` / `lsof` keepalive loops. It waits after its own
+transaction has ended. Between `BEGIN` and `COMMIT` that transaction stays open while it serves, and DuckDB can then not
+clean up after updates or move its log into the database file, so don't put it there.
 
 **`restore`:** default `false` — `true` first brings back the definitions that `quackapi_save()` keeps in the
 database file. See [Keep your API after a restart](../guide/after-a-restart.md).

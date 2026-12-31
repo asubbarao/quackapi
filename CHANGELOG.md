@@ -478,6 +478,10 @@ and testing the code that no test reached ([#135]).
 
 ### Fixed
 
+- `quackapi_serve(..., block := true)` kept a transaction open for as long as it served. After updates, DuckDB could not
+  clean up, its log grew without end, and `CHECKPOINT` was refused. The query now waits after its transaction has ended.
+- An idle server with `block := true` used a whole processor core, as did `quackapi_wait` and
+  `quackapi_stop(wait := true)` while they waited.
 - A streamed answer (`FORMAT sse`, `stream := true`) that DuckDB was still working on ended after `query_timeout_ms` in
   total. That limits the wait for each piece, as documented, so a stream can go on for hours.
 - `FORMAT sse` on a busy server, or with `threads = 1`, held events back until many had come together.
