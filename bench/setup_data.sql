@@ -49,7 +49,8 @@ SELECT UNNEST([
     {test: 'response 12 KB', area: 'answer size', target: '/export\?n=100', sample: '/export?n=100'},
     {test: 'response 120 KB', area: 'answer size', target: '/export\?n=1000', sample: '/export?n=1000'},
     {test: 'response 1 MB', area: 'answer size', target: '/export\?n=10000', sample: '/export?n=10000'},
-    {test: 'response 12 MB', area: 'answer size', target: '/export\?n=100000', sample: '/export?n=100000', connections: [4]},
+    -- One client: a few connections often all end up at one of FastAPI's two processes, and then the test compares two cores with one.
+    {test: 'response 12 MB', area: 'answer size', target: '/export\?n=100000', sample: '/export?n=100000', connections: [1], load_seconds: 3},
     {test: 'lookup during a report', area: 'work inside the database', target: '/world/[1-9][0-9]{0,3}', sample: '/world/7', during: {method: 'GET', target: '/tiers', connections: 2}},
     {test: 'emoji up to the length limit', area: 'errors', kind: 'answer', sample: '/items', body: concat('{"name":"', repeat('😀', 32), '","price":1,"quantity":1}'), expected: '201', backends: ['duckdb']},
     {test: 'emoji over the length limit', area: 'errors', kind: 'answer', sample: '/items', body: concat('{"name":"', repeat('😀', 33), '","price":1,"quantity":1}'), expected: '422', backends: ['duckdb']},

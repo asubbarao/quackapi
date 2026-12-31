@@ -102,7 +102,9 @@ WITH declared AS (
         {test: 'body 1 MB', area: 'bodies', target: '/notes', sample: '/notes', body_file: 'body-1000000.json', expected: '201', backends: ['duckdb']},
         {test: 'upload 1 MB', area: 'bodies', target: '/upload', sample: '/upload', body_file: 'blob.txt', form: true, expected: '201', backends: ['duckdb']},
         {test: 'point lookup', area: 'finding one row', target: '/world/[1-9][0-9]{0,3}', sample: '/world/9999', connections: [1, 32, 256]},
-        {test: 'point lookup 2000/s', area: 'finding one row', target: '/world/[1-9][0-9]{0,3}', sample: '/world/1', rate: 2000},
+        -- Fixed rates that both servers can reach. Above what one of them can answer, a 99th percentile measures how long its queue grew, not how fast it is.
+        {test: 'point lookup 1000/s', area: 'finding one row', target: '/world/[1-9][0-9]{0,3}', sample: '/world/1', rate: 1000, backends: ['duckdb', 'postgres', 'sqlite', 'mysql']},
+        {test: 'point lookup 500/s', area: 'finding one row', target: '/world/[1-9][0-9]{0,3}', sample: '/world/1', rate: 500, backends: ['parquet']},
         {test: 'list 20', area: 'lists and joins', target: '/orders\?after=[1-8][0-9]{4}&n=20', sample: '/orders?after=5'},
         {test: 'list 1000', area: 'lists and joins', target: '/orders\?after=[1-8][0-9]{4}&n=1000', sample: '/orders?after=50000&n=1000'},
         {test: 'list 1000, gzip', area: 'lists and joins', target: '/gzip/orders\?after=[1-8][0-9]{4}&n=1000', sample: '/gzip/orders?after=50000&n=1000', accept: 'gzip'},

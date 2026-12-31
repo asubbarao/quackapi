@@ -20,6 +20,19 @@ official DuckDB 2.0.0. FastAPI was 0.168.4 on uvicorn 0.58.0 with uvloop, with t
 "Faster" and "slower" mean that the 95% range of the 100 paired ratios lies on one side of 1, however small the difference. With 153
 comparisons, a few that sit close to 1 can land there by chance.
 
+## Corrections of 2026-12-31
+
+An audit recomputed every row from the saved measurements. The tables match, but three things about them were wrong or too strong. A new run of
+everything, 100 repeats on one machine, replaces this page when it is done.
+
+- **`response 12 MB` with 4 connections is not a fair figure.** uvicorn does not spread connections over its processes. In 81 of the 100 repeats on
+  DuckDB all four landed on one, and FastAPI used one of its two cores. In the other 19 the ratio is 8.48, not 16.90. It is 7.92 instead of 16.00 on
+  Parquet, 4.54 instead of 12.70 on SQLite, 3.38 instead of 3.45 on Postgres and 4.38 instead of 4.48 on MySQL. The test now uses one connection.
+- **`point lookup 2000/s` asked for more than some servers could answer.** Its 99th percentile then measures how long the queue grew. On DuckDB FastAPI
+  answered 1,879 a second, and on Parquet both sides fell short. Requests per second there are 1.06 (1.04 to 1.10) and 1.27 (1.25 to 1.31) times FastAPI,
+  not 42.86 and 1.84. The rate is now 1000/s, and 500/s on Parquet.
+- **More than three tests depend on the machine.** The next section compares the two machines. 133 of the 153 verdicts are the same on both, and 20 are not.
+
 ## The run used two machines
 
 The cloud machine restarted during repeat 55 and came back on another processor. Repeats 1 to 54 ran on a four-core Xeon at 2.1 GHz, and 55 to
@@ -32,6 +45,8 @@ interrupted repeat was thrown away and run again. Each pair ran on one machine, 
 | Second machine, 46 repeats | 118 | 17 | 18 |
 
 - 114 comparisons are faster on both, and 10 are slower on both.
+- 20 have a verdict on one machine, or in all 100 repeats, that another part of the run does not repeat, and in 65 the 95% ranges of the two machines do not overlap.
+  Eight of the 20 are on Postgres, four on DuckDB, four on SQLite, three on MySQL and one on Parquet.
 - Three have opposite verdicts, all small reads on Postgres: `list 20` (1.12, then 0.87), `point lookup` with 32 connections (1.05, then 0.92) and with 256
   (1.13, then 0.87). Call these level at best. See
   [Fixed after this run](#fixed-after-this-run) for why.
@@ -213,7 +228,7 @@ The load generator was busy 96% of the time on quackapi's `unknown path`, so it 
 | DuckDB | vectors | 32 | 1.19 | 1.18 to 1.22 | faster | 0.65 | 1.22 | 1.18 |
 | DuckDB | filtered search | 32 | 1.17 | 1.14 to 1.18 | faster | 0.62 | 1.15 | 1.17 |
 | DuckDB | response 120 B | 32 | 1.17 | 1.14 to 1.18 | faster | 0.65 | 1.17 | 1.16 |
-| DuckDB | json beside 100 idle clients | 32 | 1.14 | 1.11 to 1.20 | faster | 0.87 | 1.00 | 1.00 |
+| DuckDB | json beside 100 idle clients | 32 | 1.14 | 1.11 to 1.20 | faster | 0.87 | 1.13 | 1.20 |
 | DuckDB | 50 columns | 32 | 1.13 | 1.10 to 1.14 | faster | 0.63 | 1.17 | 1.09 |
 | DuckDB | join 100k | 32 | 1.12 | 1.10 to 1.13 | faster | 0.60 | 1.13 | 1.11 |
 | DuckDB | body 100 KB | 32 | 1.09 | 1.02 to 1.16 | faster | 0.60 | 0.97 | 1.19 |
