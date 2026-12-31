@@ -1,5 +1,0 @@
-{# One second of a server's stacks, for the flame graph on the live page. Row: run_id, backend, server, state_path, perf_bin. #}
-INSERT INTO live_stacks BY NAME
-SELECT '{{ run_id }}' AS run_id, '{{ backend }}' AS backend, '{{ server }}' AS server, current_timestamp AS sampled_at, list({frames: frames, samples: samples}) AS stacks
-FROM read_folded('{{ state_path }}.live-folded')
-HAVING count(samples) > 0                       -- the server had no load in that second

@@ -419,6 +419,10 @@ class Framework(Case):
             status, _, headers = server.call("GET", "/api/tags/")
             self.assertEqual((307, "/api/tags"), (status, headers["Location"].split(str(server.port))[-1]))
 
+    def test_head(self):
+        # FastAPI answers HEAD on a GET route since 0.170; before, it was a 405.
+        self.same(200, "HEAD", "/api/tags")
+
     def test_cors(self):
         origin = {"Origin": "https://app.example"}
         ask = origin | {
@@ -477,20 +481,17 @@ class Explained(Case):
         self.differs("GET", path, (500, "Internal Server Error"),
                      self.error(422, "offset", "Input should be less than or equal to 9223372036854775807"))  # fmt: skip
 
-    def test_5_head_works(self):
-        self.differs("HEAD", "/api/tags", (405, None), (200, None))
-
-    def test_6_double_slashes(self):
+    def test_5_double_slashes(self):
         self.assertEqual(404, fastapi.call("GET", "/api//tags")[0])
         self.assertEqual(200, quack.call("GET", "/api//tags")[0])
 
-    def test_7_slugs_of_rare_letters(self):
+    def test_6_slugs_of_rare_letters(self):
         new = {"article": {"title": "\ufb01ne \u00bd", "description": "d", "body": "b"}}
         slugs = [server.call("POST", "/api/articles", new, self.user)[1]["article"]["slug"]
                  for server in (fastapi, quack)]  # fmt: skip
         self.assertEqual(["fine-12", "ne"], slugs)
 
-    def test_8_white_space_in_patterns(self):
+    def test_7_white_space_in_patterns(self):
         new = {"user": {"email": "a\u00a0b@example.com"}}
         self.assertEqual(422, fastapi.call("PUT", "/api/user", new, self.user)[0])
         self.assertEqual(200, quack.call("PUT", "/api/user", new, self.user)[0])
