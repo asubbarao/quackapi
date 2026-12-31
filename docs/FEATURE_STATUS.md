@@ -67,7 +67,8 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Running requests, cancelling one, counts per route | [Functions](reference/functions.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
 | The same app in FastAPI and here, asked the same questions | [FastAPI](fastapi-parity.md) | `test/side_by_side/compare.py` |
 | Routes as tools for AI assistants (MCP) | [Routes as tools](guide/mcp-tools.md) | `quackapi_mcp.test`, `test/python/test_mcp_tools.py` |
-| OAuth sign-in for AI assistants | [Routes as tools](guide/mcp-tools.md#signing-in-with-oauth) | `test/python/test_mcp_sign_in.py` |
+| OAuth sign-in for AI assistants, with an identity provider | [Routes as tools](guide/mcp-tools.md#with-an-identity-provider) | `test/python/test_mcp_sign_in.py` |
+| OAuth sign-in for AI assistants without one: quackapi asks for a password or a browser login, and issues the tokens | [Routes as tools](guide/mcp-tools.md#signing-in-with-oauth) | `test/python/test_oauth_server.py`, `quackapi_oauth_server.test` |
 | Folders of files under a path, with sign-in, ranges and single-page apps | [Static files](guide/static-files.md) | `quackapi_static.test`, `quackapi_static_precedence.test`, `test/python/test_cache_files_pages.py` |
 | CORS | [Functions](reference/functions.md) | `test/ultra/` |
 | SQL at server start and stop, and a limit on how long a stop takes | [Hooks](guide/hooks.md) | `quackapi_hooks.test`, `test/python/test_cache_files_pages.py` |
@@ -87,7 +88,6 @@ Each row names the test that proves it. Test names without a folder are in `test
 
 | Missing | What to do today |
 |---|---|
-| Issuing OAuth tokens to AI assistants without an identity provider | Use a provider, or an API key |
 | Sign-in with SAML | Sign in at a proxy or another service that issues JWTs |
 | HTTPS | Put nginx, Caddy or similar in front |
 | GraphQL subscriptions, Relay connections and stored queries | A [stream](guide/stream.md) for live data; `limit` and `after` for pages |

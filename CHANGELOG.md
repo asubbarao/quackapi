@@ -94,6 +94,10 @@ A third one, on the newest code:
 
 ### Added
 
+- [Sign-in for AI assistants without an identity provider](docs/guide/mcp-tools.md#signing-in-with-oauth):
+  `CREATE AUTH … AS OAUTH SERVER (ISSUER 'https://orders.example', USERS people)`. Claude on the web and others open a
+  page of your server, people sign in with a password or a `CREATE LOGIN`, and every tool call runs as that person.
+  `quackapi_oauth_grants()` lists who allowed what, `quackapi_revoke_oauth_grant(id)` ends it.
 - [Sign-in with GitHub](docs/guide/auth.md#github): `CREATE LOGIN … (PROVIDER github, …)`. Other OAuth 2.0 providers
   without OpenID Connect work with `AUTHORIZE_URL`, `TOKEN_URL`, `USER_URL` and `SUBJECT`.
 - [`ALLOW ( SELECT … )`](docs/guide/auth.md#who-may-enter) in `CREATE LOGIN` says who may enter, for every provider. Its

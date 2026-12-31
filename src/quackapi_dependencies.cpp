@@ -208,6 +208,8 @@ bool IsHarmlessOfOurs(const string &function) {
 	                  "quackapi_groups",
 	                  "quackapi_auths",
 	                  "quackapi_logins",
+	                  "quackapi_oauth_clients",
+	                  "quackapi_oauth_grants",
 	                  "quackapi_queues",
 	                  "quackapi_policies",
 	                  "quackapi_mounts",

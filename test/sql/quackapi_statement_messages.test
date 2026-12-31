@@ -365,7 +365,7 @@ CREATE AUTH <name> AS API_KEY | BASIC (...) | JWT (...) | HMAC (...)
 statement error
 CREATE AUTH x AS NOPE;
 ----
-Unknown AUTH kind — expected API_KEY, BASIC, JWT or HMAC
+Unknown AUTH kind — expected API_KEY, BASIC, JWT, HMAC or OAUTH SERVER
 
 statement error
 CREATE AUTH x AS JWT;

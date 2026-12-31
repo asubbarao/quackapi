@@ -367,6 +367,9 @@ std::vector<std::string> ParseQuackapiTrustedProxies(const Value &value);
 //! HttpQuackServer / QuackServer (StopAccepting vs Close, synchronous
 //! bind_to_port, detached destroy) so this file would read as a natural
 //! chapter of duckdb-quack if a route hook were ever added.
+//! Who an address belongs to, for limits: an IPv4 address itself, and the first half of an IPv6 address.
+string QuackapiClientNetwork(const string &address);
+
 class QuackapiHttpServer {
 public:
 	//! opts.static_dir: optional directory of files for unrouted GETs.
@@ -466,6 +469,12 @@ private:
 
 	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
 	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! Answer a request to an endpoint of CREATE AUTH ... AS OAUTH SERVER. Returns false when there is none.
+	bool HandleOAuth(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! Request ID, CORS, compression and the access log for these two.
+	void FinishOwnEndpoint(DatabaseInstance &db, const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
+	                       const string &name, std::chrono::steady_clock::time_point started, int64_t received_at,
+	                       bool log);
 	//! Before a WebSocket upgrade: match a WS stream, check policy/Origin and bind
 	//! its parameters. Returns true after answering 4xx over HTTP instead.
 	bool RejectWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);

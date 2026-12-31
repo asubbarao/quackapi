@@ -1,0 +1,224 @@
+# name: test/sql/quackapi_oauth_server.test
+# description: CREATE AUTH ... AS OAUTH SERVER: what it accepts, lists, saves and rolls back
+# group: [sql]
+
+require quackapi
+
+require json
+
+load {TEST_DIR}/quackapi_oauth_server.db
+
+statement ok
+CREATE TABLE users AS SELECT 'ann' AS name, quackapi_hash_password('ann-pw') AS hash;
+
+statement ok
+CREATE AUTH people AS BASIC (SELECT hash FROM users WHERE name = $username);
+
+statement ok
+CREATE AUTH keys AS API_KEY;
+
+statement ok
+CREATE AUTH session AS JWT (SECRET 'at-least-32-random-bytes-go-here', COOKIE '__Host-session');
+
+statement ok
+CREATE LOGIN github AT '/login' (PROVIDER github, CLIENT_ID 'x', CALLBACK 'https://orders.example/login/callback', SESSION session);
+
+statement error
+CREATE AUTH ai AS OAUTH SERVER;
+----
+OAUTH SERVER requires ( ISSUER
+
+statement error
+CREATE AUTH ai AS OAUTH SERVER (ISSUER 'https://orders.example');
+----
+missing USERS
+
+statement error
+CREATE AUTH ai AS OAUTH SERVER (USERS people);
+----
+missing ISSUER
+
+foreach issuer http://orders.example orders.example https://orders.example/api https://orders.example?x=1 https://orders.example#x https://me@orders.example https://örders.example ftp://orders.example https://
+
+statement error
+CREATE AUTH ai AS OAUTH SERVER (ISSUER '{issuer}', USERS people);
+----
+ISSUER expects this server's public address without a path
+
+endloop
+
+foreach users keys session nobody
+
+statement error
+CREATE AUTH ai AS OAUTH SERVER (ISSUER 'https://orders.example', USERS {users});
+----
+must be an auth AS BASIC, or a LOGIN
+
+endloop
+
+statement error
+CREATE AUTH ai AS OAUTH SERVER (ISSUER 'https://api.orders.example', USERS github);
+----
+is on another host
+
+statement error
+CREATE AUTH ai AS OAUTH SERVER (ISSUER 'https://orders.example', USERS people, EXPIRES 60);
+----
+EXPIRES expects 3600 to 7776000 seconds
+
+statement error
+CREATE AUTH ai AS OAUTH SERVER (ISSUER 'https://orders.example', USERS people, SECRET 'x');
+----
+OAUTH SERVER has no option SECRET
+
+statement ok
+CREATE ROUTE taken GET '/oauth/token' AS SELECT 1 AS mine;
+
+statement error
+CREATE AUTH ai AS OAUTH SERVER (ISSUER 'https://orders.example', USERS people);
+----
+which an OAUTH SERVER needs
+
+# Without the scheme the path is the route's.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/oauth/token');
+----
+200	[{"mine":1}]
+
+statement ok
+DROP ROUTE taken;
+
+query I
+SELECT status FROM quackapi_request('GET', '/oauth/authorize');
+----
+404
+
+query I
+CREATE AUTH ai AS OAUTH SERVER (ISSUER 'HTTPS://Orders.Example/', USERS people);
+----
+Auth ai: OAUTH_SERVER
+
+query IIIII
+SELECT name, kind, issuer, audience, users FROM quackapi_auths() WHERE name = 'ai';
+----
+ai	OAUTH_SERVER	https://orders.example	https://orders.example/mcp	people
+
+statement error
+CREATE AUTH second AS OAUTH SERVER (ISSUER 'https://orders.example', USERS people);
+----
+there can be one
+
+statement ok
+CREATE OR REPLACE AUTH ai AS OAUTH SERVER (ISSUER 'https://orders.example', USERS github);
+
+statement ok
+CREATE OR REPLACE AUTH ai AS OAUTH SERVER (ISSUER 'https://orders.example', USERS people, EXPIRES 86400);
+
+statement ok
+CREATE ROUTE hello GET '/hello' REQUIRE ai SCOPE 'greet' MCP TOOL 'Says hello' AS SELECT $claims_sub AS who;
+
+query I
+SELECT decode(body)::JSON ->> ['$.issuer', '$.token_endpoint', '$.scopes_supported', '$.client_id_metadata_document_supported']
+FROM quackapi_request('GET', '/.well-known/oauth-authorization-server');
+----
+['https://orders.example', 'https://orders.example/oauth/token', '["greet"]', false]
+
+query II
+SELECT status, headers['WWW-Authenticate'] FROM quackapi_request('POST', '/mcp', '{}');
+----
+401	Bearer resource_metadata="https://orders.example/.well-known/oauth-protected-resource/mcp", scope="greet"
+
+query II
+SELECT status, headers['WWW-Authenticate'] FROM quackapi_request('GET', '/hello');
+----
+401	Bearer
+
+# It signs for nobody but its own clients.
+statement error
+SELECT quackapi_sign_token('ai', {'sub': 'ann'}::JSON, 60);
+----
+nothing to sign with
+
+query II
+SELECT (quackapi_verify_auth('ai', 'a.b.c')).status, (quackapi_verify_auth('ai', 'a.b.c')).reason;
+----
+401	the token is not one of this server's
+
+query I
+SELECT status FROM quackapi_request('POST', '/oauth/register', '{"client_name":"A <b>","redirect_uris":["https://ai.example/cb"]}');
+----
+201
+
+query II
+SELECT name, redirect_uris FROM quackapi_oauth_clients();
+----
+A <b>	['https://ai.example/cb']
+
+query I
+SELECT count(*) FROM quackapi_oauth_grants();
+----
+0
+
+query II
+SELECT quackapi_revoke_oauth_grant('x'), quackapi_revoke_oauth_grant(NULL);
+----
+false	NULL
+
+# A transaction that is taken back
+statement ok
+BEGIN;
+
+statement ok
+DROP AUTH ai;
+
+query I
+SELECT status FROM quackapi_request('GET', '/.well-known/oauth-authorization-server');
+----
+404
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT status FROM quackapi_request('GET', '/.well-known/oauth-authorization-server');
+----
+200
+
+statement ok
+FROM quackapi_save();
+
+restart
+
+query II
+SELECT name, problem FROM quackapi_restore() WHERE name = 'ai';
+----
+ai	NULL
+
+query IIII
+SELECT kind, issuer, audience, users FROM quackapi_auths() WHERE name = 'ai';
+----
+OAUTH_SERVER	https://orders.example	https://orders.example/mcp	people
+
+query I
+SELECT name FROM quackapi_oauth_clients();
+----
+A <b>
+
+# The definition itself, its EXPIRES included
+query I
+SELECT definition::JSON ->> '$.idle_seconds' FROM quackapi_saved() WHERE name = 'ai';
+----
+86400
+
+statement ok
+DROP AUTH people;
+
+statement ok
+FROM quackapi_save();
+
+restart
+
+query I
+SELECT problem FROM quackapi_restore() WHERE name = 'ai';
+----
+its USERS "people" does not exist, so nobody can sign in

@@ -85,6 +85,7 @@
 #include "quackapi_row_writer.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_mcp.hpp"
+#include "quackapi_oauth.hpp"
 #include "quackapi_memory.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_returns.hpp"
@@ -3548,6 +3549,9 @@ bool QuackapiHttpServer::RefuseAtEdge(const quackapi_httplib::Request &req, quac
 }
 
 void QuackapiHttpServer::Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+	if (QuackapiIsOAuthPath(req.path) && HandleOAuth(req, res)) {
+		return;
+	}
 	const bool for_mcp = req.path == QUACKAPI_MCP_PATH || req.path == QUACKAPI_MCP_METADATA_PATH ||
 	                     req.path == string(QUACKAPI_MCP_METADATA_PATH) + QUACKAPI_MCP_PATH;
 	if (!for_mcp || !HandleMcp(req, res)) {
@@ -3589,27 +3593,45 @@ bool QuackapiHttpServer::HandleMcp(const quackapi_httplib::Request &req, quackap
 	} else if (!routes.reaches_route("GET", req.path, string()) || !mcp.HandleMetadata(req, res)) {
 		return false;
 	}
+	// A tool call is already logged as a request to its route.
+	FinishOwnEndpoint(*db, req, res, "mcp", started, received_at, !ran_route);
+	return true;
+}
+
+bool QuackapiHttpServer::HandleOAuth(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+	auto db = db_ptr.lock();
+	const auto started = std::chrono::steady_clock::now();
+	const auto received_at = Timestamp::GetCurrentTimestamp().value;
+	if (!db || !QuackapiHandleOAuth(*db, req, QuackapiClientNetwork(req.remote_addr), res)) {
+		return false;
+	}
+	FinishOwnEndpoint(*db, req, res, "oauth", started, received_at, true);
+	return true;
+}
+
+void QuackapiHttpServer::FinishOwnEndpoint(DatabaseInstance &db, const quackapi_httplib::Request &req,
+                                           quackapi_httplib::Response &res, const string &name,
+                                           std::chrono::steady_clock::time_point started, int64_t received_at,
+                                           bool log) {
 	auto request_id = res.get_header_value("X-Request-ID");
 	if (request_id.empty()) {
 		request_id = SanitizeClientRequestId(req.get_header_value("X-Request-ID"));
 		if (request_id.empty()) {
-			request_id = NextRequestId(*db);
+			request_id = NextRequestId(db);
 		}
 		res.set_header("X-Request-ID", request_id);
 	}
 	ApplyCorsHeaders(req, res);
 	MaybeCompressResponse(req, res);
-	// A tool call is already logged as a request to its route.
-	if (!ran_route) {
+	if (log) {
 		string trace_id, span_id, parent_span_id;
 		bool sampled = true;
 		MakeTraceContext(req, options, trace_id, span_id, parent_span_id, sampled);
 		const double latency_ms =
 		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-		EmitAccessLog(MakeRequestRecord(req, res, request_id, "mcp", req.path, latency_ms, received_at, -1, trace_id,
+		EmitAccessLog(MakeRequestRecord(req, res, request_id, name, req.path, latency_ms, received_at, -1, trace_id,
 		                                span_id, parent_span_id, sampled, options));
 	}
-	return true;
 }
 
 //! Parse application/x-www-form-urlencoded query into httplib Params.
@@ -4281,7 +4303,7 @@ static void SetAuthError(quackapi_httplib::Response &res, const QuackapiAuthResu
 
 //! Who an address belongs to: an IPv4 address itself, and the first half of an IPv6 address. Every IPv6 customer has
 //! at least a /64, so a quota for each address would be no quota.
-static string QuackapiClientNetwork(const string &address) {
+string QuackapiClientNetwork(const string &address) {
 	unsigned char bytes[16];
 	const auto text = address.substr(0, address.find('%'));
 	if (inet_pton(AF_INET6, text.c_str(), bytes) != 1) {

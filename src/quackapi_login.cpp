@@ -28,7 +28,6 @@
 #include <functional>
 #include <map>
 #include <mutex>
-#include <random>
 
 using namespace duckdb_yyjson; // NOLINT
 
@@ -247,38 +246,10 @@ private:
 // The flow
 //===--------------------------------------------------------------------===//
 
-//! 256 bits from the operating system's generator, as 43 base64url characters.
-string RandomToken() {
-	std::random_device device;
-	string bytes;
-	for (idx_t i = 0; i < 8; i++) {
-		const uint32_t word = device();
-		for (idx_t shift = 0; shift < 32; shift += 8) {
-			bytes += static_cast<char>((word >> shift) & 0xff);
-		}
-	}
-	return QuackapiBase64UrlEncode(bytes);
-}
-
-string UrlEncode(const string &text) {
-	static const char *hex = "0123456789ABCDEF";
-	string out;
-	for (unsigned char c : text) {
-		if (StringUtil::CharacterIsAlphaNumeric(static_cast<char>(c)) || c == '-' || c == '.' || c == '_' || c == '~') {
-			out += static_cast<char>(c);
-		} else {
-			out += '%';
-			out += hex[c >> 4];
-			out += hex[c & 15];
-		}
-	}
-	return out;
-}
-
 string FormEncode(const vector<std::pair<string, string>> &fields) {
 	string out;
 	for (auto &field : fields) {
-		out += (out.empty() ? "" : "&") + field.first + "=" + UrlEncode(field.second);
+		out += (out.empty() ? "" : "&") + field.first + "=" + QuackapiUrlEncode(field.second);
 	}
 	return out;
 }
@@ -453,7 +424,7 @@ LoginStep Begin(DatabaseInstance &db, Login &login, const string &return_to) {
 	if (!endpoints) {
 		return Failed("the provider is not available: " + error);
 	}
-	const auto state = RandomToken(), nonce = RandomToken(), verifier = RandomToken();
+	const auto state = QuackapiRandomToken(), nonce = QuackapiRandomToken(), verifier = QuackapiRandomToken();
 	auto flow = QuackapiSignJwt(FlowSigner(options, session),
 	                            JsonOfStrings({{"state", state},
 	                                           {"nonce", nonce},
@@ -503,8 +474,8 @@ string Exchange(ClientContext &context, const QuackapiLoginOptions &options, con
 		}
 	} else {
 		// RFC 6749 2.3.1: both halves are urlencoded first.
-		headers["Authorization"] = "Basic " + QuackapiBase64Encode(UrlEncode(options.client_id) + ":" +
-		                                                           UrlEncode(options.client_secret.value));
+		headers["Authorization"] = "Basic " + QuackapiBase64Encode(QuackapiUrlEncode(options.client_id) + ":" +
+		                                                           QuackapiUrlEncode(options.client_secret.value));
 	}
 	const auto form = FormEncode(fields);
 	auto response =

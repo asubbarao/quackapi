@@ -82,8 +82,8 @@ void Fields(V &v, SavedFormat &format) {
 template <class V>
 void Fields(V &v, QuackapiAuth &auth) {
 	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, tenant_claim, leeway_seconds,
-	       refresh_seconds, scope, previous_secret, signature_style, tolerance_sec, query_param, token_url, users_sql] =
-	    auth;
+	       refresh_seconds, scope, previous_secret, signature_style, tolerance_sec, query_param, token_url, users_sql,
+	       users_from, users_login, idle_seconds] = auth;
 	v.Field("name", name);
 	v.Field("kind", kind);
 	v.Field("header", header);
@@ -103,6 +103,9 @@ void Fields(V &v, QuackapiAuth &auth) {
 	v.Field("query_param", query_param);
 	v.Field("token_url", token_url);
 	v.Field("users_sql", users_sql);
+	v.Field("users_from", users_from);
+	v.Field("users_login", users_login);
+	v.Field("idle_seconds", idle_seconds);
 }
 
 template <class V>
@@ -492,7 +495,8 @@ string DisplayName(const QuackapiMaskingBinding &binding) {
 
 //! Saved names of each enum's values, in value order.
 const vector<string> &EnumNames(QuackapiAuthKind) {
-	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256", "HMAC", "BASIC"};
+	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256",   "JWT_ES256",
+	                                   "HMAC",    "BASIC",     "OAUTH_SERVER"};
 	return names;
 }
 const vector<string> &EnumNames(QuackapiSignatureStyle) {
@@ -1657,9 +1661,16 @@ string UnreadProblem(const QuackapiSecret &secret, const string &consequence) {
 	return "the environment variable " + secret.variable + " with its secret is not set or cannot be read, so " +
 	       consequence;
 }
-string Problem(DatabaseInstance &, Connection &con, const QuackapiAuth &auth) {
+string Problem(DatabaseInstance &db, Connection &con, const QuackapiAuth &auth) {
 	if (auth.kind == QuackapiAuthKind::BASIC) {
 		return HandlerProblem(con, auth.users_sql);
+	}
+	if (auth.kind == QuackapiAuthKind::OAUTH_SERVER) {
+		QuackapiAuth users;
+		QuackapiLoginOptions login;
+		const bool found = auth.users_login ? QuackapiGetLogin(db, auth.users_from, login)
+		                                    : QuackapiState::Get(db).GetAuth(auth.users_from, users);
+		return found ? string() : "its USERS \"" + auth.users_from + "\" does not exist, so nobody can sign in";
 	}
 	if (!auth.NeedsSecret()) {
 		return auth.previous_secret.variable.empty() || !auth.previous_secret.Empty()
