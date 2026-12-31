@@ -31,6 +31,7 @@
 #include "quackapi_server.hpp"
 #include "quackapi_static.hpp"
 #include "quackapi_table_routes.hpp"
+#include "quackapi_staging.hpp"
 
 namespace duckdb_re2 {
 class RE2;
@@ -564,7 +565,21 @@ public:
 		return optional_idx();
 	}
 
+	//! The registries, or the copy of them that this thread is changing: see QuackapiStaging.
 	static QuackapiState &Get(DatabaseInstance &db);
+	//! Always the ones that requests read, with the servers, caches and signals.
+	static QuackapiState &Live(DatabaseInstance &db);
+	//! Takes over every definition of `from` except API keys. Requests see all of the changes to one registry at once.
+	void CopyDefinitions(QuackapiState &from);
+	//! Says that this scheme is the same as in `from`, so that streams it opened stay open.
+	void KeepAuthVersion(const string &name, QuackapiState &from);
+	//! Tells the servers that all routes may be other ones.
+	void TellServersOfReload(const vector<string> &dropped) {
+		TellServers(dropped, SnapshotRoutes());
+	}
+	const std::shared_ptr<QuackapiDefinitionGate> &DefinitionGate() const {
+		return definition_gate;
+	}
 	//! Database-scoped quotas; raw credentials are never retained as keys.
 	bool AllowRateLimit(const string &route, const string &client, int limit, int per_sec, int &retry_after);
 	void ClearRouteRateLimit(const string &route);
@@ -656,9 +671,7 @@ public:
 	idx_t AuthVersion(const string &name);
 	//! Another number after every change to what the OpenAPI document says besides routes: auth schemes, API keys with
 	//! a quota and error handlers.
-	idx_t DescribedVersion() const {
-		return described_version;
-	}
+	idx_t DescribedVersion();
 	vector<QuackapiAuth> SnapshotAuths();
 
 	//! Store an issued key. Throws if its scheme is missing or not API_KEY. Fills in what the caller left out.
@@ -861,6 +874,32 @@ private:
 	};
 	static constexpr idx_t MAX_RATE_LIMIT_CLIENTS = 100000;
 	std::recursive_mutex statement_mutex;
+	const std::shared_ptr<QuackapiDefinitionGate> definition_gate = std::make_shared<QuackapiDefinitionGate>(*this);
+
+	// The readers that a request can call, without regard for when it started.
+	shared_ptr<const vector<QuackapiRoute>> LiveRoutesNow();
+	shared_ptr<const vector<QuackapiStream>> LiveStreamsNow();
+	shared_ptr<const vector<QuackapiStaticFolder>> LiveStaticsNow();
+	bool StaticIsClosedNow(const string &name);
+	bool FindMountNow(const string &path, QuackapiMount &out);
+	bool FindErrorHandlerNow(int status, QuackapiErrorHandler &out);
+	bool GetGroupNow(const string &name, QuackapiGroup &out);
+	bool GetAuthNow(const string &name, QuackapiAuth &out);
+	vector<QuackapiAuth> SnapshotAuthsNow();
+	idx_t AuthVersionNow(const string &name);
+	bool GetQueueNow(const string &name, QuackapiQueue &out);
+	bool GetWebhookNow(const string &name, QuackapiWebhook &out);
+	vector<QuackapiRowAccessBinding> SnapshotRowAccessBindingsNow();
+	vector<QuackapiMaskingBinding> SnapshotMaskingBindingsNow();
+	bool GetRowAccessPolicyNow(const string &name, QuackapiRowAccessPolicy &out);
+	bool GetMaskingPolicyNow(const string &name, QuackapiMaskingPolicy &out);
+	vector<QuackapiGraphqlTable> SnapshotGraphqlTablesNow();
+	vector<QuackapiGraphqlRelation> SnapshotGraphqlRelationsNow();
+	bool GetGraphqlRouteNow(const string &path, QuackapiGraphqlRoute &out);
+	vector<QuackapiGraphqlRoute> SnapshotGraphqlRoutesNow();
+	vector<QuackapiErrorHandler> SnapshotErrorHandlersNow();
+	vector<QuackapiMount> SnapshotMountsNow();
+
 	std::mutex rate_limit_mutex;
 	unordered_map<string, RateLimitBuckets> rate_limits;
 

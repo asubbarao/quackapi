@@ -109,6 +109,10 @@ A third one, on the newest code:
   without OpenID Connect work with `AUTHORIZE_URL`, `TOKEN_URL`, `USER_URL` and `SUBJECT`.
 - [`ALLOW ( SELECT … )`](docs/guide/auth.md#who-may-enter) in `CREATE LOGIN` says who may enter, for every provider. Its
   columns become claims. `CLAIMS 'a AS b'` renames one.
+- `quackapi_serve(8000, reload := 'app.sql')` follows your SQL file. Save it, and the running server has the new API at
+  once, without dropping a connection. A file with a mistake leaves the API as it was, and rows are never touched.
+  `quackapi_load('app.sql')` does it once, for a deploy, and `quackapi_reloads()` says how it went.
+  [Guide](docs/guide/reload.md).
 - A route that reads only `$body` takes a text body of its own type whole, as `VARCHAR`: `application/sdp` (WebRTC
   offers for WHIP), XML, YAML and `text/` types such as CSV. `text/plain` stays refused, since another site's page can
   send it without asking first, and so do bytes that are not UTF-8.

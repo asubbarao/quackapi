@@ -87,6 +87,9 @@ Both `host` and `block` are needed: without the first nothing outside the contai
 the second the container stops at once with an error. Keep port 8000, which the health check uses, and choose the
 outside port with `-p`.
 
+To have the container follow `app.sql` when you save it, add `reload := '/app/app.sql'` to that line and mount the
+folder, `-v .:/app:ro`, not the file alone ([why](reload.md#good-to-know)).
+
 ## Stopping, health and logs
 
 - `docker stop` lets the server close and exits with status 0.

@@ -50,6 +50,9 @@ one command:
 duckdb orders.duckdb -f examples/orders/app.sql
 ```
 
+While you write your own, add `reload := 'app.sql'` to its `quackapi_serve` line, and the server
+[follows the file](docs/guide/reload.md) each time you save it.
+
 This is its endpoint for adding an order:
 
 ```sql

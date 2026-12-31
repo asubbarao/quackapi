@@ -20,6 +20,7 @@
 #include "quackapi_jobs.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_queue.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_yyjson.hpp"
@@ -588,10 +589,9 @@ string WebhookStatement::Apply(ClientContext &context) {
 	queue.max_attempts = 10;
 	queue.backoff_base_sec = 4;
 	QuackapiEnsureQueue(*context.db, queue);
-	Connection con(*context.db);
-	CreateAttemptsTable(con);
+	CreateAttemptsTable(*QuackapiCheckConnection(*context.db));
 	state.AddWebhook(webhook, or_replace);
-	state.JobSignal()->Notify();
+	QuackapiState::Live(*context.db).JobSignal()->Notify();
 	return StringUtil::Format("Webhook %s", webhook.name);
 }
 

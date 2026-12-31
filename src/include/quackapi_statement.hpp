@@ -12,6 +12,11 @@
 
 namespace duckdb {
 
+//! A parsed statement that changes definitions. quackapi_load() applies it to a copy of them.
+struct QuackapiDefinitionStatement : public ParserExtensionParseData {
+	virtual string Apply(ClientContext &context) = 0;
+};
+
 //! One family of quackapi statements (CREATE/DROP ROUTE, GROUP, AUTH, ...), from parse to its status row.
 //!
 //! STATEMENT is a plain copyable struct with the parsed clauses and
@@ -38,7 +43,7 @@ public:
 	}
 
 private:
-	struct ParseData : public ParserExtensionParseData {
+	struct ParseData : public QuackapiDefinitionStatement {
 		explicit ParseData(STATEMENT statement_p) : statement(std::move(statement_p)) {
 		}
 		STATEMENT statement;
@@ -48,6 +53,9 @@ private:
 		}
 		string ToString() const override {
 			return statement.ToString();
+		}
+		string Apply(ClientContext &context) override {
+			return statement.Apply(context);
 		}
 	};
 

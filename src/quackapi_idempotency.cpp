@@ -8,6 +8,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "quackapi_queue.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_tenant.hpp"
 
 namespace duckdb {
@@ -51,16 +52,16 @@ bool CommitDidNothing(const ErrorData &error) {
 } // namespace
 
 void QuackapiPrepareIdempotentRoute(DatabaseInstance &db) {
-	Connection con(db);
-	Checked(con.Query("CREATE TABLE IF NOT EXISTS quackapi_idempotency_keys ("
-	                  // A hash of the route, the caller and the key. The key itself is not kept.
-	                  "key_hash VARCHAR PRIMARY KEY, "
-	                  "request_hash VARCHAR NOT NULL, "
-	                  "status INTEGER, "
-	                  "headers STRUCT(\"name\" VARCHAR, \"value\" VARCHAR)[], "
-	                  "body BLOB, "
-	                  "created_at TIMESTAMP NOT NULL, "
-	                  "expires_at TIMESTAMP NOT NULL)"));
+	QuackapiCheckConnection check(db);
+	Checked((*check).Query("CREATE TABLE IF NOT EXISTS quackapi_idempotency_keys ("
+	                       // A hash of the route, the caller and the key. The key itself is not kept.
+	                       "key_hash VARCHAR PRIMARY KEY, "
+	                       "request_hash VARCHAR NOT NULL, "
+	                       "status INTEGER, "
+	                       "headers STRUCT(\"name\" VARCHAR, \"value\" VARCHAR)[], "
+	                       "body BLOB, "
+	                       "created_at TIMESTAMP NOT NULL, "
+	                       "expires_at TIMESTAMP NOT NULL)"));
 }
 
 idx_t QuackapiPurgeIdempotencyKeys(Connection &con, idx_t limit) {

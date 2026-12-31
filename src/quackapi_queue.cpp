@@ -13,6 +13,7 @@
 
 #include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_tenant.hpp"
@@ -44,7 +45,8 @@ void RunSQL(Connection &con, const string &sql, const string &ctx) {
 } // namespace
 
 void EnsureQuackapiJobsTable(DatabaseInstance &db) {
-	Connection con(db);
+	QuackapiCheckConnection check(db);
+	auto &con = *check;
 	// One statement per Query — DuckDB does not accept multi-statement strings here.
 	RunSQL(con, "CREATE SEQUENCE IF NOT EXISTS quackapi_job_seq START 1", "create sequence");
 	// payload is VARCHAR holding JSON text — avoids a hard runtime dep on LOAD

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <set>
+
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parser_extension.hpp"
@@ -76,6 +78,10 @@ bool QuackapiGetLogin(DatabaseInstance &db, const string &name, QuackapiLoginOpt
 //! For quackapi_saved.cpp. The two routes of a login are saved with the other routes, so these leave them alone.
 vector<QuackapiLoginOptions> QuackapiSnapshotLogins(DatabaseInstance &db);
 void QuackapiRestoreLogin(DatabaseInstance &db, const QuackapiLoginOptions &options);
+//! Another registry with the same logins, for QuackapiStaging.
+shared_ptr<ObjectCacheEntry> QuackapiCopyLogins(DatabaseInstance &db);
+//! Puts the logins of such a copy in the place of the real ones. The names are those of logins that did not change.
+void QuackapiPutLogins(DatabaseInstance &db, ObjectCacheEntry &copy, const std::set<string> &unchanged);
 bool QuackapiForgetLogin(DatabaseInstance &db, const string &name);
 
 } // namespace duckdb

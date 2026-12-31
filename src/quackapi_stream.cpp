@@ -13,6 +13,7 @@
 #include "quackapi_ddl.hpp"
 #include "quackapi_edge.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
@@ -190,9 +191,8 @@ string StreamStatement::Apply(ClientContext &context) {
 		throw InvalidInputException("Stream path must start with '/'");
 	}
 	QuackapiCheckPath(stream.pattern);
-	Connection con(*context.db);
-	QuackapiEnterExampleTenant(con, stream.require_auth);
-	auto prepared = con.Prepare(stream.handler_sql);
+	QuackapiCheckConnection check(*context.db, stream.require_auth);
+	auto prepared = (*check).Prepare(stream.handler_sql);
 	if (prepared->HasError()) {
 		throw InvalidInputException("Invalid handler SQL for stream \"%s\": %s", stream.name, prepared->GetError());
 	}

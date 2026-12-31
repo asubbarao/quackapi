@@ -1,0 +1,471 @@
+# name: test/sql/quackapi_reload.test
+# description: quackapi_load() makes the API what a SQL file says, all at once or not at all
+# group: [sql]
+
+require quackapi
+
+require json
+
+# The file is run by hand first, as `duckdb -f` does. Loading it then only notes what is in it.
+
+statement ok
+CREATE TABLE items(id INTEGER PRIMARY KEY, name VARCHAR);
+
+statement ok
+INSERT INTO items VALUES (1, 'one;'), (2, 'two');
+
+statement ok
+CREATE ROUTE by_hand GET '/hand' AS SELECT 'mine' AS x;
+
+statement ok
+CREATE ROUTE items GET '/items' AS SELECT * FROM items ORDER BY id;
+
+statement ok
+COPY (SELECT encode($f$-- a ; in a comment, /* and this
+CREATE TABLE items(id INTEGER PRIMARY KEY, name VARCHAR);
+INSERT INTO items VALUES (1, 'one;'), (2, 'two');
+.print a dot command; it is the shell's
+CREATE ROUTE items GET '/items' AS
+SELECT * FROM items ORDER BY id;
+$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+query I
+SELECT count(*) FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+0
+
+# New, changed and dropped definitions, a table that is missing, and data statements that do not run.
+
+statement ok
+COPY (SELECT encode($f$
+CREATE TABLE items(id INTEGER PRIMARY KEY, name VARCHAR);
+INSERT INTO items VALUES (3, 'three');
+CREATE TABLE extra(i INTEGER);
+CREATE MACRO shout(x) AS upper(x) || '!';
+CREATE VIEW loud AS SELECT id, shout(name) AS name FROM items;
+/* nested /* ; */ */
+CREATE ROUTE loud GET '/items' AS SELECT * FROM loud ORDER BY id;
+CREATE ROUTE steps POST '/steps' AS $$
+  INSERT INTO extra VALUES (1);
+  SELECT count(*) AS n FROM extra;
+$$;
+CREATE ROUTE quoted GET '/quoted' AS SELECT E'it\'s; ' || ';' AS "a;b";
+DELETE FROM items;
+$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+query TTTI
+SELECT action, kind, name, line FROM quackapi_load('{TEST_DIR}/reload.sql') ORDER BY ALL;
+----
+created	macro	shout	5
+created	route	loud	8
+created	route	quoted	13
+created	route	steps	9
+created	table	extra	4
+created	view	loud	6
+dropped	route	items	NULL
+skipped	statement	DELETE	14
+skipped	statement	INSERT	3
+
+query IT
+SELECT status, decode(body) FROM quackapi_request('GET', '/items');
+----
+200	[{"id":1,"name":"ONE;!"},{"id":2,"name":"TWO!"}]
+
+query IT
+SELECT status, decode(body) FROM quackapi_request('GET', '/quoted');
+----
+200	[{"a;b":"it's; ;"}]
+
+query IT
+SELECT status, decode(body) FROM quackapi_request('GET', '/hand');
+----
+200	[{"x":"mine"}]
+
+# Nothing changed, so nothing happens.
+
+query I
+SELECT count(*) FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+0
+
+# A mistake leaves everything as it was, also what came before it in the file.
+
+statement ok
+COPY (SELECT encode($f$
+CREATE MACRO shout(x) AS lower(x);
+CREATE TABLE never(i INTEGER);
+CREATE ROUTE loud GET '/items' AS SELECT 'new' AS x;
+CREATE ROUTE wrong GET '/wrong' AS
+SELECT nme FROM items;
+$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement error
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+<REGEX>:.*reload.sql:6: .*nme.*
+
+query IT
+SELECT status, decode(body) FROM quackapi_request('GET', '/items');
+----
+200	[{"id":1,"name":"ONE;!"},{"id":2,"name":"TWO!"}]
+
+statement error
+FROM never;
+----
+does not exist
+
+query TIIT
+SELECT parse_filename(file), loads, error_line, watched FROM quackapi_reloads();
+----
+reload.sql	3	6	false
+
+query I
+SELECT error LIKE '%reload.sql:6: %nme%' FROM quackapi_reloads();
+----
+true
+
+# The line of a mistake within a statement.
+
+statement ok
+COPY (SELECT encode($f$CREATE MACRO shout(x) AS lower(x);
+CREATE VIEW loud AS
+SELECT id,
+  name FROM WHERE;
+$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement error
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+<REGEX>:.*reload.sql:4: syntax error.*
+
+# What a change of the file would break outside of it is named, and stops it.
+
+statement ok
+CREATE ROUTE uses GET '/uses' AS SELECT shout('a') AS x;
+
+statement ok
+COPY (SELECT encode($f$CREATE ROUTE lonely GET '/lonely' AS SELECT 1 AS x;$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement error
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+this would break route uses (GET /uses)
+
+query IT
+SELECT status, decode(body) FROM quackapi_request('GET', '/uses');
+----
+200	[{"x":"A!"}]
+
+statement ok
+DROP ROUTE uses;
+
+query TTT
+SELECT action, kind, name FROM quackapi_load('{TEST_DIR}/reload.sql') ORDER BY ALL;
+----
+created	route	lonely
+dropped	macro	shout
+dropped	route	loud
+dropped	route	quoted
+dropped	route	steps
+dropped	view	loud
+
+query I
+SELECT error IS NULL AND error_line IS NULL FROM quackapi_reloads();
+----
+true
+
+# Tables and their rows stay.
+
+query II
+SELECT (SELECT count(*) FROM items), (SELECT count(*) FROM extra);
+----
+2	0
+
+# Two routes can swap their paths, and a name used twice is a mistake unless it says OR REPLACE.
+
+statement ok
+COPY (SELECT encode($f$CREATE ROUTE a GET '/a' AS SELECT 'a' AS x;
+CREATE ROUTE b GET '/b' AS SELECT 'b' AS x;$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement ok
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+
+statement ok
+COPY (SELECT encode($f$CREATE ROUTE a GET '/b' AS SELECT 'a' AS x;
+CREATE ROUTE b GET '/a' AS SELECT 'b' AS x;$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+query TT
+SELECT action, name FROM quackapi_load('{TEST_DIR}/reload.sql') ORDER BY ALL;
+----
+replaced	a
+replaced	b
+
+query T
+SELECT decode(body) FROM quackapi_request('GET', '/b');
+----
+[{"x":"a"}]
+
+statement ok
+COPY (SELECT encode($f$CREATE ROUTE a GET '/b' AS SELECT 'a' AS x;
+CREATE ROUTE A GET '/a' AS SELECT 'b' AS x;$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement error
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+<REGEX>:.*reload.sql:2: "A" was already created at .*reload.sql:1.*
+
+# Every kind of definition, twice, and then none of them.
+
+statement ok
+COPY (SELECT encode($f$
+CREATE AUTH keys AS API_KEY;
+CREATE AUTH site AS JWT (SECRET 'a secret of enough length 0123456');
+CREATE GROUP api WITH (prefix='/api', auth=keys);
+CREATE ROUTE grouped GET '/x' GROUP api AS SELECT 1 AS x;
+CREATE API FOR TABLE items KEY 'id';
+CREATE STREAM ticks GET '/ticks' AS SELECT 1 AS x;
+CREATE MIDDLEWARE stamp AFTER AS SELECT true AS allow, 'X-Stamp' AS header_name, 'yes' AS header_value;
+CREATE ERROR HANDLER FOR 404 AS SELECT 'nothing here' AS body;
+CREATE MOUNT other AT '/other' TO 'http://127.0.0.1:1';
+CREATE QUEUE mails;
+CREATE WEBHOOK hook SECRET 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw';
+CREATE ROUTE later POST '/later' ASYNC AS SELECT 1 AS x;
+CREATE HOOK first ON START AS SELECT 1;
+CREATE ROW ACCESS POLICY own_rows AS (name VARCHAR) RETURNS BOOLEAN USING (name <> 'two');
+CREATE TABLE guarded(name VARCHAR);
+ALTER TABLE guarded ADD ROW ACCESS POLICY own_rows ON (name);
+CREATE GRAPHQL FOR TABLE items;
+$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement ok
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+
+query I
+SELECT count(*) FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+0
+
+query IT
+SELECT status, decode(body) FROM quackapi_request('GET', '/nowhere');
+----
+404	{"body":"nothing here"}
+
+query IT
+SELECT status, headers::VARCHAR ILIKE '%x-stamp%yes%' FROM quackapi_request('GET', '/items');
+----
+200	true
+
+query I
+SELECT count(*) FROM quackapi_routes() WHERE pattern LIKE '/items%';
+----
+2
+
+# A scheme with keys does not go with a line of a file, because the keys would go with it.
+
+statement ok
+FROM quackapi_create_api_key('keys', 'robot');
+
+statement ok
+COPY (SELECT ' '::BLOB) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement error
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+the auth "keys" is gone, and it has API keys
+
+statement ok
+DROP AUTH keys;
+
+statement ok
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+
+query I
+SELECT (SELECT count(*) FROM quackapi_routes() WHERE name NOT LIKE '\_\_%' ESCAPE '\') +
+       (SELECT count(*) FROM quackapi_auths()) + (SELECT count(*) FROM quackapi_groups()) +
+       (SELECT count(*) FROM quackapi_streams()) + (SELECT count(*) FROM quackapi_middlewares()) +
+       (SELECT count(*) FROM quackapi_error_handlers()) + (SELECT count(*) FROM quackapi_mounts()) +
+       (SELECT count(*) FROM quackapi_queues()) + (SELECT count(*) FROM quackapi_hooks()) +
+       (SELECT count(*) FROM quackapi_policies());
+----
+1
+
+# A policy of a file that another binding needs stays.
+
+statement ok
+COPY (SELECT encode($f$CREATE ROW ACCESS POLICY own_rows AS (name VARCHAR) RETURNS BOOLEAN USING (name <> 'two');$f$))
+TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement ok
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+
+statement ok
+ALTER TABLE items ADD ROW ACCESS POLICY own_rows ON (name);
+
+statement ok
+COPY (SELECT ' '::BLOB) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement error
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+the table items still has it
+
+statement ok
+DROP ROW ACCESS POLICY own_rows;
+
+statement ok
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+
+# Middleware keeps its place among the others when its file is loaded again.
+
+statement ok
+COPY (SELECT encode($f$CREATE MIDDLEWARE one AFTER AS SELECT true AS allow;
+CREATE MIDDLEWARE two AFTER AS SELECT true AS allow;$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement ok
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+
+statement ok
+CREATE MIDDLEWARE three AFTER AS SELECT true AS allow;
+
+statement ok
+COPY (SELECT encode($f$CREATE MIDDLEWARE two AFTER AS SELECT true AS allow;
+CREATE MIDDLEWARE one AFTER AS SELECT 1 = 1 AS allow;$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement ok
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+
+query T
+SELECT string_agg(name, ' ') FROM quackapi_middlewares();
+----
+two one three
+
+statement ok
+DROP MIDDLEWARE three;
+
+# Several files: a pattern, a file that goes away, .read, and a definition that belongs to another file.
+
+statement ok
+COPY (SELECT encode($f$CREATE ROUTE f1 GET '/f1' AS SELECT 1 AS x;$f$)) TO '{TEST_DIR}/part_1.sql' (FORMAT BLOB);
+
+statement ok
+COPY (SELECT ('.read {TEST_DIR}/part_3.inc' || chr(10) || $f$CREATE ROUTE f2 GET '/f2' AS SELECT 2 AS x;$f$)::BLOB)
+TO '{TEST_DIR}/part_2.sql' (FORMAT BLOB);
+
+statement ok
+COPY (SELECT encode($f$CREATE ROUTE f3 GET '/f3' AS SELECT 3 AS x;$f$)) TO '{TEST_DIR}/part_3.inc' (FORMAT BLOB);
+
+query TTT
+SELECT action, name, parse_filename(file) FROM quackapi_load(['{TEST_DIR}/part_*.sql', '{TEST_DIR}/reload.sql'])
+ORDER BY ALL;
+----
+created	f1	part_1.sql
+created	f2	part_2.sql
+created	f3	part_3.inc
+
+statement ok
+COPY (SELECT encode($f$CREATE ROUTE f1 GET '/other' AS SELECT 1 AS x;$f$)) TO '{TEST_DIR}/thief.sql' (FORMAT BLOB);
+
+statement error
+FROM quackapi_load('{TEST_DIR}/thief.sql');
+----
+<REGEX>:.*"f1" already belongs to .*part_1.sql.*
+
+statement ok
+COPY (SELECT ('.read {TEST_DIR}/part_3.inc')::BLOB) TO '{TEST_DIR}/part_3.inc' (FORMAT BLOB);
+
+statement error
+FROM quackapi_load('{TEST_DIR}/part_2.sql');
+----
+reads itself with .read
+
+# How it is called.
+
+statement error
+FROM quackapi_load(NULL);
+----
+expects the path of a SQL file
+
+statement error
+FROM quackapi_load([]);
+----
+expects the path of a SQL file
+
+statement error
+FROM quackapi_load(42);
+----
+expects the path of a SQL file
+
+statement error
+FROM quackapi_load('{TEST_DIR}/not_there.sql');
+----
+not_there.sql
+
+statement error
+FROM quackapi_load('{TEST_DIR}/not_there*.sql');
+----
+no file has such a name
+
+statement error
+FROM quackapi_serve(18970, reload := '{TEST_DIR}/reload.sql', restore := true);
+----
+Choose one
+
+statement ok
+BEGIN;
+
+statement error
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+does not work after BEGIN
+
+statement ok
+ROLLBACK;
+
+# Another connection has changes that may still be rolled back.
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE ROUTE open GET '/open' AS SELECT 1 AS x;
+
+statement error
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+Another connection has changed routes
+
+statement ok con1
+ROLLBACK;
+
+statement ok
+COPY (SELECT '\xFF\xFE'::BLOB) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement error
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+it is not UTF-8 text
+
+# A deploy over HTTP. The client does not learn what is wrong with the file.
+
+statement ok
+COPY (SELECT encode($f$CREATE ROUTE a GET '/b' AS SELECT 'deployed' AS x;$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+statement ok
+CREATE ROUTE deploy POST '/deploy' AS SELECT action, name FROM quackapi_load('{TEST_DIR}/reload.sql') WHERE kind = 'route';
+
+query IT
+SELECT status, decode(body) FROM quackapi_request('POST', '/deploy');
+----
+200	[{"action":"created","name":"a"}]
+
+query T
+SELECT decode(body) FROM quackapi_request('GET', '/b');
+----
+[{"x":"deployed"}]
+
+# Checks do not load anything.
+
+query T
+SELECT status FROM quackapi_check() WHERE name = 'deploy';
+----
+ok

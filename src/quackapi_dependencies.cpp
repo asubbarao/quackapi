@@ -42,27 +42,20 @@
 
 namespace duckdb {
 
+QuackapiFreshSearchPath::QuackapiFreshSearchPath(ClientContext &context, const string &tenant_database)
+    : data(ClientData::Get(context)), other(QuackapiReplayDatabase::SearchPath(context)) {
+	if (!tenant_database.empty()) {
+		other->Set(CatalogSearchEntry(Identifier(tenant_database), Identifier(DEFAULT_SCHEMA)),
+		           CatalogSetPathType::SET_DIRECTLY);
+	}
+	std::swap(data.catalog_search_path, other);
+}
+
+QuackapiFreshSearchPath::~QuackapiFreshSearchPath() {
+	std::swap(data.catalog_search_path, other);
+}
+
 namespace {
-
-//! While alive, `context` finds unqualified names like a connection that has just been opened for a request.
-class FreshSearchPath {
-public:
-	FreshSearchPath(ClientContext &context, const string &tenant_database)
-	    : data(ClientData::Get(context)), other(QuackapiReplayDatabase::SearchPath(context)) {
-		if (!tenant_database.empty()) {
-			other->Set(CatalogSearchEntry(Identifier(tenant_database), Identifier(DEFAULT_SCHEMA)),
-			           CatalogSetPathType::SET_DIRECTLY);
-		}
-		std::swap(data.catalog_search_path, other);
-	}
-	~FreshSearchPath() {
-		std::swap(data.catalog_search_path, other);
-	}
-
-private:
-	ClientData &data;
-	unique_ptr<CatalogSearchPath> other;
-};
 
 QuackapiDependency DependencyOn(CatalogEntry &entry, const char *object_type) {
 	QuackapiDependency dependency;
@@ -229,6 +222,7 @@ bool IsHarmlessOfOurs(const string &function) {
 	                  "quackapi_telemetry_status",
 	                  "quackapi_route_dependencies",
 	                  "quackapi_check",
+	                  "quackapi_reloads",
 	                  "quackapi_record_status",
 	                  "quackapi_recorded",
 	                  "quackapi_api_keys",
@@ -526,7 +520,7 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 		string write;
 		unordered_map<string, string> parameter_columns;
 		try {
-			FreshSearchPath search_path(context, handler.tenant_database);
+			QuackapiFreshSearchPath search_path(context, handler.tenant_database);
 			write = QuackapiTableWriteSql(context, *handler.table_api, parameter_columns);
 		} catch (std::exception &ex) {
 			return Broken(QuackapiWithoutSql(ErrorData(ex).Message()));
@@ -558,7 +552,7 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 static QuackapiHandlerPlan PlanStatement(ClientContext &context, const QuackapiHandler &handler, const string &sql) {
 	bool typed_parameters = false;
 	try {
-		FreshSearchPath search_path(context, handler.tenant_database);
+		QuackapiFreshSearchPath search_path(context, handler.tenant_database);
 		unique_ptr<QuackapiPlannedBody> body;
 		if (handler.body_arrow) {
 			body = make_uniq<QuackapiPlannedBody>(context, handler.body_columns);

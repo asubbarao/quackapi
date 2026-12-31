@@ -15,6 +15,7 @@
 #include "quackapi_jwt.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
@@ -203,7 +204,9 @@ public:
 		return optional_idx();
 	}
 	static shared_ptr<LoginRegistry> Get(DatabaseInstance &db) {
-		auto registry = db.GetObjectCache().GetOrCreate<LoginRegistry>("quackapi_logins");
+		auto staging = QuackapiStaging::Current(db);
+		auto registry = staging ? shared_ptr_cast<ObjectCacheEntry, LoginRegistry>(staging->copy.logins)
+		                        : db.GetObjectCache().GetOrCreate<LoginRegistry>("quackapi_logins");
 		if (!registry) {
 			throw InternalException("quackapi: failed to create the login registry");
 		}
@@ -223,6 +226,14 @@ public:
 	void Set(const QuackapiLoginOptions &options) {
 		std::lock_guard<std::mutex> guard(lock);
 		logins[options.name] = make_shared_ptr<Login>(options);
+	}
+	void Keep(const shared_ptr<Login> &login) {
+		std::lock_guard<std::mutex> guard(lock);
+		logins[login->options.name] = login;
+	}
+	void CopyLogins(LoginRegistry &from) {
+		std::scoped_lock locks(lock, from.lock);
+		logins = from.logins;
 	}
 	bool Drop(const string &name) {
 		std::lock_guard<std::mutex> guard(lock);
@@ -1058,6 +1069,7 @@ string LoginStatement::Apply(ClientContext &context) {
 		}
 		return "Dropped login " + login.name;
 	}
+	or_replace = QuackapiMayReplace(typeid(QuackapiLoginOptions), login.name, existing != nullptr, or_replace);
 	if (existing && !or_replace) {
 		throw InvalidInputException("Login \"%s\" already exists — use CREATE OR REPLACE LOGIN", login.name);
 	}
@@ -1102,6 +1114,24 @@ vector<QuackapiLoginOptions> QuackapiSnapshotLogins(DatabaseInstance &db) {
 
 void QuackapiRestoreLogin(DatabaseInstance &db, const QuackapiLoginOptions &options) {
 	LoginRegistry::Get(db)->Set(options);
+}
+
+shared_ptr<ObjectCacheEntry> QuackapiCopyLogins(DatabaseInstance &db) {
+	auto copy = make_shared_ptr<LoginRegistry>();
+	copy->CopyLogins(*LoginRegistry::Get(db));
+	return copy;
+}
+
+void QuackapiPutLogins(DatabaseInstance &db, ObjectCacheEntry &copy, const std::set<string> &unchanged) {
+	auto &from = static_cast<LoginRegistry &>(copy);
+	auto live = LoginRegistry::Get(db);
+	for (auto &login : live->All()) {
+		// It knows the provider's keys, and its last error.
+		if (unchanged.count(StringUtil::Lower(login->options.name)) > 0) {
+			from.Keep(login);
+		}
+	}
+	live->CopyLogins(from);
 }
 
 bool QuackapiForgetLogin(DatabaseInstance &db, const string &name) {

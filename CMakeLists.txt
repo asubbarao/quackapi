@@ -91,6 +91,7 @@ set(EXTENSION_SOURCES
     src/quackapi_queue.cpp
     src/quackapi_function_docs.cpp
     src/quackapi_recording.cpp
+    src/quackapi_reload.cpp
     src/quackapi_replay.cpp
     src/quackapi_route_call.cpp
     src/quackapi_jobs.cpp
@@ -102,6 +103,7 @@ set(EXTENSION_SOURCES
     src/quackapi_paginate.cpp
     src/quackapi_shell_exit.cpp
     src/quackapi_stack.cpp
+    src/quackapi_staging.cpp
     src/quackapi_static.cpp
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp

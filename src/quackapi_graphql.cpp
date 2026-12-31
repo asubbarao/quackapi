@@ -15,6 +15,7 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_graphql_schema.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_table_api.hpp"
 #include "quackapi_table_routes.hpp"
@@ -55,7 +56,7 @@ struct GraphqlStatement {
 private:
 	string CreateTables(QuackapiState &state, Connection &con) const;
 	string DropTables(QuackapiState &state) const;
-	string CreateRoute(QuackapiState &state, Connection &con);
+	string CreateRoute(QuackapiState &state, DatabaseInstance &db);
 	string CreateRelation(QuackapiState &state, Connection &con);
 };
 
@@ -449,9 +450,9 @@ string GraphqlStatement::DropTables(QuackapiState &state) const {
 	return message;
 }
 
-string GraphqlStatement::CreateRoute(QuackapiState &state, Connection &con) {
-	QuackapiEnterExampleTenant(con, route.require_auth);
-	CheckTables(con, "CREATE GRAPHQL ROUTE", route.tables);
+string GraphqlStatement::CreateRoute(QuackapiState &state, DatabaseInstance &db) {
+	QuackapiCheckConnection check(db, route.require_auth);
+	CheckTables(*check, "CREATE GRAPHQL ROUTE", route.tables);
 	QuackapiAuth auth;
 	if (!route.require_auth.empty() && !state.GetAuth(route.require_auth, auth)) {
 		throw InvalidInputException("CREATE GRAPHQL ROUTE: auth scheme \"%s\" does not exist", route.require_auth);
@@ -516,24 +517,23 @@ string GraphqlStatement::CreateRelation(QuackapiState &state, Connection &con) {
 
 string GraphqlStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
-	Connection con(*context.db);
 	switch (action) {
 	case Action::CLEAR_TABLES:
 		state.ClearGraphqlTables();
 		return "GraphQL allowlist cleared (catalog closed)";
 	case Action::CREATE_ROUTE:
-		return CreateRoute(state, con);
+		return CreateRoute(state, *context.db);
 	case Action::DROP_ROUTE:
 		if (!state.DropGraphqlRoute(route.name)) {
 			throw InvalidInputException("GraphQL route \"%s\" does not exist", route.name);
 		}
 		return "Dropped GraphQL route " + route.name;
 	case Action::CREATE_TABLES:
-		return CreateTables(state, con);
+		return CreateTables(state, *QuackapiCheckConnection(*context.db));
 	case Action::DROP_TABLES:
 		return DropTables(state);
 	case Action::CREATE_RELATION:
-		return CreateRelation(state, con);
+		return CreateRelation(state, *QuackapiCheckConnection(*context.db));
 	case Action::DROP_RELATION:
 		if (!state.DropGraphqlRelation(relation.table, relation.name)) {
 			throw InvalidInputException("GraphQL relation \"%s\" on \"%s\" does not exist", relation.name,

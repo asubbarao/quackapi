@@ -602,6 +602,14 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	ReadNamed(input, "handler_cache", bind_data->limits.handler_cache);
 	ReadNamed(input, "block", bind_data->block);
 	ReadNamed(input, "restore", bind_data->restore);
+	auto reload = input.named_parameters.find("reload");
+	if (reload != input.named_parameters.end()) {
+		bind_data->limits.reload.files = QuackapiReadFileNames("quackapi_serve: reload", reload->second);
+		if (bind_data->restore) {
+			throw InvalidInputException("quackapi_serve: the definitions come from the file with reload, and from the "
+			                            "database with restore. Choose one");
+		}
+	}
 	// Last, so that a call refused above changes nothing. ServeExec would be too late: it runs on a worker this
 	// resizes.
 	if (!bind_data->threads.empty()) {
@@ -638,6 +646,9 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 	}
 	// Batteries-included serve options (all ON / server-optimal by default).
 	QuackapiServeOptions opts = bind_data.limits;
+	if (!opts.reload.files.empty()) {
+		opts.reload.loaded = QuackapiLoadForServer(context, opts.reload.files);
+	}
 	CheckQuackapiAdminOptions(*context.db, opts.admin);
 	opts.static_dir = bind_data.static_dir;
 	opts.cors_origins = bind_data.cors_origins;
@@ -1295,6 +1306,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "pg_dsn", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "block", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "restore", LogicalType::BOOLEAN);
+	AddNamedParameter(serve, "reload", LogicalType::ANY);
 	AddNamedParameter(serve, "reuse_port", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "trusted_proxies", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "admin_auth", LogicalType::VARCHAR);
@@ -1363,6 +1375,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterQuackapiTelemetryFunctions(loader);
 	RegisterQuackapiMetricsFunctions(loader);
 	RegisterQuackapiDependencyFunctions(loader);
+	RegisterQuackapiReload(loader);
 	RegisterQuackapiRecordingFunctions(loader);
 	RegisterQuackapiReplayFunction(loader);
 	QuackapiRegister(loader, GetQuackapiGroupsFunction());

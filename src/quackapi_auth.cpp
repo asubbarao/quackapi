@@ -24,6 +24,7 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_oauth.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
@@ -992,8 +993,8 @@ ParserExtensionParseResult AuthDdlParse(ParserExtensionInfo *, const string &que
 }
 
 void CheckUsersQuery(DatabaseInstance &db, const QuackapiAuth &auth) {
-	Connection con(db);
-	auto prepared = con.Prepare(auth.users_sql);
+	QuackapiCheckConnection check(db);
+	auto prepared = (*check).Prepare(auth.users_sql);
 	if (prepared->HasError()) {
 		throw InvalidInputException("Invalid query for auth \"%s\": %s", auth.name, prepared->GetError());
 	}
