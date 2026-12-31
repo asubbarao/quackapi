@@ -22,6 +22,13 @@ PORT = 29386
 OTHER = 29387
 PAUSE = 0.25
 GUIDE = Path(__file__).resolve().parents[2] / "docs/guide/call-other-services.md"
+SHOP = {
+    "openapi": "3.1.0",
+    "servers": [{"url": f"http://127.0.0.1:{OTHER}"}],
+    "security": [{"key": []}],
+    "components": {"securitySchemes": {"key": {"type": "http", "scheme": "bearer"}}},
+    "paths": {"/orders/{id}": {"get": {"operationId": "get_order"}}},
+}
 WORDS = ["Du", "cks", " say", " qu", "ack"]
 
 
@@ -88,6 +95,8 @@ class Other(BaseHTTPRequestHandler):
                 time.sleep(PAUSE)
             self.chunk(b"data: [DONE]\n\n")
             self.chunk(b"")
+        elif path == "/orders/1001":
+            self.send(200, b'{"customer": "ada"}')
         elif path == "/pieces":
             # Line ends of every kind, in the middle of pieces and characters, bytes that are no text, and no end.
             self.stream()
@@ -399,6 +408,7 @@ def check_guide(binary, extension):
     sql = sql.replace("http://127.0.0.1:9000", f"http://127.0.0.1:{OTHER}")
     with tempfile.TemporaryDirectory() as folder:
         problems = Path(folder, "problems")
+        Path(folder, "shop.json").write_text(json.dumps(SHOP))
         with problems.open("w") as log:
             server = subprocess.Popen(
                 [binary, "-unsigned", "-no-agent", "-init", "/dev/null", ":memory:"],
@@ -406,7 +416,7 @@ def check_guide(binary, extension):
                 stdout=subprocess.DEVNULL,
                 stderr=log,
                 cwd=folder,
-                env={**os.environ, "CUSTOMERS_KEY": "c"},
+                env={**os.environ, "CUSTOMERS_KEY": "c", "SHOP_KEY": "s"},
                 text=True,
             )
         try:
@@ -423,6 +433,9 @@ def check_guide(binary, extension):
                     time.sleep(0.1)
             check("Error" not in problems.read_text(), problems.read_text())
             check_curls(page, f"http://127.0.0.1:{PORT}")
+            Other.hits.clear()
+            answer = ask("GET", "/shipping/1001").read()
+            check(answer == b'{"order":{"customer":"ada"}}' and Other.hits["/orders/1001"] == 1, (answer, Other.hits))
         finally:
             server.kill()
             server.wait()

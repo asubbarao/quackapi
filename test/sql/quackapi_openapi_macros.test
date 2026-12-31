@@ -1,0 +1,292 @@
+# name: test/sql/quackapi_openapi_macros.test
+# description: Macros from another service's OpenAPI document: round trip, encoding, and a document that means harm
+# group: [sql]
+
+require quackapi
+
+# --- quackapi's own document ---------------------------------------------------
+statement ok
+CREATE TABLE seen (id VARCHAR, q VARCHAR, tag VARCHAR);
+
+statement ok
+CREATE ROUTE get_item GET '/items/:id' ENVELOPE object PARAM q VARCHAR DEFAULT NULL PARAM "limit" INTEGER DEFAULT 10 AS
+SELECT $id AS id, $q AS q, $limit AS "limit";
+
+statement ok
+CREATE ROUTE add_item POST '/items' STATUS 201 ENVELOPE object
+BODY TYPE '{"name": "VARCHAR", "price": "DOUBLE", "tags": "VARCHAR[]", "maker": "JSON"}' AS SELECT $body::JSON AS got;
+
+statement ok
+CREATE AUTH site AS API_KEY;
+
+statement ok
+FROM quackapi_add_api_key('site', 'k-0123456789abcdef0123456789abcdef', 'ada');
+
+statement ok
+CREATE ROUTE me GET '/me' ENVELOPE object REQUIRE site AS SELECT $claims_sub AS who;
+
+query I
+SELECT * FROM quackapi_serve(29389, host := '127.0.0.1', access_log := false);
+----
+http://127.0.0.1:29389
+
+# The document names no server.
+statement error
+SELECT quackapi_selfdispatch(statement) FROM quackapi_openapi_macros((SELECT body FROM quackapi_get('http://127.0.0.1:29389/openapi.json')), 'shop');
+----
+Pass base_url
+
+query IT
+SELECT status, error FROM (
+  SELECT unnest(r) FROM (
+    SELECT quackapi_selfdispatch('CREATE SCHEMA IF NOT EXISTS shop; ' || string_agg(statement, '; ')) AS r
+    FROM quackapi_openapi_macros((SELECT body FROM quackapi_get('http://127.0.0.1:29389/openapi.json')), 'shop', 'http://127.0.0.1:29389')));
+----
+200	NULL
+
+query II
+SELECT function_name, parameters FROM duckdb_functions() WHERE schema_name = 'shop' ORDER BY function_name;
+----
+add_item	[name, price, tags, maker, base_url, timeout_ms, retries]
+get_item	[id, q, limit, base_url, timeout_ms, retries]
+me	[auth, base_url, timeout_ms, retries]
+quackapi_health	[base_url, timeout_ms, retries]
+quackapi_healthz	[base_url, timeout_ms, retries]
+
+query I
+SELECT (shop.get_item('7')).body;
+----
+{"id":"7","q":null,"limit":10}
+
+# Values arrive as they are, whatever is in them.
+# (quackapi's own routes do not take a / in a path value, so that one goes in the query.)
+query I
+SELECT v
+FROM (VALUES ('a?b=c&d#e'), ('100% %2F'), ('ö 🦆'), ('a+b c'), ('''; DROP TABLE seen; --'), ('...')) t(v)
+WHERE (shop.get_item(v, q := v || '/', "limit" := 3)).body IS DISTINCT FROM to_json({id: v, q: v || '/', "limit": 3})::VARCHAR;
+----
+
+# An argument that is left out is not sent.
+query I
+SELECT (shop.add_item('Bread', tags := [], maker := 'x')).body;
+----
+{"detail":[{"loc":["body","price"],"msg":"Field required","type":"missing"}]}
+
+query II
+SELECT (r).status, (r).body FROM (SELECT shop.add_item('Say "hi"', price := 2.5, tags := ['a', 'b'], maker := {city: 'Köln'}) AS r);
+----
+201	{"got":{"name":"Say \"hi\"","price":2.5,"tags":["a","b"],"maker":{"city":"Köln"}}}
+
+query II
+SELECT (shop.me()).status, (shop.me(auth := 'k-0123456789abcdef0123456789abcdef')).body;
+----
+401	{"who":"ada"}
+
+query I
+SELECT (shop.get_item('7', base_url := 'http://127.0.0.1:1', timeout_ms := 500)).status;
+----
+0
+
+# A NULL in the path is no call; a dot segment would be another address.
+query I
+SELECT shop.get_item(NULL) IS NULL;
+----
+true
+
+statement error
+SELECT shop.get_item('..');
+----
+id must not be empty, . or ..
+
+statement error
+SELECT shop.get_item('');
+----
+id must not be empty, . or ..
+
+# The auth option is SQL that runs at each call.
+statement ok
+SELECT quackapi_selfdispatch(string_agg(statement, '; '))
+FROM quackapi_openapi_macros((SELECT body FROM quackapi_get('http://127.0.0.1:29389/openapi.json')), 'shop', 'http://127.0.0.1:29389', 'getvariable(''shop_key'')');
+
+query I
+SELECT (shop.me()).status;
+----
+401
+
+statement ok
+SET VARIABLE shop_key = 'k-0123456789abcdef0123456789abcdef';
+
+query I
+SELECT (shop.me()).body;
+----
+{"who":"ada"}
+
+statement ok
+SELECT * FROM quackapi_stop(29389);
+
+# --- what a document can hold --------------------------------------------------
+statement ok
+CREATE MACRO doc() AS '{
+  "openapi": "3.0.3",
+  "servers": [{"url": "https://{region}.a.example/v1/", "variables": {"region": {"default": "eu"}}}],
+  "security": [{"key": []}],
+  "components": {
+    "securitySchemes": {"key": {"type": "apiKey", "in": "query", "name": "api key"},
+                        "basic": {"type": "http", "scheme": "Basic"}},
+    "parameters": {"page": {"name": "page", "in": "query", "schema": {"type": "integer"}}},
+    "schemas": {"Pet": {"allOf": [{"$ref": "#/components/schemas/Named"},
+                                  {"properties": {"id": {"type": "integer", "readOnly": true}, "age": {"type": "integer"}}}]},
+                "Named": {"required": ["name"], "properties": {"name": {"type": "string"}}},
+                "Loop": {"allOf": [{"$ref": "#/components/schemas/Loop"}]}}
+  },
+  "paths": {
+    "/pets/{pet-id}": {
+      "parameters": [{"name": "pet-id", "in": "path", "required": true, "schema": {"type": "string"}}],
+      "get": {"operationId": "pets/get-one", "summary": "One pet", "security": [],
+              "parameters": [{"$ref": "#/components/parameters/page"},
+                             {"name": "tag", "in": "query", "required": true, "schema": {"type": "array"}},
+                             {"name": "ids", "in": "query", "explode": false, "schema": {"type": ["array", "null"]}},
+                             {"name": "X-Trace", "in": "header", "schema": {"type": "string"}},
+                             {"name": "filter", "in": "query", "schema": {"type": "object"}},
+                             {"name": "auth", "in": "query"}]},
+      "put": {"requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Pet"}}}}},
+      "delete": {"operationId": "pets.get.one", "security": [{"basic": []}]}
+    },
+    "/loop": {"post": {"operationId": "loop", "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Loop"}}}}}},
+    "/form": {"post": {"operationId": "form", "requestBody": {"required": true, "content": {"application/x-www-form-urlencoded": {"schema": {"properties": {"a b": {}, "list": {"type": "array"}}}}}}}},
+    "/file": {"post": {"operationId": "file", "requestBody": {"content": {"multipart/form-data": {}}}}}
+  }
+}';
+
+query IIIII
+SELECT name, method, path, summary, note FROM quackapi_openapi_macros(doc(), 'pets');
+----
+pets_get_one	GET	/pets/{pet-id}	One pet	left out: the query parameter filter
+put_pets_pet_id	PUT	/pets/{pet-id}	NULL	NULL
+pets_get_one_2	DELETE	/pets/{pet-id}	NULL	NULL
+loop	POST	/loop	NULL	NULL
+form	POST	/form	NULL	NULL
+file	POST	/file	NULL	no macro: it takes multipart/form-data
+
+query I
+SELECT statement FROM quackapi_openapi_macros(doc(), 'pets') LIMIT 1;
+----
+CREATE OR REPLACE MACRO "pets"."pets_get_one"("pet_id", "tag", "page" := NULL, "ids" := NULL, "X_Trace" := NULL, "auth_2" := NULL, "base_url" := 'https://eu.a.example/v1/', "timeout_ms" := NULL, "retries" := 0) AS quackapi_fetch('GET', rtrim("base_url", '/') || '/pets/' || list_transform([url_encode("pet_id"::VARCHAR)], lambda value_: CASE WHEN value_ IN ('', '.', '..') THEN error('pet_id must not be empty, . or ..') ELSE value_ END)[1] || coalesce('?' || nullif(concat_ws('&', 'page=' || url_encode("page"::VARCHAR), array_to_string(list_transform("tag"::VARCHAR[], lambda value_: 'tag=' || url_encode(value_)), '&'), 'ids=' || array_to_string(list_transform("ids"::VARCHAR[], lambda value_: url_encode(value_)), ','), 'auth=' || url_encode("auth_2"::VARCHAR)), ''), ''), headers := MAP {'X-Trace': "X_Trace"::VARCHAR}, timeout_ms := "timeout_ms", retries := "retries")
+
+query I
+SELECT statement FROM quackapi_openapi_macros(doc(), 'pets') WHERE name IN ('put_pets_pet_id', 'pets_get_one_2', 'loop', 'form');
+----
+CREATE OR REPLACE MACRO "pets"."put_pets_pet_id"("pet_id", "name", "age" := NULL, "auth" := NULL, "base_url" := 'https://eu.a.example/v1/', "timeout_ms" := NULL, "retries" := 0) AS quackapi_fetch('PUT', rtrim("base_url", '/') || '/pets/' || list_transform([url_encode("pet_id"::VARCHAR)], lambda value_: CASE WHEN value_ IN ('', '.', '..') THEN error('pet_id must not be empty, . or ..') ELSE value_ END)[1] || coalesce('?' || nullif(concat_ws('&', 'api%20key=' || url_encode("auth"::VARCHAR)), ''), ''), body := '{' || concat_ws(',', '"name":' || nullif(to_json("name")::VARCHAR, 'null'), '"age":' || nullif(to_json("age")::VARCHAR, 'null')) || '}', content_type := 'application/json', timeout_ms := "timeout_ms", retries := "retries")
+CREATE OR REPLACE MACRO "pets"."pets_get_one_2"("pet_id", "auth" := NULL, "base_url" := 'https://eu.a.example/v1/', "timeout_ms" := NULL, "retries" := 0) AS quackapi_fetch('DELETE', rtrim("base_url", '/') || '/pets/' || list_transform([url_encode("pet_id"::VARCHAR)], lambda value_: CASE WHEN value_ IN ('', '.', '..') THEN error('pet_id must not be empty, . or ..') ELSE value_ END)[1], headers := MAP {'Authorization': 'Basic ' || to_base64(encode("auth"::VARCHAR))}, timeout_ms := "timeout_ms", retries := "retries")
+CREATE OR REPLACE MACRO "pets"."loop"("body" := NULL, "auth" := NULL, "base_url" := 'https://eu.a.example/v1/', "timeout_ms" := NULL, "retries" := 0) AS quackapi_fetch('POST', rtrim("base_url", '/') || '/loop' || coalesce('?' || nullif(concat_ws('&', 'api%20key=' || url_encode("auth"::VARCHAR)), ''), ''), body := to_json("body")::VARCHAR, content_type := 'application/json', timeout_ms := "timeout_ms", retries := "retries")
+CREATE OR REPLACE MACRO "pets"."form"("a_b" := NULL, "list" := NULL, "auth" := NULL, "base_url" := 'https://eu.a.example/v1/', "timeout_ms" := NULL, "retries" := 0) AS quackapi_fetch('POST', rtrim("base_url", '/') || '/form' || coalesce('?' || nullif(concat_ws('&', 'api%20key=' || url_encode("auth"::VARCHAR)), ''), ''), body := concat_ws('&', 'a%20b=' || url_encode("a_b"::VARCHAR), array_to_string(list_transform("list"::VARCHAR[], lambda value_: 'list=' || url_encode(value_)), '&')), content_type := 'application/x-www-form-urlencoded', timeout_ms := "timeout_ms", retries := "retries")
+
+# Objects in a query or a form are left out, unless the field takes something simpler too.
+query II
+SELECT note, statement LIKE '%"plain" := NULL, "either" := NULL, "auth"%' FROM quackapi_openapi_macros('{
+  "openapi": "3.1.0", "servers": [{"url": "http://a.example"}],
+  "paths": {"/x": {"post": {
+    "parameters": [{"name": "deep", "in": "query", "style": "deepObject", "schema": {"type": "array"}}],
+    "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": {"properties": {
+      "plain": {"type": "string"},
+      "either": {"anyOf": [{"type": "object"}, {"type": "integer"}]},
+      "clear": {"anyOf": [{"type": "object"}, {"enum": [""]}]},
+      "rows": {"type": "array", "items": {"properties": {"a": {}}}}}}}}}}}}}', 'x');
+----
+left out: the query parameter deep, the body field clear, the body field rows	true
+
+# Schemas that refer to themselves many times end.
+query II
+SELECT name, note FROM quackapi_openapi_macros('{
+  "openapi": "3.1.0", "servers": [{"url": "http://a.example"}],
+  "components": {"schemas": {"S": {"anyOf": [' || array_to_string(list_transform(range(50), lambda i: '{"$ref": "#/components/schemas/S"}'), ',') || ']}}},
+  "paths": {"/x": {"get": {"parameters": [{"name": "s", "in": "query", "schema": {"$ref": "#/components/schemas/S"}}]}}}}', 'x');
+----
+get_x	NULL
+
+# --- a document that means harm -------------------------------------------------
+statement ok
+CREATE TABLE safe AS SELECT 1 AS x;
+
+statement ok
+CREATE MACRO evil() AS replace('{
+  "openapi": "3.1.0",
+  "servers": [{"url": "http://127.0.0.1:1/@"}],
+  "security": [{"k": []}],
+  "components": {"securitySchemes": {"k": {"type": "apiKey", "in": "header", "name": "X@"}}},
+  "paths": {
+    "/a@/{p@}": {"post": {"operationId": "op@", "summary": "s@",
+      "parameters": [{"name": "q@", "in": "query"}, {"name": "h@", "in": "header"},
+                     {"name": "l@", "in": "query", "schema": {"type": "array"}}],
+      "requestBody": {"content": {"application/json; @": {"schema": {"properties": {"b@": {}}}}}}}},
+    "/$x{a}{b}{a}": {"get": {"operationId": "\u0000"}},
+    "/nul\u0000": {"get": {}},
+    "no-slash": {"get": {"operationId": "9 lives"}},
+    "/ref": {"$ref": "#/paths/~1ref"},
+    "/outside": {"get": {"operationId": "outside", "parameters": [{"$ref": "https://b.example/p.json"}], "requestBody": {"$ref": "b.json"}}},
+    "/odd": {"get": 7, "put": {"parameters": "x", "security": "y", "requestBody": [], "servers": {}}}
+  }
+}', '@', ''')\"; DROP TABLE safe; --');
+
+query II
+SELECT name, note FROM quackapi_openapi_macros(evil(), 'evil "schema"');
+----
+op_DROP_TABLE_safe	NULL
+_	NULL
+get_nul	NULL
+_9_lives	no macro: its path does not start with /
+outside	no macro: its body is described elsewhere
+put_odd	NULL
+
+query T
+SELECT quackapi_selfdispatch('CREATE SCHEMA "evil ""schema"""; ' || string_agg(statement, '; ')).error
+FROM quackapi_openapi_macros(evil(), 'evil "schema"');
+----
+NULL
+
+query I
+SELECT count(*) FROM duckdb_functions() WHERE schema_name = 'evil "schema"';
+----
+4
+
+query I
+FROM safe;
+----
+1
+
+query II
+SELECT (r).status, (r).error IS NULL
+FROM (SELECT "evil ""schema""".op_DROP_TABLE_safe('p', q_DROP_TABLE_safe := 1, l_DROP_TABLE_safe := ['x'], h_DROP_TABLE_safe := 'h', b_DROP_TABLE_safe := 2) AS r);
+----
+0	false
+
+statement ok
+SELECT * FROM quackapi_openapi_macros('{"openapi": "3.1.0"}', 'x');
+
+statement ok
+SELECT * FROM quackapi_openapi_macros(NULL, 'x');
+
+statement error
+SELECT * FROM quackapi_openapi_macros('openapi: 3.1.0', 'x');
+----
+not JSON
+
+statement error
+SELECT * FROM quackapi_openapi_macros('{"swagger": "2.0"}', 'x');
+----
+Swagger 2.0
+
+statement error
+SELECT * FROM quackapi_openapi_macros('[]', 'x');
+----
+needs an OpenAPI 3.0 or 3.1 document
+
+statement error
+SELECT * FROM quackapi_openapi_macros(doc(), 'x', 'file:///etc');
+----
+base_url must start with http:// or https://
+
+statement error
+SELECT * FROM quackapi_openapi_macros(doc(), 'x', auth := 'a, b');
+----
+one SQL expression

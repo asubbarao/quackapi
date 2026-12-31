@@ -274,6 +274,9 @@ and testing the code that no test reached ([#135]).
 - `quackapi_fetch_events` and `quackapi_fetch_lines` give another service's answer as rows while it arrives. A route
   with `FORMAT sse` or `WITH (stream := true)` can so pass on an LLM's answer, changed in SQL. When the client leaves,
   the call ends. `http://` only.
+- `quackapi_openapi_macros(document, schema)` writes a macro for each operation of another service's OpenAPI document,
+  so that `github.repos_get('duckdb', 'duckdb')` works in any handler or query
+  ([guide](docs/guide/call-other-services.md#sql-functions-from-an-openapi-document)).
 - `retries := n` in `quackapi_fetch`, `quackapi_get` and `quackapi_post` tries again after a failed connection, 429,
   502, 503 or 504, with growing pauses and `Retry-After`. `public_only := true` refuses addresses inside your network.
 

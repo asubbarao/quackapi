@@ -154,7 +154,7 @@ as SD1 to SD3.
 | C4 | Reload the API when its SQL file changes | `fastapi dev` does it. Here definitions follow a transaction, so a file with a mistake can leave the running API as it was, and no connection drops. | M | in progress |
 | C5 | Sign-in with GitHub, and other OAuth2 providers without OpenID Connect | Listed as not built. | S to M | in progress |
 | C6 | Sign-in for AI assistants without an identity provider | Hosted assistants only connect to MCP servers that offer OAuth. Today that needs Auth0 or similar; quackapi already has users, passwords, sessions and signed tokens. | M | in progress, after C5 |
-| C7 | SQL functions from another service's OpenAPI document | Point at the document and call `github.get_repo('duckdb', 'duckdb')` in any handler or query. The reverse of what quackapi does for its own routes. | M | in progress, after C2 |
+| C7 | SQL functions from another service's OpenAPI document | Point at the document and call `github.repos_get('duckdb', 'duckdb')` in any handler or query. The reverse of what quackapi does for its own routes. Built as `quackapi_openapi_macros` ([guide](guide/call-other-services.md#sql-functions-from-an-openapi-document)). | M | done |
 | C8 | One mount in front of several servers | Share requests between them, skip one that is down, try the next. For moving from FastAPI with more than one worker machine. | M | in progress |
 
 ## Refactor, release and upstream

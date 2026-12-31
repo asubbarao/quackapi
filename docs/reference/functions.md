@@ -860,6 +860,22 @@ when the last call is over; a subquery in parentheses keeps them coming.
 The same for an answer in lines, such as NDJSON. Columns `line, status, error`. Lines end with `\n`, `\r\n` or `\r`,
 which are not part of `line`.
 
+### `quackapi_openapi_macros(document, schema_name[, base_url[, auth]])`
+
+Reads the OpenAPI 3.0 or 3.1 document of another service and writes a macro for each operation. It makes nothing by
+itself; the [guide](../guide/call-other-services.md#sql-functions-from-an-openapi-document) shows how to run all rows.
+
+| Argument | Meaning |
+|----------|---------|
+| `document VARCHAR` | The document as JSON. For a file: `(SELECT content FROM read_text('api.json'))` |
+| `schema_name VARCHAR` | Where the macros go. The schema has to exist when the statements run |
+| `base_url VARCHAR` | The default server address in the macros, instead of the first of the document's `servers` |
+| `auth VARCHAR` | A SQL expression for the macros' `auth` argument when a call leaves it out, such as `'getenv(''KEY'')'` |
+
+Returns `name, method, path, summary, note, statement`, all `VARCHAR`. `statement` is `CREATE OR REPLACE MACRO …`, and
+NULL when the operation cannot be called; `note` says why, or what the macro leaves out. Texts of the document become
+quoted literals and names of letters, digits and `_`, never SQL.
+
 ### `quackapi_post(url, body[, content_type[, headers]], response_format := 'raw', timeout_ms := …)`
 
 Both scalar and table forms return `status, reason, body, headers, error,

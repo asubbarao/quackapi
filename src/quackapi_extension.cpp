@@ -7,6 +7,7 @@
 #include "quackapi_middleware.hpp"
 #include "quackapi_error_handler.hpp"
 #include "quackapi_mount.hpp"
+#include "quackapi_openapi_client.hpp"
 #include "quackapi_password.hpp"
 
 #include <atomic>
@@ -1394,6 +1395,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// quackapi_post / quackapi_http_pool. See the header of
 	// quackapi_http_fetch.hpp for why the un-pooled path costs ~27ms a call.
 	RegisterQuackapiHttpFetchFunctions(loader);
+	RegisterQuackapiOpenApiClient(loader);
 
 	// Durable broker-less job queue (CREATE QUEUE + enqueue/dequeue/ack/nack).
 	// Backing store is the plain quackapi_jobs table; worker = compose cronjob.

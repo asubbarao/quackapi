@@ -13,6 +13,7 @@ FROM quackapi_fetch('GET', 'http://127.0.0.1:9000/rates/' || url_encode($currenc
 |---|---|
 | The whole answer, with any method | [`quackapi_fetch`](#any-method) |
 | An answer while it is being written, such as an LLM's | [`quackapi_fetch_events`, `quackapi_fetch_lines`](#an-llms-answer-while-it-is-being-written) |
+| A function per operation of a service that has an OpenAPI document | [`quackapi_openapi_macros`](#sql-functions-from-an-openapi-document) |
 | To send a message that must arrive, even if the other side is down for an hour | [Webhooks](webhooks.md#sending) or a [queue](queue.md) |
 
 ## Any method
@@ -186,3 +187,53 @@ caddy reverse-proxy --from http://127.0.0.1:9000 --to https://api.openai.com --c
 
 `quackapi_fetch` does take `https://`, once `httpfs` or [`curl_httpfs`](../curl_httpfs.md) is loaded. It cannot send
 PATCH there, nor a body with DELETE. Those too go through the proxy.
+
+## SQL functions from an OpenAPI document
+
+Many services publish an [OpenAPI](https://www.openapis.org/) document of what they can do. `quackapi_openapi_macros`
+turns it into SQL functions, one for each operation:
+
+```sql
+SELECT quackapi_selfdispatch('CREATE SCHEMA IF NOT EXISTS shop; ' || string_agg(statement, '; ')).error
+FROM quackapi_openapi_macros((SELECT content FROM read_text('shop.json')), 'shop');
+```
+
+`string_agg` makes it one script, whose statements run one after another. The answer is NULL, or what went wrong.
+Then:
+
+```sql
+SELECT (shop.get_order(1001)).body->>'customer';
+
+CREATE ROUTE order_for GET '/shipping/:id' ENVELOPE object AS
+SELECT CASE WHEN status = 200 THEN body::JSON ELSE quackapi_error(502, 'The shop is closed') END AS "order"
+FROM (SELECT unnest(r) FROM (SELECT shop.get_order($id, retries := 2) AS r));
+```
+
+The functions are ordinary macros and stay in your database file. Run the first statement again when the document
+changes. To see them without making them, look at the rows: `name`, `method`, `path`, `summary`, `note` and
+`statement`. With a `WHERE` you take only some, such as `WHERE name LIKE 'repos%'`: the more than 1,000 of GitHub take
+a few seconds to make.
+
+- **Arguments** have the names of the document, with `_` for other signs than letters and digits. What the operation
+  needs comes first, in the order of the path. The rest is given by name and is left out of the call when it is NULL.
+  A field of the JSON body is an argument too. A body that has no fixed fields is one argument, `body`.
+- **Values** are sent as they are, whatever is in them. A NULL in the path means no call, and the result is NULL.
+- **The result** is the same as from `quackapi_fetch`: `status`, `body`, `headers`, `error` and so on.
+- **Every function** also takes `base_url`, `timeout_ms` and `retries`, and `auth` if the operation asks for a sign-in.
+
+**The key.** Pass `auth := …` in each call, or say once where it comes from. That is SQL, which runs at each call, so the
+key itself is not in the macros:
+
+```sql
+FROM quackapi_openapi_macros((SELECT content FROM read_text('shop.json')), 'shop',
+  'https://test.shop.example/v1', 'getenv(''SHOP_KEY'')');
+```
+
+The third argument replaces the document's server address, and is needed when that has no host, as in quackapi's own
+`/openapi.json`. How the key is sent is up to the document: as a bearer token, in a header, in the query or in a cookie.
+For `basic` it is `user:password`. A document that does not mention sign-in gets a bearer token. The key goes to the
+server that the document names, so use documents you trust, or give the address.
+
+**What is left out** stands in `note`: objects in a query or a form, and cookies. An operation that needs one of these, or a
+`multipart` body, has no `statement`. The document must be OpenAPI 3.0 or 3.1 as JSON. Over `https://`, `PATCH`
+[needs a proxy](#services-that-need-https).

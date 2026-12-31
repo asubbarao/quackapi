@@ -75,6 +75,7 @@ set(EXTENSION_SOURCES
     src/quackapi_trace.cpp
     src/quackapi_type_issue.cpp
     src/quackapi_openapi.cpp
+    src/quackapi_openapi_client.cpp
     src/quackapi_param.cpp
     src/quackapi_password.cpp
     src/quackapi_script.cpp
