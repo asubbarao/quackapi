@@ -32,4 +32,4 @@ CREATE STATIC assets '/static' FROM './static';
 
 .read timings.sql
 
-FROM quackapi_serve(coalesce(getenv('PORT')::INTEGER, 8000), block := true);
+FROM quackapi_serve(coalesce(getenv('PORT')::INTEGER, 8000), server_timing := true, block := true);

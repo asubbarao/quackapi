@@ -94,6 +94,8 @@ A third one, on the newest code:
 
 ### Added
 
+- `quackapi_serve(..., server_timing := true)` tells the browser's developer tools how long the server and its SQL took,
+  in a [`Server-Timing` header](docs/guide/monitoring.md#timings-in-the-browser).
 - `quackapi_serve(..., service_version := '1.4.2')` says in every trace which release it comes from.
 - `CREATE MOUNT … TO 'http://a:9000', 'http://b:9000'` shares requests between
   [several servers](docs/guide/from-fastapi.md#several-servers-behind-one-mount), leaves out one that is down and tries

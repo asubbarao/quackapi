@@ -162,6 +162,9 @@ struct QuackapiServeOptions {
 	//! Zero disables the ring and its allocation.
 	int64_t request_ring = 10000;
 	QuackapiTraceOptions trace;
+	//! Tell every client in a Server-Timing header how long its request took. A stranger could learn from that what the
+	//! handler does, for example whether an account exists, so it is off by default.
+	bool server_timing = false;
 
 	// --- Batteries: health routes (ON by default) ---
 	//! Auto-register GET /health + GET /healthz. Default true.

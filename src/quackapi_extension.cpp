@@ -594,6 +594,7 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		throw InvalidInputException("quackapi_serve: request_ring must be between 0 and 1000000");
 	}
 	BindTraceOptions(input, bind_data->limits.trace);
+	ReadNamed(input, "server_timing", bind_data->limits.server_timing);
 	auto access_entry = input.named_parameters.find("access_log");
 	if (access_entry != input.named_parameters.end()) {
 		bind_data->access_log = AccessLogValueString(access_entry->second);
@@ -1434,6 +1435,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "trace_sample", LogicalType::DOUBLE);
 	AddNamedParameter(serve, "service_name", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "service_version", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "server_timing", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "job_workers", LogicalType::INTEGER);
 	AddNamedParameter(serve, "max_queued_jobs", LogicalType::BIGINT);
 	serve_set.AddFunction(serve);
