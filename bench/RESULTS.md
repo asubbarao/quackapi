@@ -133,29 +133,30 @@ The slowdown that `83229a5` repairs came with `35cda5a`. Run `2026-12-31-setback
 - `95358b9`: SQLite lets one writer at a time in, and a writer that waits sleeps for longer than the write takes. Writers of one file now queue inside quackapi.
 
 **The engine build.** Until this run, quackapi ran inside a DuckDB that we compiled, and FastAPI used the official Python package. Both are DuckDB 2.0.0 from the
-same commit (`d54cbbe3df`), but ours is slower. People load the extension into the official DuckDB, so the rig now does the same. Run `2026-12-26-engine`
-has quackapi `95358b9` both ways, 20 repeats, 32 connections. On DuckDB data our build also had 32 workers and the official one 8, worth about 7%:
+same commit (`d54cbbe3df`), but ours is slower. People load the extension into the official DuckDB, so the rig now does the same. Run `2026-12-31-engine`
+has quackapi `3a6a27c` both ways, 100 repeats, 32 connections, the same number of workers on both sides. The official build is 3% to 9%
+faster in six DuckDB tests and 5% to 16% in five Parquet tests, and no different in the other four:
 
 <details>
 <summary>15 tests on both builds</summary>
 
-| Data | Test | Times FastAPI, our build | Official build | 95% range |
-|---|---|---|---|---|
-| DuckDB | `json` | 1.13 | 1.41 | 1.30 to 1.57 |
-| DuckDB | `50 columns` | 0.97 | 1.19 | 1.13 to 1.29 |
-| DuckDB | `filtered search` | 0.99 | 1.14 | 1.07 to 1.24 |
-| DuckDB | `list 1000` | 1.87 | 2.14 | 1.92 to 2.26 |
-| DuckDB | `join 100k` | 1.04 | 1.16 | 1.01 to 1.20 |
-| DuckDB | `list 20` | 1.12 | 1.17 | 1.08 to 1.28 |
-| DuckDB | `upload 1 MB` | 1.16 | 1.17 | 1.12 to 1.27 |
-| DuckDB | `new connections 1000/s` | 0.99 | 1.00 | 0.89 to 1.07 |
-| DuckDB | `point lookup` | 3.11 | 2.89 | 2.65 to 3.23 |
-| Parquet | `50 columns` | 0.94 | 1.10 | 1.04 to 1.20 |
-| Parquet | `filtered search` | 0.94 | 1.06 | 1.02 to 1.11 |
-| Parquet | `join 100k` | 0.92 | 1.03 | 0.93 to 1.13 |
-| Parquet | `list 1000` | 2.00 | 2.15 | 1.99 to 2.25 |
-| Parquet | `list 20` | 1.06 | 1.12 | 0.99 to 1.18 |
-| Parquet | `point lookup` | 1.16 | 1.17 | 1.13 to 1.23 |
+| Data | Test | Times FastAPI, our build | Official build | Official build against ours | 95% range |
+|---|---|---|---|---|---|
+| DuckDB | `50 columns` | 1.06 | 1.13 | 1.07 | 1.06 to 1.08 |
+| DuckDB | `filtered search` | 1.11 | 1.19 | 1.07 | 1.07 to 1.08 |
+| DuckDB | `join 100k` | 1.11 | 1.15 | 1.04 | 1.03 to 1.05 |
+| DuckDB | `json` | 1.03 | 1.12 | 1.09 | 1.08 to 1.10 |
+| DuckDB | `list 1000` | 2.19 | 2.24 | 1.03 | 1.02 to 1.04 |
+| DuckDB | `list 20` | 1.21 | 1.29 | 1.06 | 1.03 to 1.07 |
+| DuckDB | `new connections 1000/s` | 1.00 | 1.00 | 1.00 | 1.00 to 1.00 |
+| DuckDB | `point lookup` | 3.26 | 3.24 | 1.01 | 0.99 to 1.02 |
+| DuckDB | `upload 1 MB` | 1.52 | 1.51 | 1.00 | 0.99 to 1.02 |
+| Parquet | `50 columns` | 0.94 | 1.09 | 1.16 | 1.14 to 1.17 |
+| Parquet | `filtered search` | 0.93 | 1.04 | 1.12 | 1.10 to 1.13 |
+| Parquet | `join 100k` | 0.95 | 1.03 | 1.09 | 1.08 to 1.10 |
+| Parquet | `list 1000` | 2.13 | 2.26 | 1.06 | 1.05 to 1.07 |
+| Parquet | `list 20` | 1.11 | 1.15 | 1.05 | 1.03 to 1.06 |
+| Parquet | `point lookup` | 1.39 | 1.40 | 1.01 | 0.99 to 1.03 |
 
 </details>
 
