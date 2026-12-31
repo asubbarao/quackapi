@@ -29,6 +29,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_file_opener.hpp"
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/parallel/async_result.hpp"
@@ -722,14 +723,10 @@ QuackapiHttpFetchResult WithUtilClient(DatabaseInstance &db, const QuackapiHttpR
 		}
 	}
 
-	auto params = http_util.InitializeParameters(db, call.url);
-	params->keep_alive = !call.public_only;
-	if (call.public_only) {
-		params->follow_location = false;
-		params->override_verify_ssl = true;
-		params->verify_ssl = true;
-	}
 	const auto timeout_ms = QuackapiRemainingTimeoutMillis(OUTBOUND_TIMEOUT_SECONDS * 1000);
+	auto params = call.public_only ? QuackapiCheckedHttpParams(db, http_util, call.url, timeout_ms)
+	                               : http_util.InitializeParameters(db, call.url);
+	params->keep_alive = !call.public_only;
 	// curl_httpfs and httpfs read whole seconds only, and 0 as no limit.
 	params->timeout = (timeout_ms + 999) / 1000;
 	params->timeout_usec = 0;
@@ -868,6 +865,52 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Send(DatabaseInstance &db, const Quac
 	});
 }
 
+namespace {
+
+//! The database's settings, with the check of certificates on.
+class CheckingOpener : public DatabaseFileOpener {
+public:
+	explicit CheckingOpener(DatabaseInstance &db) : DatabaseFileOpener(db) {
+	}
+	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result) override {
+		auto found = DatabaseFileOpener::TryGetCurrentSetting(key, result);
+		auto &name = key.GetIdentifierName();
+		if (found && (name == "enable_server_cert_verification" || name == "enable_curl_server_cert_verification")) {
+			result = Value::BOOLEAN(true);
+			checks = true;
+		}
+		return found;
+	}
+	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result, FileOpenerInfo &) override {
+		return TryGetCurrentSetting(key, result);
+	}
+
+	//! The client has read one of these settings.
+	bool checks = false;
+};
+
+} // namespace
+
+unique_ptr<HTTPParams> QuackapiCheckedHttpParams(DatabaseInstance &db, HTTPUtil &http_util, const string &url,
+                                                 int64_t timeout_ms) {
+	CheckingOpener opener(db);
+	FileOpenerInfo info;
+	info.file_path = url;
+	auto params = http_util.InitializeParameters(&opener, &info);
+	if (!opener.checks) {
+		// httpfs refuses every request after this, so only for a client without those settings.
+		params->override_verify_ssl = true;
+		params->verify_ssl = true;
+	}
+	// curl_httpfs and httpfs read whole seconds only, and 0 as no limit.
+	params->timeout = NumericCast<uint64_t>(MaxValue<int64_t>(1, (timeout_ms + 999) / 1000));
+	params->timeout_usec = 0;
+	params->retries = 0;
+	params->keep_alive = false;
+	params->follow_location = false;
+	return params;
+}
+
 QuackapiHttpFetchResult QuackapiHttpFetch::Trusted(DatabaseInstance &db, const string &url, const string *form,
                                                    const unordered_map<string, string> &extra_headers,
                                                    int64_t timeout_ms, idx_t max_bytes) {
@@ -920,15 +963,7 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Trusted(DatabaseInstance &db, const s
 		out.request_error = "https needs an HTTP client with TLS: LOAD httpfs or curl_httpfs";
 		return out;
 	}
-	auto params = http_util.InitializeParameters(db, fetch_url);
-	params->timeout = timeout_ms / 1000;
-	params->timeout_usec = (timeout_ms % 1000) * 1000;
-	params->retries = 0;
-	params->keep_alive = false;
-	params->follow_location = false;
-	// httpfs checks certificates only when asked to; never inherit that setting here.
-	params->override_verify_ssl = true;
-	params->verify_ssl = true;
+	auto params = QuackapiCheckedHttpParams(db, http_util, fetch_url, timeout_ms);
 	HTTPHeaders headers(db);
 	InsertExtraHeaders(headers, extra_headers);
 	unique_ptr<HTTPClient> client;
@@ -938,9 +973,25 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Trusted(DatabaseInstance &db, const s
 		request.try_request = true;
 		out = FromResponse(http_util.Request(request, client));
 	} else {
-		GetRequestInfo request(fetch_url, headers, *params, nullptr, nullptr);
+		// Read here, because the client would first take an endless answer into memory, or wait for a slow one.
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+		string body;
+		bool late = false;
+		GetRequestInfo request(
+		    fetch_url, headers, *params, [](const HTTPResponse &) { return true; },
+		    [&](const_data_ptr_t data, idx_t size) {
+			    body.append(const_char_ptr_cast(data), size);
+			    late = std::chrono::steady_clock::now() > deadline;
+			    return body.size() <= max_bytes && !late;
+		    });
 		request.try_request = true;
 		out = FromResponse(http_util.Request(request, client));
+		if (!body.empty()) {
+			out.body = std::move(body);
+		}
+		if (late) {
+			out.request_error = "the answer took too long";
+		}
 	}
 	if (out.body.size() > max_bytes) {
 		out.body.clear();

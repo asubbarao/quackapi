@@ -230,6 +230,10 @@ def check_plain_oauth():
     browser = Browser()
     check(browser.sign_in("/login/members")[0] == 302, f"a member may enter ({last_error('members')})")
     check(json.loads(browser.get("/who")[2])[0]["role"] == "admin", "a column of ALLOW is a claim")
+    browser = Browser()
+    check(browser.sign_in("/login/recased")[0] == 302, f"ALLOW in other case ({last_error('recased')})")
+    user = json.loads(browser.get("/who")[2])[0]
+    check((user["username"], user["email"]) == ("ours", None), f"ALLOW wins over the provider in any case ({user})")
     PlainOAuth.user = (200, {**PlainOAuth.HONEST, "id": 99})  # the member's old name, now someone else's
     browser = Browser()
     status, location, body = browser.sign_in("/login/members")
@@ -503,6 +507,8 @@ CREATE LOGIN allowed AT '/login/allowed' ({basic}, {client}, CALLBACK '{APP}/cal
   ALLOW (SELECT 'x' AS role WHERE $claims_sub = 'alice' AND $claims_email_verified = 'true'));
 CREATE LOGIN not_allowed AT '/login/not_allowed' ({basic}, {client}, CALLBACK '{APP}/callback/not_allowed',
   ALLOW (SELECT 'x' AS role WHERE $claims_sub = 'bob'));
+CREATE LOGIN recased AT '/login/recased' ({github}, {client}, CALLBACK '{APP}/callback/recased',
+  ALLOW (SELECT 'ours' AS "UserName", NULL AS "EMAIL" WHERE $claims_username = 'octocat'));
 CREATE ROUTE who GET '/who' REQUIRE session AS SELECT $claims_sub AS sub, $claims_login AS login,
   $claims_email AS email, $claims_email_verified AS verified, $claims_username AS username, $claims_role AS role;
 CREATE ROUTE me GET '/me' REQUIRE session AS SELECT $claims_sub AS sub, $claims_login AS login,

@@ -315,6 +315,9 @@ jobs:
       - name: Verify identity provider tokens and stream auth
         run: uv run --with cryptography python test/python/test_identity_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension --https
 
+      - name: Verify calls to an identity provider over https
+        run: uv run --with cryptography python test/python/test_https_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify browser login with an identity provider
         run: uv run --with cryptography python test/python/test_browser_login.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 

@@ -277,7 +277,7 @@ string JsonOfStrings(const vector<std::pair<string, string>> &members) {
 //! The names that the session sets itself.
 bool IsReservedClaim(const string &name) {
 	for (auto reserved : {"", "sub", "login", "iss", "aud", "exp", "iat", "nbf"}) {
-		if (name == reserved) {
+		if (StringUtil::CIEquals(name, reserved)) {
 			return true;
 		}
 	}
@@ -410,11 +410,14 @@ bool RunAllow(DatabaseInstance &db, const QuackapiLoginOptions &options, ClientC
 		if (IsReservedClaim(name)) {
 			throw InvalidInputException("ALLOW must not return a column named \"%s\"", name);
 		}
+		// Names of columns ignore case. What the provider said must not stay beside this under another spelling.
+		auto claim = std::find_if(claims.begin(), claims.end(),
+		                          [&](const auto &known) { return StringUtil::CIEquals(known.first, name); });
 		auto value = user->GetValue(column, 0);
-		if (value.IsNull()) {
-			claims.erase(name);
-		} else {
-			claims[name] = value.ToString();
+		if (!value.IsNull()) {
+			claims[claim == claims.end() ? name : claim->first] = value.ToString();
+		} else if (claim != claims.end()) {
+			claims.erase(claim);
 		}
 	}
 	return true;

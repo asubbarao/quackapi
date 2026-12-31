@@ -388,6 +388,48 @@ def check_codes(site):
     site.alive("races for a code")
 
 
+def check_changes_under_way():
+    """The user or the scheme changes between the yes and the code's exchange."""
+    sql = (
+        TABLES
+        + """
+CREATE AUTH people AS BASIC (SELECT hash, scope FROM users WHERE name = $username);
+CREATE AUTH others AS BASIC (SELECT hash, scope FROM users WHERE name = $username);
+CREATE AUTH assistants AS OAUTH SERVER (ISSUER '$BASE', USERS people);
+CREATE ROUTE read_order GET '/read' REQUIRE assistants SCOPE 'orders:read' MCP TOOL 'Read one' AS SELECT 1 AS ok;
+CREATE ROUTE sql POST '/sql' AS $sql;
+"""
+        + OPEN
+    )
+    with server(sql) as site:
+        client = site.client()
+
+        def after(change, user="ann"):
+            code = site.browser().allow(client, user=user, password=f"{user}-pw")["code"]
+            body = json.dumps({"sql": change})
+            status, _, text = site.request("POST", "/sql", body, {"Content-Type": "application/json"})
+            assert status == 200, text
+            return site.exchange(client, code)[:2]
+
+        status, body = after("SELECT 1")
+        check(status == 200, f"nothing changed ({body})")
+        status, body = after("UPDATE users SET scope = 'other' WHERE name = 'ann'")
+        check((status, body.get("scope")) == (200, ""), f"a scope that was taken away ({body})")
+        for what, change, user in (
+            ("a new password", "UPDATE users SET hash = quackapi_hash_password('new') WHERE name = 'ann'", "ann"),
+            ("a user who is gone", "DELETE FROM users WHERE name = 'eve'", "eve"),
+            (
+                "other users",
+                f"CREATE OR REPLACE AUTH assistants AS OAUTH SERVER (ISSUER '{site.base}', USERS others)",
+                "bob",
+            ),
+        ):
+            status, body = after(change, user)
+            check((status, body.get("error")) == (400, "invalid_grant"), f"{what} before the exchange ({body})")
+        check(after("SELECT 1", "bob")[0] == 200, "the replaced scheme works")
+        site.alive("changes under way")
+
+
 def check_refresh(site):
     client, first = site.tokens()
     status, second = site.refresh(client, first["refresh_token"])
@@ -546,6 +588,8 @@ def check_consent(site):
     style = re.search("<style>(.*?)</style>", text, re.S).group(1)
     digest = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
     check(f"'sha256-{digest}'" in policy, "its own style is allowed")
+    name = json.loads(site.register(name="Cla" + "u\u0308" + "\u0301" * 60 + "de")[2])["client_name"]
+    check(name == "Clau\u0308\u0301de", f"accents cannot pile up over the page ({name!a})")
     _, _, text, _ = site.browser().page(site.client())
     check("<strong>this computer</strong>" in text, "a program on this computer comes with a warning")
 
@@ -738,6 +782,7 @@ class Documents(BaseHTTPRequestHandler):
                 "/signed": {"token_endpoint_auth_method": "private_key_jwt"},
                 "/large": {"client_name": "x" * 6000},
                 "/nowhere": {"redirect_uris": []},
+                "/implicit": {"grant_types": ["implicit"], "response_types": ["token"]},
                 "/script": {"redirect_uris": ["javascript:alert(1)"]},
             }.get(self.path, {})
         )
@@ -772,10 +817,28 @@ def check_documents(site):
     check(site.get("/orders", tokens["access_token"])[0] == 200, "gets tokens")
     check(site.refresh(client, tokens["refresh_token"])[0] == 200, "and keeps them fresh")
     check(Documents.asked.count("/good") == 1, "the description is read once")
-    for path in ("/liar", "/secret", "/signed", "/large", "/nowhere", "/script", "/text", "/moved", "/", "/a/../good"):
+    # Ten a minute from one network, so not all of these on one server.
+    for path in ("/liar", "/secret", "/signed", "/large", "/nowhere", "/script", "/text", "/moved"):
+        status, headers, text = site.browser().authorize(base + path)
+        check(status == 400 and not headers["Location"] and "Too many" not in text, f"a description at {path}")
+    for path in ("/", "/a/../good"):
         status, headers, _ = site.browser().authorize(base + path)
         check(status == 400 and not headers["Location"], f"a description at {path}")
     check("/" not in Documents.asked and "/a/../good" not in Documents.asked, "odd addresses are not even asked")
+    check("Too many" not in site.browser().authorize(base + "/implicit")[2], "a tenth one is looked at")
+    status, _, text = site.browser().authorize(base + "/good2")
+    check(status == 400 and "Too many" in text, "one network cannot keep the lookups busy for all others")
+    check("/good2" not in Documents.asked, "the eleventh is not asked for")
+    check(site.browser().authorize(base + "/good")[0] == 303, "assistants that are known go on")
+
+
+def check_slow_documents(site):
+    documents = ThreadingHTTPServer(("127.0.0.1", 0), Documents)
+    documents.daemon_threads = True
+    threading.Thread(target=documents.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{documents.server_port}"
+    status, _, text = site.browser().authorize(base + "/implicit")
+    check(status == 400 and "the way this server does" in text, f"a client without the code flow ({text[-200:]})")
     started = time.monotonic()
     check(
         site.browser().authorize(base + "/slow")[0] == 400 and time.monotonic() - started < 7, "a slow one is given up"
@@ -805,11 +868,13 @@ def main():
         check_registration,
         check_consent,
         check_documents,
+        check_slow_documents,
     ):
         print("==", group.__name__)
         with server(TABLES + ROUTES + OPEN, cors_origins="'https://inspector.example'") as site:
             group(site)
             check(not site.errors or all("INTERNAL" not in line for line in site.errors), "no internal errors")
+    check_changes_under_way()
     check_limits()
     check_login()
     with tempfile.TemporaryDirectory() as directory:
