@@ -6,7 +6,7 @@ Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ## Server lifecycle
 
-### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reload := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, job_workers := …, max_queued_jobs := …, docs := …, api_title := …, api_version := …, api_description := …, openapi := …, docs_url := …, redoc_url := …, openapi_url := …, docs_assets := …, swagger_ui_parameters := …, cors_credentials := …, cors_methods := …, cors_headers := …, cors_expose_headers := …, cors_max_age := …, trusted_hosts := …, https_redirect := …, security_headers := …, hide_errors := …, strict_content_type := …, drain_timeout_sec := …, error_format := …)`
+### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reload := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, job_workers := …, max_queued_jobs := …, docs := …, api_title := …, api_version := …, api_description := …, openapi := …, docs_url := …, redoc_url := …, openapi_url := …, docs_assets := …, swagger_ui_parameters := …, cors_credentials := …, cors_methods := …, cors_headers := …, cors_expose_headers := …, cors_max_age := …, trusted_hosts := …, https_redirect := …, security_headers := …, hide_errors := …, strict_content_type := …, drain_timeout_sec := …, error_format := …, otlp_endpoint := …, otlp_headers := …, trace_sample := …, service_name := …, service_version := …)`
 
 The former `pg_dsn` / `quackapi_pg_dsn` native adapter is removed. Nonempty
 legacy settings fail explicitly; use DuckDB's `postgres` extension and an
@@ -58,6 +58,9 @@ serve the same port and the kernel spreads connections over them (`SO_REUSEPORT`
 **`trusted_proxies`:** default empty. A comma-separated list of the IP addresses of your own proxies. On connections from
 them, the client address comes from `X-Forwarded-For`; it is what `RATE LIMIT ... BY ip`, `$client_ip` in middleware and
 the access log use. See [HTTPS](../guide/https.md#what-trusted_proxies-accepts).
+
+**`otlp_endpoint`, `otlp_headers`, `trace_sample`, `service_name`, `service_version`:** where traces go and how this
+server is called there. See [OpenTelemetry traces](../guide/monitoring.md#opentelemetry-traces).
 
 **`admin_auth`, `admin_claim`:** without `admin_auth` there is no admin page. With the name of a `CREATE AUTH` scheme,
 `/quackapi/admin` lets in its keys or tokens that have the claim `admin_claim := 'name=value'`, such as `'scope=admin'`.

@@ -168,9 +168,11 @@ static string SpanJson(const QuackapiSpan &span) {
 	return json + "}";
 }
 
-string QuackapiTracesJson(const vector<QuackapiRequestRecord> &records, const string &service_name) {
+string QuackapiTracesJson(const vector<QuackapiRequestRecord> &records, const string &service_name,
+                          const string &service_version) {
 	string json = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[" +
 	              AttributeJson("service.name", Value(service_name)) +
+	              (service_version.empty() ? "" : "," + AttributeJson("service.version", Value(service_version))) +
 	              "]},\"scopeSpans\":[{\"scope\":{\"name\":\"quackapi\"},\"spans\":[";
 	bool first = true;
 	for (auto &record : records) {

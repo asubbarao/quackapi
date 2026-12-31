@@ -128,7 +128,7 @@ def test_caller_trace_is_continued_and_exported(shell):
     check(path == "/v1/traces" and headers["Content-Type"] == "application/json", f"request: {path} {headers}")
     check(headers.get("X-Collector-Key") == "k1", f"otlp_headers: {headers}")
     resource = json.loads(body)["resourceSpans"][0]["resource"]
-    check(attributes(resource) == {"service.name": "shop"}, f"resource: {resource}")
+    check(attributes(resource) == {"service.name": "shop", "service.version": "1.4.2"}, f"resource: {resource}")
     everything = b"".join(body for _, _, body in Collector.received)
     for private in (b"hunter2", b"/trace/9", b"SELECT", b"127.0.0.1"):
         check(private not in everything, f"{private} was exported")
@@ -271,7 +271,7 @@ def serve(shell, options=""):
     shell.query(
         f"""FROM quackapi_serve({PORT}, host := '127.0.0.1', access_log := false,
 otlp_endpoint := 'http://127.0.0.1:{COLLECTOR_PORT}', otlp_headers := MAP {{'X-Collector-Key': 'k1'}},
-service_name := 'shop'{', ' + options if options else ''})"""
+service_name := 'shop', service_version := '1.4.2'{', ' + options if options else ''})"""
     )
     check(shell.query(f"FROM quackapi_wait({PORT}, 10000)")[0]["ready"], "server did not become ready")
 

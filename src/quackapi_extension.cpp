@@ -537,7 +537,8 @@ static void BindTraceOptions(TableFunctionBindInput &input, QuackapiTraceOptions
 	for (auto &parameter : input.named_parameters) {
 		auto name = StringUtil::Lower(parameter.first.GetIdentifierName());
 		auto &value = parameter.second;
-		if (name != "otlp_endpoint" && name != "otlp_headers" && name != "trace_sample" && name != "service_name") {
+		if (name != "otlp_endpoint" && name != "otlp_headers" && name != "trace_sample" && name != "service_name" &&
+		    name != "service_version") {
 			continue;
 		}
 		if (value.IsNull()) {
@@ -558,6 +559,8 @@ static void BindTraceOptions(TableFunctionBindInput &input, QuackapiTraceOptions
 			if (!(trace.sample_rate >= 0 && trace.sample_rate <= 1)) {
 				throw InvalidInputException("quackapi_serve: trace_sample must be between 0 and 1");
 			}
+		} else if (name == "service_version") {
+			trace.service_version = value.GetValue<string>();
 		} else {
 			trace.service_name = value.GetValue<string>();
 		}
@@ -1430,6 +1433,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "otlp_headers", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
 	AddNamedParameter(serve, "trace_sample", LogicalType::DOUBLE);
 	AddNamedParameter(serve, "service_name", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "service_version", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "job_workers", LogicalType::INTEGER);
 	AddNamedParameter(serve, "max_queued_jobs", LogicalType::BIGINT);
 	serve_set.AddFunction(serve);

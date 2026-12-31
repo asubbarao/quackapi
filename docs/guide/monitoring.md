@@ -152,7 +152,8 @@ A scrape is a request like any other, so it waits when every worker is busy.
 ```sql
 FROM quackapi_serve(8000,
   otlp_endpoint := 'http://localhost:4318',
-  service_name := 'shop');
+  service_name := 'shop',
+  service_version := '1.4.2');
 ```
 
 This sends one span per request and one for each of its stages to any collector that takes OTLP over HTTP, such as the
@@ -164,6 +165,7 @@ OpenTelemetry Collector, Jaeger, Tempo, or a hosted service.
 | `otlp_headers` | none | `MAP {'Authorization': 'Bearer ...'}`, for a collector that asks for credentials |
 | `trace_sample` | 1 | The share of traces to send, from 0 to 1 |
 | `service_name` | `quackapi` | How this server is called in the trace viewer |
+| `service_version` | not sent | Which release of it this is, such as `'1.4.2'` or a commit, so that traces before and after a deployment can be told apart |
 
 A request that arrives with a W3C `traceparent` header joins the caller's trace, and the caller decides whether it is
 sent. `trace_sample` is for the others. To go on with the trace in the next service, pass it along:

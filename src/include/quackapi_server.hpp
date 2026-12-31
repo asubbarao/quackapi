@@ -103,6 +103,8 @@ struct QuackapiTraceOptions {
 	//! Extra request headers, such as the collector's credentials.
 	unordered_map<string, string> headers;
 	string service_name = "quackapi";
+	//! Which release this is. Empty: not said.
+	string service_version;
 	//! The share of traces that start here to export. A caller's trace follows the caller's choice.
 	double sample_rate = 1;
 };

@@ -94,6 +94,7 @@ A third one, on the newest code:
 
 ### Added
 
+- `quackapi_serve(..., service_version := '1.4.2')` says in every trace which release it comes from.
 - `CREATE MOUNT … TO 'http://a:9000', 'http://b:9000'` shares requests between
   [several servers](docs/guide/from-fastapi.md#several-servers-behind-one-mount), leaves out one that is down and tries
   the next, without sending a write twice. `WITH (health = '/health')` asks them regularly.
