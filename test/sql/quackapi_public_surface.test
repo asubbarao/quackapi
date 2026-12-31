@@ -7,7 +7,7 @@ require quackapi
 query I
 SELECT count(*) FROM duckdb_functions()
 WHERE function_name IN (
- 'quackapi_fetch', 'quackapi_parallel_fetch', 'quackapi_last_write_timeout_sec',
+ 'quackapi_parallel_fetch', 'quackapi_last_write_timeout_sec',
  'quackapi_http_util_name', 'quackapi_authentication', 'quackapi_authorization',
  'quack_from_fastapi', 'quack_from_rails', 'quack_from_express', 'quack_from_gin',
  'quack_from_fastapi_models', 'quack_from_rails_models',

@@ -9352,7 +9352,6 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	auto stream_con = make_shared_ptr<Connection>(*run.db);
 	stream_con->context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
 	QuackapiSetServingBudget(*stream_con, QueryTimeoutMs(run, options), options.max_response_bytes);
-	QuackapiSetDeadlinePerPiece(*stream_con);
 	QuackapiSetNesting(*stream_con, options.nesting);
 	QuackapiEnterTenant(*stream_con, QuackapiGetTenant(*route.con->context));
 	if (match.route->body_rows) {
@@ -9366,11 +9365,6 @@ void QuackapiHttpServer::StreamRouteRows(QuackapiRequestRun &run, QuackapiRouteR
 	bool more;
 	bool bodyless = false;
 	{
-		if (*route.body_format == BodyFormat::SSE) {
-			// Joins and filters would hold a few rows back to send more at a time.
-			ClientConfig::GetConfig(*stream_con->context)
-			    .user_settings.SetUserSetting(EnableCachingOperatorsSetting::SettingIndex, Value::BOOLEAN(false));
-		}
 		QuackapiQueryDeadline first_rows(*stream_con, QueryTimeoutMs(run, options));
 		run.live_request.Querying(first_rows);
 		if (*route.body_format == BodyFormat::ARROW) {

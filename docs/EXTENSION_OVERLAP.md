@@ -13,9 +13,10 @@ the community `http_client` extension; the two expose overlapping SQL names.
 `httpfs` readers are suitable for remote files, but do not expose a general
 HTTP response with status and headers. `http_request` can provide those for a
 GET, returning the body as a BLOB, and so does quackapi's own `quackapi_get`, which shares
-`quackapi_post`'s connections and result columns. The removed `quackapi_fetch` returned a VARCHAR body and
-additional reason, error and connection-reuse fields. Its socket-stall test seam has also been removed from the production client. Migrating calls that only read
-data is straightforward; migrating the complete API changes these contracts.
+`quackapi_post`'s connections and result columns. The `quackapi_fetch` of 0.1 returned a VARCHAR body and
+additional reason, error and connection-reuse fields. The function of that name after 0.2.0 is a new one: it takes the
+method first, and adds retries and any method. Neither community extension gives an answer while it arrives, which
+`quackapi_fetch_lines` and `quackapi_fetch_events` do.
 
 For POST, `http_request` supports a body through its table function, but its
 scalar `http_post` overloads accept URL, headers and query parameters, not a
@@ -35,13 +36,12 @@ binary's TLS behavior has not been confirmed. See the upstream
 These observations mean that
 switching to it requires attention to side effects, credentials and security.
 The `quackapi_post` function remains while these gaps are unresolved.
-`quackapi_fetch` has been removed; use native readers for files and
-`http_request` for HTTP response metadata; `quackapi_selfdispatch` remains an independent in-process
+Use native readers for files; `quackapi_selfdispatch` remains an independent in-process
 SQL execution function.
 
 A local DuckDB 2.0.0 probe with eight distinct URLs, a 200 ms server delay,
 four DuckDB threads, eight async threads, and request caching disabled observed
-eight concurrent requests for both `http_request` and `quackapi_fetch`, each
+eight concurrent requests for both `http_request` and the old `quackapi_fetch`, each
 finishing in roughly 210 ms. `read_json` reached four concurrent requests and
 made 16 GETs for the eight URLs in this setup. This is one synthetic GET test,
 not a comparison of POST, remote TLS, error handling, or larger workloads.
@@ -66,8 +66,8 @@ The eight framework-specific importer names are replaced by
 The SQL text/path inspection helpers are no longer registered; their drift
 checks run in `test/test_from_x_sql_embed.py`.
 
-`quackapi_fetch` and `quackapi_parallel_fetch` are removed.
-Use native readers for files, or `quackapi_get` or community `http_get` for status/headers.
+`quackapi_parallel_fetch` is removed, and `quackapi_fetch(url)` is now `quackapi_fetch(method, url)`.
+Use native readers for files.
 Socket-write deadline tests use an external client rather than a public
 last-write-timeout function. `quackapi_http_util_name` is removed; the companion
 `curl_httpfs` extension exposes its own backend diagnostic, and quackapi's

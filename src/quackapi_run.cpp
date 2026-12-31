@@ -735,7 +735,7 @@ void RegisterQuackapiRunFunctions(ExtensionLoader &loader) {
 	    },
 	    [](ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
 	       vector<Identifier> &names) -> unique_ptr<FunctionData> {
-		    QuackapiRowsTakeTime(context);
+		    QuackapiSendRowsAtOnce(context);
 		    names = {"line", "stream", "text", "exit_code"};
 		    types = {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER};
 		    return ReadCall(input);

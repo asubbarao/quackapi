@@ -8,32 +8,49 @@
 
 #include "quackapi_util.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 
 namespace duckdb {
 
-struct QuackapiRowsTakeTimeState : public ClientContextState {
-	bool they_do = false;
+static const char *const ROW_STREAM_KEY = "quackapi.row_stream";
+
+//! On the connection of a streamed answer, which runs nothing else.
+struct QuackapiRowStreamState : public ClientContextState {
+	std::atomic<bool> at_once {false};
 };
 
-static constexpr const char *TAKE_TIME_KEY = "quackapi_rows_take_time";
-
-void QuackapiRowsTakeTime(ClientContext &context) {
-	auto state = context.registered_state->Get<QuackapiRowsTakeTimeState>(TAKE_TIME_KEY);
+void QuackapiSendRowsAtOnce(ClientContext &context) {
+	auto state = context.registered_state->Get<QuackapiRowStreamState>(ROW_STREAM_KEY);
 	if (state) {
-		state->they_do = true;
+		state->at_once = true;
 		// Joins and filters would hold a few rows back to send more at a time.
 		ClientConfig::GetConfig(context).user_settings.SetUserSetting(EnableCachingOperatorsSetting::SettingIndex,
 		                                                              Value::BOOLEAN(false));
 	}
 }
 
+bool QuackapiRunsRowStream(ClientContext &context) {
+	return context.registered_state->Get<QuackapiRowStreamState>(ROW_STREAM_KEY) != nullptr;
+}
+
+static shared_ptr<QuackapiRowStreamState> StreamState(ClientContext &context, bool at_once) {
+	auto state = context.registered_state->GetOrCreate<QuackapiRowStreamState>(ROW_STREAM_KEY);
+	if (at_once) {
+		QuackapiSendRowsAtOnce(context);
+	}
+	return state;
+}
+
 QuackapiRowStream::QuackapiRowStream(shared_ptr<Connection> connection_p, const string &sql,
-                                     identifier_map_t<BoundParameterData> &values)
-    : connection(std::move(connection_p)),
-      take_time(connection->context->registered_state->GetOrCreate<QuackapiRowsTakeTimeState>(TAKE_TIME_KEY)),
+                                     identifier_map_t<BoundParameterData> &values, bool at_once)
+    : connection(std::move(connection_p)), state(StreamState(*connection->context, at_once)),
       rows(connection->Submit(sql, values)), names(QuackapiNames(rows.GetNames())), control(names) {
+}
+
+QuackapiRowStream::~QuackapiRowStream() {
+	connection->Interrupt();
 }
 
 vector<string> QuackapiRowStream::DataNames() const {
@@ -47,7 +64,7 @@ vector<string> QuackapiRowStream::DataNames() const {
 unique_ptr<DataChunk> QuackapiRowStream::Fetch() {
 	// Fetch() helps to run the query, and comes back only after many chunks or the end. When DuckDB has threads of its
 	// own for that, this one can look for rows meanwhile.
-	if (!at_once && !take_time->they_do) {
+	if (!state->at_once) {
 		return rows.Fetch();
 	}
 	auto &scheduler = TaskScheduler::GetScheduler(*connection->context);
@@ -107,9 +124,8 @@ bool QuackapiRowStream::Next(string &out) {
 
 QuackapiTextStream::QuackapiTextStream(shared_ptr<Connection> connection, const string &sql,
                                        identifier_map_t<BoundParameterData> &values, QuackapiRowFormat format_p)
-    : QuackapiRowStream(std::move(connection), sql, values), format(format_p),
+    : QuackapiRowStream(std::move(connection), sql, values, format_p == QuackapiRowFormat::EVENT), format(format_p),
       writer(format, names, rows.GetTypes(), Control().DataColumns()) {
-	at_once = format == QuackapiRowFormat::EVENT;
 }
 
 const char *QuackapiTextStream::ContentType() const {

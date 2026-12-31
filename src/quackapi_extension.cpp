@@ -7,6 +7,7 @@
 #include "quackapi_middleware.hpp"
 #include "quackapi_error_handler.hpp"
 #include "quackapi_mount.hpp"
+#include "quackapi_openapi_client.hpp"
 #include "quackapi_password.hpp"
 
 #include <atomic>
@@ -1236,9 +1237,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	config.AddExtensionOption("quackapi_query_timeout_ms", "Maximum query execution time in milliseconds",
 	                          LogicalType::BIGINT, Value::BIGINT(30000));
-	config.AddExtensionOption("quackapi_http_timeout_ms",
-	                          "Maximum time for one outbound quackapi_post call in milliseconds", LogicalType::BIGINT,
-	                          Value::BIGINT(600000));
+	config.AddExtensionOption("quackapi_http_timeout_ms", "Maximum time for one call to another server in milliseconds",
+	                          LogicalType::BIGINT, Value::BIGINT(600000));
 	config.AddExtensionOption("quackapi_max_response_bytes", "Maximum uncompressed response bytes", LogicalType::BIGINT,
 	                          Value::BIGINT(16 * 1024 * 1024));
 	config.AddExtensionOption(
@@ -1413,6 +1413,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// quackapi_http_fetch.hpp for why the un-pooled path costs ~27ms a call.
 	RegisterQuackapiHttpFetchFunctions(loader);
 	RegisterQuackapiRunFunctions(loader);
+	RegisterQuackapiOpenApiClient(loader);
 
 	// Durable broker-less job queue (CREATE QUEUE + enqueue/dequeue/ack/nack).
 	// Backing store is the plain quackapi_jobs table; worker = compose cronjob.

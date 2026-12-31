@@ -56,10 +56,6 @@ struct QuackapiWebhookOutcome {
 	string answer;
 };
 
-//! Whether an address that a stranger names may be fetched: https, and every address of its host is public. That a name
-//! can point elsewhere a moment later does no harm over https, where the server must have a certificate for the name.
-bool QuackapiIsPublicHttps(const string &url);
-
 ParserExtension WebhookDdlParserExtension();
 //! quackapi_send_webhook, quackapi_webhook_secret and quackapi_webhooks.
 void RegisterQuackapiWebhookFunctions(ExtensionLoader &loader);

@@ -896,11 +896,77 @@ status, duration_ms, error, answer`. Rows go when their message does.
 
 ---
 
-## Outbound POST and local execution
+## Outbound calls and local execution
 
 The scalar forms of these functions return a struct. Do not write `unnest(quackapi_post(…))`: DuckDB copies the call for
 every field, so **it runs once per field**. Use the table form, `FROM quackapi_post(…)`, or keep the struct first:
 `WITH r AS MATERIALIZED (SELECT quackapi_post(…) AS r) SELECT unnest(r) FROM r`.
+
+### `quackapi_fetch(method, url[, body[, headers[, content_type]]])`
+
+One HTTP call, as a scalar or as a table: `FROM quackapi_fetch(…)`. The [guide](../guide/call-other-services.md) has
+examples.
+
+| Argument | Meaning |
+|----------|---------|
+| `method VARCHAR` | GET, HEAD, OPTIONS, POST, PUT, PATCH or DELETE, in any letter case |
+| `url VARCHAR` | `http://…`, or `https://…` with `httpfs` or `curl_httpfs` loaded. Over `https://` there is no PATCH, and a body only with POST and PUT |
+| `body` | VARCHAR, JSON or BLOB; NULL for none |
+| `headers MAP(VARCHAR, VARCHAR)` | A header with a NULL value is not sent |
+| `content_type VARCHAR` | By default the `Content-Type` of `headers`, or else `application/json` for text and JSON and `application/octet-stream` for a BLOB |
+
+These options go by name only. `quackapi_get` and `quackapi_post` take them too:
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `response_format` | `'raw'` | `'arrow'` or `'parquet'` decodes such an answer, as described for `quackapi_post` |
+| `timeout_ms` | `quackapi_http_timeout_ms` | For the whole call with its retries. An earlier deadline of the query or the request wins |
+| `retries` | `0` | How often to try again, up to 10, after a failed connection, 429, 502, 503 or 504. Pauses start at half a second, double up to 30 seconds, vary at random and are never shorter than `Retry-After`. A pause that would pass the deadline is not begun: the last answer is returned |
+| `retry_unsafe` | `false` | Allows `retries` with POST and PATCH without an `Idempotency-Key` header |
+| `public_only` | `false` | Refuses private, loopback and link-local addresses and follows no redirect. For addresses that come from users |
+
+Returns `status INTEGER, reason VARCHAR, body VARCHAR, headers MAP, error VARCHAR, reused_connection BOOLEAN, body_blob
+BLOB, columns, rows`, as `quackapi_post` does. A failed connection or a refused address is `status` 0 with an `error`,
+and no SQL error. A NULL `method` or `url` gives NULL in the scalar form.
+
+### `quackapi_fetch_events(method, url[, body[, headers]])`
+
+The [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) of an answer, each as a row as
+soon as it arrives. `http://` only.
+
+| Column | Meaning |
+|--------|---------|
+| `data VARCHAR` | The event's data, or the whole body of an answer other than 2xx |
+| `event VARCHAR`, `id VARCHAR` | NULL when the event has none |
+| `status INTEGER` | Of the answer; `0` when there was none |
+| `error VARCHAR` | Set in the last row when the connection failed or broke off, with `data` NULL |
+
+Named options: `content_type`, `retries`, `retry_unsafe` and `public_only` as for `quackapi_fetch`, and `timeout_ms`,
+which here is the longest wait for the next piece. Retries happen only before the first row. One event is at most
+`quackapi_max_response_bytes`; the whole answer has no limit. The arguments may come from other tables or a subquery,
+then without named options. With columns of another table, equal rows of arguments share one call, and the rows come
+when the last call is over; a subquery in parentheses keeps them coming.
+
+### `quackapi_fetch_lines(method, url[, body[, headers]])`
+
+The same for an answer in lines, such as NDJSON. Columns `line, status, error`. Lines end with `\n`, `\r\n` or `\r`,
+which are not part of `line`.
+
+### `quackapi_openapi_macros(document, schema_name[, base_url[, auth]])`
+
+Reads the OpenAPI 3.0 or 3.1 document of another service and writes a macro for each operation. It makes nothing by
+itself; the [guide](../guide/call-other-services.md#sql-functions-from-an-openapi-document) shows how to run all rows.
+
+| Argument | Meaning |
+|----------|---------|
+| `document VARCHAR` | The document as JSON. For a file: `(SELECT content FROM read_text('api.json'))` |
+| `schema_name VARCHAR` | Where the macros go. The schema has to exist when the statements run |
+| `base_url VARCHAR` | The default server address in the macros, instead of the first of the document's `servers` |
+| `auth VARCHAR` | A SQL expression for the macros' `auth` argument when a call leaves it out, such as `'getenv(''KEY'')'` |
+
+Returns `name, method, path, summary, note, statement`, all `VARCHAR`. `statement` is `CREATE OR REPLACE MACRO …`, and
+NULL when the operation cannot be called; `note` says why, or what the macro leaves out. Texts of the document become
+quoted literals and names of letters, digits and `_`, never SQL.
 
 ### `quackapi_post(url, body[, content_type[, headers]], response_format := 'raw', timeout_ms := …)`
 
@@ -1030,7 +1096,7 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `SET quackapi_compression = 'auto' \| 'gzip' \| 'zstd' \| 'off'` | Response compression; default `auto` |
 | `SET quackapi_compression_min_bytes = N` | Minimum response size; default `1024` |
 | `SET quackapi_http_client = 'auto' \| 'curl' \| 'httplib'` | Outbound httpfs client preference (default `auto` → curl_httpfs) |
-| `SET quackapi_http_timeout_ms = N` | Default per-call outbound POST timeout; default `600000` ms, with shorter outer deadlines taking precedence |
+| `SET quackapi_http_timeout_ms = N` | Default timeout of a call to another server; default `600000` ms, with shorter outer deadlines taking precedence |
 | `SET quackapi_pg_dsn = '…'` | Retired; a nonempty value triggers a migration error. Use `ATTACH … (TYPE postgres)`. |
 | `SET quackapi_query_timeout_ms = N` | Query execution budget; default `30000` |
 | `SET quackapi_max_response_bytes = N` | Uncompressed response cap; default `16777216` |

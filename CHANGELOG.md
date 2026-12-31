@@ -155,8 +155,7 @@ A third one, on the newest code:
 - One database per tenant also for API keys: `CREATE AUTH … AS API_KEY (TENANT_CLAIM 'sub')`.
 - MCP tools have the descriptions and examples of their arguments.
 - New guides: [operating a running server](docs/guide/operating.md) and [HTML pages](docs/guide/html-pages.md). New
-  recipes: a `PATCH` that tells an absent field from `null`, a stored file under its own name, an LLM's answer while
-  it is written, and trying a busy service again.
+  recipes: a `PATCH` that tells an absent field from `null`, a stored file under its own name.
 - A running server keeps a SQLite file open between the requests of a route that is one `sqlite_query` call, so the
   file's schema is not read again for every request. See [SQLite, MySQL and Parquet](docs/guide/sqlite-mysql-parquet.md).
 - `CREATE QUEUE … WITH (keep = '168h')` deletes `done` and `dead` jobs after that time.
@@ -301,9 +300,22 @@ and testing the code that no test reached ([#135]).
 - MCP: clients that speak revision 2025-03-26 can send up to 100 messages in one request, as that revision allows.
 - `quackapi_check()` and `quackapi_route_dependencies()` include the tables of `/graphql` (`CREATE GRAPHQL FOR
   TABLE`), each under its own name.
+- `quackapi_fetch(method, url, body, headers)` calls another service with any method: GET, HEAD, OPTIONS, POST, PUT,
+  PATCH, DELETE. The body can be text, JSON or a BLOB ([guide](docs/guide/call-other-services.md)).
+- `quackapi_fetch_events` and `quackapi_fetch_lines` give another service's answer as rows while it arrives. A route
+  with `FORMAT sse` or `WITH (stream := true)` can so pass on an LLM's answer, changed in SQL. When the client leaves,
+  the call ends. `http://` only.
+- `quackapi_openapi_macros(document, schema)` writes a macro for each operation of another service's OpenAPI document,
+  so that `github.repos_get('duckdb', 'duckdb')` works in any handler or query
+  ([guide](docs/guide/call-other-services.md#sql-functions-from-an-openapi-document)).
+- `retries := n` in `quackapi_fetch`, `quackapi_get` and `quackapi_post` tries again after a failed connection, 429,
+  502, 503 or 504, with growing pauses and `Retry-After`. `public_only := true` refuses addresses inside your network.
 
 ### Changed
 
+- `quackapi_get` and `quackapi_post` over `https://` send a request once unless you ask for `retries`. DuckDB's client
+  used to repeat some of them by itself, with pauses that ignored the time limit.
+- A header whose value is NULL is left out of a call. It was sent empty.
 - A route that is one `postgres_query` call with `params` has Postgres keep the statement's plan between requests. That
   is less work for Postgres on every request, and its values show up in `pg_stat_activity` as `EXECUTE quackapi_…(…)`.
   See [Postgres](docs/guide/postgres.md).
@@ -465,6 +477,10 @@ and testing the code that no test reached ([#135]).
 - A streamed answer (`FORMAT sse`, `stream := true`) that DuckDB was still working on ended after `query_timeout_ms` in
   total. That limits the wait for each piece, as documented, so a stream can go on for hours.
 - `FORMAT sse` on a busy server, or with `threads = 1`, held events back until many had come together.
+- A `WITH (stream := true)` answer may take longer than `query_timeout_ms` as a whole. The limit is for each piece, as
+  documented, but a longer answer broke off.
+- A `timeout_ms` of a second or less counts for `https://` too: the call had no limit at all. It is rounded up to whole
+  seconds there.
 - A query parameter name that is not UTF-8, such as a raw byte in `?tags_<0xBD>_isnull=false`, made a table
   API's 422 answer carry that byte, so that it was not JSON. The byte is a question mark in the answer now, and
   the bytes after it stay: a name that ended in the start of a longer character took the closing quote along.

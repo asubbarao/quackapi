@@ -43,6 +43,10 @@ pages and live updates, and a [FastAPI app next to its port](../examples/from-fa
 25. [Data from Postgres](guide/postgres.md)
 26. [Data from SQLite, MySQL and Parquet files](guide/sqlite-mysql-parquet.md)
 27. [Recipes with other DuckDB extensions](guide/extension-composition.md)
+23. [Calling other services, and streaming an LLM's answer](guide/call-other-services.md)
+24. [Data from Postgres](guide/postgres.md)
+25. [Data from SQLite, MySQL and Parquet files](guide/sqlite-mysql-parquet.md)
+26. [Recipes with other DuckDB extensions](guide/extension-composition.md)
 
 **Run it**
 
