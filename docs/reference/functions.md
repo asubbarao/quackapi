@@ -717,12 +717,26 @@ as a wrong password. Text that is not a hash, such as a password stored as it is
 
 ### `quackapi_body()`
 
-The rows of an Arrow request body, inside the handler of a [`BODY ARROW`](ddl.md#arrow-request-bodies) route. Its columns
+The rows of an Arrow, CSV, NDJSON or Parquet request body, inside the handler of a route with
+[`BODY ARROW`](ddl.md#arrow-request-bodies) or [the others](ddl.md#csv-ndjson-and-parquet-request-bodies). Its columns
 are the ones the route declares, or the client's when it declares none. It is an error anywhere else.
 
 ```sql
 CREATE ROUTE add_items POST '/items' BODY ARROW (id INTEGER, name VARCHAR) AS
 INSERT INTO items SELECT * FROM quackapi_body();
+```
+
+### `quackapi_keep_file(path, folder, name)`
+
+Scalar. Keeps a file that the request sent for a [`PARAM … FILE`](../guide/request-bodies.md#large-files-on-disk) under
+`name` in `folder`, which must exist, and returns its new path. `path` must be that of such a file; `NULL` gives `NULL`. A
+file that is there already is never replaced: the answer is 409. A `name` with a slash, backslash, colon or control
+character, or with a dot in front, is a 422. Only the server's user can read the kept file. It is removed again when the
+request fails.
+
+```sql
+CREATE ROUTE keep_video POST '/videos' PARAM video FILE AS
+SELECT quackapi_keep_file($video.path, '/srv/videos', $video.filename) AS path;
 ```
 
 ## Errors

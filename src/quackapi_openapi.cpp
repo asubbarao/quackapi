@@ -1,3 +1,4 @@
+#include "quackapi_body_format.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_answer.hpp"
 #include "quackapi_middleware.hpp"
@@ -926,7 +927,7 @@ private:
 				// The table was dropped. Its routes answer with an error; the rest of the document stands.
 			}
 		}
-		if (route.body_arrow) {
+		if (route.body_rows) {
 			QuackapiSetRequestBody(con, route, nullptr);
 		}
 		if (!route.body_type.empty()) {
@@ -1178,10 +1179,16 @@ private:
 		if (!table.body.empty()) {
 			return RequestBodyOas(true, MediaTypeOas("application/json", TableFieldsToOas(table.body, true, schemas)));
 		}
-		if (route.body_arrow) {
+		if (route.body_rows) {
+			const auto formats = QuackapiBodyFormats(route);
+			const bool arrow_only = formats.size() == 1 && formats[0] == QuackapiBodyFormat::ARROW;
+			const auto content = StringUtil::Join(formats, ",", [](QuackapiBodyFormat format) {
+				const bool text = format == QuackapiBodyFormat::CSV || format == QuackapiBodyFormat::NDJSON;
+				return MediaTypeOas(QuackapiBodyMediaType(format), text ? string("{\"type\":\"string\"}") : BINARY);
+			});
 			return RequestBodyOas(
-			    true, MediaTypeOas(QUACKAPI_ARROW_STREAM_TYPE, BINARY),
-			    "The rows as an Arrow IPC stream or file" +
+			    true, content,
+			    (arrow_only ? "The rows as an Arrow IPC stream or file" : "The rows") +
 			        (route.body_columns.empty() ? string() : ", with the columns " + route.body_columns));
 		}
 		if (route.body_blob) {
@@ -1395,7 +1402,7 @@ private:
 			document.AddError(responses, "413",
 			                  "The body is larger than " + std::to_string(route.max_request_bytes) + " bytes");
 		}
-		if (route.body_blob || route.body_arrow) {
+		if (route.body_blob || route.body_rows || QuackapiRouteReceivesFiles(route)) {
 			document.AddError(responses, "415", "The body has another Content-Type", HTTP_VALIDATION_ERROR);
 		}
 		// Like FastAPI, not where there is nothing to validate.

@@ -14,6 +14,7 @@ namespace duckdb {
 
 class Connection;
 class ExtensionLoader;
+class QuackapiFileBody;
 struct QuackapiRoute;
 
 constexpr const char *QUACKAPI_ARROW_STREAM_TYPE = "application/vnd.apache.arrow.stream";
@@ -79,7 +80,8 @@ private:
 	vector<shared_ptr<ArrowArrayWrapper>> batches;
 };
 
-//! A column of BODY ARROW (<name> <type>, ...). The type is SQL text, so it can name a user-defined type.
+//! A column of BODY ARROW|CSV|NDJSON|PARQUET (<name> <type>, ...). The type is SQL text, so it can name a user-defined
+//! type.
 struct QuackapiBodyColumn {
 	string name;
 	string type;
@@ -93,12 +95,14 @@ struct QuackapiBodyState : public ClientContextState {
 	static constexpr const char *KEY = "quackapi.request_body";
 	//! Empty: the columns the client sent.
 	vector<QuackapiBodyColumn> columns;
-	//! Null while no request is being answered.
+	//! One of the two while a request is being answered.
 	shared_ptr<QuackapiArrowBody> body;
+	shared_ptr<QuackapiFileBody> file;
 };
 
 //! Makes quackapi_body() work on this connection. No `body` stands for one without rows, to plan the handler with.
-void QuackapiSetRequestBody(Connection &connection, const QuackapiRoute &route, shared_ptr<QuackapiArrowBody> body);
+void QuackapiSetRequestBody(Connection &connection, const QuackapiRoute &route, shared_ptr<QuackapiArrowBody> body,
+                            shared_ptr<QuackapiFileBody> file = nullptr);
 //! Lets a BODY ARROW handler be planned outside of a request while it is alive: quackapi_body() has the declared
 //! `columns` and no rows.
 class QuackapiPlannedBody {
@@ -119,7 +123,7 @@ vector<QuackapiBodyColumn> QuackapiGetBodyColumns(Connection &connection);
 //! True for the scan that quackapi_body() turns into. It gives the same rows however often it runs.
 bool QuackapiScansRequestBody(const FunctionData &data);
 
-//! quackapi_body(): the rows of the request body, inside a BODY ARROW route.
+//! quackapi_body(): the rows of the request body, inside a route with BODY ARROW, CSV, NDJSON or PARQUET.
 void RegisterQuackapiBodyFunction(ExtensionLoader &loader);
 
 } // namespace duckdb

@@ -513,7 +513,7 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 	if (handler.has_tenants && handler.tenant_database.empty()) {
 		return Unknown("works in the database of a tenant, and none is attached");
 	}
-	if (handler.body_arrow && handler.body_columns.empty()) {
+	if (handler.body_rows && handler.body_columns.empty()) {
 		return Unknown("reads the columns that each request sends: declare them with BODY ARROW (<name> <type>, ...)");
 	}
 	if (handler.table_api && QuackapiTableRouteWrites(*handler.table_api)) {
@@ -554,7 +554,7 @@ static QuackapiHandlerPlan PlanStatement(ClientContext &context, const QuackapiH
 	try {
 		QuackapiFreshSearchPath search_path(context, handler.tenant_database);
 		unique_ptr<QuackapiPlannedBody> body;
-		if (handler.body_arrow) {
+		if (handler.body_rows) {
 			body = make_uniq<QuackapiPlannedBody>(context, handler.body_columns);
 		}
 		auto parser = Parser::GetBuiltinParser();
@@ -609,7 +609,7 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 		handler.params = route.params;
 		handler.body_type = route.body_type;
 		handler.body_blob = route.body_blob;
-		handler.body_arrow = route.body_arrow;
+		handler.body_rows = route.body_rows;
 		handler.body_columns = route.body_columns;
 		handler.returns = route.returns;
 		handler.table_api = route.table_api;

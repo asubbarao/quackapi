@@ -116,6 +116,14 @@ A third one, on the newest code:
 - A route that reads only `$body` takes a text body of its own type whole, as `VARCHAR`: `application/sdp` (WebRTC
   offers for WHIP), XML, YAML and `text/` types such as CSV. `text/plain` stays refused, since another site's page can
   send it without asking first, and so do bytes that are not UTF-8.
+- `PARAM <name> FILE` and `FILE[]`: an upload goes to a file on disk while it arrives, and the handler gets its path, so
+  a body of gigabytes takes no memory. It works for the files of a form and for a whole body, and the file is deleted
+  when the request ends. `quackapi_keep_file(path, folder, name)` keeps it. `max_request_bytes` of such a route may be
+  higher than the server's ([guide](docs/guide/request-bodies.md#large-files-on-disk)).
+- `BODY CSV`, `BODY NDJSON` and `BODY PARQUET` read many rows with `quackapi_body()`, as `BODY ARROW` does. One route can
+  take several formats, and a 422 names the line and the column of a value that does not fit
+  ([guide](docs/guide/request-bodies.md#csv-ndjson-and-parquet-many-rows-at-once)).
+- A client that sends more than `max_request_bytes` can read the 413, where it used to see a closed connection at times.
 - Three larger examples, tested on every change: [an online shop](examples/shop/README.md),
   [a team chat](examples/chat/README.md) and [a FastAPI app next to its port](examples/from-fastapi/README.md).
 - `CREATE MIDDLEWARE … AFTER ALL` also runs for requests that were refused before the handler, such as 401, 403, 404

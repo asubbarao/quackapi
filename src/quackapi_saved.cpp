@@ -332,8 +332,8 @@ void OwnFields(V &v, QuackapiMemberAccess &own) {
 template <class V>
 void Fields(V &v, QuackapiRoute &route) {
 	auto &[name, method, pattern, handler_sql, status, require_auth, auth_optional, require_scope, params, body_schema,
-	       body_type, body_blob, body_arrow, body_columns, group_name, own, docs, stream, cache, cache_ttl_ms,
-	       page_keys, max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format,
+	       body_type, body_blob, body_rows, body_formats, body_columns, group_name, own, docs, stream, cache,
+	       cache_ttl_ms, page_keys, max_request_bytes, rate_limit_n, rate_limit_per_sec, rate_limit_by, response_format,
 	       response_envelope, empty_status, empty_body, timeout_sec, schedule, table_api, mcp_description, async_queue,
 	       async_timeout_sec, async_keep_sec, async_priority, idempotency_header, idempotency_required,
 	       idempotency_shared, idempotency_keep_sec, returns, cors, forbid_extra, problem] = route;
@@ -352,7 +352,8 @@ void Fields(V &v, QuackapiRoute &route) {
 	v.Field("body_schema", body_schema);
 	v.Field("body_type", body_type);
 	v.Field("body_blob", body_blob);
-	v.Field("body_arrow", body_arrow);
+	v.Field("body_arrow", body_rows);
+	v.Field("body_formats", body_formats);
 	v.Field("body_columns", body_columns);
 	v.Field("group_name", group_name);
 	OwnFields(v, own);
@@ -1620,7 +1621,7 @@ string ScriptProblem(Connection &con, QuackapiRoute route) {
 		QuackapiEnterExampleTenant(con, route.require_auth);
 		con.context->RunFunctionInTransaction([&]() { QuackapiResolveParams(*con.context, route.params); });
 		unique_ptr<QuackapiPlannedBody> body;
-		if (route.body_arrow) {
+		if (route.body_rows) {
 			body = make_uniq<QuackapiPlannedBody>(*con.context, route.body_columns);
 		}
 		QuackapiDescribeScript(con, QuackapiScript::Parse(route.handler_sql), QuackapiDeclaredParams(con, route));
@@ -1707,7 +1708,7 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route
 		auto load = con.Query("LOAD json_schema");
 		problem = load->HasError() ? "BODY SCHEMA needs the json_schema extension: " + load->GetError() : string();
 	}
-	if (route.body_arrow && route.body_columns.empty()) {
+	if (route.body_rows && route.body_columns.empty()) {
 		return problem; // its columns are the client's
 	}
 	if (problem.empty() && QuackapiScript::Is(route.handler_sql)) {

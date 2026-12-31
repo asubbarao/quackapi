@@ -38,13 +38,14 @@ CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
   [IDEMPOTENT [(header = '<name>', required = true, keep = '24h', shared_keys = true)]]
   [BODY SCHEMA '<json-schema>']
   [BODY TYPE '<duckdb-json-structure>']
+  [BODY BLOB | BODY ARROW [(<name> <type>, …)] | BODY <format>[, <format> …] (<name> <type>, …)]
   [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', …)] [DEPRECATED]
   [HIDDEN] [OPENAPI '<json>']
   [PARAM <name> [<type>] [HEADER|COOKIE|QUERY [wire-name]]
          [DEFAULT <lit>] [GE|GT|LE|LT <n>] [MIN_LENGTH|MAX_LENGTH <n>] [PATTERN '<regex>']
          [MULTIPLE_OF <n>] [MIN_ITEMS|MAX_ITEMS <n>]
          [DESCRIPTION '<text>'] [EXAMPLE '<value>'] [DEPRECATED] [HIDDEN] …]
-  [PARAM <name> UPLOAD | UPLOAD[] …]
+  [PARAM <name> UPLOAD | UPLOAD[] | FILE | FILE[] …]
   [WITH (timeout_sec [=|:=] <n>|'30s', stream [=|:=] true, max_request_bytes := <n>, extra := 'forbid')]
   AS <select-or-dml> | $$ <statement>; … $$;
 
@@ -77,6 +78,8 @@ DROP ROUTE <name>;
 | **SUMMARY**, **DESCRIPTION**, **TAGS**, **DEPRECATED** | Shown in [the API description](../guide/openapi.md#describe-a-route) |
 | **WITH (stream)** | `stream := true` sends `FORMAT json`, `csv`, `ndjson` or `arrow` [while the query runs](../guide/response-formats.md#large-answers-sent-as-they-are-made), at any size |
 | **PARAM … UPLOAD** | One [uploaded file](../guide/request-bodies.md#several-files-their-names-and-types), or with `UPLOAD[]` any number, as `STRUCT(filename, content_type, size, content)` |
+| **PARAM … FILE** | The same [kept on disk](../guide/request-bodies.md#large-files-on-disk) until the request ends, as `STRUCT(filename, content_type, size, path)`. Also takes a request whose whole body is the file |
+| **BODY ARROW, CSV, NDJSON, PARQUET** | The body is [rows](../guide/request-bodies.md#csv-ndjson-and-parquet-many-rows-at-once), which `quackapi_body()` reads. Several formats are chosen by `Content-Type`. POST, PUT and PATCH |
 | **HIDDEN**, **OPENAPI** | Leave the route out of the API description, or [add JSON to it](../guide/openapi.md#describe-a-route) |
 | **WITH (extra)** | `'forbid'` answers 422 to query values and body fields that the route neither declares nor uses. A handler that reads `$body` may get any field, unless the route has `PARAM`s for them |
 | **AS** | Any SQL returning a result; validated at CREATE time. Between `$$` and `$$`, [several statements in one transaction](../guide/routes-and-params.md#several-statements-in-one-route) |
@@ -628,3 +631,11 @@ write it; the JavaScript library puts it only at the end, so send a stream from 
 only where DuckDB can trust them (`arrow.uuid`, `arrow.bool8`, `geoarrow.wkb`, `HUGEINT` and `UHUGEINT`); others arrive
 as the type they are stored in. Middleware sees `$body` as the exact BLOB. See
 [the guide](../guide/request-bodies.md#arrow-many-rows-at-once) for an example with pyarrow.
+
+### CSV, NDJSON and Parquet request bodies
+
+`BODY CSV (<name> <type>, ...)`, `BODY NDJSON (...)` and `BODY PARQUET (...)` do the same for these formats, and a list
+such as `BODY CSV, NDJSON, ARROW (...)` takes each of them. The columns are required, except for `BODY ARROW` alone. A body
+of another `Content-Type` answers 415, and a row that does not fit 422 with its line and column. The body is written to a
+[file on disk](../guide/request-bodies.md#large-files-on-disk) while it arrives, so middleware sees an empty `$body`. See
+[the guide](../guide/request-bodies.md#csv-ndjson-and-parquet-many-rows-at-once).

@@ -134,6 +134,14 @@ const vector<FunctionDocs> &ScalarDocs() {
 	     "Runs SQL statements on a new connection to this database and returns the rows of the last one",
 	     "quackapi_selfdispatch('SELECT 42 AS answer')",
 	     "sql"},
+	    {"quackapi_keep_file",
+	     {"path", "folder", "name"},
+	     "Keeps a file that this request sent, under a name in a folder, and returns its new path. Answers 409 when "
+	     "there "
+	     "is one of that name, and 422 when the name is not a plain file name",
+	     "CREATE ROUTE keep POST '/videos' PARAM video FILE AS "
+	     "SELECT quackapi_keep_file($video.path, '/srv/videos', $video.filename) AS path;",
+	     "routes"},
 	};
 	return docs;
 }
@@ -374,7 +382,9 @@ const vector<FunctionDocs> &TableDocs() {
 	     "auth"},
 	    {"quackapi_body",
 	     {},
-	     "Returns the rows of an Arrow request body. Only for the SQL of a route with BODY ARROW",
+	     "Returns the rows of an Arrow, CSV, NDJSON or Parquet request body. Only for the SQL of a route with BODY "
+	     "ARROW, "
+	     "CSV, NDJSON or PARQUET",
 	     "CREATE ROUTE add_items POST '/items' BODY ARROW (id INTEGER, name VARCHAR) AS "
 	     "INSERT INTO items SELECT * FROM quackapi_body();",
 	     "routes"},

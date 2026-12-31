@@ -107,12 +107,14 @@ set(EXTENSION_SOURCES
     src/quackapi_static.cpp
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
+    src/quackapi_upload.cpp
     src/quackapi_util.cpp
     src/quackapi_write_conflict.cpp
     src/quackapi_response_cache.cpp
     src/quackapi_row_stream.cpp
     src/quackapi_row_writer.cpp
     src/quackapi_arrow.cpp
+    src/quackapi_body_format.cpp
     src/quackapi_arrow_codecs.cpp
     ${NANOARROW_SOURCES}
     third_party/p256-m/p256-m.c)

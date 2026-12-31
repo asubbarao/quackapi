@@ -162,7 +162,7 @@ validation and row policies all apply. If it refuses, its field is null, `errors
 is still answered. A route saves its own changes, so one request cannot mix it with the table mutations above. One
 request can call up to 20 routes, one after the other.
 
-Routes that answer with bytes, stream their rows, or take an `UPLOAD`, `BODY BLOB` or `BODY ARROW` cannot be fields. A
+Routes that answer with bytes, stream their rows, or take an `UPLOAD`, a `FILE`, `BODY BLOB` or `BODY ARROW` and the like cannot be fields. A
 route of [several statements](routes-and-params.md#several-statements-in-one-route) can.
 
 ## Several APIs, and who may use them
