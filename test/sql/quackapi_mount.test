@@ -12,10 +12,10 @@ CREATE AUTH login AS API_KEY;
 statement ok
 CREATE MOUNT legacy AT '/legacy' TO 'http://127.0.0.1:9/v1' REQUIRE login OPTIONAL CORS 'https://app.example.com';
 
-query IIIIIIIII
+query IIIIIIIIII
 SELECT * FROM quackapi_mounts();
 ----
-legacy	/legacy	http://127.0.0.1:9/v1	login	true	https://app.example.com	(empty)	[]	false
+legacy	/legacy	http://127.0.0.1:9/v1	login	true	https://app.example.com	(empty)	[]	false	NULL
 
 # The headers for the other server may be secrets, so only their names are shown.
 statement ok
@@ -100,6 +100,97 @@ statement error
 CREATE MOUNT broken AT '/b' TO 'http://127.0.0.1:9' LATER;
 ----
 Unexpected token in CREATE MOUNT
+
+# Several targets. A request that nobody took goes on to the next one, whatever its method.
+statement ok
+CREATE MOUNT many AT '/many' TO 'http://127.0.0.1:9', 'http://127.0.0.1:7/v1' , 'http://[::1]:9'
+  WITH (health = '/health?full=1');
+
+query II
+SELECT target, health FROM quackapi_mounts() WHERE name = 'many';
+----
+http://127.0.0.1:9, http://127.0.0.1:7/v1, http://[::1]:9	/health?full=1
+
+query IIIIIIII
+SELECT * FROM quackapi_mount_targets() WHERE mount = 'many';
+----
+many	http://127.0.0.1:9	true	0	0	0	NULL	NULL
+many	http://127.0.0.1:7/v1	true	0	0	0	NULL	NULL
+many	http://[::1]:9	true	0	0	0	NULL	NULL
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/many/x', 'x');
+----
+502	{"detail":"The server behind this path did not answer"}
+
+query IIIIIII
+SELECT target, up, open_requests, requests, failures, last_error, last_error_at <= now()
+FROM quackapi_mount_targets() WHERE mount = 'many';
+----
+http://127.0.0.1:9	false	0	1	1	did not accept a connection	true
+http://127.0.0.1:7/v1	false	0	1	1	did not accept a connection	true
+http://[::1]:9	false	0	1	1	did not accept a connection	true
+
+query III
+SELECT name, labels['target'], value FROM quackapi_metrics()
+WHERE name LIKE 'quackapi_mount_target%' AND labels['mount'] = 'many' AND labels['target'] LIKE '%:7/v1' ORDER BY name;
+----
+quackapi_mount_target_failures_total	http://127.0.0.1:7/v1	1.0
+quackapi_mount_target_open_requests	http://127.0.0.1:7/v1	0.0
+quackapi_mount_target_requests_total	http://127.0.0.1:7/v1	1.0
+quackapi_mount_target_up	http://127.0.0.1:7/v1	0.0
+
+# A mount that is created again starts anew, and a ROLLBACK brings the old one back.
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE MOUNT many AT '/many' TO 'http://127.0.0.1:9';
+
+query III
+SELECT target, up, requests FROM quackapi_mount_targets() WHERE mount = 'many';
+----
+http://127.0.0.1:9	true	0
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM quackapi_mount_targets() WHERE mount = 'many' AND NOT up;
+----
+3
+
+statement ok
+DROP MOUNT many;
+
+query I
+SELECT count(*) FROM quackapi_mount_targets() WHERE mount = 'many';
+----
+0
+
+statement error
+CREATE MOUNT broken AT '/b' TO 'http://127.0.0.1:9', 'http://127.0.0.1:9';
+----
+TO names http://127.0.0.1:9 twice
+
+statement error
+CREATE MOUNT broken AT '/b' TO 'http://127.0.0.1:9', REQUIRE login;
+----
+TO expects another address in quotes after the comma
+
+statement error
+CREATE MOUNT broken AT '/b' TO 'http://127.0.0.1:9', 'https://example.com';
+----
+TO expects an http:// address
+
+foreach health health /a#b (empty)
+
+statement error
+CREATE MOUNT broken AT '/b' TO 'http://127.0.0.1:9' WITH (health = '{health}');
+----
+health expects a path such as '/health'
+
+endloop
 
 statement ok
 DROP MOUNT legacy;

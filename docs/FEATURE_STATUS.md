@@ -46,6 +46,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Server-sent events and WebSockets | [Streams](guide/stream.md) | `quackapi_stream.test`, `test/cpp/quackapi_websocket_test.cpp` |
 | Events from ordinary routes, named events | [Streams](guide/stream.md#events-from-a-route) | `quackapi_events.test` |
 | Sending the rest of an API to another running server | [Moving over](guide/from-fastapi.md) | `quackapi_mount.test`, `test/python/test_mount.py` |
+| Several servers behind one mount, and WebSockets through it | [Moving over](guide/from-fastapi.md#several-servers-behind-one-mount) | `quackapi_mount.test`, `test/python/test_mount_targets.py` |
 | Job queue with retries | [Queues](guide/queue.md) | `quackapi_queue.test` |
 | Long requests as background jobs: 202, then status and result | [Background jobs](guide/background-jobs.md) | `test/python/test_background_jobs.py`, `quackapi_async_routes.test` |
 | Idempotency keys | [Repeating a request](guide/idempotency.md) | `test/python/test_background_jobs.py`, `quackapi_async_routes.test` |

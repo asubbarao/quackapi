@@ -377,7 +377,9 @@ void QuackapiState::AddMount(const QuackapiMount &mount, bool or_replace) {
 			throw InvalidInputException("Path \"%s\" already belongs to mount \"%s\"", mount.path, other.name);
 		}
 	}
-	PutNamed(mounts, mount, or_replace, "Mount", "MOUNT");
+	auto added = mount;
+	added.targets = make_shared_ptr<QuackapiMountTargets>(mount.target);
+	PutNamed(mounts, added, or_replace, "Mount", "MOUNT");
 }
 
 bool QuackapiState::DropMount(const string &name) {

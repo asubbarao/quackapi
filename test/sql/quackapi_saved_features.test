@@ -43,7 +43,8 @@ statement ok
 CREATE AUTH site AS API_KEY;
 
 statement ok
-CREATE MOUNT app AT '/app' TO 'http://127.0.0.1:9' REQUIRE site SCOPE 'app:read' CORS 'https://app.example.com';
+CREATE MOUNT app AT '/app' TO 'http://127.0.0.1:9', 'http://127.0.0.1:7' REQUIRE site SCOPE 'app:read' CORS 'https://app.example.com'
+  WITH (health = '/ok');
 
 # The headers for the other server may be secrets.
 statement ok
@@ -136,6 +137,12 @@ query I
 SELECT count(*) FROM quackapi_restore() WHERE problem IS NOT NULL;
 ----
 0
+
+query II
+SELECT target, up FROM quackapi_mount_targets();
+----
+http://127.0.0.1:9	true
+http://127.0.0.1:7	true
 
 query I
 SELECT count(*) FROM (SELECT kind, name, definition FROM quackapi_saved() EXCEPT FROM before_restart);

@@ -1,8 +1,10 @@
 #include "quackapi_mount.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <iterator>
+#include <thread>
 
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -171,10 +173,56 @@ string MapLocation(const QuackapiMount &mount, const string &origin, const strin
 	return mapped.empty() || mapped[0] != '/' ? "/" + mapped : mapped;
 }
 
+//! Between two targets of one mount.
+constexpr const char *TARGET_SEPARATOR = ", ";
+//! How long a target that takes no connection is left out at first, and at most.
+constexpr std::chrono::seconds FIRST_PAUSE {1};
+constexpr std::chrono::seconds LONGEST_PAUSE {30};
+//! A target that took this many requests in a row and answered none is left out too. One alone may be the request's
+//! fault.
+constexpr idx_t UNANSWERED_LIMIT = 3;
+//! Between two questions for the health path, and how long the answer may take.
+constexpr std::chrono::seconds HEALTH_INTERVAL {2};
+constexpr time_t HEALTH_TIMEOUT_SEC = 2;
+//! A target that swallows connections must not use up the time that the next one needs.
+constexpr int64_t CONNECT_MS_WITH_OTHERS = 2000;
+
+//! Sending these again does no harm: the client asks to read. A PUT or DELETE could undo what happened in between.
+bool MayRepeat(const string &method) {
+	return method == "GET" || method == "HEAD" || method == "OPTIONS";
+}
+
+//! One direction of a session after a 101. It reads only when what it read before has left.
+struct RelayedBytes {
+	string pending;
+	bool ended = false;
+
+	bool WantsRead() const {
+		return pending.empty() && !ended;
+	}
+	void ReadFrom(quackapi_httplib::Stream &stream) {
+		pending.resize(16384);
+		const auto count = stream.read(&pending[0], pending.size());
+		pending.resize(count > 0 ? static_cast<size_t>(count) : 0);
+		ended = count <= 0;
+	}
+	//! False when the other side takes no more.
+	bool WriteTo(quackapi_httplib::Stream &stream, idx_t &sent) {
+		const auto count = stream.write(pending.data(), pending.size());
+		if (count <= 0) {
+			return false;
+		}
+		pending.erase(0, static_cast<size_t>(count));
+		sent += static_cast<idx_t>(count);
+		return true;
+	}
+};
+
 class HttpAnswer : public QuackapiForwardedAnswer {
 public:
-	HttpAnswer(unique_ptr<quackapi_httplib::Client> client_p, quackapi_httplib::ClientImpl::StreamHandle handle_p)
-	    : client(std::move(client_p)), handle(std::move(handle_p)) {
+	HttpAnswer(unique_ptr<quackapi_httplib::Client> client_p, quackapi_httplib::ClientImpl::StreamHandle handle_p,
+	           unique_ptr<QuackapiMountTargets::Attempt> attempt_p)
+	    : client(std::move(client_p)), handle(std::move(handle_p)), attempt(std::move(attempt_p)) {
 	}
 
 	Read Next(string &out) override {
@@ -187,11 +235,70 @@ public:
 			out.append(buffer, static_cast<size_t>(count));
 			return Read::DATA;
 		}
-		return count == 0 && (ends_by_closing || !handle.has_read_error()) ? Read::DONE : Read::FAILED;
+		if (count == 0 && (ends_by_closing || !handle.has_read_error())) {
+			return Read::DONE;
+		}
+		attempt->Failed(QuackapiMountTargets::Failure::UNANSWERED, "broke off its answer");
+		return Read::FAILED;
+	}
+
+	idx_t Relay(quackapi_httplib::Stream &client, int64_t stall_seconds,
+	            const std::function<bool()> &serving) override {
+		auto &target = handle.stream();
+		RelayedBytes to_client, to_target;
+		idx_t sent_to_client = 0, sent_to_target = 0;
+		auto progress = std::chrono::steady_clock::now();
+		while (serving()) {
+			const auto now = std::chrono::steady_clock::now();
+			if (to_client.pending.empty() && to_target.pending.empty()) {
+				if (to_client.ended || to_target.ended) {
+					break;
+				}
+				progress = now;
+			} else if (now - progress >= std::chrono::seconds(stall_seconds)) {
+				break;
+			}
+			// What came with the headers is in the stream already, and no poll would tell.
+			const bool client_buffered = to_target.WantsRead() && client.is_readable();
+			const bool target_buffered = to_client.WantsRead() && target.is_readable();
+			struct pollfd sockets[2];
+			auto watch = [](struct pollfd &entry, socket_t socket, bool read, bool write) {
+				entry.events = static_cast<short>((read ? POLLIN : 0) | (write ? POLLOUT : 0));
+				entry.revents = 0;
+				// One that is not asked about would still report that it was closed, on every turn.
+				entry.fd = entry.events ? socket : INVALID_SOCKET;
+			};
+			watch(sockets[0], client.socket(), to_target.WantsRead(), !to_client.pending.empty());
+			watch(sockets[1], target.socket(), to_client.WantsRead(), !to_target.pending.empty());
+			const auto ready =
+			    quackapi_httplib::detail::poll_wrapper(sockets, 2, client_buffered || target_buffered ? 0 : 100);
+			if (ready < 0 && !client_buffered && !target_buffered) {
+				continue; // a signal; `serving` ends the loop otherwise
+			}
+			auto can = [](const struct pollfd &entry, short event) {
+				return (entry.events & event) && (entry.revents & (event | POLLHUP | POLLERR | POLLNVAL));
+			};
+			const bool client_writes = can(sockets[0], POLLOUT), target_writes = can(sockets[1], POLLOUT);
+			if (client_buffered || can(sockets[0], POLLIN)) {
+				to_target.ReadFrom(client);
+			}
+			if (target_buffered || can(sockets[1], POLLIN)) {
+				to_client.ReadFrom(target);
+			}
+			if ((client_writes && !to_client.WriteTo(client, sent_to_client)) ||
+			    (target_writes && !to_target.WriteTo(target, sent_to_target))) {
+				break;
+			}
+			if (client_writes || target_writes) {
+				progress = std::chrono::steady_clock::now();
+			}
+		}
+		return sent_to_client;
 	}
 
 	unique_ptr<quackapi_httplib::Client> client;
 	quackapi_httplib::ClientImpl::StreamHandle handle;
+	unique_ptr<QuackapiMountTargets::Attempt> attempt;
 	//! The answer says neither its length nor that it comes in chunks.
 	bool ends_by_closing = false;
 };
@@ -209,18 +316,9 @@ struct MountStatement {
 	string Apply(ClientContext &context);
 };
 
-string ParseMount(string &rest, QuackapiMount &mount) {
-	if (!QuackapiConsumeKeyword(rest, "AT") || !QuackapiConsumeQuoted(rest, mount.path)) {
-		return "CREATE MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'";
-	}
-	if (mount.path[0] != '/' || mount.path.find_first_of(":*?#%") != string::npos ||
-	    (mount.path.size() > 1 && mount.path.back() == '/')) {
-		return "AT expects a path such as '/legacy', without parameters or a slash at the end";
-	}
-	if (!QuackapiConsumeKeyword(rest, "TO") || !QuackapiConsumeQuoted(rest, mount.target)) {
-		return "Expected TO 'http://<host>[:<port>][/<path>]' after AT";
-	}
-	const auto host = StringUtil::StartsWith(mount.target, "http://") ? mount.target.substr(7) : string();
+//! Returns an error message, or an empty string.
+string CheckTarget(const string &target) {
+	const auto host = StringUtil::StartsWith(target, "http://") ? target.substr(7) : string();
 	if (host.empty() || host[0] == '/' || host.find_first_of(" ?#@\\\r\n\t") != string::npos) {
 		return "TO expects an http:// address without a query, such as 'http://127.0.0.1:8001'. For https, put a proxy "
 		       "in between";
@@ -234,6 +332,44 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 			return "TO: \"" + port + "\" is not a port. It must be between 1 and 65535";
 		}
 	}
+	return string();
+}
+
+bool ConsumeComma(string &rest) {
+	if (!StringUtil::StartsWith(rest, ",")) {
+		return false;
+	}
+	rest = QuackapiTrim(rest.substr(1));
+	return true;
+}
+
+string ParseMount(string &rest, QuackapiMount &mount) {
+	if (!QuackapiConsumeKeyword(rest, "AT") || !QuackapiConsumeQuoted(rest, mount.path)) {
+		return "CREATE MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]' [, ...]";
+	}
+	if (mount.path[0] != '/' || mount.path.find_first_of(":*?#%") != string::npos ||
+	    (mount.path.size() > 1 && mount.path.back() == '/')) {
+		return "AT expects a path such as '/legacy', without parameters or a slash at the end";
+	}
+	if (!QuackapiConsumeKeyword(rest, "TO")) {
+		return "Expected TO 'http://<host>[:<port>][/<path>]' after AT";
+	}
+	case_insensitive_set_t targets;
+	do {
+		string target;
+		if (!QuackapiConsumeQuoted(rest, target)) {
+			return targets.empty() ? "Expected TO 'http://<host>[:<port>][/<path>]' after AT"
+			                       : "TO expects another address in quotes after the comma";
+		}
+		auto error = CheckTarget(target);
+		if (!error.empty()) {
+			return error;
+		}
+		if (!targets.insert(target).second) {
+			return "TO names " + target + " twice";
+		}
+		mount.target += (mount.target.empty() ? "" : TARGET_SEPARATOR) + target;
+	} while (ConsumeComma(rest));
 	QuackapiClausesSeen seen;
 	while (!rest.empty()) {
 		auto repeated = seen.Repeats(rest);
@@ -266,7 +402,14 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 				    if (key == "forward_credential") {
 					    return QuackapiParseFlag(key, value, mount.forward_credential);
 				    }
-				    return "Unknown MOUNT option \"" + key + "\", expected header or forward_credential";
+				    if (key == "health") {
+					    if (value.empty() || value[0] != '/' || value.find_first_of(" #\r\n\t") != string::npos) {
+						    return "health expects a path such as '/health'";
+					    }
+					    mount.health = value;
+					    return string();
+				    }
+				    return "Unknown MOUNT option \"" + key + "\", expected header, forward_credential or health";
 			    },
 			    "header");
 			if (!error.empty()) {
@@ -274,16 +417,17 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 			}
 		} else {
 			return "Unexpected token in CREATE MOUNT, expected REQUIRE <auth> [OPTIONAL], SCOPE '<scopes>', "
-			       "CORS '<origins>' or WITH (header = '<name>: <value>', forward_credential = true)";
+			       "CORS '<origins>' or WITH (header = '<name>: <value>', forward_credential = true, health = "
+			       "'<path>')";
 		}
 	}
 	return "";
 }
 
 //! Grammar:
-//!   CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
+//!   CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]' [, ...]
 //!     [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scopes>'] [CORS '<origins>'|'none']
-//!     [WITH (header = '<name>: <value>' [, ...], forward_credential = true)];
+//!     [WITH (header = '<name>: <value>' [, ...], forward_credential = true, health = '<path>')];
 //!   DROP MOUNT <name>;
 ParserExtensionParseResult MountParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
@@ -329,14 +473,223 @@ bool QuackapiMountCovers(const QuackapiMount &mount, const string &path) {
 	       !QuackapiHasDotSegment(path);
 }
 
-unique_ptr<QuackapiForwardedAnswer> QuackapiForward(const QuackapiMount &mount, const quackapi_httplib::Request &req,
-                                                    const QuackapiAuthResult &auth,
-                                                    optional_ptr<const QuackapiAuth> checked, const string &request_id,
-                                                    int64_t timeout_ms, bool &timed_out) {
-	string origin, path;
-	SplitTarget(mount.target, origin, path);
+QuackapiMountTargets::Attempt::Attempt(shared_ptr<QuackapiMountTargets> targets_p, idx_t index_p, bool probe_p)
+    : index(index_p), targets(std::move(targets_p)), probe(probe_p) {
+}
 
+QuackapiMountTargets::Attempt::~Attempt() {
+	std::lock_guard<std::mutex> guard(targets->mutex);
+	targets->targets[index].state.open_requests--;
+}
+
+const string &QuackapiMountTargets::Attempt::Origin() const {
+	return targets->targets[index].origin;
+}
+
+const string &QuackapiMountTargets::Attempt::Path() const {
+	return targets->targets[index].path;
+}
+
+void QuackapiMountTargets::Attempt::Answered() {
+	std::lock_guard<std::mutex> guard(targets->mutex);
+	auto &target = targets->targets[index];
+	target.unanswered_in_a_row = 0;
+	// A server that stops may still answer what it took before it stopped listening.
+	if (started >= target.out_since) {
+		target.pause = std::chrono::seconds(0);
+	}
+}
+
+void QuackapiMountTargets::Attempt::Failed(Failure failure, const string &error) {
+	std::lock_guard<std::mutex> guard(targets->mutex);
+	auto &target = targets->targets[index];
+	target.state.failures++;
+	NoteError(target, error);
+	if (failure == Failure::UNANSWERED && ++target.unanswered_in_a_row < UNANSWERED_LIMIT && !probe) {
+		return;
+	}
+	const auto now = Clock::now();
+	if (target.pause.count() == 0) {
+		target.pause = FIRST_PAUSE;
+		target.out_since = now;
+	} else if (probe) {
+		target.pause = MinValue(target.pause * 2, LONGEST_PAUSE);
+	} else {
+		return; // one of many that failed at the same time
+	}
+	target.next_try = now + target.pause;
+}
+
+QuackapiMountTargets::QuackapiMountTargets(const string &addresses) {
+	for (auto &address : StringUtil::Split(addresses, TARGET_SEPARATOR)) {
+		Target target;
+		target.address = address;
+		SplitTarget(address, target.origin, target.path);
+		targets.push_back(std::move(target));
+	}
+}
+
+void QuackapiMountTargets::NoteError(Target &target, const string &error) {
+	target.state.last_error = error;
+	target.state.last_error_at = timestamp_tz_t(Timestamp::GetCurrentTimestamp().value);
+}
+
+unique_ptr<QuackapiMountTargets::Attempt> QuackapiMountTargets::Choose(const shared_ptr<QuackapiMountTargets> &shared,
+                                                                       const vector<idx_t> &tried) {
+	auto &targets = shared->targets;
+	std::lock_guard<std::mutex> guard(shared->mutex);
+	const auto now = Clock::now();
+	optional_idx best;
+	auto left_out = [&](const Target &target) {
+		return target.unhealthy || (target.pause.count() > 0 && target.next_try > now);
+	};
+	auto better = [&](const Target &left, const Target &right) {
+		if (left_out(left) != left_out(right)) {
+			return left_out(right);
+		}
+		return left_out(left) ? left.next_try < right.next_try : left.state.open_requests < right.state.open_requests;
+	};
+	for (idx_t i = 0; i < targets.size(); i++) {
+		const auto index = (shared->turn + i) % targets.size();
+		if (std::find(tried.begin(), tried.end(), index) == tried.end() &&
+		    (!best.IsValid() || better(targets[index], targets[best.GetIndex()]))) {
+			best = index;
+		}
+	}
+	if (!best.IsValid()) {
+		return nullptr;
+	}
+	const auto index = best.GetIndex();
+	shared->turn = index + 1;
+	auto &target = targets[index];
+	const bool probe = target.pause.count() > 0 && target.next_try <= now;
+	if (probe) {
+		// The others wait for what this request finds out.
+		target.next_try = now + target.pause;
+	}
+	auto attempt = make_uniq<Attempt>(shared, index, probe);
+	target.state.open_requests++;
+	target.state.requests++;
+	return attempt;
+}
+
+//! What is wrong with the server at `origin`, or an empty string.
+static string AskForHealth(const string &origin, const string &path, const std::function<bool()> &stopped) {
+	quackapi_httplib::Client client(origin);
+	client.set_path_encode(false);
+	client.set_connection_timeout(HEALTH_TIMEOUT_SEC);
+	client.set_read_timeout(HEALTH_TIMEOUT_SEC);
+	client.set_write_timeout(HEALTH_TIMEOUT_SEC);
+	auto answer = client.open_stream("GET", path, {}, {{"User-Agent", "quackapi"}, {"Connection", "close"}}, {}, {},
+	                                 [&]() { return !stopped(); });
+	if (!answer.is_valid()) {
+		return "did not answer its health path";
+	}
+	const auto status = answer.response->status;
+	return status >= 200 && status < 300 ? string() : StringUtil::Format("answered its health path with %d", status);
+}
+
+void QuackapiMountTargets::CheckHealth(const string &path, const std::function<bool()> &stopped) {
+	for (auto &target : targets) {
+		const auto started = Clock::now();
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			// Another server of this process may ask as well.
+			if (started - target.asked_at < HEALTH_INTERVAL / 2) {
+				continue;
+			}
+			target.asked_at = started;
+		}
+		const auto error = AskForHealth(target.origin, path, stopped);
+		if (stopped()) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(mutex);
+		target.unhealthy = !error.empty();
+		if (target.unhealthy) {
+			NoteError(target, error);
+		} else if (started >= target.out_since) {
+			target.pause = std::chrono::seconds(0);
+			target.unanswered_in_a_row = 0;
+		}
+	}
+}
+
+void QuackapiMountTargets::List(const string &mount, vector<QuackapiMountTargetState> &result) {
+	std::lock_guard<std::mutex> guard(mutex);
+	for (auto &target : targets) {
+		result.push_back(target.state);
+		result.back().mount = mount;
+		result.back().address = target.address;
+		result.back().up = !target.unhealthy && target.pause.count() == 0;
+	}
+}
+
+vector<QuackapiMountTargetState> QuackapiListMountTargets(DatabaseInstance &db) {
+	vector<QuackapiMountTargetState> result;
+	for (auto &mount : QuackapiState::Get(db).SnapshotMounts()) {
+		mount.targets->List(mount.name, result);
+	}
+	return result;
+}
+
+QuackapiMountHealth::QuackapiMountHealth(weak_ptr<DatabaseInstance> db) {
+	// Not joined: a connection that nobody answers can take seconds. The thread uses nothing of this object.
+	std::thread([shared = shared, db = std::move(db)]() { Run(shared, db); }).detach();
+}
+
+QuackapiMountHealth::~QuackapiMountHealth() {
+	{
+		std::lock_guard<std::mutex> guard(shared->mutex);
+		shared->stopping = true;
+	}
+	shared->changed.notify_all();
+}
+
+void QuackapiMountHealth::Run(const std::shared_ptr<Shared> &shared, const weak_ptr<DatabaseInstance> &db) {
+	auto stopped = [&]() {
+		return shared->stopping.load();
+	};
+	while (!stopped()) {
+		try {
+			vector<QuackapiMount> mounts;
+			{
+				auto open = db.lock();
+				if (!open) {
+					return;
+				}
+				mounts = QuackapiState::Get(*open).SnapshotMounts();
+			}
+			for (auto &mount : mounts) {
+				if (!mount.health.empty()) {
+					mount.targets->CheckHealth(mount.health, stopped);
+				}
+			}
+		} catch (std::exception &ex) {
+			fprintf(stderr, "quackapi: health of the servers behind mounts: %s\n", ErrorData(ex).Message().c_str());
+		}
+		std::unique_lock<std::mutex> guard(shared->mutex);
+		shared->changed.wait_for(guard, HEALTH_INTERVAL, stopped);
+	}
+}
+
+struct QuackapiForwarder::Outgoing {
+	string method;
 	quackapi_httplib::Headers headers;
+	//! The undecoded path below the mount's, with the query.
+	string below;
+	//! Of the client, or `rebuilt`.
+	const string *body = nullptr;
+	string rebuilt;
+};
+
+QuackapiForwarder::QuackapiForwarder(const QuackapiMount &mount_p, const quackapi_httplib::Request &req,
+                                     const QuackapiAuthResult &auth, optional_ptr<const QuackapiAuth> checked,
+                                     const string &request_id, int64_t timeout_ms, std::function<bool()> stopped_p)
+    : mount(mount_p), deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)),
+      stopped(std::move(stopped_p)), outgoing(make_uniq<Outgoing>()) {
+	outgoing->method = req.method;
+	auto &headers = outgoing->headers;
 	for (auto &header : req.headers) {
 		if (!IsConnectionHeader(header.first) && !IsOwnHeader(header.first)) {
 			headers.emplace(header.first, header.second);
@@ -372,6 +725,11 @@ unique_ptr<QuackapiForwardedAnswer> QuackapiForward(const QuackapiMount &mount, 
 		headers.emplace(line.substr(0, colon), line.substr(colon + 2));
 	}
 
+	if (quackapi_httplib::detail::is_websocket_upgrade(req)) {
+		headers.emplace("Connection", "Upgrade");
+		headers.emplace("Upgrade", "websocket");
+	}
+
 	// The undecoded path, so that %2F stays one. The prefix itself needs no encoding, or AT could not hold it.
 	auto below = req.target.substr(0, question);
 	const auto prefix = WithoutSlash(mount.path);
@@ -381,37 +739,87 @@ unique_ptr<QuackapiForwardedAnswer> QuackapiForward(const QuackapiMount &mount, 
 		// The client encoded a letter of the prefix.
 		below = quackapi_httplib::detail::encode_path(req.path.substr(prefix.size()));
 	}
-	auto target = path + below;
-	target = target.empty() ? "/" : target;
-	target += query.empty() ? "" : "?" + query;
+	outgoing->below = below + (query.empty() ? "" : "?" + query);
 
-	string rebuilt;
-	auto body = &req.body;
+	outgoing->body = &req.body;
 	if (req.is_multipart_form_data()) {
 		string content_type;
-		rebuilt = MultipartBody(req, content_type);
-		body = &rebuilt;
+		outgoing->rebuilt = MultipartBody(req, content_type);
+		outgoing->body = &outgoing->rebuilt;
 		headers.erase("Content-Type");
 		headers.emplace("Content-Type", content_type);
 	}
+}
 
+QuackapiForwarder::~QuackapiForwarder() = default;
+
+unique_ptr<QuackapiForwardedAnswer> QuackapiForwarder::Send() {
+	while (true) {
+		// Once more and not everywhere: a request that ends one server may end them all.
+		if (deliveries > 1 || (deliveries == 1 && !MayRepeat(outgoing->method)) || stopped()) {
+			return nullptr;
+		}
+		if (std::chrono::steady_clock::now() >= deadline) {
+			timed_out = true;
+			return nullptr;
+		}
+		auto attempt = QuackapiMountTargets::Choose(mount.targets, tried);
+		if (!attempt) {
+			return nullptr;
+		}
+		tried.push_back(attempt->index);
+		bool delivered = true;
+		auto answer = SendTo(std::move(attempt), delivered);
+		deliveries += delivered;
+		if (answer || timed_out) {
+			return answer;
+		}
+	}
+}
+
+unique_ptr<QuackapiForwardedAnswer> QuackapiForwarder::SendTo(unique_ptr<QuackapiMountTargets::Attempt> attempt,
+                                                              bool &delivered) {
+	using Failure = QuackapiMountTargets::Failure;
+	using quackapi_httplib::Error;
+	const auto started = std::chrono::steady_clock::now();
+	const auto timeout_ms =
+	    MaxValue<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - started).count());
+	const auto &origin = attempt->Origin();
+	const auto &path = attempt->Path();
+	auto target = path + outgoing->below;
+	if (target.empty() || target[0] != '/') {
+		target = "/" + target;
+	}
 	auto client = make_uniq<quackapi_httplib::Client>(origin);
 	client->set_tcp_nodelay(true);
 	client->set_path_encode(false);
 	client->set_decompress(false);
 	client->set_payload_max_length(NumericLimits<size_t>::Maximum());
-	client->set_connection_timeout(static_cast<time_t>(MinValue<int64_t>(5, timeout_ms / 1000 + 1)));
+	const auto connect_ms = tried.size() < mount.targets->Count()
+	                            ? MinValue<int64_t>(CONNECT_MS_WITH_OTHERS, MaxValue<int64_t>(1, timeout_ms / 2))
+	                            : MinValue<int64_t>(5, timeout_ms / 1000 + 1) * 1000;
+	client->set_connection_timeout(static_cast<time_t>(connect_ms / 1000),
+	                               static_cast<time_t>(connect_ms % 1000 * 1000));
 	client->set_read_timeout(static_cast<time_t>(timeout_ms / 1000), static_cast<time_t>(timeout_ms % 1000 * 1000));
 	client->set_write_timeout(static_cast<time_t>(timeout_ms / 1000), static_cast<time_t>(timeout_ms % 1000 * 1000));
-	const auto started = std::chrono::steady_clock::now();
-	auto handle = client->open_stream(req.method, target, {}, headers, *body);
+	auto handle = client->open_stream(outgoing->method, target, {}, outgoing->headers, *outgoing->body, {},
+	                                  [this]() { return !stopped(); });
 	if (!handle.is_valid()) {
+		if (handle.error == Error::Canceled || handle.error == Error::InvalidHeaders) {
+			return nullptr; // not the target's fault
+		}
+		delivered = handle.error == Error::Write || handle.error == Error::Read || handle.error == Error::Timeout;
 		const auto waited = std::chrono::steady_clock::now() - started;
-		timed_out = handle.error != quackapi_httplib::Error::Connection &&
+		timed_out = handle.error != Error::Connection &&
 		            waited >= std::chrono::milliseconds(MaxValue<int64_t>(1, timeout_ms - 50));
+		attempt->Failed(delivered ? Failure::UNANSWERED : Failure::UNDELIVERED,
+		                !delivered  ? "did not accept a connection"
+		                : timed_out ? "took too long to answer"
+		                            : "closed the connection without an answer");
 		return nullptr;
 	}
-	auto answer = make_uniq<HttpAnswer>(std::move(client), std::move(handle));
+	attempt->Answered();
+	auto answer = make_uniq<HttpAnswer>(std::move(client), std::move(handle), std::move(attempt));
 	auto &response = *answer->handle.response;
 	answer->status = response.status;
 	const auto length = response.get_header_value("Content-Length");
@@ -446,7 +854,8 @@ void RegisterQuackapiMountFunctions(ExtensionLoader &loader) {
 	                              {"cors", LogicalType::VARCHAR},
 	                              {"require_scope", LogicalType::VARCHAR},
 	                              {"headers", LogicalType::LIST(LogicalType::VARCHAR)},
-	                              {"forward_credential", LogicalType::BOOLEAN}},
+	                              {"forward_credential", LogicalType::BOOLEAN},
+	                              {"health", LogicalType::VARCHAR}},
 	                             [](ClientContext &context, const vector<Value> &) {
 		                             return QuackapiState::Get(*context.db).SnapshotMounts();
 	                             },
@@ -464,8 +873,32 @@ void RegisterQuackapiMountFunctions(ExtensionLoader &loader) {
 		                                     Value(mount.cors),
 		                                     Value(mount.require_scope),
 		                                     Value::LIST(LogicalType::VARCHAR, std::move(headers)),
-		                                     Value::BOOLEAN(mount.forward_credential)};
+		                                     Value::BOOLEAN(mount.forward_credential),
+		                                     mount.health.empty() ? Value(LogicalType::VARCHAR) : Value(mount.health)};
 	                             }));
+	QuackapiRegister(
+	    loader, QuackapiListing<QuackapiMountTargetState>::Function(
+	                "quackapi_mount_targets", {},
+	                {{"mount", LogicalType::VARCHAR},
+	                 {"target", LogicalType::VARCHAR},
+	                 {"up", LogicalType::BOOLEAN},
+	                 {"open_requests", LogicalType::BIGINT},
+	                 {"requests", LogicalType::BIGINT},
+	                 {"failures", LogicalType::BIGINT},
+	                 {"last_error", LogicalType::VARCHAR},
+	                 {"last_error_at", LogicalType::TIMESTAMP_TZ}},
+	                [](ClientContext &context, const vector<Value> &) { return QuackapiListMountTargets(*context.db); },
+	                [](const QuackapiMountTargetState &target) -> vector<Value> {
+		                const bool failed = !target.last_error.empty();
+		                return {Value(target.mount),
+		                        Value(target.address),
+		                        Value::BOOLEAN(target.up),
+		                        Value::BIGINT(static_cast<int64_t>(target.open_requests)),
+		                        Value::BIGINT(static_cast<int64_t>(target.requests)),
+		                        Value::BIGINT(static_cast<int64_t>(target.failures)),
+		                        failed ? Value(target.last_error) : Value(LogicalType::VARCHAR),
+		                        failed ? Value::TIMESTAMPTZ(target.last_error_at) : Value(LogicalType::TIMESTAMP_TZ)};
+	                }));
 }
 
 } // namespace duckdb

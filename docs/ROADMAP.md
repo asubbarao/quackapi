@@ -155,7 +155,7 @@ as SD1 to SD3.
 | C5 | Sign-in with GitHub, and other OAuth2 providers without OpenID Connect | Listed as not built. | S to M | in progress |
 | C6 | Sign-in for AI assistants without an identity provider | Hosted assistants only connect to MCP servers that offer OAuth. Today that needs Auth0 or similar; quackapi already has users, passwords, sessions and signed tokens. | M | in progress, after C5 |
 | C7 | SQL functions from another service's OpenAPI document | Point at the document and call `github.get_repo('duckdb', 'duckdb')` in any handler or query. The reverse of what quackapi does for its own routes. | M | in progress, after C2 |
-| C8 | One mount in front of several servers | Share requests between them, skip one that is down, try the next. For moving from FastAPI with more than one worker machine. | M | in progress |
+| C8 | One mount in front of several servers | Share requests between them, skip one that is down, try the next. For moving from FastAPI with more than one worker machine. WebSockets pass through a mount too. No sticky sessions: they would tie a client to a server that can go away. | M | done |
 
 ## Refactor, release and upstream
 

@@ -1032,6 +1032,7 @@ bool ReadsNoTable(const string &function) {
 	                                                 "quackapi_logins",
 	                                                 "quackapi_metrics",
 	                                                 "quackapi_middlewares",
+	                                                 "quackapi_mount_targets",
 	                                                 "quackapi_mounts",
 	                                                 "quackapi_policies",
 	                                                 "quackapi_requests",
