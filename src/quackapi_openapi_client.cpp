@@ -24,6 +24,12 @@ namespace {
 
 using namespace duckdb_yyjson; // NOLINT
 
+//! yyjson_obj_foreach computes an address before it asks whether there is an object.
+yyjson_val *ObjectOrEmpty(yyjson_val *value) {
+	static const auto empty = yyjson_read("{}", 2, 0);
+	return yyjson_is_obj(value) ? value : yyjson_doc_get_root(empty);
+}
+
 constexpr int MAX_REFERENCES = 20;
 //! Schemas and fields looked at for one operation. References to each other can make a small document endless.
 constexpr idx_t MAX_SCHEMAS = 100000;
@@ -149,7 +155,7 @@ public:
 		vector<Operation> operations;
 		size_t index, count;
 		yyjson_val *key, *item;
-		yyjson_obj_foreach(yyjson_obj_get(root, "paths"), index, count, key, item) {
+		yyjson_obj_foreach(ObjectOrEmpty(yyjson_obj_get(root, "paths")), index, count, key, item) {
 			for (auto method : {"get", "put", "post", "delete", "options", "head", "patch"}) {
 				context.BlockingInterruptCheck();
 				auto path_item = Resolve(item);
@@ -461,7 +467,7 @@ private:
 		yyjson_val *described = nullptr;
 		size_t index, count;
 		yyjson_val *key, *media;
-		yyjson_obj_foreach(yyjson_obj_get(request_body, "content"), index, count, key, media) {
+		yyjson_obj_foreach(ObjectOrEmpty(yyjson_obj_get(request_body, "content")), index, count, key, media) {
 			const auto name = QuackapiJsonString(key);
 			if (type.empty() || (!IsJson(type) && (IsJson(name) || (!IsForm(type) && IsForm(name))))) {
 				type = name;
@@ -550,7 +556,7 @@ private:
 				return false;
 			}
 		}
-		yyjson_obj_foreach(yyjson_obj_get(described, "properties"), index, count, key, property) {
+		yyjson_obj_foreach(ObjectOrEmpty(yyjson_obj_get(described, "properties")), index, count, key, property) {
 			property = Resolve(property);
 			const auto name = QuackapiJsonString(key);
 			if (!MayLook()) {
@@ -594,7 +600,7 @@ private:
 		yyjson_arr_foreach(security, index, count, choice) {
 			size_t member_index, member_count;
 			yyjson_val *key, *scopes;
-			yyjson_obj_foreach(choice, member_index, member_count, key, scopes) {
+			yyjson_obj_foreach(ObjectOrEmpty(choice), member_index, member_count, key, scopes) {
 				auto scheme = Resolve(yyjson_obj_get(schemes, yyjson_get_str(key)));
 				const auto type = QuackapiJsonString(yyjson_obj_get(scheme, "type"));
 				const auto name = QuackapiJsonString(yyjson_obj_get(scheme, "name"));

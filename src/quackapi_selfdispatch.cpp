@@ -872,7 +872,7 @@ public:
 			Admit();
 		} else {
 			// Every row may start, so each task goes on to the next one.
-			const auto wanted = ReserveExecTasks(std::min(MAX_TASKS, rows.size()), max_threads);
+			const auto wanted = ReserveExecTasks(MinValue<idx_t>(MAX_TASKS, rows.size()), max_threads);
 			if (wanted > 0) {
 				call->ready.assign(rows.begin(), rows.end());
 			}

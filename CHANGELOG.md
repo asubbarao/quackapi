@@ -2,9 +2,9 @@
 
 What changed for people who use quackapi, newest first. Numbers in brackets are pull requests.
 
-## Not released yet
+## 0.4.0 (2026-12-31)
 
-In this repository, but not in version 0.2.0. To use these, [build from source](docs/guide/install.md#from-source).
+For DuckDB 2.0.0 and 2.0.1.
 
 ### Security
 
@@ -13,111 +13,12 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
   asked it to check the certificate. The certificate is still always checked.
 - An answer over `https://` from a provider or an assistant's address is cut off at its limit. It used to be read into
   memory whole, so a stranger's address could fill the server's memory.
-- `OAUTH SERVER`: a code gives no tokens when, since the user said yes, they were deleted, got a new password or lost
-  their row in `ALLOW`, or when the scheme got other `USERS` or another `ISSUER`. The tokens have only the scopes that
-  the user still has.
-- `OAUTH SERVER`: one network can no longer keep everybody else from connecting an assistant that names itself by an
-  address, by naming slow addresses.
-- `OAUTH SERVER`: accents piled on one letter of an assistant's name no longer cover the rest of the consent page.
-- `CREATE LOGIN`: a column of `ALLOW` replaces the provider's claim of that name in any case. `"Role"` used to stand
-  beside the provider's `role`.
 - A `GET` route whose SQL writes inside a `WITH` (`WITH x AS (INSERT … RETURNING …) SELECT …`) is treated as a write
   everywhere: `CACHE` refuses it, and the write is undone when the answer cannot be sent. MCP tools are marked read-only
   only when their SQL also calls no function that could do more than read, such as `quackapi_run`.
-- A damaged CSV or Parquet body could stop the whole server. A few bytes of Parquet lists, 100,000 CSV columns, or a form
-  with megabytes before its first part could also use up its memory or a core. All are 4xx answers now.
-- A request that could run SQL could change `quackapi_run_programs` through an error handler, `AFTER` middleware, a
-  `START` hook or `quackapi_load`. `env` of `quackapi_run` no longer passes on shell functions (`BASH_FUNC_*`).
-- `hide_errors` also covers the database's words in 409 and 422 answers of routes, table APIs and GraphQL, which could
-  hold SQL and stored values.
-- `ROLLBACK` takes back what `CREATE`, `ALTER` and `DROP` of routes, policies, logins and every other definition
-  changed in the transaction. A dry run that dropped a row policy used to leave the rows open. With `quackapi_save()`,
-  the file is updated at `COMMIT`. One connection at a time can have such changes open.
-- With a policy, `FROM 'other.db'` in a route is refused: it read a protected table out of a database file.
-- `IDEMPOTENT` on a webhook's signature header recognises a repeat however the signature is written (upper and lower
-  case, extra list entries), for every HMAC style.
-- `quackapi_webhook_secret` and `quackapi_send_webhook` take an endpoint ID, so two customers who enter the same
-  address get different secrets. Secrets without an ID stay the same.
-- `quackapi_async_jobs()` lists the jobs of every tenant, so a tenant's request gets a 403 for it.
-- `quackapi_verify_password` answers `false`, never `NULL`, for a missing hash or password, so that a check written as
-  `NOT quackapi_verify_password(...)` refuses too.
-
-An audit of the whole server. Each hole was tried out before it was closed, and each has a test ([#128]).
-
-- **Row policies**: errors and column statistics no longer reveal rows that a policy hides, such as a failed cast that
-  quoted another customer's value. With a database per tenant, the policies on several tenants' tables all apply, not
-  only the first.
-- **Masking policies**: a caller who sees a table API's key masked can no longer write by guessing it.
-- **Tenants**: `query_table($name)` no longer reads files, DuckDB's lists of databases, or quackapi's own tables.
-- **Streams**: the most specific one answers, as with routes. A public `/ev/:topic` used to answer for `/ev/admin`,
-  which had `REQUIRE`.
-- **Mounts**: another spelling of a path, such as `//private/x` or `/./private/x`, no longer gets past a mount's
-  `REQUIRE`. `X_Auth_Subject` and other underscore spellings of the headers that quackapi sets are dropped.
-- **Requests**: an invalid `Content-Length` is a 400 and closes the connection, so that nothing can be hidden behind it.
-  Thousands of body fields whose names share a hash no longer keep a worker busy, and validation answers list at most
-  100 problems.
-- **Arrow bodies**: some encodings that DuckDB can't read, such as a dictionary of structs, ended the process or made it
-  refuse every query until a restart. So did a batch that lied about its NULLs, and a few bytes could stand for billions
-  of rows. All are a 422 now.
-- **Body checks**: a field that `BODY TYPE` or `BODY SCHEMA` describes only comes from the checked body, not from a
-  query value or another spelling. Numeric limits refuse `NaN`.
-- **Sign-in**: users of different `CREATE LOGIN` providers with the same `sub` no longer share idempotent answers, jobs
-  or rate limits. Refusing a password takes equally long whether or not the user exists, and a `RATE LIMIT` by address
-  refuses `BASIC` guesses before the password is checked. A JWT signature has one accepted spelling.
-- **Webhooks**: `IDEMPOTENT` on a signature in hex ignores letter case, so a repeated message stays a repeat.
-- **GraphQL**: a request is limited in how much there is to check and in the size of its arguments. With introspection
-  off, errors suggest no names. `quackapi_graphql_allow_all` leaves out quackapi's own tables.
-- **Middleware**: `AFTER` middleware can refuse a streamed answer with an empty body.
-- **Outgoing calls** keep their time and size limits across redirects and error answers.
-- **Recordings and the access log** leave out secrets in more places: API keys in the query, tokens inside text, and
-  redirects.
-- `hide_errors` also covers the close reason of WebSockets, and `trusted_hosts` a `/health` route of your own.
-- A row access or masking policy that used a parameter other than `$claims_*`, for example a misspelled `$claim_sub`,
-  let the request choose its value. Such a policy is refused, and one that is already saved denies access. ([#135])
-- `ALTER TABLE … ROW ACCESS POLICY` and `SET MASKING POLICY` accepted tables and columns that do not exist, which left
-  the real table open. They also check that the types fit. ([#135])
-- Middleware on a group with a misspelled name was accepted and never ran. ([#135])
-
-A second audit found these, also each with a test:
-
-- **MySQL**: a backslash in a request value could add SQL of the caller's own to a query on an attached MySQL table.
-- **Postgres and MySQL**: an error no longer shows the connection string and its password. A route's `TIMEOUT` also
-  stops the statement on the database server, where it used to go on.
-- **Row policies** cost nothing where the query has no step that could reveal a hidden row, so `ORDER BY ... LIMIT` and
-  joins on a protected table are fast again.
-- **Deeply nested JSON** inside a form field, a query value, a header, a WebSocket message or an MCP argument ended the
-  process. It is a 422 now, as in a JSON body.
-- **Signed webhooks**: a query value no longer replaces a field of the signed body.
-- **Body checks** also see fields that `BODY SCHEMA` describes inside `allOf`, `anyOf`, `oneOf`, `if` or a `$ref`.
-  `extra := forbid` refuses a second copy of a field in the query.
-- **Limits**: `GE`, `LE` and `PATTERN` hold for each value of a list.
-- **Mounts**: `/private;v=1/x`, `/x/..;/private/x`, paths with a backslash and `/Private/x` don't get past `REQUIRE`.
-- **Background jobs**: a job fails when its route got another `REQUIRE` after it was made.
-- **Tenants**: `pragma_storage_info($name)` and `duckdb_table_sample($name)` read only the tenant's own tables.
-- **Static folders** follow the `cors` of their group.
-- **The access log** leaves out tokens in paths.
-- An `ARRAY` value of the wrong length, a stored `VARIANT` whose names differ only in case, and an MCP version header that
-  is not UTF-8 no longer end in a 500.
-- Examples in the guide that read a file or an address straight from the request now check it first.
-
-A third one, on the newest code:
-
-- **Slow clients**: about a thousand connections that sent a body one byte at a time could hold every thread, and one of
-  them could hold up `quackapi_stop(wait := true)` for good. After `read_timeout_sec` a body has to arrive at 500 bytes a
-  second on average, and a stop ends the reading after `drain_timeout_sec`, or `read_timeout_sec` without one.
-- **Row policies**: a search with `LIKE ... ESCAPE` no longer tells how a hidden value starts.
-- **`/openapi.json` and the MCP tool list** are kept between requests. With 300 routes each request took seconds of work
-  and nobody needs to sign in for it.
-- **Deeply nested JSON** in a `BODY BLOB` or `BODY ARROW` value no longer ends the process when the handler casts it to
-  `VARIANT` or calls `json_contains`. Both refuse more than 256 levels.
-- **Streams**: one that is opening while its auth scheme changes ends too.
-- **`quackapi_openapi_macros`** refuses the schema `main` and others that are searched without their name. An operation
-  named `getenv` used to replace the function and got what you passed to it. A small document can no longer unpack to
-  gigabytes of SQL.
 - **Calls to other services**: a redirect to another host takes only headers along that hold no key, where `X-Api-Key`
   used to go too. A line break in a header is refused over https as well, and your own `Content-Length` header no
   longer turns the body into a second request.
-- `quackapi_fetch_lines` and `quackapi_fetch_events` hold at most 1 MB for a slow reader, also of empty lines.
 - **Mounts**: a server behind one that sends its headers a byte at a time, or `100 Continue` without end, no longer holds
   a thread past `query_timeout_ms`. An unasked-for 101 is a 502.
 
@@ -174,6 +75,141 @@ A third one, on the newest code:
   which past tool calls would fail or get another answer after a change of your routes.
 - [An example that puts the browser's wait beside the server's time](examples/browser-timing/README.md), so that a slow
   page shows whether it is the SQL, the network, the download or the browser.
+- `quackapi_fetch(method, url, body, headers)` calls another service with any method: GET, HEAD, OPTIONS, POST, PUT,
+  PATCH, DELETE. The body can be text, JSON or a BLOB ([guide](docs/guide/call-other-services.md)).
+- `quackapi_fetch_events` and `quackapi_fetch_lines` give another service's answer as rows while it arrives. A route
+  with `FORMAT sse` or `WITH (stream := true)` can so pass on an LLM's answer, changed in SQL. When the client leaves,
+  the call ends. `http://` only.
+- `quackapi_openapi_macros(document, schema)` writes a macro for each operation of another service's OpenAPI document,
+  so that `github.repos_get('duckdb', 'duckdb')` works in any handler or query
+  ([guide](docs/guide/call-other-services.md#sql-functions-from-an-openapi-document)).
+- `retries := n` in `quackapi_fetch`, `quackapi_get` and `quackapi_post` tries again after a failed connection, 429,
+  502, 503 or 504, with growing pauses and `Retry-After`. `public_only := true` refuses addresses inside your network.
+
+### Changed
+
+- A route that is one `postgres_query` call with `params` has Postgres keep the statement's plan between requests. That
+  is less work for Postgres on every request, and its values show up in `pg_stat_activity` as `EXECUTE quackapi_…(…)`.
+  See [Postgres](docs/guide/postgres.md).
+- Handlers that DuckDB plans anew for each request take 4 to 20% less processor time. When large and
+  small requests come together, half of the small ones are answered about a third sooner.
+- `quackapi_get` and `quackapi_post` over `https://` send a request once unless you ask for `retries`. DuckDB's client
+  used to repeat some of them by itself, with pauses that ignored the time limit.
+- A header whose value is NULL is left out of a call. It was sent empty.
+
+### Fixed
+
+- `public_only`, webhooks and sign-in keys failed over https with the httpfs of DuckDB 2.0. They work now, and always
+  check the certificate, whatever DuckDB's own setting says.
+- `quackapi_fetch` and mounts took `103 Early Hints` for the answer. The real one comes through now.
+- `quackapi_serve(..., block := true)` kept a transaction open for as long as it served. After updates, DuckDB could not
+  clean up, its log grew without end, and `CHECKPOINT` was refused. The query now waits after its transaction has ended.
+- A start without internet access took 8 to 10 seconds, and minutes where a firewall drops packets, because quackapi
+  tried to download `curl_httpfs` many times. It takes 3 seconds at most now, and next to nothing when the connection is
+  refused.
+- Calls to other services from many requests at once waited for each other: DuckDB's 16 `async_threads` made all of
+  them. They have [threads of their own](docs/guide/call-other-services.md#how-many-calls-at-once) now, and a request
+  that waits for another service no longer uses a processor core for that.
+- An idle server with `block := true` used a whole processor core, as did `quackapi_wait` and
+  `quackapi_stop(wait := true)` while they waited.
+- `quackapi_check()` called a route with `PARAM … UPLOAD` broken, and a `BASIC` sign-in whose table has a policy. It now
+  also covers the `ALLOW` of a login.
+- A streamed answer (`FORMAT sse`, `stream := true`) that DuckDB was still working on ended after `query_timeout_ms` in
+  total. That limits the wait for each piece, as documented, so a stream can go on for hours.
+- `FORMAT sse` on a busy server, or with `threads = 1`, held events back until many had come together.
+- A `WITH (stream := true)` answer may take longer than `query_timeout_ms` as a whole. The limit is for each piece, as
+  documented, but a longer answer broke off.
+- A `timeout_ms` of a second or less counts for `https://` too: the call had no limit at all. It is rounded up to whole
+  seconds there.
+- `SET threads` inside a self-dispatch or an exec route ended the process. It is refused with a message now.
+- `quackapi_selfdispatch(...)::JSON`, and a table API or route that returned a whole receipt, ended the database.
+- A dispatch whose last statement returned a type, such as another dispatch's receipt, answered 500 although it had run.
+- Waiting for several `quackapi_get` or `quackapi_post` calls kept a processor core busy.
+
+## 0.3.0 (2026-12-26)
+
+### Security
+
+- `hide_errors` also covers the database's words in 409 and 422 answers of routes, table APIs and GraphQL, which could
+  hold SQL and stored values.
+- `ROLLBACK` takes back what `CREATE`, `ALTER` and `DROP` of routes, policies, logins and every other definition
+  changed in the transaction. A dry run that dropped a row policy used to leave the rows open. With `quackapi_save()`,
+  the file is updated at `COMMIT`. One connection at a time can have such changes open.
+- With a policy, `FROM 'other.db'` in a route is refused: it read a protected table out of a database file.
+- `IDEMPOTENT` on a webhook's signature header recognises a repeat however the signature is written (upper and lower
+  case, extra list entries), for every HMAC style.
+- `quackapi_webhook_secret` and `quackapi_send_webhook` take an endpoint ID, so two customers who enter the same
+  address get different secrets. Secrets without an ID stay the same.
+- `quackapi_async_jobs()` lists the jobs of every tenant, so a tenant's request gets a 403 for it.
+- `quackapi_verify_password` answers `false`, never `NULL`, for a missing hash or password, so that a check written as
+  `NOT quackapi_verify_password(...)` refuses too.
+An audit of the whole server. Each hole was tried out before it was closed, and each has a test ([#128]).
+- **Row policies**: errors and column statistics no longer reveal rows that a policy hides, such as a failed cast that
+  quoted another customer's value. With a database per tenant, the policies on several tenants' tables all apply, not
+  only the first.
+- **Masking policies**: a caller who sees a table API's key masked can no longer write by guessing it.
+- **Tenants**: `query_table($name)` no longer reads files, DuckDB's lists of databases, or quackapi's own tables.
+- **Streams**: the most specific one answers, as with routes. A public `/ev/:topic` used to answer for `/ev/admin`,
+  which had `REQUIRE`.
+- **Mounts**: another spelling of a path, such as `//private/x` or `/./private/x`, no longer gets past a mount's
+  `REQUIRE`. `X_Auth_Subject` and other underscore spellings of the headers that quackapi sets are dropped.
+- **Requests**: an invalid `Content-Length` is a 400 and closes the connection, so that nothing can be hidden behind it.
+  Thousands of body fields whose names share a hash no longer keep a worker busy, and validation answers list at most
+  100 problems.
+- **Arrow bodies**: some encodings that DuckDB can't read, such as a dictionary of structs, ended the process or made it
+  refuse every query until a restart. So did a batch that lied about its NULLs, and a few bytes could stand for billions
+  of rows. All are a 422 now.
+- **Body checks**: a field that `BODY TYPE` or `BODY SCHEMA` describes only comes from the checked body, not from a
+  query value or another spelling. Numeric limits refuse `NaN`.
+- **Sign-in**: users of different `CREATE LOGIN` providers with the same `sub` no longer share idempotent answers, jobs
+  or rate limits. Refusing a password takes equally long whether or not the user exists, and a `RATE LIMIT` by address
+  refuses `BASIC` guesses before the password is checked. A JWT signature has one accepted spelling.
+- **Webhooks**: `IDEMPOTENT` on a signature in hex ignores letter case, so a repeated message stays a repeat.
+- **GraphQL**: a request is limited in how much there is to check and in the size of its arguments. With introspection
+  off, errors suggest no names. `quackapi_graphql_allow_all` leaves out quackapi's own tables.
+- **Middleware**: `AFTER` middleware can refuse a streamed answer with an empty body.
+- **Outgoing calls** keep their time and size limits across redirects and error answers.
+- **Recordings and the access log** leave out secrets in more places: API keys in the query, tokens inside text, and
+  redirects.
+- `hide_errors` also covers the close reason of WebSockets, and `trusted_hosts` a `/health` route of your own.
+- A row access or masking policy that used a parameter other than `$claims_*`, for example a misspelled `$claim_sub`,
+  let the request choose its value. Such a policy is refused, and one that is already saved denies access. ([#135])
+- `ALTER TABLE … ROW ACCESS POLICY` and `SET MASKING POLICY` accepted tables and columns that do not exist, which left
+  the real table open. They also check that the types fit. ([#135])
+- Middleware on a group with a misspelled name was accepted and never ran. ([#135])
+A second audit found these, also each with a test:
+- **MySQL**: a backslash in a request value could add SQL of the caller's own to a query on an attached MySQL table.
+- **Postgres and MySQL**: an error no longer shows the connection string and its password. A route's `TIMEOUT` also
+  stops the statement on the database server, where it used to go on.
+- **Row policies** cost nothing where the query has no step that could reveal a hidden row, so `ORDER BY ... LIMIT` and
+  joins on a protected table are fast again.
+- **Deeply nested JSON** inside a form field, a query value, a header, a WebSocket message or an MCP argument ended the
+  process. It is a 422 now, as in a JSON body.
+- **Signed webhooks**: a query value no longer replaces a field of the signed body.
+- **Body checks** also see fields that `BODY SCHEMA` describes inside `allOf`, `anyOf`, `oneOf`, `if` or a `$ref`.
+  `extra := forbid` refuses a second copy of a field in the query.
+- **Limits**: `GE`, `LE` and `PATTERN` hold for each value of a list.
+- **Mounts**: `/private;v=1/x`, `/x/..;/private/x`, paths with a backslash and `/Private/x` don't get past `REQUIRE`.
+- **Background jobs**: a job fails when its route got another `REQUIRE` after it was made.
+- **Tenants**: `pragma_storage_info($name)` and `duckdb_table_sample($name)` read only the tenant's own tables.
+- **Static folders** follow the `cors` of their group.
+- **The access log** leaves out tokens in paths.
+- An `ARRAY` value of the wrong length, a stored `VARIANT` whose names differ only in case, and an MCP version header that
+  is not UTF-8 no longer end in a 500.
+- Examples in the guide that read a file or an address straight from the request now check it first.
+A third one, on the newest code:
+- **Slow clients**: about a thousand connections that sent a body one byte at a time could hold every thread, and one of
+  them could hold up `quackapi_stop(wait := true)` for good. After `read_timeout_sec` a body has to arrive at 500 bytes a
+  second on average, and a stop ends the reading after `drain_timeout_sec`, or `read_timeout_sec` without one.
+- **Row policies**: a search with `LIKE ... ESCAPE` no longer tells how a hidden value starts.
+- **`/openapi.json` and the MCP tool list** are kept between requests. With 300 routes each request took seconds of work
+  and nobody needs to sign in for it.
+- **Deeply nested JSON** in a `BODY BLOB` or `BODY ARROW` value no longer ends the process when the handler casts it to
+  `VARIANT` or calls `json_contains`. Both refuse more than 256 levels.
+- **Streams**: one that is opening while its auth scheme changes ends too.
+
+### Added
+
 - Three larger examples, tested on every change: [an online shop](examples/shop/README.md),
   [a team chat](examples/chat/README.md) and [a FastAPI app next to its port](examples/from-fastapi/README.md).
 - `CREATE MIDDLEWARE … AFTER ALL` also runs for requests that were refused before the handler, such as 401, 403, 404
@@ -306,7 +342,6 @@ A third one, on the newest code:
 - `quackapi_record()` keeps real requests and answers, without passwords and tokens, and `quackapi_replay()` sends them
   to changed routes and lists the answers that differ ([#105]). See
   [Catch breaking changes](docs/guide/catch-breaking-changes.md).
-
 - `duckdb_functions()` describes every function of quackapi, with parameter names, an example and a category, so tools
   and assistants that are connected to the database can find out how to call them ([#122]).
 - `ASYNC` on a route answers 202 with a job id at once and runs the handler in the background. Status and result are at
@@ -316,10 +351,8 @@ A third one, on the newest code:
 - `CREATE AUTH … AS HMAC` checks signed webhooks from Stripe, GitHub, Slack and Standard Webhooks senders.
   `CREATE WEBHOOK` and `quackapi_send_webhook` send signed ones, try again when the receiver fails, and refuse
   internal addresses. See [webhooks](docs/guide/webhooks.md).
-
 The following came from comparing requests with FastAPI one by one, trying every statement with odd but valid syntax,
 and testing the code that no test reached ([#135]).
-
 - A `PARAM` that the handler does not use is now checked, described in `/openapi.json` and accepted by `extra :=
   'forbid'`, as FastAPI does. Before, it was ignored without a word.
 - The API description lists the errors that clients of a route meet: 401 for `REQUIRE`, 403 for `SCOPE`, 429 for `RATE
@@ -346,25 +379,9 @@ and testing the code that no test reached ([#135]).
 - MCP: clients that speak revision 2025-03-26 can send up to 100 messages in one request, as that revision allows.
 - `quackapi_check()` and `quackapi_route_dependencies()` include the tables of `/graphql` (`CREATE GRAPHQL FOR
   TABLE`), each under its own name.
-- `quackapi_fetch(method, url, body, headers)` calls another service with any method: GET, HEAD, OPTIONS, POST, PUT,
-  PATCH, DELETE. The body can be text, JSON or a BLOB ([guide](docs/guide/call-other-services.md)).
-- `quackapi_fetch_events` and `quackapi_fetch_lines` give another service's answer as rows while it arrives. A route
-  with `FORMAT sse` or `WITH (stream := true)` can so pass on an LLM's answer, changed in SQL. When the client leaves,
-  the call ends. `http://` only.
-- `quackapi_openapi_macros(document, schema)` writes a macro for each operation of another service's OpenAPI document,
-  so that `github.repos_get('duckdb', 'duckdb')` works in any handler or query
-  ([guide](docs/guide/call-other-services.md#sql-functions-from-an-openapi-document)).
-- `retries := n` in `quackapi_fetch`, `quackapi_get` and `quackapi_post` tries again after a failed connection, 429,
-  502, 503 or 504, with growing pauses and `Retry-After`. `public_only := true` refuses addresses inside your network.
 
 ### Changed
 
-- `quackapi_get` and `quackapi_post` over `https://` send a request once unless you ask for `retries`. DuckDB's client
-  used to repeat some of them by itself, with pauses that ignored the time limit.
-- A header whose value is NULL is left out of a call. It was sent empty.
-- A route that is one `postgres_query` call with `params` has Postgres keep the statement's plan between requests. That
-  is less work for Postgres on every request, and its values show up in `pg_stat_activity` as `EXECUTE quackapi_…(…)`.
-  See [Postgres](docs/guide/postgres.md).
 - The 409 that remains after a write conflict has `Retry-After: 1` and says "Another request was writing the same data
   at the same time. Send this request again". An error handler that matched DuckDB's own text needs a change.
 - `quackapi_error` in a stream answers with its own status before the first event. A WebSocket upgrade is refused with
@@ -449,10 +466,8 @@ and testing the code that no test reached ([#135]).
   [limits](docs/RESOURCE_LIMITS.md).
 - `quackapi_serve` sizes the Postgres connection pool to the number of workers and turns off its health check, unless
   you changed those settings ([#87]). See [Postgres](docs/guide/postgres.md).
-
 The following came from comparing requests with FastAPI one by one, trying every statement with odd but valid syntax,
 and testing the code that no test reached ([#135]).
-
 - A value of the wrong type is a 422 with the error `type` and `msg` of Pydantic 2, such as `int_parsing`,
   `string_type`, `date_from_datetime_parsing`, `uuid_parsing`, `enum` or `list_type`, instead of `type_error` for all
   of them. Messages no longer show SQL type names. Clients that look for `type_error` must be changed.
@@ -520,33 +535,6 @@ and testing the code that no test reached ([#135]).
 
 ### Fixed
 
-- `public_only`, webhooks and sign-in keys failed over https with the httpfs of DuckDB 2.0. They work now, and always
-  check the certificate, whatever DuckDB's own setting says.
-- `quackapi_fetch` and mounts took `103 Early Hints` for the answer. The real one comes through now.
-- `quackapi_fetch` shows an unusual status such as 999 as it is, where it was 0.
-- `quackapi_serve(..., block := true)` kept a transaction open for as long as it served. After updates, DuckDB could not
-  clean up, its log grew without end, and `CHECKPOINT` was refused. The query now waits after its transaction has ended.
-- A start without internet access took 8 to 10 seconds, and minutes where a firewall drops packets, because quackapi
-  tried to download `curl_httpfs` many times. It takes 3 seconds at most now, and next to nothing when the connection is
-  refused.
-- Calls to other services from many requests at once waited for each other: DuckDB's 16 `async_threads` made all of
-  them. They have [threads of their own](docs/guide/call-other-services.md#how-many-calls-at-once) now, and a request
-  that waits for another service no longer uses a processor core for that.
-- An idle server with `block := true` used a whole processor core, as did `quackapi_wait` and
-  `quackapi_stop(wait := true)` while they waited.
-- `quackapi_check()` called a route with `PARAM … UPLOAD` broken, and a `BASIC` sign-in whose table has a policy. It now
-  also covers the `ALLOW` of a login.
-- A streamed answer (`FORMAT sse`, `stream := true`) that DuckDB was still working on ended after `query_timeout_ms` in
-  total. That limits the wait for each piece, as documented, so a stream can go on for hours.
-- `FORMAT sse` on a busy server, or with `threads = 1`, held events back until many had come together.
-- A `WITH (stream := true)` answer may take longer than `query_timeout_ms` as a whole. The limit is for each piece, as
-  documented, but a longer answer broke off.
-- A `timeout_ms` of a second or less counts for `https://` too: the call had no limit at all. It is rounded up to whole
-  seconds there.
-- `SET threads` inside a self-dispatch or an exec route ended the process. It is refused with a message now.
-- `quackapi_selfdispatch(...)::JSON`, and a table API or route that returned a whole receipt, ended the database.
-- A dispatch whose last statement returned a type, such as another dispatch's receipt, answered 500 although it had run.
-- Waiting for several `quackapi_get` or `quackapi_post` calls kept a processor core busy.
 - A query parameter name that is not UTF-8, such as a raw byte in `?tags_<0xBD>_isnull=false`, made a table
   API's 422 answer carry that byte, so that it was not JSON. The byte is a question mark in the answer now, and
   the bytes after it stay: a name that ended in the start of a longer character took the closing quote along.
@@ -705,10 +693,8 @@ and testing the code that no test reached ([#135]).
 - `PARAM x INTEGER DEFAULT -5` works. It was a syntax error ([#101]).
 - Forms longer than 8 KB were refused ([#99]).
 - `''` inside a quoted value means one quote in every statement, such as a route path or a `HEADER` name ([#101]).
-
 The following came from comparing requests with FastAPI one by one, trying every statement with odd but valid syntax,
 and testing the code that no test reached ([#135]).
-
 - `extra := 'forbid'` now also refuses unknown fields when the handler reads `$body`, if the route declares its fields
   with `PARAM`.
 - A request without a body to a handler that reads `$body` is reported at `["body"]`, and `/openapi.json` says that

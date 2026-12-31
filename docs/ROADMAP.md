@@ -167,8 +167,8 @@ Self-dispatch, lanes (shared rate and concurrency limits) and queues that run th
 | T3 | Run the rig's answer tests in CI | done | `bench/check_answers.sh` asks quackapi and FastAPI every request of the benchmark once, 197 of them, and fails if an answer differs. MySQL and the ten million rows are left out. |
 | D4 | Retire the old harness | done | The first harness (`bench/run.sh`, k6) is gone. Its fan-out and LLM gateway routes are tests now, in `bench/setup_upstream.sql`. `bench/arrow/` stays: the two servers write different Arrow bytes for the same rows, so comparing answers byte for byte would fail. |
 | T4 | A machine fit for published numbers | needs alok | Four-core results are preliminary. Published numbers need at least 8 dedicated cores, so server, load generator, runner and Postgres each have their own. |
-| P1 | Release | changelog done (PR 91); version and pin next, now that waves 1 to 3 are on main | `description.yml` pins `d5c0e67` (2026-10-27), 56 commits behind main. Raise the version and pin a commit that has the speed work and the features. |
-| P2 | Submit the new pin to duckdb/community-extensions | needs alok | A pull request in another organisation's repository. |
+| P1 | Release | 0.4.0 prepared, PR 154 | 0.3.0 (`a5da62e`, 2026-12-26) is in the community repository. 0.4.0 adds programs, calls to other services, uploads on disk, reload, sign-in for assistants and self-dispatch lanes. Checked on DuckDB 2.0.0 and 2.0.1, which the community repository builds with. |
+| P2 | Submit 0.4.0 to duckdb/community-extensions | needs alok | Copy `description.yml` over the one there and open the pull request. |
 | U1 | DuckDB's `postgres` extension sends Parse, Describe and Execute as three round trips, then `DISCARD ALL` | needs alok | What is left of the Postgres gap. The fix belongs in duckdb-postgres. |
 | U2 | Report the DuckDB lost-update bug | needs alok | A reproduction exists. It is a report to another project. |
 
