@@ -113,6 +113,10 @@ A third one, on the newest code:
   once, without dropping a connection. A file with a mistake leaves the API as it was, and rows are never touched.
   `quackapi_load('app.sql')` does it once, for a deploy, and `quackapi_reloads()` says how it went.
   [Guide](docs/guide/reload.md).
+- [`quackapi_run`](docs/guide/run-programs.md) runs a program from a handler without a shell, so no value from a request
+  can become a command. Exit code, output and errors come back as columns. `quackapi_run_lines` returns the output line by
+  line while the program runs, for example as server-sent events. Off until `SET GLOBAL quackapi_run_programs = […]`
+  names the programs, and stopped with the request. Linux and macOS.
 - A route that reads only `$body` takes a text body of its own type whole, as `VARCHAR`: `application/sdp` (WebRTC
   offers for WHIP), XML, YAML and `text/` types such as CSV. `text/plain` stays refused, since another site's page can
   send it without asking first, and so do bytes that are not UTF-8.
@@ -458,6 +462,9 @@ and testing the code that no test reached ([#135]).
 
 ### Fixed
 
+- A streamed answer (`FORMAT sse`, `stream := true`) that DuckDB was still working on ended after `query_timeout_ms` in
+  total. That limits the wait for each piece, as documented, so a stream can go on for hours.
+- `FORMAT sse` on a busy server, or with `threads = 1`, held events back until many had come together.
 - A query parameter name that is not UTF-8, such as a raw byte in `?tags_<0xBD>_isnull=false`, made a table
   API's 422 answer carry that byte, so that it was not JSON. The byte is a question mark in the answer now, and
   the bytes after it stay: a name that ended in the start of a longer character took the closing quote along.

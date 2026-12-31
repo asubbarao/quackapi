@@ -154,6 +154,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `CORSMiddleware` | `cors_origins := '…'` in `quackapi_serve`, and `CORS '…'` on one route |
 | `TrustedHostMiddleware`, `HTTPSRedirectMiddleware` | [`trusted_hosts`, `https_redirect`](guide/running-a-server.md#which-sites-and-hosts-may-use-it) |
 | `GZipMiddleware` | built in, see [compression](guide/compression.md) |
+| `subprocess.run`, `asyncio.create_subprocess_exec` | [`quackapi_run`, `quackapi_run_lines`](guide/run-programs.md) |
 | `BackgroundTasks`, Celery | [`ASYNC` on a route](guide/background-jobs.md), [`CREATE QUEUE`](guide/queue.md) |
 | Strawberry types, resolvers and data loaders | [`CREATE GRAPHQL FOR TABLE`](guide/graphql.md), and `CREATE GRAPHQL FOR ROUTE` for a query of your own |
 | Server-sent events, `WebSocket` | [`CREATE STREAM … GET` and `CREATE STREAM … WS`](guide/stream.md) |

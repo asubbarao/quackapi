@@ -90,6 +90,7 @@ Three larger apps, each tested on every change:
 | HTML, CSV, Parquet, Arrow or files | a column named `html`, or `FORMAT …` | [Response formats](docs/guide/response-formats.md) |
 | Live updates | `CREATE STREAM …` | [Streams and WebSockets](docs/guide/stream.md) |
 | Slow work in the background | `ASYNC` on a route, or `CREATE QUEUE …` | [Background jobs](docs/guide/background-jobs.md), [queues](docs/guide/queue.md) |
+| Running a program, with its output live | `quackapi_run`, `quackapi_run_lines` | [Running programs](docs/guide/run-programs.md) |
 | Webhooks in and out, signed | `CREATE AUTH … AS HMAC`, `CREATE WEBHOOK …` | [Webhooks](docs/guide/webhooks.md) |
 | Data from Postgres | `ATTACH … (TYPE postgres)` | [Postgres](docs/guide/postgres.md) |
 | An OpenAPI description | nothing, it is built in | [OpenAPI](docs/guide/openapi.md) |

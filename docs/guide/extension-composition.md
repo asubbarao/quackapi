@@ -173,6 +173,15 @@ FROM documents WHERE id = $id::INTEGER;
 
 ---
 
+### Programs on this machine
+
+`quackapi_run(['wc', '-l', '--', $file])` starts a program without a shell, stops it with its request, and returns its
+exit code and output: [running programs](run-programs.md). The community extension `shellfs` runs a shell command as if
+it were a file. Use it for commands that you write yourself. With a value from a request in the command, a caller can
+run anything on your server.
+
+---
+
 ## Recipe 2 — SSE live (honest transport)
 
 Push rows as Server-Sent Events. Full guide: [CREATE STREAM](stream.md).

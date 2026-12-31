@@ -964,6 +964,25 @@ SELECT status, columns, rows FROM quackapi_get(
 Reports `host, idle, dialed, reused` per origin. Retention is bounded to 64 idle
 clients per origin, 256 idle clients overall, and 256 origin entries.
 
+### `quackapi_run(args, stdin := …, timeout_ms := …, cwd := …, env := MAP {…})`
+
+Runs a program that `quackapi_run_programs` allows, without a shell: `args VARCHAR[]` is its name and its arguments, as
+they are. Both the scalar and the table form return `exit_code INTEGER, stdout VARCHAR, stdout_blob BLOB, stderr
+VARCHAR, duration_ms DOUBLE, error VARCHAR`. A program that fails, does not start or takes too long is a row, not an SQL
+error. It ends with the query that started it. Not on Windows. See [running programs](../guide/run-programs.md).
+
+```sql
+SET GLOBAL quackapi_run_programs = ['wc'];
+SELECT exit_code, stdout FROM quackapi_run(['wc', '-w'], stdin := 'three small words');
+```
+
+### `quackapi_run_lines(args, stdin := …, timeout_ms := …, cwd := …, env := MAP {…})`
+
+Table function: `line BIGINT, stream VARCHAR, text VARCHAR, exit_code INTEGER`, one row for each line of output, as soon
+as the program writes it. `stream` is `stdout` or `stderr`. The last row has `stream` = `exit` and the exit code, or in
+`text` why there is none. In a [streamed answer](../guide/run-programs.md#the-output-of-a-build-live) each line is sent
+at once.
+
 ### `quackapi_selfdispatch(sql)`
 
 Scalar/table execution of a SQL batch on a fresh local connection, returning
@@ -1021,6 +1040,7 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `SET GLOBAL quackapi_keep_database_sessions = false` | Reset the Postgres or MySQL connection, and open the SQLite file again, for every request of a [single `postgres_query`, `mysql_query` or `sqlite_query` route](../guide/postgres.md#the-fastest-way-to-write-a-route); default `true` hands the connection or the open file to the next request as it is |
 | `SET GLOBAL quackapi_cache_max_bytes = N` | Memory for [cached answers](../guide/cache.md); default `67108864`, `0` keeps none |
 | `SET quackapi_error_format = 'detail' \| 'problem'` | The form of error answers; default `detail` |
+| `SET GLOBAL quackapi_run_programs = ['git', '/srv/app/bin/resize']` | Programs that [`quackapi_run`](../guide/run-programs.md) may start; default none. Names are looked up in `PATH` once, when you set it. Requests cannot change it |
 | `SET quackapi_job_workers = N` | Threads of each server that run `ASYNC` handlers; default `2`, at most `64`. `0`: no background work, and no webhooks are sent |
 | `SET quackapi_max_queued_jobs = N` | Jobs that may wait in the queue of an [`ASYNC` route](../guide/background-jobs.md#workers) before it answers 503; default `10000` |
 | `SET quackapi_selfdispatch_max_threads = N` | Process-wide self-dispatch task admission cap (no private worker threads); exhausted admission runs inline; default `256`, `0` always inline |

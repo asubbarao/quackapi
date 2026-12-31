@@ -27,6 +27,10 @@ public:
 	}
 };
 
+//! For the bind of a table function whose rows come one by one over time, such as the output of a program. A streamed
+//! answer in any format then sends each row as soon as there is one. Does nothing outside of a streamed answer.
+void QuackapiRowsTakeTime(ClientContext &context);
+
 //! The answer of a WITH (stream := true) route, made as DuckDB produces the rows, so that a large one needs neither
 //! memory for all of it nor a limit. A subclass per format turns the rows into bytes.
 class QuackapiRowStream : public QuackapiBodySource {
@@ -69,10 +73,12 @@ protected:
 	}
 
 private:
-	//! The next rows. An event stream gets each as soon as there is one.
+	//! The next rows. With at_once, or when they take time, each as soon as there is one.
 	unique_ptr<DataChunk> Fetch();
 
 	shared_ptr<Connection> connection;
+	//! Made before the query is planned, which sets it.
+	shared_ptr<struct QuackapiRowsTakeTimeState> take_time;
 
 protected:
 	QueryResultStream<> rows;

@@ -50,6 +50,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Job queue with retries | [Queues](guide/queue.md) | `quackapi_queue.test` |
 | Long requests as background jobs: 202, then status and result | [Background jobs](guide/background-jobs.md) | `test/python/test_background_jobs.py`, `quackapi_async_routes.test` |
 | Idempotency keys | [Repeating a request](guide/idempotency.md) | `test/python/test_background_jobs.py`, `quackapi_async_routes.test` |
+| Running programs without a shell, with their output line by line (Linux and macOS) | [Running programs](guide/run-programs.md) | `test/python/test_run_programs.py`, `quackapi_run.test` |
 | Checking signed webhooks from Stripe, GitHub, Slack and Standard Webhooks | [Webhooks](guide/webhooks.md#receiving) | `test/python/test_webhooks.py`, `quackapi_webhooks.test` |
 | Signed outgoing webhooks, retried, refused to internal addresses. Sending over https is not covered by a test | [Webhooks](guide/webhooks.md#sending) | `test/python/test_webhooks.py`, `quackapi_webhooks.test` |
 | Routes that also run on a schedule | [Schedules](guide/scheduled-routes.md) | `quackapi_schedule_cronjob.test` |

@@ -108,6 +108,8 @@ set(EXTENSION_SOURCES
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
     src/quackapi_upload.cpp
+    src/quackapi_process.cpp
+    src/quackapi_run.cpp
     src/quackapi_util.cpp
     src/quackapi_write_conflict.cpp
     src/quackapi_response_cache.cpp

@@ -22,9 +22,10 @@ struct QuackapiContextBudget : public ClientContextState {
 	std::atomic<int64_t> max_response_bytes {0};
 	std::atomic<int64_t> nesting_depth {0};
 	std::atomic<int64_t> nesting_max_depth {0};
+	std::atomic<bool> per_piece {false};
 	void QueryBegin(ClientContext &context) override {
 		auto absolute = deadline.load();
-		if (absolute == QuackapiClock::time_point::max().time_since_epoch().count()) {
+		if (per_piece || absolute == QuackapiClock::time_point::max().time_since_epoch().count()) {
 			return;
 		}
 		// BeginQueryInternal has already installed max_execution_time. Tighten it
@@ -255,6 +256,9 @@ QuackapiClock::time_point QuackapiContextDeadline(ClientContext &context) {
 		}
 	}
 	return deadline;
+}
+void QuackapiSetDeadlinePerPiece(Connection &connection) {
+	BudgetFor(connection)->per_piece = true;
 }
 void QuackapiSetServingBudget(Connection &connection, int64_t query_timeout_ms, int64_t max_response_bytes) {
 	auto budget = BudgetFor(connection);
