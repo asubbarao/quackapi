@@ -1,0 +1,23 @@
+#pragma once
+
+#include "duckdb/common/string.hpp"
+
+namespace duckdb {
+
+//! Where a request to an address that a customer or client chose goes.
+struct QuackapiAddress {
+	bool https = false;
+	string host;
+	int port = 0;
+	string path;
+};
+
+//! Accepts only what every URL parser reads the same way, because over https another one does the connecting. `what`
+//! begins the error: "a webhook address".
+bool QuackapiParseAddress(const string &url, const string &what, QuackapiAddress &address, string &error);
+
+//! Looks `host` up and returns one of its addresses. Unless `allow_private`, all of them must be public. A refusal is
+//! `permanent`; a failed lookup is not. Connect to `ip`, so that a second lookup cannot lead somewhere else.
+bool QuackapiResolveAddress(const string &host, bool allow_private, string &ip, bool &permanent, string &error);
+
+} // namespace duckdb

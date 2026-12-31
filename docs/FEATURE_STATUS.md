@@ -55,7 +55,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Endpoints that run the SQL they are sent | [SQL over HTTP](guide/sql-over-http.md) | `quackapi_exec_route.test`, `quackapi_selfdispatch.test` |
 | What a server is doing now, cancelling a request, numbers per route | [Running a server](guide/running-a-server.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
 | Admin page | [The admin page](guide/admin-page.md) | `quackapi_admin.test`, `test/python/test_admin_page.py`, `test/python/test_admin_page_browser.py` |
-| Calls to other services | [Outbound HTTP](curl_httpfs.md) | `quackapi_get.test`, `quackapi_post_typed_rows.test` |
+| Calls to other services: any method, retries, answers passed on while they arrive | [Calling other services](guide/call-other-services.md) | `quackapi_fetch.test`, `quackapi_get.test`, `quackapi_post_typed_rows.test`, `test_fetch.py` |
 | GraphQL over chosen tables: relations, filters, paging, totals, writes, introspection | [GraphQL](guide/graphql.md) | `quackapi_graphql*.test`, `test/python/test_graphql_spec.py` |
 | Routes as GraphQL fields | [GraphQL](guide/graphql.md#routes-as-fields) | `quackapi_graphql_route_fields.test` |
 | `/openapi.json`, `/docs`, `/redoc` | [OpenAPI](guide/openapi.md) | `quackapi_openapi_contract_regression.test` |

@@ -97,8 +97,8 @@ objects and runs one data loader per relation, and Quackapi builds the answer in
 
 These come from what quackapi is, and are not going to be closed:
 
-- **Your handler needs Python.** A quackapi handler is a SQL query. It can call other services
-  ([`quackapi_get`, `quackapi_post`](curl_httpfs.md)) and any DuckDB extension, but not a Python library, a model in
+- **Your handler needs Python.** A quackapi handler is a SQL query. It can [call other
+  services](guide/call-other-services.md) and any DuckDB extension, but not a Python library, a model in
   memory or an SDK. If most of your routes are Python code, use FastAPI. If a few are, keep those in FastAPI
   [behind quackapi](guide/from-fastapi.md).
 - **Validators and dependencies written in Python.** Here a rule is a constraint on a `PARAM`, a JSON Schema, or a

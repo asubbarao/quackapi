@@ -10,60 +10,13 @@ the `curl` CLI.
 
 ## Calling another service from a route
 
-A handler that calls an upstream API — an LLM, a payment gateway, a webhook —
-gets a **pooled** connection. The pool lives for the process, so the second
-request to a host does not re-dial.
-
-```sql
-CREATE ROUTE ask POST '/ask' AS
-  SELECT (quackapi_post(
-    'http://127.0.0.1:11434/api/generate',
-    to_json({model: $model::VARCHAR, prompt: $prompt::VARCHAR, stream: false})::VARCHAR
-  )).body AS answer;
-```
-
-### An LLM's answer while it is being written
-
-`quackapi_post` waits for the whole answer, so a route can only send it on when it is finished, also with `FORMAT sse`.
-What does pass pieces on as they arrive is a [mount](guide/from-fastapi.md):
-
-```sql
-CREATE MOUNT llm AT '/llm' TO 'http://127.0.0.1:9000' REQUIRE site;
-```
-
-```sh
-curl -N http://127.0.0.1:8000/llm/chat -H 'X-API-Key: k-secret' -H 'Content-Type: application/json' -d '{"stream": true}'
-# data: {"delta": "Du"}        each line as soon as the LLM sends it
-# data: {"delta": "cks"}
-```
-
-The client then writes the whole request. To add a prompt made from your tables, mount a small service that asks a route
-of yours for the prompt, calls the LLM with streaming on, and copies its lines to the client. quackapi still does the
-sign-in, the scopes and the quotas. A mount needs `http://`, so a provider on the internet is reached through such a
-service too.
-
-### Try again when the other service is busy
-
-A recursive query calls up to three times, and stops at the first good answer:
-
-```sql
-CREATE ROUTE summary POST '/summary' ENVELOPE object AS
-WITH RECURSIVE tries(n, answer) AS (
-  SELECT 1, quackapi_post('http://127.0.0.1:9000/summary', $body, timeout_ms := 5000)
-  UNION ALL
-  SELECT n + 1, quackapi_post('http://127.0.0.1:9000/summary', $body, timeout_ms := 5000) FROM tries
-  WHERE n < 3 AND (coalesce(answer.status, 0) IN (0, 429) OR answer.status >= 500)
-)
-SELECT CASE WHEN answer.status = 200 THEN answer.body ELSE quackapi_error(502, 'The other service is busy') END AS summary
-FROM tries ORDER BY n DESC LIMIT 1;
-```
-
-The tries follow each other at once: SQL cannot wait, so this helps with a dropped connection and not with a `429` that
-lasts. For work that can wait, a [webhook](guide/webhooks.md#sending) or a [queue](guide/queue.md) tries again with growing
-pauses.
+[Calling other services](guide/call-other-services.md) shows how: any method, retries, an LLM's answer while it is
+being written. This page is about the connections underneath.
 
 | Function | Role |
 |----------|------|
+| `quackapi_fetch(method, url[, body[, headers]], …)` | One call with any method; the same receipt, pool and options as `quackapi_post` |
+| `quackapi_fetch_lines(…)`, `quackapi_fetch_events(…)` | The answer while it arrives, as rows; `http://` only |
 | `quackapi_post(url, body[, content_type[, headers]], response_format := 'raw', timeout_ms := …)` | Scalar or table POST (`content_type` defaults to `application/json`); both forms return exact `body_blob` bytes, `columns LIST<STRUCT(name VARCHAR, type TYPE)>`, and `rows LIST<VARIANT>`. `arrow` and `parquet` decode native response types; raw/default and failures leave `columns`/`rows` NULL |
 | `quackapi_get(url[, headers], response_format := 'raw', timeout_ms := …)` | The same for GET, with the same connection pool and result columns |
 | `quackapi_http_pool()` | per-origin `host, idle, dialed, reused` |
@@ -76,12 +29,14 @@ The plain-HTTP client keeps connections across route executions. See
 [EXTENSION_OVERLAP.md](EXTENSION_OVERLAP.md) for a comparison with DuckDB's remote
 readers and the community `http_request` extension.
 
-`http://` uses the vendored httplib client, which implements POST — no companion
-extension needed. `https://` goes through `HTTPUtil`, pooled the same way, so
-`LOAD curl_httpfs` (or `httpfs`) supplies TLS.
+`http://` uses the vendored httplib client, which knows every method and hands over an answer while it arrives; no
+companion extension is needed. `https://` goes through `HTTPUtil`, pooled the same way, so `LOAD curl_httpfs` (or
+`httpfs`) supplies TLS. That interface has no PATCH, takes a body with POST and PUT only, and gives the answer to
+anything but a GET when it is complete. `quackapi_fetch` reports the first two as an `error`, and
+`quackapi_fetch_lines` and `quackapi_fetch_events` refuse `https://`.
 
 Enable `quackapi_serve(..., cancel_on_disconnect := true)` to interrupt ordinary
-route SQL when the downstream socket closes and abort a blocked plain-HTTP POST.
+route SQL when the downstream socket closes and abort a blocked plain-HTTP call.
 This is opt-in because socket EOF also includes a client deliberately half-closing
 its write side. The HTTPS `HTTPUtil` interface has no portable abort hook, so a
 blocked HTTPS call remains bounded by its configured timeout.
@@ -109,7 +64,7 @@ FROM quackapi_post('https://api.example.com/jobs', '{"run":true}',
 field is `NULL` when those bytes are not valid UTF-8; otherwise it contains the
 same response decoded as text.
 
-Both are `VOLATILE`: DuckDB constant-folds a literal-argument call otherwise, and
+All of them are `VOLATILE`: DuckDB constant-folds a literal-argument call otherwise, and
 `FROM range(1000)` would issue one request while reporting 1000 rows.
 
 ## Batteries default: `curl_httpfs`

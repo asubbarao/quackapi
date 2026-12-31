@@ -612,14 +612,20 @@ private:
 	static constexpr int64_t EXPORT_TIMEOUT_SECONDS = 5;
 
 	QuackapiHttpFetchResult Post(const string &body) const {
+		QuackapiHttpRequest request;
+		request.method = "POST";
+		request.url = url;
+		request.body = body;
+		request.content_type = "application/json";
+		request.headers = headers;
 		if (StringUtil::StartsWith(url, "http://")) {
-			return QuackapiHttpFetch::PostPlain(url, body, "application/json", headers);
+			return QuackapiHttpFetch::SendPlain(request);
 		}
 		auto db = db_ptr.lock();
 		if (!db) {
 			throw InvalidInputException("database is shutting down");
 		}
-		return QuackapiHttpFetch::Post(*db, url, body, "application/json", headers);
+		return QuackapiHttpFetch::Send(*db, request);
 	}
 
 	const weak_ptr<DatabaseInstance> db_ptr;

@@ -149,7 +149,7 @@ as SD1 to SD3.
 | ID | Item | Why | Size | Status |
 |----|------|-----|------|--------|
 | C1 | Run a program from a handler: `quackapi_run(['git', 'log', …], stdin := $body)`, and its output line by line while it runs | A list of arguments and no shell, so no value can become a command. Off until the operator names the programs. Stopped with its request. Exit code, stdout and stderr come back as columns. | M | in progress |
-| C2 | Call another server with any method, try again when it is busy, and pass its answer on while it arrives | Only GET and POST exist. The guide says that an LLM's answer cannot be passed on as it is written; that is the most common AI route there is. | M | in progress |
+| C2 | Call another server with any method, try again when it is busy, and pass its answer on while it arrives | Only GET and POST existed, and an LLM's answer could not be passed on as it was written, which is the most common AI route there is. Built: `quackapi_fetch`, `quackapi_fetch_events` and `quackapi_fetch_lines` ([guide](guide/call-other-services.md)). Streaming takes `http://` only, because DuckDB's HTTP client gives an answer when it is complete. | M | done |
 | C3 | Uploads kept on disk, and Parquet, CSV and NDJSON bodies through `quackapi_body()` (this is A2) | A body is held in memory, so a 2 GB video needs 2 GB. With C1, an upload can go straight to a program such as `ffmpeg`. | L | in progress |
 | C4 | Reload the API when its SQL file changes | `fastapi dev` does it. Here definitions follow a transaction, so a file with a mistake can leave the running API as it was, and no connection drops. | M | in progress |
 | C5 | Sign-in with GitHub, and other OAuth2 providers without OpenID Connect | Listed as not built. | S to M | in progress |

@@ -38,7 +38,7 @@ pages and live updates, and a [FastAPI app next to its port](../examples/from-fa
 20. [Routes that also run on a schedule](guide/scheduled-routes.md)
 21. [Endpoints that run the SQL they are sent](guide/sql-over-http.md)
 22. [Routes as tools for AI assistants (MCP)](guide/mcp-tools.md)
-23. [Calling other services](curl_httpfs.md)
+23. [Calling other services, and streaming an LLM's answer](guide/call-other-services.md)
 24. [Data from Postgres](guide/postgres.md)
 25. [Data from SQLite, MySQL and Parquet files](guide/sqlite-mysql-parquet.md)
 26. [Recipes with other DuckDB extensions](guide/extension-composition.md)
