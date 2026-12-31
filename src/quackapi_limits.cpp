@@ -237,10 +237,10 @@ int64_t QuackapiRemainingTimeoutMillis(int64_t fallback_ms) {
 	if (current_deadline == QuackapiClock::time_point::max()) {
 		return fallback_ms;
 	}
-	return std::max<int64_t>(
-	    1, std::min(
-	           fallback_ms,
-	           std::chrono::duration_cast<std::chrono::milliseconds>(current_deadline - QuackapiClock::now()).count()));
+	// Rounded up. A wait that ends in the last millisecond before the deadline looks like a service that failed, and
+	// the handler then answers 200 in the time that is left.
+	auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(current_deadline - QuackapiClock::now());
+	return std::max<int64_t>(1, std::min<int64_t>(fallback_ms, remaining.count() + 1));
 }
 QuackapiClock::time_point QuackapiContextDeadline(ClientContext &context) {
 	auto deadline = current_deadline;

@@ -93,6 +93,17 @@ SELECT status FROM quackapi_request('POST', '/outbound-deadline', '{}', query_ti
 ----
 504
 
+# Never a moment too early. The call used to give up in the last millisecond before the request's deadline, and a quick
+# handler then answered 200 with an upstream_status of 0, in up to one of fifty requests.
+loop i 0 300
+
+query I
+SELECT status FROM quackapi_request('POST', '/outbound-deadline', '{}', query_timeout_ms := 20);
+----
+504
+
+endloop
+
 statement error
 SELECT quackapi_post('http://127.0.0.1:29328/fast', '{}', timeout_ms := 0);
 ----
