@@ -14,9 +14,11 @@
 #include "duckdb/parallel/thread_context.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/bound_parameter_map.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -438,8 +440,51 @@ static unique_ptr<ColumnDataCollection> RunLookup(ClientContext &context, TableL
 	return rows;
 }
 
-//! Makes the plan that the binder makes of `SELECT $a AS a, 'text' AS b`, whose columns are values that are already
-//! there. False when a column is anything else.
+//! The constant that the binder makes of a column which is only a parameter or a literal, as in `SELECT $a AS a, 'text'
+//! AS b`. Null for any other column.
+static unique_ptr<Expression> PlanValue(const ParsedExpression &column,
+                                        const identifier_map_t<BoundParameterData> &parameters) {
+	if (column.GetAlias().empty()) {
+		return nullptr;
+	}
+	unique_ptr<BoundConstantExpression> value;
+	if (column.GetExpressionClass() == ExpressionClass::PARAMETER) {
+		auto parameter = parameters.find(column.Cast<ParameterExpression>().Identifier());
+		if (parameter == parameters.end()) {
+			return nullptr;
+		}
+		value = make_uniq<BoundConstantExpression>(parameter->second.GetValue());
+	} else if (column.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		value = make_uniq<BoundConstantExpression>(column.Cast<ConstantExpression>().GetLiteral().ToValue());
+	} else {
+		return nullptr;
+	}
+	// The binder gives an untyped NULL a type, also inside a nested value.
+	auto &type = value->GetReturnType();
+	if (type.id() == LogicalTypeId::SQLNULL || type.id() == LogicalTypeId::UNKNOWN || type.IsNested()) {
+		return nullptr;
+	}
+	value->SetAlias(column.GetAlias());
+	return std::move(value);
+}
+
+//! Whether a column names something: another column of the same SELECT is all it could find here.
+static bool NamesAColumn(const ParsedExpression &expression) {
+	bool found = expression.GetExpressionClass() == ExpressionClass::COLUMN_REF ||
+	             expression.GetExpressionClass() == ExpressionClass::STAR ||
+	             expression.GetExpressionClass() == ExpressionClass::SUBQUERY;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expression, [&](const ParsedExpression &child) { found = found || NamesAColumn(child); });
+	return found;
+}
+
+static bool ReadsNothing(const LogicalOperator &plan) {
+	return plan.type == LogicalOperatorType::LOGICAL_PROJECTION && plan.children.size() == 1 &&
+	       plan.children[0]->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN;
+}
+
+//! Makes the plan that the binder makes of a SELECT that reads nothing, and hands the binder only the columns that are
+//! more than a value which is already there. False when it takes the binder to plan the statement as a whole.
 static bool PlanValues(Binder &binder, const SQLStatement &statement,
                        const identifier_map_t<BoundParameterData> &parameters, BoundStatement &bound) {
 	if (QuackapiDirectSelect::Obstacle(statement)) {
@@ -450,37 +495,50 @@ static bool PlanValues(Binder &binder, const SQLStatement &statement,
 	    select.aggregate_handling != AggregateHandling::STANDARD_HANDLING) {
 		return false;
 	}
-	vector<unique_ptr<Expression>> values;
+	vector<unique_ptr<Expression>> columns;
+	idx_t left = 0;
 	for (auto &column : select.select_list) {
-		if (column->GetAlias().empty()) {
-			return false;
-		}
-		unique_ptr<BoundConstantExpression> value;
-		if (column->GetExpressionClass() == ExpressionClass::PARAMETER) {
-			auto parameter = parameters.find(column->Cast<ParameterExpression>().Identifier());
-			if (parameter == parameters.end()) {
+		columns.push_back(PlanValue(*column, parameters));
+		if (!columns.back()) {
+			if (NamesAColumn(*column)) {
 				return false;
 			}
-			value = make_uniq<BoundConstantExpression>(parameter->second.GetValue());
-		} else if (column->GetExpressionClass() == ExpressionClass::CONSTANT) {
-			value = make_uniq<BoundConstantExpression>(column->Cast<ConstantExpression>().GetLiteral().ToValue());
-		} else {
-			return false;
+			left++;
 		}
-		// The binder gives an untyped NULL a type, also inside a nested value.
-		auto &type = value->GetReturnType();
-		if (type.id() == LogicalTypeId::SQLNULL || type.id() == LogicalTypeId::UNKNOWN || type.IsNested()) {
-			return false;
-		}
-		value->SetAlias(column->GetAlias());
-		values.push_back(std::move(value));
 	}
-	for (auto &value : values) {
-		bound.names.push_back(value->GetAlias());
-		bound.types.push_back(value->GetReturnType());
+	if (left == columns.size()) {
+		return false;
+	}
+	if (left > 0) {
+		auto rest = make_uniq<SelectNode>();
+		rest->from_table = make_uniq<EmptyTableRef>();
+		for (idx_t i = 0; i < columns.size(); i++) {
+			if (!columns[i]) {
+				rest->select_list.push_back(select.select_list[i]->Copy());
+			}
+		}
+		SelectStatement rest_statement;
+		rest_statement.node = std::move(rest);
+		SQLStatement &rest_sql = rest_statement;
+		auto rest_bound = binder.Bind(rest_sql);
+		// An aggregate or unnest makes another plan, and a macro may stand for either.
+		if (!ReadsNothing(*rest_bound.plan) || rest_bound.plan->expressions.size() != left) {
+			return false;
+		}
+		idx_t next = 0;
+		for (auto &column : columns) {
+			if (!column) {
+				column = std::move(rest_bound.plan->expressions[next]);
+				column->SetAlias(rest_bound.names[next++]);
+			}
+		}
+	}
+	for (auto &column : columns) {
+		bound.names.push_back(column->GetAlias());
+		bound.types.push_back(column->GetReturnType());
 	}
 	auto nothing = make_uniq<LogicalDummyScan>(binder.GenerateTableIndex());
-	bound.plan = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(values));
+	bound.plan = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(columns));
 	bound.plan->AddChild(std::move(nothing));
 	binder.GetStatementProperties().return_type = StatementReturnType::QUERY_RESULT;
 	return true;
@@ -499,6 +557,9 @@ static bool BindStatement(ClientContext &context, const SQLStatement &statement,
 	binder = Binder::CreateBinder(context);
 	binder->SetParameters(bound_parameters);
 	if (!PlanValues(*binder, statement, parameters, bound)) {
+		// It may have bound a part before it gave up.
+		binder = Binder::CreateBinder(context);
+		binder->SetParameters(bound_parameters);
 		auto copy = statement.Copy();
 		bound = binder->Bind(*copy);
 	}
@@ -512,11 +573,6 @@ static bool BindStatement(ClientContext &context, const SQLStatement &statement,
 		}
 	}
 	return true;
-}
-
-static bool ReadsNothing(const LogicalOperator &plan) {
-	return plan.type == LogicalOperatorType::LOGICAL_PROJECTION && plan.children.size() == 1 &&
-	       plan.children[0]->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN;
 }
 
 string QuackapiDirectSelect::Describe(Connection &con, const SQLStatement &statement,

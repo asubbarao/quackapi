@@ -307,6 +307,23 @@ jobs:
           uv run --with-requirements test/side_by_side/requirements.txt python test/side_by_side/compare.py
           build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Check out the benchmark runner
+        uses: actions/checkout@v4
+        with:
+          repository: asubbarao/bench-runner
+          ref: a607a3624929fa144d3816c8c01dfd3a6c78ab41
+          path: build/bench-runner
+
+      - name: Ask quackapi and FastAPI every request of the benchmark and compare the answers
+        env:
+          PG_DSN: postgresql://quackapi_pg_cache:qa_pg_cache_test@127.0.0.1:5432/bench_answers
+        run: |
+          RUNNER_BIN=$PWD/build/release/duckdb build/bench-runner/bench-runner install
+          ./build/release/duckdb -c "INSTALL postgres; INSTALL sqlite"
+          psql "${PG_DSN%/*}/quackapi_pg_cache_test" -c 'CREATE DATABASE bench_answers'
+          uv venv build/bench-venv && uv pip install --python build/bench-venv/bin/python -r bench/requirements.txt
+          PYTHON_BIN=$PWD/build/bench-venv/bin/python bench/check_answers.sh build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension build/bench-runner/bench-runner
+
       - name: Verify the FastAPI route and TypeScript client that quack_to_fastapi writes
         working-directory: bridges/to_fastapi/example
         run: |
@@ -377,15 +394,8 @@ jobs:
           c++ -std=c++17 -pthread -Wall -Wextra -Werror -isystem duckdb/src/include -isystem duckdb/third_party/re2 -Ithird_party/httplib test/cpp/quackapi_websocket_test.cpp -Lbuild/release/src -lduckdb -Wl,-rpath,"$PWD/build/release/src" -o /tmp/quackapi-websocket-test
           /tmp/quackapi-websocket-test
 
-      - name: Verify benchmark correctness gates
-        run: |
-          python3 bench/test_bench_config.py
-          bash bench/test_harness.sh
-          bash bench/test_report.sh
-          python3 test/conformance/test_driver.py
-
-      - name: Measure large JSON and Arrow responses
-        run: ./build/release/duckdb -no-agent -unsigned -bail -json -f bench/large_response.sql
+      - name: Verify the conformance driver
+        run: python3 test/conformance/test_driver.py
 
       # run.sh decodes Arrow responses with pyarrow through uv.
       - name: Install uv

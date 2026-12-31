@@ -426,6 +426,7 @@ void QuackapiConnectionPool::Work(Worker &self) {
 		}
 	};
 	receive_body = &receive;
+	const size_t cores = std::max<size_t>(1, std::thread::hardware_concurrency());
 	ReadyConnection ready[2];
 	while (!stopping.load(std::memory_order_acquire) && (!Leave(self) || Rest(self))) {
 		// One at a time: a second connection would wait behind this one's query.
@@ -440,8 +441,11 @@ void QuackapiConnectionPool::Work(Worker &self) {
 				streams.fetch_sub(1);
 			}
 			// With more ready requests than cores, a worker that kept taking new ones would
-			// hold its core while others, preempted halfway through a query, wait for it.
-			std::this_thread::yield();
+			// hold its core while others, preempted halfway through a query, wait for it. While the others
+			// that are at work fit on the remaining cores, nobody waits and the switch would only cost time.
+			if (busy.load(std::memory_order_relaxed) >= cores) {
+				std::this_thread::yield();
+			}
 		}
 		ExpireIdle();
 		QuackapiReturnThreadMemory(self.memory_releases);
