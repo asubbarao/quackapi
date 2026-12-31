@@ -53,8 +53,10 @@ struct QuackapiAsyncOutcome;
 struct QuackapiRoute;
 struct QuackapiStream;
 struct QuackapiStreamAccess;
+struct QuackapiPendingWebSocket;
 class QuackapiJobLease;
 class QuackapiJobRunner;
+struct QuackapiAuth;
 struct QuackapiMount;
 bool QuackapiInRequest();
 
@@ -483,6 +485,19 @@ private:
 	                                const quackapi_httplib::Request &req, const case_insensitive_map_t<string> &headers,
 	                                const string &route_cors = string(), bool optional = false) const;
 	void ServeMount(QuackapiRequestRun &run, const QuackapiMount &mount);
+	//! Passes a WebSocket on to the server behind a mount, until it ends. False when `res` holds a refusal.
+	bool ServeMountSocket(DatabaseInstance &db, const QuackapiMount &mount, QuackapiPendingWebSocket &pending,
+	                      const quackapi_httplib::Request &req, quackapi_httplib::Response &res, bool &let_in);
+	//! Checks REQUIRE and SCOPE of a mount. False when `res` holds a refusal. `checked` is set when the credential must
+	//! not go further.
+	bool LetIntoMount(DatabaseInstance &db, const QuackapiMount &mount, const quackapi_httplib::Request &req,
+	                  quackapi_httplib::Response &res, QuackapiAuthResult &auth,
+	                  unique_ptr<QuackapiAuth> &checked) const;
+	//! Whether this server decides about other sites here. Behind a mount without CORS, the other server does.
+	bool AnswersCors(const string &route_cors) const;
+	//! Whether an answer that nobody waits for any more ends early.
+	bool WatchesClient(const quackapi_httplib::Request &req) const;
+	void WatchMountHealth();
 	//! Answers a request that httplib refused while it read it, so that no route ever saw it.
 	void AnswerUnreadRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	bool AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res, const string &request_id,
@@ -530,6 +545,8 @@ private:
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;
 	unique_ptr<QuackapiTelemetrySink> trace_sink;
 	unique_ptr<QuackapiUsageSaver> usage_saver;
+	std::mutex mount_health_mutex;
+	unique_ptr<class QuackapiMountHealth> mount_health;
 	//! Last, so that its threads end before what they use.
 	unique_ptr<QuackapiJobRunner> job_runner;
 };

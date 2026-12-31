@@ -211,12 +211,14 @@ struct QuackapiQueue {
 	int64_t keep_sec = 0;
 };
 
+class QuackapiMountTargets;
+
 //! CREATE MOUNT: a path below which another server answers what no route here does.
 struct QuackapiMount {
 	string name;
 	//! '/legacy', or '/' for everything.
 	string path;
-	//! 'http://host:port', with a path that takes the place of `path` when there is one.
+	//! 'http://host:port', with a path that takes the place of `path` when there is one. Several are joined with ", ".
 	string target;
 	string require_auth;
 	bool auth_optional = false;
@@ -230,6 +232,10 @@ struct QuackapiMount {
 	bool headers_missing = false;
 	//! Also send on the credential that REQUIRE checked.
 	bool forward_credential = false;
+	//! The path that each target is asked for regularly, or empty.
+	string health;
+	//! What is known about the targets now. Not part of the definition; AddMount() makes it.
+	shared_ptr<QuackapiMountTargets> targets;
 };
 
 //! CREATE ERROR HANDLER: what answers a request that failed.

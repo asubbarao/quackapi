@@ -520,14 +520,15 @@ of the failed request. See [your own error pages](../guide/headers-cookies-redir
 ## 12. CREATE MOUNT
 
 ```sql
-CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
+CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]' [, …]
   [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>']
-  [WITH (header = '<name>: <value>' [, …], forward_credential = true)];
+  [WITH (header = '<name>: <value>' [, …], forward_credential = true, health = '<path>')];
 
 DROP MOUNT <name>;
 ```
 
-Sends requests that no route or stream here answers to another server. See
+Sends requests that no route or stream here answers to another server, or to one of
+[several](../guide/from-fastapi.md#several-servers-behind-one-mount). See
 [moving over from a FastAPI app](../guide/from-fastapi.md).
 
 ---

@@ -37,7 +37,7 @@ Sizes are estimates of one agent's time: S is under 2 hours, M is 2 to 6, L is m
 | 0 | Done, apart from T1n to T1r | S2, T1, T5, I1 to I3, B1, R0; PRs 75 and 88 from S1 | Yes |
 | 1 | Done | F1, F2, F3, F4, F5, F17 | Yes. None of them edits `HandleRequest`. F1, F2 and F4 add `CREATE` clauses in the files R0 rewrites, so whichever merges second resolves the conflict; they get easier after R0. |
 | 2 | Done, PR 102 | R1 | No. It is the only change allowed in `src/quackapi_server.cpp` while it runs. |
-| 3 | Now. F8, R2, I4 and I5 are done | F6, F7, F8, F9, F10, F11, F12, R2, R3, I4, I5 | Yes. After R1 each lands in its own stage. |
+| 3 | Now. F8, R2, R3, I4 and I5 are done | F6, F7, F8, F9, F10, F11, F12, R2, R3, I4, I5 | Yes. After R1 each lands in its own stage. |
 | 4 | When their dependencies are on main | F13, F15, F16, F18 | Yes |
 | 5 | Last | T4, the final 100-repeat run on the final build, P1 release, P2 | In that order |
 
@@ -155,14 +155,14 @@ as SD1 to SD3.
 | C5 | Sign-in with GitHub, and other OAuth2 providers without OpenID Connect | Listed as not built. | S to M | in progress |
 | C6 | Sign-in for AI assistants without an identity provider | Hosted assistants only connect to MCP servers that offer OAuth. Today that needs Auth0 or similar; quackapi already has users, passwords, sessions and signed tokens. | M | in progress, after C5 |
 | C7 | SQL functions from another service's OpenAPI document | Point at the document and call `github.get_repo('duckdb', 'duckdb')` in any handler or query. The reverse of what quackapi does for its own routes. | M | in progress, after C2 |
-| C8 | One mount in front of several servers | Share requests between them, skip one that is down, try the next. For moving from FastAPI with more than one worker machine. | M | in progress |
+| C8 | One mount in front of several servers | Share requests between them, skip one that is down, try the next. For moving from FastAPI with more than one worker machine. WebSockets pass through a mount too. No sticky sessions: they would tie a client to a server that can go away. | M | done |
 
 ## Refactor, release and upstream
 
 | ID | Item | Status | Why, and done when |
 |----|------|--------|--------------------|
 | R1 | Split `HandleRequest` into stages | done, PR 102 | One function does CORS, health, static files, route matching, auth, policy, body parsing, binding, execution, encoding, compression and logging. Done when each is a function taking one request context, no behaviour changes, every test passes unchanged, and the rig shows no route slower. Size L. |
-| R3 | Per-request waste and duplication around request handling | next | API-key auth copied every key of a scheme on each request, looked the scheme up twice and scanned linearly (done with N2); middleware definitions are copied under a lock per request; `SplitPath` and the response-mode rule exist in both server and OpenAPI code; the GraphQL mount repeats auth and error handling four times. Done when each exists once and the rig shows the API-key route no slower. Size M. |
+| R3 | Per-request waste and duplication around request handling | done | Three of the four parts were already gone: API-key auth (with N2), `SplitPath` and the response-mode rule (each exists once, and the OpenAPI code uses it), and the GraphQL mount, which checks access and answers errors in one place. Done now: a request asks whether middleware applies without copying the definitions; one function each for the answer that middleware leaves, for watching the client's connection and for whether CORS is answered here; SQL-built answers use the shared content types. A small GET runs 0.5% fewer instructions, too little to see in its time, and the API-key route is no slower. Left out because it does not pay: middleware that does run still copies its definitions, which is nothing beside preparing its SQL. Left for whoever next changes request bodies: the log line of a streamed answer from a mount keeps a copy of the whole request, body included. |
 | T3 | Run the rig's answer tests in CI | next | They compare quackapi's responses with FastAPI's and need no stable timing. Size S. |
 | D4 | Retire the old harness | next | `bench/run.sh`, the k6 scenarios and `bench/fastapi_app.py` are a second harness with different routes. Move the fan-out and LLM gateway scenarios into the rig, then delete the rest. Size S. |
 | T4 | A machine fit for published numbers | needs alok | Four-core results are preliminary. Published numbers need at least 8 dedicated cores, so server, load generator, runner and Postgres each have their own. |

@@ -94,6 +94,13 @@ A third one, on the newest code:
 
 ### Added
 
+- `CREATE MOUNT … TO 'http://a:9000', 'http://b:9000'` shares requests between
+  [several servers](docs/guide/from-fastapi.md#several-servers-behind-one-mount), leaves out one that is down and tries
+  the next, without sending a write twice. `WITH (health = '/health')` asks them regularly.
+  `quackapi_mount_targets()` and `quackapi_metrics()` show how they are.
+- WebSockets pass through `CREATE MOUNT`.
+- A request that waits for the server behind a mount ends with `quackapi_cancel_request`, with `cancel_on_disconnect`
+  when its client leaves, and when the time of `drain_timeout_sec` is over.
 - A route that reads only `$body` takes a text body of its own type whole, as `VARCHAR`: `application/sdp` (WebRTC
   offers for WHIP), XML, YAML and `text/` types such as CSV. `text/plain` stays refused, since another site's page can
   send it without asking first, and so do bytes that are not UTF-8.

@@ -118,6 +118,7 @@ Without `REQUIRE`, anyone can read it. `http_headers` needs Prometheus 2.55 or l
 | `quackapi_connections_open`, `quackapi_connections_rejected_total`, `quackapi_streams_open` | `port` |
 | `quackapi_start_time_seconds` | `port` |
 | `quackapi_telemetry_exported_total`, `quackapi_telemetry_dropped_total` | `port`, `sink` |
+| `quackapi_mount_target_up`, `quackapi_mount_target_open_requests`, `quackapi_mount_target_requests_total`, `quackapi_mount_target_failures_total` | `mount`, `target` ([servers behind a mount](from-fastapi.md#several-servers-behind-one-mount)) |
 | `quackapi_duckdb_memory_bytes`, `quackapi_duckdb_memory_limit_bytes` | |
 
 `path` is the route's pattern, such as `/items/:id`, never the address a client asked for. No metric holds SQL, values

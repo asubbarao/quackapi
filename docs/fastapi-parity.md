@@ -159,6 +159,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | Server-sent events, `WebSocket` | [`CREATE STREAM … GET` and `CREATE STREAM … WS`](guide/stream.md) |
 | `EventSourceResponse` from any route | [`FORMAT sse`](guide/stream.md#events-from-a-route) |
 | `app.mount("/v1", other_app)` | [`CREATE MOUNT v1 AT '/v1' TO 'http://…'`](guide/from-fastapi.md), for an app that runs on its own |
+| nginx in front of several uvicorn machines | [`CREATE MOUNT app AT '/' TO 'http://…', 'http://…'`](guide/from-fastapi.md#several-servers-behind-one-mount) |
 | `openapi_extra`, `include_in_schema=False` | `OPENAPI '{…}'`, `HIDDEN` |
 | `docs_url`, `redoc_url`, `swagger_ui_parameters` | [the same names](guide/openapi.md#move-or-change-the-pages) |
 | `StaticFiles` | [`CREATE STATIC assets '/assets' FROM './static'`](guide/static-files.md) |

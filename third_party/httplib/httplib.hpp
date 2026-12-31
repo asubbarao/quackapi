@@ -10,8 +10,9 @@
 // matching ".*" without a regex, memchr/memcpy in the multipart parser,
 // reading every X-Forwarded-For line, one allocation for an uploaded file, a
 // suffix range longer than the body, finishing answers in pieces when the
-// server stops, in open_stream honoring set_decompress(false) and waiting
-// for data with a limit, cutting ranges only out of answers that ask for it
+// server stops, in open_stream honoring set_decompress(false), waiting
+// for data with a limit and giving up on request, a pre-routing handler that
+// takes a WebSocket upgrade over, cutting ranges only out of answers that ask for it
 // (Response::serve_ranges), ignoring a Range that is not valid or not for GET
 // or HEAD, the error handler running only for requests that no handler
 // answered, quoted strings in Content-Disposition, and forms without fields.
@@ -2648,6 +2649,8 @@ public:
     bool has_read_error() const { return body_reader_.has_error(); }
     // quackapi: false when read() would find nothing for this long.
     bool wait_readable_for(time_t usec) const;
+    // quackapi: for what follows a 101.
+    Stream &stream() { return *stream_; }
 
     bool trailers_parsed_ = false;
 
@@ -2764,11 +2767,14 @@ public:
   // Streaming API: Open a stream for reading response body incrementally
   // Socket ownership is transferred to StreamHandle for true streaming
   // Supports all HTTP methods (GET, POST, PUT, PATCH, DELETE, etc.)
+  // quackapi: keep_waiting is asked every tenth of a second until the answer
+  // begins. False gives up with Error::Canceled.
   StreamHandle open_stream(const std::string &method, const std::string &path,
                            const Params &params = {},
                            const Headers &headers = {},
                            const std::string &body = {},
-                           const std::string &content_type = {});
+                           const std::string &content_type = {},
+                           const std::function<bool()> &keep_waiting = nullptr);
 
   bool send(Request &req, Response &res, Error &error);
   Result send(const Request &req);
@@ -3154,7 +3160,8 @@ public:
                                        const Params &params = {},
                                        const Headers &headers = {},
                                        const std::string &body = {},
-                                       const std::string &content_type = {});
+                                       const std::string &content_type = {},
+                                       const std::function<bool()> &keep_waiting = nullptr);
 
   bool send(Request &req, Response &res, Error &error);
   Result send(const Request &req);
@@ -13832,6 +13839,12 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   if (detail::is_websocket_upgrade(req)) {
     if (pre_routing_handler_ &&
         pre_routing_handler_(req, res) == HandlerResponse::Handled) {
+      // quackapi: it has answered the upgrade itself, and the session is over.
+      if (res.status == StatusCode::SwitchingProtocol_101) {
+        connection_closed = true;
+        if (websocket_upgraded) { *websocket_upgraded = true; }
+        return true;
+      }
       if (res.status == -1) { res.status = StatusCode::OK_200; }
       // quackapi: a body is not read here, so it must not become the next request.
       if (detail::has_framed_body(req)) {
@@ -14435,7 +14448,8 @@ inline ClientImpl::StreamHandle
 ClientImpl::open_stream(const std::string &method, const std::string &path,
                         const Params &params, const Headers &headers,
                         const std::string &body,
-                        const std::string &content_type) {
+                        const std::string &content_type,
+                        const std::function<bool()> &keep_waiting) {
   StreamHandle handle;
   handle.response = detail::make_unique<Response>();
   handle.error = Error::Success;
@@ -14514,7 +14528,8 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
   // quackapi: one write may take only a part of a large body, or of the headers.
   detail::BufferStream head;
   if (detail::write_request_line(head, req.method, req.path) < 0) {
-    handle.error = Error::Write;
+    // quackapi: not Error::Write, since nothing was sent.
+    handle.error = Error::InvalidHeaders;
     handle.response.reset();
     return handle;
   }
@@ -14531,6 +14546,19 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
     handle.error = Error::Write;
     handle.response.reset();
     return handle;
+  }
+
+  // quackapi: waits in steps, so that the caller can give up.
+  const auto wait_until = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(read_timeout_sec_) +
+                          std::chrono::microseconds(read_timeout_usec_);
+  while (keep_waiting && detail::select_read(strm.socket(), 0, 100000) == 0) {
+    const auto gives_up = !keep_waiting();
+    if (gives_up || std::chrono::steady_clock::now() >= wait_until) {
+      handle.error = gives_up ? Error::Canceled : Error::Timeout;
+      handle.response.reset();
+      return handle;
+    }
   }
 
   if (!read_response_line(strm, req, *handle.response) ||
@@ -17190,8 +17218,10 @@ inline Result Client::Options(const std::string &path, const Headers &headers) {
 inline ClientImpl::StreamHandle
 Client::open_stream(const std::string &method, const std::string &path,
                     const Params &params, const Headers &headers,
-                    const std::string &body, const std::string &content_type) {
-  return cli_->open_stream(method, path, params, headers, body, content_type);
+                    const std::string &body, const std::string &content_type,
+                    const std::function<bool()> &keep_waiting) {
+  return cli_->open_stream(method, path, params, headers, body, content_type,
+                           keep_waiting);
 }
 
 inline bool Client::send(Request &req, Response &res, Error &error) {

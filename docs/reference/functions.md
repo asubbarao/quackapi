@@ -352,7 +352,21 @@ SELECT name, pattern, transport, interval_ms FROM quackapi_streams();
 
 | | |
 |--|--|
-| **Returns** | `name`, `path`, `target`, `require_auth`, `auth_optional`, `cors`, `require_scope`, `headers` (the names only), `forward_credential` |
+| **Returns** | `name`, `path`, `target`, `require_auth`, `auth_optional`, `cors`, `require_scope`, `headers` (the names only), `forward_credential`, `health` |
+
+---
+
+### `quackapi_mount_targets()`
+
+| | |
+|--|--|
+| **Returns** | One row for each server behind a [mount](../guide/from-fastapi.md#several-servers-behind-one-mount): `mount`, `target`, `up` (`false` while requests go to the others), `open_requests`, `requests`, `failures`, `last_error`, `last_error_at` |
+
+The numbers are of this process, since the mount was created.
+
+```sql
+SELECT mount, target, up, open_requests, last_error FROM quackapi_mount_targets();
+```
 
 ---
 

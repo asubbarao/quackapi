@@ -211,7 +211,8 @@ void Fields(V &v, QuackapiWebhook &webhook) {
 template <class V>
 void Fields(V &v, QuackapiMount &mount) {
 	auto &[name, path, target, require_auth, auth_optional, require_scope, cors, headers, headers_missing,
-	       forward_credential] = mount;
+	       forward_credential, health, targets] = mount;
+	(void)targets;
 	v.Field("name", name);
 	v.Field("path", path);
 	v.Field("target", target);
@@ -222,6 +223,7 @@ void Fields(V &v, QuackapiMount &mount) {
 	v.Secret("headers", headers);
 	v.Field("headers_missing", headers_missing);
 	v.Field("forward_credential", forward_credential);
+	v.Field("health", health);
 }
 
 template <class V>
