@@ -171,6 +171,12 @@ SELECT CASE WHEN count(*) > 0 THEN error(count(*) || ' answers changed') END
 FROM quackapi_replay('traffic.parquet') WHERE outcome IN ('changed', 'broken');
 ```
 
+### What AI agents asked
+
+If your routes are [tools for AI assistants](mcp-tools.md), the assistants' own transcripts are a recording too.
+[`examples/agent-replay`](../../examples/agent-replay/README.md) sends the past calls to the new routes and lists those
+that break. It also finds what a replay of HTTP requests cannot: a tool that is gone, or an argument with a new name.
+
 ### The data has to match
 
 A replay compares answers, so it also reports rows that changed since the recording. Record together with a copy of the database, and replay on that copy:

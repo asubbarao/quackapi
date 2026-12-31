@@ -43,6 +43,11 @@ the time until the last row is `sql_execute_ms`. Event streams and WebSockets ha
 
 An access-log table can have any of these columns; those it has are filled in.
 
+### What the user waited
+
+The server only sees its own part. [`examples/browser-timing`](../../examples/browser-timing/README.md) keeps the
+browser's timings beside it and shows, for each request, how much of the wait was SQL, network, download or the browser.
+
 ## Why a route is fast or slow
 
 DuckDB plans a query each time it runs, and for a small query that costs more than the work. Quackapi skips it where it
