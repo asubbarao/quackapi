@@ -960,7 +960,7 @@ itself; the [guide](../guide/call-other-services.md#sql-functions-from-an-openap
 | Argument | Meaning |
 |----------|---------|
 | `document VARCHAR` | The document as JSON. For a file: `(SELECT content FROM read_text('api.json'))` |
-| `schema_name VARCHAR` | Where the macros go. The schema has to exist when the statements run |
+| `schema_name VARCHAR` | Where the macros go. The schema has to exist when the statements run. One that is searched without its name, such as `main`, is refused |
 | `base_url VARCHAR` | The default server address in the macros, instead of the first of the document's `servers` |
 | `auth VARCHAR` | A SQL expression for the macros' `auth` argument when a call leaves it out, such as `'getenv(''KEY'')'` |
 

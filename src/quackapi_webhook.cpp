@@ -619,15 +619,10 @@ SendResult SendTls(DatabaseInstance &db, const string &url, const quackapi_httpl
 		result.error = "https needs an HTTP client with TLS: LOAD httpfs or curl_httpfs";
 		return result;
 	}
-	auto params = http_util.InitializeParameters(db, url);
+	auto params = QuackapiVerifiedParameters(db, url);
 	params->timeout = timeout_ms / 1000;
 	params->timeout_usec = (timeout_ms % 1000) * 1000;
 	params->retries = 0;
-	params->keep_alive = false;
-	params->follow_location = false;
-	// httpfs checks certificates only when asked to; what is written above depends on it.
-	params->override_verify_ssl = true;
-	params->verify_ssl = true;
 	HTTPHeaders http_headers(db);
 	for (auto &header : headers) {
 		http_headers.Insert(header.first, header.second);

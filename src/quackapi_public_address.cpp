@@ -5,6 +5,8 @@
 #include <memory>
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/main/database_file_opener.hpp"
 
 #include "httplib.hpp"
 
@@ -108,7 +110,38 @@ bool IsPublicIPv6(const uint8_t *address) {
 	       !HasPrefix(address, {0x3f, 0xff, 0x00}, 20);
 }
 
+//! Turns certificate checks on for whoever reads the settings here. httpfs notes them when it makes the parameters, and
+//! refuses parameters that change afterwards.
+class VerifyingOpener : public DatabaseFileOpener {
+public:
+	using DatabaseFileOpener::DatabaseFileOpener;
+
+	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result) override {
+		if (key == "enable_server_cert_verification" || key == "enable_curl_server_cert_verification") {
+			result = Value::BOOLEAN(true);
+			return SettingLookupResult(SettingScope::GLOBAL);
+		}
+		return DatabaseFileOpener::TryGetCurrentSetting(key, result);
+	}
+	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result, FileOpenerInfo &) override {
+		return TryGetCurrentSetting(key, result);
+	}
+};
+
 } // namespace
+
+unique_ptr<HTTPParams> QuackapiVerifiedParameters(DatabaseInstance &db, const string &url) {
+	VerifyingOpener opener(db);
+	FileOpenerInfo info;
+	info.file_path = url;
+	auto params = HTTPUtil::Get(db).InitializeParameters(&opener, &info);
+	if (params->override_verify_ssl && !params->verify_ssl) {
+		params->verify_ssl = true; // a client with another setting
+	}
+	params->keep_alive = false;
+	params->follow_location = false;
+	return params;
+}
 
 bool QuackapiResolveAddress(const string &host, bool allow_private, string &ip, bool &permanent, string &error) {
 	struct addrinfo hints;

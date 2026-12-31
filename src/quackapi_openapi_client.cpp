@@ -4,8 +4,13 @@
 #include <set>
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 
@@ -20,8 +25,13 @@ namespace {
 using namespace duckdb_yyjson; // NOLINT
 
 constexpr int MAX_REFERENCES = 20;
-//! Schemas looked at for one operation. References to each other can make a small document endless.
+//! Schemas and fields looked at for one operation. References to each other can make a small document endless.
 constexpr idx_t MAX_SCHEMAS = 100000;
+//! All statements and descriptions together. Many paths can refer to one long description. GitHub's document needs 2
+//! MB.
+constexpr idx_t MAX_WRITTEN_BYTES = 64 * 1024 * 1024;
+//! No server takes a longer address.
+constexpr idx_t MAX_ADDRESS = 8192;
 
 //! Why an operation gets no macro.
 struct CannotCall {
@@ -55,11 +65,14 @@ string SafeName(const string &text) {
 	return name;
 }
 
+//! Names in lower case, each with the number that was last put behind it.
+using taken_names_t = unordered_map<string, idx_t>;
+
 //! `name`, or name_2, name_3, … when it is taken.
-string TakeName(std::set<string> &taken, const string &name) {
+string TakeName(taken_names_t &taken, const string &name) {
 	auto free_name = name;
-	for (idx_t n = 2; !taken.insert(StringUtil::Lower(free_name)).second; n++) {
-		free_name = name + "_" + std::to_string(n);
+	while (!taken.emplace(StringUtil::Lower(free_name), 1).second) {
+		free_name = name + "_" + std::to_string(++taken[StringUtil::Lower(name)]);
 	}
 	return free_name;
 }
@@ -87,8 +100,9 @@ struct Operation {
 
 class Generator {
 public:
-	Generator(const string &document_p, const string &schema_p, const Value &base_url_p, const Value &auth_p)
-	    : document(QuackapiReadJson(document_p)), schema(schema_p) {
+	Generator(ClientContext &context_p, const string &document_p, const string &schema_p, const Value &base_url_p,
+	          const Value &auth_p)
+	    : document(QuackapiReadJson(document_p)), schema(schema_p), context(context_p) {
 		if (!document) {
 			throw InvalidInputException("quackapi_openapi_macros needs an OpenAPI document as JSON; this text is not "
 			                            "JSON. Convert a YAML document first");
@@ -102,6 +116,19 @@ public:
 		}
 		if (schema.empty()) {
 			throw InvalidInputException("quackapi_openapi_macros needs the name of a schema for the macros");
+		}
+		// "temp"."getenv" and "main"."getenv" are found where nothing but getenv is written. A name that is a
+		// database's means its schema main.
+		bool searched = DatabaseManager::Get(context).GetDatabase(context, Identifier(schema)) != nullptr;
+		for (auto &entry : ClientData::Get(context).catalog_search_path->Get()) {
+			searched = searched || entry.GetSchema() == schema;
+		}
+		if (searched) {
+			throw InvalidInputException(
+			    "quackapi_openapi_macros needs a schema of its own for the macros, such as 'shop'. In \"%s\" an "
+			    "operation "
+			    "with the name of another function, such as getenv, would be called in its place",
+			    schema);
 		}
 		if (!base_url_p.IsNull()) {
 			base_url = base_url_p.ToString();
@@ -124,6 +151,7 @@ public:
 		yyjson_val *key, *item;
 		yyjson_obj_foreach(yyjson_obj_get(root, "paths"), index, count, key, item) {
 			for (auto method : {"get", "put", "post", "delete", "options", "head", "patch"}) {
+				context.BlockingInterruptCheck();
 				auto path_item = Resolve(item);
 				auto operation = yyjson_obj_get(path_item, method);
 				if (yyjson_is_obj(operation)) {
@@ -174,6 +202,14 @@ private:
 		return yyjson_equals_str(type, name);
 	}
 
+	//! False when one operation has led to too many schemas.
+	bool MayLook() {
+		if (++schemas % 1000 == 0) {
+			context.BlockingInterruptCheck();
+		}
+		return schemas <= MAX_SCHEMAS;
+	}
+
 	//! What a value can be, looking into anyOf, oneOf and allOf: objects, other things, or both.
 	struct Kinds {
 		bool object = false;
@@ -182,7 +218,7 @@ private:
 	Kinds KindsOf(yyjson_val *described, int depth = 0) {
 		Kinds kinds;
 		described = Resolve(described);
-		if (depth > MAX_REFERENCES || ++schemas > MAX_SCHEMAS) {
+		if (depth > MAX_REFERENCES || !MayLook()) {
 			return kinds;
 		}
 		bool combined = false;
@@ -226,18 +262,30 @@ private:
 		}
 		for (auto holder : {operation, path_item, root}) {
 			auto server = yyjson_arr_get_first(yyjson_obj_get(holder, "servers"));
-			auto url = QuackapiJsonString(yyjson_obj_get(server, "url"));
-			size_t index, count;
-			yyjson_val *key, *variable;
-			yyjson_obj_foreach(yyjson_obj_get(server, "variables"), index, count, key, variable) {
-				url = StringUtil::Replace(url, "{" + QuackapiJsonString(key) + "}",
-				                          QuackapiJsonString(yyjson_obj_get(variable, "default")));
-			}
+			auto variables = yyjson_obj_get(server, "variables");
+			string url;
+			// Once, and not in what a variable stands for: variables that name each other could fill the memory.
+			SplitPath(
+			    QuackapiJsonString(yyjson_obj_get(server, "url")), [&](const string &text) { url += text; },
+			    [&](const string &name) {
+				    auto variable = yyjson_obj_getn(variables, name.data(), name.size());
+				    url += variable ? QuackapiJsonString(yyjson_obj_get(variable, "default")) : "{" + name + "}";
+				    if (url.size() > MAX_ADDRESS) {
+					    throw InvalidInputException("The address of a server in the document is too long");
+				    }
+			    });
 			if (IsAddress(url)) {
 				return url;
 			}
 		}
 		throw InvalidInputException("The document names no server with a full address. Pass base_url := 'https://…'");
+	}
+
+	void CountBytes(const string &text) {
+		written_bytes += text.size();
+		if (written_bytes > MAX_WRITTEN_BYTES) {
+			throw InvalidInputException("The document describes too much: its macros need more than 64 MB");
+		}
 	}
 
 	Operation Generate(const string &path, const string &method, yyjson_val *path_item, yyjson_val *operation) {
@@ -247,17 +295,22 @@ private:
 		result.method = StringUtil::Upper(method);
 		result.path = path;
 		result.summary = QuackapiJsonString(yyjson_obj_get(operation, "summary"));
+		CountBytes(result.summary);
 		const auto server = ServerOf(path_item, operation);
 		left_out.clear();
 		schemas = 0;
 		try {
-			result.statement = Value(Statement(result, server, path_item, operation));
+			auto statement = Statement(result, server, path_item, operation);
+			CountBytes(statement);
+			result.statement = Value(std::move(statement));
 		} catch (const CannotCall &problem) {
 			result.note = Value("no macro: " + problem.reason);
 			return result;
 		}
 		if (!left_out.empty()) {
-			result.note = Value("left out: " + StringUtil::Join(left_out, ", "));
+			const auto note = "left out: " + StringUtil::Join(left_out, ", ");
+			CountBytes(note);
+			result.note = Value(note);
 		}
 		return result;
 	}
@@ -267,7 +320,10 @@ private:
 			throw CannotCall {"its path does not start with /"};
 		}
 		vector<Argument> arguments;
-		std::set<string> taken = {"auth", "base_url", "timeout_ms", "retries"};
+		if (target.path.size() > MAX_ADDRESS) {
+			throw CannotCall {"its path is too long"};
+		}
+		taken_names_t taken = {{"auth", 1}, {"base_url", 1}, {"timeout_ms", 1}, {"retries", 1}};
 		ReadParameters(target.path, path_item, operation, taken, arguments);
 		auto body = ReadBody(operation, taken, arguments);
 
@@ -308,12 +364,12 @@ private:
 		       ", timeout_ms := \"timeout_ms\", retries := \"retries\")";
 	}
 
-	void AddArgument(vector<Argument> &arguments, std::set<string> &taken, Argument argument) {
+	void AddArgument(vector<Argument> &arguments, taken_names_t &taken, Argument argument) {
 		argument.column = QuackapiQuoteIdentifier(TakeName(taken, SafeName(argument.wire_name)));
 		arguments.push_back(std::move(argument));
 	}
 
-	void ReadParameters(const string &path, yyjson_val *path_item, yyjson_val *operation, std::set<string> &taken,
+	void ReadParameters(const string &path, yyjson_val *path_item, yyjson_val *operation, taken_names_t &taken,
 	                    vector<Argument> &arguments) {
 		// The names in the path first, in the order in which one reads them.
 		std::set<string> in_path;
@@ -345,7 +401,7 @@ private:
 		}
 	}
 
-	void ReadParameter(const string &place, const string &name, yyjson_val *parameter, std::set<string> &taken,
+	void ReadParameter(const string &place, const string &name, yyjson_val *parameter, taken_names_t &taken,
 	                   vector<Argument> &arguments) {
 		auto described = Resolve(yyjson_obj_get(parameter, "schema"));
 		const auto style = QuackapiJsonString(yyjson_obj_get(parameter, "style"));
@@ -391,7 +447,7 @@ private:
 	}
 
 	//! Adds the arguments of the body. Returns the arguments of quackapi_fetch that send it, or "".
-	string ReadBody(yyjson_val *operation, std::set<string> &taken, vector<Argument> &arguments) {
+	string ReadBody(yyjson_val *operation, taken_names_t &taken, vector<Argument> &arguments) {
 		auto declared = yyjson_obj_get(operation, "requestBody");
 		auto request_body = Resolve(declared);
 		if (declared && !request_body) {
@@ -425,7 +481,8 @@ private:
 		const auto content_type = ", content_type := " + Literal(type);
 
 		vector<Argument> fields;
-		if ((IsJson(type) || IsForm(type)) && ReadFields(described, 0, fields) && !fields.empty()) {
+		unordered_map<string, idx_t> known;
+		if ((IsJson(type) || IsForm(type)) && ReadFields(described, 0, fields, known) && !fields.empty()) {
 			vector<string> parts;
 			for (auto &field : fields) {
 				if (IsForm(type) && field.json) {
@@ -479,27 +536,27 @@ private:
 	}
 
 	//! The properties of an object. False when the schema says more than that, so the body has to come as a whole.
-	bool ReadFields(yyjson_val *described, int depth, vector<Argument> &fields) {
+	//! `known` has the place of each name in `fields`.
+	bool ReadFields(yyjson_val *described, int depth, vector<Argument> &fields, unordered_map<string, idx_t> &known) {
 		described = Resolve(described);
-		if (!described || depth > MAX_REFERENCES || ++schemas > MAX_SCHEMAS || yyjson_obj_get(described, "oneOf") ||
+		if (!described || depth > MAX_REFERENCES || !MayLook() || yyjson_obj_get(described, "oneOf") ||
 		    yyjson_obj_get(described, "anyOf")) {
 			return false;
 		}
 		size_t index, count;
 		yyjson_val *key, *property;
 		yyjson_arr_foreach(yyjson_obj_get(described, "allOf"), index, count, property) {
-			if (!ReadFields(property, depth + 1, fields)) {
+			if (!ReadFields(property, depth + 1, fields, known)) {
 				return false;
 			}
 		}
 		yyjson_obj_foreach(yyjson_obj_get(described, "properties"), index, count, key, property) {
 			property = Resolve(property);
 			const auto name = QuackapiJsonString(key);
-			bool known = IsTrue(property, "readOnly");
-			for (auto &field : fields) {
-				known = known || field.wire_name == name;
+			if (!MayLook()) {
+				return false;
 			}
-			if (known) {
+			if (IsTrue(property, "readOnly") || !known.emplace(name, fields.size()).second) {
 				continue;
 			}
 			Argument field;
@@ -510,8 +567,9 @@ private:
 			fields.push_back(std::move(field));
 		}
 		yyjson_arr_foreach(yyjson_obj_get(described, "required"), index, count, property) {
-			for (auto &field : fields) {
-				field.required = field.required || field.wire_name == QuackapiJsonString(property);
+			auto field = known.find(QuackapiJsonString(property));
+			if (field != known.end()) {
+				fields[field->second].required = true;
 			}
 		}
 		return true;
@@ -649,7 +707,9 @@ private:
 	const string schema;
 	string base_url;
 	string auth;
-	std::set<string> names;
+	taken_names_t names;
+	idx_t written_bytes = 0;
+	ClientContext &context;
 	vector<string> left_out;
 	idx_t schemas = 0;
 };
@@ -677,7 +737,8 @@ unique_ptr<LocalTableFunctionState> MacrosInit(ExecutionContext &, TableFunction
 	return make_uniq<MacrosState>();
 }
 
-OperatorResultType MacrosPerRow(ExecutionContext &, TableFunctionInput &data, DataChunk &input, DataChunk &output) {
+OperatorResultType MacrosPerRow(ExecutionContext &context, TableFunctionInput &data, DataChunk &input,
+                                DataChunk &output) {
 	auto &state = data.local_state->Cast<MacrosState>();
 	while (state.row < input.size()) {
 		if (!state.read) {
@@ -687,7 +748,8 @@ OperatorResultType MacrosPerRow(ExecutionContext &, TableFunctionInput &data, Da
 			state.operations.clear();
 			if (!argument(0).IsNull() && !argument(1).IsNull()) {
 				state.operations =
-				    Generator(argument(0).ToString(), argument(1).ToString(), argument(2), argument(3)).Run();
+				    Generator(context.client, argument(0).ToString(), argument(1).ToString(), argument(2), argument(3))
+				        .Run();
 			}
 			state.next = 0;
 			state.read = true;

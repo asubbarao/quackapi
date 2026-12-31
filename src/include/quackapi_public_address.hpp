@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/common/string.hpp"
+#include "duckdb/main/http/http_util.hpp"
 
 namespace duckdb {
 
@@ -23,5 +24,9 @@ bool QuackapiResolveAddress(const string &host, bool allow_private, string &ip, 
 //! Whether an address that a stranger names may be fetched: https, and every address of its host is public. That a name
 //! can point elsewhere a moment later does no harm over https, where the server must have a certificate for the name.
 bool QuackapiIsPublicHttps(const string &url);
+
+//! Parameters for DuckDB's HTTP client that check the certificate whatever the settings say, follow no redirect and
+//! keep no connection.
+unique_ptr<HTTPParams> QuackapiVerifiedParameters(DatabaseInstance &db, const string &url);
 
 } // namespace duckdb
