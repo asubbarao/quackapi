@@ -429,10 +429,10 @@ and testing the code that no test reached ([#135]).
   routes that are one `postgres_query` call skip most of DuckDB's planning ([#87]).
 - Requests that write to the same SQLite file through `sqlite_query` routes wait for each other inside the server and
   go on the moment the one before has committed. They used to sleep and look again, as SQLite makes connections do,
-  which left the file unused most of the time: with eight workers, inserts, updates and deletes are about a third
-  faster, and the slowest 1% take 25 ms instead of 90.
+  which left the file unused most of the time: with eight workers and 32 clients, inserts, updates and deletes are
+  about twice as fast, and the slowest 1% take 12 to 19 ms instead of 65 to 68.
 - An upload route that reads fields of its file, as in `$file.filename` and `$file.content`, no longer copies the whole
-  file for each field it reads. A 1 MB upload is about 30% faster.
+  file for each field it reads. A 1 MB upload is about 35% faster.
 - A route that is one `postgres_query` or `mysql_query` call keeps its connection for the next request also when its
   statement calls `encode`, `decode`, `sha256` and the other functions that only turn text or bytes into text or bytes.
   Such a route reset its connection after every request before.
