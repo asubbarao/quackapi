@@ -166,8 +166,8 @@ FROM quackapi_oauth_clients();                      -- assistants that have regi
   what to look at.
 - An assistant can also name itself by an `https://` address instead of registering. For that, quackapi has to call it:
   `LOAD httpfs` or `curl_httpfs`. Only public addresses are called.
-- From one network, a minute allows 20 tries of a password and 20 registrations; one user name allows 10 tries. Behind a
-  proxy, set `trusted_proxies`, or everybody shares these. Someone who guesses at a name can keep its owner from signing
+- From one network, a minute allows 20 tries of a password, 20 registrations and 10 lookups of assistants that name
+  themselves by an address and are not known yet; one user name allows 10 tries. Behind a proxy, set `trusted_proxies`, or everybody shares these. Someone who guesses at a name can keep its owner from signing
   in for that time, but not from using what is connected already.
 - Tested with the official MCP Python client, not with a hosted assistant.
 

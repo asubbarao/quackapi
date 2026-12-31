@@ -116,6 +116,11 @@ Value QuackapiReceiptValue(const QuackapiHttpFetchResult &result);
 int64_t QuackapiPositiveSetting(ClientContext &context, const string &name, int64_t fallback);
 int64_t QuackapiNonNegativeSetting(ClientContext &context, const string &name, int64_t fallback);
 
+//! For one https:// request that depends on whom it reaches: the certificate is checked, whatever httpfs is set to,
+//! redirects are not followed, and nothing is tried twice.
+unique_ptr<HTTPParams> QuackapiCheckedHttpParams(DatabaseInstance &db, HTTPUtil &http_util, const string &url,
+                                                 int64_t timeout_ms);
+
 //! An http:// request whose answer is read while it arrives.
 struct QuackapiPlainExchange {
 	//! Called once, before the body. An answer without a body may leave it out.

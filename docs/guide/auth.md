@@ -293,6 +293,7 @@ SELECT $claims_username AS name, $claims_role AS role;
 - Compare `$claims_sub`, or `$claims_email` where `$claims_email_verified = 'true'`. A user name or a display name can
   be changed, and someone else can then take it.
 - Every value is text, and `NULL` when the provider did not send it.
+- A column with the name of a copied claim replaces it, whatever the case of the letters. `NULL` removes it.
 - A query that fails, or that returns two rows, lets nobody in.
 - Someone who loses their row keeps a session that has already started until it expires. Lower `EXPIRES` to shorten
   that.

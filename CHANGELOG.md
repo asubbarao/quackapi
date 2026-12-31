@@ -8,6 +8,19 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 
 ### Security
 
+- Calls over `https://` to an identity provider (`JWKS`, `CREATE LOGIN`, assistants that name themselves by an address),
+  `public_only` calls and webhooks work with DuckDB 2.0's `httpfs`. It refused each of them, because of how quackapi
+  asked it to check the certificate. The certificate is still always checked.
+- An answer over `https://` from a provider or an assistant's address is cut off at its limit. It used to be read into
+  memory whole, so a stranger's address could fill the server's memory.
+- `OAUTH SERVER`: a code gives no tokens when, since the user said yes, they were deleted, got a new password or lost
+  their row in `ALLOW`, or when the scheme got other `USERS` or another `ISSUER`. The tokens have only the scopes that
+  the user still has.
+- `OAUTH SERVER`: one network can no longer keep everybody else from connecting an assistant that names itself by an
+  address, by naming slow addresses.
+- `OAUTH SERVER`: accents piled on one letter of an assistant's name no longer cover the rest of the consent page.
+- `CREATE LOGIN`: a column of `ALLOW` replaces the provider's claim of that name in any case. `"Role"` used to stand
+  beside the provider's `role`.
 - `hide_errors` also covers the database's words in 409 and 422 answers of routes, table APIs and GraphQL, which could
   hold SQL and stored values.
 - `ROLLBACK` takes back what `CREATE`, `ALTER` and `DROP` of routes, policies, logins and every other definition

@@ -70,6 +70,8 @@ constexpr idx_t MAX_TOKEN_BYTES = 8192;
 constexpr int AUTHORIZE_LIMIT = 60;
 constexpr int REGISTER_LIMIT = 20;
 constexpr int TOKEN_LIMIT = 300;
+//! Descriptions of clients that are not known yet. Each can keep one of the MAX_DOCUMENT_FETCHES busy for seconds.
+constexpr int DOCUMENT_LIMIT = 10;
 constexpr int PASSWORD_LIMIT = 20;
 //! Per user name and minute, wherever the guesses come from.
 constexpr int PASSWORD_NAME_LIMIT = 10;
@@ -201,7 +203,7 @@ bool IsResource(const string &named, const QuackapiAuth &auth) {
 string DisplayName(const string &name) {
 	const auto text = QuackapiValidUtf8(name);
 	string out;
-	idx_t characters = 0;
+	idx_t characters = 0, marks = 0;
 	for (idx_t i = 0; i < text.size() && characters < MAX_NAME_CHARACTERS;) {
 		const auto first = static_cast<unsigned char>(text[i]);
 		const idx_t size = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
@@ -214,8 +216,14 @@ string DisplayName(const string &name) {
 		                    (code >= 0x180b && code <= 0x180f) || (code >= 0x200b && code <= 0x200f) ||
 		                    (code >= 0x2028 && code <= 0x202e) || (code >= 0x2060 && code <= 0x206f) ||
 		                    code == 0x3164 || (code >= 0xfe00 && code <= 0xfe0f) || code == 0xfeff || code == 0xffa0 ||
-		                    (code >= 0xfff0 && code <= 0xfffb) || code >= 0xe0000;
-		if (!hidden) {
+		                    (code >= 0xfff0 && code <= 0xfffb) || (code >= 0x1d173 && code <= 0x1d17a) ||
+		                    code >= 0xe0000;
+		// Accents. A pile of them covers the lines above and below.
+		const bool mark = (code >= 0x300 && code <= 0x36f) || (code >= 0x483 && code <= 0x489) ||
+		                  (code >= 0x1ab0 && code <= 0x1aff) || (code >= 0x1dc0 && code <= 0x1dff) ||
+		                  (code >= 0x20d0 && code <= 0x20ff) || (code >= 0xfe20 && code <= 0xfe2f);
+		marks = mark ? marks + 1 : hidden ? marks : 0;
+		if (!hidden && marks <= 2) {
 			out += text.substr(i, size);
 			characters++;
 		}
@@ -287,7 +295,10 @@ struct Pending {
 struct Code {
 	Pending request;
 	User user;
+	//! The scheme's name, USERS and resource when the user said yes, as in Grant.
 	string auth_name;
+	string users;
+	string resource;
 	int64_t created_at = 0;
 	string grant_id;
 	bool replayed = false;
@@ -1011,6 +1022,9 @@ private:
 		if (!CanFetchDocuments()) {
 			return "This server cannot look up assistants by address. The assistant has to register instead.";
 		}
+		if (!Allowed("document", network, DOCUMENT_LIMIT)) {
+			return "Too many new assistants were looked up from your network. Try again in a minute.";
+		}
 		if (registry.fetching.fetch_add(1) >= MAX_DOCUMENT_FETCHES) {
 			registry.fetching--;
 			return "The server is busy. Try again in a moment.";
@@ -1040,12 +1054,27 @@ private:
 		if (yyjson_obj_get(root, "client_secret") || (method && QuackapiJsonString(method) != "none")) {
 			return "The assistant wants to identify itself in a way that this server does not know.";
 		}
+		if (!Offers(root, "grant_types", "authorization_code") || !Offers(root, "response_types", "code")) {
+			return "The assistant does not sign users in the way this server does.";
+		}
 		client.id = url;
 		if (!ReadClient(root, client).empty()) {
 			return "The description of the assistant has no usable redirect address.";
 		}
 		registry.KeepDocument(client, MaxAge(answer.headers));
 		return "";
+	}
+
+	//! Whether a list of the client's metadata has `value`. One that is left out has the default, which is ours.
+	static bool Offers(yyjson_val *root, const char *list, const char *value) {
+		auto values = yyjson_obj_get(root, list);
+		bool found = !values;
+		size_t index, count;
+		yyjson_val *entry;
+		yyjson_arr_foreach(values, index, count, entry) {
+			found = found || QuackapiJsonString(entry) == value;
+		}
+		return found;
 	}
 
 	static int64_t MaxAge(const HTTPHeaders &headers) {
@@ -1134,6 +1163,8 @@ private:
 			            "<p><a href=\"" + Html(BackWithError(request, error)) + "\">Go back to " +
 			                Html(HostOf(request.redirect_uri)) + "</a></p>");
 		}
+		// Checked, and up to 16 KB for each request that waits.
+		request.client.redirect_uris.clear();
 		request.scope = KnownScopes(query["scope"]);
 
 		auto browser = BrowserCookie();
@@ -1247,6 +1278,8 @@ private:
 		code.request.scope = Common(request.scope, user.Scopes());
 		code.user = std::move(user);
 		code.auth_name = auth.name;
+		code.users = UsersOf(auth);
+		code.resource = auth.audience;
 		code.created_at = Now();
 		const auto text = registry.AddCode(std::move(code));
 		Redirect(res, Back(request, {{"code", text}, {"state", request.state}, {"iss", auth.issuer}}));
@@ -1452,14 +1485,14 @@ private:
 			    return known.request.client.id == form["client_id"] &&
 			           (!form.Has("redirect_uri") || form["redirect_uri"] == known.request.redirect_uri) &&
 			           verifier.size() >= 43 && verifier.size() <= 128 &&
-			           QuackapiConstantTimeEquals(Hash(verifier), known.request.challenge) &&
-			           StringUtil::CIEquals(known.auth_name, auth.name);
+			           QuackapiConstantTimeEquals(Hash(verifier), known.request.challenge) && IsOurs(auth, known);
 		    },
 		    code, replayed);
 		if (!replayed.empty()) {
 			registry.Revoke(db, replayed);
 		}
-		if (!taken) {
+		// A code lasts a minute, in which the user can be deleted or get a new password.
+		if (!taken || !StillWelcome(code.user)) {
 			return Refuse(res, 400, "invalid_grant", refused);
 		}
 		Grant grant;
@@ -1470,7 +1503,7 @@ private:
 		grant.client_id = code.request.client.id;
 		grant.client_name = code.request.client.name;
 		grant.user = code.user;
-		grant.scope = code.request.scope;
+		grant.scope = Common(code.request.scope, code.user.Scopes());
 		grant.created_at = Now();
 		const auto family = QuackapiRandomToken();
 		grant.family = Hash(family);
@@ -1586,8 +1619,9 @@ private:
 	}
 
 public:
-	//! Whether the scheme, as it is now, stands behind the grant.
-	static bool IsOurs(const QuackapiAuth &auth, const Grant &grant) {
+	//! Whether the scheme, as it is now, stands behind the grant or the code.
+	template <class GIVEN>
+	static bool IsOurs(const QuackapiAuth &auth, const GIVEN &grant) {
 		return StringUtil::CIEquals(grant.auth_name, auth.name) && grant.users == UsersOf(auth) &&
 		       grant.resource == auth.audience;
 	}
