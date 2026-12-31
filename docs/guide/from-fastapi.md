@@ -78,7 +78,8 @@ WebSocket is one open request for as long as it lasts.
 after each. The request that found it down goes on to the next server, whatever its method, because nobody has seen it.
 
 **A server that took the request and gave no whole answer** may have acted on it. So only `GET`, `HEAD` and `OPTIONS` are
-sent once more, to one other server. A `POST`, `PUT`, `PATCH` or `DELETE` gets a 502, and the client decides. A server
+sent once more, to one other server. A `POST`, `PUT`, `PATCH` or `DELETE` gets a 502, and the client decides. A `GET`
+route that writes can therefore write twice, so give it another method. A server
 that does this three times in a row is left out as well.
 
 An answer is only asked for again while none of it has reached the client. That holds for answers up to 1 MB that say

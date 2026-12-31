@@ -107,22 +107,25 @@ round trips.
 ## What changed since the run of the day before
 
 Run `2026-12-25-full` measured commit `877c9df` and counted 119 faster, 23 slower and 11 too close to call. Four fixes and one change in the rig
-came between. Each was measured side by side with the build before it, 20 repeats, on one machine:
+came between. The two changes to uploads were measured again on 2026-12-31, 100 repeats, because the build before had 32 workers and the build after
+had 8 in the first measurement. The others had the same number on both sides, 20 repeats. All pairs ran on one machine:
 
-| Test | Change | Times FastAPI before | After | In this run |
-|---|---|---|---|---|
-| `upload 1 MB`, DuckDB | `83229a5` | 0.85 | 1.01 | |
-| `upload 1 MB`, DuckDB | `e731811` | 0.97 | 1.27 | 1.27 |
-| `body 1 MB`, DuckDB | `83229a5` | 1.18 | 1.35 | 1.36 |
-| `every type`, Postgres | `8a1556a` | 0.91 | 1.34 | 1.26 |
-| `every type with NULLs`, Postgres | `8a1556a` | 0.87 | 1.33 | 1.22 |
-| `delete a row`, SQLite | `95358b9` | 0.86 | 1.77 | 1.83 |
-| `insert a row`, SQLite | `95358b9` | 1.38 | 2.78 | 2.95 |
-| `update a row`, SQLite | `95358b9` | 1.40 | 2.76 | 2.83 |
+| Test | Change | Times FastAPI before | After | New build against old | 95% range | Run |
+|---|---|---|---|---|---|---|
+| `upload 1 MB`, DuckDB | `83229a5` | 1.11 | 1.26 | 1.14 | 1.12 to 1.17 | `2026-12-31-check` |
+| `body 1 MB`, DuckDB | `83229a5` | 1.41 | 1.44 | 1.04 | 0.97 to 1.10 | `2026-12-31-check` |
+| `body 100 KB`, DuckDB | `83229a5` | 1.44 | 1.46 | 1.00 | 0.96 to 1.01 | `2026-12-31-check` |
+| `upload 1 MB`, DuckDB | `e731811` | 1.24 | 1.72 | 1.36 | 1.32 to 1.40 | `2026-12-31-content` |
+| `body 1 MB`, DuckDB | `e731811` | 1.43 | 1.44 | 1.02 | 0.97 to 1.05 | `2026-12-31-content` |
+| `every type`, Postgres | `8a1556a` | 0.91 | 1.34 | | | `2026-12-26-pg-encode` |
+| `every type with NULLs`, Postgres | `8a1556a` | 0.87 | 1.33 | | | `2026-12-26-pg-encode` |
+| `delete a row`, SQLite | `95358b9` | 0.86 | 1.77 | | | `2026-12-26-sqlite-writes` |
+| `insert a row`, SQLite | `95358b9` | 1.38 | 2.78 | | | `2026-12-26-sqlite-writes` |
+| `update a row`, SQLite | `95358b9` | 1.40 | 2.76 | | | `2026-12-26-sqlite-writes` |
 
-In the three DuckDB rows the build before had 32 workers and the build after had 8, because of a mistake in the setup that is now corrected. That alone is worth
-about 10% on `upload 1 MB` and 15% on `body 1 MB` (8 workers beside 32 on one build, 8 repeats on 2026-12-30, and about 7% on the middle one of 32 tests), so the
-changes did less than these rows show. The last column is not affected.
+An earlier version of this table gave `83229a5` credit for `body 1 MB` (1.18 to 1.35). That was the worker count, not the change.
+The slowdown that `83229a5` repairs came with `35cda5a`. Run `2026-12-31-setback` puts it at 0.85 (0.84 to 0.87) on `upload 1 MB`, 0.97 (0.95 to 0.98) on
+`body 100 KB`, and nothing certain on `body 1 MB`.
 
 - `83229a5`: a check that runs before DuckDB's optimizer copied every value of a request twice more, also without any row policy. It came with `35cda5a`.
 - `e731811`: DuckDB copied the whole file for each field of it that a route reads, such as `$file.filename`. `$file.content` is now a parameter of its own.
