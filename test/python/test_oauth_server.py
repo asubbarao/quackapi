@@ -854,6 +854,28 @@ def check_slow_documents(site):
     site.alive("client ID addresses")
 
 
+def check_users_change(directory):
+    print("== check_users_change")
+    file, port = Path(directory) / "auth.sql", free_port()
+    auth = f"CREATE AUTH assistants AS OAUTH SERVER (ISSUER 'http://127.0.0.1:{port}', USERS %s);"
+    file.write_text(auth % "people")
+    sql = f"""{TABLES}{OPEN}
+CREATE AUTH people AS BASIC (SELECT hash FROM users WHERE name = $username);
+CREATE AUTH staff AS BASIC (SELECT hash FROM users WHERE name = $username AND name <> 'ann');
+CREATE ROUTE deploy POST '/deploy' AS SELECT count(*) AS n FROM quackapi_load('{file}');
+FROM quackapi_load('{file}');
+"""
+    with server(sql, port) as site:
+        client, _ = site.tokens()
+        code = site.browser().allow(client)["code"]
+        file.write_text(auth % "staff")
+        check(site.post("/deploy", {})[0] == 200, "the file loads")
+        status, body, _ = site.exchange(client, code)
+        check(status == 400 and body["error"] == "invalid_grant", f"a code of the users before: {status} {body}")
+        check("code" in site.browser().allow(client, "bob", "bob-pw"), "the new users sign in")
+        site.alive("a change of USERS")
+
+
 def main():
     global binary, extension
     binary, extension = sys.argv[1], str(Path(sys.argv[2]).resolve())
@@ -879,6 +901,7 @@ def main():
     check_login()
     with tempfile.TemporaryDirectory() as directory:
         check_restart(directory)
+        check_users_change(directory)
     if failures:
         sys.exit(f"{len(failures)} checks failed")
     print("oauth server checks passed")

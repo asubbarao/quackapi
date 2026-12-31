@@ -53,6 +53,10 @@ QuackapiRowStream::~QuackapiRowStream() {
 	connection->Interrupt();
 }
 
+bool QuackapiRowStream::SendsRowsAtOnce() const {
+	return state->at_once;
+}
+
 vector<string> QuackapiRowStream::DataNames() const {
 	vector<string> result;
 	for (auto col : control.DataColumns()) {

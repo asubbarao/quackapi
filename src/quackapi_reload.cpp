@@ -14,6 +14,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/hash.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
@@ -212,10 +213,32 @@ string AbsolutePath(FileSystem &fs, const string &path) {
 }
 
 //! A file that can't be read has a state too: when it is back, it has another one.
+constexpr idx_t MAX_FILE_BYTES = 64 * 1024 * 1024;
+
+string ReadText(FileHandle &file, idx_t size) {
+	string text;
+	text.resize(size);
+	idx_t done = 0;
+	while (done < size) {
+		const auto count = file.Read(&text[done], size - done);
+		if (count <= 0) {
+			break;
+		}
+		done += NumericCast<idx_t>(count);
+	}
+	text.resize(done);
+	return text;
+}
+
+//! Differs when the file does. DuckDB knows the time of a change to the second only, so that alone misses a second
+//! save.
 string StateOf(FileSystem &fs, const string &path) {
 	try {
 		auto file = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
-		return std::to_string(fs.GetFileSize(*file)) + " " + std::to_string(fs.GetLastModifiedTime(*file).value);
+		const auto size = NumericCast<idx_t>(fs.GetFileSize(*file));
+		const auto text = size > MAX_FILE_BYTES ? string() : ReadText(*file, size);
+		return std::to_string(size) + " " + std::to_string(fs.GetLastModifiedTime(*file).value) + " " +
+		       std::to_string(Hash(text.c_str(), text.size()));
 	} catch (const std::exception &ex) {
 		return "missing";
 	}
@@ -285,7 +308,6 @@ struct FileSet {
 private:
 	//! `place` is the .read, or without a line the file itself.
 	void ReadFile(FileSystem &fs, const QuackapiFilePlace &place, const string &path, vector<string> &open) {
-		constexpr idx_t MAX_FILE_BYTES = 64 * 1024 * 1024;
 		constexpr idx_t MAX_DEPTH = 32;
 		const auto shown = open.empty() ? place.shown : ShownInclude(place, path);
 		if (open.size() >= MAX_DEPTH || std::find(open.begin(), open.end(), path) != open.end()) {
@@ -300,16 +322,7 @@ private:
 			if (size > MAX_FILE_BYTES) {
 				throw InvalidInputException("%s has more than %llu bytes", shown, (unsigned long long)MAX_FILE_BYTES);
 			}
-			text.resize(size);
-			idx_t done = 0;
-			while (done < size) {
-				const auto count = file->Read(&text[done], size - done);
-				if (count <= 0) {
-					break;
-				}
-				done += NumericCast<idx_t>(count);
-			}
-			text.resize(done);
+			text = ReadText(*file, size);
 		} catch (const std::exception &ex) {
 			throw LoadError(place, ErrorData(ex));
 		}
@@ -463,6 +476,15 @@ public:
 		} catch (LoadError &error) {
 			NoteError(patterns, error);
 			throw;
+		} catch (const std::exception &ex) {
+			ErrorData error(ex);
+			if (stopped() || error.Type() == ExceptionType::INTERRUPT || files.files.empty()) {
+				throw;
+			}
+			// Such as a full disk at the commit.
+			const LoadError failed(WholeFile(), ErrorData(error.Type(), error.RawMessage()));
+			NoteError(patterns, failed);
+			throw failed;
 		}
 	}
 
@@ -1034,6 +1056,8 @@ private:
 			}
 			if (definition.key.first == typeid(QuackapiAuth)) {
 				copy.state->KeepAuthVersion(definition.name, live);
+			} else if (definition.key.first == typeid(QuackapiMount)) {
+				copy.state->KeepMountTargets(definition.name, live);
 			} else if (definition.key.first == typeid(QuackapiLoginOptions)) {
 				same_logins.insert(definition.key.second);
 			}

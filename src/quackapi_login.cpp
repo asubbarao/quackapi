@@ -1031,8 +1031,8 @@ void CheckAllow(DatabaseInstance &db, const QuackapiLoginOptions &login) {
 	if (login.allow_sql.empty()) {
 		return;
 	}
-	Connection con(db);
-	auto prepared = con.Prepare(login.allow_sql);
+	QuackapiCheckConnection check(db);
+	auto prepared = (*check).Prepare(login.allow_sql);
 	if (prepared->HasError()) {
 		throw InvalidInputException("Invalid ALLOW query of login \"%s\": %s", login.name, prepared->GetError());
 	}

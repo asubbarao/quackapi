@@ -588,6 +588,8 @@ public:
 	void CopyDefinitions(QuackapiState &from);
 	//! Says that this scheme is the same as in `from`, so that streams it opened stay open.
 	void KeepAuthVersion(const string &name, QuackapiState &from);
+	//! The mount has not changed, so what `from` knows about its targets still holds.
+	void KeepMountTargets(const string &name, QuackapiState &from);
 	//! Tells the servers that all routes may be other ones.
 	void TellServersOfReload(const vector<string> &dropped) {
 		TellServers(dropped, SnapshotRoutes());

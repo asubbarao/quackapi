@@ -864,9 +864,15 @@ bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 			UnpackRequest(get(5), job);
 			job.accept = get(6).GetValue<string>();
 			job.tenant = get(7).GetValue<string>();
+			// The handler runs with the route, the policies and the views of one moment, as a request does.
+			const QuackapiRequestDefinitions definitions(state.DefinitionGate(), false);
+			routes = state.LiveRoutes();
 			auto route = std::find_if(routes->begin(), routes->end(), [&](const QuackapiRoute &entry) {
 				return StringUtil::CIEquals(entry.name, job.route);
 			});
+			if (route == routes->end()) {
+				throw InvalidInputException("the job's route was dropped");
+			}
 			started = !lease->Stopped();
 			if (started) {
 				outcome = run_handler(db, *route, job, *lease);

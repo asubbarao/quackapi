@@ -205,6 +205,21 @@ void QuackapiState::KeepAuthVersion(const string &name, QuackapiState &from) {
 	auth_versions[name] = version;
 }
 
+void QuackapiState::KeepMountTargets(const string &name, QuackapiState &from) {
+	QuackapiMount known;
+	{
+		std::lock_guard<std::mutex> lock(from.mounts_mutex);
+		if (!GetNamed(from.mounts, name, known)) {
+			return;
+		}
+	}
+	std::lock_guard<std::mutex> lock(mounts_mutex);
+	auto mount = FindNamed(mounts, name);
+	if (mount != mounts.end()) {
+		mount->targets = known.targets;
+	}
+}
+
 void QuackapiState::PublishRoutes() {
 	// Caller holds routes_mutex.
 	routes_live = make_shared_ptr<const vector<QuackapiRoute>>(routes);

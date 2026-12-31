@@ -35,12 +35,13 @@ public:
 
 	//! Takes the rows of one chunk and appends every message that is ready.
 	void Append(DataChunk &chunk, string &out);
+	//! Appends the rows that wait for a batch to fill up.
+	void WriteBatch(string &out);
 	//! Appends the remaining rows and the end-of-stream marker.
 	void Finish(string &out);
 
 private:
 	void WriteSchema(string &out);
-	void WriteBatch(string &out);
 
 	ClientContext &context;
 	ClientProperties properties;

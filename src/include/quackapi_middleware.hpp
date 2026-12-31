@@ -150,6 +150,7 @@ public:
 	}
 
 private:
+	bool HasNow(QuackapiMiddlewarePhase phase, const string &group_name);
 	vector<QuackapiMiddleware> SnapshotNow(QuackapiMiddlewarePhase phase, const string &group_name);
 
 	std::mutex mutex;

@@ -45,6 +45,8 @@ struct QuackapiDefinitionView {
 	//! Set before `is_retired`, and never changed.
 	std::unique_ptr<QuackapiDefinitionCopy> old;
 	std::atomic<bool> is_retired {false};
+	//! Views and macros changed under the requests that still run, because they took too long to wait for.
+	std::atomic<bool> catalog_moved {false};
 };
 
 //! Where requests get their view. Shared with the servers.
@@ -55,8 +57,8 @@ public:
 
 	//! New requests wait from here until Open().
 	void Close();
-	//! False when some are still running after this time.
-	bool WaitForRequests(std::chrono::milliseconds patience);
+	//! At most this long. Whoever runs longer has its catalog changed under it.
+	void WaitForRequests(std::chrono::milliseconds patience);
 	void Open();
 	//! The requests that have started so far read `old` from now on.
 	void Retire(std::unique_ptr<QuackapiDefinitionCopy> old);
@@ -72,7 +74,8 @@ private:
 	std::shared_ptr<QuackapiDefinitionView> current = std::make_shared<QuackapiDefinitionView>();
 };
 
-//! One request, on the thread that runs it. A call within a request reads what that request reads.
+//! One request, or one turn of a stream or job, on the thread that runs it. A call within a request reads what that
+//! request reads.
 class QuackapiRequestDefinitions {
 public:
 	//! `within_request`: a handler sent it, so waiting for the gate could mean waiting for itself.
@@ -83,6 +86,12 @@ public:
 
 	//! Stops counting as running, because this request is about to change the definitions itself. From any thread.
 	void LetGo();
+	//! Ends the request's view early: from here on it reads the live definitions, as a session that goes on for hours
+	//! must.
+	void End();
+	//! Whether views and macros have changed since the request of this thread began, so that policies it applied, or
+	//! still knows, may miss a table that a view now reads. Returns once the new definitions are there to compare with.
+	static bool CatalogMoved();
 
 	//! What a registry has to answer from instead, or null. Ask after reading: a swap marks the view first.
 	static QuackapiState *Old(const QuackapiState &state);

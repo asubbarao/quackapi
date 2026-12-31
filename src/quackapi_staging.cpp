@@ -30,9 +30,10 @@ void QuackapiDefinitionGate::Close() {
 	closed = true;
 }
 
-bool QuackapiDefinitionGate::WaitForRequests(std::chrono::milliseconds patience) {
+void QuackapiDefinitionGate::WaitForRequests(std::chrono::milliseconds patience) {
 	std::unique_lock<std::mutex> lock(mutex);
-	return changed.wait_for(lock, patience, [&] { return current->requests == 0; });
+	changed.wait_for(lock, patience, [&] { return current->requests == 0; });
+	current->catalog_moved = true;
 }
 
 void QuackapiDefinitionGate::Open() {
@@ -72,9 +73,17 @@ QuackapiRequestDefinitions::QuackapiRequestDefinitions(std::shared_ptr<QuackapiD
 }
 
 QuackapiRequestDefinitions::~QuackapiRequestDefinitions() {
+	End();
+}
+
+void QuackapiRequestDefinitions::End() {
+	if (!view) {
+		return;
+	}
 	if (counted) {
 		LetGo();
 	}
+	view.reset();
 	current_request = outer;
 }
 
@@ -94,6 +103,16 @@ void QuackapiRequestDefinitions::LetGo() {
 	if (last) {
 		gate->changed.notify_all();
 	}
+}
+
+bool QuackapiRequestDefinitions::CatalogMoved() {
+	if (!current_request || !current_request->view->catalog_moved) {
+		return false;
+	}
+	auto &gate = *current_request->gate;
+	std::unique_lock<std::mutex> lock(gate.mutex);
+	gate.changed.wait(lock, [&] { return !gate.closed; });
+	return true;
 }
 
 QuackapiState *QuackapiRequestDefinitions::Old(const QuackapiState &state) {

@@ -70,6 +70,7 @@ public:
 	}
 
 protected:
+	bool SendsRowsAtOnce() const;
 	vector<string> DataNames() const;
 	//! What goes before the first row.
 	virtual void Begin(string &out) {
@@ -144,6 +145,9 @@ public:
 protected:
 	void Write(DataChunk &chunk, string &out) override {
 		writer.Append(chunk, out);
+		if (SendsRowsAtOnce()) {
+			writer.WriteBatch(out);
+		}
 	}
 	void End(string &out) override {
 		writer.Finish(out);

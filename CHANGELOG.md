@@ -140,8 +140,8 @@ A third one, on the newest code:
   columns become claims. `CLAIMS 'a AS b'` renames one.
 - `quackapi_serve(8000, reload := 'app.sql')` follows your SQL file. Save it, and the running server has the new API at
   once, without dropping a connection. A file with a mistake leaves the API as it was, and rows are never touched.
-  `quackapi_load('app.sql')` does it once, for a deploy, and `quackapi_reloads()` says how it went.
-  [Guide](docs/guide/reload.md).
+  `quackapi_load('app.sql')` does it once, for a deploy, and `quackapi_reloads()` says how it went. A request or
+  WebSocket from before the change never gets past what the new file closes. [Guide](docs/guide/reload.md).
 - [`quackapi_run`](docs/guide/run-programs.md) runs a program from a handler without a shell, so no value from a request
   can become a command. Exit code, output and errors come back as columns. `quackapi_run_lines` returns the output line by
   line while the program runs, for example as server-sent events. Off until `SET GLOBAL quackapi_run_programs = […]`
@@ -531,6 +531,8 @@ and testing the code that no test reached ([#135]).
   that waits for another service no longer uses a processor core for that.
 - An idle server with `block := true` used a whole processor core, as did `quackapi_wait` and
   `quackapi_stop(wait := true)` while they waited.
+- `quackapi_check()` called a route with `PARAM … UPLOAD` broken, and a `BASIC` sign-in whose table has a policy. It now
+  also covers the `ALLOW` of a login.
 - A streamed answer (`FORMAT sse`, `stream := true`) that DuckDB was still working on ended after `query_timeout_ms` in
   total. That limits the wait for each piece, as documented, so a stream can go on for hours.
 - `FORMAT sse` on a busy server, or with `threads = 1`, held events back until many had come together.
