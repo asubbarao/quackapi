@@ -14,9 +14,9 @@
 //
 // DuckDB 2.0 also provides a managed transport pool. This explicit-client bridge
 // preserves QuackAPI's existing per-call reused_connection and per-host pool
-// counters. Query scheduling and I/O task ownership use the native scheduler.
-// The exception is an answer that is read while it arrives, which has a thread of
-// its own (quackapi_http_stream.cpp).
+// counters. Calls wait on threads of their own (quackapi_fetch_threads.hpp), because
+// DuckDB's async_threads are few and shared by the whole database. An answer that is
+// read while it arrives has a thread to itself (quackapi_http_stream.cpp).
 //
 // Never shell out to the curl binary. Never link libcurl into quackapi.
 //===----------------------------------------------------------------------===//

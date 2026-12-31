@@ -483,6 +483,9 @@ and testing the code that no test reached ([#135]).
 - A start without internet access took 8 to 10 seconds, and minutes where a firewall drops packets, because quackapi
   tried to download `curl_httpfs` many times. It takes 3 seconds at most now, and next to nothing when the connection is
   refused.
+- Calls to other services from many requests at once waited for each other: DuckDB's 16 `async_threads` made all of
+  them. They have [threads of their own](docs/guide/call-other-services.md#how-many-calls-at-once) now, and a request
+  that waits for another service no longer uses a processor core for that.
 - An idle server with `block := true` used a whole processor core, as did `quackapi_wait` and
   `quackapi_stop(wait := true)` while they waited.
 - A streamed answer (`FORMAT sse`, `stream := true`) that DuckDB was still working on ended after `query_timeout_ms` in

@@ -8982,6 +8982,24 @@ static bool ChangesData(StatementType type) {
 	       type == StatementType::DELETE_STATEMENT || type == StatementType::MERGE_INTO_STATEMENT;
 }
 
+//! What DuckDB's Query() and Execute() do with a submitted statement, but at rest while DuckDB's threads work for it.
+//! Query() and Execute() look for work without a pause then, which costs a whole core for each request whose handler
+//! waits for another server.
+static unique_ptr<QueryResult> CompleteAtRest(unique_ptr<QueryResult> result) {
+	result->Materialize();
+	while (!result->HasError()) {
+		const auto state = result->ExecuteTask();
+		if (IsTerminal(state)) {
+			break;
+		}
+		if (state != QueryResultState::NOT_READY) {
+			result->WaitForTask();
+		}
+	}
+	result->Complete();
+	return result;
+}
+
 //! Runs a handler that changes data, writes the response, and only then commits, so that an answer that cannot be made
 //! or sent undoes the change. An error in the result comes from the handler or the commit, and nothing is written.
 unique_ptr<QueryResult> QuackapiHttpServer::AnswerThenCommit(QuackapiRequestRun &run, QuackapiRouteRun &route,
@@ -9185,7 +9203,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			auto execute = [&]() {
 				QueryParameters parameters;
 				parameters.statement_args = named_values;
-				return con.context->Query(signature->statement->Copy(), parameters);
+				return CompleteAtRest(con.context->Submit(signature->statement->Copy(), parameters));
 			};
 			auto plan_and_run = [&]() {
 				run.execution_path = QuackapiExecutionPath::PLANNED;
@@ -9243,8 +9261,9 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		} else {
 			run.execution_path = QuackapiExecutionPath::REPLANNED;
 			auto run_prepared = [&]() {
-				result = run_handler(ChangesData(prepared->GetStatementType()),
-				                     [&]() -> unique_ptr<QueryResult> { return prepared->Execute(named_values); });
+				result = run_handler(ChangesData(prepared->GetStatementType()), [&]() -> unique_ptr<QueryResult> {
+					return CompleteAtRest(prepared->Submit(named_values));
+				});
 			};
 			run_prepared();
 			repeat_when_lost(may_repeat, [&]() {

@@ -13,6 +13,6 @@ SELECT count(*) <= 256 FROM quackapi_http_pool();
 true
 
 query I
-SELECT coalesce(sum(idle), 0) <= 256 FROM quackapi_http_pool();
+SELECT coalesce(sum(idle), 0) <= 512 FROM quackapi_http_pool();
 ----
 true

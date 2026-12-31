@@ -1,4 +1,5 @@
 #include "quackapi_http_fetch.hpp"
+#include "quackapi_fetch_threads.hpp"
 #include "quackapi_http_retry.hpp"
 #include "quackapi_queue.hpp"
 #include "quackapi_limits.hpp"
@@ -320,14 +321,14 @@ struct ScopedOutboundContext {
 	ClientContext *previous;
 };
 
-constexpr idx_t MAX_IDLE_PER_HOST = 64;
-constexpr idx_t MAX_IDLE_TOTAL = 256;
+// About as many as are in use at the same time (quackapi_fetch_threads.cpp), or every burst would open connections only
+// to close them again.
+constexpr idx_t MAX_IDLE_PER_HOST = 256;
+constexpr idx_t MAX_IDLE_TOTAL = 512;
 constexpr idx_t MAX_POOL_HOSTS = 256;
 constexpr auto IDLE_POOL_TTL = std::chrono::minutes(5);
-// Concurrency cap when one chunk carries many independent calls. Kept at or below
-// MAX_IDLE_PER_HOST so a fan-out cannot dial more sockets than the pool will keep,
-// which would turn every burst into a churn of one-shot connections.
-constexpr idx_t MAX_OUTBOUND_FANOUT = 32;
+//! Of the rows of one quackapi_selfdispatch call. HTTP calls have quackapi_fetch_threads.hpp.
+constexpr idx_t MAX_SELFDISPATCH_FANOUT = 32;
 // Read/write: LLM upstreams are slow; the caller cancels. Connect stays short so
 // a dead peer (or CI loopback after stop) fails fast instead of parking a worker.
 constexpr time_t OUTBOUND_TIMEOUT_SECONDS = 600;
@@ -1091,24 +1092,7 @@ struct ScopedOutboundDeadline {
 	std::chrono::steady_clock::time_point previous;
 };
 
-//! Scalar callbacks cannot yield a pipeline. Their compatibility adapter uses
-//! the engine's async pool and participates in its drain instead of owning OS threads.
-class OutboundExecutorTask : public BaseExecutorTask {
-public:
-	OutboundExecutorTask(TaskExecutor &executor, std::function<void()> work)
-	    : BaseExecutorTask(executor), work(std::move(work)) {
-	}
-	void ExecuteTask() override {
-		work();
-	}
-	string TaskType() const override {
-		return "QuackapiOutbound";
-	}
-
-private:
-	std::function<void()> work;
-};
-
+//! Scalar callbacks cannot yield a pipeline. The calling thread takes part in the work.
 template <class PERFORM>
 void FanOutRequests(ClientContext &context, idx_t count, const vector<bool> &skip, vector<QuackapiHttpFetchResult> &out,
                     PERFORM &&perform) {
@@ -1127,43 +1111,17 @@ void FanOutRequests(ClientContext &context, idx_t count, const vector<bool> &ski
 		}
 	};
 
-	idx_t active = 0;
+	vector<idx_t> active;
 	for (idx_t i = 0; i < count; i++) {
 		if (!skip[i]) {
-			active++;
+			active.push_back(i);
 		}
 	}
-	if (active == 0) {
-		return;
-	}
-	if (active == 1) {
-		for (idx_t i = 0; i < count; i++) {
-			if (!skip[i]) {
-				run_one(i);
-			}
+	QuackapiFetchAtOnce(active.size(), [&](idx_t i) {
+		if (!context.IsInterrupted()) {
+			run_one(active[i]);
 		}
-		context.BlockingInterruptCheck();
-		return;
-	}
-
-	const idx_t n_tasks = active < MAX_OUTBOUND_FANOUT ? active : MAX_OUTBOUND_FANOUT;
-	std::atomic<idx_t> cursor {0};
-	TaskExecutor executor(context, TaskSchedulerType::ASYNC);
-	for (idx_t t = 0; t < n_tasks; t++) {
-		executor.ScheduleTask(make_uniq<OutboundExecutorTask>(executor, [&]() {
-			for (;;) {
-				context.BlockingInterruptCheck();
-				const idx_t i = cursor.fetch_add(1);
-				if (i >= count) {
-					return;
-				}
-				if (!skip[i]) {
-					run_one(i);
-				}
-			}
-		}));
-	}
-	executor.WorkOnTasks();
+	});
 	context.BlockingInterruptCheck();
 }
 
@@ -1842,7 +1800,7 @@ void ExecScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 		return;
 	}
 
-	const idx_t wanted = active < MAX_OUTBOUND_FANOUT ? active : MAX_OUTBOUND_FANOUT;
+	const idx_t wanted = active < MAX_SELFDISPATCH_FANOUT ? active : MAX_SELFDISPATCH_FANOUT;
 	// A nested scalar bridge participates inline rather than waiting for another
 	// task in the same bounded async pool. Native table operators yield instead.
 	auto &scheduler = TaskScheduler::GetScheduler(context);
@@ -1952,6 +1910,9 @@ struct FetchTableGlobalState : public GlobalTableFunctionState {
 	std::function<bool(QuackapiHttpFetchResult &)> step;
 	bool ready = false;
 	bool finished = false;
+	ErrorData failure;
+	//! Runs `perform`. Last, so that it has ended before the others go.
+	QuackapiFetchInBackground waiting;
 };
 
 void AsyncReceiptExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
@@ -1961,17 +1922,33 @@ void AsyncReceiptExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		data_p.async_result = AsyncResultType::FINISHED;
 		return;
 	}
+	if (!state.ready && state.perform) {
+		if (data_p.interrupt_state && data_p.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR) {
+			const auto scan = *data_p.interrupt_state;
+			const bool started = state.waiting.Start([&state, scan]() {
+				try {
+					state.receipt = state.perform();
+				} catch (std::exception &ex) {
+					state.failure = ErrorData(ex);
+				}
+				state.ready = true;
+				scan.Callback();
+			});
+			if (started) {
+				data_p.async_result = AsyncResultType::BLOCKED;
+				return;
+			}
+		}
+		state.receipt = state.perform();
+		state.ready = true;
+	}
+	if (state.failure.HasError()) {
+		state.failure.Throw();
+	}
 	// A resumed scan arrives only after the previously scheduled step finished.
 	while (!state.ready) {
 		vector<unique_ptr<AsyncTask>> tasks;
-		tasks.push_back(make_uniq<CallbackAsyncTask>([&state]() {
-			if (state.step) {
-				state.ready = state.step(state.receipt);
-			} else {
-				state.receipt = state.perform();
-				state.ready = true;
-			}
-		}));
+		tasks.push_back(make_uniq<CallbackAsyncTask>([&state]() { state.ready = state.step(state.receipt); }));
 		auto pending = AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
 		if (data_p.HandleBlocked(pending)) {
 			return;

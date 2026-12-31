@@ -58,6 +58,7 @@ set(EXTENSION_SOURCES
     src/quackapi_untyped_parameters.cpp
     src/quackapi_clause.cpp
     src/quackapi_hook.cpp
+    src/quackapi_fetch_threads.cpp
     src/quackapi_http_fetch.cpp
     src/quackapi_http_retry.cpp
     src/quackapi_http_stream.cpp
