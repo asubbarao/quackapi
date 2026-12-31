@@ -48,8 +48,8 @@ speaks HTTP/1.1, so six charts wait for the first six.
 3. In each page: `<script src="/static/timings.js" defer></script>`.
 
 `browser_timings` has one row per request, with the page it came from. `browser_metrics` has the same numbers one per
-row, as `(observed_at, source, name, labels, value)`, the [shape](https://github.com/asubbarao/bench-runner/blob/main/docs/METRICS.md)
-that bench-runner's results have too.
+row, as `(observed_at, source, name, labels, value)`, so that
+one query can hold them next to numbers from elsewhere. `browser_metric_kinds` says that less is better.
 
 ## How it works
 

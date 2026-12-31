@@ -42,7 +42,7 @@ SELECT request_id, received_at, route, path, page, total_ms, bytes, protocol,
                {part: 'download', ms: download_ms}], recursive := true)
 FROM browser_timings;
 
--- The same numbers one per row, in the shape described in bench-runner's docs/METRICS.md.
+-- The same numbers one per row, so that one query can hold them next to numbers from elsewhere.
 CREATE OR REPLACE VIEW browser_metrics AS
 SELECT received_at AS observed_at, 'browser' AS source, 'request_wait_seconds' AS name,
        MAP {'part': part, 'request_id': request_id, 'route': route} AS labels, ms / 1000 AS value
