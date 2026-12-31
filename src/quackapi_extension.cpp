@@ -175,9 +175,7 @@ struct sigaction QuackapiSignalScope::previous_int {};
 struct sigaction QuackapiSignalScope::previous_term {};
 #endif
 
-//! True while this query is part of an HTTP request or a self-dispatch, so waiting for every server could wait for
-//! itself.
-static bool InsideRequest(ClientContext &context) {
+bool QuackapiInsideRequest(ClientContext &context) {
 	auto submission = context.registered_state->Get<QuackapiSqlSubmissionState>("quackapi.sql_submission");
 	return context.registered_state->Get<QuackapiHttpRequestState>("quackapi.http_request") || QuackapiInRequest() ||
 	       (submission && submission->id != DConstants::INVALID_INDEX);
@@ -188,7 +186,7 @@ static bool InsideRequest(ClientContext &context) {
 static void QuackapiBlockUntilStopped(ClientContext &context, int32_t port) {
 	const QuackapiSignalScope signals;
 	auto &state = QuackapiState::Get(*context.db);
-	const bool inside_request = InsideRequest(context);
+	const bool inside_request = QuackapiInsideRequest(context);
 	auto &valid = ValidChecker::Get(*context.db);
 	string broken;
 	// A request may have stopped the server it runs on, and started another one on the same port.
@@ -768,7 +766,7 @@ static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	auto &state = QuackapiState::Get(*context.db);
 	string message;
 	if (bind_data.wait) {
-		if (InsideRequest(context))
+		if (QuackapiInsideRequest(context))
 			throw InvalidInputException("Blocking shutdown must run outside HTTP and self-dispatch");
 		state.Shutdown();
 		message = "Drained all quackapi servers and native SQL calls";
@@ -784,7 +782,7 @@ static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	state.KeptConnections().CloseAll(context);
 	// The caller may close the database next, and the stop hooks need it. A request cannot wait for its own server.
 	auto hooks = state.SnapshotHooks();
-	if (!InsideRequest(context) &&
+	if (!QuackapiInsideRequest(context) &&
 	    std::any_of(hooks.begin(), hooks.end(), [](const QuackapiHook &hook) { return hook.on_stop; })) {
 		state.WaitForStoppedServers(bind_data.port);
 	}

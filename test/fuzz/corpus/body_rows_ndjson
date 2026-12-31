@@ -1,0 +1,7 @@
+POST /body/rows HTTP/1.1
+Host: x
+Content-Type: application/x-ndjson
+Content-Length: 85
+
+{"id":1,"name":"a","l":[1,null],"s":{"a":"2026-01-01","b":"x"},"j":{"a":1}}
+{"id":2}

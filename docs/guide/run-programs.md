@@ -20,8 +20,9 @@ SET GLOBAL quackapi_run_programs = ['git', 'jq', 'wc', '/srv/app/bin/resize'];
 - In a call, write the name (`'git'`) or the same absolute path. Two programs with one name are refused.
 - The setting is for the whole database process and is not kept in the database file. Put it in the script that starts
   your server.
-- A request cannot change it. To also stop everyone else who can run SQL here, add `SET lock_configuration = true`
-  after your settings.
+- A request cannot change it. That holds for everything a request sets off, such as an error handler,
+  `quackapi_selfdispatch` or `quackapi_load`, and for the hooks it creates. To also stop everyone else who can run SQL
+  here, add `SET lock_configuration = true` after your settings.
 - With `enable_external_access = false`, no program runs.
 
 **Allowing a program allows everything it can do, to everyone whose SQL runs here.** `git`, `find`, `tar`, `ssh`, `awk`
@@ -182,9 +183,9 @@ The server's variables often hold passwords, so a program gets only `PATH`, `HOM
 quackapi_run(['aws', 's3', 'ls'], env := MAP {'AWS_PROFILE': 'backup'})
 ```
 
-`env` cannot set `PATH`, `LD_*`, `DYLD_*`, `GCONV_PATH` or `BASH_ENV`, which would load other code into an allowed
-program. Other variables that do so for one program, such as `PYTHONPATH` or `GIT_SSH_COMMAND`, are yours to keep away
-from callers.
+`env` cannot set `PATH`, `LD_*`, `DYLD_*`, `GCONV_PATH`, `BASH_ENV`, `BASH_FUNC_*`, `SHELLOPTS` or `PS4`, which would
+load other code into an allowed program. Other variables that do so for one program, such as `PYTHONPATH` or
+`GIT_SSH_COMMAND`, are yours to keep away from callers.
 
 ## When a program is stopped
 

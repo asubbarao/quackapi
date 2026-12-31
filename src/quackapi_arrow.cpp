@@ -611,7 +611,7 @@ unique_ptr<TableRef> BodyBindReplace(ClientContext &context, TableFunctionBindIn
 		                      "PARQUET");
 	}
 	if (state->file) {
-		return BodyColumns(state->columns, state->file->ScanSql(state->columns));
+		return BodyColumns(state->columns, state->file->SourceSql(state->columns));
 	}
 	if (!state->body) {
 		if (state->columns.empty()) {

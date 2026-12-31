@@ -232,7 +232,13 @@ Another type is a 415. A row that does not fit is a 422 that says where it is, h
 - **NDJSON** has one JSON object per line. A field that is not there is `NULL`, and names are case-sensitive. A line may
   have 16 MiB.
 - **Parquet**: the number in `loc` is the row. A few bytes can stand for millions of equal values, so a body may hold at
-  most as many values, rows times declared columns, as its limit has bytes.
+  most as many values, rows times declared columns, as its limit has bytes. The values inside lists count too. The size
+  of texts does not: a small file can stand for gigabytes of equal texts, and only DuckDB's `memory_limit` bounds those.
+- The file of a **Parquet** body is read once in a database of its own before the handler sees it, because a damaged one
+  can make DuckDB refuse all further work until a restart. `read_parquet($file.path)` on a [`FILE`](#large-files-on-disk)
+  has no such protection, and neither has `read_csv` with a `STRUCT` or list among its `columns`. Use `BODY PARQUET` and
+  `BODY CSV` for files from people you do not trust.
+- A CSV or Parquet body may have 4,096 columns, those left out included.
 - Only the columns that the handler reads are checked, as with Arrow. `SELECT count(*) FROM quackapi_body()` checks none.
 - `1.5` in an `INTEGER` column is rounded, as DuckDB does it everywhere. Declare the column as `DOUBLE` or `VARCHAR` to
   check for that yourself.

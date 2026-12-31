@@ -22,11 +22,13 @@ namespace {
 constexpr const char *HOOK_STATE = "quackapi.hook";
 
 //! Marks the connection a hook runs on.
-struct HookState : public ClientContextState {};
+struct HookState : public ClientContextState {
+	bool by_operator = false;
+};
 
-void RunHook(DatabaseInstance &db, const QuackapiHook &hook, const string &host, int port) {
+void RunHook(DatabaseInstance &db, const QuackapiHook &hook, const string &host, int port, bool by_operator) {
 	Connection con(db);
-	con.context->registered_state->GetOrCreate<HookState>(HOOK_STATE);
+	con.context->registered_state->GetOrCreate<HookState>(HOOK_STATE)->by_operator = by_operator;
 	// As in a request: quackapi_stop() must not wait for the server that is waiting for this hook.
 	con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
 	auto prepared = con.Prepare(hook.sql);
@@ -77,7 +79,9 @@ struct HookStatement {
 		if (Connection(*context.db).ExtractStatements(hook.sql).size() != 1) {
 			throw InvalidInputException("A hook is one statement; create another hook for the next one");
 		}
-		state.AddHook(hook, or_replace);
+		auto added = hook;
+		added.from_request = QuackapiInsideRequest(context);
+		state.AddHook(added, or_replace);
 		return StringUtil::Format("Hook %s: on %s", hook.name, hook.on_stop ? "stop" : "start");
 	}
 };
@@ -123,7 +127,7 @@ void QuackapiRunStartHooks(ClientContext &context, const string &host, int port)
 			continue;
 		}
 		try {
-			RunHook(*context.db, hook, host, port);
+			RunHook(*context.db, hook, host, port, !hook.from_request && !QuackapiInsideRequest(context));
 		} catch (std::exception &ex) {
 			throw InvalidInputException("quackapi: hook \"%s\" failed, so the server did not start: %s", hook.name,
 			                            ErrorData(ex).RawMessage());
@@ -138,12 +142,17 @@ void QuackapiRunStopHooks(DatabaseInstance &db, const string &host, int port) {
 			continue;
 		}
 		try {
-			RunHook(db, *hook, host, port);
+			RunHook(db, *hook, host, port, false);
 		} catch (std::exception &ex) {
 			fprintf(stderr, "quackapi: hook \"%s\" failed: %s\n", hook->name.c_str(),
 			        ErrorData(ex).RawMessage().c_str());
 		}
 	}
+}
+
+bool QuackapiInOperatorHook(ClientContext &context) {
+	auto hook = context.registered_state->Get<HookState>(HOOK_STATE);
+	return hook && hook->by_operator;
 }
 
 ParserExtension HookDdlParserExtension() {
