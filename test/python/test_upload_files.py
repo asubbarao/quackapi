@@ -231,6 +231,15 @@ def check_limits(server):
         # The text of a form stays in memory, where the server's limit holds.
         assert post(port, "/files", form(("note", "", b"x" * (MIB + 1)), ("f", "a", b"")), FORM, chunked)[0] == 413
     assert post(port, "/files", form(*[("f", "a", b"")] * 1025), FORM)[0] == 413
+    # Bytes that belong to no part are not kept until the end.
+    began = time.monotonic()
+    junk = b"x" * (64 * MIB)
+    whole = form(("note", "", b"hi"), ("f", "a", b"1"))
+    first = whole.index(b"\r\n")
+    for body in (junk + b"\r\n" + whole, whole[:first] + junk + whole[first:]):
+        assert post(port, "/files", body, FORM)[0] == 400
+    assert time.monotonic() - began < 20
+    assert post(port, "/files", b"A preamble.\r\n" + whole, FORM)[0] == 200
     client = head(port, "/file", {"Content-Type": "video/mp4", "Content-Length": 10**12, "Connection": "close"})
     assert answer(client)[0] == 413
     server.wait_until_empty()
@@ -337,6 +346,48 @@ def check_rows(server, folder):
         assert "quackapi-uploads" not in json.dumps(text), text
         seen.add(status)
     assert seen == {200, 422}
+
+    # Every number of the footer, made negative. One such size used to stop the database.
+    footer = len(small) - 8 - int.from_bytes(small[-8:-4], "little")
+    for position in range(footer, len(small) - 8):
+        body = bytearray(small)
+        body[position] ^= 1
+        status, text = post(port, "/lists", bytes(body), "application/vnd.apache.parquet")
+        assert status in (200, 422), (position, status, text)
+        assert "quackapi-uploads" not in json.dumps(text), text
+
+    # The row of a value that does not fit, also inside a STRUCT.
+    status, body = post(port, "/dates", (Path(folder) / "dates.parquet").read_bytes(), "application/vnd.apache.parquet")
+    assert status == 422 and body["detail"][0]["loc"] == ["body", 3, "s"], body
+
+    # The values of one list count too.
+    lists = (Path(folder) / "lists.parquet").read_bytes()
+    assert len(lists) < 10 * MIB, len(lists)
+    status, body = post(port, "/lists", lists, "application/vnd.apache.parquet")
+    assert status == 422 and body["detail"][0]["type"] == "too_long", body
+
+    # DuckDB crashes, though not every time, when it converts such lines by itself.
+    line = '1,"{\'a\': 1, \'b\': q}","{""a"":1}"\n'.encode()
+    for bad in (b'1,"{\'a\': \xff, \'b\': q}",1\n', b'1,"{\'a\': x, \'b\': q}",1\n', b"1,1,\xff\n", b"x,1\n"):
+        for lead in (0, 3, 3000) * 5:
+            status, body = post(port, "/nested", b"id,s,j\n" + line * lead + bad + line * 5, "text/csv")
+            assert status == 422 and body["detail"][0]["loc"][:2] == ["body", lead + 2], (bad, lead, status, body)
+
+    # An empty line is no row, but it is a line.
+    odd = b'id,name\n\n1,"a\n""\n\nb"\n2,ab\n\nx,1\n3\ny,2'
+    status, body = post(port, "/rows", odd, "text/csv")
+    assert status == 422 and [issue["loc"] for issue in body["detail"]] == [
+        ["body", 6, "id"],
+        ["body", 7],
+        ["body", 8, "id"],
+    ], body
+
+    # DuckDB sets memory aside for each column.
+    began = time.monotonic()
+    names = "id,name," + ",".join(f"c{i}" for i in range(100000))
+    status, body = post(port, "/rows", names.encode() + b"\n", "text/csv")
+    assert status == 422 and body["detail"][0]["type"] == "too_long", body
+    assert time.monotonic() - began < 5
     plain_answers(server)
     server.wait_until_empty()
 
@@ -383,6 +434,13 @@ COPY (SELECT i AS id, CASE WHEN i % 3 = 0 THEN NULL ELSE 'n' || i % 5 END AS nam
 COPY (SELECT 1 AS id, 'n' AS name FROM range(20000000)) TO '{folder}/many.parquet';
 CREATE ROUTE rows POST '/rows' BODY CSV, NDJSON, PARQUET (id INTEGER, name VARCHAR) WITH (max_request_bytes := 10485760) AS
 SELECT count(*) AS n, sum(id)::BIGINT AS ids, max_by(name, id) AS last FROM quackapi_body();
+COPY (SELECT [1 FOR x IN range(11000000)] AS other) TO '{folder}/lists.parquet';
+COPY (SELECT {{'d': CASE i WHEN 2 THEN 'no' ELSE '2026-01-01' END}} AS s FROM range(5) t(i)) TO '{folder}/dates.parquet';
+CREATE ROUTE dates POST '/dates' BODY PARQUET (s STRUCT(d DATE)) AS SELECT s FROM quackapi_body();
+CREATE ROUTE lists POST '/lists' BODY PARQUET (other BIGINT[]) WITH (max_request_bytes := 10485760) AS
+SELECT sum(len(other)) AS n FROM quackapi_body();
+CREATE ROUTE nested POST '/nested' BODY CSV (id INTEGER, s STRUCT(a INTEGER, b VARCHAR), j JSON) AS
+SELECT * FROM quackapi_body();
 """
         with Server(binary, extension, folder, ROUTES + keep, options=f", max_request_bytes := {MIB}") as server:
             check_files(server, folder)

@@ -178,9 +178,7 @@ struct sigaction QuackapiSignalScope::previous_int {};
 struct sigaction QuackapiSignalScope::previous_term {};
 #endif
 
-//! True while this query is part of an HTTP request or a self-dispatch, so waiting for every server could wait for
-//! itself.
-static bool InsideRequest(ClientContext &context) {
+bool QuackapiInsideRequest(ClientContext &context) {
 	auto submission = context.registered_state->Get<QuackapiSqlSubmissionState>("quackapi.sql_submission");
 	return context.registered_state->Get<QuackapiHttpRequestState>("quackapi.http_request") || QuackapiInRequest() ||
 	       (submission && submission->id != DConstants::INVALID_INDEX);
@@ -192,7 +190,7 @@ class QuackapiServerWait {
 public:
 	//! Before the server starts: from then on it can be stopped.
 	QuackapiServerWait(ClientContext &context, int32_t port)
-	    : port(port), inside_request(InsideRequest(context)),
+	    : port(port), inside_request(QuackapiInsideRequest(context)),
 	      stopped_before(QuackapiState::Get(*context.db).CountStoppedServers()) {
 	}
 
@@ -884,7 +882,7 @@ static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 		return;
 	}
 	if (!bind_data.waiting) {
-		const bool inside_request = InsideRequest(context);
+		const bool inside_request = QuackapiInsideRequest(context);
 		if (bind_data.wait && inside_request) {
 			throw InvalidInputException("Blocking shutdown must run outside HTTP and self-dispatch");
 		}

@@ -1,0 +1,9 @@
+POST /body/rows HTTP/1.1
+Host: x
+Content-Type: text/csv
+Content-Length: 104
+
+id,name,l,s,j
+1,a,"[1, 2]","{'a': 2026-01-01, 'b': x}","{""a"":1}"
+2,,,,
+3,a,"[x]","{'a': ÿ, 'b': y}",1

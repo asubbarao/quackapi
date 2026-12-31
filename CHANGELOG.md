@@ -21,6 +21,10 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `OAUTH SERVER`: accents piled on one letter of an assistant's name no longer cover the rest of the consent page.
 - `CREATE LOGIN`: a column of `ALLOW` replaces the provider's claim of that name in any case. `"Role"` used to stand
   beside the provider's `role`.
+- A damaged CSV or Parquet body could stop the whole server. A few bytes of Parquet lists, 100,000 CSV columns, or a form
+  with megabytes before its first part could also use up its memory or a core. All are 4xx answers now.
+- A request that could run SQL could change `quackapi_run_programs` through an error handler, `AFTER` middleware, a
+  `START` hook or `quackapi_load`. `env` of `quackapi_run` no longer passes on shell functions (`BASH_FUNC_*`).
 - `hide_errors` also covers the database's words in 409 and 422 answers of routes, table APIs and GraphQL, which could
   hold SQL and stored values.
 - `ROLLBACK` takes back what `CREATE`, `ALTER` and `DROP` of routes, policies, logins and every other definition

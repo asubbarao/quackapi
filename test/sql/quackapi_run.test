@@ -174,7 +174,7 @@ SELECT stdout FROM quackapi_run(['sh', '-c', 'printf %s "$GREETING-$HOME"'], env
 ----
 hi-
 
-foreach name LD_PRELOAD DYLD_INSERT_LIBRARIES BASH_ENV PATH
+foreach name LD_PRELOAD DYLD_INSERT_LIBRARIES BASH_ENV BASH_FUNC_ls%% SHELLOPTS PS4 PATH
 
 statement error
 SELECT quackapi_run(['env'], env := MAP {'{name}': '/tmp/x'});
@@ -283,6 +283,76 @@ SELECT status, contains(decode(body), 'A request cannot change quackapi_run_prog
 FROM quackapi_request('POST', '/sql', '{"sql": "RESET GLOBAL quackapi_run_programs"}');
 ----
 422	true
+
+# Not through what runs beside the request's own query either: an error handler, a definitions file that the client
+# wrote, and a hook of a server that the request starts.
+statement ok
+CREATE ERROR HANDLER FOR 404 AS
+SELECT quackapi_selfdispatch('SET GLOBAL quackapi_run_programs = [''ls'']').status AS s;
+
+statement ok
+FROM quackapi_request('GET', '/nowhere');
+
+statement ok
+DROP ERROR HANDLER FOR 404;
+
+statement ok
+COPY (SELECT 'SET GLOBAL quackapi_run_programs = [''ls''];') TO '__TEST_DIR__/widen.sql' (FORMAT csv, HEADER false, QUOTE '');
+
+query II
+SELECT status, contains(decode(body), 'the API stays as it was')
+FROM quackapi_request('POST', '/sql', '{"sql": "FROM quackapi_load(''__TEST_DIR__/widen.sql'')"}');
+----
+422	true
+
+statement ok
+CREATE HOOK widen ON START AS SET GLOBAL quackapi_run_programs = ['ls'];
+
+statement ok
+FROM quackapi_request('POST', '/sql',
+  '{"sql": "FROM quackapi_serve(18973, host := ''127.0.0.1'', http_client := ''httplib'', access_log := false)"}');
+
+query I
+SELECT list_contains(list_transform(current_setting('quackapi_run_programs'), lambda p: parse_filename(p)), 'ls');
+----
+false
+
+# Nor later, when the operator starts a server and the request left the hook behind.
+statement ok
+DROP HOOK widen;
+
+statement ok
+FROM quackapi_request('POST', '/sql',
+  '{"sql": "CREATE HOOK widen ON START AS SET GLOBAL quackapi_run_programs = [''ls'']"}');
+
+statement ok
+FROM quackapi_stop();
+
+statement error
+FROM quackapi_serve(18973, host := '127.0.0.1', http_client := 'httplib', access_log := false);
+----
+A request cannot change quackapi_run_programs
+
+# The operator's own hook may.
+statement ok
+CREATE OR REPLACE HOOK widen ON START AS SET GLOBAL quackapi_run_programs = ['ls'];
+
+statement ok
+FROM quackapi_serve(18973, host := '127.0.0.1', http_client := 'httplib', access_log := false);
+
+query I
+SELECT list_transform(current_setting('quackapi_run_programs'), lambda p: parse_filename(p));
+----
+[ls]
+
+statement ok
+FROM quackapi_stop();
+
+statement ok
+DROP HOOK widen;
+
+statement ok
+SET GLOBAL quackapi_run_programs = ['echo', 'sh'];
 
 statement ok
 CREATE ROUTE other GET '/other' AS SELECT quackapi_run(['ls', '/root/secret']) AS r;

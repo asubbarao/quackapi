@@ -9396,8 +9396,9 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 				// FastAPI returns [] for limit=-1 without ge constraint; never 500.
 				fprintf(stderr, "quackapi: client limit/offset negative → []: %s\n", err.c_str());
 				SetJson(res, 200, "[]");
-			} else if (conversion && match.route->body_rows) {
-				// The parameters were converted before the handler ran, so this is a value in the body.
+			} else if ((conversion || StringUtil::Contains(err, "Arrow map contains ")) && match.route->body_rows) {
+				// The parameters were converted before the handler ran, so this is a value in the body. DuckDB does
+				// not call a map with a key twice a conversion error.
 				fprintf(stderr, "quackapi: body conversion at execute: %s\n", err.c_str());
 				SetJson(res, 422, ValidationErrorJsonBody(ValueErrorText(options, err), "value_error"));
 			} else if (conversion || StringUtil::Contains(err_lower, "invalid input") ||

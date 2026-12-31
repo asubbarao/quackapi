@@ -1221,6 +1221,10 @@ void LoadInQuery(ClientContext &query, const char *function, const vector<string
 	}
 	Connection con(*query.db);
 	con.context->registered_state->GetOrCreate<LoadingState>(LoadingState::KEY);
+	if (QuackapiInsideRequest(query)) {
+		// The client may have written the file.
+		con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
+	}
 	QuackapiQueryDeadline deadline(con, QuackapiContextDeadline(query), &query, false);
 	FileLoad load(*query.db, con, [&]() { return query.IsInterrupted() || deadline.Expired(); });
 	try {

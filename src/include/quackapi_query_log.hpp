@@ -21,6 +21,9 @@ struct QuackapiSqlSubmissionState : public ClientContextState {
 		origin.clear();
 	}
 };
+//! True while this query is part of an HTTP request, a hook or a self-dispatch: waiting for every server could wait for
+//! itself, and the SQL may be a client's.
+bool QuackapiInsideRequest(ClientContext &context);
 void QuackapiBeginSqlSubmission(Connection &con, const string &origin,
                                 idx_t parent_query_id = DConstants::INVALID_INDEX,
                                 idx_t parent_connection_id = DConstants::INVALID_INDEX);

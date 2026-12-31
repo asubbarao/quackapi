@@ -43,6 +43,8 @@ public:
 	                                     idx_t max_values);
 	//! The table function that reads the rows, as SQL.
 	string ScanSql(const vector<QuackapiBodyColumn> &columns) const;
+	//! The same for quackapi_body(), which casts each column to its type.
+	string SourceSql(const vector<QuackapiBodyColumn> &columns) const;
 	//! Reads everything again to find the rows that are not what `columns` say. Empty when nothing is wrong with them.
 	//! Throws when it is interrupted.
 	vector<QuackapiValidationIssue> FindBadRows(Connection &connection,

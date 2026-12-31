@@ -24,8 +24,10 @@
 #include "duckdb/parallel/interrupt.hpp"
 
 #include "quackapi_lane.hpp"
+#include "quackapi_hook.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_process.hpp"
+#include "quackapi_query_log.hpp"
 #include "quackapi_row_stream.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
@@ -95,9 +97,7 @@ string ResolveProgram(const string &name) {
 
 struct ProgramsSetting : public ExtensionOptionInfo {
 	void OnSet(ClientContext &context, SetScope, Value &value, bool) const override {
-		int64_t timeout_ms = 0;
-		int64_t max_bytes = 0;
-		if (QuackapiGetServingBudget(context, timeout_ms, max_bytes)) {
+		if (QuackapiInsideRequest(context) && !QuackapiInOperatorHook(context)) {
 			throw PermissionException("A request cannot change %s", PROGRAMS_SETTING);
 		}
 		if (value.IsNull()) {
@@ -178,8 +178,17 @@ bool IsPassedOn(const string &variable) {
 //! Variables that make any program, or any script, run code from elsewhere. With them, the list of programs would mean
 //! nothing to whoever can write files.
 bool LoadsCode(const string &variable) {
-	return StringUtil::StartsWith(variable, "LD_") || StringUtil::StartsWith(variable, "DYLD_") ||
-	       variable == "GCONV_PATH" || variable == "BASH_ENV" || variable == "PATH";
+	for (auto prefix : {"LD_", "DYLD_", "BASH_FUNC_"}) {
+		if (StringUtil::StartsWith(variable, prefix)) {
+			return true;
+		}
+	}
+	for (auto name : {"GCONV_PATH", "BASH_ENV", "SHELLOPTS", "PS4", "PATH"}) {
+		if (variable == name) {
+			return true;
+		}
+	}
+	return false;
 }
 
 struct RunCall {

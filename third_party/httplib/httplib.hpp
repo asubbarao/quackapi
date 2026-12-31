@@ -9068,6 +9068,8 @@ public:
           return true;
         }
         auto pos = buf_find(dash_boundary_crlf_);
+        // quackapi: all of it is kept and searched again with every piece.
+        if (pos > CPPHTTPLIB_HEADER_MAX_LENGTH) { return false; }
         if (pos == buf_size()) {
           // quackapi: a form without fields is only its last boundary.
           if (buf_start_with(dash_ + boundary_ + dash_)) { is_valid_ = true; }
@@ -9202,7 +9204,9 @@ public:
             is_valid_ = true;
             buf_erase(buf_size()); // Remove epilogue
           } else {
-            return true;
+            // quackapi: more bytes cannot make it valid, and would be kept.
+            is_valid_ = false;
+            return false;
           }
         }
         break;
@@ -13567,9 +13571,9 @@ inline bool Server::dispatch_request(Request &req, Response &res,
                 if (!part(file)) { return false; }
                 text = nullptr;
                 if (file.filename.empty()) {
+                  // Without its headers, which nobody reads or counts.
                   text = &req.form.fields
-                              .emplace(file.name, FormField{file.name, file.content,
-                                                            file.headers})
+                              .emplace(file.name, FormField{file.name, file.content, {}})
                               ->second.content;
                 }
                 return true;

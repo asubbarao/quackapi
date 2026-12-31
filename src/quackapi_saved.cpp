@@ -444,10 +444,11 @@ void Fields(V &v, QuackapiStaticFolder &folder) {
 
 template <class V>
 void Fields(V &v, QuackapiHook &hook) {
-	auto &[name, on_stop, sql] = hook;
+	auto &[name, on_stop, sql, from_request] = hook;
 	v.Field("name", name);
 	v.Field("on_stop", on_stop);
 	v.Field("sql", sql);
+	v.Field("from_request", from_request);
 }
 
 template <class V>

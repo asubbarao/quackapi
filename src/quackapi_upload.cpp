@@ -40,8 +40,8 @@ static constexpr const char *LOCK_NAME = "lock";
 static constexpr int64_t UNLOCKED_FOLDER_SECONDS = 3600;
 //! Uploads leave this much of the disk to the database.
 static constexpr idx_t DISK_RESERVE = idx_t(64) << 20;
-//! How much arrives between two looks at the free space.
-static constexpr idx_t ROOM_CHECK_BYTES = idx_t(16) << 20;
+//! How much arrives between two looks at the free space. Many uploads at once must not use up the reserve between them.
+static constexpr idx_t ROOM_CHECK_BYTES = idx_t(256) << 10;
 //! A form with more parts than this is refused, as it is when it is kept in memory.
 static constexpr idx_t MAX_PARTS = 1024;
 

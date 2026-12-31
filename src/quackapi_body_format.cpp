@@ -5,11 +5,14 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "quackapi_arrow.hpp"
 #include "quackapi_clause.hpp"
+#include "quackapi_limits.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_type_issue.hpp"
 #include "quackapi_upload.hpp"
@@ -18,6 +21,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 
 namespace duckdb {
 
@@ -51,6 +55,8 @@ const FormatInfo &Info(QuackapiBodyFormat format) {
 constexpr idx_t MAX_ISSUES = 10;
 //! The first line of a CSV file, with the names of its columns.
 constexpr idx_t MAX_HEADER_BYTES = idx_t(1) << 20;
+//! As in Arrow data. DuckDB sets memory aside for each one, however little of the file it is.
+constexpr idx_t MAX_FILE_COLUMNS = 4096;
 //! What DuckDB reads as one object at most.
 constexpr idx_t MAX_LINE_BYTES = idx_t(16) << 20;
 
@@ -61,6 +67,10 @@ string At(idx_t line, const string &column = string()) {
 
 QuackapiValidationIssue Whole(const string &message, const string &type) {
 	return {"[\"body\"]", message, type};
+}
+
+QuackapiValidationIssue TooManyColumns() {
+	return Whole("The body has more than " + std::to_string(MAX_FILE_COLUMNS) + " columns", "too_long");
 }
 
 //! The declared columns that the body does not have, and those that it has twice.
@@ -284,12 +294,71 @@ static bool ReadCsvHeader(const string &path, vector<string> &names) {
 	return true;
 }
 
+//! The lines of these rows, given in ascending order and counted from 1. Neither the first line nor those that DuckDB
+//! skipped are rows, and with several columns, an empty one is none either.
+static vector<idx_t> LinesOfRows(const string &path, bool empty_is_row, const vector<idx_t> &skipped,
+                                 const vector<idx_t> &rows) {
+	vector<idx_t> lines;
+	auto next_skipped = skipped.begin();
+	idx_t line = 1;
+	idx_t row = 0;
+	bool empty = true;
+	bool quoted = false;
+	bool quote_ended = false;
+	bool field_begins = true;
+	char previous = 0;
+	auto end_line = [&]() {
+		const bool skip = next_skipped != skipped.end() && *next_skipped == line;
+		if (skip) {
+			++next_skipped;
+		} else if (line > 1 && (!empty || empty_is_row) && ++row == rows[lines.size()]) {
+			lines.push_back(line);
+		}
+		line++;
+		empty = true;
+		field_begins = true;
+	};
+	ReadPieces(path, [&](const char *data, idx_t size) {
+		for (idx_t i = 0; i < size && lines.size() < rows.size(); i++) {
+			const char c = data[i];
+			if (quoted) {
+				quoted = c != '"';
+				quote_ended = !quoted;
+				previous = c;
+				continue;
+			}
+			if (c == '"' && (field_begins || quote_ended)) {
+				// Two quotes stand for one, so the value goes on.
+				quoted = true;
+				empty = false;
+				field_begins = false;
+			} else if (c == '\r' || (c == '\n' && previous != '\r')) {
+				end_line();
+			} else if (c != '\n') {
+				empty = false;
+				field_begins = c == ',';
+			}
+			quote_ended = false;
+			previous = c;
+		}
+		return lines.size() < rows.size();
+	});
+	if (lines.size() < rows.size()) {
+		// The last line may have no end.
+		end_line();
+	}
+	return lines;
+}
+
 vector<QuackapiValidationIssue> QuackapiFileBody::OpenCsv(const vector<QuackapiBodyColumn> &columns) {
 	if (!ReadCsvHeader(file->path, header)) {
 		return {Whole("The first line of the CSV data could not be read", "csv_invalid")};
 	}
 	if (header.empty()) {
 		return {Whole("The CSV data has no first line with the names of its columns", "csv_invalid")};
+	}
+	if (header.size() > MAX_FILE_COLUMNS) {
+		return {TooManyColumns()};
 	}
 	return CheckNames(columns, header);
 }
@@ -336,39 +405,144 @@ vector<QuackapiValidationIssue> QuackapiFileBody::OpenNdjson() {
 	return issues;
 }
 
+//! A database of its own that reads one Parquet file. DuckDB trusts what such a file says about itself in many places:
+//! a negative size there is an INTERNAL error, after which the database refuses everything until it is opened again.
+class ParquetProbe {
+public:
+	explicit ParquetProbe(Connection &connection) {
+		auto &main = DBConfig::GetConfig(*connection.context);
+		DBConfig config;
+		config.options.load_extensions = false;
+		config.options.use_temporary_directory = false;
+		config.options.maximum_memory = main.options.maximum_memory;
+		config.options.maximum_threads = 1;
+		config.options.async_threads = 1;
+		use = &connection;
+		const bool linked =
+		    std::any_of(main.linked_extensions.begin(), main.linked_extensions.end(),
+		                [](const LinkedExtension &entry) { return entry.load && entry.name == "parquet"; });
+		if (!linked) {
+			// It was loaded from a file.
+			return;
+		}
+		database = make_uniq<DuckDB>(nullptr, &config);
+		for (auto &entry : main.linked_extensions) {
+			if (entry.load && (entry.name == "parquet" || entry.name == "core_functions")) {
+				entry.load(*database);
+			}
+		}
+		own = make_uniq<Connection>(*database);
+		deadline = make_uniq<QuackapiQueryDeadline>(*own, QuackapiContextDeadline(*connection.context),
+		                                            connection.context.get(), false);
+		use = own.get();
+	}
+	Connection &Get() {
+		return *use;
+	}
+
+private:
+	unique_ptr<DuckDB> database;
+	unique_ptr<Connection> own;
+	unique_ptr<QuackapiQueryDeadline> deadline;
+	Connection *use;
+};
+
 vector<QuackapiValidationIssue>
 QuackapiFileBody::OpenParquet(Connection &connection, const vector<QuackapiBodyColumn> &columns, idx_t max_values) {
 	auto invalid = [](const ErrorData &error) {
 		StopWhenInterrupted(error);
+		if (error.Type() == ExceptionType::OUT_OF_MEMORY) {
+			// Nothing else runs in the probe, so it is the file that asks for more than memory_limit.
+			return vector<QuackapiValidationIssue> {
+			    Whole("Reading the body needs more memory than the server has", "too_long")};
+		}
 		return vector<QuackapiValidationIssue> {Whole("The body is not valid Parquet data", "parquet_invalid")};
 	};
-	auto scan = connection.Prepare("SELECT * FROM " + ScanSql(columns));
+	ParquetProbe probe(connection);
+	auto &reader = probe.Get();
+	auto scan = reader.Prepare("SELECT * FROM " + ScanSql(columns));
 	if (scan->HasError()) {
 		return invalid(scan->GetErrorObject());
 	}
 	auto names = QuackapiNames(scan->GetNames());
+	if (names.size() > MAX_FILE_COLUMNS) {
+		return {TooManyColumns()};
+	}
 	auto issues = CheckNames(columns, names);
 	if (!issues.empty()) {
 		return issues;
 	}
-	// A few bytes can stand for any number of equal values, so the size of the file does not bound the rows.
-	auto count = connection.Query("SELECT coalesce(sum(row_group_num_rows), 0)::HUGEINT FROM parquet_metadata(" +
-	                              QuackapiQuoteLiteral(file->path) + ") WHERE column_id = 0");
-	if (count->HasError()) {
-		return invalid(count->GetErrorObject());
+	// A few bytes can stand for any number of equal values, in rows or in the lists of one row, so the size of the file
+	// does not bound them.
+	auto counts =
+	    reader.Query("SELECT row_group_num_rows, column_id, num_values, path_in_schema FROM parquet_metadata(" +
+	                 QuackapiQuoteLiteral(file->path) + ")");
+	hugeint_t rows(0);
+	hugeint_t values(0);
+	while (!counts->HasError()) {
+		auto chunk = counts->Fetch();
+		if (!chunk || chunk->size() == 0) {
+			break;
+		}
+		for (idx_t row = 0; row < chunk->size(); row++) {
+			const auto group_rows = chunk->GetValue(0, row).GetValue<int64_t>();
+			const auto chunk_values = chunk->GetValue(2, row).GetValue<int64_t>();
+			if (group_rows < 0 || chunk_values < 0) {
+				return {Whole("The body is not valid Parquet data", "parquet_invalid")};
+			}
+			if (chunk->GetValue(1, row).GetValue<int64_t>() == 0) {
+				rows += hugeint_t(group_rows);
+			}
+			const auto path = chunk->GetValue(3, row).ToString();
+			if (std::any_of(columns.begin(), columns.end(), [&](const QuackapiBodyColumn &column) {
+				    // What a column holds inside comes after its name and a comma.
+				    const auto length = column.name.size();
+				    return StringUtil::CIEquals(path.substr(0, length), column.name) &&
+				           (path.size() == length || path[length] == ',');
+			    })) {
+				values += hugeint_t(chunk_values);
+			}
+		}
 	}
-	auto chunk = count->Fetch();
-	const auto rows = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).GetValue<hugeint_t>() : hugeint_t(0);
-	if (rows > hugeint_t(NumericCast<int64_t>(max_values / MaxValue<idx_t>(columns.size(), 1)))) {
+	if (counts->HasError()) {
+		return invalid(counts->GetErrorObject());
+	}
+	const hugeint_t limit(NumericCast<int64_t>(max_values));
+	if (rows * hugeint_t(NumericCast<int64_t>(columns.size())) > limit || values > limit) {
 		return {Whole("The body holds more values than the limit of " + std::to_string(max_values) + " bytes allows",
 		              "too_long")};
 	}
-	return {};
+	// What the pages hold is known only when they are read.
+	auto read = reader.Query(
+	    "SELECT count(*) FILTER (WHERE hash(" +
+	    StringUtil::Join(columns, ", ",
+	                     [](const QuackapiBodyColumn &column) { return QuackapiQuoteIdentifier(column.name); }) +
+	    ") = 0) FROM " + ScanSql(columns));
+	return read->HasError() ? invalid(read->GetErrorObject()) : vector<QuackapiValidationIssue>();
 }
 
 //===--------------------------------------------------------------------===//
 // The rows
 //===--------------------------------------------------------------------===//
+
+//! DuckDB's CSV reader reads out of bounds when it converts a list or STRUCT with a wrong value in it. Such columns,
+//! and those of a type that is not DuckDB's own, are read as text, and quackapi_body() converts them.
+static bool CsvReaderMayConvert(const string &type) {
+	if (StringUtil::Contains(type, "[")) {
+		return false;
+	}
+	switch (TransformStringToLogicalTypeId(QuackapiTrim(type.substr(0, type.find('('))))) {
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
+	case LogicalTypeId::ARRAY:
+	case LogicalTypeId::UNION:
+	case LogicalTypeId::UNBOUND:
+		return false;
+	default:
+		return true;
+	}
+}
 
 string QuackapiFileBody::ScanSql(const vector<QuackapiBodyColumn> &columns) const {
 	const auto path = QuackapiQuoteLiteral(file->path);
@@ -383,7 +557,7 @@ string QuackapiFileBody::ScanSql(const vector<QuackapiBodyColumn> &columns) cons
 				return StringUtil::CIEquals(column.name, header[i]);
 			});
 			if (column != columns.end()) {
-				types.push_back(entry(column->name, column->type));
+				types.push_back(entry(column->name, CsvReaderMayConvert(column->type) ? column->type : "VARCHAR"));
 				continue;
 			}
 			// Two columns that nobody asked for may have the same name, or none.
@@ -409,6 +583,22 @@ string QuackapiFileBody::ScanSql(const vector<QuackapiBodyColumn> &columns) cons
 	}
 }
 
+string QuackapiFileBody::SourceSql(const vector<QuackapiBodyColumn> &columns) const {
+	vector<string> texts;
+	if (format == QuackapiBodyFormat::CSV) {
+		for (auto &column : columns) {
+			if (!CsvReaderMayConvert(column.type)) {
+				// The optimizer moves the cast of a column into the CSV reader, also when the column comes through an
+				// expression that it can simplify.
+				const auto name = QuackapiQuoteIdentifier(column.name);
+				texts.push_back("CASE WHEN " + name + " IS NOT NULL THEN concat(" + name + ") END AS " + name);
+			}
+		}
+	}
+	const auto scan = ScanSql(columns);
+	return texts.empty() ? scan : "(SELECT * REPLACE (" + StringUtil::Join(texts, ", ") + ") FROM " + scan + ")";
+}
+
 vector<QuackapiValidationIssue> QuackapiFileBody::FindBadRows(Connection &connection,
                                                               const vector<QuackapiBodyColumn> &columns) const {
 	switch (format) {
@@ -423,45 +613,57 @@ vector<QuackapiValidationIssue> QuackapiFileBody::FindBadRows(Connection &connec
 
 vector<QuackapiValidationIssue> QuackapiFileBody::BadCsvRows(Connection &connection,
                                                              const vector<QuackapiBodyColumn> &columns) const {
-	auto scan = ScanSql(columns);
-	scan.insert(scan.size() - 1, ", store_rejects = true, rejects_limit = 1000");
-	auto read = connection.Query(CountColumns(columns) + " FROM " + scan);
-	if (read->HasError()) {
-		StopWhenInterrupted(read->GetErrorObject());
-		const auto line = NumberAfter(read->GetError(), "CSV Error on Line: ");
-		return {line == 0 ? Whole("The CSV data could not be read", "csv_invalid")
-		                  : QuackapiValidationIssue {At(line), "The line could not be read", "csv_invalid"}};
+	auto read = connection.Query(CountColumns(columns) + " FROM " + ScanSql(columns));
+	if (!read->HasError() && std::all_of(columns.begin(), columns.end(), [](const QuackapiBodyColumn &column) {
+		    return CsvReaderMayConvert(column.type);
+	    })) {
+		return {};
 	}
-	auto rejects = connection.Query("SELECT line::BIGINT, column_name, error_type::VARCHAR, error_message FROM "
-	                                "reject_errors ORDER BY line, column_idx LIMIT " +
-	                                std::to_string(MAX_ISSUES));
+	const bool readable = !read->HasError();
+	if (!readable) {
+		StopWhenInterrupted(read->GetErrorObject());
+	}
+	const auto first_line = readable ? 0 : NumberAfter(read->GetError(), "CSV Error on Line: ");
+	// All as text. DuckDB reads values that it never wrote when it has to skip lines and convert their values too.
+	auto texts = columns;
+	for (auto &column : texts) {
+		column.type = "VARCHAR";
+	}
+	auto scan = ScanSql(texts);
+	scan.insert(scan.size() - 1, ", store_rejects = true, rejects_limit = 1000");
+	string find_column = "CASE";
+	string find_text = "CASE";
+	for (idx_t i = 0; i < columns.size(); i++) {
+		const auto name = QuackapiQuoteIdentifier(columns[i].name);
+		// TRY_CAST would make only the wrong field of a STRUCT NULL.
+		const auto when =
+		    " WHEN " + name + " IS NOT NULL AND TRY(CAST(" + name + " AS " + columns[i].type + ")) IS NULL THEN ";
+		find_column += when + std::to_string(i);
+		find_text += when + name;
+	}
+	auto values = connection.Query("SELECT * FROM (SELECT row_number() OVER () AS position, " + find_column +
+	                               " END AS bad, " + find_text + " END AS text FROM " + scan +
+	                               ") WHERE bad IS NOT NULL ORDER BY position LIMIT " + std::to_string(MAX_ISSUES));
+	if (values->HasError()) {
+		StopWhenInterrupted(values->GetErrorObject());
+		return {first_line == 0
+		            ? Whole("The CSV data could not be read", "csv_invalid")
+		            : QuackapiValidationIssue {At(first_line), "The line could not be read", "csv_invalid"}};
+	}
+	auto rejects = connection.Query("SELECT line::BIGINT, any_value(error_type::VARCHAR ORDER BY column_idx) FROM "
+	                                "reject_errors GROUP BY line ORDER BY line");
 	if (rejects->HasError()) {
 		StopWhenInterrupted(rejects->GetErrorObject());
 		return {};
 	}
-	vector<QuackapiValidationIssue> issues;
+	std::map<idx_t, QuackapiValidationIssue> found;
 	while (auto chunk = rejects->Fetch()) {
 		if (chunk->size() == 0) {
 			break;
 		}
 		for (idx_t row = 0; row < chunk->size(); row++) {
 			const auto line = NumericCast<idx_t>(chunk->GetValue(0, row).GetValue<int64_t>());
-			const auto name = chunk->GetValue(1, row).IsNull() ? string() : chunk->GetValue(1, row).ToString();
-			const auto kind = chunk->GetValue(2, row).ToString();
-			if (kind == "CAST") {
-				auto column = std::find_if(columns.begin(), columns.end(),
-				                           [&](const QuackapiBodyColumn &column) { return column.name == name; });
-				const auto text = chunk->GetValue(3, row).ToString();
-				const auto from = text.find("Could not convert string \"");
-				const auto to = text.rfind("\" to '");
-				const auto start = from + strlen("Could not convert string \"");
-				issues.push_back(QuackapiTypeIssue(
-				    At(line, name), column == columns.end() ? LogicalType::VARCHAR : TypeOf(connection, *column),
-				    QuackapiInputKind::TEXT,
-				    from != string::npos && to != string::npos && to > start ? text.substr(start, to - start)
-				                                                             : string()));
-				continue;
-			}
+			const auto kind = chunk->GetValue(1, row).ToString();
 			const string message = kind == "MISSING COLUMNS"    ? "The line has fewer fields than the first line"
 			                       : kind == "TOO MANY COLUMNS" ? "The line has more fields than the first line"
 			                       : kind == "UNQUOTED VALUE"
@@ -469,8 +671,44 @@ vector<QuackapiValidationIssue> QuackapiFileBody::BadCsvRows(Connection &connect
 			                       : kind == "LINE SIZE OVER MAXIMUM"        ? "The line is too long"
 			                       : StringUtil::StartsWith(kind, "INVALID") ? "The line is not valid UTF-8 text"
 			                                                                 : "The line could not be read";
-			issues.push_back({At(line), message, "csv_invalid"});
+			found[line] = {At(line), message, "csv_invalid"};
 		}
+	}
+	vector<idx_t> skipped;
+	for (auto &entry : found) {
+		skipped.push_back(entry.first);
+	}
+	vector<idx_t> rows;
+	vector<QuackapiValidationIssue> wrong;
+	while (auto chunk = values->Fetch()) {
+		if (chunk->size() == 0) {
+			break;
+		}
+		for (idx_t row = 0; row < chunk->size(); row++) {
+			rows.push_back(NumericCast<idx_t>(chunk->GetValue(0, row).GetValue<int64_t>()));
+			auto &column = columns[NumericCast<idx_t>(chunk->GetValue(1, row).GetValue<int64_t>())];
+			// Its line is not known yet.
+			wrong.push_back(QuackapiTypeIssue(column.name, TypeOf(connection, column), QuackapiInputKind::TEXT,
+			                                  chunk->GetValue(2, row).ToString()));
+		}
+	}
+	if (!rows.empty()) {
+		const auto lines = LinesOfRows(file->path, header.size() == 1, skipped, rows);
+		for (idx_t i = 0; i < lines.size(); i++) {
+			wrong[i].loc_json = At(lines[i], wrong[i].loc_json);
+			found[lines[i]] = std::move(wrong[i]);
+		}
+	}
+	vector<QuackapiValidationIssue> issues;
+	for (auto &entry : found) {
+		if (issues.size() < MAX_ISSUES) {
+			issues.push_back(std::move(entry.second));
+		}
+	}
+	if (issues.empty() && !readable) {
+		issues.push_back(first_line == 0
+		                     ? Whole("The CSV data could not be read", "csv_invalid")
+		                     : QuackapiValidationIssue {At(first_line), "The line could not be read", "csv_invalid"});
 	}
 	return issues;
 }
@@ -585,8 +823,8 @@ vector<QuackapiValidationIssue> QuackapiFileBody::BadParquetRows(Connection &con
 	for (auto &column : columns) {
 		const auto name = QuackapiQuoteIdentifier(column.name);
 		auto bad = connection.Query("SELECT file_row_number + 1, " + name + "::VARCHAR FROM " + scan + " WHERE " +
-		                            name + " IS NOT NULL AND TRY_CAST(" + name + " AS " + column.type +
-		                            ") IS NULL ORDER BY file_row_number LIMIT 1");
+		                            name + " IS NOT NULL AND TRY(CAST(" + name + " AS " + column.type +
+		                            ")) IS NULL ORDER BY file_row_number LIMIT 1");
 		if (bad->HasError()) {
 			StopWhenInterrupted(bad->GetErrorObject());
 			if (bad->GetErrorType() == ExceptionType::BINDER || bad->GetErrorType() == ExceptionType::NOT_IMPLEMENTED) {

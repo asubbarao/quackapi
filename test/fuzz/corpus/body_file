@@ -1,0 +1,16 @@
+POST /body/file HTTP/1.1
+Host: x
+Content-Type: multipart/form-data; boundary=b
+Content-Length: 169
+
+preamble
+--b
+Content-Disposition: form-data; name="f"; filename="a.txt"
+Content-Type: text/plain
+
+hi
+--b
+Content-Disposition: form-data; name="note"
+
+1
+--b--
