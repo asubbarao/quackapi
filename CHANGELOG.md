@@ -480,6 +480,9 @@ and testing the code that no test reached ([#135]).
 
 - `quackapi_serve(..., block := true)` kept a transaction open for as long as it served. After updates, DuckDB could not
   clean up, its log grew without end, and `CHECKPOINT` was refused. The query now waits after its transaction has ended.
+- A start without internet access took 8 to 10 seconds, and minutes where a firewall drops packets, because quackapi
+  tried to download `curl_httpfs` many times. It takes 3 seconds at most now, and next to nothing when the connection is
+  refused.
 - An idle server with `block := true` used a whole processor core, as did `quackapi_wait` and
   `quackapi_stop(wait := true)` while they waited.
 - A streamed answer (`FORMAT sse`, `stream := true`) that DuckDB was still working on ended after `query_timeout_ms` in

@@ -68,8 +68,9 @@ Each option needs the other. See [the admin page](../guide/admin-page.md).
 **Outbound HTTP client:** default `auto` INSTALL/LOADs community `curl_httpfs` and sets
 `httpfs_client_implementation='curl'` (connection pool, HTTP/2, async). If unavailable
 (Windows/WASM/offline), logs `quackapi.http_client=httplib reason=curl_httpfs_unavailable`
-and continues. Override with `http_client := 'httplib'` or `SET quackapi_http_client`: quackapi then installs
-nothing and leaves the choice of client to DuckDB.
+and continues. A start without internet access waits at most a few seconds for that. Override with
+`http_client := 'httplib'` or `SET quackapi_http_client`: quackapi then installs nothing and leaves the choice of client
+to DuckDB.
 Inbound server remains httplib. See [curl_httpfs.md](../curl_httpfs.md).
 
 **Start log:** one line with the address on stderr. `log_level := 'debug'` also lists every setting that the server
