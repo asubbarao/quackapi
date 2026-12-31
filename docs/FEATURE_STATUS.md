@@ -78,6 +78,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Routes, sign-in and the rest kept in the database file | [After a restart](guide/after-a-restart.md) | `quackapi_saved.test`, `quackapi_saved_versions.test`, `test/python/test_saved_definitions.py` |
 | Which routes a schema change breaks | [Catching breaking changes](guide/catch-breaking-changes.md) | `quackapi_check.test` |
 | Recorded requests, replayed against new code | [Catching breaking changes](guide/catch-breaking-changes.md#record-real-requests) | `quackapi_record.test`, `quackapi_replay.test`, `test/python/test_record_replay.py` |
+| Past calls of AI agents, replayed against new code | [`examples/agent-replay`](../examples/agent-replay/README.md) | `test/python/test_example_agent_replay.py` |
 | Limits on time, size and memory | [Request budgets](RESOURCE_LIMITS.md) | `quackapi_resource_limits.test` |
 | Calling a route from SQL, for tests | [`test/README.md`](../test/README.md) | `quackapi_request.test` |
 | Reading routes and models out of FastAPI, Rails, Express and Gin code | [Import](from-fastapi.md) | `quackapi_from_x_native.test` |

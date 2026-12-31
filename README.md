@@ -72,6 +72,7 @@ Three larger apps, each tested on every change:
 - [`examples/shop`](examples/shop/README.md): an online shop API with accounts, carts, coupons, checkout and an admin side.
 - [`examples/chat`](examples/chat/README.md): a team chat with web pages, private channels and live updates.
 - [`examples/from-fastapi`](examples/from-fastapi/README.md): a FastAPI blogging API, and the same API in SQL next to it.
+- [`examples/agent-replay`](examples/agent-replay/README.md): which past calls of AI agents would break after a change of your routes.
 
 ## What it can do
 

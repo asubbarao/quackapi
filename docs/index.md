@@ -5,6 +5,7 @@ New here? Start with the [quickstart](../README.md#quickstart), then the
 
 Larger examples: an [online shop API](../examples/shop/README.md), a [team chat](../examples/chat/README.md) with web
 pages and live updates, and a [FastAPI app next to its port](../examples/from-fastapi/README.md).
+[Replaying what AI agents asked](../examples/agent-replay/README.md) checks a change of your tools against past calls.
 
 ## Guides
 

@@ -121,6 +121,11 @@ What the provider has to do:
 This is tested with the official MCP Python client and a stand-in provider, not with a real provider or a hosted
 assistant.
 
+## Before you change a tool
+
+[`examples/agent-replay`](../../examples/agent-replay/README.md) reads Claude Code transcripts, asks your routes the same
+things before and after a change, and shows which past calls would now fail or get another answer.
+
 ## Web pages
 
 A request that carries an `Origin` header, as every POST from a web page does, is refused with 403 unless `cors_origins` lists
