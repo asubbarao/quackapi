@@ -13,7 +13,7 @@ Reviewed at main `e363a3b` on 2026-12-23. Statuses last updated on 2026-12-25 at
   action outside this repository), `done`, `not doing`.
 - A new idea goes in as a row with a reason. A rejected idea moves to [Not doing](#not-doing) with the
   measurement or reason that rejected it, so nobody tries it again.
-- Numbers do not live here. They live in the testing rig's tables (`bench/rig/`), which is the only source for any
+- Numbers do not live here. They live in the results of the testing rig ([bench-runner](https://github.com/asubbarao/bench-runner) with the setup in `bench/`), which is the only source for any
   speed claim.
 
 ## The short version
@@ -139,8 +139,8 @@ These went beyond FastAPI when they were planned. All are on main except A2.
 |----|------|--------|--------------------|
 | R1 | Split `HandleRequest` into stages | done, PR 102 | One function does CORS, health, static files, route matching, auth, policy, body parsing, binding, execution, encoding, compression and logging. Done when each is a function taking one request context, no behaviour changes, every test passes unchanged, and the rig shows no route slower. Size L. |
 | R3 | Per-request waste and duplication around request handling | next | API-key auth copied every key of a scheme on each request, looked the scheme up twice and scanned linearly (done with N2); middleware definitions are copied under a lock per request; `SplitPath` and the response-mode rule exist in both server and OpenAPI code; the GraphQL mount repeats auth and error handling four times. Done when each exists once and the rig shows the API-key route no slower. Size M. |
-| T3 | Run the rig's answer tests in CI | next | They compare quackapi's responses with FastAPI's and need no stable timing. Size S. |
-| D4 | Retire the old harness | next | `bench/run.sh`, the k6 scenarios and `bench/fastapi_app.py` are a second harness with different routes. Move the fan-out and LLM gateway scenarios into the rig, then delete the rest. Size S. |
+| T3 | Run the rig's answer tests in CI | done | `bench/check_answers.sh` asks quackapi and FastAPI every request of the benchmark once, 197 of them, and fails if an answer differs. MySQL and the ten million rows are left out. |
+| D4 | Retire the old harness | done | The first harness (`bench/run.sh`, k6) is gone. Its fan-out and LLM gateway routes are tests now, in `bench/setup_upstream.sql`. `bench/arrow/` stays: the two servers write different Arrow bytes for the same rows, so comparing answers byte for byte would fail. |
 | T4 | A machine fit for published numbers | needs alok | Four-core results are preliminary. Published numbers need at least 8 dedicated cores, so server, load generator, runner and Postgres each have their own. |
 | P1 | Release | changelog done (PR 91); version and pin next, now that waves 1 to 3 are on main | `description.yml` pins `d5c0e67` (2026-10-27), 56 commits behind main. Raise the version and pin a commit that has the speed work and the features. |
 | P2 | Submit the new pin to duckdb/community-extensions | needs alok | A pull request in another organisation's repository. |
@@ -149,7 +149,7 @@ These went beyond FastAPI when they were planned. All are on main except A2.
 
 ## The data set
 
-The data and its tests are in `bench/rig/`: `seed_rich.sql`, `seed_big.sql` and `seed_writable.sql` build it, `setup_data.sql`
+The data and its tests are in `bench/`: `seed_rich.sql`, `seed_big.sql` and `seed_writable.sql` build it, `setup_data.sql`
 declares the tests, and the README says what each table is for. Every test compares quackapi's answer with FastAPI's.
 Adding one is a table, a route on both servers and a row in `data_tests`.
 
