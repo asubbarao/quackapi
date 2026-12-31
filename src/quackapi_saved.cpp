@@ -1,5 +1,6 @@
 #include "quackapi_saved.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -1369,6 +1370,9 @@ public:
 	}
 };
 
+constexpr const char *OPEN_CHANGE = "Another connection has changed routes, policies or other definitions in a "
+                                    "transaction that is still open. Try again after its COMMIT or ROLLBACK";
+
 //! Writes what was counted since the last call. Called with the state's mutex held.
 void SaveUsage(DatabaseInstance &db, const SavedState &state) {
 	if (!state.in_use || state.read_only) {
@@ -2075,17 +2079,103 @@ vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
 	return RestoreDefinitions(db, RestoreBindData());
 }
 
+std::unique_lock<std::recursive_mutex> QuackapiLockStatements(ClientContext &context) {
+	std::unique_lock<std::recursive_mutex> lock(QuackapiState::Live(*context.db).StatementMutex(), std::try_to_lock);
+	while (!lock.owns_lock()) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		lock.try_lock();
+	}
+	return lock;
+}
+
+void QuackapiCheckNoOpenChange(DatabaseInstance &db) {
+	auto &saved = SavedState::Get(db);
+	std::lock_guard<std::mutex> lock(saved.mutex);
+	if (saved.Changing()) {
+		throw TransactionException(OPEN_CHANGE);
+	}
+}
+
+vector<QuackapiDescribedDefinition> QuackapiDescribeDefinitions(DatabaseInstance &db) {
+	vector<QuackapiDescribedDefinition> described;
+	auto definitions = SnapshotDefinitions(db);
+	ForEachKind(definitions, [&](const char *kind, auto &list) {
+		using T = typename std::remove_reference<decltype(list)>::type::value_type;
+		if constexpr (!std::is_same<T, QuackapiApiKeyEntry>::value) {
+			for (auto &definition : list) {
+				described.push_back({{typeid(T), StringUtil::Lower(DefinitionId(definition))},
+				                     kind,
+				                     DisplayName(definition),
+				                     Encode(definition)});
+			}
+		}
+	});
+	return described;
+}
+
+QuackapiDefinitionPlaces::QuackapiDefinitionPlaces(QuackapiStaging &staging_p,
+                                                   const std::set<QuackapiDefinitionKey> &keys)
+    : staging(staging_p) {
+	auto remove = [&](auto &list) {
+		using T = typename std::remove_reference<decltype(list)>::type::value_type;
+		typename std::remove_reference<decltype(list)>::type kept;
+		for (auto &definition : list) {
+			if (keys.count({typeid(T), StringUtil::Lower(DefinitionId(definition))}) == 0) {
+				kept.push_back(definition);
+			} else {
+				first.emplace(typeid(T), kept.size());
+			}
+		}
+		list = std::move(kept);
+		return true;
+	};
+	staging.copy.state->EditDefinitions(remove);
+	staging.copy.middlewares->EditDefinitions(remove);
+	for (auto &login : QuackapiSnapshotLogins(staging.db)) {
+		if (keys.count({typeid(QuackapiLoginOptions), StringUtil::Lower(login.name)}) > 0) {
+			QuackapiForgetLogin(staging.db, login.name);
+		}
+	}
+}
+
+void QuackapiDefinitionPlaces::Restore() {
+	auto place = [&](auto &list) {
+		using T = typename std::remove_reference<decltype(list)>::type::value_type;
+		auto entry = first.find(typeid(T));
+		// Static folders have an order of their own.
+		if (entry != first.end() && !std::is_same<T, QuackapiStaticFolder>::value) {
+			auto made = std::stable_partition(list.begin(), list.end(), [&](const T &definition) {
+				return staging.made.count({typeid(T), StringUtil::Lower(DefinitionId(definition))}) == 0;
+			});
+			const auto others = made - list.begin();
+			std::rotate(list.begin() + MinValue<int64_t>(others, NumericCast<int64_t>(entry->second)), made,
+			            list.end());
+		}
+		if constexpr (std::is_same<T, QuackapiMiddleware>::value) {
+			for (idx_t i = 0; i < list.size(); i++) {
+				list[i].registration_order = i + 1;
+			}
+		}
+		return false;
+	};
+	staging.copy.state->EditDefinitions(place);
+	staging.copy.middlewares->EditDefinitions(place);
+}
+
 string QuackapiApplyStatement(ClientContext &context, const std::function<string()> &apply) {
 	auto &db = *context.db;
+	const QuackapiLiveDefinitions live;
+	auto lock = QuackapiLockStatements(context);
 	auto &state = QuackapiState::Get(db);
-	std::lock_guard<std::recursive_mutex> lock(state.StatementMutex());
 	auto &saved = SavedState::Get(db);
 	const bool autocommit = context.transaction.IsAutoCommit();
 	{
 		std::lock_guard<std::mutex> saved_lock(saved.mutex);
 		if (saved.Changing() && saved.changing != context.GetConnectionId()) {
-			throw TransactionException("Another connection has changed routes, policies or other definitions in a "
-			                           "transaction that is still open. Try again after its COMMIT or ROLLBACK");
+			throw TransactionException(OPEN_CHANGE);
 		}
 		if (!autocommit) {
 			saved.changing = context.GetConnectionId();
@@ -2117,6 +2207,7 @@ string QuackapiApplyStatement(ClientContext &context, const std::function<string
 }
 
 void QuackapiKeepSaved(ClientContext &context) {
+	const QuackapiLiveDefinitions live;
 	auto &db = *context.db;
 	auto &state = SavedState::Get(db);
 	std::lock_guard<std::mutex> lock(state.mutex);

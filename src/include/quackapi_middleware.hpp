@@ -135,6 +135,8 @@ public:
 	//! Applicable snapshot in deterministic lifecycle order. BEFORE runs global
 	//! then group middleware; AFTER runs group then global middleware, AFTER ALL included.
 	vector<QuackapiMiddleware> Snapshot(QuackapiMiddlewarePhase phase, const string &group_name);
+	//! Takes over every middleware of `from`.
+	void CopyDefinitions(QuackapiMiddlewareRegistry &from);
 	//! Full registration-order snapshot for quackapi_middlewares().
 	vector<QuackapiMiddleware> SnapshotAll();
 	//! As QuackapiState::EditDefinitions.
@@ -145,6 +147,8 @@ public:
 	}
 
 private:
+	vector<QuackapiMiddleware> SnapshotNow(QuackapiMiddlewarePhase phase, const string &group_name);
+
 	std::mutex mutex;
 	vector<QuackapiMiddleware> middlewares;
 	uint64_t next_registration_order = 1;

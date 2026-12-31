@@ -280,6 +280,18 @@ const vector<FunctionDocs> &TableDocs() {
 	     "Plans the SQL behind every route without running it, and shows which routes are broken",
 	     "FROM quackapi_check() WHERE status <> 'ok';",
 	     "definitions"},
+	    {"quackapi_load",
+	     {"file"},
+	     "Makes the API what SQL files say, all at once or not at all: defines routes, macros and views, creates "
+	     "missing "
+	     "tables, and never runs a statement that changes data",
+	     "FROM quackapi_load('app.sql');",
+	     "definitions"},
+	    {"quackapi_reloads",
+	     {},
+	     "Lists the SQL files that were loaded, when, and the last mistake in each",
+	     "SELECT file, loaded_at, error FROM quackapi_reloads();",
+	     "definitions"},
 	    {"quackapi_route_dependencies",
 	     {},
 	     "Lists the tables, columns, macros and functions that every route uses",

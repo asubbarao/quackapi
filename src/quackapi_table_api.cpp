@@ -10,6 +10,7 @@
 #include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_ddl.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_table_api.hpp"
@@ -187,13 +188,13 @@ string TableApiStatement::Apply(ClientContext &context) {
 	if (scheme.empty() && !group_name.empty() && state.GetGroup(group_name, group)) {
 		scheme = group.require_auth;
 	}
-	Connection con(*context.db);
 	if (StringUtil::StartsWith(StringUtil::Lower(key), "claims_")) {
 		// The path parameter would have the name under which a policy reads the caller's claims.
 		throw InvalidInputException(
 		    "CREATE API FOR TABLE: \"%s\" cannot be the key, because $%s is a claim of the caller", key, key);
 	}
-	QuackapiEnterExampleTenant(con, scheme);
+	QuackapiCheckConnection check(*context.db, scheme);
+	auto &con = *check;
 	// The routes are named after the table as the catalog spells it. A table that is not there is reported below.
 	con.context->RunFunctionInTransaction([&]() {
 		QuackapiTableShape shape;

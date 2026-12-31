@@ -21,6 +21,7 @@
 #include "quackapi_listing.hpp"
 #include "quackapi_live.hpp"
 #include "quackapi_server.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_webhook.hpp"
@@ -214,8 +215,7 @@ void QuackapiPrepareAsyncRoute(DatabaseInstance &db, const QuackapiRoute &route)
 	QuackapiQueue queue;
 	queue.name = route.async_queue;
 	QuackapiEnsureQueue(db, queue);
-	Connection con(db);
-	EnsureAsyncJobsTable(con);
+	EnsureAsyncJobsTable(*QuackapiCheckConnection(db));
 }
 
 void QuackapiUpgradeJobTables(DatabaseInstance &db) {

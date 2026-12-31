@@ -164,6 +164,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `StaticFiles` | [`CREATE STATIC assets '/assets' FROM './static'`](guide/static-files.md) |
 | `FileResponse(filename=…)` | `CREATE STATIC … WITH (download = true)` |
 | `lifespan` | [`CREATE HOOK … ON START` and `ON STOP`](guide/hooks.md) |
+| `fastapi dev`, `uvicorn --reload` | [`quackapi_serve(8000, reload := 'app.sql')`](guide/reload.md), which drops no connection and keeps the old API when the file has a mistake |
 | `TestClient` | `quackapi_request('GET', '/x')`, called from SQL |
 | `/openapi.json`, `/docs`, `/redoc` | the same addresses |
 | 422 errors | the same `{"detail":[{"loc","msg","type"}]}` shape, with [the same types and messages](PYDANTIC_PARITY.md#error-types) |

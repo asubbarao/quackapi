@@ -20,6 +20,7 @@
 #include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_policy.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
@@ -211,7 +212,8 @@ string MiddlewareStatement::Apply(ClientContext &context) {
 		}
 		middleware.group_name = group.name;
 	}
-	Connection con(*context.db);
+	QuackapiCheckConnection check(*context.db);
+	auto &con = *check;
 	auto problem = QuackapiMiddlewareProblem(con, middleware.handler_sql);
 	if (!problem.empty()) {
 		throw InvalidInputException("Invalid handler SQL for middleware \"%s\": %s", middleware.name, problem);
@@ -269,6 +271,9 @@ string QuackapiMiddlewarePhaseName(QuackapiMiddlewarePhase phase) {
 }
 
 QuackapiMiddlewareRegistry &QuackapiMiddlewareRegistry::Get(DatabaseInstance &db) {
+	if (auto staging = QuackapiStaging::Current(db)) {
+		return *staging->copy.middlewares;
+	}
 	auto state = db.GetObjectCache().GetOrCreate<QuackapiMiddlewareRegistry>(CACHE_KEY);
 	if (!state) {
 		throw InternalException("quackapi: failed to create middleware registry");
@@ -278,6 +283,10 @@ QuackapiMiddlewareRegistry &QuackapiMiddlewareRegistry::Get(DatabaseInstance &db
 
 void QuackapiMiddlewareRegistry::Add(const QuackapiMiddleware &middleware, bool or_replace) {
 	std::lock_guard<std::mutex> lock(mutex);
+	const bool exists = std::any_of(middlewares.begin(), middlewares.end(), [&](const QuackapiMiddleware &other) {
+		return QuackapiSameName(other.name, middleware.name);
+	});
+	or_replace = QuackapiMayReplace(typeid(QuackapiMiddleware), middleware.name, exists, or_replace);
 	for (auto it = middlewares.begin(); it != middlewares.end(); ++it) {
 		if (QuackapiSameName(it->name, middleware.name)) {
 			if (!or_replace) {
@@ -313,6 +322,19 @@ bool QuackapiMiddlewareRegistry::Drop(const string &name) {
 
 vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::Snapshot(QuackapiMiddlewarePhase phase,
                                                                 const string &group_name) {
+	auto result = SnapshotNow(phase, group_name);
+	auto old = QuackapiRequestDefinitions::Old(*this);
+	return old ? old->SnapshotNow(phase, group_name) : result;
+}
+
+void QuackapiMiddlewareRegistry::CopyDefinitions(QuackapiMiddlewareRegistry &from) {
+	std::scoped_lock locks(mutex, from.mutex);
+	middlewares = from.middlewares;
+	next_registration_order = from.next_registration_order;
+}
+
+vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::SnapshotNow(QuackapiMiddlewarePhase phase,
+                                                                   const string &group_name) {
 	std::lock_guard<std::mutex> lock(mutex);
 	vector<QuackapiMiddleware> result;
 	result.reserve(middlewares.size());

@@ -23,6 +23,7 @@
 #include "quackapi_param.hpp"
 #include "quackapi_returns.hpp"
 #include "quackapi_script.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
@@ -1177,11 +1178,9 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 		}
 	}
 	string exec_param;
-	QuackapiEnterExampleTenant(con, route.require_auth);
-	ValidateBodyType(con, route);
 	// Checking a handler takes a connection from the pool, which has none left if it has a hard limit by now and the
 	// connections that earlier requests left waiting use it up.
-	auto &kept = QuackapiState::Get(*con.context->db).KeptConnections();
+	auto &kept = QuackapiState::Live(*con.context->db).KeptConnections();
 	if (kept.Any()) {
 		con.context->RunFunctionInTransaction([&]() { kept.CloseAll(*con.context); });
 	}
@@ -1193,8 +1192,9 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 			throw InvalidInputException("A handler of several statements is checked when it is created, so BODY ARROW "
 			                            "has to name the columns: BODY ARROW (id INTEGER, name VARCHAR)");
 		}
+		unique_ptr<QuackapiPlannedBody> body;
 		if (route.body_arrow) {
-			QuackapiSetRequestBody(con, route, nullptr);
+			body = make_uniq<QuackapiPlannedBody>(*con.context, route.body_columns);
 		}
 		try {
 			auto description = QuackapiDescribeScript(con, QuackapiScript::Parse(route.handler_sql),
@@ -1209,6 +1209,7 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 	if (route.body_blob && QuackapiExecRouteParam(route.handler_sql, exec_param)) {
 		throw InvalidInputException("BODY BLOB cannot supply executable SQL");
 	}
+	unique_ptr<QuackapiPlannedBody> body;
 	if (route.body_arrow) {
 		if (QuackapiExecRouteParam(route.handler_sql, exec_param)) {
 			throw InvalidInputException("BODY ARROW cannot supply executable SQL");
@@ -1223,7 +1224,7 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 			}
 			return;
 		}
-		QuackapiSetRequestBody(con, route, nullptr);
+		body = make_uniq<QuackapiPlannedBody>(*con.context, route.body_columns);
 	}
 	auto prepared = QuackapiExecRouteParam(route.handler_sql, exec_param) ? unique_ptr<PreparedStatement>()
 	                                                                      : con.Prepare(route.handler_sql);
@@ -1278,7 +1279,7 @@ void PrepareCache(ClientContext &context, Connection &con, const QuackapiRoute &
 		}
 	}
 	// With a TTL too: answers under a row policy are also dropped when the data changes.
-	QuackapiState::Get(*context.db).ResponseCache().WatchChanges(*context.db);
+	QuackapiState::Live(*context.db).ResponseCache().WatchChanges(*context.db);
 }
 
 //! What ASYNC and IDEMPOTENT cannot be combined with. After the group, which may bring the REQUIRE.
@@ -1353,9 +1354,9 @@ string RouteStatement::Apply(ClientContext &context) {
 	// Validate the handler SQL now so a broken route fails at CREATE time,
 	// not at first request. Do this BEFORE mutating the registry so
 	// CREATE OR REPLACE does not leave a half-applied route on failure.
-	Connection con(*context.db);
+	QuackapiCheckConnection check(*context.db, route.require_auth);
+	auto &con = *check;
 	if (!route.page_keys.empty()) {
-		QuackapiEnterExampleTenant(con, route.require_auth);
 		QuackapiPaginateHandler(con, route);
 	}
 	case_insensitive_set_t param_names;
@@ -1367,10 +1368,15 @@ string RouteStatement::Apply(ClientContext &context) {
 	QuackapiResolveParams(context, route.params);
 	QuackapiCheckParams(route.params);
 	QuackapiResolveReturns(context, route.returns);
-	if (!route.body_schema.empty()) {
-		ValidateBodySchema(con, route);
+	{
+		// Of its own, because these run SQL, and an error in it would end the transaction of a file that is loaded.
+		Connection bodies(*context.db);
+		if (!route.body_schema.empty()) {
+			ValidateBodySchema(bodies, route);
+		}
+		ValidateBodies(bodies, route);
+		ValidateBodyType(bodies, route);
 	}
-	ValidateBodies(con, route);
 	ValidateHandler(con, route);
 	if (route.cache) {
 		PrepareCache(context, con, route);
@@ -1383,7 +1389,7 @@ string RouteStatement::Apply(ClientContext &context) {
 	}
 	state.AddRoute(route, or_replace);
 	// Jobs may have been waiting for this route.
-	state.JobSignal()->Notify();
+	QuackapiState::Live(*context.db).JobSignal()->Notify();
 	return StringUtil::Format("Route %s: %s %s", route.name, route.method, route.pattern);
 }
 

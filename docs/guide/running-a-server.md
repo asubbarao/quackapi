@@ -10,6 +10,7 @@ usable. It listens on `127.0.0.1` only. Routes you create, replace or drop take 
 | You want | Write |
 |---|---|
 | A process that stays up until it is stopped (systemd, Docker, a script) | `FROM quackapi_serve(8000, block := true);` |
+| The API to follow your SQL file when you save it | `FROM quackapi_serve(8000, reload := 'app.sql');` ([guide](reload.md)) |
 | To wait until the server answers | `FROM quackapi_wait(8000, 5000);` |
 | To see the servers and how busy they are | `FROM quackapi_servers();` |
 | To see the requests running now | `FROM quackapi_active_requests();` |

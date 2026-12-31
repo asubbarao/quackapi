@@ -3,8 +3,12 @@
 #include "duckdb/common/constants.hpp"
 namespace duckdb {
 class Connection;
+class QuackapiRequestDefinitions;
 // Request-local connections retain ownership across DuckDB worker threads.
-struct QuackapiHttpRequestState : public ClientContextState {};
+struct QuackapiHttpRequestState : public ClientContextState {
+	//! The request, while its handler runs.
+	QuackapiRequestDefinitions *definitions = nullptr;
+};
 struct QuackapiSqlSubmissionState : public ClientContextState {
 	idx_t id = DConstants::INVALID_INDEX;
 	idx_t parent_query_id = DConstants::INVALID_INDEX;

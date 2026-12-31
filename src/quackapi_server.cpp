@@ -3228,7 +3228,9 @@ void QuackapiContinueOnNewStack(const std::function<void()> &work) {
 	const auto depth = quackapi_request_depth;
 	const auto deadline = QuackapiCurrentDeadline();
 	const auto replayed = QuackapiReplayDatabase::Name();
+	const auto definitions = QuackapiRequestDefinitions::Current();
 	QuackapiRunOnNewStack([&]() {
+		QuackapiRequestDefinitions::Continue(definitions);
 		quackapi_request_depth = depth;
 		QuackapiSetCurrentDeadline(deadline);
 		QuackapiReplayDatabase replay(replayed);
@@ -3351,9 +3353,9 @@ static bool IsDocsPath(const string &path, const QuackapiApiInfo &info) {
 
 QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_p, int port_p,
                                        const QuackapiServeOptions &opts, bool bind_and_listen)
-    : db_ptr(db.shared_from_this()), host(host_p), port(port_p), cors_origins(opts.cors_origins), options(opts),
-      started_at(std::chrono::steady_clock::now()), compression(opts.compression),
-      compression_min_bytes(opts.compression_min_bytes) {
+    : db_ptr(db.shared_from_this()), definition_gate(QuackapiState::Live(db).DefinitionGate()), host(host_p),
+      port(port_p), cors_origins(opts.cors_origins), options(opts), started_at(std::chrono::steady_clock::now()),
+      compression(opts.compression), compression_min_bytes(opts.compression_min_bytes) {
 	if (options.access_log) {
 		if (options.access_log_table.empty()) {
 			telemetry_sinks.push_back(MakeQuackapiStderrSink());
@@ -3526,6 +3528,9 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	    db, static_cast<idx_t>(MaxValue<int64_t>(0, options.job_workers)),
 	    [this](const shared_ptr<DatabaseInstance> &job_db, const QuackapiRoute &route, const QuackapiAsyncJob &job,
 	           QuackapiJobLease &lease) { return RunAsyncJob(job_db, route, job, lease); });
+	if (!options.reload.files.empty()) {
+		reloader = make_uniq<QuackapiReloader>(db, options.reload);
+	}
 	// Last: from here on this object must not go away without Close().
 	listen_threads.emplace_back(ListenThread, this);
 }
@@ -3550,6 +3555,7 @@ bool QuackapiHttpServer::RefuseAtEdge(const quackapi_httplib::Request &req, quac
 void QuackapiHttpServer::Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
 	const bool for_mcp = req.path == QUACKAPI_MCP_PATH || req.path == QUACKAPI_MCP_METADATA_PATH ||
 	                     req.path == string(QUACKAPI_MCP_METADATA_PATH) + QUACKAPI_MCP_PATH;
+	QuackapiRequestDefinitions definitions(definition_gate, false);
 	if (!for_mcp || !HandleMcp(req, res)) {
 		HandleRequest(req, res);
 	}
@@ -4481,6 +4487,7 @@ bool QuackapiHttpServer::RejectWebSocket(const quackapi_httplib::Request &req, q
 	if (!quackapi_httplib::detail::is_websocket_upgrade(req)) {
 		return false;
 	}
+	QuackapiRequestDefinitions definitions(definition_gate, false);
 	auto pending = make_uniq<QuackapiPendingWebSocket>();
 	pending->started = std::chrono::steady_clock::now();
 	pending->received_at_micros = Timestamp::GetCurrentTimestamp().value;
@@ -5204,6 +5211,7 @@ void QuackapiHttpServer::AnswerUnreadRequest(const quackapi_httplib::Request &re
 void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
                                        bool keep_refusals) {
 	ScopedQuackapiRequest request_scope;
+	QuackapiRequestDefinitions definitions(definition_gate, options.nesting.depth > 0);
 	QuackapiHandlingScope live_request(live);
 	// Always attach CORS headers when configured (including error responses).
 	// Stamp X-Request-ID + emit structured access log on every exit path.
@@ -6600,7 +6608,8 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 		// TLS has been destroyed, causing a shutdown use-after-free.
 		// TEMP/SET and prepared plans also remain strictly request-local.
 		Connection con(*db);
-		con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
+		con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request")->definitions =
+		    QuackapiRequestDefinitions::Current();
 		const auto elapsed_ms =
 		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
 		QuackapiQueryDeadline deadline(con, std::max<int64_t>(1, QueryTimeoutMs(run, options) - elapsed_ms));
@@ -9472,6 +9481,9 @@ void QuackapiHttpServer::StopAccepting() {
 	if (job_runner) {
 		job_runner->RequestStop();
 	}
+	if (reloader) {
+		reloader->RequestStop();
+	}
 }
 
 void QuackapiHttpServer::Drain() {
@@ -9494,6 +9506,7 @@ void QuackapiHttpServer::Close() {
 	if (job_runner) {
 		job_runner->Stop();
 	}
+	reloader.reset();
 	for (auto &thread : listen_threads) {
 		if (thread.joinable()) {
 			thread.join();

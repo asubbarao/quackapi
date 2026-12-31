@@ -24,6 +24,7 @@
 #include "quackapi_stages.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_postgres_call.hpp"
+#include "quackapi_reload.hpp"
 #include "quackapi_saved.hpp"
 #include "quackapi_util.hpp"
 
@@ -161,6 +162,8 @@ struct QuackapiServeOptions {
 	// --- Batteries: health routes (ON by default) ---
 	//! Auto-register GET /health + GET /healthz. Default true.
 	bool health_routes = true;
+
+	QuackapiReloadOptions reload;
 
 	// --- Batteries: transport (overridable; sensible server defaults) ---
 	//! Requests answered at the same time. 0: QUACKAPI_DEFAULT_WORKER_THREADS, and up to QUACKAPI_MAX_WORKER_THREADS
@@ -506,6 +509,8 @@ private:
 	void SetRequestPayloadLimit(quackapi_httplib::Request &req) const;
 
 	weak_ptr<DatabaseInstance> db_ptr;
+	//! Of its own, because the last request may end after the database.
+	const std::shared_ptr<QuackapiDefinitionGate> definition_gate;
 	string host;
 	int port;
 	string cors_origins;
@@ -532,6 +537,8 @@ private:
 	unique_ptr<QuackapiUsageSaver> usage_saver;
 	//! Last, so that its threads end before what they use.
 	unique_ptr<QuackapiJobRunner> job_runner;
+	//! With reload := '<file>'.
+	unique_ptr<QuackapiReloader> reloader;
 };
 
 struct QuackapiRoute;

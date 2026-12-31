@@ -6,7 +6,7 @@ Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ## Server lifecycle
 
-### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, job_workers := …, max_queued_jobs := …, docs := …, api_title := …, api_version := …, api_description := …, openapi := …, docs_url := …, redoc_url := …, openapi_url := …, docs_assets := …, swagger_ui_parameters := …, cors_credentials := …, cors_methods := …, cors_headers := …, cors_expose_headers := …, cors_max_age := …, trusted_hosts := …, https_redirect := …, security_headers := …, hide_errors := …, strict_content_type := …, drain_timeout_sec := …, error_format := …)`
+### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reload := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, job_workers := …, max_queued_jobs := …, docs := …, api_title := …, api_version := …, api_description := …, openapi := …, docs_url := …, redoc_url := …, openapi_url := …, docs_assets := …, swagger_ui_parameters := …, cors_credentials := …, cors_methods := …, cors_headers := …, cors_expose_headers := …, cors_max_age := …, trusted_hosts := …, https_redirect := …, security_headers := …, hide_errors := …, strict_content_type := …, drain_timeout_sec := …, error_format := …)`
 
 The former `pg_dsn` / `quackapi_pg_dsn` native adapter is removed. Nonempty
 legacy settings fail explicitly; use DuckDB's `postgres` extension and an
@@ -17,7 +17,7 @@ attached catalog instead.
 |--|--|
 | **Kind** | Table function |
 | **Args** | `port INTEGER` optional (default in implementation if omitted — prefer passing explicitly, e.g. `8000`) |
-| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`, and up to 128 while slow requests hold those up; a number you set is exact), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `restore BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `admin_auth VARCHAR` and `admin_claim VARCHAR` (default: no admin page), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `max_streams BIGINT` (default `1000`; open event streams, WebSockets and streamed answers), `job_workers INTEGER` (default `2`, `0` to `64`; threads that run [`ASYNC` handlers](../guide/background-jobs.md); `0` also stops sending webhooks), `max_queued_jobs BIGINT` (default `10000`; jobs that may wait in the queue of an `ASYNC` route before it answers 503), `docs BOOLEAN` (default `true`; `false` turns off `/docs`, `/redoc` and `/openapi.json`), `api_title VARCHAR`, `api_version VARCHAR`, `api_description VARCHAR` (what the API description says about itself), `openapi VARCHAR` (JSON merged into it), `docs_url`, `redoc_url`, `openapi_url VARCHAR` (`''` turns one off), `docs_assets VARCHAR` (default unpkg.com), `swagger_ui_parameters VARCHAR`, `cors_credentials BOOLEAN` (default `false`), `cors_methods`, `cors_headers`, `cors_expose_headers VARCHAR`, `cors_max_age`, `trusted_hosts VARCHAR` (default empty: any), `https_redirect`, `security_headers`, `hide_errors BOOLEAN` (default `false`; see [which sites and hosts may use it](../guide/running-a-server.md#which-sites-and-hosts-may-use-it)), `strict_content_type BOOLEAN` (default `true`; a JSON body needs its `Content-Type`), `drain_timeout_sec INTEGER` (omitted: a stop waits for running requests as long as they take; `0` cancels them at once), `error_format VARCHAR` (default `detail`, FastAPI's shape; `problem` for [problem+json](../guide/headers-cookies-redirects.md#errors-as-problemjson)), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
+| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`, and up to 128 while slow requests hold those up; a number you set is exact), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `restore BOOLEAN` (default `false`), `reload ANY` (a path, a pattern or a list of them; omitted: no file is watched), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `admin_auth VARCHAR` and `admin_claim VARCHAR` (default: no admin page), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `max_streams BIGINT` (default `1000`; open event streams, WebSockets and streamed answers), `job_workers INTEGER` (default `2`, `0` to `64`; threads that run [`ASYNC` handlers](../guide/background-jobs.md); `0` also stops sending webhooks), `max_queued_jobs BIGINT` (default `10000`; jobs that may wait in the queue of an `ASYNC` route before it answers 503), `docs BOOLEAN` (default `true`; `false` turns off `/docs`, `/redoc` and `/openapi.json`), `api_title VARCHAR`, `api_version VARCHAR`, `api_description VARCHAR` (what the API description says about itself), `openapi VARCHAR` (JSON merged into it), `docs_url`, `redoc_url`, `openapi_url VARCHAR` (`''` turns one off), `docs_assets VARCHAR` (default unpkg.com), `swagger_ui_parameters VARCHAR`, `cors_credentials BOOLEAN` (default `false`), `cors_methods`, `cors_headers`, `cors_expose_headers VARCHAR`, `cors_max_age`, `trusted_hosts VARCHAR` (default empty: any), `https_redirect`, `security_headers`, `hide_errors BOOLEAN` (default `false`; see [which sites and hosts may use it](../guide/running-a-server.md#which-sites-and-hosts-may-use-it)), `strict_content_type BOOLEAN` (default `true`; a JSON body needs its `Content-Type`), `drain_timeout_sec INTEGER` (omitted: a stop waits for running requests as long as they take; `0` cancels them at once), `error_format VARCHAR` (default `detail`, FastAPI's shape; `problem` for [problem+json](../guide/headers-cookies-redirects.md#errors-as-problemjson)), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
 | **Returns** | `listen_url VARCHAR` |
 
 ```sql
@@ -45,6 +45,9 @@ stops every server of the process. Prefer this over shell `sleep` / `lsof` keepa
 
 **`restore`:** default `false` — `true` first brings back the definitions that `quackapi_save()` keeps in the
 database file. See [Keep your API after a restart](../guide/after-a-restart.md).
+
+**`reload`:** loads these SQL files as `quackapi_load` does, watches them, and loads them again when they change. Not
+together with `restore`. See [Reload when the file changes](../guide/reload.md).
 
 **`reuse_port`:** default `false` — serving a port that is already in use is an error, also when the other
 server is a `quackapi_serve` in another process. With `reuse_port := true` on every one of them, several processes
@@ -444,6 +447,32 @@ Lists what the file holds without registering or running any of it.
 | **Returns** | `status VARCHAR` |
 
 Removes the saved definitions from the file. Those in use stay until the database closes.
+
+---
+
+## Loading the API from its file
+
+Guide: [Reload when the file changes](../guide/reload.md).
+
+### `quackapi_load(files)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | `files VARCHAR` or `VARCHAR[]`: a path, a pattern such as `'api/*.sql'`, or a list of them |
+| **Returns** | `action VARCHAR` (`created`, `replaced`, `dropped`, `skipped` or `broken`), `kind VARCHAR`, `name VARCHAR`, `file VARCHAR`, `line BIGINT`, `detail VARCHAR` |
+
+Makes the definitions, macros and views what the files say, all at once or not at all. What the files made before and no
+longer have is dropped. Missing tables are created, and statements that change data do not run. One row per change.
+
+### `quackapi_reloads()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `file VARCHAR`, `watched BOOLEAN`, `loaded_at TIMESTAMP WITH TIME ZONE`, `loads BIGINT`, `error VARCHAR`, `error_line BIGINT`, `error_at TIMESTAMP WITH TIME ZONE` |
+
+The files that were loaded. `error` is why the last try failed, and NULL when it worked.
 
 ---
 

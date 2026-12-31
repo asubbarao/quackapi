@@ -474,6 +474,8 @@ void ProbeQuackapiRequestIdSource(DatabaseInstance &db, QuackapiServeOptions &op
 
 void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptions &opts) {
 	auto &state = QuackapiState::Get(db);
+	// Not while a file is being loaded, which would lose them.
+	std::lock_guard<std::recursive_mutex> statements(state.StatementMutex());
 	if (!opts.health_routes) {
 		// Re-serve with health_routes:=false must drop prior auto-routes; a no-op
 		// left __quackapi_health* in the registry (and still HTTP-reachable).
