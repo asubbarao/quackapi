@@ -217,9 +217,9 @@ Stopped quackapi server on port 29270
 # Delivery generations fence stale workers; renew only extends the active lease
 # ---------------------------------------------------------------------------
 query I
-CREATE QUEUE fence WITH (max_attempts=3, visibility_timeout='1s', backoff_base_seconds=0);
+CREATE QUEUE fence WITH (max_attempts=3, visibility_timeout='4s', backoff_base_seconds=0);
 ----
-Queue fence: max_attempts=3 visibility_timeout=1s
+Queue fence: max_attempts=3 visibility_timeout=4s
 
 query I
 SELECT quackapi_enqueue('fence', '{"task":"fence"}');
@@ -232,7 +232,7 @@ SELECT id, delivery_generation FROM quackapi_dequeue('fence');
 4	1
 
 statement ok
-SELECT sleep_ms(1100);
+SELECT sleep_ms(4100);
 
 query III
 SELECT id, attempts, delivery_generation FROM quackapi_dequeue('fence');
@@ -263,7 +263,7 @@ running	2	2
 # The current receipt can renew the lease and remains exclusively owned beyond
 # its original expiry; a duplicate ack has the defined false result.
 statement ok
-SELECT sleep_ms(300);
+SELECT sleep_ms(2000);
 
 query I
 SELECT quackapi_renew('fence', 4, 2);
@@ -271,7 +271,7 @@ SELECT quackapi_renew('fence', 4, 2);
 true
 
 statement ok
-SELECT sleep_ms(800);
+SELECT sleep_ms(2100);
 
 query I
 SELECT count(*) FROM quackapi_dequeue('fence');

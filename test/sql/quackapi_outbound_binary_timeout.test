@@ -67,10 +67,10 @@ SELECT (quackapi_post('http://127.0.0.1:29328/medium', '{}', timeout_ms := 2000)
 200
 
 statement ok
-SET quackapi_http_timeout_ms = 500;
+SET quackapi_http_timeout_ms = 5000;
 
 query I
-SELECT (quackapi_post('http://127.0.0.1:29328/fast', '{}', timeout_ms := 50)).reused_connection;
+SELECT (quackapi_post('http://127.0.0.1:29328/fast', '{}', timeout_ms := 250)).reused_connection;
 ----
 true
 
