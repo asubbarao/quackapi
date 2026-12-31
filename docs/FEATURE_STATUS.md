@@ -47,6 +47,9 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Events from ordinary routes, named events | [Streams](guide/stream.md#events-from-a-route) | `quackapi_events.test` |
 | Sending the rest of an API to another running server | [Moving over](guide/from-fastapi.md) | `quackapi_mount.test`, `test/python/test_mount.py` |
 | Job queue with retries | [Queues](guide/queue.md) | `quackapi_queue.test` |
+| Self-dispatch with values, time limits, lists of steps and trial runs | [Self-dispatch](guide/self-dispatch.md) | `quackapi_selfdispatch*.test`, `test/python/test_self_dispatch_guide.py` |
+| Lanes: a rate and a number at once, shared by dispatches, calls and queues | [Self-dispatch](guide/self-dispatch.md#lanes-how-much-at-once) | `quackapi_lanes.test` |
+| Queues that run SQL | [Queues](guide/queue.md#queues-that-run-sql) | `quackapi_queue_sql.test` |
 | Long requests as background jobs: 202, then status and result | [Background jobs](guide/background-jobs.md) | `test/python/test_background_jobs.py`, `quackapi_async_routes.test` |
 | Idempotency keys | [Repeating a request](guide/idempotency.md) | `test/python/test_background_jobs.py`, `quackapi_async_routes.test` |
 | Checking signed webhooks from Stripe, GitHub, Slack and Standard Webhooks | [Webhooks](guide/webhooks.md#receiving) | `test/python/test_webhooks.py`, `quackapi_webhooks.test` |

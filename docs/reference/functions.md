@@ -320,7 +320,7 @@ SELECT name, prefix, members FROM quackapi_groups();
 
 | | |
 |--|--|
-| **Returns** | `name`, `depth`, `in_flight`, `dead`, `max_attempts`, `visibility_timeout_sec`, `backoff_base_sec` |
+| **Returns** | `name`, `depth`, `in_flight`, `dead`, `max_attempts`, `visibility_timeout_sec`, `backoff_base_sec`, `run`, `at_once`, `lane` |
 
 ```sql
 SELECT name, depth, in_flight, dead FROM quackapi_queues();
@@ -660,18 +660,26 @@ that is joined to the data.
 
 ## Queue
 
-### `quackapi_enqueue(queue, payload [, max_attempts [, priority]])`
+### `quackapi_enqueue(queue, payload [, max_attempts [, priority]], key := …, run_at := …)`
 
 | | |
 |--|--|
 | **Kind** | Scalar |
 | **Args** | `queue VARCHAR`, `payload VARCHAR` or `JSON`, optional `max_attempts INTEGER` (`NULL`: the queue's), optional `priority INTEGER` (default 0; higher runs first) |
+| **Named** | `key`: jobs with the same key run one after another in a [SQL queue](../guide/queue.md#queues-that-run-sql). `run_at TIMESTAMPTZ`: not before this time |
 | **Returns** | `job_id BIGINT` |
 
 ```sql
 SELECT quackapi_enqueue('default', '{"task":"email"}');
 -- 1
 ```
+
+---
+
+### `quackapi_queue_runs([queue])`
+
+Every run of the jobs in queues [`WITH (run = 'sql')`](../guide/queue.md#queues-that-run-sql): `job_id, queue, attempt,
+started_at, elapsed_ms, status, error, answer, sql, job_status, key`. `answer` is the last result as JSON, up to 64 KB.
 
 ---
 
@@ -857,6 +865,9 @@ setup. There is no body parameter — a GET with a body is refused by
 having no way to supply one. `response_format`, `timeout_ms`, and the
 `quackapi_max_response_bytes` cap behave exactly as for POST.
 
+Both take `lane := 'name'`: the call waits for its turn in that [lane](../guide/self-dispatch.md#lanes-how-much-at-once)
+and is sent again after a 429. Their receipts end with `started_at`, `elapsed_ms` and `attempts`.
+
 ```sql
 SELECT status, body_blob FROM quackapi_get(
   'https://api.example.com/rows?since=2026-12-01',
@@ -867,15 +878,23 @@ SELECT status, columns, rows FROM quackapi_get(
   'https://api.example.com/export.arrow', response_format := 'arrow');
 ```
 
+### `quackapi_lanes()`
+
+Lists the [lanes](../guide/self-dispatch.md#lanes-how-much-at-once), with their limits, how many statements and calls run
+and wait in each, how many it started, and how often a server refused one.
+
 ### `quackapi_http_pool()`
 
 Reports `host, idle, dialed, reused` per origin. Retention is bounded to 64 idle
 clients per origin, 256 idle clients overall, and 256 origin entries.
 
-### `quackapi_selfdispatch(sql)`
+### `quackapi_selfdispatch(sql, params := …, timeout_ms := …, lane := …, rollback := …)`
+### `quackapi_selfdispatch(statements, …, keep_going := …)`
 
 Scalar/table execution of a SQL batch on a fresh local connection, returning
-`status, reason, body, headers, error, reused_connection, body_blob, columns, rows`.
+`status, reason, body, headers, error, reused_connection, body_blob, columns, rows, started_at, elapsed_ms, attempts`.
+A list of statements runs in order on one connection and returns a list of receipts. The
+[self-dispatch guide](../guide/self-dispatch.md) shows every named argument.
 `columns` is `LIST<STRUCT(name VARCHAR, type TYPE)>` and retains native names and
 logical types for successful results, including
 empty results; `rows` contains native `VARIANT` row objects. Statements run in order and the final result

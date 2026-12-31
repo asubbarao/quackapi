@@ -1,0 +1,172 @@
+# name: test/sql/quackapi_queue_sql.test
+# description: CREATE QUEUE ... WITH (run = 'sql'): a running server runs the payloads
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE LANE narrow WITH (at_once = 1);
+
+statement error
+CREATE QUEUE q WITH (at_once = 3);
+----
+at_once needs run = 'sql'
+
+statement error
+CREATE QUEUE q WITH (run = 'python');
+----
+run must be 'sql'
+
+statement error
+CREATE QUEUE q WITH (run = 'sql', lane = 'nowhere');
+----
+Lane "nowhere" does not exist
+
+statement error
+CREATE QUEUE q WITH (run = 'sql', at_once = 0);
+----
+at_once must be between 1 and 256
+
+statement ok
+CREATE QUEUE gun WITH (run = 'sql', at_once = 10, backoff_base_seconds = 0);
+
+statement ok
+CREATE QUEUE inlane WITH (run = 'sql', lane = 'narrow');
+
+query IIII
+SELECT name, run, at_once, lane FROM quackapi_queues() ORDER BY name;
+----
+gun	sql	10	NULL
+inlane	sql	4	narrow
+
+statement error
+DROP LANE narrow;
+----
+drop or replace the queue first
+
+statement ok
+CREATE TABLE fired (i INTEGER);
+
+query II
+SELECT count(id), count(DISTINCT id) FROM (SELECT quackapi_enqueue('gun', 'INSERT INTO fired VALUES (' || i || ')') AS id FROM range(30) t(i));
+----
+30	30
+
+query I
+SELECT quackapi_enqueue('gun', 'SELECT $job_id AS job, $attempt AS attempt');
+----
+31
+
+# Fails twice, then dead.
+query I
+SELECT quackapi_enqueue('gun', 'SELECT error(''always'')', 2);
+----
+32
+
+# Wrong SQL is as wrong the next time.
+query I
+SELECT quackapi_enqueue('gun', 'SELECT nope');
+----
+33
+
+# One after the other, whatever at_once says.
+query I
+SELECT quackapi_enqueue('gun', 'SELECT sleep_ms(60)', key := 5) FROM range(3);
+----
+34
+35
+36
+
+# What it leaves open is committed.
+query I
+SELECT quackapi_enqueue('gun', 'BEGIN; INSERT INTO fired VALUES (100)');
+----
+37
+
+query I
+SELECT quackapi_enqueue('inlane', 'SELECT sleep_ms(30)') FROM range(3);
+----
+38
+39
+40
+
+query I
+SELECT quackapi_enqueue('gun', 'SELECT 1', run_at := '2999-01-01 00:00:00+00'::TIMESTAMPTZ);
+----
+41
+
+statement error
+SELECT quackapi_enqueue('gun', 'SELECT 1', run_at := 'infinity'::TIMESTAMPTZ);
+----
+run_at must be a time, not infinity
+
+query II
+SELECT quackapi_enqueue(NULL, 'SELECT 1'), quackapi_enqueue('gun', NULL);
+----
+NULL	NULL
+
+# Nothing runs without a server.
+query I
+SELECT count(*) FROM quackapi_queue_runs();
+----
+0
+
+statement ok
+FROM quackapi_serve(29718, access_log := false);
+
+# An ASYNC route on the same queue keeps its own worker.
+statement ok
+CREATE ROUTE later POST '/later' ASYNC (queue = gun) AS SELECT 7 AS seven;
+
+query I
+SELECT quackapi_post('http://127.0.0.1:29718/later', '{}').status;
+----
+202
+
+statement ok
+SELECT sleep_ms(3500);
+
+query III
+SELECT (SELECT count(*) FROM fired), (SELECT count(DISTINCT i) FROM fired), (SELECT count(*) FROM fired WHERE i = 100);
+----
+31	31	1
+
+query III
+SELECT attempt, status, answer FROM quackapi_queue_runs('gun') WHERE job_id = 31;
+----
+1	200	[{"job":31,"attempt":1}]
+
+query IIII
+SELECT job_id, attempt, error[:28], job_status FROM quackapi_queue_runs('gun') WHERE status >= 400 ORDER BY ALL;
+----
+32	1	Invalid Input Error: always	dead
+32	2	Invalid Input Error: always	dead
+33	1	Binder Error: Referenced col	dead
+
+query II
+SELECT status, count(*) FROM quackapi_async_jobs() GROUP BY ALL;
+----
+done	1
+
+# Neither the jobs of one key nor those of the lane overlap.
+query III
+WITH runs AS (
+    SELECT queue, job_id, epoch_us(started_at) AS began, epoch_us(started_at) + (elapsed_ms * 1000)::BIGINT AS ended
+    FROM quackapi_queue_runs() WHERE key = '5' OR queue = 'inlane'
+)
+SELECT queue, count(*), bool_and(coalesce(began >= earlier - 1000, true))
+FROM (SELECT *, lag(ended) OVER (PARTITION BY queue ORDER BY job_id) AS earlier FROM runs)
+GROUP BY queue ORDER BY queue;
+----
+gun	3	true
+inlane	3	true
+
+query II
+SELECT status, count(*) FROM quackapi_jobs WHERE queue IN ('gun', 'inlane') GROUP BY ALL ORDER BY ALL;
+----
+dead	2
+done	39
+pending	1
+
+statement ok
+FROM quackapi_stop(29718);

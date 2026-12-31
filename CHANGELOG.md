@@ -94,6 +94,16 @@ A third one, on the newest code:
 
 ### Added
 
+- **[Self-dispatch](docs/guide/self-dispatch.md) for real work.** `quackapi_selfdispatch` takes values (`params := {id: 7}`),
+  a time limit (`timeout_ms`), and `rollback := true` to try something without keeping it. A list of statements runs in
+  order on one connection, with a receipt for each. Receipts say when the statement ran, for how long, and what went wrong.
+- `CREATE LANE crm WITH (rate = '10/1s', at_once = 4)` limits everything that names the lane: `quackapi_selfdispatch`,
+  `quackapi_get`, `quackapi_post` and queues. A server's 429 makes the lane wait as long as it asks, and the call is sent
+  again. Statements in a lane overlap far beyond the number of threads: 16 that wait 0.6 seconds each take 0.6 seconds
+  together, not 3.9.
+- `CREATE QUEUE … WITH (run = 'sql', at_once = 10)`: a running server [runs the queued SQL](docs/guide/queue.md#queues-that-run-sql)
+  itself. `quackapi_enqueue` takes `key` for jobs that must follow each other, and `run_at`. `quackapi_queue_runs()` lists
+  every run with its answer or error.
 - A route that reads only `$body` takes a text body of its own type whole, as `VARCHAR`: `application/sdp` (WebRTC
   offers for WHIP), XML, YAML and `text/` types such as CSV. `text/plain` stays refused, since another site's page can
   send it without asking first, and so do bytes that are not UTF-8.
@@ -431,6 +441,10 @@ and testing the code that no test reached ([#135]).
 
 ### Fixed
 
+- `SET threads` inside a self-dispatch or an exec route ended the process. It is refused with a message now.
+- `quackapi_selfdispatch(...)::JSON`, and a table API or route that returned a whole receipt, ended the database.
+- A dispatch whose last statement returned a type, such as another dispatch's receipt, answered 500 although it had run.
+- Waiting for several `quackapi_get` or `quackapi_post` calls kept a processor core busy.
 - A query parameter name that is not UTF-8, such as a raw byte in `?tags_<0xBD>_isnull=false`, made a table
   API's 422 answer carry that byte, so that it was not JSON. The byte is a question mark in the answer now, and
   the bytes after it stay: a name that ended in the start of a longer character took the closing quote along.

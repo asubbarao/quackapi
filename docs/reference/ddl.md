@@ -361,7 +361,11 @@ CREATE [OR REPLACE] QUEUE <name>
      max_attempts=<n>,                 -- default 3; range 1..1000
      visibility_timeout='30s'|30,      -- s/m/h suffix or seconds
      backoff_base_seconds=<n>,         -- default 2; 0 = immediate
-     keep='168h'                       -- delete done and dead jobs after this time; default: never
+     keep='168h',                      -- delete done and dead jobs after this time; default: never
+     run='sql',                        -- a running server runs the payloads as SQL
+     at_once=<n>,                      -- with run='sql': default 4; range 1..256
+     lane=<lane>,                      -- with run='sql': every job goes through this lane
+     timeout='1h'                      -- with run='sql': time limit of one run
   )];
 
 DROP QUEUE <name>;
@@ -369,7 +373,23 @@ DROP QUEUE <name>;
 
 Queue name: `[A-Za-z0-9_-]+`, in double quotes when it has a dash.
 
-Creates durable table **`quackapi_jobs`** on first use.
+Creates durable table **`quackapi_jobs`** on first use. With `run='sql'`, `keep` is `'168h'` unless you say otherwise. See
+[queues that run SQL](../guide/queue.md#queues-that-run-sql).
+
+### CREATE LANE
+
+```sql
+CREATE [OR REPLACE] LANE <name> WITH (
+  rate='10/1s',        -- at most this many starts in any such time
+  at_once=<n>,         -- at most this many running
+  retry_refused=<n>    -- after a 429, wait and send again up to n times; default 3
+);
+
+DROP LANE <name>;
+```
+
+`rate`, `at_once` or both. Limits everything that names it: `quackapi_selfdispatch`, `quackapi_get`, `quackapi_post` and
+SQL queues. A lane that a queue uses cannot be dropped. See [lanes](../guide/self-dispatch.md#lanes-how-much-at-once).
 
 ### CREATE WEBHOOK
 
@@ -564,7 +584,7 @@ Runs SQL when a server starts or stops, with `$host`, `$port` and `$url`. See [h
 
 | Object | Survives process restart? |
 |--------|---------------------------|
-| Routes, auth, groups, queues (options), webhooks, streams, policies, middleware, error handlers, mounts, GraphQL, static folders, hooks | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT, HMAC and webhook secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
+| Routes, auth, groups, queues (options), lanes, webhooks, streams, policies, middleware, error handlers, mounts, GraphQL, static folders, hooks | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT, HMAC and webhook secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
 | `quackapi_jobs` rows, answers of `ASYNC` and `IDEMPOTENT` routes | **Yes** — normal tables in your `.db` file |
 | Table data | **Yes** |
 

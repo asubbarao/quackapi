@@ -429,6 +429,9 @@ struct QuackapiJobSignal {
 	std::mutex mutex;
 	std::condition_variable changed;
 	uint64_t count = 0;
+	//! How many jobs of each queue WITH (run = 'sql') run, on all servers together, and how many have ended.
+	unordered_map<string, int32_t> sql_running;
+	uint64_t sql_ended = 0;
 
 	void Notify() {
 		{

@@ -18,6 +18,7 @@
 #include "quackapi_server.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_webhook.hpp"
 
 namespace duckdb {
 
@@ -48,8 +49,16 @@ struct QueueRun {
 	//! Text that DuckDB cannot read is as wrong the next time, and an answer that is too large as large. Everything
 	//! else can be better then, such as a table that somebody creates meanwhile.
 	bool RetryHelps() const {
-		return status != 507 && !StringUtil::StartsWith(error, "Parser Error") &&
-		       !StringUtil::StartsWith(error, "Binder Error");
+		if (status == 507) {
+			return false;
+		}
+		for (auto hopeless : {"Parser Error", "Binder Error", "No statement to execute", "SQL text must not",
+		                      "Invalid Input Error: Values were not provided"}) {
+			if (StringUtil::StartsWith(error, hopeless)) {
+				return false;
+			}
+		}
+		return !StringUtil::Contains(error, "cannot be changed from inside a dispatch");
 	}
 };
 
@@ -96,12 +105,17 @@ void QuackapiJobRunner::RunSqlJob(const shared_ptr<DatabaseInstance> &db,
 					lease.OnStop(nullptr);
 				}
 			} watch(*lease, con);
+			const auto text = StringUtil::Lower(delivery.payload);
+			// What it leaves open would be lost, and the job done all the same.
+			const bool may_begin =
+			    StringUtil::Contains(text, "begin") || StringUtil::Contains(text, "start transaction");
 			// The table form, which needs none of DuckDB's threads while its SQL waits.
 			auto receipt = Checked(con.Query(StringUtil::Format(
-			    "SELECT status, started_at, elapsed_ms, error, body FROM quackapi_selfdispatch(%s, timeout_ms := %lld, "
-			    "params := {job_id: %lld::BIGINT, attempt: %d})",
-			    QuackapiQuoteLiteral(delivery.payload), static_cast<long long>(delivery.queue.timeout_ms),
-			    static_cast<long long>(delivery.job_id), delivery.attempt)));
+			    "SELECT status, started_at, elapsed_ms, error, body FROM quackapi_selfdispatch([%s%s], timeout_ms := "
+			    "%lld, params := {job_id: %lld::BIGINT, attempt: %d})",
+			    QuackapiQuoteLiteral(delivery.payload), may_begin ? ", 'COMMIT'" : "",
+			    static_cast<long long>(delivery.queue.timeout_ms), static_cast<long long>(delivery.job_id),
+			    delivery.attempt)));
 			auto get = [&](idx_t column) {
 				return receipt->Collection().GetValue(column, 0);
 			};
@@ -111,6 +125,14 @@ void QuackapiJobRunner::RunSqlJob(const shared_ptr<DatabaseInstance> &db,
 			run.error = get(3).IsNull() ? string() : get(3).GetValue<string>();
 			if (run.Succeeded() && !get(4).IsNull() && StringValue::Get(get(4)).size() <= MAX_KEPT_ANSWER) {
 				run.answer = get(4);
+			}
+			if (may_begin && run.Succeeded()) {
+				const auto commit_error = receipt->Collection().GetValue(3, 1);
+				if (!commit_error.IsNull() &&
+				    !StringUtil::Contains(commit_error.ToString(), "no transaction is active")) {
+					run.status = receipt->Collection().GetValue(0, 1).GetValue<int32_t>();
+					run.error = commit_error.ToString();
+				}
 			}
 		} catch (const std::exception &ex) {
 			run.error = lease->Lost()      ? "another worker took over"
@@ -134,7 +156,9 @@ void QuackapiJobRunner::RunSqlJob(const shared_ptr<DatabaseInstance> &db,
 	const bool written = Conclude(
 	    *lease,
 	    [&]() {
-		    if (run.Succeeded()) {
+		    // One that stops the server has done that. It would do it again after each restart.
+		    if (run.Succeeded() || (started && lease->Stopped() &&
+		                            StringUtil::Contains(StringUtil::Lower(delivery.payload), "quackapi_stop"))) {
 			    QuackapiFinishJob(*db, delivery, nullptr);
 		    } else if (lease->Stopped()) {
 			    GiveBack(*db, delivery, started);
@@ -155,20 +179,49 @@ std::chrono::steady_clock::time_point QuackapiJobRunner::StartSqlJobs(const shar
 	auto &state = QuackapiState::Get(*db);
 	// quackapi_selfdispatch refuses all SQL then. The jobs wait, and use up no attempts.
 	const bool refused = !state.SnapshotRowAccessBindings().empty() || !state.SnapshotMaskingBindings().empty();
-	for (auto &queue : state.SnapshotQueues()) {
-		if (!queue.runs_sql || refused) {
-			continue;
+	if (refused) {
+		return next;
+	}
+	// ASYNC routes and webhooks have workers of their own, also when they share the queue.
+	string condition = string("NOT ") + QUACKAPI_IS_WEBHOOK_MESSAGE;
+	{
+		Connection con(*db);
+		if (con.TableInfo("quackapi_async_jobs")) {
+			condition += " AND id NOT IN (SELECT job_id FROM quackapi_async_jobs)";
 		}
-		auto running = std::count_if(runs.begin(), runs.end(), [&](const std::unique_ptr<SqlRun> &run) {
-			return !run->ended && run->queue == queue.name;
-		});
+	}
+	auto queues = state.SnapshotQueues();
+	const auto last = std::find_if(queues.begin(), queues.end(),
+	                               [&](const QuackapiQueue &queue) { return queue.name == last_sql_queue; });
+	if (last != queues.end()) {
+		std::rotate(queues.begin(), last + 1, queues.end());
+	}
+	for (auto &queue : queues) {
 		// Without its lane there would be no limit, so the jobs wait until it is there again.
 		auto gate = queue.lane.empty() ? nullptr : state.Lanes().Find(queue.lane);
-		if (stopping || running >= queue.at_once || (!queue.lane.empty() && !gate)) {
+		if (stopping || !queue.runs_sql || (!queue.lane.empty() && !gate)) {
 			continue;
 		}
+		struct Places {
+			QuackapiJobSignal &signal;
+			const string &queue;
+			int32_t free = 0;
+			~Places() {
+				Change(-free);
+			}
+			void Change(int32_t by) {
+				std::lock_guard<std::mutex> guard(signal.mutex);
+				signal.sql_running[queue] += by;
+			}
+		} places {*signal, queue.name};
+		{
+			std::lock_guard<std::mutex> guard(signal->mutex);
+			auto &running = signal->sql_running[queue.name];
+			places.free = std::max(0, queue.at_once - running);
+			running += places.free;
+		}
 		std::vector<QuackapiLaneTurn> turns;
-		for (; running < queue.at_once; running++) {
+		while (turns.size() < static_cast<size_t>(places.free)) {
 			if (gate) {
 				std::chrono::steady_clock::time_point look_again;
 				if (!gate->TryStart(look_again)) {
@@ -190,18 +243,19 @@ std::chrono::steady_clock::time_point QuackapiJobRunner::StartSqlJobs(const shar
 			}
 		} give_back {turns};
 		std::vector<std::shared_ptr<QuackapiJobLease>> leases_taken;
-		for (auto &delivery : QuackapiClaimJobs(*db, queue, "true", static_cast<int32_t>(turns.size()))) {
+		for (auto &delivery : QuackapiClaimJobs(*db, queue, condition, static_cast<int32_t>(turns.size()))) {
 			leases_taken.push_back(Hold(std::move(delivery)));
 		}
 		for (idx_t i = 0; i < leases_taken.size(); i++) {
 			auto &lease = leases_taken[i];
 			auto run = std::unique_ptr<SqlRun>(new SqlRun());
-			run->queue = queue.name;
 			auto &ended = run->ended;
 			auto turn = std::make_shared<QuackapiLaneTurn>(std::move(turns[i]));
 			working++;
 			try {
+				last_sql_queue = queue.name;
 				run->thread = std::thread([this, held_db = db, lease, turn, &ended]() mutable {
+					const auto name = lease->delivery.queue.name;
 					try {
 						RunSqlJob(held_db, lease, *turn);
 					} catch (const std::exception &ex) {
@@ -213,7 +267,8 @@ std::chrono::steady_clock::time_point QuackapiJobRunner::StartSqlJobs(const shar
 					working--;
 					{
 						std::lock_guard<std::mutex> guard(signal->mutex);
-						sql_job_ended = true;
+						signal->sql_running[name]--;
+						signal->sql_ended++;
 					}
 					signal->changed.notify_all();
 				});
@@ -227,6 +282,8 @@ std::chrono::steady_clock::time_point QuackapiJobRunner::StartSqlJobs(const shar
 				}
 				return std::chrono::steady_clock::now() + std::chrono::seconds(1);
 			}
+			// It gives its place back itself.
+			places.free--;
 			runs.push_back(std::move(run));
 		}
 	}
@@ -236,11 +293,12 @@ std::chrono::steady_clock::time_point QuackapiJobRunner::StartSqlJobs(const shar
 void QuackapiJobRunner::RunSqlQueues() {
 	std::vector<std::unique_ptr<SqlRun>> runs;
 	uint64_t seen = 0;
+	uint64_t seen_ended = 0;
 	while (!stopping) {
 		{
 			std::lock_guard<std::mutex> guard(signal->mutex);
 			seen = signal->count;
-			sql_job_ended = false;
+			seen_ended = signal->sql_ended;
 		}
 		for (auto run = runs.begin(); run != runs.end();) {
 			if ((*run)->ended) {
@@ -265,8 +323,9 @@ void QuackapiJobRunner::RunSqlQueues() {
 		std::unique_lock<std::mutex> guard(signal->mutex);
 		// KeepLeases() looks for jobs that nobody announced, such as a retry that is due. The hour keeps the clock's
 		// arithmetic away from its end.
-		signal->changed.wait_until(guard, std::min(next, std::chrono::steady_clock::now() + std::chrono::hours(1)),
-		                           [&]() { return stopping || sql_job_ended || signal->count != seen; });
+		signal->changed.wait_until(
+		    guard, std::min(next, std::chrono::steady_clock::now() + std::chrono::hours(1)),
+		    [&]() { return stopping || signal->sql_ended != seen_ended || signal->count != seen; });
 	}
 	for (auto &run : runs) {
 		run->thread.join();

@@ -81,6 +81,11 @@ outbound POST waits for a complete response and does not relay token streams.
 - Queue mutations execute at runtime, including under prepared statements;
   planning or explaining a statement does not enqueue/acknowledge jobs.
   Workers must keep the `delivery_generation` fence for ack/nack/renew.
+- Receipts of `quackapi_selfdispatch`, `quackapi_post` and `quackapi_get` end with three more fields: `started_at`,
+  `elapsed_ms` and `attempts`. `error` holds the message whenever a self-dispatch has a `status` of 400 or more; it used to
+  be `NULL` for SQL that failed. Test `status`, not `error IS NULL`, if you compare with older versions.
+- `threads`, `worker_threads`, `external_threads` and `async_threads` can no longer be changed inside a self-dispatch or an
+  exec route. It ended the process.
 - Table list routes validate pagination and order by their key. API publication
   is atomic when route creation fails.
 

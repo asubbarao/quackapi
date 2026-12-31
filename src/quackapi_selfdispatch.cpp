@@ -50,8 +50,11 @@ using lane_gate_t = std::shared_ptr<QuackapiLaneGate>;
 
 //! Rows of one call that run at the same time when none of them is in a lane.
 constexpr idx_t MAX_TASKS = 32;
-//! How long a task waits before it looks again whether its query or its lane can go on.
-constexpr auto QUERY_PAUSE = std::chrono::microseconds(200);
+//! How long a task waits before it looks again whether its query can go on: at first the shortest, and more the longer
+//! nothing happens, so that a query which waits for a minute costs next to nothing.
+constexpr auto SHORTEST_QUERY_PAUSE = std::chrono::microseconds(100);
+constexpr auto LONGEST_QUERY_PAUSE = std::chrono::microseconds(5000);
+//! The same for its lane.
 constexpr auto LANE_PAUSE = std::chrono::milliseconds(5);
 
 //! Admitted tasks across calls; OS worker counts belong to DuckDB.
@@ -228,6 +231,11 @@ struct ExecAbandonedRows : public ClientContextState {
 void AbandonExecCall(ExecCall &call) {
 	std::lock_guard<std::mutex> guard(call.mutex);
 	call.cancelled = true;
+	// These never start. The call can live for as long as its connection, and must not keep their turns that long.
+	for (auto row : call.ready) {
+		call.rows[row].turn.NotUsed();
+	}
+	call.ready.clear();
 	for (auto con : call.running) {
 		con->Interrupt();
 	}
@@ -331,7 +339,8 @@ private:
 			turn = QuackapiLaneTurn(statement.lane);
 		}
 		deadline = call.deadline;
-		if (row.timeout_ms > 0 || statement.lane) {
+		has_waited = has_waited || statement.lane;
+		if (row.timeout_ms > 0 || has_waited) {
 			// Waiting for a lane does not count.
 			const auto timeout_ms = row.timeout_ms > 0 ? row.timeout_ms : call.default_timeout_ms;
 			deadline = std::min(call.caller_deadline, now + std::chrono::milliseconds(timeout_ms));
@@ -380,7 +389,15 @@ private:
 			if (!IsTerminal(state)) {
 				if (state == QueryResultState::BLOCKED || state == QueryResultState::NO_TASKS_AVAILABLE) {
 					// Another thread has the query's work, or a call to elsewhere. Asking again at once burns a core.
-					std::this_thread::sleep_for(QUERY_PAUSE);
+					const auto now = steady::now();
+					if (idle_since == quackapi_time_t::min()) {
+						idle_since = now;
+					}
+					const auto idle = std::chrono::duration_cast<std::chrono::microseconds>(now - idle_since);
+					std::this_thread::sleep_for(
+					    std::min(LONGEST_QUERY_PAUSE, std::max(SHORTEST_QUERY_PAUSE, idle / 16)));
+				} else {
+					idle_since = quackapi_time_t::min();
 				}
 				return false;
 			}
@@ -411,12 +428,13 @@ private:
 	}
 
 	void Connect() {
-		connection = make_uniq<Connection>(*call.db);
-		QuackapiSetNesting(*connection, call.nesting.Inner());
-		QuackapiEnterTenant(*connection, call.tenant_database);
+		auto opened = make_uniq<Connection>(*call.db);
+		QuackapiSetNesting(*opened, call.nesting.Inner());
+		QuackapiEnterTenant(*opened, call.tenant_database);
 		if (call.serving_timeout_ms > 0) {
-			QuackapiSetServingBudget(*connection, call.serving_timeout_ms, call.serving_max_response_bytes);
+			QuackapiSetServingBudget(*opened, call.serving_timeout_ms, call.serving_max_response_bytes);
 		}
+		connection = std::move(opened);
 		std::lock_guard<std::mutex> guard(call.mutex);
 		call.running.insert(connection.get());
 	}
@@ -425,8 +443,7 @@ private:
 	string Prepare(ExecStatement &statement) {
 		prepared = true;
 		part = 0;
-		const bool first = !connection;
-		if (first) {
+		if (!connection) {
 			Connect();
 		}
 		auto lanes = call.lanes;
@@ -438,8 +455,9 @@ private:
 		// Resumable operations can migrate between scheduler threads.
 		// Persist only the connection budget; scope TLS to each Step.
 		query_deadline = make_uniq<QuackapiQueryDeadline>(*connection, deadline, parent, false);
-		if (first && row.rollback) {
+		if (row.rollback && !in_transaction) {
 			connection->BeginTransaction();
+			in_transaction = true;
 		}
 		if (statement.sql.find('\0') != string::npos) {
 			return "SQL text must not contain null bytes";
@@ -557,6 +575,10 @@ private:
 	lane_gate_t waiting;
 	bool started = false;
 	bool prepared = false;
+	//! A lane has kept this row waiting, so the time since the call began says nothing about it.
+	bool has_waited = false;
+	bool in_transaction = false;
+	quackapi_time_t idle_since = quackapi_time_t::min();
 	quackapi_time_t deadline;
 	quackapi_time_t began;
 	timestamp_t started_at;
@@ -922,6 +944,11 @@ private:
 			call->rows[row].turn = std::move(turn);
 			{
 				std::lock_guard<std::mutex> guard(call->mutex);
+				if (call->cancelled) {
+					call->rows[row].turn.NotUsed();
+					exec_tasks_running--;
+					return;
+				}
 				call->ready.push_back(row);
 			}
 			AddTask(1);
@@ -933,7 +960,15 @@ private:
 		auto last = quackapi_time_t::min();
 		for (auto &row : call->rows) {
 			if (!row.skip && !row.done) {
-				last = std::max(last, row.deadline == quackapi_time_t::min() ? call->deadline : row.deadline);
+				if (row.deadline != quackapi_time_t::min()) {
+					last = std::max(last, row.deadline);
+					continue;
+				}
+				// No task has taken it yet. Its own time begins when one does.
+				const bool own_time =
+				    row.timeout_ms > 0 || std::any_of(row.statements.begin(), row.statements.end(),
+				                                      [](const ExecStatement &entry) { return !!entry.lane; });
+				last = std::max(last, own_time ? call->caller_deadline : call->deadline);
 			}
 		}
 		return last;

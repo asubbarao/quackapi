@@ -193,12 +193,13 @@ private:
 	void RunSqlQueues();
 	struct SqlRun {
 		std::thread thread;
-		string queue;
 		std::atomic<bool> ended {false};
 	};
 	//! Starts what may start now. Returns when a lane allows the next one.
 	std::chrono::steady_clock::time_point StartSqlJobs(const shared_ptr<DatabaseInstance> &db,
 	                                                   std::vector<std::unique_ptr<SqlRun>> &runs);
+	//! The queue after which the next look begins, so that queues in one lane take turns.
+	string last_sql_queue;
 	void RunSqlJob(const shared_ptr<DatabaseInstance> &db, const std::shared_ptr<QuackapiJobLease> &lease,
 	               QuackapiLaneTurn &turn);
 	static void GiveBack(DatabaseInstance &db, const QuackapiDelivery &delivery, bool started);
@@ -229,8 +230,6 @@ private:
 	const run_handler_t run_handler;
 	const std::shared_ptr<QuackapiJobSignal> signal;
 	std::atomic<bool> stopping {false};
-	//! An SQL job has ended since the thread that starts them last looked.
-	std::atomic<bool> sql_job_ended {false};
 	std::mutex leases_mutex;
 	std::condition_variable leases_changed;
 	uint64_t leases_changed_count = 0;

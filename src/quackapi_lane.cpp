@@ -11,6 +11,7 @@
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
+#include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 
 #include <algorithm>
@@ -380,8 +381,18 @@ struct LaneStatement {
 		return (drop ? "DROP LANE " : "CREATE LANE ") + lane.name;
 	}
 	string Apply(ClientContext &context) {
-		auto &lanes = QuackapiState::Get(*context.db).Lanes();
+		auto &state = QuackapiState::Get(*context.db);
+		auto &lanes = state.Lanes();
+		if (!QuackapiGetTenant(context).empty()) {
+			throw InvalidInputException("Lanes belong to every tenant, so a tenant's SQL cannot change them");
+		}
 		if (drop) {
+			for (auto &queue : state.SnapshotQueues()) {
+				if (StringUtil::CIEquals(queue.lane, lane.name)) {
+					throw InvalidInputException("Queue \"%s\" runs in lane \"%s\": drop or replace the queue first",
+					                            queue.name, lane.name);
+				}
+			}
 			if (!lanes.Drop(lane.name)) {
 				throw InvalidInputException("Lane \"%s\" does not exist", lane.name);
 			}

@@ -234,6 +234,9 @@ ParserExtensionParseResult QueueDdlParse(ParserExtensionInfo *, const string &qu
 
 string QueueStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
+	if (!QuackapiGetTenant(context).empty()) {
+		throw InvalidInputException("Queues belong to every tenant, so a tenant's SQL cannot change them");
+	}
 	if (drop) {
 		if (!state.DropQueue(queue.name)) {
 			throw InvalidInputException("Queue \"%s\" does not exist", queue.name);
@@ -365,7 +368,9 @@ unique_ptr<QueryResult> ClaimPendingJobs(Connection &con, const string &queue_na
 	    "    AND " QUACKAPI_JOB_DUE " "
 	    // Of the jobs with one key, only the first that has not ended.
 	    "    AND (key IS NULL OR id IN (SELECT min(id) FROM quackapi_jobs WHERE queue = %s AND key "
-	    "IS NOT NULL AND status IN ('pending', 'running') GROUP BY key)) "
+	    "IS NOT NULL AND status IN ('pending', 'running') GROUP BY key "
+	    // One that was added earlier can become visible later, when its transaction commits.
+	    "HAVING count(*) FILTER (status = 'running') = 0)) "
 	    "    AND (%s) "
 	    "  ORDER BY priority DESC NULLS LAST, id LIMIT %d"
 	    ") "
@@ -604,8 +609,12 @@ void EnqueueScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 		payloads.emplace_back(StringValue::Get(payload));
 		max_attempts.push_back(Value::INTEGER(own_attempts > 0 ? own_attempts : queue->second.max_attempts));
 		priorities.push_back(Value::INTEGER(priority.IsNull() ? 0 : priority.GetValue<int32_t>()));
-		keys.push_back(args.data[positional].GetValue(row));
+		const auto key = args.data[positional].GetValue(row);
+		keys.push_back(key.IsNull() ? Value(LogicalType::VARCHAR) : Value(key.ToString()));
 		run_at.push_back(args.data[positional + 1].GetValue(row));
+		if (!run_at.back().IsNull() && !Value::IsFinite(run_at.back().GetValue<timestamp_t>())) {
+			throw InvalidInputException("quackapi_enqueue: run_at must be a time, not infinity");
+		}
 	}
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	for (idx_t row = 0; row < args.size(); row++) {
@@ -910,7 +919,7 @@ void RegisterQuackapiQueueFunctions(ExtensionLoader &loader) {
 			    ScalarFunction("quackapi_enqueue", std::move(arguments), LogicalType::BIGINT, EnqueueScalar));
 			// NULL for max_attempts means the queue's.
 			enqueue.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-			enqueue.GetSignature().AddKeywordOnly("key", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+			enqueue.GetSignature().AddKeywordOnly("key", LogicalType::ANY, Value());
 			enqueue.GetSignature().AddKeywordOnly("run_at", LogicalType::TIMESTAMP_TZ,
 			                                      Value(LogicalType::TIMESTAMP_TZ));
 			enqueue_set.AddFunction(std::move(enqueue));

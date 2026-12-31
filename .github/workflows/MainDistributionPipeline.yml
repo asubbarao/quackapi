@@ -220,6 +220,9 @@ jobs:
       - name: Verify background jobs and idempotency keys
         run: python3 test/python/test_background_jobs.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Self-dispatch guide
+        run: python3 test/python/test_self_dispatch_guide.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify signed webhooks in and out
         run: python3 test/python/test_webhooks.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
