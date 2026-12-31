@@ -818,6 +818,12 @@ unique_ptr<QuackapiForwardedAnswer> QuackapiForwarder::SendTo(unique_ptr<Quackap
 		                            : "closed the connection without an answer");
 		return nullptr;
 	}
+	const auto status = handle.response->status;
+	if (status < 200 && !(status == 101 && outgoing->headers.count("Upgrade"))) {
+		// Whatever stands before this server would take the connection for a switched one.
+		attempt->Failed(Failure::UNANSWERED, "gave an answer that nobody asked for");
+		return nullptr;
+	}
 	attempt->Answered();
 	auto answer = make_uniq<HttpAnswer>(std::move(client), std::move(handle), std::move(attempt));
 	auto &response = *answer->handle.response;

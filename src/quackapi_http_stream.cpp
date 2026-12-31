@@ -34,7 +34,8 @@ struct Piece {
 	Value id = Value(LogicalType::VARCHAR);
 	int status = 0;
 	Value error = Value(LogicalType::VARCHAR);
-	idx_t bytes = 0;
+	//! What it holds in memory, roughly. Empty lines and events with only a name count too.
+	idx_t bytes = sizeof(Piece);
 };
 
 Value Text(string text) {
@@ -84,7 +85,7 @@ private:
 		first_line = false;
 		if (!events) {
 			Piece piece;
-			piece.bytes = text.size();
+			piece.bytes += text.size();
 			piece.text = Text(std::move(text));
 			found(std::move(piece));
 			return;
@@ -93,7 +94,7 @@ private:
 		if (text.empty()) {
 			if (has_data) {
 				event_data.pop_back();
-				event.bytes = event_data.size();
+				event.bytes += event_data.size();
 				event.text = Text(std::move(event_data));
 				found(std::move(event));
 			}
@@ -112,8 +113,10 @@ private:
 			event_data += value + "\n";
 			has_data = true;
 		} else if (field == "event" && !value.empty()) {
+			event.bytes += value.size();
 			event.event = Text(std::move(value));
 		} else if (field == "id" && value.find('\0') == string::npos) {
+			event.bytes += value.size();
 			event.id = Text(std::move(value));
 		}
 	}

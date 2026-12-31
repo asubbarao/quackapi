@@ -41,6 +41,8 @@ FROM quackapi_fetch('PATCH', 'http://127.0.0.1:9000/customers/' || url_encode($i
   `application/json` and a BLOB as `application/octet-stream`, unless you pass `content_type := '…'`.
 - **A header that is NULL is not sent.** `getenv` reads the key from the environment, so it is not in your SQL. It is a
   function of the DuckDB shell.
+- **A redirect is followed.** When it leads to another host, only headers that hold no secret go along, such as `Accept`,
+  `Content-Type` and `Idempotency-Key`. Your keys stay with the server that you named.
 - **Put values into an address with `url_encode`**, or a value with a `/` or a `?` in it asks for something else.
 - In a `SELECT` for many rows, write `quackapi_fetch(…)` as a value: `SELECT id, quackapi_fetch('GET', url) AS answer
   FROM partners`. The calls of up to 2,048 rows run at the same time.
@@ -250,12 +252,13 @@ Many services publish an [OpenAPI](https://www.openapis.org/) document of what t
 turns it into SQL functions, one for each operation:
 
 ```sql
-SELECT quackapi_selfdispatch('CREATE SCHEMA IF NOT EXISTS shop; ' || string_agg(statement, '; ')).error
-FROM quackapi_openapi_macros((SELECT content FROM read_text('shop.json')), 'shop');
+SELECT r.status, r.body
+FROM (SELECT quackapi_selfdispatch('CREATE SCHEMA IF NOT EXISTS shop; ' || string_agg(statement, '; ')) AS r
+      FROM quackapi_openapi_macros((SELECT content FROM read_text('shop.json')), 'shop'));
 ```
 
-`string_agg` makes it one script, whose statements run one after another. The answer is NULL, or what went wrong.
-Then:
+`string_agg` makes it one script, whose statements run one after another. The `status` is 200. When a statement failed
+it is 422, and `body` says why. Then:
 
 ```sql
 SELECT (shop.get_order(1001)).body->>'customer';
@@ -289,6 +292,9 @@ The third argument replaces the document's server address, and is needed when th
 `/openapi.json`. How the key is sent is up to the document: as a bearer token, in a header, in the query or in a cookie.
 For `basic` it is `user:password`. A document that does not mention sign-in gets a bearer token. The key goes to the
 server that the document names, so use documents you trust, or give the address.
+
+**A schema of its own.** The document chooses the names of the functions. So `main` and other schemas on your search path
+are refused: an operation named `getenv` there would get your variables in place of DuckDB's own function.
 
 **What is left out** stands in `note`: objects in a query or a form, and cookies. An operation that needs one of these, or a
 `multipart` body, has no `statement`. The document must be OpenAPI 3.0 or 3.1 as JSON. Over `https://`, `PATCH`

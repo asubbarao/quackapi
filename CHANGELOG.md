@@ -104,6 +104,15 @@ A third one, on the newest code:
 - **Deeply nested JSON** in a `BODY BLOB` or `BODY ARROW` value no longer ends the process when the handler casts it to
   `VARIANT` or calls `json_contains`. Both refuse more than 256 levels.
 - **Streams**: one that is opening while its auth scheme changes ends too.
+- **`quackapi_openapi_macros`** refuses the schema `main` and others that are searched without their name. An operation
+  named `getenv` used to replace the function and got what you passed to it. A small document can no longer unpack to
+  gigabytes of SQL.
+- **Calls to other services**: a redirect to another host takes only headers along that hold no key, where `X-Api-Key`
+  used to go too. A line break in a header is refused over https as well, and your own `Content-Length` header no
+  longer turns the body into a second request.
+- `quackapi_fetch_lines` and `quackapi_fetch_events` hold at most 1 MB for a slow reader, also of empty lines.
+- **Mounts**: a server behind one that sends its headers a byte at a time, or `100 Continue` without end, no longer holds
+  a thread past `query_timeout_ms`. An unasked-for 101 is a 502.
 
 ### Added
 
@@ -501,6 +510,10 @@ and testing the code that no test reached ([#135]).
 
 ### Fixed
 
+- `public_only`, webhooks and sign-in keys failed over https with the httpfs of DuckDB 2.0. They work now, and always
+  check the certificate, whatever DuckDB's own setting says.
+- `quackapi_fetch` and mounts took `103 Early Hints` for the answer. The real one comes through now.
+- `quackapi_fetch` shows an unusual status such as 999 as it is, where it was 0.
 - A streamed answer (`FORMAT sse`, `stream := true`) that DuckDB was still working on ended after `query_timeout_ms` in
   total. That limits the wait for each piece, as documented, so a stream can go on for hours.
 - `FORMAT sse` on a busy server, or with `threads = 1`, held events back until many had come together.

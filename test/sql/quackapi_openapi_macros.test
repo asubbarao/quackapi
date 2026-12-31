@@ -290,3 +290,42 @@ statement error
 SELECT * FROM quackapi_openapi_macros(doc(), 'x', auth := 'a, b');
 ----
 one SQL expression
+
+# The document names the functions, so they may not stand where getenv is looked up.
+foreach schema main MAIN temp memory
+
+statement error
+SELECT * FROM quackapi_openapi_macros(doc(), '{schema}');
+----
+needs a schema of its own
+
+endloop
+
+# Small documents that describe endless ones.
+query I
+SELECT statement LIKE '%"base_url" := ''http://h/{v1}{v1}''%' FROM quackapi_openapi_macros('{"openapi": "3.0.0", "paths": {"/a": {"get": {}}},
+  "servers": [{"url": "http://h/{v0}", "variables": ' || (SELECT json_group_object('v' || i, {'default': '{v' || (i + 1) || '}{v' || (i + 1) || '}'}) FROM range(60) t(i)) || '}]}', 's');
+----
+true
+
+statement error
+SELECT count(*) FROM quackapi_openapi_macros('{"openapi": "3.0.0", "servers": [{"url": "http://h"}],
+  "x": {"get": {}, "put": {}, "parameters": ' || (SELECT json_group_array({'in': 'query', name: 'q' || i}) FROM range(3000) t(i)) || '},
+  "paths": ' || (SELECT json_group_object('/p' || i, {'$ref': '#/x'}) FROM range(5000) t(i)) || '}', 's');
+----
+describes too much
+
+# Thousands of the same name, and of fields.
+query II
+SELECT count(DISTINCT name), max(length(name)) FROM quackapi_openapi_macros('{"openapi": "3.0.0", "servers": [{"url": "http://h"}],
+  "paths": ' || (SELECT json_group_object('/p' || i, {get: {operationId: 'a'}}) FROM range(60000) t(i)) || '}', 's');
+----
+60000	7
+
+query I
+SELECT count(statement) FROM quackapi_openapi_macros('{"openapi": "3.0.0", "servers": [{"url": "http://h"}],
+  "paths": {"/a": {"post": {"requestBody": {"required": true, "content": {"application/json": {"schema": {"required": '
+  || (SELECT json_group_array('f' || i) FROM range(60000) t(i)) || ', "properties": '
+  || (SELECT json_group_object('f' || i, {'type': 'string'}) FROM range(60000) t(i)) || '}}}}}}}}', 's');
+----
+1

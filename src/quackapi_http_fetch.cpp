@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -515,7 +516,7 @@ quackapi_httplib::Headers ToHttplibHeaders(const unordered_map<string, string> &
 
 QuackapiHttpFetchResult FromHttplibResponse(const quackapi_httplib::Response &response) {
 	QuackapiHttpFetchResult out;
-	out.status = HTTPUtil::ToStatusCode(response.status);
+	out.status = static_cast<HTTPStatusCode>(response.status); // also one that DuckDB has no name for, such as 999
 	out.body = response.body;
 	out.reason = response.reason;
 	out.success = response.status >= 200 && response.status < 400;
@@ -583,6 +584,16 @@ string Normalize(QuackapiHttpRequest &request) {
 	if (request.content_type.empty() && !request.body.empty()) {
 		request.content_type = "application/octet-stream";
 	}
+	for (auto it = request.headers.begin(); it != request.headers.end();) {
+		// httplib refuses these only after waiting for an answer, and httpfs sends a line break as it is.
+		if (!quackapi_httplib::detail::fields::is_field_valid(it->first, it->second)) {
+			return quackapi_httplib::to_string(quackapi_httplib::Error::InvalidHeaders);
+		}
+		// They describe the body as it is sent. Others would make a part of it the next request.
+		const bool framing =
+		    StringUtil::CIEquals(it->first, "content-length") || StringUtil::CIEquals(it->first, "transfer-encoding");
+		it = framing ? request.headers.erase(it) : std::next(it);
+	}
 	request.url = std::move(url);
 	return string();
 }
@@ -620,12 +631,6 @@ QuackapiHttpFetchResult ExchangePooled(const QuackapiHttpRequest &call, const Qu
 		request.set_header("Content-Type", call.content_type);
 	}
 	request.body = call.body;
-	for (auto &header : request.headers) {
-		// httplib refuses these too, but only after waiting for an answer to what it did not send.
-		if (!quackapi_httplib::detail::fields::is_field_valid(header.first, header.second)) {
-			return Failed(quackapi_httplib::to_string(quackapi_httplib::Error::InvalidHeaders));
-		}
-	}
 	bool broken_off = false;
 	quackapi_httplib::Response head;
 	request.response_handler = [&](const quackapi_httplib::Response &response) {
@@ -648,8 +653,16 @@ QuackapiHttpFetchResult ExchangePooled(const QuackapiHttpRequest &call, const Qu
 		if (!host.plain_idle.empty()) {
 			client = std::move(host.plain_idle.back().client);
 			host.plain_idle.pop_back();
+			// Something to read, or the end: the other server closed it, or sent more than its answer, which would be
+			// taken for the next one.
+			reused = client->socket() != INVALID_SOCKET &&
+			         quackapi_httplib::detail::select_read(client->socket(), 0, 0) == 0;
+			if (!reused) {
+				client.reset();
+			}
+		}
+		if (reused) {
 			host.reused++;
-			reused = true;
 		} else {
 			host.dialed++;
 		}
@@ -727,6 +740,7 @@ QuackapiHttpFetchResult WithUtilClient(DatabaseInstance &db, const QuackapiHttpR
 	auto params = call.public_only ? QuackapiCheckedHttpParams(db, http_util, call.url, timeout_ms)
 	                               : http_util.InitializeParameters(db, call.url);
 	params->keep_alive = !call.public_only;
+	params->follow_location = false;
 	// curl_httpfs and httpfs read whole seconds only, and 0 as no limit.
 	params->timeout = (timeout_ms + 999) / 1000;
 	params->timeout_usec = 0;
@@ -792,16 +806,64 @@ QuackapiHttpFetchResult QuackapiHttpFetch::SendPlain(const QuackapiHttpRequest &
 	return result;
 }
 
+//! Turns `call` into the one that `answer` redirects to. False when it does not redirect.
+static bool FollowRedirect(QuackapiHttpRequest &call, const QuackapiHttpFetchResult &answer) {
+	namespace http = quackapi_httplib::detail;
+	const auto status = static_cast<int>(answer.status);
+	const bool redirect = (status >= 301 && status <= 303) || status == 307 || status == 308;
+	http::UrlComponents from, to;
+	if (!redirect || !answer.headers.HasHeader("Location") || !http::parse_url(call.url, from) ||
+	    !http::parse_redirect_target(answer.headers.GetHeaderValue("Location"), from.path + from.query, to)) {
+		return false;
+	}
+	if (to.host.empty()) {
+		to.host = from.host;
+		to.port = from.port;
+	}
+	auto origin = [&](const http::UrlComponents &url) {
+		const auto scheme = url.scheme.empty() ? from.scheme : url.scheme;
+		const auto host = url.host.find(':') == string::npos ? url.host : "[" + url.host + "]";
+		return scheme + "://" + host + ":" + (!url.port.empty() ? url.port : scheme == "https" ? "443" : "80");
+	};
+	if (!StringUtil::CIEquals(origin(from), origin(to))) {
+		for (auto it = call.headers.begin(); it != call.headers.end();) {
+			it = http::is_for_any_host(it->first) ? std::next(it) : call.headers.erase(it);
+		}
+	}
+	if ((status == 303 && call.method != "HEAD") || (status < 303 && call.method == "POST")) {
+		call.method = "GET";
+		call.body.clear();
+		call.content_type.clear();
+	}
+	call.url = origin(to) + to.path + to.query;
+	return true;
+}
+
+static QuackapiHttpFetchResult SendTls(DatabaseInstance &db, const QuackapiHttpRequest &call);
+
 QuackapiHttpFetchResult QuackapiHttpFetch::Send(DatabaseInstance &db, const QuackapiHttpRequest &request) {
 	auto call = request;
-	auto error = Normalize(call);
-	if (!error.empty()) {
-		return Failed(error);
+	// httplib follows redirects on its own. DuckDB's client would take the caller's keys along to any other host.
+	for (idx_t redirects = 0;; redirects++) {
+		const auto error = Normalize(call);
+		if (!error.empty()) {
+			return Failed(error);
+		}
+		if (IsPlainHTTP(call.url)) {
+			return SendPlain(call);
+		}
+		auto result = SendTls(db, call);
+		if (call.public_only || redirects == CPPHTTPLIB_REDIRECT_MAX_COUNT || !FollowRedirect(call, result)) {
+			return result;
+		}
+		// The limit of each https call is rounded up to a second.
+		if (std::chrono::steady_clock::now() >= QuackapiCurrentDeadline()) {
+			return Failed("Timeout was reached");
+		}
 	}
-	if (IsPlainHTTP(call.url)) {
-		return SendPlain(call);
-	}
+}
 
+static QuackapiHttpFetchResult SendTls(DatabaseInstance &db, const QuackapiHttpRequest &call) {
 	// The Built-In client has no TLS and only GET (http_util.cpp). Point at curl_httpfs /
 	// httpfs rather than fail deep in the client.
 	const auto util_name = HTTPUtil::Get(db).GetName();
@@ -823,7 +885,7 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Send(DatabaseInstance &db, const Quac
 		// it would have to present a valid certificate for the public host first.
 		QuackapiAddress address;
 		string ip;
-		error = RequirePublic(call, address, ip);
+		const auto error = RequirePublic(call, address, ip);
 		if (!error.empty()) {
 			return Failed(error);
 		}
