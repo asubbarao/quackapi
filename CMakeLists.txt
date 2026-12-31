@@ -53,6 +53,7 @@ set(EXTENSION_SOURCES
     src/quackapi_auth.cpp
     src/quackapi_jwt.cpp
     src/quackapi_login.cpp
+    src/quackapi_oauth.cpp
     src/quackapi_tenant.cpp
     src/quackapi_untyped_parameters.cpp
     src/quackapi_clause.cpp

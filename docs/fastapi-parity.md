@@ -189,7 +189,7 @@ What has no equivalent, such as HTTPS, is under
 | fastapi-pagination | Lists in pages | [`PAGINATE BY id`](guide/pagination.md) |
 | prometheus-fastapi-instrumentator, OpenTelemetry | Metrics and traces | [built in](guide/monitoring.md) |
 | sqladmin | An admin page | [one for the server](guide/admin-page.md), not for editing tables |
-| fastapi-mcp | Routes as tools for AI assistants | [`MCP TOOL`](guide/mcp-tools.md) |
+| fastapi-mcp | Routes as tools for AI assistants, with [sign-in](guide/mcp-tools.md#signing-in-with-oauth) | [`MCP TOOL`](guide/mcp-tools.md) |
 | strawberry-graphql | GraphQL | [`CREATE GRAPHQL`](guide/graphql.md), see [below](#graphql) |
 | SQLAlchemy, SQLModel | Talking to the database | not needed: a handler is the query |
 | Alembic | Changing tables over time | nothing; run your migrations as SQL files |

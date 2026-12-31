@@ -40,10 +40,10 @@ CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CL
 ----
 Login site: GET /login, GET /login/callback
 
-query IIIIIII
+query IIIIIIIII
 SELECT * FROM quackapi_logins();
 ----
-site	/login	https://login.example	x	https://app.example/login/callback	session	NULL
+site	/login	https://login.example	x	https://app.example/login/callback	session	NULL	NULL	NULL
 
 query I
 SELECT count(*) FROM quackapi_routes() WHERE handler LIKE '%secret%';
@@ -156,6 +156,101 @@ statement error
 CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session, ALGORITHM HS256);
 ----
 ALGORITHM expects RS256
+
+# Providers without OpenID Connect
+
+query I
+CREATE LOGIN hub AT '/hub' (PROVIDER github, CLIENT_ID 'x', CLIENT_SECRET 's', CALLBACK 'https://app.example/hub/cb', SESSION session);
+----
+Login hub: GET /hub, GET /hub/cb
+
+query III
+SELECT issuer, user_url, allow FROM quackapi_logins();
+----
+NULL	https://api.github.com/user	NULL
+
+query I
+SELECT step.location LIKE 'https://github.com/login/oauth/authorize?response_type=code&client_id=x&redirect_uri=https%3A%2F%2Fapp.example%2Fhub%2Fcb&state=%&code_challenge=%&code_challenge_method=S256&scope=read%3Auser%20user%3Aemail'
+FROM (SELECT quackapi_login_begin('hub', '/') AS step);
+----
+true
+
+statement ok
+DROP LOGIN hub;
+
+statement error
+CREATE LOGIN hub AT '/hub' (ISSUER 'https://x.example', PROVIDER github, CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+PROVIDER is for providers without OpenID Connect
+
+statement error
+CREATE LOGIN hub AT '/hub' (PROVIDER gitlab, CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+PROVIDER expects github
+
+statement error
+CREATE LOGIN hub AT '/hub' (PROVIDER github, SUBJECT 'login', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+names change hands
+
+statement error
+CREATE LOGIN hub AT '/hub' (PROVIDER github, ALGORITHM RS256, CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+ALGORITHM is for ID tokens
+
+statement error
+CREATE LOGIN hub AT '/hub' (AUTHORIZE_URL 'https://x.example/a', TOKEN_URL 'https://x.example/t', USER_URL 'https://x.example/u', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+missing SUBJECT
+
+foreach url http://x.example/u https://x.example/u#f https://a@x.example/u
+
+statement error
+CREATE LOGIN hub AT '/hub' (AUTHORIZE_URL 'https://x.example/a', TOKEN_URL 'https://x.example/t', USER_URL '${url}', SUBJECT 'id', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+USER_URL
+
+endloop
+
+statement error
+CREATE LOGIN hub AT '/hub' (PROVIDER github, SECRET_IN cookie, CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+SECRET_IN expects header
+
+# Who may enter
+
+statement ok
+CREATE TABLE members (github_id BIGINT, role VARCHAR, exp INTEGER);
+
+statement error
+CREATE LOGIN hub AT '/hub' (PROVIDER github, ALLOW (SELECT role FROM nowhere WHERE id = $claims_sub), CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+Invalid ALLOW query
+
+statement error
+CREATE LOGIN hub AT '/hub' (PROVIDER github, ALLOW (SELECT role FROM members WHERE github_id = $claim_sub), CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+ALLOW knows no $claim_sub. It can use $claims_sub, $claims_login, $claims_username, $claims_name, $claims_email, $claims_email_verified
+
+statement error
+CREATE LOGIN hub AT '/hub' (PROVIDER github, ALLOW (SELECT role FROM members), CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+finds the user
+
+statement error
+CREATE LOGIN hub AT '/hub' (PROVIDER github, ALLOW (DELETE FROM members WHERE github_id = $claims_sub), CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+ALLOW expects one SELECT
+
+statement error
+CREATE LOGIN hub AT '/hub' (PROVIDER github, ALLOW (SELECT exp FROM members WHERE github_id = $claims_sub), CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+must not return a column named "exp"
+
+statement error
+CREATE LOGIN hub AT '/hub' (PROVIDER github, CLAIMS 'login', CLIENT_ID 'x', CALLBACK 'https://app.example/cb', SESSION session);
+----
+CLAIMS must not name "login"
 
 # A path, then a route name, that is taken
 statement ok

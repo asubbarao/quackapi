@@ -56,6 +56,12 @@ CREATE LOGIN site AT '/login' (ISSUER 'https://login.example', CLIENT_ID 'x', CL
   CALLBACK 'https://app.example/login/callback', SESSION session);
 
 statement ok
+CREATE LOGIN chat AT '/chat' (AUTHORIZE_URL 'https://chat.example/a', TOKEN_URL 'https://chat.example/t',
+  USER_URL 'https://chat.example/u', EMAILS_URL 'https://chat.example/e', SUBJECT 'id', SECRET_IN body, CLIENT_ID 'x',
+  CALLBACK 'https://app.example/chat/callback', SESSION session,
+  ALLOW (SELECT name FROM items WHERE id = $claims_sub));
+
+statement ok
 CREATE ROUTE tool GET '/tool' REQUIRE provider MCP TOOL 'Says hello' AS SELECT 'hello' AS answer;
 
 statement ok
@@ -99,9 +105,21 @@ SELECT status FROM quackapi_request('GET', '/login');
 503
 
 query I
-SELECT last_error FROM quackapi_logins();
+SELECT last_error FROM quackapi_logins() ORDER BY name;
 ----
+NULL
 the client secret was not saved with the login; set it again with CREATE OR REPLACE LOGIN
+
+# Without its ALLOW everyone would get in.
+query II
+SELECT user_url, allow FROM quackapi_logins() WHERE name = 'chat';
+----
+https://chat.example/u	SELECT name FROM items WHERE id = $claims_sub
+
+query II
+SELECT status, headers::VARCHAR LIKE '%https://chat.example/a?response_type=code%' FROM quackapi_request('GET', '/chat');
+----
+302	true
 
 # Every definition came back exactly as it was saved.
 statement ok
@@ -179,6 +197,9 @@ SELECT count(*) FROM quackapi_saved() WHERE kind = 'stream' AND contains(definit
 
 statement ok
 DROP LOGIN site;
+
+statement ok
+DROP LOGIN chat;
 
 query I
 SELECT count(*) FROM quackapi_saved() WHERE kind = 'login' OR name LIKE 'site%';

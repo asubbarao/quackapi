@@ -18,6 +18,7 @@
 
 #include "quackapi_auth.hpp"
 #include "quackapi_extension.hpp"
+#include "quackapi_oauth.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
@@ -201,7 +202,7 @@ string DecodeMcpHeader(const string &value) {
 //===--------------------------------------------------------------------===//
 
 struct McpSignIn {
-	//! The JWKS schemes that tools require, in route order. Other schemes have no provider to send anyone to.
+	//! The JWKS and OAUTH SERVER schemes that tools require, in route order. Others have nobody to send people to.
 	vector<QuackapiAuth> providers;
 	//! No tool can be called without one of them.
 	bool always = true;
@@ -214,11 +215,14 @@ struct McpSignIn {
 			}
 			QuackapiAuth auth;
 			if (route.require_auth.empty() || route.auth_optional || !state.GetAuth(route.require_auth, auth) ||
-			    auth.jwks_url.empty()) {
+			    (auth.jwks_url.empty() && auth.kind != QuackapiAuthKind::OAUTH_SERVER)) {
 				always = false;
 				continue;
 			}
 			if (!Find(auth.name)) {
+				if (auth.kind == QuackapiAuthKind::OAUTH_SERVER) {
+					auth.scope = QuackapiOAuthScopes(state, auth.name);
+				}
 				providers.push_back(std::move(auth));
 			}
 		}
@@ -288,23 +292,31 @@ string ResourceAddress(const McpSignIn &sign_in, const quackapi_httplib::Request
 	return (IsLoopbackHost(host) ? "http://" : "https://") + host + QUACKAPI_MCP_PATH;
 }
 
-//! 401 with the address of the sign-in metadata: assistants start a sign-in on nothing else.
+//! 401 with the address of the sign-in metadata: assistants start a sign-in on nothing else. With `missing_scope`, 403:
+//! the user may do this, but has not let the assistant.
 void AskToSignIn(quackapi_httplib::Response &res, const string &id, const McpSignIn &sign_in,
-                 const quackapi_httplib::Request &req, const string &listen_address) {
+                 const quackapi_httplib::Request &req, const string &listen_address,
+                 const string &missing_scope = string()) {
 	const auto resource = ResourceAddress(sign_in, req, listen_address);
 	const auto base = resource.substr(0, resource.size() - strlen(QUACKAPI_MCP_PATH));
 	string challenge = "Bearer ";
-	if (req.has_header("Authorization")) {
+	if (!missing_scope.empty()) {
+		challenge += "error=\"insufficient_scope\", ";
+	} else if (req.has_header("Authorization")) {
 		challenge += "error=\"invalid_token\", ";
 	}
 	challenge += "resource_metadata=\"" + base + QUACKAPI_MCP_METADATA_PATH + QUACKAPI_MCP_PATH + "\"";
-	const auto scopes = sign_in.Scopes();
+	const auto scopes = missing_scope.empty() ? StringUtil::Join(sign_in.Scopes(), " ") : missing_scope;
 	if (!scopes.empty()) {
-		challenge += ", scope=\"" + StringUtil::Join(scopes, " ") + "\"";
+		challenge += ", scope=\"" + scopes + "\"";
 	}
 	res.set_header("WWW-Authenticate", challenge);
 	res.set_header("Access-Control-Expose-Headers", "WWW-Authenticate"); // for assistants that run in a browser
-	SetError(res, 401, id, MCP_INVALID_REQUEST, "Sign in to use this server");
+	if (missing_scope.empty()) {
+		SetError(res, 401, id, MCP_INVALID_REQUEST, "Sign in to use this server");
+	} else {
+		SetError(res, 403, id, MCP_INVALID_REQUEST, "This tool needs another permission");
+	}
 }
 
 } // namespace
@@ -529,6 +541,24 @@ bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, void
 				if (sign_in.Find(route->require_auth) && CheckCredential(db, route->require_auth, req).status == 401) {
 					AskToSignIn(res, id, sign_in, req, listen_address);
 					return ran_route;
+				}
+			}
+			if (route_status == 403 && !route->require_scope.empty()) {
+				const McpSignIn sign_in(QuackapiState::Get(db));
+				auto scheme = sign_in.Find(route->require_auth);
+				if (scheme && scheme->kind == QuackapiAuthKind::OAUTH_SERVER) {
+					// What it has already is asked for again: the new token replaces the old one.
+					auto caller = CheckCredential(db, route->require_auth, req);
+					auto granted = caller.claims.find("scope");
+					const auto wanted = QuackapiNormalizeScopes(
+					    (granted == caller.claims.end() ? "" : granted->second + " ") + route->require_scope);
+					if (caller.ok &&
+					    (granted == caller.claims.end() ||
+					     !QuackapiScopesInclude(granted->second, route->require_scope)) &&
+					    QuackapiOAuthUserHasScopes(db, caller.claims, route->require_scope)) {
+						AskToSignIn(res, id, sign_in, req, listen_address, wanted);
+						return ran_route;
+					}
 				}
 			}
 		} else if (modern && method == "server/discover") {

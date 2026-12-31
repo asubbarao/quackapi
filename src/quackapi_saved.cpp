@@ -82,8 +82,8 @@ void Fields(V &v, SavedFormat &format) {
 template <class V>
 void Fields(V &v, QuackapiAuth &auth) {
 	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, tenant_claim, leeway_seconds,
-	       refresh_seconds, scope, previous_secret, signature_style, tolerance_sec, query_param, token_url, users_sql] =
-	    auth;
+	       refresh_seconds, scope, previous_secret, signature_style, tolerance_sec, query_param, token_url, users_sql,
+	       users_from, users_login, idle_seconds] = auth;
 	v.Field("name", name);
 	v.Field("kind", kind);
 	v.Field("header", header);
@@ -103,12 +103,16 @@ void Fields(V &v, QuackapiAuth &auth) {
 	v.Field("query_param", query_param);
 	v.Field("token_url", token_url);
 	v.Field("users_sql", users_sql);
+	v.Field("users_from", users_from);
+	v.Field("users_login", users_login);
+	v.Field("idle_seconds", idle_seconds);
 }
 
 template <class V>
 void Fields(V &v, QuackapiLoginOptions &login) {
-	auto &[name, path, issuer, client_id, client_secret, secret_missing, callback, callback_path, session, scope,
-	       claims, return_to, algorithm, expires_seconds] = login;
+	auto &[name, path, issuer, authorize_url, token_url, user_url, emails_url, subject, secret_in_body, client_id,
+	       client_secret, secret_missing, callback, callback_path, session, scope, claims, return_to, algorithm,
+	       expires_seconds, allow_sql] = login;
 	v.Field("name", name);
 	v.Field("path", path);
 	v.Field("issuer", issuer);
@@ -123,6 +127,13 @@ void Fields(V &v, QuackapiLoginOptions &login) {
 	v.Field("return_to", return_to);
 	v.Field("algorithm", algorithm);
 	v.Field("expires_seconds", expires_seconds);
+	v.Field("authorize_url", authorize_url);
+	v.Field("token_url", token_url);
+	v.Field("user_url", user_url);
+	v.Field("emails_url", emails_url);
+	v.Field("subject", subject);
+	v.Field("secret_in_body", secret_in_body);
+	v.Field("allow_sql", allow_sql);
 }
 
 template <class V>
@@ -486,7 +497,8 @@ string DisplayName(const QuackapiMaskingBinding &binding) {
 
 //! Saved names of each enum's values, in value order.
 const vector<string> &EnumNames(QuackapiAuthKind) {
-	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256", "HMAC", "BASIC"};
+	static const vector<string> names {"API_KEY", "JWT_HS256", "JWT_RS256",   "JWT_ES256",
+	                                   "HMAC",    "BASIC",     "OAUTH_SERVER"};
 	return names;
 }
 const vector<string> &EnumNames(QuackapiSignatureStyle) {
@@ -1651,9 +1663,16 @@ string UnreadProblem(const QuackapiSecret &secret, const string &consequence) {
 	return "the environment variable " + secret.variable + " with its secret is not set or cannot be read, so " +
 	       consequence;
 }
-string Problem(DatabaseInstance &, Connection &con, const QuackapiAuth &auth) {
+string Problem(DatabaseInstance &db, Connection &con, const QuackapiAuth &auth) {
 	if (auth.kind == QuackapiAuthKind::BASIC) {
 		return HandlerProblem(con, auth.users_sql);
+	}
+	if (auth.kind == QuackapiAuthKind::OAUTH_SERVER) {
+		QuackapiAuth users;
+		QuackapiLoginOptions login;
+		const bool found = auth.users_login ? QuackapiGetLogin(db, auth.users_from, login)
+		                                    : QuackapiState::Get(db).GetAuth(auth.users_from, users);
+		return found ? string() : "its USERS \"" + auth.users_from + "\" does not exist, so nobody can sign in";
 	}
 	if (!auth.NeedsSecret()) {
 		return auth.previous_secret.variable.empty() || !auth.previous_secret.Empty()
@@ -1693,9 +1712,9 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiRoute &route
 	}
 	return problem.empty() ? HandlerProblem(con, route.handler_sql, route.require_auth, route.body_columns) : problem;
 }
-string Problem(DatabaseInstance &, Connection &, const QuackapiLoginOptions &login) {
+string Problem(DatabaseInstance &, Connection &con, const QuackapiLoginOptions &login) {
 	if (!login.secret_missing) {
-		return string();
+		return login.allow_sql.empty() ? string() : HandlerProblem(con, login.allow_sql);
 	}
 	if (!login.client_secret.variable.empty()) {
 		return UnreadProblem(login.client_secret, "every sign-in is refused");

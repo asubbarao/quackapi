@@ -149,6 +149,12 @@ CREATE [OR REPLACE] AUTH <name> AS HMAC (
   [, TOLERANCE '5m']           -- 1 second to 1 hour, not github
 );
 
+-- quackapi signs AI assistants in itself
+CREATE [OR REPLACE] AUTH <name> AS OAUTH SERVER (
+  ISSUER '<https address of this server>', USERS <a BASIC auth or a LOGIN>
+  [, EXPIRES <seconds>] [, TENANT_CLAIM '<claim>']
+);
+
 DROP AUTH <name>;
 ```
 
@@ -158,13 +164,14 @@ DROP AUTH <name>;
 | `BASIC` | `Authorization` (Basic) | The query's first column is a hash from `quackapi_hash_password`; the others are claims |
 | `JWT` with `SECRET` | `Authorization` (Bearer) | HS256. `quackapi_sign_token` signs for it |
 | `JWT` with `JWKS` | `Authorization` (Bearer) | RS256 or ES256, one per scheme. Keys are fetched from the address and cached |
+| `OAUTH SERVER` | `Authorization` (Bearer) | Its own tokens, for the address `<ISSUER>/mcp`. `EXPIRES`: how long an assistant may go unused, 3600 to 7776000 seconds, default 30 days. See [Signing in with OAuth](../guide/mcp-tools.md#signing-in-with-oauth) |
 
 | JWT option | Meaning |
 |---|---|
 | `ISSUER`, `AUDIENCE` | `iss` must equal the first, `aud` must be or contain the second. Required with `JWKS` |
 | `AUDIENCE_CLAIM` | Check this claim in place of `aud` (Cognito access tokens: `client_id`) |
 | `COOKIE` | Read the token from this cookie when there is no bearer token. Writes and WebSockets then need a known `Origin` |
-| `TENANT_CLAIM` | Also for `API_KEY`, as `'sub'`. Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
+| `TENANT_CLAIM` | Also for `OAUTH SERVER`, and for `API_KEY` as `'sub'`. Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
 | `LEEWAY` | Clock difference allowed on `exp` and `nbf`, 0 to 300 seconds, default 0 |
 | `TOKEN_URL` | Your route that gives out tokens, for [the Authorize button of `/docs`](../guide/auth.md#the-authorize-button-of-docs) |
 | `REFRESH` | Fetch the keys again after this many seconds, 1 to 86400, default 600 |
@@ -179,14 +186,21 @@ See the [auth guide](../guide/auth.md).
 
 ```text
 CREATE [OR REPLACE] LOGIN <name> AT '<path>' (
-  ISSUER '<iss>', CLIENT_ID '<id>' [, CLIENT_SECRET '<secret>'],
+  <provider>, CLIENT_ID '<id>' [, CLIENT_SECRET '<secret>'],
   CALLBACK '<full address>', SESSION <auth>
-  [, SCOPE '<scopes>'] [, CLAIMS '<a, b>'] [, RETURN_TO '<path>'] [, EXPIRES <seconds>] [, ALGORITHM RS256 | ES256]
+  [, ALLOW ( SELECT ... $claims_sub ... )]
+  [, SCOPE '<scopes>'] [, CLAIMS '<a, b AS c>'] [, RETURN_TO '<path>'] [, EXPIRES <seconds>]
 );
+-- <provider> is one of
+--   ISSUER '<iss>' [, ALGORITHM RS256 | ES256]
+--   PROVIDER github
+--   AUTHORIZE_URL '<address>', TOKEN_URL '<address>', USER_URL '<address>', SUBJECT '<member>'
+--     [, EMAILS_URL '<address>'] [, SECRET_IN header | body]
 DROP LOGIN <name>;
 ```
 
-Signs browsers in with an OpenID Connect provider. Adds the routes `<name>_login` at `AT` and `<name>_callback` at the
+Signs browsers in with an OpenID Connect provider (`ISSUER`), with GitHub, or with another OAuth 2.0 provider whose API
+says who the user is. `ALLOW` returns a row for a user who may enter. Adds the routes `<name>_login` at `AT` and `<name>_callback` at the
 path of `CALLBACK`. `SESSION` names a `JWT` scheme with a `SECRET` and a `COOKIE`. See
 [Signing in from a browser](../guide/auth.md#signing-in-from-a-browser).
 

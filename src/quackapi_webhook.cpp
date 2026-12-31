@@ -445,6 +445,18 @@ bool ResolveAddress(const string &host, bool allow_private, string &ip, bool &pe
 	return !ip.empty();
 }
 
+} // namespace
+
+bool QuackapiIsPublicHttps(const string &url) {
+	WebhookAddress address;
+	string ip, error;
+	bool permanent = false;
+	return ParseAddress(url, address, error) && address.https &&
+	       ResolveAddress(address.host, false, ip, permanent, error);
+}
+
+namespace {
+
 string CheckAddress(const QuackapiWebhook &webhook, const string &url) {
 	WebhookAddress address;
 	string error;

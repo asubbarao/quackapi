@@ -614,9 +614,44 @@ SELECT (quackapi_verify_auth('site', 'wrong')).status;    -- 401
 | | |
 |--|--|
 | **Kind** | Table function |
-| **Returns** | `name`, `path`, `issuer`, `client_id`, `callback`, `session`, `last_error` — **never** the client secret |
+| **Returns** | `name`, `path`, `issuer`, `client_id`, `callback`, `session`, `last_error`, `user_url`, `allow` — **never** the client secret |
 
-`last_error` is why the latest failed login failed.
+`last_error` is why the latest failed login failed. `issuer` is `NULL` for a login without OpenID Connect, and `user_url`
+for one with it. `allow` is the query that says who may enter.
+
+---
+
+### `quackapi_oauth_clients()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `client_id`, `name`, `redirect_uris`, `created_at` |
+
+The AI assistants that have registered with the `OAUTH SERVER`. A `name` is the assistant's own word.
+
+---
+
+### `quackapi_oauth_grants()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `grant_id`, `auth_name`, `user`, `client_id`, `client_name`, `scope`, `created_at`, `last_used_at`, `expires_at` |
+
+Which user allowed which assistant to act for them. `last_used_at` is the latest renewal, so it can be 10 minutes behind.
+Tokens are never shown.
+
+---
+
+### `quackapi_revoke_oauth_grant(grant_id)`
+
+| | |
+|--|--|
+| **Kind** | Scalar function |
+| **Returns** | `BOOLEAN`: whether there was such a grant |
+
+Ends a grant and its tokens at once.
 
 ---
 

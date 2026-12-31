@@ -13,19 +13,23 @@
 #include "quackapi_clause.hpp"
 #include "quackapi_http_fetch.hpp"
 #include "quackapi_jwt.hpp"
+#include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
+#include "quackapi_yyjson.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <mutex>
-#include <random>
+
+using namespace duckdb_yyjson; // NOLINT
 
 namespace duckdb {
 
@@ -69,6 +73,13 @@ public:
 
 	//! The provider's endpoints, fetched when due. Null when they never could be; `error` says why.
 	shared_ptr<ProviderEndpoints> Endpoints(DatabaseInstance &db, string &error) {
+		if (options.IsOAuth2()) {
+			auto known = make_shared_ptr<ProviderEndpoints>();
+			known->authorization = options.authorize_url;
+			known->token = options.token_url;
+			known->secret_in_body = options.secret_in_body;
+			return known;
+		}
 		std::unique_lock<std::mutex> fetching(fetch_lock, std::try_to_lock);
 		std::unique_lock<std::mutex> guard(state_lock);
 		if (!fetching.owns_lock()) {
@@ -235,38 +246,10 @@ private:
 // The flow
 //===--------------------------------------------------------------------===//
 
-//! 256 bits from the operating system's generator, as 43 base64url characters.
-string RandomToken() {
-	std::random_device device;
-	string bytes;
-	for (idx_t i = 0; i < 8; i++) {
-		const uint32_t word = device();
-		for (idx_t shift = 0; shift < 32; shift += 8) {
-			bytes += static_cast<char>((word >> shift) & 0xff);
-		}
-	}
-	return QuackapiBase64UrlEncode(bytes);
-}
-
-string UrlEncode(const string &text) {
-	static const char *hex = "0123456789ABCDEF";
-	string out;
-	for (unsigned char c : text) {
-		if (StringUtil::CharacterIsAlphaNumeric(static_cast<char>(c)) || c == '-' || c == '.' || c == '_' || c == '~') {
-			out += static_cast<char>(c);
-		} else {
-			out += '%';
-			out += hex[c >> 4];
-			out += hex[c & 15];
-		}
-	}
-	return out;
-}
-
 string FormEncode(const vector<std::pair<string, string>> &fields) {
 	string out;
 	for (auto &field : fields) {
-		out += (out.empty() ? "" : "&") + field.first + "=" + UrlEncode(field.second);
+		out += (out.empty() ? "" : "&") + field.first + "=" + QuackapiUrlEncode(field.second);
 	}
 	return out;
 }
@@ -278,6 +261,31 @@ string JsonOfStrings(const vector<std::pair<string, string>> &members) {
 		       QuackapiJsonEscape(member.second) + "\"";
 	}
 	return out + "}";
+}
+
+//! The names that the session sets itself.
+bool IsReservedClaim(const string &name) {
+	for (auto reserved : {"", "sub", "login", "iss", "aud", "exp", "iat", "nbf"}) {
+		if (name == reserved) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! CLAIMS as pairs of the provider's name and the session's.
+vector<std::pair<string, string>> ClaimNames(const string &claims) {
+	vector<std::pair<string, string>> names;
+	for (auto &item : StringUtil::Split(claims, ',')) {
+		auto claim = QuackapiTrim(item);
+		const auto as = StringUtil::Lower(claim).find(" as ");
+		if (as == string::npos) {
+			names.emplace_back(claim, claim);
+		} else {
+			names.emplace_back(QuackapiTrim(claim.substr(0, as)), QuackapiTrim(claim.substr(as + 4)));
+		}
+	}
+	return names;
 }
 
 //! A path on this server and nothing else. Browsers read "//host" and "/\host" as another site, and drop tabs and
@@ -330,6 +338,8 @@ string CookieHeader(const QuackapiLoginOptions &options, const string &name, con
 
 struct LoginStep {
 	bool ok = false;
+	//! The person is known, and ALLOW does not name them.
+	bool denied = false;
 	string location;
 	vector<string> cookies;
 	//! For the operator only.
@@ -340,6 +350,63 @@ LoginStep Failed(const string &reason) {
 	LoginStep step;
 	step.reason = reason;
 	return step;
+}
+
+//! How long the next call to the provider may take: no longer than what is left of the request.
+int64_t TimeLeft(ClientContext &context) {
+	context.InterruptCheck();
+	const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(QuackapiContextDeadline(context) -
+	                                                                        std::chrono::steady_clock::now());
+	return MaxValue<int64_t>(1, MinValue<int64_t>(PROVIDER_TIMEOUT_MS, left.count()));
+}
+
+//! Runs ALLOW for `claims`, and adds its columns to them. False when there is no row.
+bool RunAllow(DatabaseInstance &db, const QuackapiLoginOptions &options, ClientContext *parent,
+              unordered_map<string, string> &claims) {
+	if (options.allow_sql.empty()) {
+		return true;
+	}
+	const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(PROVIDER_TIMEOUT_MS);
+	Connection con(db);
+	QuackapiQueryDeadline deadline(con, parent ? MinValue(limit, QuackapiContextDeadline(*parent)) : limit, parent);
+	auto prepared = con.Prepare(options.allow_sql);
+	if (prepared->HasError()) {
+		prepared->GetErrorObject().Throw();
+	}
+	identifier_map_t<BoundParameterData> values;
+	for (auto &parameter : prepared->GetNamedParameterMap()) {
+		auto claim = claims.find(parameter.first.GetIdentifierName().substr(strlen("claims_")));
+		values.emplace(parameter.first,
+		               BoundParameterData(claim == claims.end() ? Value(LogicalType::VARCHAR) : Value(claim->second)));
+	}
+	auto answer = prepared->Execute(values);
+	if (answer->HasError()) {
+		answer->GetErrorObject().Throw();
+	}
+	auto user = answer->Fetch();
+	if (!user || user->size() == 0) {
+		if (answer->HasError()) {
+			answer->GetErrorObject().Throw();
+		}
+		return false;
+	}
+	auto next = answer->Fetch();
+	if (user->size() > 1 || (next && next->size() > 0)) {
+		throw InvalidInputException("ALLOW returned several rows for one user");
+	}
+	for (idx_t column = 0; column < user->ColumnCount(); column++) {
+		const auto name = answer->GetNames()[column].GetIdentifierName();
+		if (IsReservedClaim(name)) {
+			throw InvalidInputException("ALLOW must not return a column named \"%s\"", name);
+		}
+		auto value = user->GetValue(column, 0);
+		if (value.IsNull()) {
+			claims.erase(name);
+		} else {
+			claims[name] = value.ToString();
+		}
+	}
+	return true;
 }
 
 //! Send the browser to the provider.
@@ -357,7 +424,7 @@ LoginStep Begin(DatabaseInstance &db, Login &login, const string &return_to) {
 	if (!endpoints) {
 		return Failed("the provider is not available: " + error);
 	}
-	const auto state = RandomToken(), nonce = RandomToken(), verifier = RandomToken();
+	const auto state = QuackapiRandomToken(), nonce = QuackapiRandomToken(), verifier = QuackapiRandomToken();
 	auto flow = QuackapiSignJwt(FlowSigner(options, session),
 	                            JsonOfStrings({{"state", state},
 	                                           {"nonce", nonce},
@@ -367,15 +434,20 @@ LoginStep Begin(DatabaseInstance &db, Login &login, const string &return_to) {
 	LoginStep step;
 	step.ok = true;
 	step.cookies.push_back(CookieHeader(options, options.FlowCookie(), flow, FLOW_SECONDS));
-	step.location = endpoints->authorization + (endpoints->authorization.find('?') == string::npos ? "?" : "&") +
-	                FormEncode({{"response_type", "code"},
-	                            {"client_id", options.client_id},
-	                            {"redirect_uri", options.callback},
-	                            {"scope", options.scope},
-	                            {"state", state},
-	                            {"nonce", nonce},
-	                            {"code_challenge", QuackapiBase64UrlEncode(QuackapiSha256(verifier))},
-	                            {"code_challenge_method", "S256"}});
+	vector<std::pair<string, string>> query = {{"response_type", "code"},
+	                                           {"client_id", options.client_id},
+	                                           {"redirect_uri", options.callback},
+	                                           {"state", state},
+	                                           {"code_challenge", QuackapiBase64UrlEncode(QuackapiSha256(verifier))},
+	                                           {"code_challenge_method", "S256"}};
+	if (!options.scope.empty()) {
+		query.emplace_back("scope", options.scope);
+	}
+	if (!options.IsOAuth2()) {
+		query.emplace_back("nonce", nonce);
+	}
+	step.location =
+	    endpoints->authorization + (endpoints->authorization.find('?') == string::npos ? "?" : "&") + FormEncode(query);
 	return step;
 }
 
@@ -387,9 +459,9 @@ struct CallbackQuery {
 	string flow_cookie;
 };
 
-//! Swap the code for an ID token. Returns an error, or "".
-string Exchange(DatabaseInstance &db, const QuackapiLoginOptions &options, const ProviderEndpoints &endpoints,
-                const string &code, const string &verifier, string &id_token) {
+//! Swap the code for a token: the ID token of OpenID Connect, or the access token. Returns an error, or "".
+string Exchange(ClientContext &context, const QuackapiLoginOptions &options, const ProviderEndpoints &endpoints,
+                const string &code, const string &verifier, string &token) {
 	vector<std::pair<string, string>> fields = {{"grant_type", "authorization_code"},
 	                                            {"code", code},
 	                                            {"redirect_uri", options.callback},
@@ -402,12 +474,12 @@ string Exchange(DatabaseInstance &db, const QuackapiLoginOptions &options, const
 		}
 	} else {
 		// RFC 6749 2.3.1: both halves are urlencoded first.
-		headers["Authorization"] = "Basic " + QuackapiBase64Encode(UrlEncode(options.client_id) + ":" +
-		                                                           UrlEncode(options.client_secret.value));
+		headers["Authorization"] = "Basic " + QuackapiBase64Encode(QuackapiUrlEncode(options.client_id) + ":" +
+		                                                           QuackapiUrlEncode(options.client_secret.value));
 	}
 	const auto form = FormEncode(fields);
 	auto response =
-	    QuackapiHttpFetch::Trusted(db, endpoints.token, &form, headers, PROVIDER_TIMEOUT_MS, MAX_PROVIDER_BYTES);
+	    QuackapiHttpFetch::Trusted(*context.db, endpoints.token, &form, headers, TimeLeft(context), MAX_PROVIDER_BYTES);
 	if (!response.request_error.empty()) {
 		return "the token request failed: " + response.request_error;
 	}
@@ -417,12 +489,134 @@ string Exchange(DatabaseInstance &db, const QuackapiLoginOptions &options, const
 		return "the provider refused the code: HTTP status " + std::to_string(static_cast<int>(response.status)) +
 		       (readable ? " " + answer["error"].substr(0, 100) : string());
 	}
-	id_token = readable ? answer["id_token"] : string();
-	return id_token.empty() ? "the provider sent no id_token" : "";
+	const string name = options.IsOAuth2() ? "access_token" : "id_token";
+	token = readable ? answer[name] : string();
+	if (token.empty()) {
+		// GitHub refuses a code with status 200.
+		return answer["error"].empty() ? "the provider sent no " + name
+		                               : "the provider refused the code: " + answer["error"].substr(0, 100);
+	}
+	const auto type = StringUtil::Lower(answer["token_type"]);
+	if (options.IsOAuth2() && !type.empty() && type != "bearer") {
+		return "the provider's token is not a bearer token";
+	}
+	return "";
+}
+
+//! A member of an object, or with dots of an object inside it, as text. "" when it is not there or is null.
+string FindMember(unordered_map<string, string> &object, const string &path) {
+	auto member = object.find(path);
+	if (member != object.end()) {
+		return member->second;
+	}
+	const auto dot = path.find('.');
+	member = object.find(path.substr(0, dot));
+	unordered_map<string, string> inner;
+	if (dot == string::npos || member == object.end() || !QuackapiReadJsonObject(member->second, inner)) {
+		return string();
+	}
+	return FindMember(inner, path.substr(dot + 1));
+}
+
+//! GET with the access token. Returns an error, or "".
+string CallApi(ClientContext &context, const string &url, const string &access_token, string &body) {
+	// GitHub refuses requests without a User-Agent.
+	auto response = QuackapiHttpFetch::Trusted(
+	    *context.db, url, nullptr,
+	    {{"Accept", "application/json"}, {"User-Agent", "quackapi"}, {"Authorization", "Bearer " + access_token}},
+	    TimeLeft(context), MAX_PROVIDER_BYTES);
+	if (!response.request_error.empty()) {
+		return url + ": " + response.request_error;
+	}
+	if (response.status != HTTPStatusCode::OK_200) {
+		return url + ": HTTP status " + std::to_string(static_cast<int>(response.status));
+	}
+	body = std::move(response.body);
+	return "";
+}
+
+//! Who the access token was given for, from the provider's API. Returns an error, or "".
+string ReadUser(ClientContext &context, const QuackapiLoginOptions &options, const string &access_token,
+                unordered_map<string, string> &claims) {
+	for (unsigned char c : access_token) {
+		if (c <= ' ' || c >= 0x7f) {
+			return "the provider's access token cannot go into a header";
+		}
+	}
+	string body;
+	auto error = CallApi(context, options.user_url, access_token, body);
+	if (!error.empty()) {
+		return error;
+	}
+	unordered_map<string, string> user;
+	if (!QuackapiReadJsonObject(body, user)) {
+		return options.user_url + ": the response is not a JSON object";
+	}
+	const auto subject = FindMember(user, options.subject);
+	if (subject.empty() || subject[0] == '{' || subject[0] == '[' || subject.size() > 255) {
+		return options.user_url + ": it has no \"" + options.subject + "\" that can be the user's ID";
+	}
+	bool wants_email = false;
+	for (auto &name : ClaimNames(options.claims)) {
+		wants_email = wants_email || name.first == "email" || name.first == "email_verified";
+		auto value = FindMember(user, name.first);
+		if (!value.empty()) {
+			claims[name.first] = std::move(value);
+		}
+	}
+	claims["sub"] = subject;
+	if (options.emails_url.empty() || !wants_email) {
+		return "";
+	}
+	claims.erase("email");
+	claims.erase("email_verified");
+	error = CallApi(context, options.emails_url, access_token, body);
+	if (!error.empty()) {
+		return error;
+	}
+	auto document = QuackapiReadJson(body);
+	auto list = document ? yyjson_doc_get_root(document.get()) : nullptr;
+	if (!yyjson_is_arr(list)) {
+		return options.emails_url + ": the response is not a JSON list";
+	}
+	size_t index, count;
+	yyjson_val *entry;
+	yyjson_arr_foreach(list, index, count, entry) {
+		if (yyjson_is_true(yyjson_obj_get(entry, "primary")) && yyjson_is_true(yyjson_obj_get(entry, "verified"))) {
+			claims["email"] = QuackapiJsonString(yyjson_obj_get(entry, "email"));
+			claims["email_verified"] = "true";
+		}
+	}
+	return "";
+}
+
+//! Who the ID token is about. Returns an error, or "".
+string ReadIdToken(DatabaseInstance &db, const QuackapiLoginOptions &options, const ProviderEndpoints &endpoints,
+                   const string &id_token, const string &nonce, unordered_map<string, string> &claims) {
+	QuackapiAuth provider;
+	provider.name = options.name;
+	provider.kind = options.algorithm;
+	provider.jwks_url = endpoints.jwks;
+	provider.issuer = options.issuer;
+	provider.audience = options.client_id;
+	provider.leeway_seconds = ID_TOKEN_LEEWAY_SECONDS;
+	auto identity = QuackapiVerifyJwt(db, provider, id_token);
+	if (identity.status != QuackapiJwtStatus::VALID) {
+		return "the ID token: " + identity.reason;
+	}
+	claims = std::move(identity.claims);
+	if (nonce.empty() || !QuackapiConstantTimeEquals(claims["nonce"], nonce)) {
+		return "the ID token: the nonce is not the one of this login";
+	}
+	if (claims.find("azp") != claims.end() && claims["azp"] != options.client_id) {
+		return "the ID token: it was issued to another client (azp)";
+	}
+	return claims["sub"].empty() ? "the ID token: it has no sub" : "";
 }
 
 //! The browser is back from the provider: check everything, then start the session.
-LoginStep Finish(DatabaseInstance &db, Login &login, const CallbackQuery &query) {
+LoginStep Finish(ClientContext &context, Login &login, const CallbackQuery &query) {
+	auto &db = *context.db;
 	auto &options = login.options;
 	QuackapiAuth session;
 	auto error = GetSession(db, options, session);
@@ -449,8 +643,10 @@ LoginStep Finish(DatabaseInstance &db, Login &login, const CallbackQuery &query)
 	if (!endpoints) {
 		return Failed("the provider is not available: " + error);
 	}
-	// RFC 9207: an answer from another provider must not have its code sent to this one.
-	if ((!query.issuer.empty() || endpoints->sends_issuer) && query.issuer != options.issuer) {
+	// RFC 9207: an answer from another provider must not have its code sent to this one. An OAuth 2.0 provider has told
+	// nobody its issuer, and GitHub sends one now and then; what separates providers there is that each login has a
+	// callback address and a signed state of its own.
+	if (!options.IsOAuth2() && (!query.issuer.empty() || endpoints->sends_issuer) && query.issuer != options.issuer) {
 		return Failed("the answer is from another issuer");
 	}
 	if (!query.error.empty()) {
@@ -460,48 +656,39 @@ LoginStep Finish(DatabaseInstance &db, Login &login, const CallbackQuery &query)
 		return Failed("the provider sent no code");
 	}
 
-	string id_token;
-	error = Exchange(db, options, *endpoints, query.code, flow.claims["verifier"], id_token);
+	string token;
+	error = Exchange(context, options, *endpoints, query.code, flow.claims["verifier"], token);
 	if (!error.empty()) {
 		return Failed(error);
 	}
-	QuackapiAuth provider;
-	provider.name = options.name;
-	provider.kind = options.algorithm;
-	provider.jwks_url = endpoints->jwks;
-	provider.issuer = options.issuer;
-	provider.audience = options.client_id;
-	provider.leeway_seconds = ID_TOKEN_LEEWAY_SECONDS;
-	auto identity = QuackapiVerifyJwt(db, provider, id_token);
-	if (identity.status != QuackapiJwtStatus::VALID) {
-		return Failed("the ID token: " + identity.reason);
-	}
-	auto &claims = identity.claims;
-	if (flow.claims["nonce"].empty() || !QuackapiConstantTimeEquals(claims["nonce"], flow.claims["nonce"])) {
-		return Failed("the ID token: the nonce is not the one of this login");
-	}
-	if (claims.find("azp") != claims.end() && claims["azp"] != options.client_id) {
-		return Failed("the ID token: it was issued to another client (azp)");
-	}
-	if (claims["sub"].empty()) {
-		return Failed("the ID token: it has no sub");
+	unordered_map<string, string> claims;
+	error = options.IsOAuth2() ? ReadUser(context, options, token, claims)
+	                           : ReadIdToken(db, options, *endpoints, token, flow.claims["nonce"], claims);
+	if (!error.empty()) {
+		return Failed(error);
 	}
 
-	vector<std::pair<string, string>> kept {{"sub", claims["sub"]}, {"login", options.name}};
-	for (auto &item : StringUtil::Split(options.claims, ',')) {
-		auto claim = claims.find(QuackapiTrim(item));
+	unordered_map<string, string> kept {{"sub", claims["sub"]}, {"login", options.name}};
+	for (auto &name : ClaimNames(options.claims)) {
+		auto claim = claims.find(name.first);
 		if (claim != claims.end()) {
-			kept.emplace_back(claim->first, claim->second);
+			kept[name.second] = claim->second;
 		}
 	}
-	auto token = QuackapiSignJwt(session, JsonOfStrings(kept), options.expires_seconds);
-	if (session.cookie.size() + 1 + token.size() > MAX_COOKIE_BYTES) {
+	if (!RunAllow(db, options, &context, kept)) {
+		auto step = Failed("ALLOW has no row for the user " + kept["sub"]);
+		step.denied = true;
+		return step;
+	}
+	const auto session_token =
+	    QuackapiSignJwt(session, JsonOfStrings({kept.begin(), kept.end()}), options.expires_seconds);
+	if (session.cookie.size() + 1 + session_token.size() > MAX_COOKIE_BYTES) {
 		return Failed("the session does not fit in a cookie (4 KB): name fewer CLAIMS");
 	}
 	LoginStep step;
 	step.ok = true;
 	step.location = flow.claims["return_to"];
-	step.cookies.push_back(CookieHeader(options, session.cookie, token, options.expires_seconds));
+	step.cookies.push_back(CookieHeader(options, session.cookie, session_token, options.expires_seconds));
 	step.cookies.push_back(CookieHeader(options, options.FlowCookie(), "", 0));
 	return step;
 }
@@ -513,6 +700,7 @@ LoginStep Finish(DatabaseInstance &db, Login &login, const CallbackQuery &query)
 LogicalType StepType() {
 	child_list_t<LogicalType> children;
 	children.emplace_back("ok", LogicalType::BOOLEAN);
+	children.emplace_back("denied", LogicalType::BOOLEAN);
 	children.emplace_back("location", LogicalType::VARCHAR);
 	children.emplace_back("cookies", LogicalType::LIST(LogicalType::VARCHAR));
 	return LogicalType::STRUCT(std::move(children));
@@ -520,7 +708,7 @@ LogicalType StepType() {
 
 template <class STEP>
 void RunStep(DataChunk &args, ExpressionState &state, Vector &result, STEP step_function) {
-	auto &db = *state.GetContext().db;
+	auto &context = state.GetContext();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	for (idx_t row = 0; row < args.size(); row++) {
 		auto text = [&](idx_t column) {
@@ -528,10 +716,10 @@ void RunStep(DataChunk &args, ExpressionState &state, Vector &result, STEP step_
 			return value.IsNull() ? string() : value.GetValue<string>();
 		};
 		LoginStep step;
-		auto login = LoginRegistry::Get(db)->Find(text(0));
+		auto login = LoginRegistry::Get(*context.db)->Find(text(0));
 		if (login) {
 			try {
-				step = step_function(db, *login, text);
+				step = step_function(context, *login, text);
 			} catch (std::exception &ex) {
 				step = Failed(ErrorData(ex).RawMessage());
 			}
@@ -543,26 +731,27 @@ void RunStep(DataChunk &args, ExpressionState &state, Vector &result, STEP step_
 		for (auto &cookie : step.cookies) {
 			cookies.emplace_back(cookie);
 		}
-		result.SetValue(row, Value::STRUCT(StepType(), {Value::BOOLEAN(step.ok), Value(step.location),
-		                                                Value::LIST(LogicalType::VARCHAR, std::move(cookies))}));
+		result.SetValue(
+		    row, Value::STRUCT(StepType(), {Value::BOOLEAN(step.ok), Value::BOOLEAN(step.denied), Value(step.location),
+		                                    Value::LIST(LogicalType::VARCHAR, std::move(cookies))}));
 	}
 }
 
 void LoginBeginFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	RunStep(args, state, result, [](DatabaseInstance &db, Login &login, const std::function<string(idx_t)> &text) {
-		return Begin(db, login, text(1));
+	RunStep(args, state, result, [](ClientContext &context, Login &login, const std::function<string(idx_t)> &text) {
+		return Begin(*context.db, login, text(1));
 	});
 }
 
 void LoginFinishFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	RunStep(args, state, result, [](DatabaseInstance &db, Login &login, const std::function<string(idx_t)> &text) {
+	RunStep(args, state, result, [](ClientContext &context, Login &login, const std::function<string(idx_t)> &text) {
 		CallbackQuery query;
 		query.code = text(1);
 		query.state = text(2);
 		query.issuer = text(3);
 		query.error = text(4);
 		query.flow_cookie = text(5);
-		return Finish(db, login, query);
+		return Finish(context, login, query);
 	});
 }
 
@@ -600,7 +789,9 @@ vector<QuackapiRoute> LoginRoutes(const QuackapiLoginOptions &options) {
 	finish.params.back().external_name = options.FlowCookie();
 	finish.handler_sql = "SELECT step.location AS location, unnest(step.cookies) AS set_cookie "
 	                     "FROM (SELECT quackapi_login_finish('" +
-	                     options.name + "', $code, $state, $iss, $error, $flow) AS step) WHERE step.ok";
+	                     options.name +
+	                     "', $code, $state, $iss, $error, $flow) AS step) WHERE CASE WHEN step.denied "
+	                     "THEN quackapi_error(403, 'This account may not sign in here') IS NULL ELSE step.ok END";
 	finish.empty_status = 401;
 	finish.empty_body = "{\"detail\":\"Login failed; start again\"}";
 	return {begin, finish};
@@ -633,29 +824,99 @@ bool IsPlainRoutePath(const string &path) {
 	return IsLocalPath(path) && path.find_first_of(":{}*?#%'") == string::npos;
 }
 
+//! The options that say how to reach the provider. Returns an error, or "".
+string ReadProvider(unordered_map<string, string> &options, QuackapiLoginOptions &login) {
+	auto has = [&](const string &name) {
+		return options.find(name) != options.end();
+	};
+	const vector<string> oauth2 = {"PROVIDER",   "AUTHORIZE_URL", "TOKEN_URL", "USER_URL",
+	                               "EMAILS_URL", "SUBJECT",       "SECRET_IN"};
+	if (has("ISSUER")) {
+		for (auto &name : oauth2) {
+			if (has(name)) {
+				return name + " is for providers without OpenID Connect, which have no ISSUER";
+			}
+		}
+		login.issuer = options["ISSUER"];
+		string error;
+		if (!QuackapiProviderUrlAllowed("ISSUER", login.issuer, error)) {
+			return error;
+		}
+		return login.issuer.find_first_of("?#") == string::npos ? "" : "ISSUER must not have a query or a fragment";
+	}
+	if (has("ALGORITHM")) {
+		return "ALGORITHM is for ID tokens, which need an ISSUER";
+	}
+	login.scope.clear();
+	if (has("PROVIDER")) {
+		if (!QuackapiSameName(options["PROVIDER"], "github")) {
+			return "PROVIDER expects github. Describe others with ISSUER (OpenID Connect), or with AUTHORIZE_URL, "
+			       "TOKEN_URL, USER_URL and SUBJECT";
+		}
+		if (has("SUBJECT")) {
+			return "PROVIDER github sets SUBJECT: the number of the account, because names change hands";
+		}
+		login.authorize_url = "https://github.com/login/oauth/authorize";
+		login.token_url = "https://github.com/login/oauth/access_token";
+		login.user_url = "https://api.github.com/user";
+		login.emails_url = "https://api.github.com/user/emails";
+		login.subject = "id";
+		login.secret_in_body = true;
+		login.scope = "read:user user:email";
+		login.claims = "login AS username, name, email, email_verified";
+	}
+	for (auto &option : {std::make_pair("AUTHORIZE_URL", &login.authorize_url),
+	                     std::make_pair("TOKEN_URL", &login.token_url), std::make_pair("USER_URL", &login.user_url),
+	                     std::make_pair("EMAILS_URL", &login.emails_url), std::make_pair("SUBJECT", &login.subject)}) {
+		const string name = option.first;
+		if (has(name)) {
+			*option.second = options[name];
+		}
+		if (option.second->empty() && name != "EMAILS_URL") {
+			return "LOGIN requires ISSUER, PROVIDER github, or AUTHORIZE_URL, TOKEN_URL, USER_URL and SUBJECT; "
+			       "missing " +
+			       name;
+		}
+		string error;
+		if (name != "SUBJECT" && !option.second->empty() &&
+		    (!QuackapiProviderUrlAllowed(name, *option.second, error) || option.second->find('#') != string::npos)) {
+			return error.empty() ? name + " must not have a fragment" : error;
+		}
+	}
+	if (has("SECRET_IN")) {
+		const auto place = StringUtil::Lower(options["SECRET_IN"]);
+		if (place != "header" && place != "body") {
+			return "SECRET_IN expects header (the default) or body";
+		}
+		login.secret_in_body = place == "body";
+	}
+	return "";
+}
+
 string ReadLoginOptions(string &rest, QuackapiLoginOptions &login) {
 	unordered_map<string, string> options;
-	auto error =
-	    QuackapiParseOptions(rest, "LOGIN", {"ISSUER", "CLIENT_ID", "CALLBACK", "SCOPE", "CLAIMS", "RETURN_TO"},
-	                         {"SESSION", "ALGORITHM", "EXPIRES"}, options, {{"CLIENT_SECRET", &login.client_secret}});
+	auto error = QuackapiParseOptions(rest, "LOGIN",
+	                                  {"ISSUER", "AUTHORIZE_URL", "TOKEN_URL", "USER_URL", "EMAILS_URL", "SUBJECT",
+	                                   "CLIENT_ID", "CALLBACK", "SCOPE", "CLAIMS", "RETURN_TO"},
+	                                  {"PROVIDER", "SECRET_IN", "SESSION", "ALGORITHM", "EXPIRES"}, options,
+	                                  {{"CLIENT_SECRET", &login.client_secret}}, {{"ALLOW", &login.allow_sql}});
 	if (!error.empty()) {
 		return error;
 	}
-	for (auto name : {"ISSUER", "CLIENT_ID", "CALLBACK", "SESSION"}) {
+	error = ReadProvider(options, login);
+	if (!error.empty()) {
+		return error;
+	}
+	for (auto name : {"CLIENT_ID", "CALLBACK", "SESSION"}) {
 		if (options.find(name) == options.end()) {
-			return string("LOGIN requires ISSUER, CLIENT_ID, CALLBACK and SESSION; missing ") + name;
+			return string("LOGIN requires CLIENT_ID, CALLBACK and SESSION; missing ") + name;
 		}
 	}
-	login.issuer = options["ISSUER"];
 	login.client_id = options["CLIENT_ID"];
 	login.callback = options["CALLBACK"];
 	login.session = options["SESSION"];
-	if (!QuackapiProviderUrlAllowed("ISSUER", login.issuer, error) ||
-	    !QuackapiProviderUrlAllowed("CALLBACK", login.callback, error)) {
+	if (!QuackapiProviderUrlAllowed("CALLBACK", login.callback, error)) {
 		return error;
-	}
-	if (login.issuer.find_first_of("?#") != string::npos) {
-		return "ISSUER must not have a query or a fragment";
 	}
 	const auto path_start = login.callback.find('/', login.callback.find("://") + 3);
 	login.callback_path = path_start == string::npos ? string() : login.callback.substr(path_start);
@@ -665,18 +926,18 @@ string ReadLoginOptions(string &rest, QuackapiLoginOptions &login) {
 	if (options.find("SCOPE") != options.end()) {
 		login.scope = options["SCOPE"];
 		auto scopes = StringUtil::Split(login.scope, ' ');
-		if (std::find(scopes.begin(), scopes.end(), "openid") == scopes.end()) {
+		if (!login.IsOAuth2() && std::find(scopes.begin(), scopes.end(), "openid") == scopes.end()) {
 			return "SCOPE must include openid";
 		}
 	}
 	if (options.find("CLAIMS") != options.end()) {
 		login.claims = options["CLAIMS"];
-		for (auto &item : StringUtil::Split(login.claims, ',')) {
-			auto claim = QuackapiTrim(item);
-			for (auto reserved : {"", "sub", "login", "iss", "aud", "exp", "iat", "nbf"}) {
-				if (claim == reserved) {
-					return "CLAIMS must not name \"" + claim + "\": the session sets it itself";
-				}
+		for (auto &name : ClaimNames(login.claims)) {
+			if (IsReservedClaim(name.second)) {
+				return "CLAIMS must not name \"" + name.second + "\": the session sets it itself";
+			}
+			if (name.first.empty()) {
+				return "CLAIMS expects '<claim>' or '<claim> AS <name>', separated by commas";
 			}
 		}
 	}
@@ -699,9 +960,13 @@ string ReadLoginOptions(string &rest, QuackapiLoginOptions &login) {
 }
 
 //! Grammar:
-//!   CREATE [OR REPLACE] LOGIN <name> AT '<path>' ( ISSUER '<iss>', CLIENT_ID '<id>' [, CLIENT_SECRET <secret>],
-//!     CALLBACK '<address>', SESSION <auth> [, SCOPE '<scopes>'] [, CLAIMS '<a, b>'] [, RETURN_TO '<path>']
-//!     [, EXPIRES <seconds>] [, ALGORITHM RS256 | ES256] );
+//!   CREATE [OR REPLACE] LOGIN <name> AT '<path>' ( <provider>, CLIENT_ID '<id>' [, CLIENT_SECRET <secret>],
+//!     CALLBACK '<address>', SESSION <auth> [, ALLOW ( SELECT ... $claims_sub ... )] [, SCOPE '<scopes>']
+//!     [, CLAIMS '<a, b AS c>'] [, RETURN_TO '<path>'] [, EXPIRES <seconds>] );
+//!     <provider>: ISSUER '<iss>' [, ALGORITHM RS256 | ES256]
+//!               | PROVIDER github
+//!               | AUTHORIZE_URL '<address>', TOKEN_URL '<address>', USER_URL '<address>', SUBJECT '<member>'
+//!                 [, EMAILS_URL '<address>'] [, SECRET_IN header | body]
 //!     <secret>: '<text>' | getenv('<NAME>')
 //!   DROP LOGIN <name>;
 ParserExtensionParseResult LoginDdlParse(ParserExtensionInfo *, const string &query) {
@@ -734,7 +999,8 @@ ParserExtensionParseResult LoginDdlParse(ParserExtensionInfo *, const string &qu
 		return ParserExtensionParseResult("CREATE LOGIN: AT expects a plain path such as '/login'");
 	}
 	if (rest.empty() || rest[0] != '(') {
-		return ParserExtensionParseResult("Expected ( ISSUER '<iss>', CLIENT_ID '<id>', ... ) after the path");
+		return ParserExtensionParseResult(
+		    "Expected ( ISSUER '<iss>' | PROVIDER github, CLIENT_ID '<id>', ... ) after the path");
 	}
 	error = ReadLoginOptions(rest, login);
 	if (!error.empty()) {
@@ -744,6 +1010,37 @@ ParserExtensionParseResult LoginDdlParse(ParserExtensionInfo *, const string &qu
 		return ParserExtensionParseResult("Unexpected tokens after LOGIN options");
 	}
 	return QuackapiStatement<LoginStatement>::Parsed(std::move(statement));
+}
+
+//! A misspelled claim would be NULL for everyone, and a changed one could let everyone in.
+void CheckAllow(DatabaseInstance &db, const QuackapiLoginOptions &login) {
+	if (login.allow_sql.empty()) {
+		return;
+	}
+	Connection con(db);
+	auto prepared = con.Prepare(login.allow_sql);
+	if (prepared->HasError()) {
+		throw InvalidInputException("Invalid ALLOW query of login \"%s\": %s", login.name, prepared->GetError());
+	}
+	if (prepared->GetStatementType() != StatementType::SELECT_STATEMENT || prepared->GetParameterCount() == 0) {
+		throw InvalidInputException("ALLOW expects one SELECT that finds the user, by $claims_sub for example");
+	}
+	vector<string> known = {"claims_sub", "claims_login"};
+	for (auto &name : ClaimNames(login.claims)) {
+		known.push_back("claims_" + name.second);
+	}
+	for (auto &parameter : prepared->GetNamedParameterMap()) {
+		const auto name = parameter.first.GetIdentifierName();
+		if (std::find(known.begin(), known.end(), name) == known.end()) {
+			throw InvalidInputException("ALLOW knows no $%s. It can use $%s", name, StringUtil::Join(known, ", $"));
+		}
+	}
+	for (auto &column : prepared->GetNames()) {
+		if (IsReservedClaim(column.GetIdentifierName())) {
+			throw InvalidInputException("ALLOW must not return a column named \"%s\": the session sets that claim",
+			                            column.GetIdentifierName());
+		}
+	}
 }
 
 string LoginStatement::Apply(ClientContext &context) {
@@ -772,6 +1069,7 @@ string LoginStatement::Apply(ClientContext &context) {
 	if (!error.empty()) {
 		throw InvalidInputException(error);
 	}
+	CheckAllow(db, login);
 	login.client_secret.Read(db);
 	// Refuses a name or path that another route has, so the login is only registered once its routes are.
 	state.AddRoutes(LoginRoutes(login), or_replace);
@@ -780,6 +1078,19 @@ string LoginStatement::Apply(ClientContext &context) {
 }
 
 } // namespace
+
+bool QuackapiLoginAllows(DatabaseInstance &db, const QuackapiLoginOptions &login,
+                         unordered_map<string, string> &claims) {
+	return RunAllow(db, login, nullptr, claims);
+}
+
+bool QuackapiGetLogin(DatabaseInstance &db, const string &name, QuackapiLoginOptions &login) {
+	auto found = LoginRegistry::Get(db)->Find(name);
+	if (found) {
+		login = found->options;
+	}
+	return found != nullptr;
+}
 
 vector<QuackapiLoginOptions> QuackapiSnapshotLogins(DatabaseInstance &db) {
 	vector<QuackapiLoginOptions> logins;
@@ -821,7 +1132,9 @@ void RegisterQuackapiLogin(ExtensionLoader &loader) {
 	                              {"client_id", text},
 	                              {"callback", text},
 	                              {"session", text},
-	                              {"last_error", text}},
+	                              {"last_error", text},
+	                              {"user_url", text},
+	                              {"allow", text}},
 	                             [](ClientContext &context, const vector<Value> &) {
 		                             return LoginRegistry::Get(*context.db)->All();
 	                             },
@@ -830,11 +1143,13 @@ void RegisterQuackapiLogin(ExtensionLoader &loader) {
 		                             auto error = login->LastError();
 		                             return {Value(options.name),
 		                                     Value(options.path),
-		                                     Value(options.issuer),
+		                                     QuackapiTextOrNull(options.issuer),
 		                                     Value(options.client_id),
 		                                     Value(options.callback),
 		                                     Value(options.session),
-		                                     error.empty() ? Value(LogicalType::VARCHAR) : Value(error)};
+		                                     QuackapiTextOrNull(error),
+		                                     QuackapiTextOrNull(options.user_url),
+		                                     QuackapiTextOrNull(options.allow_sql)};
 	                             }));
 }
 

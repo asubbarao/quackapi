@@ -59,6 +59,7 @@
 #include "quackapi_state.hpp"
 #include "quackapi_stream.hpp"
 #include "quackapi_login.hpp"
+#include "quackapi_oauth.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_table_api.hpp"
 #include "quackapi_trace.hpp"
@@ -1382,6 +1383,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// REST route auth verifier (independent of core quack RPC callbacks).
 	RegisterQuackapiVerifyAuthFunction(loader);
 	RegisterQuackapiLogin(loader);
+	RegisterQuackapiOAuth(loader);
 	RegisterQuackapiTenant(loader);
 	RegisterQuackapiUntypedParameters(loader.GetDatabaseInstance());
 	RegisterQuackapiPolicyGuard(loader);

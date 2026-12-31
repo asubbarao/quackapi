@@ -51,12 +51,14 @@ enum class QuackapiAuthKind : uint8_t {
 	HMAC = 4,
 	//! A user name and password in every request, checked against a hash a query returns.
 	BASIC = 5,
+	//! quackapi itself signs AI assistants in and issues their tokens (quackapi_oauth.hpp).
+	OAUTH_SERVER = 6,
 };
 
 inline bool QuackapiAuthIsJwt(QuackapiAuthKind kind) {
 	return kind != QuackapiAuthKind::API_KEY && kind != QuackapiAuthKind::HMAC && kind != QuackapiAuthKind::BASIC;
 }
-//! "API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256", "HMAC" or "BASIC".
+//! "API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256", "HMAC", "BASIC" or "OAUTH_SERVER".
 const char *QuackapiAuthKindName(QuackapiAuthKind kind);
 
 //! What an HMAC scheme signs, and where the signature is.
@@ -100,6 +102,11 @@ struct QuackapiAuth {
 	string token_url;
 	//! BASIC: SELECT with $username. Its first column is the password hash; the others become claims.
 	string users_sql;
+	//! OAUTH_SERVER: the BASIC scheme or, with users_login, the CREATE LOGIN that says who may sign in.
+	string users_from;
+	bool users_login = false;
+	//! OAUTH_SERVER: an assistant that does nothing for this long has to sign in again.
+	int64_t idle_seconds = 30 * 86400;
 
 	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every request must be
 	//! refused: anyone can sign with an empty key.
