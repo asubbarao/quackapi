@@ -99,6 +99,8 @@ A third one, on the newest code:
   send it without asking first, and so do bytes that are not UTF-8.
 - [An example that replays what AI agents asked](examples/agent-replay/README.md): it reads their transcripts and shows
   which past tool calls would fail or get another answer after a change of your routes.
+- [An example that puts the browser's wait beside the server's time](examples/browser-timing/README.md), so that a slow
+  page shows whether it is the SQL, the network, the download or the browser.
 - Three larger examples, tested on every change: [an online shop](examples/shop/README.md),
   [a team chat](examples/chat/README.md) and [a FastAPI app next to its port](examples/from-fastapi/README.md).
 - `CREATE MIDDLEWARE … AFTER ALL` also runs for requests that were refused before the handler, such as 401, 403, 404

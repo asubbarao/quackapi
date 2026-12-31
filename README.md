@@ -73,6 +73,7 @@ Three larger apps, each tested on every change:
 - [`examples/chat`](examples/chat/README.md): a team chat with web pages, private channels and live updates.
 - [`examples/from-fastapi`](examples/from-fastapi/README.md): a FastAPI blogging API, and the same API in SQL next to it.
 - [`examples/agent-replay`](examples/agent-replay/README.md): which past calls of AI agents would break after a change of your routes.
+- [`examples/browser-timing`](examples/browser-timing/README.md): how much of a page's wait is SQL, and how much is the network.
 
 ## What it can do
 

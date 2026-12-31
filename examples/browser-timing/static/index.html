@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Orders</title>
+<script src="/static/timings.js" defer></script>
+<h1>Orders</h1>
+<p>This page asks for one order, a slow report, a large export, and twelve small charts at once.</p>
+<pre id="log"></pre>
+<script type="module">
+  const log = document.getElementById('log');
+  const get = async path => {
+    const started = performance.now();
+    await (await fetch(path)).text();
+    log.append(`${path} took ${Math.round(performance.now() - started)} ms\n`);
+  };
+  await get('/orders/12');
+  await get('/report');
+  await get('/export');
+  await Promise.all(Array.from({ length: 12 }, (_, chart) => get(`/charts/${chart}`)));
+  document.body.dataset.done = 'yes';
+</script>
