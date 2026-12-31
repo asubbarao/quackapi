@@ -2589,6 +2589,9 @@ bool MediaTypeToBodyFormat(const string &media, BodyFormat &out) {
 
 //! Parse one Accept token's q-value (default 1.0).
 double ParseAcceptQ(const string &token) {
+	if (token.find(';') == string::npos) {
+		return 1.0;
+	}
 	auto parts = StringUtil::Split(token, ';');
 	if (parts.size() < 2) {
 		return 1.0;
@@ -2621,9 +2624,12 @@ static BodyFormat NegotiateBodyFormat(const QuackapiRoute &route, const quackapi
 	double best_q = -1.0;
 	bool saw_recognized = false;
 	bool best_is_wildcard = false;
-	auto tokens = StringUtil::Split(it->second, ',');
-	for (auto &tok : tokens) {
-		auto t = QuackapiTrim(tok);
+	// WHY: StringUtil::Split builds a string stream, which costs more than all the rest here for one short type.
+	auto &accept = it->second;
+	for (size_t begin = 0; begin < accept.size();) {
+		const auto comma = std::min(accept.find(',', begin), accept.size());
+		auto t = QuackapiTrim(accept.substr(begin, comma - begin));
+		begin = comma + 1;
 		if (t.empty()) {
 			continue;
 		}
