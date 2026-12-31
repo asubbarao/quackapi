@@ -465,7 +465,7 @@ static unique_ptr<Expression> PlanValue(const ParsedExpression &column,
 		return nullptr;
 	}
 	value->SetAlias(column.GetAlias());
-	return std::move(value);
+	return value;
 }
 
 //! Whether a column names something: another column of the same SELECT is all it could find here.
