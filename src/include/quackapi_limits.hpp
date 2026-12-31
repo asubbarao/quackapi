@@ -57,6 +57,10 @@ private:
 //! Interrupts the guarded connection as if its client had left. False once the guard has ended.
 bool QuackapiCancelQuery(QuackapiDeadlineState &state);
 
+//! For a connection whose rows are sent while they are made, where each piece has a QuackapiQueryDeadline of its own.
+//! DuckDB keeps the deadline that a query starts with, so the first one must not become that of the whole query.
+void QuackapiSetDeadlinePerPiece(Connection &connection);
+
 //! Outbound clients inherit the request's remaining execution budget.
 std::chrono::steady_clock::time_point QuackapiCurrentDeadline();
 void QuackapiSetCurrentDeadline(std::chrono::steady_clock::time_point deadline);

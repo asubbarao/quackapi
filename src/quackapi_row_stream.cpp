@@ -1,5 +1,9 @@
 #include "quackapi_row_stream.hpp"
 
+#include "duckdb/main/client_config.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
 #include "quackapi_util.hpp"
@@ -9,10 +13,27 @@
 
 namespace duckdb {
 
+struct QuackapiRowsTakeTimeState : public ClientContextState {
+	bool they_do = false;
+};
+
+static constexpr const char *TAKE_TIME_KEY = "quackapi_rows_take_time";
+
+void QuackapiRowsTakeTime(ClientContext &context) {
+	auto state = context.registered_state->Get<QuackapiRowsTakeTimeState>(TAKE_TIME_KEY);
+	if (state) {
+		state->they_do = true;
+		// Joins and filters would hold a few rows back to send more at a time.
+		ClientConfig::GetConfig(context).user_settings.SetUserSetting(EnableCachingOperatorsSetting::SettingIndex,
+		                                                              Value::BOOLEAN(false));
+	}
+}
+
 QuackapiRowStream::QuackapiRowStream(shared_ptr<Connection> connection_p, const string &sql,
                                      identifier_map_t<BoundParameterData> &values)
-    : connection(std::move(connection_p)), rows(connection->Submit(sql, values)), names(QuackapiNames(rows.GetNames())),
-      control(names) {
+    : connection(std::move(connection_p)),
+      take_time(connection->context->registered_state->GetOrCreate<QuackapiRowsTakeTimeState>(TAKE_TIME_KEY)),
+      rows(connection->Submit(sql, values)), names(QuackapiNames(rows.GetNames())), control(names) {
 }
 
 vector<string> QuackapiRowStream::DataNames() const {
@@ -26,10 +47,11 @@ vector<string> QuackapiRowStream::DataNames() const {
 unique_ptr<DataChunk> QuackapiRowStream::Fetch() {
 	// Fetch() helps to run the query, and comes back only after many chunks or the end. When DuckDB has threads of its
 	// own for that, this one can look for rows meanwhile.
-	auto &scheduler = TaskScheduler::GetScheduler(*connection->context);
-	if (!at_once || scheduler.NumberOfThreads() <= 1) {
+	if (!at_once && !take_time->they_do) {
 		return rows.Fetch();
 	}
+	auto &scheduler = TaskScheduler::GetScheduler(*connection->context);
+	const bool alone = scheduler.NumberOfThreads() <= 1;
 	static constexpr std::chrono::milliseconds PAUSE {2};
 	static constexpr std::chrono::milliseconds PATIENCE {200};
 	auto all_busy_since = std::chrono::steady_clock::now();
@@ -42,9 +64,13 @@ unique_ptr<DataChunk> QuackapiRowStream::Fetch() {
 		const auto now = std::chrono::steady_clock::now();
 		if (scheduler.GetNumberOfTasks() == 0) {
 			all_busy_since = now;
-		} else if (now - all_busy_since > PATIENCE) {
-			// Other queries keep every thread, so this one has to work itself.
-			return rows.Fetch();
+		}
+		if (alone || now - all_busy_since > PATIENCE) {
+			// No thread is free, so this one has to work itself. One step at a time, because a step can make a row.
+			const auto worked = rows.ExecuteTask();
+			if (worked != QueryResultState::BLOCKED && worked != QueryResultState::NO_TASKS_AVAILABLE) {
+				continue;
+			}
 		}
 		std::this_thread::sleep_for(PAUSE);
 	}
