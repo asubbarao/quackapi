@@ -206,6 +206,55 @@ def mistakes(server):
     check(server.state()["error"] is None, "the error stayed after a load that worked")
 
 
+def lanes(server):
+    """What waits in a lane goes on waiting in the changed one, and what runs in a dropped one runs to its end."""
+    client = lambda path: Client(server.port).call("GET", path)
+    routes = """
+CREATE TABLE IF NOT EXISTS shots (n INTEGER);
+CREATE ROUTE hold GET '/hold' TIMEOUT '30s' AS
+  SELECT quackapi_selfdispatch('SELECT sleep_ms($ms)', params := {ms: $ms}, lane := $lane).status AS s;
+CREATE ROUTE lanes GET '/lanes' AS SELECT name, running, waiting FROM quackapi_lanes() ORDER BY name;
+CREATE ROUTE enqueue GET '/enqueue' AS SELECT quackapi_enqueue('gun', 'INSERT INTO shots VALUES (1)') AS id;
+CREATE ROUTE shots GET '/shots' AS SELECT count(*) AS n FROM shots;
+"""
+    made = lambda version, limits: server.app(
+        version,
+        routes
+        + "".join(f"\nCREATE LANE {name} WITH (at_once = {limit});" for name, limit in limits.items())
+        + (f"\nCREATE QUEUE gun WITH (run = 'sql', lane = 'one');" if "one" in limits else ""),
+    )
+    now = lambda: json.loads(client("/lanes")[1])
+    replace(server.file, made(200, {"one": 1, "two": 1}))
+    server.shows(200, "a file with lanes was not loaded")
+    with ThreadPoolExecutor(8) as pool:
+        first = pool.submit(client, "/hold?lane=one&ms=4000")
+        server.wait(lambda: now()[0]["running"] == 1, "the first did not get its turn")
+        second = pool.submit(client, "/hold?lane=one&ms=1")
+        server.wait(lambda: now()[0]["waiting"] == 1, "the second does not wait")
+        replace(server.file, made(201, {"one": 2, "two": 1}))
+        check(second.result()[:2] == (200, '[{"s":200}]'), f"who waited got {second.result()}")
+        check(not first.done(), "the changed lane did not let the second in before the first had ended")
+        server.shows(201, "a changed lane was not loaded")
+        check(first.result()[:2] == (200, '[{"s":200}]'), f"who ran got {first.result()}")
+
+        client("/enqueue")
+        server.wait(lambda: client("/shots")[1] == '[{"n":1}]', "the queue of the file did not run its job")
+
+        old = pool.submit(client, "/hold?lane=two&ms=1500")
+        server.wait(lambda: now()[1]["running"] == 1, "the lane did not start it")
+        waiting = pool.submit(client, "/hold?lane=two&ms=1")
+        server.wait(lambda: now()[1]["waiting"] == 1, "the lane has nobody waiting")
+        replace(server.file, made(202, {"one": 2}))
+        server.shows(202, "a file without the lane was not loaded")
+        check([lane["name"] for lane in now()] == ["one"], f"the lane is still there: {now()}")
+        for each in (old, waiting):
+            check(each.result()[:2] == (200, '[{"s":200}]'), f"in the dropped lane: {each.result()}")
+    status, body, _ = client("/hold?lane=two&ms=1")
+    check(status >= 400 and "SELECT" not in body, f"a dropped lane answers {status} {body}")
+    replace(server.file, server.app(203))
+    server.shows(203, "the file without lanes and queues was not loaded")
+
+
 def main():
     with tempfile.TemporaryDirectory() as folder:
         server = Server(Path(folder))
@@ -215,6 +264,7 @@ def main():
             deploys_at_once(server)
             saved_by_an_editor(server)
             mistakes(server)
+            lanes(server)
             replace(server.file, server.app(104))
             server.process.send_signal(signal.SIGTERM)
             started = time.monotonic()

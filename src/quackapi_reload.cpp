@@ -855,7 +855,7 @@ private:
 		}
 	}
 
-	//! Refuses to take away what something outside the files needs to stay closed, or what no file can bring back.
+	//! Refuses to take away what something outside the files needs, or what no file can bring back.
 	void CheckLeftBehind(QuackapiState &state) {
 		auto refuse = [&](const string &message) {
 			throw LoadError(WholeFile(), ErrorData(ExceptionType::INVALID_INPUT, message));
@@ -883,6 +883,14 @@ private:
 			    return state.GetMaskingPolicy(name, policy);
 		    },
 		    "masking");
+		for (auto &queue : state.SnapshotQueues()) {
+			if (!queue.lane.empty() && !state.Lanes().Find(queue.lane) &&
+			    QuackapiState::Live(db).Lanes().Find(queue.lane)) {
+				refuse(StringUtil::Format("the lane \"%s\" is gone, and the queue \"%s\" runs in it. Drop or replace "
+				                          "the queue first",
+				                          queue.lane, queue.name));
+			}
+		}
 		for (auto &key : QuackapiState::Live(db).ApiKeys().Snapshot()) {
 			QuackapiAuth auth;
 			if (!state.GetAuth(key.auth_name, auth) || auth.kind != QuackapiAuthKind::API_KEY) {
@@ -1032,6 +1040,7 @@ private:
 		}
 		if (!same || catalog_changed) {
 			auto old = std::make_unique<QuackapiDefinitionCopy>(db);
+			old->state->Lanes().Share(live.Lanes());
 			auto &gate = *live.DefinitionGate();
 			struct Opener {
 				QuackapiDefinitionGate &gate;

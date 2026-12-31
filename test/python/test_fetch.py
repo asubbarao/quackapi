@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -38,6 +39,10 @@ class Other(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     hits = Counter()
     left = Counter()
+    lock = threading.Lock()
+    keys = set()
+    open = 0
+    most = 0
 
     def log_message(self, *_):
         pass
@@ -85,6 +90,7 @@ class Other(BaseHTTPRequestHandler):
                 Other.left[path] += 1
         elif path == "/v1/chat/completions":
             asked = json.loads(body)
+            Other.keys.add(self.headers.get("Authorization"))
             prompt = [message["content"] for message in asked["messages"]]
             if not asked["stream"] or prompt[-1] != "What do ducks say?":
                 self.send(400, b"{}")
@@ -132,7 +138,7 @@ class Other(BaseHTTPRequestHandler):
             if Other.hits[path] % 2:
                 self.send(429, b"", Retry_After="1")
             else:
-                self.send(200, b"ok")
+                self.send(200, b"data: ok\n\n")
         elif path == "/wait-long":
             self.send(429, b"later", Retry_After="3600")
         elif path == "/drops":  # answers the second time
@@ -140,6 +146,22 @@ class Other(BaseHTTPRequestHandler):
                 self.close_connection = True
             else:
                 self.send(200, b"ok")
+        elif path == "/refuses":
+            self.send(429, b"later", Retry_After="0")
+        elif path == "/bad-gateway":
+            self.send(502, b"bad")
+        elif path == "/full":
+            self.send(503, b"full")
+        elif path == "/slow":
+            with Other.lock:
+                Other.open += 1
+                Other.most = max(Other.most, Other.open)
+            self.stream()
+            self.chunk(b"data: 1\n\n")
+            time.sleep(0.1)
+            with Other.lock:
+                Other.open -= 1
+            self.chunk(b"")
         elif path == "/hangs":
             time.sleep(20)
         elif path == "/moved":
@@ -188,6 +210,16 @@ CREATE ROUTE wait_long GET '/wait-long' AS SELECT status FROM quackapi_fetch('GE
 CREATE ROUTE no_one GET '/no-one' AS
   SELECT status FROM quackapi_fetch('GET', 'http://127.0.0.1:1/', retries := 10);
 CREATE ROUTE plain GET '/plain' AS SELECT 1 AS ok;
+CREATE LANE one WITH (at_once = 1);
+CREATE LANE four WITH (at_once = 4);
+CREATE ROUTE in_lane GET '/in-lane' FORMAT sse AS
+  SELECT data FROM quackapi_fetch_events('GET', other('/chat?1000'), lane := 'one');
+CREATE ROUTE behind GET '/behind' PARAM lines BOOLEAN DEFAULT false AS
+  SELECT status, error FROM quackapi_fetch('GET', other('/echo'), lane := 'one') WHERE NOT $lines
+  UNION ALL SELECT status, error FROM quackapi_fetch_lines('GET', other('/echo'), lane := 'one') WHERE $lines;
+CREATE ROUTE narrow GET '/narrow' TIMEOUT '20s' AS SELECT status FROM quackapi_fetch('GET', other('/slow'), lane := 'four');
+CREATE ROUTE lanes GET '/lanes' AS SELECT sum(running)::INTEGER AS running, sum(waiting)::INTEGER AS waiting
+  FROM quackapi_lanes();
 FROM quackapi_serve({PORT}, block := false, query_timeout_ms := 1000);
 """
 
@@ -240,9 +272,14 @@ class Shell:
         return ran.stdout, ran.stderr
 
     def rows(self, sql):
+        """The rows of the last statement."""
         out, problem = self.run(sql)
         check(not problem, f"{sql}\n{problem}")
-        return json.loads(out or "[]")
+        last = []
+        while out := out.lstrip():
+            last, end = json.JSONDecoder().raw_decode(out)
+            out = out[end:]
+        return last
 
     def problem(self, sql):
         return self.run(sql)[1]
@@ -330,6 +367,108 @@ def check_calls(shell):
     check(not Other.hits, "public_only reached this computer")
 
 
+def check_lanes(shell):
+    url = f"http://127.0.0.1:{OTHER}"
+    lane = "CREATE LANE x WITH (at_once = 1, retry_refused = 2);"
+
+    def status(call):
+        Other.hits.clear()
+        rows = shell.rows(f"{lane} SELECT status FROM {call};")
+        return rows[0]["status"], sum(Other.hits.values())
+
+    # The number of tries is one number, whoever sets it.
+    for function in ("quackapi_fetch", "quackapi_fetch_lines", "quackapi_fetch_events"):
+        for options, tries in (
+            ("", 1),
+            (", lane := 'x'", 3),
+            (", lane := 'x', retries := 0", 1),
+            (", lane := 'x', retries := 4", 5),
+        ):
+            found = status(f"{function}('GET', '{url}/refuses'{options})")
+            check(found == (429, tries), (function, options, found))
+        # What was refused was not acted on, so a POST is sent again as well. Any other failure leaves that open.
+        for path, expected in (("wait", (200, 2)), ("bad-gateway", (502, 1)), ("full", (503, 1))):
+            found = status(f"{function}('POST', '{url}/{path}', '1', lane := 'x')")
+            check(found == expected, (function, path, found))
+        found = status(f"{function}('GET', '{url}/bad-gateway', lane := 'x', retries := 2)")
+        check(found == (502, 3), (function, "retries counts for all failures", found))
+    check(status(f"quackapi_get('{url}/refuses', lane := 'x')") == (429, 3), "get")
+    check(status(f"quackapi_post('{url}/refuses', '1', lane := 'x')") == (429, 3), "post")
+    rows = shell.rows(f"{lane} SELECT quackapi_post('{url}/refuses', '1', lane := 'x').attempts AS n;")
+    check(rows == [{"n": 3}], rows)
+    # Inside a lane without naming one: the lane of the caller hears of it.
+    Other.hits.clear()
+    inner = f"SELECT status FROM quackapi_fetch_lines('GET', '{url}/refuses')"
+    rows = shell.rows(f"{lane} SELECT quackapi_selfdispatch($${inner}$$, lane := 'x').status AS s;")
+    check(rows == [{"s": 200}] and Other.hits["/refuses"] == 3, (rows, Other.hits))
+    # Naming it again does not wait for itself.
+    inner = f"FROM quackapi_fetch_lines('GET', '{url}/events', lane := 'x')"
+    rows = shell.rows(f"{lane} SELECT len(quackapi_selfdispatch($${inner}$$, lane := 'x').rows) > 0 AS ok;")
+    check(rows == [{"ok": True}], rows)
+
+    # No more at once than the lane says, for calls and for streams, whose turn ends with their last row.
+    calls = [
+        "SELECT quackapi_fetch('GET', '{url}/slow', lane := '{lane}').status FROM range(6)",
+        "SELECT status FROM (VALUES ('1'), ('2'), ('3'), ('4')) t(i), "
+        "quackapi_fetch_lines('GET', '{url}/slow?' || i, lane := '{lane}')",
+        " UNION ALL ".join(["SELECT status FROM quackapi_fetch_events('GET', '{url}/slow', lane := '{lane}')"] * 6),
+    ]
+    for call in calls:
+        for name, most in (("x", 1), ("three", 3)):
+            Other.most = 0
+            sql = call.format(url=url, lane=name)
+            rows = shell.rows(f"SET threads = 8; {lane} CREATE LANE three WITH (at_once = 3); {sql};")
+            check(rows and all(200 in row.values() for row in rows), rows)
+            check(Other.most == most if name == "x" else Other.most <= most, (sql, Other.most))
+    started = time.monotonic()
+    rate = "CREATE LANE slow WITH (rate = '1/300ms');"
+    shell.rows(f"{rate} SELECT status FROM quackapi_fetch('GET', '{url}/refuses', lane := 'slow');")
+    check(time.monotonic() - started > 0.9, "a call that is sent again does not count for the rate")
+
+    # Named options hold when an argument comes from a table, too.
+    Other.hits.clear()
+    for source in (f"(SELECT '{url}/echo')", "t.url"):
+        sql = f"SELECT status, error FROM (SELECT '{url}/echo' AS url) t, quackapi_fetch_lines('GET', {source}, "
+        rows = shell.rows(sql + "public_only := true);")
+        check("is not a public address" in rows[0]["error"] and not Other.hits, rows)
+        check('Lane "nowhere" does not exist' in shell.problem(sql + "lane := 'nowhere');"), source)
+        rows = shell.rows(sql + "'x', content_type := 'a/b', headers := MAP {'Authorization': 'y'});")
+        check(rows[0]["status"] == 200, rows)
+        table = f"(SELECT '{url}/echo' AS url, 'x' AS body, MAP {{'Authorization': 'y'}} AS h) t"
+        rows = shell.rows(f"SELECT line FROM {table}, quackapi_fetch_lines('POST', t.url, t.body, t.h);")
+        seen = json.loads(rows[0]["line"])
+        check((seen["body"], seen["authorization"]) == ("x", "y"), seen)
+        Other.hits.clear()
+        check("Give the others by name" in shell.problem(sql + "'x', MAP {'a': 'b'}, 'c');"), source)
+        check("each once" in shell.problem(sql + "body := 'x', body := 'y');") or source != "t.url", source)
+    check("Give the others by name" in shell.problem(f"FROM quackapi_fetch_lines('GET', '{url}', '', MAP {{}}, 1);"), 5)
+    check("headers must be a MAP" in shell.problem(f"FROM quackapi_fetch_lines('GET', '{url}', '', 'a');"), "headers")
+
+
+def check_lane_routes():
+    """A stream holds its turn until it ends or its client leaves, and nobody waits past the request's time."""
+    holder = ask("GET", "/in-lane")
+    holder.read1(100)
+    for lines in ("false", "true"):
+        started = time.monotonic()
+        response = ask("GET", f"/behind?lines={lines}")
+        body = response.read()
+        took = time.monotonic() - started
+        check(
+            response.status in (200, 504) and b'"status":200' not in body and took < 1.8, (response.status, body, took)
+        )
+    check(ask("GET", "/plain").status == 200, "a full lane held up another route")
+    check(json.loads(ask("GET", "/lanes").read()) == [{"running": 1, "waiting": 0}], "who waited still waits")
+    holder.close()
+    wait_for(lambda: ask("GET", "/behind").read() == b'[{"status":200,"error":null}]', "the turn was not given back")
+
+    Other.most = 0
+    with ThreadPoolExecutor(100) as pool:
+        answers = list(pool.map(lambda _: ask("GET", "/narrow").status, range(100)))
+    check(Other.most <= 4 and set(answers) == {200}, (Other.most, Counter(answers)))
+    wait_for(lambda: json.loads(ask("GET", "/lanes").read()) == [{"running": 0, "waiting": 0}], "a turn was kept")
+
+
 def check_routes():
     for method in ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"):
         answer = json.loads(ask("POST", f"/echo?method={method}&token=t", {"a": 1}).read())
@@ -406,9 +545,11 @@ def check_guide(binary, extension):
     page = GUIDE.read_text()
     sql = "\n".join(block for block in blocks(page, "sql") if "…" not in block)
     sql = sql.replace("http://127.0.0.1:9000", f"http://127.0.0.1:{OTHER}")
+    sql = sql.replace("https://api.openai.com", f"http://127.0.0.1:{OTHER}").replace("@/etc/app/", "@")
     with tempfile.TemporaryDirectory() as folder:
         problems = Path(folder, "problems")
         Path(folder, "shop.json").write_text(json.dumps(SHOP))
+        Path(folder, "openai.header").write_text("Authorization: Bearer from-a-file\n")
         with problems.open("w") as log:
             server = subprocess.Popen(
                 [binary, "-unsigned", "-no-agent", "-init", "/dev/null", ":memory:"],
@@ -433,6 +574,10 @@ def check_guide(binary, extension):
                     time.sleep(0.1)
             check("Error" not in problems.read_text(), problems.read_text())
             check_curls(page, f"http://127.0.0.1:{PORT}")
+            # The program for https: the key stays out of the arguments, and its failure is the route's.
+            check("Bearer from-a-file" in Other.keys, Other.keys)
+            response = ask("POST", "/ask-openai", {"question": "Is this a mistake?"})
+            check(response.status == 502 and b"not available" in response.read(), response.status)
             Other.hits.clear()
             answer = ask("GET", "/shipping/1001").read()
             check(answer == b'{"order":{"customer":"ada"}}' and Other.hits["/orders/1001"] == 1, (answer, Other.hits))
@@ -446,6 +591,7 @@ def main():
     other = OtherServer(("127.0.0.1", OTHER), Other)
     threading.Thread(target=other.serve_forever, daemon=True).start()
     check_calls(Shell(binary, extension))
+    check_lanes(Shell(binary, extension))
     check_guide(binary, extension)
     server = subprocess.Popen(
         [binary, "-unsigned", "-no-agent", "-init", "/dev/null", ":memory:"],
@@ -466,6 +612,7 @@ def main():
             except ConnectionError:
                 time.sleep(0.1)
         check_routes()
+        check_lane_routes()
 
         # Stopping the server ends the open streams and their calls.
         before = Other.left["/chat"]

@@ -23,6 +23,7 @@
 #include "quackapi_handler_cache.hpp"
 #include "quackapi_password.hpp"
 #include "quackapi_hook.hpp"
+#include "quackapi_lane.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_paginate.hpp"
 #include "quackapi_response_cache.hpp"
@@ -218,6 +219,14 @@ struct QuackapiQueue {
 	int32_t backoff_base_sec = 2;
 	//! How long done and dead jobs are kept. 0: until somebody deletes them.
 	int64_t keep_sec = 0;
+	//! WITH (run = 'sql'): each payload is SQL, which a running server runs.
+	bool runs_sql = false;
+	//! How many of them at a time.
+	int32_t at_once = 4;
+	//! The lane in which they run. Empty for none.
+	string lane;
+	//! The time limit of each.
+	int64_t timeout_ms = 3600000;
 };
 
 class QuackapiMountTargets;
@@ -437,6 +446,9 @@ struct QuackapiJobSignal {
 	std::mutex mutex;
 	std::condition_variable changed;
 	uint64_t count = 0;
+	//! How many jobs of each queue WITH (run = 'sql') run, on all servers together, and how many have ended.
+	unordered_map<string, int32_t> sql_running;
+	uint64_t sql_ended = 0;
 
 	void Notify() {
 		{
@@ -713,6 +725,9 @@ public:
 	std::mutex &DequeueClaimMutex() {
 		return dequeue_claim_mutex;
 	}
+	QuackapiLanes &Lanes() {
+		return lanes;
+	}
 	QuackapiHeldJobs &HeldJobs() {
 		return *held_jobs;
 	}
@@ -829,6 +844,7 @@ public:
 		edit_locked(mounts_mutex, mounts);
 		edit_locked(groups_mutex, groups);
 		edit_locked(queues_mutex, queues);
+		lanes.Edit(edit);
 		edit_locked(webhooks_mutex, webhooks);
 		edit_locked(hooks_mutex, hooks);
 		edit_locked(graphql_mutex, graphql_tables);
@@ -946,6 +962,8 @@ private:
 	idx_t last_auth_version = 0;
 	std::atomic<idx_t> described_version {0};
 	QuackapiApiKeys api_keys;
+
+	QuackapiLanes lanes;
 
 	std::mutex queues_mutex;
 	vector<QuackapiQueue> queues;

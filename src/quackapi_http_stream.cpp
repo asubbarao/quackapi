@@ -1,5 +1,6 @@
 #include "quackapi_http_fetch.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -13,6 +14,7 @@
 #include "duckdb/parallel/interrupt.hpp"
 
 #include "quackapi_http_retry.hpp"
+#include "quackapi_lane.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_row_stream.hpp"
 #include "quackapi_util.hpp"
@@ -126,13 +128,19 @@ private:
 	bool has_data = false;
 };
 
+struct StreamRequest : public QuackapiHttpRequest {
+	Value timeout_ms;
+	Value lane;
+};
+
 //! One call whose answer a thread of its own reads. A stream lasts as long as the other server wants, and DuckDB has
 //! few threads: a query that waits here leaves them to others.
 class Upstream {
 public:
-	Upstream(ClientContext &context, QuackapiHttpRequest request_p, bool events_p, int64_t idle_ms_p)
-	    : request(std::move(request_p)), events(events_p), idle_ms(idle_ms_p),
-	      max_bytes(QuackapiMaxResponseBytes(context)), deadline(QuackapiContextDeadline(context)) {
+	Upstream(ClientContext &context, StreamRequest request_p, bool events_p)
+	    : request(std::move(request_p)), lane(QuackapiUseLane(context, request.lane)), events(events_p),
+	      idle_ms(QuackapiHttpTimeoutMs(context, request.timeout_ms)), max_bytes(QuackapiMaxResponseBytes(context)),
+	      deadline(QuackapiContextDeadline(context)) {
 		if (!StringUtil::StartsWith(StringUtil::Lower(request.url), "http://")) {
 			throw InvalidInputException(
 			    "%s reads http:// addresses only: DuckDB's HTTP client for https gives an answer when it is complete. "
@@ -240,7 +248,15 @@ private:
 	}
 
 	void ReadAnswer() {
-		QuackapiRetries tries(request, deadline);
+		const auto stopped = [&]() {
+			return IsStopping();
+		};
+		QuackapiLaneTurn turn;
+		if (lane.turn && !QuackapiWaitForTurn(lane.turn, deadline, stopped, turn)) {
+			throw InvalidInputException("Not sent: lane \"%s\" had no free turn before the deadline",
+			                            lane.turn->Limits().name);
+		}
+		QuackapiRetries tries(request, lane.lane, deadline);
 		while (true) {
 			int status = 0;
 			string refusal;
@@ -281,12 +297,7 @@ private:
 			}
 			if (!is_success()) {
 				result.status = static_cast<HTTPStatusCode>(status);
-				const auto pause = tries.PauseMs(result);
-				if (pause >= 0) {
-					std::unique_lock<std::mutex> guard(mutex);
-					if (changed.wait_for(guard, std::chrono::milliseconds(pause), [&]() { return stopping; })) {
-						return;
-					}
+				if (tries.WaitForNext(result, stopped)) {
 					continue;
 				}
 			}
@@ -320,7 +331,8 @@ private:
 		return stopping;
 	}
 
-	const QuackapiHttpRequest request;
+	const StreamRequest request;
+	const QuackapiLaneUse lane;
 	const bool events;
 	const int64_t idle_ms;
 	const idx_t max_bytes;
@@ -342,23 +354,35 @@ private:
 constexpr const char *ARGUMENTS[] = {"method", "url", "body", "headers"};
 constexpr idx_t ARGUMENT_COUNT = 4;
 
+const vector<pair<const char *, LogicalType>> &StreamOptions() {
+	static const vector<pair<const char *, LogicalType>> options = {
+	    {"content_type", LogicalType::VARCHAR}, {"timeout_ms", LogicalType::BIGINT},   {"retries", LogicalType::BIGINT},
+	    {"retry_unsafe", LogicalType::BOOLEAN}, {"public_only", LogicalType::BOOLEAN}, {"lane", LogicalType::VARCHAR}};
+	return options;
+}
+
 struct StreamBindData : public TableFunctionData {
 	bool events = false;
 	//! Not with arguments that come from other tables, which are read row by row.
-	unique_ptr<QuackapiHttpRequest> request;
-	Value timeout_ms;
+	unique_ptr<StreamRequest> request;
+	//! Which argument each column is, for those.
+	vector<string> columns;
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<StreamBindData>();
 		copy->events = events;
-		copy->request = request ? make_uniq<QuackapiHttpRequest>(*request) : nullptr;
-		copy->timeout_ms = timeout_ms;
+		copy->request = request ? make_uniq<StreamRequest>(*request) : nullptr;
+		copy->columns = columns;
 		return std::move(copy);
 	}
 };
 
-QuackapiHttpRequest ReadRequest(bool events, const std::function<Value(const char *name)> &argument) {
-	QuackapiHttpRequest request;
-	request.caller = events ? "quackapi_fetch_events" : "quackapi_fetch_lines";
+const char *FunctionName(bool events) {
+	return events ? "quackapi_fetch_events" : "quackapi_fetch_lines";
+}
+
+StreamRequest ReadRequest(bool events, const std::function<Value(const char *name)> &argument) {
+	StreamRequest request;
+	request.caller = FunctionName(events);
 	const auto method = argument("method");
 	const auto url = argument("url");
 	if (method.IsNull() || url.IsNull()) {
@@ -367,9 +391,45 @@ QuackapiHttpRequest ReadRequest(bool events, const std::function<Value(const cha
 	request.method = QuackapiReadMethod(method.ToString());
 	request.url = url.ToString();
 	QuackapiReadBody(argument("body"), request);
-	QuackapiReadHeaders(argument("headers"), argument("content_type"), request);
+	auto headers = argument("headers");
+	if (!headers.IsNull()) {
+		if (headers.type().id() != LogicalTypeId::MAP) {
+			throw InvalidInputException("headers must be a MAP, not %s", headers.type().ToString());
+		}
+		headers = headers.DefaultCastAs(LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
+	}
+	QuackapiReadHeaders(headers, argument("content_type"), request);
 	QuackapiReadSendOptions(argument, request);
+	request.timeout_ms = argument("timeout_ms");
+	request.lane = argument("lane");
 	return request;
+}
+
+//! When an argument comes from a table, DuckDB gives the named ones as further columns. What is not one of our names is
+//! next in order.
+vector<string> ArgumentColumns(bool events, const vector<Identifier> &names) {
+	vector<string> columns;
+	idx_t next = 0;
+	for (idx_t i = 0; i < names.size(); i++) {
+		const auto &name = names[i].GetIdentifierName();
+		string column;
+		for (idx_t known = 2; known < ARGUMENT_COUNT && i >= 2; known++) {
+			column = StringUtil::CIEquals(name, ARGUMENTS[known]) ? ARGUMENTS[known] : column;
+		}
+		for (auto &option : StreamOptions()) {
+			column = i >= 2 && StringUtil::CIEquals(name, option.first) ? option.first : column;
+		}
+		if (next < ARGUMENT_COUNT && (column.empty() || column == ARGUMENTS[next])) {
+			column = ARGUMENTS[next++];
+		}
+		if (column.empty() || std::find(columns.begin(), columns.end(), column) != columns.end()) {
+			throw BinderException("%s takes method, url, body and headers in this order, and each once. Give the "
+			                      "others by name",
+			                      FunctionName(events));
+		}
+		columns.push_back(std::move(column));
+	}
+	return columns;
 }
 
 template <bool EVENTS>
@@ -378,7 +438,12 @@ unique_ptr<FunctionData> StreamBind(ClientContext &context, TableFunctionBindInp
 	QuackapiSendRowsAtOnce(context);
 	auto bind = make_uniq<StreamBindData>();
 	bind->events = EVENTS;
-	if (!input.inputs.empty()) {
+	if (input.inputs.size() > ARGUMENT_COUNT) {
+		throw BinderException("%s takes method, url, body and headers. Give the others by name", FunctionName(EVENTS));
+	}
+	if (input.inputs.empty()) {
+		bind->columns = ArgumentColumns(EVENTS, input.input_table_names);
+	} else {
 		auto argument = [&](const char *name) {
 			for (idx_t i = 0; i < ARGUMENT_COUNT && i < input.inputs.size(); i++) {
 				if (StringUtil::Equals(ARGUMENTS[i], name)) {
@@ -388,9 +453,8 @@ unique_ptr<FunctionData> StreamBind(ClientContext &context, TableFunctionBindInp
 			auto entry = input.named_parameters.find(name);
 			return entry == input.named_parameters.end() ? Value() : entry->second;
 		};
-		bind->request = make_uniq<QuackapiHttpRequest>(ReadRequest(EVENTS, argument));
-		bind->timeout_ms = argument("timeout_ms");
-		QuackapiHttpTimeoutMs(context, bind->timeout_ms); // checks it
+		bind->request = make_uniq<StreamRequest>(ReadRequest(EVENTS, argument));
+		QuackapiHttpTimeoutMs(context, bind->request->timeout_ms); // checks it
 	}
 	auto add = [&](const char *name, const LogicalType &type) {
 		names.emplace_back(name);
@@ -419,8 +483,7 @@ void StreamScan(ClientContext &context, TableFunctionInput &data, DataChunk &out
 	auto &bind = data.bind_data->Cast<StreamBindData>();
 	auto &upstream = data.global_state->Cast<StreamGlobalState>().upstream;
 	if (!upstream) {
-		upstream =
-		    make_uniq<Upstream>(context, *bind.request, bind.events, QuackapiHttpTimeoutMs(context, bind.timeout_ms));
+		upstream = make_uniq<Upstream>(context, *bind.request, bind.events);
 	}
 	while (true) {
 		const bool more = upstream->Take(output);
@@ -459,15 +522,14 @@ OperatorResultType StreamPerRow(ExecutionContext &context, TableFunctionInput &d
 		context.client.BlockingInterruptCheck();
 		if (!state.upstream) {
 			auto request = ReadRequest(bind.events, [&](const char *name) {
-				for (idx_t i = 0; i < ARGUMENT_COUNT && i < input.ColumnCount(); i++) {
-					if (StringUtil::Equals(ARGUMENTS[i], name)) {
+				for (idx_t i = 0; i < bind.columns.size(); i++) {
+					if (bind.columns[i] == name) {
 						return input.data[i].GetValue(state.row);
 					}
 				}
 				return Value();
 			});
-			state.upstream = make_uniq<Upstream>(context.client, std::move(request), bind.events,
-			                                     QuackapiHttpTimeoutMs(context.client, Value()));
+			state.upstream = make_uniq<Upstream>(context.client, std::move(request), bind.events);
 		}
 		if (!state.upstream->Take(output)) {
 			state.upstream.reset();
@@ -486,17 +548,15 @@ template <bool EVENTS>
 void RegisterStream(ExtensionLoader &loader, const char *name) {
 	TableFunction function(name, {}, StreamScan, StreamBind<EVENTS>, StreamInit, StreamInitLocal);
 	function.in_out_function = StreamPerRow;
-	const auto header_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
 	function.GetSignature()
 	    .AddParameter("method", LogicalType::VARCHAR)
 	    .AddParameter("url", LogicalType::VARCHAR)
 	    .AddParameter("body", LogicalType::ANY, Value())
-	    .AddParameter("headers", header_type, Value(header_type));
-	AddNamedParameter(function, "content_type", LogicalType::VARCHAR);
-	AddNamedParameter(function, "timeout_ms", LogicalType::BIGINT);
-	AddNamedParameter(function, "retries", LogicalType::BIGINT);
-	AddNamedParameter(function, "retry_unsafe", LogicalType::BOOLEAN);
-	AddNamedParameter(function, "public_only", LogicalType::BOOLEAN);
+	    .AddParameter("headers", LogicalType::ANY, Value())
+	    .AddArgs("others", LogicalType::ANY);
+	for (auto &option : StreamOptions()) {
+		AddNamedParameter(function, option.first, option.second);
+	}
 	QuackapiRegister(loader, function);
 }
 

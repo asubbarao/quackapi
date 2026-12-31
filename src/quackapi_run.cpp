@@ -22,6 +22,7 @@
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 
+#include "quackapi_lane.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_process.hpp"
 #include "quackapi_row_stream.hpp"
@@ -186,9 +187,12 @@ struct RunCall {
 	string problem;
 	//! 0: none of its own.
 	int64_t timeout_ms = 0;
+	//! Where it takes a turn before it starts, if anywhere.
+	std::shared_ptr<QuackapiLaneGate> lane;
 
 	void Read(ClientContext &context, const Value &args, const Value &input, const Value &timeout,
-	          const Value &directory, const Value &environment) {
+	          const Value &directory, const Value &environment, const Value &lane_name) {
+		lane = QuackapiUseLane(context, lane_name).turn;
 		auto &children = ListValue::GetChildren(args);
 		if (children.empty() || children[0].IsNull()) {
 			throw InvalidInputException("quackapi_run needs the name of a program as its first argument");
@@ -298,11 +302,19 @@ RunOutcome RunProgram(ClientContext &context, const RunCall &call, Clock::time_p
                       const std::atomic<bool> *abandoned, const std::function<bool(bool, const char *, size_t)> &output,
                       const std::function<bool()> &has_room) {
 	RunOutcome outcome;
-	const auto started = Clock::now();
 	if (!call.problem.empty()) {
 		outcome.error = call.problem;
 		return outcome;
 	}
+	const auto query_ended = [&]() {
+		return context.IsInterrupted() || Clock::now() >= query_deadline || (abandoned && *abandoned);
+	};
+	QuackapiLaneTurn turn;
+	if (call.lane && !QuackapiWaitForTurn(call.lane, query_deadline, query_ended, turn)) {
+		outcome.end = RunEnd::QUERY_ENDED;
+		return outcome;
+	}
+	const auto started = Clock::now();
 	auto deadline = Clock::time_point::max();
 	if (call.timeout_ms > 0 && call.timeout_ms < std::chrono::milliseconds(std::chrono::hours(24 * 365)).count()) {
 		deadline = started + std::chrono::milliseconds(call.timeout_ms);
@@ -315,10 +327,9 @@ RunOutcome RunProgram(ClientContext &context, const RunCall &call, Clock::time_p
 	QuackapiProcess::Watch watch;
 	watch.stop = [&]() {
 		if (outcome.end == RunEnd::NONE) {
-			const auto now = Clock::now();
-			if (context.IsInterrupted() || now >= query_deadline || (abandoned && *abandoned)) {
+			if (query_ended()) {
 				outcome.end = RunEnd::QUERY_ENDED;
-			} else if (now >= deadline) {
+			} else if (Clock::now() >= deadline) {
 				outcome.end = RunEnd::TIMEOUT;
 			}
 		}
@@ -398,7 +409,7 @@ void RunScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 		}
 		RunCall call;
 		call.Read(context, arguments, args.data[1].GetValue(i), args.data[2].GetValue(i), args.data[3].GetValue(i),
-		          args.data[4].GetValue(i));
+		          args.data[4].GetValue(i), args.data[5].GetValue(i));
 		result.SetValue(i, Value::STRUCT(ReceiptType(), RunToReceipt(context, call, deadline, nullptr, max_bytes)));
 	}
 }
@@ -413,13 +424,14 @@ struct RunBindData : public TableFunctionData {
 	Value timeout;
 	Value directory;
 	Value environment;
+	Value lane;
 
 	unique_ptr<FunctionData> Copy() const override {
 		return make_uniq<RunBindData>(*this);
 	}
 	RunCall Call(ClientContext &context) const {
 		RunCall call;
-		call.Read(context, args, input, timeout, directory, environment);
+		call.Read(context, args, input, timeout, directory, environment, lane);
 		return call;
 	}
 };
@@ -438,6 +450,7 @@ unique_ptr<RunBindData> ReadCall(TableFunctionBindInput &input) {
 	bind->timeout = option("timeout_ms");
 	bind->directory = option("cwd");
 	bind->environment = option("env");
+	bind->lane = option("lane");
 	return bind;
 }
 
@@ -672,6 +685,7 @@ void AddOptions(TableFunction &function) {
 	AddNamedParameter(function, "timeout_ms", LogicalType::BIGINT);
 	AddNamedParameter(function, "cwd", LogicalType::VARCHAR);
 	AddNamedParameter(function, "env", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
+	AddNamedParameter(function, "lane", LogicalType::VARCHAR);
 }
 
 } // namespace
@@ -697,6 +711,7 @@ void RegisterQuackapiRunFunctions(ExtensionLoader &loader) {
 	run.GetSignature().AddKeywordOnly("cwd", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	const auto env_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
 	run.GetSignature().AddKeywordOnly("env", env_type, Value(env_type));
+	run.GetSignature().AddKeywordOnly("lane", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	RegisterFallible(loader, run);
 
 	TableFunction run_table(

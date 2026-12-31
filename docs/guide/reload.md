@@ -34,7 +34,7 @@ quackapi: the API stays as it was
 
 | In the file | What a reload does |
 |---|---|
-| `CREATE` of a route, stream, group, auth, middleware, policy or anything else of Quackapi | Creates it, or replaces the one the file made before. `OR REPLACE` is not needed |
+| `CREATE` of a route, stream, group, auth, middleware, policy, lane, queue or anything else of Quackapi | Creates it, or replaces the one the file made before. `OR REPLACE` is not needed |
 | `CREATE MACRO`, `CREATE VIEW` | The same |
 | `ALTER TABLE … ADD ROW ACCESS POLICY`, `SET MASKING POLICY` | The same |
 | One of these that you removed from the file | Drops it |
@@ -115,6 +115,8 @@ In production leave out `reload` and use `quackapi_load`, so that a half-finishe
 
 - `quackapi_load` does not work after `BEGIN`, because it has a transaction of its own.
 - [Hooks](hooks.md) that run `ON START` do not run again after a reload.
+- A [lane](self-dispatch.md#lanes-how-much-at-once) that changes keeps what runs and waits in it. One that a queue
+  outside the file uses is not dropped.
 - An auth that has API keys is not dropped by a reload, because its keys would be lost. Run `DROP AUTH` yourself.
 - In [Docker](docker.md), mount the folder with your file and not the file alone. Many editors save by putting a new
   file in place of the old one, and a container goes on seeing the old one.

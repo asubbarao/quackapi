@@ -292,7 +292,7 @@ private:
 		if (authorization) {
 			declared += "\"auth\" := NULL, ";
 		}
-		declared += "\"base_url\" := " + Literal(server) + ", \"timeout_ms\" := NULL, \"retries\" := 0";
+		declared += "\"base_url\" := " + Literal(server) + ", \"timeout_ms\" := NULL, \"retries\" := NULL";
 
 		auto call = "quackapi_fetch(" + Literal(target.method) + ", rtrim(\"base_url\", '/') || " +
 		            PathExpression(target.path, arguments);

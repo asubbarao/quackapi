@@ -47,7 +47,7 @@ struct QuackapiHttpRequest {
 	//! Refuse an address that is private, loopback or link-local, and follow no redirect.
 	bool public_only = false;
 	//! How often to try again, and whether that is fine for a method that may not be repeated safely.
-	int64_t retries = 0;
+	int64_t retries = -1;
 	bool retry_unsafe = false;
 	//! The SQL function, for error messages.
 	string caller = "quackapi_fetch";
@@ -68,6 +68,18 @@ struct QuackapiHttpFetchResult {
 	bool reused_connection = false;
 	//! Native schema and row values from local exec or explicitly decoded POST responses.
 	QuackapiTypedResult typed_result;
+	//! False when nothing was started.
+	bool was_started = false;
+	timestamp_t started_at;
+	double elapsed_ms = 0;
+	int32_t attempts = 0;
+
+	void SetTiming(timestamp_t started_at_p, double elapsed_ms_p, int32_t attempts_p = 1) {
+		was_started = true;
+		started_at = started_at_p;
+		elapsed_ms = elapsed_ms_p;
+		attempts = attempts_p;
+	}
 };
 
 //! Snapshot of the outbound connection pool, exposed as quackapi_http_pool().
@@ -97,6 +109,12 @@ struct QuackapiHttpFetch {
 	//! Drop every idle connection (test isolation; not needed in production).
 	static void ResetPool();
 };
+
+//! The struct that quackapi_get, quackapi_post and quackapi_selfdispatch answer with.
+LogicalType QuackapiReceiptType();
+Value QuackapiReceiptValue(const QuackapiHttpFetchResult &result);
+int64_t QuackapiPositiveSetting(ClientContext &context, const string &name, int64_t fallback);
+int64_t QuackapiNonNegativeSetting(ClientContext &context, const string &name, int64_t fallback);
 
 //! An http:// request whose answer is read while it arrives.
 struct QuackapiPlainExchange {

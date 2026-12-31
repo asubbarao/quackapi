@@ -456,6 +456,13 @@ QuackapiJobRunner::QuackapiJobRunner(DatabaseInstance &db, idx_t async_threads, 
 				working--;
 			});
 		}
+		if (async_threads > 0) {
+			working++;
+			threads.emplace_back([this]() {
+				RunSqlQueues();
+				working--;
+			});
+		}
 		// Also without workers: answers of IDEMPOTENT routes, and what an earlier run left, are deleted all the same.
 		threads.emplace_back([this]() { DeleteOld(); });
 		if (async_threads > 0) {
@@ -589,6 +596,11 @@ bool JobsAreDue(DatabaseInstance &db) {
 	for (auto &webhook : state.SnapshotWebhooks()) {
 		queues.push_back(QuackapiQuoteLiteral(webhook.queue));
 	}
+	for (auto &queue : state.SnapshotQueues()) {
+		if (queue.runs_sql) {
+			queues.push_back(QuackapiQuoteLiteral(queue.name));
+		}
+	}
 	if (queues.empty()) {
 		return false;
 	}
@@ -647,6 +659,12 @@ void QuackapiJobRunner::DeleteOld() {
 					});
 				}
 			}
+			purge("quackapi_queue_runs", [](Connection &con) {
+				return Checked(con.Query("DELETE FROM quackapi_queue_runs WHERE rowid IN (SELECT r.rowid FROM "
+				                         "quackapi_queue_runs r ANTI JOIN quackapi_jobs j ON j.id = r.job_id LIMIT " +
+				                         std::to_string(PURGE_ROWS) + ") RETURNING 1"))
+				    ->RowCount();
+			});
 		}
 		std::unique_lock<std::mutex> guard(leases_mutex);
 		if (leases_changed.wait_for(guard, PURGE_INTERVAL, [&]() { return stopping.load(); })) {
@@ -760,7 +778,7 @@ void QuackapiJobRunner::KeepLeases() {
 
 //! Gives a stopped worker's job back at once, so that the next server does not wait for the lease to run out. It does
 //! not count as an attempt, except that a job which may run only once stays at that.
-static void GiveBack(DatabaseInstance &db, const QuackapiDelivery &delivery, bool started) {
+void QuackapiJobRunner::GiveBack(DatabaseInstance &db, const QuackapiDelivery &delivery, bool started) {
 	if (started && delivery.max_attempts == 1) {
 		QuackapiFailJob(db, delivery, true, "the server stopped while this was running", 0);
 	} else {

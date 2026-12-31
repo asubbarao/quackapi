@@ -38,12 +38,15 @@ loopback or behind `REQUIRE`.
 
 ## `quackapi_selfdispatch(sql)`: the exec route without HTTP
 
+This section is the full description. To use it for real work, with values, limits, lists of steps, trial runs and
+queues, start with [Self-dispatch: SQL that runs SQL](self-dispatch.md).
+
 Do not write `SELECT unnest(quackapi_selfdispatch(…))`: DuckDB copies the call for every field of the receipt, so **the SQL runs
-nine times**. `FROM quackapi_selfdispatch(…)` has the same columns and runs it once.
+twelve times**. `FROM quackapi_selfdispatch(…)` has the same columns and runs it once.
 
 `quackapi_selfdispatch(sql)` returns the receipt `quackapi_post` gives for
 `POST {"sql": sql}` to an exec route — same `STRUCT(status, reason, body,
-headers, error, reused_connection, body_blob, columns, rows)`, same status codes and bodies — but runs the
+headers, error, reused_connection, body_blob, columns, rows, started_at, elapsed_ms, attempts)`, same status codes and bodies — but runs the
 SQL on this process's own database, so no HTTP worker is involved:
 
 ```sql
@@ -64,10 +67,14 @@ An exec route with no `STATUS`, `EMPTY STATUS`, `ENVELOPE object` or non-JSON
 
 | Behavior | Detail |
 |----------|--------|
+| **Named arguments** | `params := {name: value}` or `row(…)` fills `$name` or `$1`; `timeout_ms := n`; `lane := 'name'`; `rollback := true`. With a list of statements also `keep_going := true`, and lists for `params` and `lane`. See [the guide](self-dispatch.md) |
+| **A list** | `quackapi_selfdispatch(['…', '…'])` runs the statements in order on one connection and returns a list of receipts (the table form: a row for each). After a failure the rest get status 424 |
+| **Waiting** | Time spent waiting for a lane does not count towards the time limit of the statement |
+| **Refused** | `threads`, `worker_threads`, `external_threads` and `async_threads` cannot be changed from inside a dispatch or an exec route: DuckDB would wait for the very thread that asks |
 | **Execution** | Every statement completes in order on a fresh connection; the last one answers. Scalar batches admit up to 32 native tasks; execution concurrency follows DuckDB's `threads` setting |
 | **Threads** | `quackapi_selfdispatch_max_threads` (default 256) caps admitted scalar tasks across calls. It creates no private worker threads. Nested calls, a single engine thread, or exhausted admission run inline. `0` always runs scalar rows inline |
 | **Response** | JSON array, `html`/`text` column modes, `location`/`set_cookie` columns as `headers`; `[]` for a final `SET`/`PRAGMA`. `columns` is `LIST<STRUCT(name VARCHAR, type TYPE)>` with native logical types (`columns[1].type::VARCHAR` displays the type name); `rows` is `LIST<VARIANT>` of native row structs. Empty results retain `columns` and return `rows = []`. No `Accept` negotiation |
-| **Errors** | 422 `{"detail":[{"loc":["body","sql"],…}]}` for a failing statement, 504 past the deadline, 507 past `quackapi_max_response_bytes`, 500 for an internal error. `error` is set only when no response could be produced; `NULL` in, `NULL` out |
+| **Errors** | 422 `{"detail":[{"loc":["body","sql"],…}]}` for a failing statement, 504 past the deadline, 507 past `quackapi_max_response_bytes`, 500 for an internal error. `error` holds the message whenever `status` is 400 or more; `NULL` in, `NULL` out |
 | **Budget** | Inside a served request (a route, `quackapi_request`), the server's `query_timeout_ms` and `max_response_bytes`, as the exec route uses; elsewhere the session's `quackapi_query_timeout_ms` (default 30 s) and `quackapi_max_response_bytes`. A nested call inherits its caller's budget |
 | **Deadline** | One absolute deadline per call, inherited by nested SQL and outbound I/O. Native query execution checks it alongside `max_execution_time`. Caller interruption cancels admitted rows. Blocked native tasks remain owned and are drained before the database closes; inline work returns at its next interrupt point |
 | **Headers** | `Content-Type`, `Location`, `Set-Cookie` only — no transport headers (`Content-Length`, `X-Request-ID`); `reused_connection` is `false` |

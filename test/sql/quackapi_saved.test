@@ -67,6 +67,12 @@ statement ok
 CREATE QUEUE mail WITH (max_attempts=5, visibility_timeout='2m', backoff_base_seconds=7);
 
 statement ok
+CREATE LANE crm WITH (rate='10/2s', at_once=3, retry_refused=6);
+
+statement ok
+CREATE QUEUE gun WITH (run='sql', at_once=9, lane=crm, timeout='5m');
+
+statement ok
 CREATE GRAPHQL FOR TABLE items;
 
 statement ok
@@ -114,7 +120,7 @@ are reserved
 query I
 FROM quackapi_save();
 ----
-Saved 20 definitions in quackapi_saved. Later CREATE and DROP statements update them. Not saved: the secret of site, partner
+Saved 22 definitions in quackapi_saved. Later CREATE and DROP statements update them. Not saved: the secret of site, partner
 
 # The file has neither the secret nor the raw key. The listing has no key hash either.
 query II
@@ -158,7 +164,7 @@ SELECT count(*) FROM quackapi_routes();
 query I
 SELECT count(*) FROM quackapi_saved();
 ----
-20
+22
 
 # Saving now would throw away what is in the file.
 statement ok
@@ -320,6 +326,16 @@ query III
 SELECT name, max_attempts, visibility_timeout_sec FROM quackapi_queues() WHERE name = 'mail';
 ----
 mail	5	120
+
+query IIII
+SELECT name, rate, at_once, retry_refused FROM quackapi_lanes();
+----
+crm	10/2s	3	6
+
+query IIII
+SELECT run, at_once, lane, max_attempts FROM quackapi_queues() WHERE name = 'gun';
+----
+sql	9	crm	3
 
 # ---------------------------------------------------------------------------
 # Secrets are written only when asked for

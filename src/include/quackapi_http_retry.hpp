@@ -2,8 +2,11 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
+#include <memory>
 
 #include "quackapi_http_fetch.hpp"
+#include "quackapi_lane.hpp"
 
 namespace duckdb {
 
@@ -11,23 +14,30 @@ namespace duckdb {
 //! lets the other server drop the repeat.
 bool QuackapiMayRepeat(const QuackapiHttpRequest &request);
 
-//! Counts the tries of one request.
+//! Decides whether a request is sent again, and waits until it may be. With `retries`, that is how often, after a
+//! connection that failed, a 429, 502, 503 or 504. Without, only what the lane's retry_refused says counts: how often
+//! after a refusal, which is a 429, or a 503 with Retry-After. The other server did not act on what it refused, so that
+//! holds for every method.
 class QuackapiRetries {
 public:
-	//! No try starts after `deadline`.
-	QuackapiRetries(const QuackapiHttpRequest &request, std::chrono::steady_clock::time_point deadline);
+	//! `lane` is the one that the request runs in, or empty. No try starts after `deadline`.
+	QuackapiRetries(const QuackapiHttpRequest &request, std::shared_ptr<QuackapiLaneGate> lane,
+	                std::chrono::steady_clock::time_point deadline);
 
-	//! How long to wait before the next try, or -1 when `answer` is the one to return: it is not a passing failure, no
-	//! try is left, or the wait that it asks for would pass the deadline.
-	int64_t PauseMs(const QuackapiHttpFetchResult &answer);
+	//! False when `answer` is the one to return, or `stopped` answered true. A lane hears of every refusal, and the
+	//! next try counts as one of its starts.
+	bool WaitForNext(const QuackapiHttpFetchResult &answer, const std::function<bool()> &stopped);
+	//! How often it was sent, once there is an answer to return.
+	int32_t Sent() const {
+		return sent;
+	}
 
 private:
-	int64_t left;
+	const int64_t retries;
+	const std::shared_ptr<QuackapiLaneGate> lane;
+	const std::chrono::steady_clock::time_point deadline;
+	int32_t sent = 1;
 	int64_t next_ms;
-	std::chrono::steady_clock::time_point deadline;
 };
-
-//! Waits, and throws as soon as the query is interrupted.
-void QuackapiPause(ClientContext &context, int64_t milliseconds);
 
 } // namespace duckdb

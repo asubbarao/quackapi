@@ -53,6 +53,8 @@
 #include "quackapi_listing.hpp"
 #include "quackapi_route_call.hpp"
 #include "quackapi_run.hpp"
+#include "quackapi_lane.hpp"
+#include "quackapi_selfdispatch.hpp"
 #include "quackapi_queue.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_saved.hpp"
@@ -1414,12 +1416,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterQuackapiHttpFetchFunctions(loader);
 	RegisterQuackapiRunFunctions(loader);
 	RegisterQuackapiOpenApiClient(loader);
+	RegisterQuackapiSelfdispatch(loader);
 
 	// Durable broker-less job queue (CREATE QUEUE + enqueue/dequeue/ack/nack).
 	// Backing store is the plain quackapi_jobs table; worker = compose cronjob.
 	RegisterQuackapiQueueFunctions(loader);
+	RegisterQuackapiLaneFunctions(loader);
 	RegisterQuackapiWebhookFunctions(loader);
 	RegisterQuackapiJobFunctions(loader);
+	RegisterQuackapiQueueRunFunctions(loader);
 	RegisterQuackapiRunRoute(loader);
 	RegisterQuackapiErrorFunction(loader);
 	RegisterQuackapiPasswordFunctions(loader);
@@ -1444,6 +1449,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ExtensionCallbackManager::Get(db).Register(LoginDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(TableApiDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(QueueDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(LaneDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(WebhookDdlParserExtension());
 	ExtensionCallbackManager::Get(db).Register(MiddlewareDdlParserExtension());
 	// CREATE ROW ACCESS / MASKING POLICY + ALTER TABLE policy bind

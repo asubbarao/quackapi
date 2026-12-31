@@ -6,6 +6,7 @@ Usage: python test/python/test_run_programs.py DUCKDB_BINARY QUACKAPI_EXTENSION
 
 import http.client
 import json
+import lzma
 import os
 import re
 import signal
@@ -21,7 +22,7 @@ PORT = 29391
 #: The programs here sleep for a time that nobody else would ask for, so that they can be found.
 NAP = "7391"
 SETUP = f"""
-SET GLOBAL quackapi_run_programs = ['sh', 'echo', 'cat', 'env', 'sleep', 'wc', 'git', 'make'];
+SET GLOBAL quackapi_run_programs = ['sh', 'echo', 'cat', 'env', 'sleep', 'wc', 'git', 'make', 'xz'];
 CREATE ROUTE plain GET '/plain' AS SELECT 1 AS x;
 CREATE ROUTE say GET '/say/:what' AS SELECT (quackapi_run(['echo', '-n', $what])).stdout AS said;
 CREATE ROUTE count POST '/count' BODY BLOB AS
@@ -47,6 +48,10 @@ CREATE ROUTE build_ndjson GET '/build-ndjson' FORMAT ndjson WITH (stream := true
 CREATE ROUTE job POST '/job' ASYNC AS
   SELECT exit_code, stdout FROM quackapi_run(['sh', '-c', 'sleep 0.5; echo done']);
 CREATE ROUTE endless_job POST '/endless-job' ASYNC AS SELECT exit_code FROM quackapi_run(['sleep', '{NAP}']);
+CREATE LANE one WITH (at_once = 1);
+CREATE ROUTE in_lane GET '/in-lane' FORMAT sse AS
+  FROM quackapi_run_lines(['sh', '-c', 'echo a; sleep {NAP}'], lane := 'one');
+CREATE ROUTE lanes GET '/lanes' AS SELECT running, waiting FROM quackapi_lanes() WHERE name = 'one';
 CREATE ROUTE heavy GET '/heavy' AS SELECT sum(sin(i)) AS s FROM range(1500000000) t(i);
 """
 
@@ -108,9 +113,9 @@ def guide_examples(folder):
     routes = [
         route.replace("/srv/app", str(folder))
         for block in re.findall(r"^```sql\n(.*?)^```", page, re.M | re.S)
-        for route in re.findall(r"^CREATE ROUTE .*?;$", block, re.M | re.S)
+        for route in re.findall(r"^CREATE (?:ROUTE|LANE) .*?;$", block, re.M | re.S)
     ]
-    check(len(routes) == 5, f"the guide has {len(routes)} routes")
+    check(len(routes) == 7, f"the guide has {len(routes)} routes and lanes")
     return "\n".join(routes)
 
 
@@ -171,6 +176,8 @@ def check_guide():
         check(status == 404 and b"No such branch" in body, f"/commits?branch={branch}: {status} {body}")
     status, body = call("/words", "POST", b"three small words", {"Content-Type": "application/octet-stream"})
     check(json.loads(body) == [{"words": 3}], f"/words: {status} {body}")
+    status, body = call("/compress", "POST", b"x" * 100_000, {"Content-Type": "application/octet-stream"})
+    check(status == 200 and lzma.decompress(body) == b"x" * 100_000, f"/compress: {status} {body[:100]}")
     status, body = call("/build", "POST")
     rows = [json.loads(line[6:]) for line in body.decode().splitlines() if line.startswith("data: ")]
     check(rows[-1] == {"stream": "exit", "text": None, "exit_code": 2}, f"/build: {body}")
@@ -223,6 +230,12 @@ def check_stopped():
     for path, text in (("/waits", b""), ("/follow", b'"a"'), ("/floods", NAP.encode())):
         open_and_leave(path, text)
         check_gone(f"{path} after the client left")
+    # The one turn of a lane comes back, and nobody waits for it longer than the request may take.
+    holder = threading.Thread(target=open_and_leave, args=("/in-lane", b'"a"'))
+    holder.start()
+    holder.join()
+    check_gone("/in-lane after the client left")
+    check(json.loads(call("/lanes")[1]) == [{"running": 0, "waiting": 0}], "the turn did not come back")
     together = [threading.Thread(target=call, args=(path,)) for path in ("/hangs", "/hangs-too") * 25]
     for thread in together:
         thread.start()

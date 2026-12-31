@@ -1,0 +1,175 @@
+# name: test/sql/quackapi_selfdispatch_options.test
+# description: params, timeout_ms, rollback and the list form of quackapi_selfdispatch, and what its receipt tells
+# group: [sql]
+
+require quackapi
+
+require json
+
+statement ok
+CREATE TABLE notes (id INTEGER, note VARCHAR);
+
+# ---------------------------------------------------------------------------
+# params: values reach $name as values, with their types
+# ---------------------------------------------------------------------------
+query II
+SELECT status, rows[1]::VARCHAR
+FROM quackapi_selfdispatch('INSERT INTO notes VALUES ($id, $note); SELECT note, $id + 1 AS next FROM notes WHERE id = $id',
+                           params := {id: 7, note: 'it''s; DROP TABLE notes'});
+----
+200	{'next': 8, 'note': 'it\'s; DROP TABLE notes'}
+
+query I
+SELECT string_agg(r.rows[1]::VARCHAR, ' ' ORDER BY i)
+FROM (SELECT i, quackapi_selfdispatch('SELECT $day::DATE + $n AS d, len($names) AS c', params := {day: DATE '2026-12-31', n: i::INTEGER, names: ['a', 'b']}) AS r FROM range(3) t(i));
+----
+{'c': 2, 'd': 2026-12-31} {'c': 2, 'd': 2027-01-01} {'c': 2, 'd': 2027-01-02}
+
+query I
+SELECT quackapi_selfdispatch('SELECT $1 || $2 AS s', params := row('a', 'b')).rows[1]::VARCHAR;
+----
+{'s': ab}
+
+query II
+SELECT status, contains(error, 'Values were not provided for the following parameters: b')
+FROM quackapi_selfdispatch('SELECT $a + $b', params := {a: 1});
+----
+422	true
+
+statement error
+SELECT quackapi_selfdispatch('SELECT $a', params := 5);
+----
+params must be a struct with a field for each $name
+
+# ---------------------------------------------------------------------------
+# The receipt: when it ran, how long, and a plain message
+# ---------------------------------------------------------------------------
+query IIIII
+SELECT status, error, attempts, elapsed_ms >= 50, epoch_us(started_at) BETWEEN epoch_us(now()) - 60000000 AND epoch_us(now()) + 60000000
+FROM quackapi_selfdispatch('SELECT sleep_ms(50)');
+----
+200	NULL	1	true	true
+
+query II
+SELECT status, error LIKE 'Conversion Error: Could not convert string ''x'' to INT32%'
+FROM quackapi_selfdispatch('SELECT ''x''::INTEGER');
+----
+422	true
+
+# A receipt as JSON used to end the database, because of the types in `columns`.
+query II
+SELECT r::JSON->>'$.columns[0].type', r::JSON->>'$.rows[0].a' FROM (SELECT quackapi_selfdispatch('SELECT 1 AS a') AS r);
+----
+INTEGER	1
+
+# A dispatch that dispatches used to answer 500 although everything had run.
+query II
+SELECT status, rows[1].status::INTEGER FROM quackapi_selfdispatch('FROM quackapi_selfdispatch(''SELECT 1'')');
+----
+200	200
+
+# ---------------------------------------------------------------------------
+# timeout_ms: from its own start, and past the session's limit
+# ---------------------------------------------------------------------------
+query III
+SELECT status, error, elapsed_ms < 5000
+FROM quackapi_selfdispatch('SELECT sum(a.range * b.range) FROM range(1000000) a, range(1000000) b', timeout_ms := 100);
+----
+504	Query execution deadline exceeded	true
+
+statement ok
+SET quackapi_query_timeout_ms = 200;
+
+query II
+SELECT quackapi_selfdispatch('SELECT sleep_ms(400)').status, quackapi_selfdispatch('SELECT sleep_ms(400)', timeout_ms := 5000).status;
+----
+504	200
+
+statement ok
+RESET quackapi_query_timeout_ms;
+
+statement error
+SELECT quackapi_selfdispatch('SELECT 1', timeout_ms := 0);
+----
+timeout_ms must be > 0
+
+# ---------------------------------------------------------------------------
+# rollback := true
+# ---------------------------------------------------------------------------
+query II
+SELECT status, rows[1].left::INTEGER
+FROM quackapi_selfdispatch('DELETE FROM notes; CREATE TABLE extra AS SELECT 1; SELECT count(*)::INTEGER AS left FROM notes', rollback := true);
+----
+200	0
+
+query II
+SELECT (SELECT count(*) FROM notes), (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'extra');
+----
+1	0
+
+query II
+SELECT status, contains(error, 'must not have BEGIN') FROM quackapi_selfdispatch('COMMIT', rollback := true);
+----
+422	true
+
+# ---------------------------------------------------------------------------
+# A list runs in order on one connection
+# ---------------------------------------------------------------------------
+query I
+SELECT list_transform(quackapi_selfdispatch(['CREATE TEMP TABLE scratch AS SELECT 5 AS v', 'SET VARIABLE plus = 3', 'SELECT v + getvariable(''plus'') AS sum FROM scratch']), lambda r: r.status);
+----
+[200, 200, 200]
+
+query III
+SELECT status, attempts, error FROM quackapi_selfdispatch(['SELECT 1', 'SELECT error(''stop'')', 'INSERT INTO notes VALUES (8, ''never'')']);
+----
+200	1	NULL
+422	1	Invalid Input Error: stop
+424	0	Not run: an earlier statement failed
+
+query I
+SELECT list_transform(quackapi_selfdispatch(['SELECT error(''go on'')', 'SELECT 2'], keep_going := true), lambda r: r.status);
+----
+[422, 200]
+
+query I
+SELECT list_transform(quackapi_selfdispatch(['INSERT INTO notes VALUES ($id, ''a'')', 'SELECT count(*) AS c FROM notes'], params := {id: 9}, rollback := true), lambda r: r.rows[1]::VARCHAR);
+----
+['{\'Count\': 1}', '{\'c\': 2}']
+
+query I
+SELECT list_transform(quackapi_selfdispatch(['SELECT $x AS v', 'SELECT $x AS v'], params := [{x: 1}, {x: 2}]), lambda r: r.rows[1]::VARCHAR);
+----
+['{\'v\': 1}', '{\'v\': 2}']
+
+statement error
+SELECT quackapi_selfdispatch(['SELECT 1', 'SELECT 2'], params := [{x: 1}]);
+----
+params has 1 entries for 2 statements
+
+query II
+SELECT quackapi_selfdispatch(NULL::VARCHAR[]) IS NULL, len(quackapi_selfdispatch([]::VARCHAR[]));
+----
+true	0
+
+query I
+SELECT list_transform(quackapi_selfdispatch(['SELECT 1', NULL, 'SELECT 3']), lambda r: r.status);
+----
+[200, NULL, 200]
+
+query I
+SELECT id FROM notes;
+----
+7
+
+# ---------------------------------------------------------------------------
+# Changing the number of threads from one of them ended the process
+# ---------------------------------------------------------------------------
+foreach change SET␠threads=2 PRAGMA␠threads=2 RESET␠threads SET␠worker_threads=2 SET␠external_threads=1 SET␠async_threads=2
+
+query II
+SELECT status, contains(error, 'cannot be changed from inside a dispatch or a request') FROM quackapi_selfdispatch(replace('{change}', '␠', ' '));
+----
+422	true
+
+endloop

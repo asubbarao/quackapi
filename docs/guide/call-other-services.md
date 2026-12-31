@@ -67,6 +67,28 @@ answer at once.
 A POST or a PATCH that is sent twice may do its work twice, so `retries` is refused for them. Send an
 `Idempotency-Key` header if the other service knows it, or say `retry_unsafe := true`.
 
+## Keep to the other service's limits
+
+A service that allows ten calls a second, or an LLM that runs four at a time, gets a
+[lane](self-dispatch.md#lanes-how-much-at-once). All calls that name it share it, from every route and query:
+
+```sql
+CREATE LANE model WITH (at_once = 4, rate = '10/1s');
+
+CREATE ROUTE titles POST '/titles' ENVELOPE object AS
+SELECT CASE WHEN status = 200 THEN body ELSE quackapi_error(503, 'Try again later') END AS title
+FROM quackapi_fetch('POST', 'http://127.0.0.1:9000/titles', $body::VARCHAR, lane := 'model');
+```
+
+`lane := 'model'` works for `quackapi_fetch`, `quackapi_get`, `quackapi_post`, `quackapi_fetch_events`,
+`quackapi_fetch_lines` and [`quackapi_run`](run-programs.md). A call waits for its turn, at most until the time limit of the request. If its turn
+does not come, it is not sent, and `error` says so. Waiting does not count as `timeout_ms`: in a lane, each try has all
+of it. A stream keeps its turn until its last row has arrived.
+
+In a lane, a refused call (429, or 503 with `Retry-After`) is sent again up to the lane's `retry_refused` times, 3 by
+default and also for a POST, and `retries := n` in the call takes the place of that number and covers the other
+failures too.
+
 ## Addresses that come from users
 
 A user who can choose the address can point it at a server that only yours can reach. `public_only := true` refuses
@@ -131,8 +153,8 @@ without anything from the other side.
 table, as the prompt above, holds one of DuckDB's `threads` while it runs. With more of these than threads, rows arrive
 in groups. `SET threads` to more than the streams you expect at a time.
 
-Give the arguments as above, as a subquery in parentheses. With `FROM notes n, quackapi_fetch_events('POST', n.url)`
-there is one call for each row, but DuckDB joins them first, and your client gets everything at the end.
+Give the arguments as above, as a subquery in parentheses. Options such as `lane := 'model'` come after them. With
+`FROM notes n, quackapi_fetch_events('POST', n.url)` there is one call for each row, but DuckDB joins them first, and your client gets everything at the end.
 
 ### Keep the answer
 
@@ -184,6 +206,40 @@ provider's address:
 ```sh
 caddy reverse-proxy --from http://127.0.0.1:9000 --to https://api.openai.com --change-host-header
 ```
+
+Without a proxy, `curl` can do it. [`quackapi_run_lines`](run-programs.md) gives its output line by line, and what
+starts with `data: ` is an event:
+
+```sql
+SET GLOBAL quackapi_run_programs = ['curl'];
+
+CREATE ROUTE ask_openai POST '/ask-openai' FORMAT sse
+  PARAM question VARCHAR
+AS
+SELECT CASE WHEN stream = 'exit' THEN quackapi_error(502, 'The model is not available')
+            ELSE TRY_CAST(text[7:] AS JSON)->'choices'->0->'delta'->>'content' END AS text
+FROM quackapi_run_lines(
+  ['curl', '-N', '-sS', '--fail-with-body', '-H', 'Content-Type: application/json', '-H', '@/etc/app/openai.header',
+   '--data-binary', '@-', 'https://api.openai.com/v1/chat/completions'],
+  stdin := to_json({model: 'gpt-4.1-mini', stream: true, messages: [{role: 'user', content: $question}]})::VARCHAR,
+  lane := 'model')
+WHERE (stream = 'stdout' AND text LIKE 'data: {%') OR (stream = 'exit' AND exit_code IS DISTINCT FROM 0);
+```
+
+```sh
+curl -N http://127.0.0.1:8000/ask-openai -H 'Content-Type: application/json' -d '{"question": "What do ducks say?"}'
+# data: {"text":"Qu"}
+#
+# data: {"text":"ack"}
+```
+
+- **The key** is in the file `/etc/app/openai.header`, as the line `Authorization: Bearer sk-…`. In the arguments, every
+  user of the machine could read it with `ps`.
+- **There is no `status` column.** With `--fail-with-body` the exit code is 22 for a status of 400 or more.
+- **Only a lane's limits count here**, not its `retry_refused`, because Quackapi does not see the answer's status.
+- **The arguments are plain values.** A prompt that comes from a table needs the proxy.
+- **Never make the address from a request.** `curl` has no `public_only`, and it can also read and write files. Don't
+  allow it where callers [send their own SQL](sql-over-http.md).
 
 `quackapi_fetch` does take `https://`, once `httpfs` or [`curl_httpfs`](../curl_httpfs.md) is loaded. It cannot send
 PATCH there, nor a body with DELETE. Those too go through the proxy.

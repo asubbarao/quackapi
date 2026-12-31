@@ -131,6 +131,19 @@ data: {"stream":"exit","text":null,"exit_code":2}
 - A client that reads slowly makes the program wait. At most about 1 MiB of lines is kept for it.
 - `CREATE STREAM` runs its query again and again. For the output of one program, use a route as here.
 
+## Not too many at once
+
+Ten requests start ten programs. A lane is the limit for programs that need much memory or many cores:
+
+```sql
+SET GLOBAL quackapi_run_programs = ['xz'];
+CREATE LANE heavy WITH (at_once = 2);
+
+CREATE ROUTE compress POST '/compress' BODY BLOB FORMAT binary AS
+SELECT stdout_blob AS body, 'application/x-xz' AS content_type
+FROM quackapi_run(['xz', '-9', '--stdout'], stdin := $body, lane := 'heavy');
+```
+
 ## A long program as a background job
 
 ```sql
@@ -169,6 +182,7 @@ SQL errors are left for mistakes in the handler: a program that is not allowed, 
 | `timeout_ms` | Limit for this program. The time limit of the request counts as well |
 | `cwd` | Where it runs. Default: the server's own working directory |
 | `env` | `MAP {'NAME': 'value'}`, added to the variables below. A NULL value removes one |
+| `lane` | Starts it when this [lane](self-dispatch.md#lanes-how-much-at-once) has a free turn, and holds the turn until it has ended. Waiting does not count as `timeout_ms`, but the time limit of the request goes on |
 
 stdout and stderr together may be as large as `quackapi_max_response_bytes` (16 MiB), or `max_response_bytes` of the
 server. For `quackapi_run_lines` that is the limit for one line.

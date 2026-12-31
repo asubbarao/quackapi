@@ -2,6 +2,7 @@
 
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
@@ -66,6 +67,12 @@ idx_t SaturatingAdd(idx_t lhs, idx_t rhs) {
 
 } // namespace
 
+LogicalType QuackapiTypesAsText(const LogicalType &type) {
+	return TypeVisitor::VisitReplace(type, [](const LogicalType &child) {
+		return child.id() == LogicalTypeId::TYPE ? LogicalType::VARCHAR : child;
+	});
+}
+
 QuackapiTypedResult::QuackapiTypedResult()
     : rows(Value(LogicalType::LIST(LogicalType::VARIANT()))), columns(Value(TypedColumnsType())) {
 }
@@ -82,6 +89,7 @@ QuackapiTypedRowCollector::QuackapiTypedRowCollector(vector<string> names_p, vec
 		children.emplace_back(std::move(names_p[i]), std::move(types_p[i]));
 	}
 	row_type = LogicalType::STRUCT(std::move(children));
+	variant_row_type = QuackapiTypesAsText(row_type);
 	auto empty_rows = Value::LIST(LogicalType::VARIANT(), vector<Value>());
 	empty_rows_bytes = NativeSerializedBytes(empty_rows);
 	empty_result_bytes = NativeSerializedBytes(TypedResultForBudget(empty_rows, TypedColumnsValue(row_type)));
@@ -92,7 +100,13 @@ void QuackapiTypedRowCollector::AppendRow(vector<Value> values) {
 		throw InvalidInputException("typed row has %s values for %s columns", to_string(values.size()),
 		                            to_string(column_count));
 	}
-	auto row = Value::STRUCT(row_type, std::move(values)).DefaultCastAs(LogicalType::VARIANT());
+	for (auto &value : values) {
+		// A VARIANT cannot hold a TYPE, such as in the `columns` of a receipt, so it holds its text.
+		if (TypeVisitor::Contains(value.type(), LogicalTypeId::TYPE)) {
+			value = value.DefaultCastAs(QuackapiTypesAsText(value.type()));
+		}
+	}
+	auto row = Value::STRUCT(variant_row_type, std::move(values)).DefaultCastAs(LogicalType::VARIANT());
 	// The full response is a fixed schema wrapper around LIST<VARIANT>. Native serialization
 	// of a singleton list minus an empty list gives this row's exact additive payload: both
 	// list headers encode counts 1 and 0 in one byte. Adjust the wrapper baseline only for the

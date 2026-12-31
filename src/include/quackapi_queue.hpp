@@ -47,6 +47,7 @@ struct QuackapiDelivery {
 	int32_t attempt = 0;
 	//! The job's own, which can differ from the queue's.
 	int32_t max_attempts = 0;
+	int32_t priority = 0;
 	//! While this exists, the job is not taken for one whose worker is gone, whatever the clock says
 	//! (QuackapiHeldJobs).
 	std::shared_ptr<void> held;
@@ -70,6 +71,9 @@ bool QuackapiCancelJob(DatabaseInstance &db, int64_t job_id, const string &error
 //! columns of quackapi_jobs.
 bool QuackapiClaimJob(DatabaseInstance &db, const QuackapiQueue &queue, const string &condition,
                       QuackapiDelivery &delivery);
+//! The same for at most `count` jobs.
+vector<QuackapiDelivery> QuackapiClaimJobs(DatabaseInstance &db, const QuackapiQueue &queue, const string &condition,
+                                           int32_t count);
 //! Marks the job done. False when the delivery is void; `also` did not run then.
 bool QuackapiFinishJob(DatabaseInstance &db, const QuackapiDelivery &delivery, const quackapi_delivery_step_t &also);
 //! Puts the job back after `delay_sec` (negative: the queue's backoff), or makes it dead when `retry` is false or its

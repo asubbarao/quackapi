@@ -323,7 +323,7 @@ SELECT name, prefix, members FROM quackapi_groups();
 
 | | |
 |--|--|
-| **Returns** | `name`, `depth`, `in_flight`, `dead`, `max_attempts`, `visibility_timeout_sec`, `backoff_base_sec` |
+| **Returns** | `name`, `depth`, `in_flight`, `dead`, `max_attempts`, `visibility_timeout_sec`, `backoff_base_sec`, `run`, `at_once`, `lane` |
 
 ```sql
 SELECT name, depth, in_flight, dead FROM quackapi_queues();
@@ -752,18 +752,26 @@ that is joined to the data.
 
 ## Queue
 
-### `quackapi_enqueue(queue, payload [, max_attempts [, priority]])`
+### `quackapi_enqueue(queue, payload [, max_attempts [, priority]], key := …, run_at := …)`
 
 | | |
 |--|--|
 | **Kind** | Scalar |
 | **Args** | `queue VARCHAR`, `payload VARCHAR` or `JSON`, optional `max_attempts INTEGER` (`NULL`: the queue's), optional `priority INTEGER` (default 0; higher runs first) |
+| **Named** | `key`: jobs with the same key run one after another in a [SQL queue](../guide/queue.md#queues-that-run-sql). `run_at TIMESTAMPTZ`: not before this time |
 | **Returns** | `job_id BIGINT` |
 
 ```sql
 SELECT quackapi_enqueue('default', '{"task":"email"}');
 -- 1
 ```
+
+---
+
+### `quackapi_queue_runs([queue])`
+
+Every run of the jobs in queues [`WITH (run = 'sql')`](../guide/queue.md#queues-that-run-sql): `job_id, queue, attempt,
+started_at, elapsed_ms, status, error, answer, sql, job_status, key`. `answer` is the last result as JSON, up to 64 KB.
 
 ---
 
@@ -920,13 +928,14 @@ These options go by name only. `quackapi_get` and `quackapi_post` take them too:
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `response_format` | `'raw'` | `'arrow'` or `'parquet'` decodes such an answer, as described for `quackapi_post` |
-| `timeout_ms` | `quackapi_http_timeout_ms` | For the whole call with its retries. An earlier deadline of the query or the request wins |
-| `retries` | `0` | How often to try again, up to 10, after a failed connection, 429, 502, 503 or 504. Pauses start at half a second, double up to 30 seconds, vary at random and are never shorter than `Retry-After`. A pause that would pass the deadline is not begun: the last answer is returned |
+| `timeout_ms` | `quackapi_http_timeout_ms` | For the whole call with its retries, and in a lane for each try. An earlier deadline of the query or the request wins |
+| `retries` | `0`; in a lane its `retry_refused`, for refused calls | How often to try again, up to 10, after a failed connection, 429, 502, 503 or 504. Pauses start at half a second, double up to 30 seconds, vary at random and are never shorter than `Retry-After`. A pause that would pass the deadline is not begun: the last answer is returned |
 | `retry_unsafe` | `false` | Allows `retries` with POST and PATCH without an `Idempotency-Key` header |
 | `public_only` | `false` | Refuses private, loopback and link-local addresses and follows no redirect. For addresses that come from users |
+| `lane` | none | Waits for a turn in this [lane](../guide/self-dispatch.md#lanes-how-much-at-once), until the deadline of the query or the request. A call whose turn did not come has `status` 0 and an `error` |
 
 Returns `status INTEGER, reason VARCHAR, body VARCHAR, headers MAP, error VARCHAR, reused_connection BOOLEAN, body_blob
-BLOB, columns, rows`, as `quackapi_post` does. A failed connection or a refused address is `status` 0 with an `error`,
+BLOB, columns, rows, started_at TIMESTAMPTZ, elapsed_ms DOUBLE, attempts INTEGER`, as `quackapi_post` does. A failed connection or a refused address is `status` 0 with an `error`,
 and no SQL error. A NULL `method` or `url` gives NULL in the scalar form.
 
 ### `quackapi_fetch_events(method, url[, body[, headers]])`
@@ -941,10 +950,11 @@ soon as it arrives. `http://` only.
 | `status INTEGER` | Of the answer; `0` when there was none |
 | `error VARCHAR` | Set in the last row when the connection failed or broke off, with `data` NULL |
 
-Named options: `content_type`, `retries`, `retry_unsafe` and `public_only` as for `quackapi_fetch`, and `timeout_ms`,
-which here is the longest wait for the next piece. Retries happen only before the first row. One event is at most
-`quackapi_max_response_bytes`; the whole answer has no limit. The arguments may come from other tables or a subquery,
-then without named options. With columns of another table, equal rows of arguments share one call, and the rows come
+Named options: `content_type`, `retries`, `retry_unsafe`, `public_only` and `lane` as for `quackapi_fetch`, and
+`timeout_ms`, which here is the longest wait for the next piece. Retries happen only before the first row, and a turn in
+a lane lasts until the last row has arrived. One event is at most `quackapi_max_response_bytes`; the whole answer has no
+limit. The arguments may come from other tables or a subquery. A column that has the name of an option is then taken for
+that option. With columns of another table, equal rows of arguments share one call, and the rows come
 when the last call is over; a subquery in parentheses keeps them coming.
 
 ### `quackapi_fetch_lines(method, url[, body[, headers]])`
@@ -1015,6 +1025,9 @@ setup. There is no body parameter — a GET with a body is refused by
 having no way to supply one. `response_format`, `timeout_ms`, and the
 `quackapi_max_response_bytes` cap behave exactly as for POST.
 
+Both take `lane := 'name'`: the call waits for its turn in that [lane](../guide/self-dispatch.md#lanes-how-much-at-once)
+and is sent again after a 429. Their receipts end with `started_at`, `elapsed_ms` and `attempts`.
+
 ```sql
 SELECT status, body_blob FROM quackapi_get(
   'https://api.example.com/rows?since=2026-12-01',
@@ -1025,34 +1038,43 @@ SELECT status, columns, rows FROM quackapi_get(
   'https://api.example.com/export.arrow', response_format := 'arrow');
 ```
 
+### `quackapi_lanes()`
+
+Lists the [lanes](../guide/self-dispatch.md#lanes-how-much-at-once), with their limits, how many statements and calls run
+and wait in each, how many it started, and how often a server refused one.
+
 ### `quackapi_http_pool()`
 
 Reports `host, idle, dialed, reused` per origin. Retention is bounded to 64 idle
 clients per origin, 256 idle clients overall, and 256 origin entries.
 
-### `quackapi_run(args, stdin := …, timeout_ms := …, cwd := …, env := MAP {…})`
+### `quackapi_run(args, stdin := …, timeout_ms := …, cwd := …, env := MAP {…}, lane := …)`
 
 Runs a program that `quackapi_run_programs` allows, without a shell: `args VARCHAR[]` is its name and its arguments, as
 they are. Both the scalar and the table form return `exit_code INTEGER, stdout VARCHAR, stdout_blob BLOB, stderr
 VARCHAR, duration_ms DOUBLE, error VARCHAR`. A program that fails, does not start or takes too long is a row, not an SQL
-error. It ends with the query that started it. Not on Windows. See [running programs](../guide/run-programs.md).
+error. It ends with the query that started it. In a `lane` it
+waits for its turn first and holds it until it has ended. Not on Windows. See [running programs](../guide/run-programs.md).
 
 ```sql
 SET GLOBAL quackapi_run_programs = ['wc'];
 SELECT exit_code, stdout FROM quackapi_run(['wc', '-w'], stdin := 'three small words');
 ```
 
-### `quackapi_run_lines(args, stdin := …, timeout_ms := …, cwd := …, env := MAP {…})`
+### `quackapi_run_lines(args, stdin := …, timeout_ms := …, cwd := …, env := MAP {…}, lane := …)`
 
 Table function: `line BIGINT, stream VARCHAR, text VARCHAR, exit_code INTEGER`, one row for each line of output, as soon
 as the program writes it. `stream` is `stdout` or `stderr`. The last row has `stream` = `exit` and the exit code, or in
 `text` why there is none. In a [streamed answer](../guide/run-programs.md#the-output-of-a-build-live) each line is sent
 at once.
 
-### `quackapi_selfdispatch(sql)`
+### `quackapi_selfdispatch(sql, params := …, timeout_ms := …, lane := …, rollback := …)`
+### `quackapi_selfdispatch(statements, …, keep_going := …)`
 
 Scalar/table execution of a SQL batch on a fresh local connection, returning
-`status, reason, body, headers, error, reused_connection, body_blob, columns, rows`.
+`status, reason, body, headers, error, reused_connection, body_blob, columns, rows, started_at, elapsed_ms, attempts`.
+A list of statements runs in order on one connection and returns a list of receipts. The
+[self-dispatch guide](../guide/self-dispatch.md) shows every named argument.
 `columns` is `LIST<STRUCT(name VARCHAR, type TYPE)>` and retains native names and
 logical types for successful results, including
 empty results; `rows` contains native `VARIANT` row objects. Statements run in order and the final result

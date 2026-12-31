@@ -1,0 +1,106 @@
+# name: test/sql/quackapi_run_lanes.test
+# description: lane := in quackapi_run and quackapi_run_lines limits how many programs run at once
+# group: [sql]
+
+require quackapi
+
+require notwindows
+
+statement ok
+SET GLOBAL quackapi_run_programs = ['sh', 'echo'];
+
+statement ok
+CREATE LANE one WITH (at_once = 1);
+
+statement ok
+CREATE LANE full WITH (rate = '1/1h');
+
+query II
+SELECT trim(stdout, chr(10)), (SELECT running FROM quackapi_lanes() WHERE name = 'one') FROM quackapi_run(['echo', 'x'], lane := 'one');
+----
+x	0
+
+query I
+SELECT quackapi_run(['echo', i::VARCHAR], lane := CASE WHEN i % 2 = 0 THEN 'one' END).exit_code FROM range(3) t(i);
+----
+0
+0
+0
+
+query I
+SELECT started FROM quackapi_lanes() WHERE name = 'one';
+----
+3
+
+statement error
+SELECT quackapi_run(['echo', 'x'], lane := 'nowhere');
+----
+Lane "nowhere" does not exist
+
+foreach function quackapi_run quackapi_run_lines
+
+statement error
+FROM {function}(['echo', 'x'], lane := 'nowhere');
+----
+Lane "nowhere" does not exist
+
+endloop
+
+# No two of them overlap: each finds the folder that it makes gone again.
+query II
+SELECT count(*), count(*) FILTER (WHERE exit_code <> 0) FROM (
+  FROM quackapi_run(['sh', '-c', 'mkdir {TEST_DIR}/busy && sleep 0.1 && rmdir {TEST_DIR}/busy'], lane := 'one')
+  UNION ALL FROM quackapi_run(['sh', '-c', 'mkdir {TEST_DIR}/busy && sleep 0.1 && rmdir {TEST_DIR}/busy'], lane := 'one')
+  UNION ALL FROM quackapi_run(['sh', '-c', 'mkdir {TEST_DIR}/busy && sleep 0.1 && rmdir {TEST_DIR}/busy'], lane := 'one'));
+----
+3	0
+
+query II
+SELECT count(*), count(*) FILTER (WHERE exit_code <> 0) FROM (
+  FROM quackapi_run_lines(['sh', '-c', 'mkdir {TEST_DIR}/busy && sleep 0.1 && rmdir {TEST_DIR}/busy'], lane := 'one')
+  UNION ALL FROM quackapi_run_lines(['sh', '-c', 'mkdir {TEST_DIR}/busy && sleep 0.1 && rmdir {TEST_DIR}/busy'], lane := 'one')
+  UNION ALL FROM quackapi_run_lines(['sh', '-c', 'mkdir {TEST_DIR}/busy && sleep 0.1 && rmdir {TEST_DIR}/busy'], lane := 'one'));
+----
+3	0
+
+# Waiting is not part of timeout_ms.
+query I
+SELECT list(error) FROM (
+  FROM quackapi_run(['sh', '-c', 'sleep 0.3'], timeout_ms := 500, lane := 'one')
+  UNION ALL FROM quackapi_run(['sh', '-c', 'sleep 0.3'], timeout_ms := 500, lane := 'one')
+  UNION ALL FROM quackapi_run(['sh', '-c', 'sleep 0.3'], timeout_ms := 500, lane := 'one'));
+----
+[NULL, NULL, NULL]
+
+# What a dispatch in the lane starts has its turn already.
+query I
+SELECT quackapi_selfdispatch('SELECT exit_code FROM quackapi_run([''echo'', ''x''], lane := ''one'')', lane := 'one').rows[1]::VARCHAR;
+----
+{'exit_code': 0}
+
+# The time limit of a request ends the wait, and nobody stays in the line.
+statement ok
+SELECT quackapi_run(['echo', 'takes the only turn of the hour'], lane := 'full');
+
+statement ok
+CREATE ROUTE scalar GET '/scalar' AS SELECT quackapi_run(['echo', 'x'], lane := 'full').exit_code AS c;
+
+statement ok
+CREATE ROUTE one_row GET '/one-row' AS SELECT exit_code FROM quackapi_run(['echo', 'x'], lane := 'full');
+
+statement ok
+CREATE ROUTE lines GET '/lines' AS SELECT text FROM quackapi_run_lines(['echo', 'x'], lane := 'full');
+
+foreach path scalar one-row lines
+
+query I
+SELECT status FROM quackapi_request('GET', '/{path}', query_timeout_ms := 300);
+----
+504
+
+endloop
+
+query IIII
+SELECT name, running, waiting, started FROM quackapi_lanes() WHERE name = 'full';
+----
+full	0	0	1

@@ -6,7 +6,6 @@
 
 #include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/main/client_context.hpp"
 
 #include "httplib.hpp"
 #include "quackapi_util.hpp"
@@ -44,39 +43,52 @@ bool QuackapiMayRepeat(const QuackapiHttpRequest &request) {
 	                   });
 }
 
-QuackapiRetries::QuackapiRetries(const QuackapiHttpRequest &request, std::chrono::steady_clock::time_point deadline_p)
-    : left(request.retries), next_ms(FIRST_PAUSE_MS), deadline(deadline_p) {
+QuackapiRetries::QuackapiRetries(const QuackapiHttpRequest &request, std::shared_ptr<QuackapiLaneGate> lane_p,
+                                 std::chrono::steady_clock::time_point deadline_p)
+    : retries(request.retries), lane(std::move(lane_p)), deadline(deadline_p), next_ms(FIRST_PAUSE_MS) {
 }
 
-int64_t QuackapiRetries::PauseMs(const QuackapiHttpFetchResult &answer) {
+bool QuackapiRetries::WaitForNext(const QuackapiHttpFetchResult &answer, const std::function<bool()> &stopped) {
+	using std::chrono::steady_clock;
 	const auto status = static_cast<int>(answer.status);
-	const bool busy = answer.request_error.empty() && (status == 429 || (status >= 502 && status <= 504));
-	if (left <= 0 || (!busy && !answer.connection_failed)) {
-		return -1;
-	}
-	left--;
+	const bool answered = answer.request_error.empty();
+	const bool says_when = answered && answer.headers.HasHeader("Retry-After");
+	const bool refused = answered && (status == 429 || (status == 503 && says_when));
+	const bool busy = answered && (status == 429 || (status >= 502 && status <= 504));
+
 	// Clients that failed together must not come back together.
 	RandomEngine random;
-	const auto pause =
-	    static_cast<int64_t>(static_cast<double>(next_ms) * (0.5 + 0.5 * random.NextRandom())) +
-	    (busy && answer.headers.HasHeader("Retry-After") ? RetryAfterMs(answer.headers.GetHeaderValue("Retry-After"))
-	                                                     : 0);
+	auto pause = static_cast<int64_t>(static_cast<double>(next_ms) * (0.5 + 0.5 * random.NextRandom()));
 	next_ms = std::min(next_ms * 2, MAX_PAUSE_MS);
-	const auto now = std::chrono::steady_clock::now();
-	return now >= deadline || std::chrono::milliseconds(pause) >= deadline - now ? -1 : pause;
-}
-
-void QuackapiPause(ClientContext &context, int64_t milliseconds) {
-	const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
-	while (true) {
-		context.BlockingInterruptCheck();
-		const auto now = std::chrono::steady_clock::now();
-		if (now >= end) {
-			return;
-		}
-		std::this_thread::sleep_for(
-		    std::min<std::chrono::steady_clock::duration>(end - now, std::chrono::milliseconds(10)));
+	if (busy && says_when) {
+		pause += RetryAfterMs(answer.headers.GetHeaderValue("Retry-After"));
 	}
+	const auto next = steady_clock::now() + std::chrono::milliseconds(pause);
+	if (lane && refused) {
+		lane->Refused(next);
+	}
+	const auto allowed = retries >= 0 ? retries : lane && refused ? lane->Limits().retry_refused : 0;
+	if (sent > allowed || (!busy && !answer.connection_failed) || next >= deadline) {
+		return false;
+	}
+	while (!stopped()) {
+		const auto now = steady_clock::now();
+		if (now >= deadline) {
+			return false;
+		}
+		auto look_again = next;
+		if (now >= next && (!lane || lane->TryStartAgain(look_again))) {
+			sent++;
+			return true;
+		}
+		look_again = std::min(look_again, deadline);
+		if (lane) {
+			lane->WaitForChange(look_again);
+		} else {
+			std::this_thread::sleep_until(std::min(look_again, now + std::chrono::milliseconds(10)));
+		}
+	}
+	return false;
 }
 
 } // namespace duckdb

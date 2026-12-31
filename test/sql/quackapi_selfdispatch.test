@@ -61,7 +61,7 @@ SELECT case_name,
        exec.status = http.status,
        exec.reason = http.reason,
        exec.body = http.body,
-       exec.headers['Content-Type'] = http.headers['Content-Type'] AND exec.error IS NULL AND http.error IS NULL
+       exec.headers['Content-Type'] = http.headers['Content-Type'] AND (exec.error IS NULL) = (exec.status < 400) AND http.error IS NULL
 FROM receipts
 ORDER BY case_name;
 ----

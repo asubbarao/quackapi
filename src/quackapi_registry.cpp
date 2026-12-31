@@ -187,6 +187,7 @@ void QuackapiState::CopyDefinitions(QuackapiState &from) {
 	copy(error_handlers_mutex, error_handlers, from.error_handlers);
 	copy(mounts_mutex, mounts, from.mounts);
 	copy(groups_mutex, groups, from.groups);
+	lanes.Set(from.lanes.Snapshot());
 	copy(queues_mutex, queues, from.queues);
 	copy(webhooks_mutex, webhooks, from.webhooks);
 	copy(hooks_mutex, hooks, from.hooks);
