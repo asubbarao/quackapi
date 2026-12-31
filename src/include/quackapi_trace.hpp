@@ -43,6 +43,7 @@ struct QuackapiSpan {
 vector<QuackapiSpan> QuackapiRequestSpans(const QuackapiRequestRecord &record);
 
 //! An OTLP ExportTraceServiceRequest for these requests, in its JSON form.
-string QuackapiTracesJson(const vector<QuackapiRequestRecord> &records, const string &service_name);
+string QuackapiTracesJson(const vector<QuackapiRequestRecord> &records, const string &service_name,
+                          const string &service_version);
 
 } // namespace duckdb

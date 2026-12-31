@@ -22,8 +22,10 @@ void QuackapiResolveParams(ClientContext &context, vector<QuackapiParamSpec> &pa
 LogicalType QuackapiParamType(const QuackapiParamSpec *spec, const LogicalType &inferred);
 
 //! PARAM photo UPLOAD, PARAM photos UPLOAD[]: files of a multipart form, each a STRUCT with its name, type, size and
-//! bytes.
+//! bytes. Also PARAM video FILE and FILE[], which are kept on disk and have a path in place of the bytes.
 bool QuackapiIsUpload(const QuackapiParamSpec &spec);
+//! PARAM video FILE, PARAM videos FILE[].
+bool QuackapiIsFile(const QuackapiParamSpec &spec);
 
 //! For CREATE only: refuses what no request could ever satisfy, a DEFAULT that is not a value of the parameter's type
 //! and a numeric limit on a type that has no numbers.

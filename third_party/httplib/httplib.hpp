@@ -10,8 +10,12 @@
 // matching ".*" without a regex, memchr/memcpy in the multipart parser,
 // reading every X-Forwarded-For line, one allocation for an uploaded file, a
 // suffix range longer than the body, finishing answers in pieces when the
-// server stops, in open_stream honoring set_decompress(false) and waiting
-// for data with a limit, cutting ranges only out of answers that ask for it
+// server stops, in open_stream honoring set_decompress(false), waiting
+// for data with a limit and giving up on request, one time limit for an answer's
+// head there, skipping every interim answer and not only 100, no header but
+// harmless ones for the host that a redirect leads to, stop() reaching that
+// request, a pre-routing handler that
+// takes a WebSocket upgrade over, cutting ranges only out of answers that ask for it
 // (Response::serve_ranges), ignoring a Range that is not valid or not for GET
 // or HEAD, the error handler running only for requests that no handler
 // answered, quoted strings in Content-Disposition, and forms without fields.
@@ -996,6 +1000,18 @@ inline bool parse_redirect_target(std::string target, const std::string &base,
   return true;
 }
 
+// quackapi: whether a header may go along when a redirect leads to another host.
+// A key can be in a header of any name, so only those that hold none do.
+inline bool is_for_any_host(std::string name) {
+  for (auto &c : name) {
+    if (c >= 'A' && c <= 'Z') { c += 'a' - 'A'; }
+  }
+  return name.compare(0, 6, "accept") == 0 ||
+         name.compare(0, 8, "content-") == 0 ||
+         name.compare(0, 3, "if-") == 0 || name == "range" ||
+         name == "user-agent" || name == "idempotency-key";
+}
+
 } // namespace detail
 
 enum class SSLVerifierResponse {
@@ -1763,6 +1779,13 @@ struct Request {
   std::string body;
   // quackapi: per-request body ceiling, set by the header-phase setup hook.
   size_t payload_max_length = CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
+  // quackapi: set by the setup hook when the handler wants to check the request
+  // before it takes the body. It then calls read_body, which hands the body, or
+  // every part of a form, on piece by piece and keeps only the text fields of
+  // the form. False when the body was not read to its end, with the reason in
+  // the status of the response.
+  bool body_on_demand = false;
+  std::function<bool(FormDataHeader, ContentReceiver)> read_body;
 
   std::string remote_addr;
   // quackapi: the connection came from one of the trusted proxies.
@@ -1955,6 +1978,9 @@ public:
   virtual socket_t socket() const = 0;
 
   virtual time_t duration() const = 0;
+
+  // quackapi: for everything read since the stream was made; 0 is no limit.
+  virtual void set_max_timeout(time_t msec) { (void)msec; }
 
   virtual void set_read_timeout(time_t sec, time_t usec = 0) {
     (void)sec;
@@ -2648,6 +2674,8 @@ public:
     bool has_read_error() const { return body_reader_.has_error(); }
     // quackapi: false when read() would find nothing for this long.
     bool wait_readable_for(time_t usec) const;
+    // quackapi: for what follows a 101.
+    Stream &stream() { return *stream_; }
 
     bool trailers_parsed_ = false;
 
@@ -2764,11 +2792,14 @@ public:
   // Streaming API: Open a stream for reading response body incrementally
   // Socket ownership is transferred to StreamHandle for true streaming
   // Supports all HTTP methods (GET, POST, PUT, PATCH, DELETE, etc.)
+  // quackapi: keep_waiting is asked every tenth of a second until the answer
+  // begins. False gives up with Error::Canceled.
   StreamHandle open_stream(const std::string &method, const std::string &path,
                            const Params &params = {},
                            const Headers &headers = {},
                            const std::string &body = {},
-                           const std::string &content_type = {});
+                           const std::string &content_type = {},
+                           const std::function<bool()> &keep_waiting = nullptr);
 
   bool send(Request &req, Response &res, Error &error);
   Result send(const Request &req);
@@ -2888,6 +2919,8 @@ protected:
   // Current open socket
   Socket socket_;
   mutable std::mutex socket_mutex_;
+  // quackapi: follows a redirect to another host. Guarded by socket_mutex_.
+  ClientImpl *redirect_client_ = nullptr;
   std::recursive_mutex request_mutex_;
 
   // These are all protected under socket_mutex
@@ -3154,7 +3187,8 @@ public:
                                        const Params &params = {},
                                        const Headers &headers = {},
                                        const std::string &body = {},
-                                       const std::string &content_type = {});
+                                       const std::string &content_type = {},
+                                       const std::function<bool()> &keep_waiting = nullptr);
 
   bool send(Request &req, Response &res, Error &error);
   Result send(const Request &req);
@@ -6413,6 +6447,7 @@ public:
   socket_t socket() const override;
   time_t duration() const override;
   void set_read_timeout(time_t sec, time_t usec = 0) override;
+  void set_max_timeout(time_t msec) override { max_timeout_msec_ = msec; }
   //! quackapi: per-request IO deadline override (CREATE ROUTE … TIMEOUT / WITH timeout_sec).
   void set_write_timeout(time_t sec, time_t usec = 0) {
     write_timeout_sec_ = sec;
@@ -6578,6 +6613,30 @@ inline void drain_and_close_socket(socket_t sock) noexcept {
 
   shutdown_socket(sock);
   close_socket(sock);
+}
+
+// quackapi: closing a socket with unread input resets the connection, and the
+// client may lose the answer it was sent. A client that is still sending its
+// body gets a moment to notice the answer.
+inline void discard_input(socket_t sock) noexcept {
+  if (sock == INVALID_SOCKET) { return; }
+#ifdef _WIN32
+  shutdown(sock, SD_SEND);
+#else
+  shutdown(sock, SHUT_WR);
+#endif
+  char buf[CPPHTTPLIB_RECV_BUFSIZ];
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+  while (true) {
+    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0 || select_read(sock, 0, static_cast<time_t>(left)) <= 0 ||
+        read_socket(sock, buf, sizeof(buf), CPPHTTPLIB_RECV_FLAGS) <= 0) {
+      return;
+    }
+  }
 }
 
 inline std::string escape_abstract_namespace_unix_domain(const std::string &s) {
@@ -9009,6 +9068,8 @@ public:
           return true;
         }
         auto pos = buf_find(dash_boundary_crlf_);
+        // quackapi: all of it is kept and searched again with every piece.
+        if (pos > CPPHTTPLIB_HEADER_MAX_LENGTH) { return false; }
         if (pos == buf_size()) {
           // quackapi: a form without fields is only its last boundary.
           if (buf_start_with(dash_ + boundary_ + dash_)) { is_valid_ = true; }
@@ -9143,7 +9204,9 @@ public:
             is_valid_ = true;
             buf_erase(buf_size()); // Remove epilogue
           } else {
-            return true;
+            // quackapi: more bytes cannot make it valid, and would be kept.
+            is_valid_ = false;
+            return false;
           }
         }
         break;
@@ -13493,6 +13556,48 @@ inline bool Server::dispatch_request(Request &req, Response &res,
         return true;
       }
 
+      // quackapi: see Request::body_on_demand.
+      if (req.body_on_demand && detail::expect_content(req)) {
+        bool body_unread = false;
+        req.read_body = [&](FormDataHeader part, ContentReceiver data) {
+          if (req.get_header_value("Expect") == "100-continue") {
+            detail::write_response_line(strm, StatusCode::Continue_100);
+            strm.write("\r\n");
+          }
+          std::string *text = nullptr;
+          body_unread = !read_content_core(
+              strm, req, res, data,
+              [&](const FormData &file) {
+                if (!part(file)) { return false; }
+                text = nullptr;
+                if (file.filename.empty()) {
+                  // Without its headers, which nobody reads or counts.
+                  text = &req.form.fields
+                              .emplace(file.name, FormField{file.name, file.content, {}})
+                              ->second.content;
+                }
+                return true;
+              },
+              [&](const char *buf, size_t n) {
+                if (!data(buf, n)) { return false; }
+                if (text) { text->append(buf, n); }
+                return true;
+              });
+          return !body_unread;
+        };
+        handler(req, res);
+        req.read_body = nullptr;
+        // Nobody knows where the next request begins after half a body, and a
+        // long one is not worth reading only to throw it away.
+        if (!req.body_consumed_ && detail::has_framed_body(req) &&
+            (body_unread || req.has_header("Expect") ||
+             detail::is_chunked_transfer_encoding(req.headers) ||
+             req.get_header_value_u64("Content-Length") > 65536)) {
+          res.set_header("Connection", "close");
+        }
+        return true;
+      }
+
       // The route matched and the request was approved; read the body now.
       if (detail::expect_content(req) && !read_content(strm, req, res)) {
         output_error_log(Error::Read, &req);
@@ -13799,10 +13904,14 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     connection_closed = true;
     res.status = StatusCode::PayloadTooLarge_413;
     output_error_log(Error::ExceedMaxPayloadSize, &req);
-    return write_response(strm, close_connection, req, res);
+    auto written = write_response(strm, close_connection, req, res);
+    detail::discard_input(strm.socket());
+    return written;
   }
 
-  if (req.get_header_value("Expect") == "100-continue") {
+  // quackapi: a body on demand is asked for once the handler wants it.
+  if (req.get_header_value("Expect") == "100-continue" &&
+      !req.body_on_demand) {
     int status = StatusCode::Continue_100;
     if (expect_100_continue_handler_) {
       status = expect_100_continue_handler_(req, res);
@@ -13832,6 +13941,12 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   if (detail::is_websocket_upgrade(req)) {
     if (pre_routing_handler_ &&
         pre_routing_handler_(req, res) == HandlerResponse::Handled) {
+      // quackapi: it has answered the upgrade itself, and the session is over.
+      if (res.status == StatusCode::SwitchingProtocol_101) {
+        connection_closed = true;
+        if (websocket_upgraded) { *websocket_upgraded = true; }
+        return true;
+      }
       if (res.status == -1) { res.status = StatusCode::OK_200; }
       // quackapi: a body is not read here, so it must not become the next request.
       if (detail::has_framed_body(req)) {
@@ -13997,6 +14112,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   if (!req.body_consumed_ && detail::has_framed_body(req)) {
     if (res.get_header_value("Connection") == "close") {
       connection_closed = true;
+      if (req.body_on_demand) { detail::discard_input(strm.socket()); }
     } else {
       int dummy_status;
       if (!detail::read_content(
@@ -14250,9 +14366,18 @@ inline bool ClientImpl::read_response_line(Stream &strm, const Request &req,
     return req.method == "CONNECT";
   }
 
-  // Ignore '100 Continue' (only when not using Expect: 100-continue explicitly)
-  while (skip_100_continue && res.status == StatusCode::Continue_100) {
-    if (!line_reader.getline()) { return false; } // CRLF
+  // quackapi: every interim answer, such as 103 Early Hints, comes before the
+  // answer itself. 100 Continue is one too when nobody waits for it, and 101 is
+  // the answer. A server that sends nothing else must not hold the caller.
+  constexpr auto max_interim_answers = 20;
+  for (auto i = 0; res.status >= 100 && res.status < 200 &&
+                   res.status != StatusCode::SwitchingProtocol_101 &&
+                   (skip_100_continue || res.status != StatusCode::Continue_100);
+       i++) {
+    Headers interim;
+    if (i >= max_interim_answers || !detail::read_headers(strm, interim)) {
+      return false;
+    }
     if (!line_reader.getline()) { return false; } // next response line
 
     if (!detail::parse_status_line(line_reader.ptr(), res.version, res.status,
@@ -14435,7 +14560,8 @@ inline ClientImpl::StreamHandle
 ClientImpl::open_stream(const std::string &method, const std::string &path,
                         const Params &params, const Headers &headers,
                         const std::string &body,
-                        const std::string &content_type) {
+                        const std::string &content_type,
+                        const std::function<bool()> &keep_waiting) {
   StreamHandle handle;
   handle.response = detail::make_unique<Response>();
   handle.error = Error::Success;
@@ -14484,6 +14610,10 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
     transfer_socket_ownership_to_handle(handle);
   }
 
+  // quackapi: the read timeout is for all of the head together. A server that
+  // sends one byte at a time would never run into it.
+  const time_t head_timeout_msec =
+      keep_waiting ? read_timeout_sec_ * 1000 + read_timeout_usec_ / 1000 : 0;
 #ifdef CPPHTTPLIB_SSL_ENABLED
   if (is_ssl() && handle.connection_->session) {
     handle.socket_stream_ = detail::make_unique<detail::SSLSocketStream>(
@@ -14493,12 +14623,14 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
   } else {
     handle.socket_stream_ = detail::make_unique<detail::SocketStream>(
         handle.connection_->sock, read_timeout_sec_, read_timeout_usec_,
-        write_timeout_sec_, write_timeout_usec_);
+        write_timeout_sec_, write_timeout_usec_, head_timeout_msec,
+        std::chrono::steady_clock::now());
   }
 #else
   handle.socket_stream_ = detail::make_unique<detail::SocketStream>(
       handle.connection_->sock, read_timeout_sec_, read_timeout_usec_,
-      write_timeout_sec_, write_timeout_usec_);
+      write_timeout_sec_, write_timeout_usec_, head_timeout_msec,
+      std::chrono::steady_clock::now());
 #endif
   handle.stream_ = handle.socket_stream_.get();
 
@@ -14514,7 +14646,8 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
   // quackapi: one write may take only a part of a large body, or of the headers.
   detail::BufferStream head;
   if (detail::write_request_line(head, req.method, req.path) < 0) {
-    handle.error = Error::Write;
+    // quackapi: not Error::Write, since nothing was sent.
+    handle.error = Error::InvalidHeaders;
     handle.response.reset();
     return handle;
   }
@@ -14533,12 +14666,27 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
     return handle;
   }
 
+  // quackapi: waits in steps, so that the caller can give up.
+  const auto wait_until = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(read_timeout_sec_) +
+                          std::chrono::microseconds(read_timeout_usec_);
+  while (keep_waiting && detail::select_read(strm.socket(), 0, 100000) == 0) {
+    const auto gives_up = !keep_waiting();
+    if (gives_up || std::chrono::steady_clock::now() >= wait_until) {
+      handle.error = gives_up ? Error::Canceled : Error::Timeout;
+      handle.response.reset();
+      return handle;
+    }
+  }
+
   if (!read_response_line(strm, req, *handle.response) ||
       !detail::read_headers(strm, handle.response->headers)) {
     handle.error = Error::Read;
     handle.response.reset();
     return handle;
   }
+
+  strm.set_max_timeout(0); // quackapi: from here on, for each wait
 
   handle.body_reader_.stream = handle.stream_;
   handle.body_reader_.payload_max_length = payload_max_length_;
@@ -14909,15 +15057,9 @@ inline bool ClientImpl::create_redirect_client(
 
   // Clean up request headers that are host/client specific
   // Remove headers that should not be carried over to new host
-  auto headers_to_remove = std::vector<std::string>{
-      "Host", "Proxy-Authorization", "Authorization", "Cookie", "Cookie2"};
-
-  for (const auto &header_name : headers_to_remove) {
-    auto it = req.headers.find(header_name);
-    while (it != req.headers.end()) {
-      it = req.headers.erase(it);
-      it = req.headers.find(header_name);
-    }
+  for (auto it = req.headers.begin(); it != req.headers.end();) {
+    it = detail::is_for_any_host(it->first) ? std::next(it)
+                                            : req.headers.erase(it); // quackapi
   }
 
   // Create appropriate client type and handle redirect
@@ -14963,6 +15105,14 @@ inline bool ClientImpl::create_redirect_client(
 
     // Setup client with robust configuration
     setup_redirect_client(redirect_client);
+
+    // quackapi: stop() ends this request too.
+    auto follow = [this](ClientImpl *client) {
+      std::lock_guard<std::mutex> guard(socket_mutex_);
+      redirect_client_ = client;
+    };
+    follow(&redirect_client);
+    auto forget = detail::scope_exit([&]() { follow(nullptr); });
 
     // Execute the redirect
     return detail::redirect(redirect_client, req, res, path, location, error);
@@ -16439,6 +16589,9 @@ inline Result ClientImpl::Options(const std::string &path,
 inline void ClientImpl::stop() {
   std::lock_guard<std::mutex> guard(socket_mutex_);
 
+  // quackapi
+  if (redirect_client_) { redirect_client_->stop(); }
+
   // If there is anything ongoing right now, the ONLY thread-safe thing we can
   // do is to shutdown_socket, so that threads using this socket suddenly
   // discover they can't read/write any more and error out. Everything else
@@ -17190,8 +17343,10 @@ inline Result Client::Options(const std::string &path, const Headers &headers) {
 inline ClientImpl::StreamHandle
 Client::open_stream(const std::string &method, const std::string &path,
                     const Params &params, const Headers &headers,
-                    const std::string &body, const std::string &content_type) {
-  return cli_->open_stream(method, path, params, headers, body, content_type);
+                    const std::string &body, const std::string &content_type,
+                    const std::function<bool()> &keep_waiting) {
+  return cli_->open_stream(method, path, params, headers, body, content_type,
+                           keep_waiting);
 }
 
 inline bool Client::send(Request &req, Response &res, Error &error) {

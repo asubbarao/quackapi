@@ -27,13 +27,25 @@ public:
 	}
 };
 
+//! For a table function whose rows come over time, when it is bound: a streamed answer with these rows then sends each
+//! as soon as there is one, in every format. Does nothing outside a streamed answer.
+void QuackapiSendRowsAtOnce(ClientContext &context);
+
+//! Whether this connection runs a streamed answer, which has a limit for each piece and none for the whole.
+bool QuackapiRunsRowStream(ClientContext &context);
+
+struct QuackapiRowStreamState;
+
 //! The answer of a WITH (stream := true) route, made as DuckDB produces the rows, so that a large one needs neither
 //! memory for all of it nor a limit. A subclass per format turns the rows into bytes.
 class QuackapiRowStream : public QuackapiBodySource {
 public:
-	//! Submits the handler. Throws when it cannot be planned.
+	//! Submits the handler. Throws when it cannot be planned. `at_once`: the client waits for each row, rather than for
+	//! the whole answer.
 	QuackapiRowStream(shared_ptr<Connection> connection, const string &sql,
-	                  identifier_map_t<BoundParameterData> &values);
+	                  identifier_map_t<BoundParameterData> &values, bool at_once = false);
+	//! Interrupts what is left of the query, because closing the result waits for the part that runs.
+	~QuackapiRowStream() override;
 
 	bool Next(string &out) override;
 	idx_t RowCount() const override {
@@ -58,6 +70,7 @@ public:
 	}
 
 protected:
+	bool SendsRowsAtOnce() const;
 	vector<string> DataNames() const;
 	//! What goes before the first row.
 	virtual void Begin(string &out) {
@@ -69,17 +82,15 @@ protected:
 	}
 
 private:
-	//! The next rows. An event stream gets each as soon as there is one.
+	//! The next rows. At once, each as soon as there is one.
 	unique_ptr<DataChunk> Fetch();
 
 	shared_ptr<Connection> connection;
+	shared_ptr<QuackapiRowStreamState> state;
 
 protected:
 	QueryResultStream<> rows;
 	vector<string> names;
-
-	//! Whether the client waits for each row, rather than for the whole answer.
-	bool at_once = false;
 
 private:
 	QuackapiControlColumns control;
@@ -134,6 +145,9 @@ public:
 protected:
 	void Write(DataChunk &chunk, string &out) override {
 		writer.Append(chunk, out);
+		if (SendsRowsAtOnce()) {
+			writer.WriteBatch(out);
+		}
 	}
 	void End(string &out) override {
 		writer.Finish(out);

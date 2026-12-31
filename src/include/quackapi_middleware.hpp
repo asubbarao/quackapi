@@ -113,10 +113,11 @@ string QuackapiMiddlewarePhaseName(QuackapiMiddlewarePhase phase);
 //! if a static and a loadable copy of the extension are both present.
 class QuackapiMiddlewareRegistry : public ObjectCacheEntry {
 public:
-	static constexpr const char *CACHE_KEY = "quackapi_middleware_registry";
+	//! Up to 15 characters, so that no request has to allocate it to look the registry up.
+	static constexpr const char *CACHE_KEY = "quackapi_mw";
 
 	static string ObjectType() {
-		return "quackapi_middleware_registry";
+		return CACHE_KEY;
 	}
 	string GetObjectType() override {
 		return ObjectType();
@@ -135,6 +136,10 @@ public:
 	//! Applicable snapshot in deterministic lifecycle order. BEFORE runs global
 	//! then group middleware; AFTER runs group then global middleware, AFTER ALL included.
 	vector<QuackapiMiddleware> Snapshot(QuackapiMiddlewarePhase phase, const string &group_name);
+	//! Whether that snapshot would hold any. Copies none of them.
+	bool Has(QuackapiMiddlewarePhase phase, const string &group_name);
+	//! Takes over every middleware of `from`.
+	void CopyDefinitions(QuackapiMiddlewareRegistry &from);
 	//! Full registration-order snapshot for quackapi_middlewares().
 	vector<QuackapiMiddleware> SnapshotAll();
 	//! As QuackapiState::EditDefinitions.
@@ -145,6 +150,9 @@ public:
 	}
 
 private:
+	bool HasNow(QuackapiMiddlewarePhase phase, const string &group_name);
+	vector<QuackapiMiddleware> SnapshotNow(QuackapiMiddlewarePhase phase, const string &group_name);
+
 	std::mutex mutex;
 	vector<QuackapiMiddleware> middlewares;
 	uint64_t next_registration_order = 1;

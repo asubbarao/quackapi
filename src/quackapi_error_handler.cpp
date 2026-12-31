@@ -11,6 +11,7 @@
 #include "quackapi_policy.hpp"
 #include "quackapi_query_log.hpp"
 #include "quackapi_row_writer.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
@@ -154,8 +155,8 @@ string ErrorHandlerStatement::Apply(ClientContext &context) {
 		}
 		return "Dropped error handler for " + handler.name;
 	}
-	Connection con(*context.db);
-	auto prepared = con.Prepare(handler.handler_sql);
+	QuackapiCheckConnection check(*context.db);
+	auto prepared = (*check).Prepare(handler.handler_sql);
 	if (prepared->HasError()) {
 		throw InvalidInputException("Invalid SQL for the %s error handler: %s", handler.name, prepared->GetError());
 	}

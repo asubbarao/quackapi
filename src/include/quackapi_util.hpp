@@ -60,6 +60,8 @@ public:
 private:
 	idx_t column_count;
 	LogicalType row_type;
+	//! What a row is before it becomes a VARIANT.
+	LogicalType variant_row_type;
 	vector<Value> rows;
 	idx_t max_bytes;
 	idx_t empty_rows_bytes;
@@ -99,6 +101,9 @@ ParserExtensionParseResult QuackapiTokenParse(ParserExtensionInfo *info, const v
 //===--------------------------------------------------------------------===//
 // Function signatures in 2.0
 //===--------------------------------------------------------------------===//
+
+//! `type` with VARCHAR in place of TYPE, however deep.
+LogicalType QuackapiTypesAsText(const LogicalType &type);
 
 //! Optional named parameters are a typed "**kwargs" schema on the signature: a call that omits one leaves it out
 //! of input.named_parameters, as before.

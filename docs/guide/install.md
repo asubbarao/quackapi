@@ -5,13 +5,12 @@ of your `duckdb` decides which build you need.
 
 | | |
 |---|---|
-| DuckDB this repository builds and tests against | 2.0.0 |
+| DuckDB this repository builds and tests against | 2.0.0. Releases are also tested with 2.0.1 |
 | Linux and macOS | Intel/AMD and ARM |
 | Windows | Intel/AMD (`windows_amd64`) |
 | Not available | WebAssembly, which cannot open server sockets; Windows on ARM; MinGW and Rtools builds of DuckDB |
 
-The automated tests run on Linux (Intel/AMD), macOS (ARM) and Windows. The Linux ARM and macOS Intel builds are
-compiled but not tested.
+The automated tests of this repository run on Linux. The community repository compiles every build in the table.
 
 ## From the community repository
 

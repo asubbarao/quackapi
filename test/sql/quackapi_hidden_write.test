@@ -1,0 +1,113 @@
+# name: test/sql/quackapi_hidden_write.test
+# description: A SELECT that writes inside its WITH clause is treated as a write everywhere
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE TABLE seen(i INTEGER PRIMARY KEY);
+
+# A cached answer would skip the write, with a time limit or without
+statement error
+CREATE ROUTE kept GET '/kept' CACHE AS
+WITH added AS (INSERT INTO seen VALUES (1) RETURNING i) SELECT i FROM added;
+----
+CACHE would skip what route "kept" writes
+
+statement error
+CREATE ROUTE kept GET '/kept' CACHE TTL '30s' AS
+WITH gone AS (DELETE FROM seen RETURNING i) SELECT i FROM gone;
+----
+CACHE would skip what route "kept" writes
+
+statement error
+CREATE ROUTE kept GET '/kept' CACHE TTL '30s' AS $$
+  LET added AS WITH x AS (INSERT INTO seen VALUES (1) RETURNING i) SELECT i FROM x;
+  SELECT i FROM added
+$$;
+----
+CACHE would skip what route "kept" writes
+
+statement error
+CREATE ROUTE kept GET '/kept' CACHE TTL '30s' AS UPDATE seen SET i = 2 RETURNING i;
+----
+CACHE would skip what route "kept" writes
+
+# Assistants may call a tool that is marked read-only without asking
+statement ok
+CREATE ROUTE reads GET '/reads' MCP TOOL 'Reads' AS WITH s AS (SELECT i FROM seen) SELECT count(*) AS n FROM s;
+
+statement ok
+CREATE ROUTE writes GET '/writes' MCP TOOL 'Writes' AS
+WITH added AS (INSERT INTO seen SELECT coalesce(max(i), 0) + 1 FROM seen RETURNING i) SELECT i FROM added;
+
+statement ok
+CREATE ROUTE calls GET '/calls' MCP TOOL 'Calls another server' AS
+SELECT status FROM quackapi_fetch('POST', 'http://127.0.0.1:9/x', '{}');
+
+statement ok
+CREATE SEQUENCE tickets;
+
+statement ok
+CREATE ROUTE counts GET '/counts' MCP TOOL 'Takes a number' AS SELECT nextval('tickets') AS n;
+
+statement ok
+CREATE ROUTE starts GET '/starts' MCP TOOL 'Starts a program' AS SELECT exit_code FROM quackapi_run(['true']);
+
+statement ok
+CREATE ROUTE dispatches GET '/dispatches' MCP TOOL 'Runs SQL' AS
+SELECT quackapi_selfdispatch('DELETE FROM seen').status AS status;
+
+query II
+SELECT tool ->> 'name', tool -> '$.annotations.readOnlyHint'
+FROM (SELECT unnest((decode(body)::JSON -> '$.result.tools')::JSON[]) AS tool
+      FROM quackapi_request('POST', '/mcp', '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'))
+ORDER BY ALL;
+----
+calls	false
+counts	false
+dispatches	false
+reads	true
+starts	false
+writes	false
+
+# The API description names the errors of a write
+query II
+SELECT p, (decode(body)::JSON -> ('$.paths."' || p || '".get.responses')) ->> '$."409".description'
+FROM quackapi_request('GET', '/openapi.json'), unnest(['/reads', '/writes']) t(p) ORDER BY p;
+----
+/reads	NULL
+/writes	The write conflicts with another row or request
+
+# An answer that cannot be sent takes the write back, as it does for INSERT ... RETURNING
+statement ok
+CREATE ROUTE late GET '/late' AS
+WITH added AS (INSERT INTO seen VALUES (100) RETURNING i) SELECT i, 999 AS response_status FROM added;
+
+statement ok
+CREATE ROUTE late_script GET '/late_script' AS $$
+  LET added AS WITH x AS (INSERT INTO seen VALUES (101) RETURNING i) SELECT i FROM x;
+  SELECT i, 999 AS response_status FROM added
+$$;
+
+statement ok
+CREATE ROUTE late_insert GET '/late_insert' AS INSERT INTO seen VALUES (102) RETURNING i, 999 AS response_status;
+
+foreach path late late_script late_insert
+
+query I
+SELECT status FROM quackapi_request('GET', '/${path}');
+----
+500
+
+endloop
+
+query I
+SELECT count(*) FROM seen;
+----
+0
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/writes');
+----
+200	[{"i":1}]

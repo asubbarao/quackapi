@@ -1,7 +1,11 @@
 #include "quackapi_http_fetch.hpp"
+#include "quackapi_fetch_threads.hpp"
+#include "quackapi_http_retry.hpp"
 #include "quackapi_queue.hpp"
+#include "quackapi_lane.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_public_address.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_query_log.hpp"
@@ -9,10 +13,12 @@
 #include "quackapi_state.hpp"
 #include "quackapi_tenant.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -27,6 +33,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_file_opener.hpp"
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/parallel/async_result.hpp"
@@ -318,18 +325,17 @@ struct ScopedOutboundContext {
 	ClientContext *previous;
 };
 
-constexpr idx_t MAX_IDLE_PER_HOST = 64;
-constexpr idx_t MAX_IDLE_TOTAL = 256;
+// About as many as are in use at the same time (quackapi_fetch_threads.cpp), or every burst would open connections only
+// to close them again.
+constexpr idx_t MAX_IDLE_PER_HOST = 256;
+constexpr idx_t MAX_IDLE_TOTAL = 512;
 constexpr idx_t MAX_POOL_HOSTS = 256;
 constexpr auto IDLE_POOL_TTL = std::chrono::minutes(5);
-// Concurrency cap when one chunk carries many independent calls. Kept at or below
-// MAX_IDLE_PER_HOST so a fan-out cannot dial more sockets than the pool will keep,
-// which would turn every burst into a churn of one-shot connections.
-constexpr idx_t MAX_OUTBOUND_FANOUT = 32;
 // Read/write: LLM upstreams are slow; the caller cancels. Connect stays short so
 // a dead peer (or CI loopback after stop) fails fast instead of parking a worker.
 constexpr time_t OUTBOUND_TIMEOUT_SECONDS = 600;
 constexpr time_t OUTBOUND_CONNECT_TIMEOUT_SECONDS = 5;
+constexpr int64_t MAX_RETRIES = 10;
 
 void InsertExtraHeaders(HTTPHeaders &headers, const unordered_map<string, string> &extra) {
 	for (auto &kv : extra) {
@@ -348,6 +354,7 @@ QuackapiHttpFetchResult FromResponse(unique_ptr<HTTPResponse> response) {
 	out.reason = std::move(response->reason);
 	out.success = response->Success();
 	out.request_error = response->GetRequestError();
+	out.connection_failed = !out.request_error.empty();
 	out.headers = std::move(response->headers);
 	return out;
 }
@@ -508,7 +515,7 @@ quackapi_httplib::Headers ToHttplibHeaders(const unordered_map<string, string> &
 
 QuackapiHttpFetchResult FromHttplibResponse(const quackapi_httplib::Response &response) {
 	QuackapiHttpFetchResult out;
-	out.status = HTTPUtil::ToStatusCode(response.status);
+	out.status = static_cast<HTTPStatusCode>(response.status); // also one that DuckDB has no name for, such as 999
 	out.body = response.body;
 	out.reason = response.reason;
 	out.success = response.status >= 200 && response.status < 400;
@@ -524,106 +531,177 @@ QuackapiHttpFetchResult FromHttplibResult(const quackapi_httplib::Result &res) {
 	}
 	QuackapiHttpFetchResult out;
 	out.request_error = quackapi_httplib::to_string(res.error());
+	switch (res.error()) {
+	case quackapi_httplib::Error::Connection:
+	case quackapi_httplib::Error::ConnectionTimeout:
+	case quackapi_httplib::Error::ConnectionClosed:
+	case quackapi_httplib::Error::Read:
+	case quackapi_httplib::Error::Write:
+		out.connection_failed = true;
+		break;
+	default:
+		break;
+	}
 	return out;
 }
 
-int64_t PositiveSetting(ClientContext &context, const string &name, int64_t fallback);
-
 constexpr const char *BODY_TOO_LARGE = "response body exceeds quackapi_max_response_bytes";
+constexpr const char *HTTPS_ADVICE = "Send it to a proxy next to quackapi over http://, which passes it on over https";
 
-//! The largest answer that a call made by this query may bring back.
-idx_t MaxResponseBytes(ClientContext &context) {
-	int64_t serving_timeout = 0, response_limit = 0;
-	if (!QuackapiGetServingBudget(context, serving_timeout, response_limit)) {
-		response_limit = PositiveSetting(context, "quackapi_max_response_bytes", 16 * 1024 * 1024);
-	}
-	return NumericCast<idx_t>(response_limit);
+void SetTimeouts(quackapi_httplib::Client &client, int64_t total_ms, int64_t idle_ms) {
+	client.set_max_timeout(static_cast<time_t>(total_ms));
+	client.set_read_timeout(static_cast<time_t>(idle_ms / 1000), static_cast<time_t>((idle_ms % 1000) * 1000));
+	client.set_write_timeout(static_cast<time_t>(idle_ms / 1000), static_cast<time_t>((idle_ms % 1000) * 1000));
+	const auto connect_ms = std::min<int64_t>(idle_ms, OUTBOUND_CONNECT_TIMEOUT_SECONDS * 1000);
+	client.set_connection_timeout(static_cast<time_t>(connect_ms / 1000),
+	                              static_cast<time_t>((connect_ms % 1000) * 1000));
 }
 
-//! Send `request` on a pooled plain-HTTP client for `origin`, then return the
+//! Looks up where a public_only request goes. Returns an error, or "".
+string RequirePublic(const QuackapiHttpRequest &request, QuackapiAddress &address, string &ip) {
+	string error;
+	bool refused;
+	if (QuackapiParseAddress(request.url, request.caller + " url with public_only", address, error)) {
+		QuackapiResolveAddress(address.host, false, ip, refused, error);
+	}
+	return error;
+}
+
+//! The request with its url checked and normalized, or an error.
+string Normalize(QuackapiHttpRequest &request) {
+	string url, error;
+	if (!NormalizeFetchURL(request.url, request.caller, url, error)) {
+		return error;
+	}
+	if (!IsSupportedScheme(url)) {
+		return request.caller + " url must use http:// or https://";
+	}
+	if (request.content_type.find_first_of("\r\n") != string::npos) {
+		// httplib would leave it out and send text/plain.
+		return request.caller + " content_type must not have a line break in it";
+	}
+	if (request.content_type.empty() && !request.body.empty()) {
+		request.content_type = "application/octet-stream";
+	}
+	for (auto it = request.headers.begin(); it != request.headers.end();) {
+		// httplib refuses these only after waiting for an answer, and httpfs sends a line break as it is.
+		if (!quackapi_httplib::detail::fields::is_field_valid(it->first, it->second)) {
+			return quackapi_httplib::to_string(quackapi_httplib::Error::InvalidHeaders);
+		}
+		// They describe the body as it is sent. Others would make a part of it the next request.
+		const bool framing =
+		    StringUtil::CIEquals(it->first, "content-length") || StringUtil::CIEquals(it->first, "transfer-encoding");
+		it = framing ? request.headers.erase(it) : std::next(it);
+	}
+	request.url = std::move(url);
+	return string();
+}
+
+QuackapiHttpFetchResult Failed(string error) {
+	QuackapiHttpFetchResult out;
+	out.request_error = std::move(error);
+	return out;
+}
+
+//! Send a normalized request on a pooled plain-HTTP client, then return the
 //! client to the pool. The client is only recycled when the transport stayed
 //! healthy — a broken socket must not be handed to the next request.
-QuackapiHttpFetchResult SendPooled(const string &origin, quackapi_httplib::Request request) {
-	for (auto &header : request.headers) {
-		// httplib refuses these too, but only after waiting for an answer to what it did not send.
-		if (!quackapi_httplib::detail::fields::is_field_valid(header.first, header.second)) {
-			QuackapiHttpFetchResult out;
-			out.request_error = quackapi_httplib::to_string(quackapi_httplib::Error::InvalidHeaders);
-			return out;
+QuackapiHttpFetchResult ExchangePooled(const QuackapiHttpRequest &call, const QuackapiPlainExchange &exchange) {
+	string origin, pool_key, ip;
+	QuackapiAddress address;
+	quackapi_httplib::Request request;
+	request.method = call.method;
+	if (call.public_only) {
+		auto error = RequirePublic(call, address, ip);
+		if (!error.empty()) {
+			return Failed(error);
 		}
+		const bool v6 = address.host.find(':') != string::npos;
+		origin = "http://" + (v6 ? "[" + address.host + "]" : address.host) + ":" + std::to_string(address.port);
+		request.path = address.path;
+		// A connection to one address is never used for another that the name later stands for.
+		pool_key = origin + " (" + ip + ")";
+	} else {
+		SplitURL(call.url, origin, request.path);
+		pool_key = origin;
 	}
-	// Counted as it arrives and after decompression: a small answer can unpack to a huge one.
-	const auto max_bytes = outbound_context ? MaxResponseBytes(*outbound_context) : CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
-	string body;
-	bool too_large = false;
+	request.headers = ToHttplibHeaders(call.headers);
+	if (!call.content_type.empty()) {
+		request.set_header("Content-Type", call.content_type);
+	}
+	request.body = call.body;
+	bool broken_off = false;
 	quackapi_httplib::Response head;
 	request.response_handler = [&](const quackapi_httplib::Response &response) {
 		head.status = response.status;
 		head.reason = response.reason;
 		head.headers = response.headers;
-		return true;
+		broken_off = exchange.head && !exchange.head(response.status);
+		return !broken_off;
 	};
 	request.content_receiver = [&](const char *data, size_t size, size_t, size_t) {
-		too_large = size > max_bytes - body.size();
-		if (!too_large) {
-			body.append(data, size);
-		}
-		return !too_large;
+		broken_off = !exchange.body(data, size);
+		return !broken_off;
 	};
 	unique_ptr<quackapi_httplib::Client> client;
 	bool reused = false;
 	{
 		auto &pool = ConnectionPool::Get();
 		std::lock_guard<std::mutex> guard(pool.lock);
-		auto &host = PoolHost(pool, origin);
+		auto &host = PoolHost(pool, pool_key);
 		if (!host.plain_idle.empty()) {
 			client = std::move(host.plain_idle.back().client);
 			host.plain_idle.pop_back();
+			// Something to read, or the end: the other server closed it, or sent more than its answer, which would be
+			// taken for the next one.
+			reused = client->socket() != INVALID_SOCKET &&
+			         quackapi_httplib::detail::select_read(client->socket(), 0, 0) == 0;
+			if (!reused) {
+				client.reset();
+			}
+		}
+		if (reused) {
 			host.reused++;
-			reused = true;
 		} else {
 			host.dialed++;
 		}
 	}
 	if (!client) {
 		client = DialPlain(origin);
+		if (call.public_only) {
+			client->set_hostname_addr_map({{address.host, ip}});
+			client->set_follow_location(false);
+		}
 	}
-	// Reset on every checkout: a previous request's short deadline must not leak.
-	const auto timeout_ms = QuackapiRemainingTimeoutMillis(OUTBOUND_TIMEOUT_SECONDS * 1000);
-	client->set_max_timeout(static_cast<time_t>(timeout_ms));
-	client->set_read_timeout(static_cast<time_t>(timeout_ms / 1000), static_cast<time_t>((timeout_ms % 1000) * 1000));
-	client->set_write_timeout(static_cast<time_t>(timeout_ms / 1000), static_cast<time_t>((timeout_ms % 1000) * 1000));
-	const auto connect_ms = std::min<int64_t>(timeout_ms, OUTBOUND_CONNECT_TIMEOUT_SECONDS * 1000);
-	client->set_connection_timeout(static_cast<time_t>(connect_ms / 1000),
-	                               static_cast<time_t>((connect_ms % 1000) * 1000));
+	// On every checkout: a previous request's short deadline must not leak.
+	SetTimeouts(*client, exchange.total_ms, exchange.idle_ms);
 
+	// When this throws, the client goes too; a half-written socket is not reusable.
 	QuackapiHttpFetchResult result;
 	bool healthy = false;
-	try {
-		unique_ptr<QuackapiCancellationGuard> cancellation;
-		if (outbound_context) {
-			cancellation = make_uniq<QuackapiCancellationGuard>(*outbound_context, [&client]() { client->stop(); });
+	{
+		struct Stoppable {
+			const std::function<void(std::function<void()>)> &tell;
+			~Stoppable() {
+				if (tell) {
+					tell(nullptr);
+				}
+			}
+		} stoppable {exchange.on_stoppable};
+		if (exchange.on_stoppable) {
+			exchange.on_stoppable([&client]() { client->stop(); });
 		}
 		request.start_time_ = std::chrono::steady_clock::now(); // the time limit counts from here
 		auto res = client->send(request);
-		healthy =
-		    res.error() == quackapi_httplib::Error::Success && !(outbound_context && outbound_context->IsInterrupted());
-		result = too_large ? FromHttplibResponse(head) : FromHttplibResult(res);
-		if (too_large) {
-			result.request_error = BODY_TOO_LARGE;
-		} else {
-			result.body = std::move(body);
-		}
-	} catch (...) {
-		// Drop the client on the floor; a half-written socket is not reusable.
-		throw;
+		healthy = res.error() == quackapi_httplib::Error::Success;
+		result = broken_off ? FromHttplibResponse(head) : FromHttplibResult(res);
 	}
 	result.reused_connection = reused;
 
 	if (healthy) {
 		auto &pool = ConnectionPool::Get();
 		std::lock_guard<std::mutex> guard(pool.lock);
-		auto &host = PoolHost(pool, origin);
+		auto &host = PoolHost(pool, pool_key);
 		if (host.plain_idle.size() < MAX_IDLE_PER_HOST && TotalIdleClients(pool) < MAX_IDLE_TOTAL) {
 			host.plain_idle.push_back(PooledPlain {std::move(client)});
 		}
@@ -635,15 +713,15 @@ QuackapiHttpFetchResult SendPooled(const string &origin, quackapi_httplib::Reque
 //! curl_httpfs the operator wants used). The two-argument HTTPUtil::Request
 //! reuses the client we pass instead of constructing a throwaway one.
 template <class BUILD>
-QuackapiHttpFetchResult WithUtilClient(DatabaseInstance &db, const string &url, BUILD &&build) {
+QuackapiHttpFetchResult WithUtilClient(DatabaseInstance &db, const QuackapiHttpRequest &call, BUILD &&build) {
 	auto &http_util = HTTPUtil::Get(db);
 	string origin, path;
-	SplitURL(url, origin, path);
+	SplitURL(call.url, origin, path);
 	const auto key = http_util.GetName() + "|" + origin;
 
 	unique_ptr<HTTPClient> client;
 	bool reused = false;
-	{
+	if (!call.public_only) {
 		auto &pool = ConnectionPool::Get();
 		std::lock_guard<std::mutex> guard(pool.lock);
 		auto &host = PoolHost(pool, key);
@@ -657,15 +735,20 @@ QuackapiHttpFetchResult WithUtilClient(DatabaseInstance &db, const string &url, 
 		}
 	}
 
-	auto params = http_util.InitializeParameters(db, url);
-	params->keep_alive = true;
 	const auto timeout_ms = QuackapiRemainingTimeoutMillis(OUTBOUND_TIMEOUT_SECONDS * 1000);
-	params->timeout = timeout_ms / 1000;
-	params->timeout_usec = (timeout_ms % 1000) * 1000;
+	auto params = call.public_only ? QuackapiCheckedHttpParams(db, http_util, call.url, timeout_ms)
+	                               : http_util.InitializeParameters(db, call.url);
+	params->keep_alive = !call.public_only;
+	params->follow_location = false;
+	// curl_httpfs and httpfs read whole seconds only, and 0 as no limit.
+	params->timeout = (timeout_ms + 999) / 1000;
+	params->timeout_usec = 0;
+	// Our own tries end with the query. Those of DuckDB's client cannot be interrupted.
+	params->retries = 0;
 	auto result = build(http_util, *params, client);
 	result.reused_connection = reused;
 
-	if (client && result.request_error.empty()) {
+	if (client && result.request_error.empty() && !call.public_only) {
 		auto &pool = ConnectionPool::Get();
 		std::lock_guard<std::mutex> guard(pool.lock);
 		auto &host = PoolHost(pool, key);
@@ -682,112 +765,211 @@ QuackapiHttpFetchResult WithUtilClient(DatabaseInstance &db, const string &url, 
 // Public API
 //===--------------------------------------------------------------------===//
 
-QuackapiHttpFetchResult QuackapiHttpFetch::PostPlain(const string &url, const string &body, const string &content_type,
-                                                     const unordered_map<string, string> &extra_headers) {
-	// The vendored httplib implements POST, so plain HTTP needs no companion
-	// extension at all — unlike the HTTPUtil path in Post().
-	string origin, path;
-	SplitURL(url, origin, path);
-	quackapi_httplib::Request request;
-	request.method = "POST";
-	request.path = path;
-	request.headers = ToHttplibHeaders(extra_headers);
-	request.set_header("Content-Type", content_type.empty() ? "application/octet-stream" : content_type);
-	request.body = body;
-	return SendPooled(origin, std::move(request));
+QuackapiHttpFetchResult QuackapiExchangePlain(const QuackapiHttpRequest &request,
+                                              const QuackapiPlainExchange &exchange) {
+	auto call = request;
+	auto error = Normalize(call);
+	if (error.empty() && !IsPlainHTTP(call.url)) {
+		error = call.caller + " url must use http://";
+	}
+	return error.empty() ? ExchangePooled(call, exchange) : Failed(error);
 }
 
-QuackapiHttpFetchResult QuackapiHttpFetch::Post(DatabaseInstance &db, const string &url, const string &body,
-                                                const string &content_type,
-                                                const unordered_map<string, string> &extra_headers) {
-	string fetch_url, url_error;
-	if (!NormalizeFetchURL(url, "quackapi_post", fetch_url, url_error)) {
-		QuackapiHttpFetchResult out;
-		out.request_error = url_error;
-		return out;
-	}
-	if (!IsSupportedScheme(fetch_url)) {
-		QuackapiHttpFetchResult out;
-		out.request_error = "quackapi_post url must use http:// or https://";
-		return out;
-	}
-	if (content_type.find_first_of("\r\n") != string::npos) {
-		// httplib would leave it out and send text/plain.
-		QuackapiHttpFetchResult out;
-		out.request_error = "quackapi_post content_type must not have a line break in it";
-		return out;
-	}
-	if (IsPlainHTTP(fetch_url)) {
-		return PostPlain(fetch_url, body, content_type, extra_headers);
-	}
-
-	// Built-In HTTPLibClient does not implement POST (http_util.cpp). Surface a
-	// clear error pointing operators at curl_httpfs / httpfs rather than a raw
-	// NotImplementedException deep in the client.
-	auto &util = HTTPUtil::Get(db);
-	const auto util_name = util.GetName();
-	if (util_name == "Built-In") {
-		throw InvalidConfigurationException(
-		    "quackapi outbound POST over https requires an HTTP client with full method support. "
-		    "LOAD curl_httpfs (recommended) or LOAD httpfs, then retry. Active HTTPUtil is '%s'.",
-		    util_name);
-	}
-
-	return WithUtilClient(db, fetch_url, [&](HTTPUtil &http_util, HTTPParams &params, unique_ptr<HTTPClient> &client) {
-		HTTPHeaders headers(db);
-		if (!content_type.empty()) {
-			headers.Insert("Content-Type", content_type);
+QuackapiHttpFetchResult QuackapiHttpFetch::SendPlain(const QuackapiHttpRequest &request) {
+	// Counted as it arrives and after decompression: a small answer can unpack to a huge one.
+	const auto max_bytes =
+	    outbound_context ? QuackapiMaxResponseBytes(*outbound_context) : CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
+	string body;
+	bool too_large = false;
+	QuackapiPlainExchange exchange;
+	exchange.body = [&](const char *data, size_t size) {
+		too_large = size > max_bytes - body.size();
+		if (!too_large) {
+			body.append(data, size);
 		}
-		InsertExtraHeaders(headers, extra_headers);
-		PostRequestInfo request(fetch_url, headers, params, const_data_ptr_cast(body.data()), body.size());
-		request.try_request = true;
-		return FromResponse(http_util.Request(request, client));
+		return !too_large;
+	};
+	unique_ptr<QuackapiCancellationGuard> cancellation;
+	if (outbound_context) {
+		exchange.on_stoppable = [&](std::function<void()> stop) {
+			cancellation = stop ? make_uniq<QuackapiCancellationGuard>(*outbound_context, std::move(stop)) : nullptr;
+		};
+	}
+	exchange.total_ms = exchange.idle_ms = QuackapiRemainingTimeoutMillis(OUTBOUND_TIMEOUT_SECONDS * 1000);
+	auto result = QuackapiExchangePlain(request, exchange);
+	if (too_large) {
+		result.request_error = BODY_TOO_LARGE;
+	} else {
+		result.body = std::move(body);
+	}
+	return result;
+}
+
+//! Turns `call` into the one that `answer` redirects to. False when it does not redirect.
+static bool FollowRedirect(QuackapiHttpRequest &call, const QuackapiHttpFetchResult &answer) {
+	namespace http = quackapi_httplib::detail;
+	const auto status = static_cast<int>(answer.status);
+	const bool redirect = (status >= 301 && status <= 303) || status == 307 || status == 308;
+	http::UrlComponents from, to;
+	if (!redirect || !answer.headers.HasHeader("Location") || !http::parse_url(call.url, from) ||
+	    !http::parse_redirect_target(answer.headers.GetHeaderValue("Location"), from.path + from.query, to)) {
+		return false;
+	}
+	if (to.host.empty()) {
+		to.host = from.host;
+		to.port = from.port;
+	}
+	auto origin = [&](const http::UrlComponents &url) {
+		const auto scheme = url.scheme.empty() ? from.scheme : url.scheme;
+		const auto host = url.host.find(':') == string::npos ? url.host : "[" + url.host + "]";
+		return scheme + "://" + host + ":" + (!url.port.empty() ? url.port : scheme == "https" ? "443" : "80");
+	};
+	if (!StringUtil::CIEquals(origin(from), origin(to))) {
+		for (auto it = call.headers.begin(); it != call.headers.end();) {
+			it = http::is_for_any_host(it->first) ? std::next(it) : call.headers.erase(it);
+		}
+	}
+	if ((status == 303 && call.method != "HEAD") || (status < 303 && call.method == "POST")) {
+		call.method = "GET";
+		call.body.clear();
+		call.content_type.clear();
+	}
+	call.url = origin(to) + to.path + to.query;
+	return true;
+}
+
+static QuackapiHttpFetchResult SendTls(DatabaseInstance &db, const QuackapiHttpRequest &call);
+
+QuackapiHttpFetchResult QuackapiHttpFetch::Send(DatabaseInstance &db, const QuackapiHttpRequest &request) {
+	auto call = request;
+	// httplib follows redirects on its own. DuckDB's client would take the caller's keys along to any other host.
+	for (idx_t redirects = 0;; redirects++) {
+		const auto error = Normalize(call);
+		if (!error.empty()) {
+			return Failed(error);
+		}
+		if (IsPlainHTTP(call.url)) {
+			return SendPlain(call);
+		}
+		auto result = SendTls(db, call);
+		if (call.public_only || redirects == CPPHTTPLIB_REDIRECT_MAX_COUNT || !FollowRedirect(call, result)) {
+			return result;
+		}
+		// The limit of each https call is rounded up to a second.
+		if (std::chrono::steady_clock::now() >= QuackapiCurrentDeadline()) {
+			return Failed("Timeout was reached");
+		}
+	}
+}
+
+static QuackapiHttpFetchResult SendTls(DatabaseInstance &db, const QuackapiHttpRequest &call) {
+	// The Built-In client has no TLS and only GET (http_util.cpp). Point at curl_httpfs /
+	// httpfs rather than fail deep in the client.
+	const auto util_name = HTTPUtil::Get(db).GetName();
+	if (util_name == "Built-In") {
+		throw InvalidConfigurationException(
+		    "quackapi outbound %s over https requires an HTTP client with full method support and TLS. "
+		    "LOAD curl_httpfs (recommended) or LOAD httpfs, then retry. Active HTTPUtil is '%s'.",
+		    call.method, util_name);
+	}
+	if (call.method == "PATCH") {
+		return Failed("DuckDB's HTTP client cannot send PATCH over https. " + string(HTTPS_ADVICE));
+	}
+	if (!call.body.empty() && call.method != "POST" && call.method != "PUT") {
+		return Failed("DuckDB's HTTP client cannot send a body with " + call.method + " over https. " +
+		              string(HTTPS_ADVICE));
+	}
+	if (call.public_only) {
+		// The client looks the name up again. An internal service that a changed answer points to still gets nothing:
+		// it would have to present a valid certificate for the public host first.
+		QuackapiAddress address;
+		string ip;
+		const auto error = RequirePublic(call, address, ip);
+		if (!error.empty()) {
+			return Failed(error);
+		}
+	}
+
+	return WithUtilClient(db, call, [&](HTTPUtil &http_util, HTTPParams &params, unique_ptr<HTTPClient> &client) {
+		HTTPHeaders headers(db);
+		if (!call.content_type.empty()) {
+			headers.Insert("Content-Type", call.content_type);
+		}
+		InsertExtraHeaders(headers, call.headers);
+		auto send = [&](BaseRequest &info) {
+			info.try_request = true;
+			return FromResponse(http_util.Request(info, client));
+		};
+		const auto body = const_data_ptr_cast(call.body.data());
+		if (call.method == "POST") {
+			PostRequestInfo info(call.url, headers, params, body, call.body.size());
+			return send(info);
+		}
+		if (call.method == "PUT") {
+			PutRequestInfo info(call.url, headers, params, body, call.body.size(), call.content_type);
+			return send(info);
+		}
+		if (call.method == "DELETE") {
+			DeleteRequestInfo info(call.url, headers, params);
+			return send(info);
+		}
+		if (call.method == "HEAD") {
+			HeadRequestInfo info(call.url, headers, params);
+			return send(info);
+		}
+		if (call.method == "OPTIONS") {
+			OptionsRequestInfo info(call.url, headers, params);
+			return send(info);
+		}
+		GetRequestInfo info(call.url, headers, params, nullptr, nullptr);
+		return send(info);
 	});
 }
 
-QuackapiHttpFetchResult QuackapiHttpFetch::Get(DatabaseInstance &db, const string &url,
-                                               const unordered_map<string, string> &extra_headers) {
-	string fetch_url, url_error;
-	if (!NormalizeFetchURL(url, "quackapi_get", fetch_url, url_error)) {
-		QuackapiHttpFetchResult out;
-		out.request_error = url_error;
-		return out;
+namespace {
+
+//! The database's settings, with the check of certificates on.
+class CheckingOpener : public DatabaseFileOpener {
+public:
+	explicit CheckingOpener(DatabaseInstance &db) : DatabaseFileOpener(db) {
 	}
-	if (!IsSupportedScheme(fetch_url)) {
-		QuackapiHttpFetchResult out;
-		out.request_error = "quackapi_get url must use http:// or https://";
-		return out;
+	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result) override {
+		auto found = DatabaseFileOpener::TryGetCurrentSetting(key, result);
+		auto &name = key.GetIdentifierName();
+		if (found && (name == "enable_server_cert_verification" || name == "enable_curl_server_cert_verification")) {
+			result = Value::BOOLEAN(true);
+			checks = true;
+		}
+		return found;
 	}
-	if (IsPlainHTTP(fetch_url)) {
-		// The vendored httplib implements GET, so plain HTTP needs no companion
-		// extension at all — unlike the HTTPUtil path below.
-		string origin;
-		quackapi_httplib::Request request;
-		request.method = "GET";
-		SplitURL(fetch_url, origin, request.path);
-		request.headers = ToHttplibHeaders(extra_headers);
-		return SendPooled(origin, std::move(request));
+	SettingLookupResult TryGetCurrentSetting(const Identifier &key, Value &result, FileOpenerInfo &) override {
+		return TryGetCurrentSetting(key, result);
 	}
 
-	// The vendored httplib is built without OpenSSL, so the Built-In client
-	// cannot do TLS. Surface a clear error pointing operators at curl_httpfs /
-	// httpfs rather than a raw connect failure deep in the client.
-	auto &util = HTTPUtil::Get(db);
-	const auto util_name = util.GetName();
-	if (util_name == "Built-In") {
-		throw InvalidConfigurationException(
-		    "quackapi outbound GET over https requires an HTTP client with TLS support. "
-		    "LOAD curl_httpfs (recommended) or LOAD httpfs, then retry. Active HTTPUtil is '%s'.",
-		    util_name);
-	}
+	//! The client has read one of these settings.
+	bool checks = false;
+};
 
-	return WithUtilClient(db, fetch_url, [&](HTTPUtil &http_util, HTTPParams &params, unique_ptr<HTTPClient> &client) {
-		HTTPHeaders headers(db);
-		InsertExtraHeaders(headers, extra_headers);
-		GetRequestInfo request(fetch_url, headers, params, nullptr, nullptr);
-		request.try_request = true;
-		return FromResponse(http_util.Request(request, client));
-	});
+} // namespace
+
+unique_ptr<HTTPParams> QuackapiCheckedHttpParams(DatabaseInstance &db, HTTPUtil &http_util, const string &url,
+                                                 int64_t timeout_ms) {
+	CheckingOpener opener(db);
+	// Its member has another name since DuckDB 2.0.1.
+	FileOpenerInfo info {url};
+	auto params = http_util.InitializeParameters(&opener, &info);
+	if (!opener.checks) {
+		// httpfs refuses every request after this, so only for a client without those settings.
+		params->override_verify_ssl = true;
+		params->verify_ssl = true;
+	}
+	// curl_httpfs and httpfs read whole seconds only, and 0 as no limit.
+	params->timeout = NumericCast<uint64_t>(MaxValue<int64_t>(1, (timeout_ms + 999) / 1000));
+	params->timeout_usec = 0;
+	params->retries = 0;
+	params->keep_alive = false;
+	params->follow_location = false;
+	return params;
 }
 
 QuackapiHttpFetchResult QuackapiHttpFetch::Trusted(DatabaseInstance &db, const string &url, const string *form,
@@ -842,15 +1024,7 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Trusted(DatabaseInstance &db, const s
 		out.request_error = "https needs an HTTP client with TLS: LOAD httpfs or curl_httpfs";
 		return out;
 	}
-	auto params = http_util.InitializeParameters(db, fetch_url);
-	params->timeout = timeout_ms / 1000;
-	params->timeout_usec = (timeout_ms % 1000) * 1000;
-	params->retries = 0;
-	params->keep_alive = false;
-	params->follow_location = false;
-	// httpfs checks certificates only when asked to; never inherit that setting here.
-	params->override_verify_ssl = true;
-	params->verify_ssl = true;
+	auto params = QuackapiCheckedHttpParams(db, http_util, fetch_url, timeout_ms);
 	HTTPHeaders headers(db);
 	InsertExtraHeaders(headers, extra_headers);
 	unique_ptr<HTTPClient> client;
@@ -860,9 +1034,25 @@ QuackapiHttpFetchResult QuackapiHttpFetch::Trusted(DatabaseInstance &db, const s
 		request.try_request = true;
 		out = FromResponse(http_util.Request(request, client));
 	} else {
-		GetRequestInfo request(fetch_url, headers, *params, nullptr, nullptr);
+		// Read here, because the client would first take an endless answer into memory, or wait for a slow one.
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+		string body;
+		bool late = false;
+		GetRequestInfo request(
+		    fetch_url, headers, *params, [](const HTTPResponse &) { return true; },
+		    [&](const_data_ptr_t data, idx_t size) {
+			    body.append(const_char_ptr_cast(data), size);
+			    late = std::chrono::steady_clock::now() > deadline;
+			    return body.size() <= max_bytes && !late;
+		    });
 		request.try_request = true;
 		out = FromResponse(http_util.Request(request, client));
+		if (!body.empty()) {
+			out.body = std::move(body);
+		}
+		if (late) {
+			out.request_error = "the answer took too long";
+		}
 	}
 	if (out.body.size() > max_bytes) {
 		out.body.clear();
@@ -911,9 +1101,7 @@ void QuackapiHttpFetch::ResetPool() {
 // SQL surface
 //===--------------------------------------------------------------------===//
 
-namespace {
-
-LogicalType FetchResultType() {
+LogicalType QuackapiReceiptType() {
 	child_list_t<LogicalType> children;
 	children.emplace_back("status", LogicalType::INTEGER);
 	children.emplace_back("reason", LogicalType::VARCHAR);
@@ -927,10 +1115,13 @@ LogicalType FetchResultType() {
 	column_fields.emplace_back("type", LogicalType::TYPE());
 	children.emplace_back("columns", LogicalType::LIST(LogicalType::STRUCT(std::move(column_fields))));
 	children.emplace_back("rows", LogicalType::LIST(LogicalType::VARIANT()));
+	children.emplace_back("started_at", LogicalType::TIMESTAMP_TZ);
+	children.emplace_back("elapsed_ms", LogicalType::DOUBLE);
+	children.emplace_back("attempts", LogicalType::INTEGER);
 	return LogicalType::STRUCT(std::move(children));
 }
 
-Value ToValue(const QuackapiHttpFetchResult &result) {
+Value QuackapiReceiptValue(const QuackapiHttpFetchResult &result) {
 	vector<Value> header_keys;
 	vector<Value> header_values;
 	for (auto &entry : result.headers) {
@@ -952,8 +1143,39 @@ Value ToValue(const QuackapiHttpFetchResult &result) {
 	children.emplace_back("body_blob", Value::BLOB_RAW(result.body));
 	children.emplace_back("columns", result.typed_result.columns);
 	children.emplace_back("rows", result.typed_result.rows);
+	children.emplace_back("started_at", result.was_started ? Value::TIMESTAMPTZ(timestamp_tz_t(result.started_at))
+	                                                       : Value(LogicalType::TIMESTAMP_TZ));
+	children.emplace_back("elapsed_ms",
+	                      result.was_started ? Value::DOUBLE(result.elapsed_ms) : Value(LogicalType::DOUBLE));
+	children.emplace_back("attempts", Value::INTEGER(result.attempts));
 	return Value::STRUCT(std::move(children));
 }
+
+int64_t QuackapiPositiveSetting(ClientContext &context, const string &name, int64_t fallback) {
+	Value setting;
+	if (!context.TryGetCurrentSetting(Identifier(name), setting) || setting.IsNull()) {
+		return fallback;
+	}
+	const auto value = setting.GetValue<int64_t>();
+	if (value <= 0) {
+		throw InvalidInputException("%s must be > 0", name);
+	}
+	return value;
+}
+
+int64_t QuackapiNonNegativeSetting(ClientContext &context, const string &name, int64_t fallback) {
+	Value setting;
+	if (!context.TryGetCurrentSetting(Identifier(name), setting) || setting.IsNull()) {
+		return fallback;
+	}
+	const auto value = setting.GetValue<int64_t>();
+	if (value < 0) {
+		throw InvalidInputException("%s must be >= 0", name);
+	}
+	return value;
+}
+
+namespace {
 
 //! MAP(VARCHAR, VARCHAR) argument → header map. NULL / missing = no extras.
 unordered_map<string, string> HeadersFromValue(const Value &value) {
@@ -964,13 +1186,48 @@ unordered_map<string, string> HeadersFromValue(const Value &value) {
 	auto &entries = MapValue::GetChildren(value);
 	for (auto &entry : entries) {
 		auto &kv = StructValue::GetChildren(entry);
-		if (kv.size() != 2 || kv[0].IsNull()) {
+		// A header without a value is not sent, so that 'Bearer ' || $token can be left out.
+		if (kv.size() != 2 || kv[0].IsNull() || kv[1].IsNull()) {
 			continue;
 		}
-		out[kv[0].ToString()] = kv[1].IsNull() ? string() : kv[1].ToString();
+		out[kv[0].ToString()] = kv[1].ToString();
 	}
 	return out;
 }
+
+using lane_gate_t = std::shared_ptr<QuackapiLaneGate>;
+
+QuackapiHttpFetchResult NotSent(const QuackapiLaneGate &gate) {
+	QuackapiHttpFetchResult receipt;
+	receipt.request_error = "Not sent: lane \"" + gate.Limits().name + "\" had no free turn before the deadline";
+	return receipt;
+}
+
+//! The caller's deadline, tightened by the session's quackapi_http_timeout_ms. Outside a served
+//! request there is no other deadline, so this is what stops a call to a peer that went silent.
+//! The deadline is read from the connection too: a call evaluated on a DuckDB worker thread
+//! (a parallel scan) never sees the request thread's deadline.
+std::chrono::steady_clock::time_point OutboundDeadline(ClientContext &context, int64_t call_timeout_ms = 0) {
+	// A sum that is past the end of the clock would be in the past.
+	const auto timeout_ms = std::min<int64_t>(
+	    call_timeout_ms > 0 ? call_timeout_ms : QuackapiHttpTimeoutMs(context, Value()), 1000LL * 86400 * 365);
+	return std::min(QuackapiContextDeadline(context),
+	                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
+}
+
+//! Restores the calling thread's deadline when an inline request returns or throws.
+struct ScopedOutboundDeadline {
+	explicit ScopedOutboundDeadline(std::chrono::steady_clock::time_point deadline)
+	    : previous(QuackapiCurrentDeadline()) {
+		QuackapiSetCurrentDeadline(deadline);
+	}
+	explicit ScopedOutboundDeadline(ClientContext &context) : ScopedOutboundDeadline(OutboundDeadline(context)) {
+	}
+	~ScopedOutboundDeadline() {
+		QuackapiSetCurrentDeadline(previous);
+	}
+	std::chrono::steady_clock::time_point previous;
+};
 
 //! Issue one independent outbound call per row of a chunk, CONCURRENTLY.
 //!
@@ -988,62 +1245,15 @@ unordered_map<string, string> HeadersFromValue(const Value &value) {
 //!
 //! The single-request case — what a route handler doing one upstream call per
 //! request looks like — stays fully inline. No thread is created for it.
-//! The caller's deadline, tightened by the session's quackapi_http_timeout_ms. Outside a served
-//! request there is no other deadline, so this is what stops a call to a peer that went silent.
-//! The deadline is read from the connection too: a call evaluated on a DuckDB worker thread
-//! (a parallel scan) never sees the request thread's deadline.
-std::chrono::steady_clock::time_point OutboundDeadline(ClientContext &context, int64_t call_timeout_ms = 0) {
-	auto deadline = QuackapiContextDeadline(context);
-	Value setting;
-	if (call_timeout_ms > 0 ||
-	    (context.TryGetCurrentSetting("quackapi_http_timeout_ms", setting) && !setting.IsNull())) {
-		const auto timeout_ms = call_timeout_ms > 0 ? call_timeout_ms : setting.GetValue<int64_t>();
-		if (timeout_ms <= 0) {
-			throw InvalidInputException("quackapi_http_timeout_ms must be > 0");
-		}
-		deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
-	}
-	return deadline;
-}
-
-//! Restores the calling thread's deadline when an inline request returns or throws.
-struct ScopedOutboundDeadline {
-	explicit ScopedOutboundDeadline(std::chrono::steady_clock::time_point deadline)
-	    : previous(QuackapiCurrentDeadline()) {
-		QuackapiSetCurrentDeadline(deadline);
-	}
-	explicit ScopedOutboundDeadline(ClientContext &context) : ScopedOutboundDeadline(OutboundDeadline(context)) {
-	}
-	~ScopedOutboundDeadline() {
-		QuackapiSetCurrentDeadline(previous);
-	}
-	std::chrono::steady_clock::time_point previous;
-};
-
-//! Scalar callbacks cannot yield a pipeline. Their compatibility adapter uses
-//! the engine's async pool and participates in its drain instead of owning OS threads.
-class OutboundExecutorTask : public BaseExecutorTask {
-public:
-	OutboundExecutorTask(TaskExecutor &executor, std::function<void()> work)
-	    : BaseExecutorTask(executor), work(std::move(work)) {
-	}
-	void ExecuteTask() override {
-		work();
-	}
-	string TaskType() const override {
-		return "QuackapiOutbound";
-	}
-
-private:
-	std::function<void()> work;
-};
-
+//!
+//! `lanes` has the lane of each row, or is empty. `perform` gets the turn that was taken for the row. A row whose turn
+//! never came is answered with "Not sent".
 template <class PERFORM>
-void FanOutRequests(ClientContext &context, idx_t count, const vector<bool> &skip, vector<QuackapiHttpFetchResult> &out,
-                    PERFORM &&perform) {
+void FanOutRequests(ClientContext &context, const vector<bool> &skip, const vector<lane_gate_t> &lanes,
+                    vector<QuackapiHttpFetchResult> &out, PERFORM &&perform) {
 	context.BlockingInterruptCheck();
-	ScopedOutboundDeadline scoped(QuackapiContextDeadline(context));
-	const auto deadline = QuackapiCurrentDeadline();
+	const auto deadline = QuackapiContextDeadline(context);
+	ScopedOutboundDeadline scoped(deadline);
 	auto run_one = [&](idx_t i) {
 		ScopedOutboundDeadline scoped_row(deadline);
 		ScopedOutboundContext context_scope(context);
@@ -1056,159 +1266,198 @@ void FanOutRequests(ClientContext &context, idx_t count, const vector<bool> &ski
 		}
 	};
 
+	std::mutex line_mutex;
+	QuackapiLaneLine line;
 	idx_t active = 0;
-	for (idx_t i = 0; i < count; i++) {
+	for (idx_t i = 0; i < skip.size(); i++) {
 		if (!skip[i]) {
+			line.Add(i, lanes.empty() ? nullptr : lanes[i]);
 			active++;
 		}
 	}
-	if (active == 0) {
-		return;
-	}
-	if (active == 1) {
-		for (idx_t i = 0; i < count; i++) {
-			if (!skip[i]) {
-				run_one(i);
-			}
-		}
-		context.BlockingInterruptCheck();
-		return;
-	}
-
-	const idx_t n_tasks = active < MAX_OUTBOUND_FANOUT ? active : MAX_OUTBOUND_FANOUT;
-	std::atomic<idx_t> cursor {0};
-	TaskExecutor executor(context, TaskSchedulerType::ASYNC);
-	for (idx_t t = 0; t < n_tasks; t++) {
-		executor.ScheduleTask(make_uniq<OutboundExecutorTask>(executor, [&]() {
-			for (;;) {
-				context.BlockingInterruptCheck();
-				const idx_t i = cursor.fetch_add(1);
-				if (i >= count) {
+	// Each piece of work is one row: the next whose lane has room.
+	QuackapiFetchAtOnce(active, [&](idx_t) {
+		while (!context.IsInterrupted()) {
+			idx_t row;
+			QuackapiLaneTurn turn;
+			std::chrono::steady_clock::time_point look_again;
+			{
+				std::lock_guard<std::mutex> guard(line_mutex);
+				if (line.Empty()) {
 					return;
 				}
-				if (!skip[i]) {
-					run_one(i);
+				if (!line.Next(row, turn, look_again)) {
+					if (std::chrono::steady_clock::now() >= deadline) {
+						for (auto &rest : line.TakeRest()) {
+							out[rest.first] = NotSent(*rest.second);
+						}
+						return;
+					}
+					row = DConstants::INVALID_INDEX;
 				}
 			}
-		}));
-	}
-	executor.WorkOnTasks();
+			if (row != DConstants::INVALID_INDEX) {
+				run_one(row);
+				return;
+			}
+			std::this_thread::sleep_until(
+			    std::min(look_again, std::chrono::steady_clock::now() + std::chrono::milliseconds(5)));
+		}
+	});
 	context.BlockingInterruptCheck();
 }
 
-int64_t PositiveSetting(ClientContext &context, const string &name, int64_t fallback);
 void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHttpFetchResult &response,
                         ResponseFormat format, std::chrono::steady_clock::time_point deadline);
 
-//! One quackapi_get or quackapi_post call, from either the scalar or the table form.
-struct OutboundRequest {
-	bool is_post = false;
-	string url;
-	string body;
-	string content_type = "application/json";
+//! One call, from either the scalar or the table form.
+struct OutboundRequest : public QuackapiHttpRequest {
 	ResponseFormat response_format = ResponseFormat::RAW;
-	unordered_map<string, string> headers;
+	//! 0: no limit of its own.
+	int64_t timeout_ms = 0;
+	Value lane_name;
+	//! Set by Prepare().
+	QuackapiLaneUse lane;
+	//! For a call without a lane: its timeout_ms counts from the start of the query's step and covers its retries.
+	std::chrono::steady_clock::time_point call_deadline;
 
-	//! A Content-Type among the headers counts when there is no content_type argument. It is sent once either way.
-	void TakeContentType(bool given) {
-		for (auto it = headers.begin(); it != headers.end();) {
-			if (!StringUtil::CIEquals(it->first, "content-type")) {
-				++it;
-				continue;
-			}
-			if (!given) {
-				content_type = it->second;
-			}
-			it = headers.erase(it);
-		}
+	void Prepare(ClientContext &context) {
+		lane = QuackapiUseLane(context, lane_name);
+		call_deadline = OutboundDeadline(context, timeout_ms);
 	}
 
-	QuackapiHttpFetchResult Perform(ClientContext &context, DatabaseInstance &db,
-	                                std::chrono::steady_clock::time_point deadline) const {
-		auto response = is_post ? QuackapiHttpFetch::Post(db, url, body, content_type, headers)
-		                        : QuackapiHttpFetch::Get(db, url, headers);
-		DecodePostResponse(context, db, response, response_format, deadline);
-		return response;
+	//! In a lane each try has the whole timeout_ms, and what it waits in between ends at the caller's deadline.
+	QuackapiHttpFetchResult Perform(ClientContext &context, DatabaseInstance &db) const {
+		const auto started_at = Timestamp::GetCurrentTimestamp();
+		const auto began = std::chrono::steady_clock::now();
+		QuackapiRetries tries(*this, lane.lane, lane.lane ? QuackapiContextDeadline(context) : call_deadline);
+		while (true) {
+			const auto deadline = lane.lane ? OutboundDeadline(context, timeout_ms) : call_deadline;
+			ScopedOutboundDeadline scoped(deadline);
+			auto response = QuackapiHttpFetch::Send(db, *this);
+			if (tries.WaitForNext(response, [&]() { return context.IsInterrupted(); })) {
+				continue;
+			}
+			context.BlockingInterruptCheck();
+			DecodePostResponse(context, db, response, response_format, deadline);
+			const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - began;
+			response.SetTiming(started_at, elapsed.count(), tries.Sent());
+			return response;
+		}
 	}
 };
 
-//! The timeout_ms argument. NULL means no limit of its own, which callers pass on as 0.
-int64_t CallTimeoutMs(const Value &timeout) {
-	if (timeout.IsNull()) {
-		return 0;
-	}
-	const auto timeout_ms = timeout.GetValue<int64_t>();
-	if (timeout_ms <= 0) {
-		throw InvalidInputException("timeout_ms must be > 0");
-	}
-	return timeout_ms;
+//! The options that every form takes, in the order in which the scalars declare them.
+const vector<pair<const char *, LogicalType>> &FetchOptions() {
+	static const vector<pair<const char *, LogicalType>> options = {
+	    {"response_format", LogicalType::VARCHAR}, {"timeout_ms", LogicalType::BIGINT},
+	    {"retries", LogicalType::BIGINT},          {"retry_unsafe", LogicalType::BOOLEAN},
+	    {"public_only", LogicalType::BOOLEAN},     {"lane", LogicalType::VARCHAR}};
+	return options;
 }
 
-//! The last two arguments are always response_format and timeout_ms; the positional ones are
-//! (url, body[, content_type[, headers]]) for POST and (url[, headers]) for GET.
-template <bool IS_POST>
+using fetch_argument_t = std::function<Value(const char *name)>;
+
+enum class FetchFunction : uint8_t { GET, POST, FETCH };
+
+const char *FunctionName(FetchFunction function) {
+	return function == FetchFunction::GET    ? "quackapi_get"
+	       : function == FetchFunction::POST ? "quackapi_post"
+	                                         : "quackapi_fetch";
+}
+
+//! `argument` gives NULL for one that the call left out.
+OutboundRequest ReadRequest(FetchFunction function, const fetch_argument_t &argument) {
+	OutboundRequest request;
+	request.caller = FunctionName(function);
+	request.url = argument("url").ToString();
+	auto content_type = argument("content_type");
+	if (function == FetchFunction::FETCH) {
+		request.method = QuackapiReadMethod(argument("method").ToString());
+		QuackapiReadBody(argument("body"), request);
+	} else if (function == FetchFunction::POST) {
+		request.method = "POST";
+		request.body = argument("body").ToString();
+		request.content_type = "application/json";
+	}
+	if (function != FetchFunction::GET) {
+		QuackapiReadHeaders(argument("headers"), content_type, request);
+	} else {
+		request.headers = HeadersFromValue(argument("headers"));
+	}
+	auto format = argument("response_format");
+	request.response_format = ParseResponseFormat(format.IsNull() ? "raw" : format.ToString());
+	ApplyResponseAccept(request.headers, request.response_format);
+	const auto timeout = argument("timeout_ms");
+	request.timeout_ms = timeout.IsNull() ? 0 : timeout.GetValue<int64_t>();
+	if (!timeout.IsNull() && request.timeout_ms <= 0) {
+		throw InvalidInputException("timeout_ms must be > 0");
+	}
+	QuackapiReadSendOptions(argument, request);
+	request.lane_name = argument("lane");
+	return request;
+}
+
+//! The names of the arguments before the options: those of quackapi_get and quackapi_post as far as they are given.
+vector<const char *> LeadingArguments(FetchFunction function, idx_t count) {
+	vector<const char *> names;
+	switch (function) {
+	case FetchFunction::GET:
+		names = {"url", "headers"};
+		break;
+	case FetchFunction::POST:
+		names = {"url", "body", "content_type", "headers"};
+		break;
+	case FetchFunction::FETCH:
+		names = {"method", "url", "body", "headers", "content_type"};
+		break;
+	}
+	names.resize(count);
+	return names;
+}
+
+template <FetchFunction FUNCTION>
 void FetchScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	auto &db = *context.db;
 	const auto count = args.size();
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 
+	auto names = LeadingArguments(FUNCTION, args.ColumnCount() - FetchOptions().size());
+	// A NULL in any POST argument skips the row. For the others only a NULL url or method does: they take NULL headers
+	// or a NULL body as none.
+	const idx_t required = FUNCTION == FetchFunction::POST ? names.size() : FUNCTION == FetchFunction::GET ? 1 : 2;
+	for (auto &option : FetchOptions()) {
+		names.push_back(option.first);
+	}
 	vector<bool> skip(count, false);
 	vector<OutboundRequest> requests(count);
-	vector<std::chrono::steady_clock::time_point> deadlines(count);
-	const auto positional_count = args.ColumnCount() - 2;
-	// A NULL in any POST argument skips the row. For GET only a NULL url does: NULL headers mean no extras.
-	const idx_t required_count = IS_POST ? positional_count : 1;
-	const idx_t headers_column = IS_POST ? 3 : 1;
+	vector<lane_gate_t> lanes(count);
 	for (idx_t i = 0; i < count; i++) {
-		for (idx_t col = 0; col < required_count && !skip[i]; col++) {
+		for (idx_t col = 0; col < required && !skip[i]; col++) {
 			skip[i] = args.data[col].GetValue(i).IsNull();
 		}
 		if (skip[i]) {
 			continue;
 		}
-		auto &request = requests[i];
-		request.is_post = IS_POST;
-		auto response_format = args.data[positional_count].GetValue(i);
-		request.response_format = ParseResponseFormat(response_format.IsNull() ? "raw" : response_format.ToString());
-		deadlines[i] = OutboundDeadline(context, CallTimeoutMs(args.data[positional_count + 1].GetValue(i)));
-		request.url = args.data[0].GetValue(i).ToString();
-		if (IS_POST) {
-			request.body = args.data[1].GetValue(i).ToString();
-			if (positional_count > 2) {
-				request.content_type = args.data[2].GetValue(i).ToString();
+		requests[i] = ReadRequest(FUNCTION, [&](const char *name) {
+			for (idx_t col = 0; col < names.size(); col++) {
+				if (StringUtil::Equals(names[col], name)) {
+					return args.data[col].GetValue(i);
+				}
 			}
-		}
-		if (positional_count > headers_column) {
-			request.headers = HeadersFromValue(args.data[headers_column].GetValue(i));
-		}
-		if (IS_POST) {
-			request.TakeContentType(positional_count > 2);
-		}
-		ApplyResponseAccept(request.headers, request.response_format);
+			return Value();
+		});
+		requests[i].Prepare(context);
+		lanes[i] = requests[i].lane.turn;
 	}
 
 	vector<QuackapiHttpFetchResult> out(count);
-	FanOutRequests(context, count, skip, out, [&](idx_t i) {
-		ScopedOutboundDeadline per_call(deadlines[i]);
-		return requests[i].Perform(context, db, deadlines[i]);
-	});
+	FanOutRequests(context, skip, lanes, out, [&](idx_t i) { return requests[i].Perform(context, db); });
 
 	for (idx_t i = 0; i < count; i++) {
-		result.SetValue(i, skip[i] ? Value(FetchResultType()) : ToValue(out[i]));
+		result.SetValue(i, skip[i] ? Value(QuackapiReceiptType()) : QuackapiReceiptValue(out[i]));
 	}
-}
-
-int64_t PositiveSetting(ClientContext &context, const string &name, int64_t fallback) {
-	Value setting;
-	if (!context.TryGetCurrentSetting(Identifier(name), setting) || setting.IsNull()) {
-		return fallback;
-	}
-	const auto value = setting.GetValue<int64_t>();
-	if (value <= 0) {
-		throw InvalidInputException("%s must be > 0", name);
-	}
-	return value;
 }
 
 void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHttpFetchResult &response,
@@ -1216,7 +1465,7 @@ void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHt
 	if (!response.request_error.empty()) {
 		return;
 	}
-	const auto max_bytes = MaxResponseBytes(context);
+	const auto max_bytes = QuackapiMaxResponseBytes(context);
 	if (response.body.size() > max_bytes) {
 		response.request_error = BODY_TOO_LARGE;
 		response.body.clear();
@@ -1263,577 +1512,8 @@ void DecodePostResponse(ClientContext &context, DatabaseInstance &db, QuackapiHt
 	}
 }
 
-int64_t NonNegativeSetting(ClientContext &context, const string &name, int64_t fallback) {
-	Value setting;
-	if (!context.TryGetCurrentSetting(Identifier(name), setting) || setting.IsNull()) {
-		return fallback;
-	}
-	const auto value = setting.GetValue<int64_t>();
-	if (value < 0) {
-		throw InvalidInputException("%s must be >= 0", name);
-	}
-	return value;
-}
-
-//! Admitted exec tasks across calls; OS worker counts belong to DuckDB.
-std::atomic<int64_t> exec_tasks_running {0};
-
-//! Reserve up to `wanted` exec tasks without passing `cap`. Never waits, so a full
-//! process cannot leave an outer call waiting on inner calls that wait for a thread.
-idx_t ReserveExecTasks(idx_t wanted, int64_t cap) {
-	auto running = exec_tasks_running.load();
-	for (;;) {
-		const auto room = cap - running;
-		if (room <= 0) {
-			return 0;
-		}
-		const auto take = std::min<int64_t>(room, NumericCast<int64_t>(wanted));
-		if (exec_tasks_running.compare_exchange_weak(running, running + take)) {
-			return NumericCast<idx_t>(take);
-		}
-	}
-}
-
-//! One quackapi_selfdispatch call, retained by its native tasks, so a caller that
-//! gives up (interrupt, deadline) returns while a row is still blocked in a host call.
-struct NativeSqlCallLease {
-	shared_ptr<DatabaseInstance> db;
-	~NativeSqlCallLease() {
-		if (db)
-			QuackapiState::Get(*db).EndNativeSqlCall();
-	}
-	void Acquire(shared_ptr<DatabaseInstance> instance) {
-		QuackapiState::Get(*instance).BeginNativeSqlCall();
-		db = std::move(instance);
-	}
-};
-
-struct ExecCall {
-	idx_t parent_query_id = DConstants::INVALID_INDEX;
-	idx_t parent_connection_id = DConstants::INVALID_INDEX;
-	shared_ptr<DatabaseInstance> db;
-	vector<string> sqls;
-	vector<bool> skip;
-	vector<QuackapiHttpFetchResult> out;
-	vector<bool> done;
-	std::chrono::steady_clock::time_point deadline;
-	idx_t max_response_bytes = 0;
-	//! A served request's budgets, passed on so nested calls apply them too (0: none).
-	int64_t serving_timeout_ms = 0;
-	int64_t serving_max_response_bytes = 0;
-	//! The caller's nesting; rows run one level deeper.
-	QuackapiNesting nesting;
-	//! The caller's own database, which its rows stay in too.
-	string tenant_database;
-	std::mutex mutex;
-	std::condition_variable finished;
-	unordered_set<Connection *> running;
-	std::atomic<bool> cancelled {false};
-	idx_t tasks_done = 0;
-	std::atomic<idx_t> tasks_started {0};
-	std::atomic<idx_t> cursor {0};
-	unique_ptr<TaskExecutor> executor;
-};
-
-std::shared_ptr<ExecCall> NewExecCall(ClientContext &context, idx_t count) {
-	auto call = std::make_shared<ExecCall>();
-	call->db = context.db;
-	call->parent_query_id = context.transaction.GetActiveQuery();
-	call->parent_connection_id = context.GetConnectionId();
-	call->sqls.resize(count);
-	call->skip.assign(count, false);
-	call->out.resize(count);
-	call->done.assign(count, false);
-	int64_t timeout_ms = 0;
-	int64_t max_response_bytes = 0;
-	if (QuackapiGetServingBudget(context, timeout_ms, max_response_bytes)) {
-		call->serving_timeout_ms = timeout_ms;
-		call->serving_max_response_bytes = max_response_bytes;
-	} else {
-		timeout_ms = PositiveSetting(context, "quackapi_query_timeout_ms", 30000);
-		max_response_bytes = PositiveSetting(context, "quackapi_max_response_bytes", 16 * 1024 * 1024);
-	}
-	call->max_response_bytes = NumericCast<idx_t>(max_response_bytes);
-	call->deadline = std::min(QuackapiContextDeadline(context),
-	                          std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
-	call->nesting = QuackapiGetNesting(context);
-	call->tenant_database = QuackapiGetTenant(context);
-	return call;
-}
-
-QuackapiExecResponse ExecTooDeepResponse(const ExecCall &call) {
-	return QuackapiExecErrorResponse(StringUtil::Format(
-	    "quackapi_selfdispatch nested past quackapi_max_nesting_depth (%lld)", call.nesting.max_depth));
-}
-
-//! Keep interrupted operations alive until DuckDB's executor has retired their
-//! tasks. Connection teardown drains the native executor before releasing the DB.
-//! No worker is detached and no native task references a destroyed caller context.
-struct ExecAbandonedRows : public ClientContextState {
-	void Add(std::shared_ptr<ExecCall> call) {
-		std::lock_guard<std::mutex> guard(mutex);
-		for (auto it = calls.begin(); it != calls.end();) {
-			if (it->use_count() == 1) {
-				it = calls.erase(it);
-			} else {
-				++it;
-			}
-		}
-		calls.push_back(std::move(call));
-	}
-
-	~ExecAbandonedRows() override {
-		for (auto &call : calls) {
-			if (call->executor) {
-				call->executor->CancelAndDrain();
-			}
-		}
-	}
-
-	std::mutex mutex;
-	vector<std::shared_ptr<ExecCall>> calls;
-};
-
-QuackapiHttpFetchResult ExecReceipt(QuackapiExecResponse response) {
-	QuackapiHttpFetchResult receipt;
-	receipt.status = static_cast<HTTPStatusCode>(response.status);
-	receipt.reason = quackapi_httplib::status_message(response.status);
-	receipt.body = std::move(response.body);
-	receipt.typed_result = std::move(response.typed_result);
-	for (auto &header : response.headers) {
-		receipt.headers.Insert(header.first, header.second);
-	}
-	receipt.success = true;
-	return receipt;
-}
-
-//! `parent` is set only for a row run on the calling thread, which the caller outlives.
-void RunExecRow(ExecCall &call, idx_t i, ClientContext *parent) {
-	if (QuackapiStackRunsLow()) {
-		return QuackapiContinueOnNewStack([&]() { RunExecRow(call, i, parent); });
-	}
-	QuackapiHttpFetchResult receipt;
-	try {
-		{
-			std::lock_guard<std::mutex> guard(call.mutex);
-			if (call.cancelled) {
-				return;
-			}
-		}
-		Connection con(*call.db);
-		QuackapiSetNesting(con, call.nesting.Inner());
-		QuackapiEnterTenant(con, call.tenant_database);
-		if (call.serving_timeout_ms > 0) {
-			QuackapiSetServingBudget(con, call.serving_timeout_ms, call.serving_max_response_bytes);
-		}
-		struct Registration {
-			ExecCall &call;
-			Connection *con;
-			~Registration() {
-				std::lock_guard<std::mutex> guard(call.mutex);
-				call.running.erase(con);
-			}
-		};
-		{
-			std::lock_guard<std::mutex> guard(call.mutex);
-			if (call.cancelled) {
-				return;
-			}
-			call.running.insert(&con);
-		}
-		Registration registration {call, &con};
-		QuackapiBeginSqlSubmission(con, "selfdispatch", call.parent_query_id, call.parent_connection_id);
-		QuackapiQueryDeadline deadline(con, call.deadline, parent);
-		auto cancelled = [&call, parent]() {
-			return call.cancelled || (parent && parent->IsInterrupted());
-		};
-		receipt = ExecReceipt(QuackapiExecSql(con, call.sqls[i], call.max_response_bytes, deadline, "body", "sql",
-		                                      cancelled, true, "selfdispatch"));
-	} catch (std::exception &e) {
-		receipt.request_error = ErrorData(e).Message();
-	} catch (...) {
-		receipt.request_error = "unknown error during quackapi_selfdispatch";
-	}
-	std::lock_guard<std::mutex> guard(call.mutex);
-	call.out[i] = std::move(receipt);
-	call.done[i] = true;
-}
-
-//! Stop waiting on `call`: no row or statement starts after this, and every running row
-//! is interrupted.
-void AbandonExecCall(ExecCall &call) {
-	std::lock_guard<std::mutex> guard(call.mutex);
-	call.cancelled = true;
-	for (auto con : call.running) {
-		con->Interrupt();
-	}
-}
-
-thread_local bool in_native_exec_task = false;
-
-struct NativeExecScope {
-	bool previous = in_native_exec_task;
-	NativeExecScope() {
-		in_native_exec_task = true;
-	}
-	~NativeExecScope() {
-		in_native_exec_task = previous;
-	}
-};
-
-//! One resumable SQL row. Submit/Materialize do not run the query; each Step
-//! participates in at most one engine task before yielding back to its scheduler.
-class ExecOperation {
-public:
-	ExecOperation(ExecCall &call, idx_t row, ClientContext *parent = nullptr) : call(call), row(row), parent(parent) {
-	}
-	~ExecOperation() {
-		if (connection) {
-			{
-				std::lock_guard<std::mutex> guard(call.mutex);
-				call.running.erase(connection.get());
-			}
-			if (!finished) {
-				// Closing the result waits for its tasks on other threads. The call's own
-				// interrupt may have landed before the statement started, which clears it.
-				connection->Interrupt();
-			}
-		}
-	}
-	bool Step() {
-		if (finished) {
-			return true;
-		}
-		if (QuackapiStackRunsLow()) {
-			bool done = false;
-			QuackapiContinueOnNewStack([&]() { done = Step(); });
-			return done;
-		}
-		NativeExecScope scope;
-		ScopedOutboundDeadline thread_deadline(call.deadline);
-		try {
-			if (call.cancelled || (parent && parent->IsInterrupted()) ||
-			    std::chrono::steady_clock::now() >= call.deadline) {
-				if (connection) {
-					connection->Interrupt();
-				}
-				return Finish(QuackapiExecTimeoutResponse());
-			}
-			if (!connection) {
-				connection = make_uniq<Connection>(*call.db);
-				QuackapiSetNesting(*connection, call.nesting.Inner());
-				QuackapiEnterTenant(*connection, call.tenant_database);
-				QuackapiBeginSqlSubmission(*connection, "selfdispatch", call.parent_query_id,
-				                           call.parent_connection_id);
-				if (call.serving_timeout_ms > 0) {
-					QuackapiSetServingBudget(*connection, call.serving_timeout_ms, call.serving_max_response_bytes);
-				}
-				// Resumable operations can migrate between scheduler threads.
-				// Persist only the connection budget; scope TLS to each Step.
-				deadline = make_uniq<QuackapiQueryDeadline>(*connection, call.deadline, parent, false);
-				{
-					std::lock_guard<std::mutex> guard(call.mutex);
-					call.running.insert(connection.get());
-				}
-				if (call.cancelled) {
-					return Finish(QuackapiExecTimeoutResponse());
-				}
-				if (call.sqls[row].find('\0') != string::npos) {
-					return Finish(QuackapiExecErrorResponse("SQL text must not contain null bytes"));
-				}
-				statements = connection->ExtractStatements(call.sqls[row]);
-				if (statements.empty()) {
-					return Finish(QuackapiExecErrorResponse("No statement to execute"));
-				}
-			}
-			if (!result) {
-				result = connection->Submit(std::move(statements[statement]));
-				if (!result->HasError()) {
-					result->Materialize();
-				}
-			}
-			auto state = result->Poll();
-			if (!IsTerminal(state)) {
-				state = result->ExecuteTask();
-			}
-			if (!IsTerminal(state)) {
-				return false;
-			}
-			// Poll observes readiness; Complete settles the retained handle and its
-			// transaction before the following statement can use a DDL/DML result.
-			if (!result->HasError()) {
-				result->Complete();
-			}
-			if (result->HasError()) {
-				auto error = result->GetError();
-				if (statements.size() > 1) {
-					error = StringUtil::Format("Statement %llu of %llu failed: %s", statement + 1, statements.size(),
-					                           error);
-				}
-				return Finish(deadline->Expired() ? QuackapiExecTimeoutResponse() : QuackapiExecErrorResponse(error));
-			}
-			if (++statement < statements.size()) {
-				result.reset();
-				return false;
-			}
-			auto response = QuackapiExecResult(*result, call.max_response_bytes, true);
-			return Finish(deadline->Expired() ? QuackapiExecTimeoutResponse() : std::move(response));
-		} catch (std::exception &ex) {
-			return Finish(std::chrono::steady_clock::now() >= call.deadline
-			                  ? QuackapiExecTimeoutResponse()
-			                  : QuackapiExecErrorResponse(ErrorData(ex).Message()));
-		}
-	}
-
-private:
-	bool Finish(QuackapiExecResponse response) {
-		if (!connection) {
-			connection = make_uniq<Connection>(*call.db);
-			QuackapiBeginSqlSubmission(*connection, "selfdispatch", call.parent_query_id, call.parent_connection_id);
-		}
-		QuackapiLogSqlSubmission(*connection, call.sqls[row], started_at,
-		                         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(),
-		                         "selfdispatch", response.status < 400, response.body);
-		std::lock_guard<std::mutex> guard(call.mutex);
-		call.out[row] = ExecReceipt(std::move(response));
-		call.done[row] = true;
-		finished = true;
-		return true;
-	}
-	std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-	timestamp_t started_at = Timestamp::GetCurrentTimestamp();
-	ExecCall &call;
-	idx_t row;
-	ClientContext *parent;
-	unique_ptr<Connection> connection;
-	unique_ptr<QuackapiQueryDeadline> deadline;
-	vector<unique_ptr<SQLStatement>> statements;
-	unique_ptr<QueryResult> result;
-	idx_t statement = 0;
-	bool finished = false;
-};
-
-class ExecExecutorTask : public BaseExecutorTask {
-public:
-	ExecExecutorTask(TaskExecutor &executor, std::shared_ptr<ExecCall> call,
-	                 std::shared_ptr<NativeSqlCallLease> ownership)
-	    : BaseExecutorTask(executor), native_ownership(std::move(ownership)), call(std::move(call)) {
-	}
-	~ExecExecutorTask() override {
-		Release();
-	}
-	TaskExecutionResult ExecuteTaskStep() override {
-		try {
-			if (RunStep()) {
-				return TaskExecutionResult::TASK_NOT_FINISHED;
-			}
-		} catch (...) {
-			Release();
-			throw;
-		}
-		Release();
-		return TaskExecutionResult::TASK_FINISHED;
-	}
-	void Cancel() override {
-		Release();
-	}
-	string TaskType() const override {
-		return "QuackapiExec";
-	}
-
-private:
-	//! False once no row is left for this task.
-	bool RunStep() {
-		if (!began) {
-			began = true;
-			call->tasks_started++;
-		}
-		if (call->cancelled) {
-			return false;
-		}
-		if (!operation) {
-			idx_t i;
-			do {
-				i = call->cursor.fetch_add(1);
-				if (i >= call->sqls.size()) {
-					return false;
-				}
-			} while (call->skip[i]);
-			operation = make_uniq<ExecOperation>(*call, i);
-		}
-		if (operation->Step()) {
-			operation.reset();
-		}
-		return true;
-	}
-	//! Drop every reference to the call and its database before the executor counts this
-	//! task as finished. From then on a drain may return and the database close, while a
-	//! scheduler thread still holds the task: the last reference dropped there would destroy
-	//! the database from one of its own threads, which cannot join itself.
-	void Release() {
-		if (!call) {
-			return;
-		}
-		operation.reset();
-		native_ownership.reset();
-		exec_tasks_running--;
-		{
-			std::lock_guard<std::mutex> guard(call->mutex);
-			call->tasks_done++;
-			call->finished.notify_one();
-		}
-		call.reset();
-	}
-	std::shared_ptr<NativeSqlCallLease> native_ownership;
-	std::shared_ptr<ExecCall> call;
-	unique_ptr<ExecOperation> operation;
-	bool began = false;
-};
-
-//! Scalar compatibility adapter over resumable native query tasks. DuckDB owns
-//! their workers. Nested scalar bridges participate inline rather than waiting
-//! for capacity in their own pool; table forms yield the pipeline instead.
-//! Interrupts stop admission and every running connection. The caller returns
-//! promptly while its connection retains and drains any unfinished native tasks.
-void ExecScalar(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &context = state.GetContext();
-	const auto count = args.size();
-	result.SetVectorType(VectorType::FLAT_VECTOR);
-
-	auto native_ownership = std::make_shared<NativeSqlCallLease>();
-	native_ownership->Acquire(context.db);
-	auto call = NewExecCall(context, count);
-	idx_t active = 0;
-	for (idx_t i = 0; i < count; i++) {
-		auto sql = args.data[0].GetValue(i);
-		if (sql.IsNull()) {
-			call->skip[i] = true;
-			continue;
-		}
-		call->sqls[i] = sql.GetValue<string>();
-		active++;
-	}
-
-	const auto max_threads = NonNegativeSetting(context, "quackapi_selfdispatch_max_threads", 256);
-
-	// An exec route answers 403 while any policy is bound: its SQL cannot be rewritten.
-	auto &quackapi_state = QuackapiState::Get(*context.db);
-	if (!quackapi_state.SnapshotRowAccessBindings().empty() || !quackapi_state.SnapshotMaskingBindings().empty()) {
-		for (idx_t i = 0; i < count; i++) {
-			result.SetValue(i, call->skip[i] ? Value(FetchResultType())
-			                                 : ToValue(ExecReceipt(QuackapiExecPolicyDeniedResponse())));
-		}
-		return;
-	}
-
-	if (call->nesting.AtLimit()) {
-		for (idx_t i = 0; i < count; i++) {
-			result.SetValue(i, call->skip[i] ? Value(FetchResultType())
-			                                 : ToValue(ExecReceipt(ExecTooDeepResponse(*call))));
-		}
-		return;
-	}
-
-	const idx_t wanted = active < MAX_OUTBOUND_FANOUT ? active : MAX_OUTBOUND_FANOUT;
-	// A nested scalar bridge participates inline rather than waiting for another
-	// task in the same bounded async pool. Native table operators yield instead.
-	auto &scheduler = TaskScheduler::GetScheduler(context);
-	const idx_t reserved = wanted == 0 || in_native_exec_task || scheduler.NumberOfThreads() <= 1
-	                           ? 0
-	                           : ReserveExecTasks(wanted, max_threads);
-	if (reserved) {
-		try {
-			call->executor = make_uniq<TaskExecutor>(scheduler, TaskSchedulerType::REGULAR);
-			context.registered_state->GetOrCreate<ExecAbandonedRows>("quackapi_exec_abandoned_rows")->Add(call);
-		} catch (...) {
-			exec_tasks_running -= NumericCast<int64_t>(reserved);
-			throw;
-		}
-	}
-	auto abandon = [&]() {
-		AbandonExecCall(*call);
-	};
-	idx_t started = 0;
-	for (; started < reserved;) {
-		unique_ptr<ExecExecutorTask> task;
-		try {
-			task = make_uniq<ExecExecutorTask>(*call->executor, call, native_ownership);
-			started++;
-			call->executor->ScheduleTask(std::move(task));
-		} catch (std::exception &) {
-			// Native submission retires a constructed task. Any admitted task can
-			// drain the remaining rows; if none ran, the bridge finishes them below.
-			exec_tasks_running -= NumericCast<int64_t>(reserved - started);
-			break;
-		}
-	}
-
-	if (started == 0) {
-		for (idx_t i = 0; i < count; i++) {
-			if (context.IsInterrupted()) {
-				throw InterruptException();
-			}
-			if (!call->skip[i]) {
-				RunExecRow(*call, i, &context);
-			}
-		}
-		if (context.IsInterrupted()) {
-			throw InterruptException();
-		}
-	} else {
-		// This thread cannot watch for an interrupt while it participates below.
-		QuackapiCancellationGuard interrupted(context, abandon);
-		std::unique_lock<std::mutex> guard(call->mutex);
-		while (call->tasks_done < started) {
-			if (context.IsInterrupted()) {
-				guard.unlock();
-				abandon();
-				throw InterruptException();
-			}
-			const auto now = std::chrono::steady_clock::now();
-			if (now >= call->deadline) {
-				guard.unlock();
-				abandon();
-				break;
-			}
-			call->finished.wait_until(guard, std::min(call->deadline, now + std::chrono::milliseconds(10)));
-			if (call->tasks_started == 0) {
-				// Every CPU worker can be inside a scalar compatibility callback.
-				// Participate in our producer rather than waiting for unavailable workers.
-				guard.unlock();
-				call->executor->WorkOnTasks();
-				guard.lock();
-			}
-		}
-		if (guard.owns_lock()) {
-			guard.unlock();
-		}
-		if (!call->cancelled) {
-			call->executor->WorkOnTasks();
-			for (idx_t i = 0; i < count; i++) {
-				if (!call->skip[i] && !call->done[i]) {
-					RunExecRow(*call, i, &context);
-				}
-			}
-		}
-	}
-
-	context.BlockingInterruptCheck();
-	std::lock_guard<std::mutex> guard(call->mutex);
-	for (idx_t i = 0; i < count; i++) {
-		if (call->skip[i]) {
-			result.SetValue(i, Value(FetchResultType()));
-		} else if (call->done[i]) {
-			result.SetValue(i, ToValue(call->out[i]));
-		} else {
-			result.SetValue(i, ToValue(ExecReceipt(QuackapiExecTimeoutResponse())));
-		}
-	}
-}
-
 struct FetchTableBindData : public TableFunctionData {
 	OutboundRequest request;
-	int64_t timeout_ms = 0;
 	unique_ptr<FunctionData> Copy() const override {
 		return make_uniq<FetchTableBindData>(*this);
 	}
@@ -1841,10 +1521,12 @@ struct FetchTableBindData : public TableFunctionData {
 
 struct FetchTableGlobalState : public GlobalTableFunctionState {
 	QuackapiHttpFetchResult receipt;
-	std::function<QuackapiHttpFetchResult()> perform;
-	std::function<bool(QuackapiHttpFetchResult &)> step;
+	OutboundRequest request;
 	bool ready = false;
 	bool finished = false;
+	ErrorData failure;
+	//! Runs `perform`. Last, so that it has ended before the others go.
+	QuackapiFetchInBackground waiting;
 };
 
 void AsyncReceiptExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
@@ -1854,24 +1536,44 @@ void AsyncReceiptExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		data_p.async_result = AsyncResultType::FINISHED;
 		return;
 	}
-	// A resumed scan arrives only after the previously scheduled step finished.
-	while (!state.ready) {
-		vector<unique_ptr<AsyncTask>> tasks;
-		tasks.push_back(make_uniq<CallbackAsyncTask>([&state]() {
-			if (state.step) {
-				state.ready = state.step(state.receipt);
-			} else {
-				state.receipt = state.perform();
-				state.ready = true;
-			}
-		}));
-		auto pending = AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
-		if (data_p.HandleBlocked(pending)) {
-			return;
+	auto perform = [&state, &context]() {
+		auto &request = state.request;
+		const auto deadline = QuackapiContextDeadline(context);
+		ScopedOutboundDeadline scoped(deadline);
+		ScopedOutboundContext context_scope(context);
+		QuackapiLaneTurn turn;
+		if (request.lane.turn && !QuackapiWaitForTurn(
+		                             request.lane.turn, deadline, [&]() { return context.IsInterrupted(); }, turn)) {
+			state.receipt = NotSent(*request.lane.turn);
+		} else {
+			state.receipt = request.Perform(context, *context.db);
 		}
+	};
+	if (!state.ready) {
+		if (data_p.interrupt_state && data_p.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR) {
+			const auto scan = *data_p.interrupt_state;
+			const bool started = state.waiting.Start([&state, perform, scan]() {
+				try {
+					perform();
+				} catch (std::exception &ex) {
+					state.failure = ErrorData(ex);
+				}
+				state.ready = true;
+				scan.Callback();
+			});
+			if (started) {
+				data_p.async_result = AsyncResultType::BLOCKED;
+				return;
+			}
+		}
+		perform();
+		state.ready = true;
+	}
+	if (state.failure.HasError()) {
+		state.failure.Throw();
 	}
 	context.BlockingInterruptCheck();
-	auto value = ToValue(state.receipt);
+	auto value = QuackapiReceiptValue(state.receipt);
 	auto &children = StructValue::GetChildren(value);
 	for (idx_t col = 0; col < children.size(); col++) {
 		output.data[col].SetValue(0, children[col]);
@@ -1882,72 +1584,55 @@ void AsyncReceiptExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 }
 
 void ReceiptColumns(vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto result_type = FetchResultType();
+	auto result_type = QuackapiReceiptType();
 	for (auto &child : StructType::GetChildTypes(result_type)) {
 		names.push_back(child.first);
 		return_types.push_back(child.second);
 	}
 }
 
-struct ExecTableBindData : public TableFunctionData {
-	string sql;
-	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<ExecTableBindData>(*this);
-	}
-};
-
-//! Adds one scalar overload with the shared response_format and timeout_ms options.
-void AddFetchOverload(ScalarFunctionSet &set, vector<LogicalType> arguments, scalar_function_t function) {
-	ScalarFunction overload(set.name, std::move(arguments), FetchResultType(), std::move(function));
+//! Adds one scalar overload with the shared options.
+void AddFetchOverload(ScalarFunctionSet &set, FunctionSignature signature, scalar_function_t function) {
+	ScalarFunction overload(set.name, {}, QuackapiReceiptType(), std::move(function));
+	signature.SetReturnType(QuackapiReceiptType());
 	// VOLATILE on every overload, deliberately. Without it DuckDB constant-folds
 	// a call whose arguments are all literals — `FROM range(1000)` around a fetch
 	// with a fixed URL executes ONE request and copies the answer 1000 times.
 	// That is wrong for a function with side effects and it silently invalidates
 	// any benchmark built on it.
+	for (auto &option : FetchOptions()) {
+		signature.AddKeywordOnly(option.first, option.second, Value(option.second));
+	}
+	overload.GetSignature() = std::move(signature);
 	overload.SetVolatile();
 	overload.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	overload.GetSignature().AddKeywordOnly("response_format", LogicalType::VARCHAR, Value("raw"));
-	overload.GetSignature().AddKeywordOnly("timeout_ms", LogicalType::BIGINT, Value(LogicalType::BIGINT));
 	set.AddFunction(overload);
 }
 
-template <bool IS_POST>
+FunctionSignature Arguments(vector<LogicalType> types) {
+	return FunctionSignature(std::move(types), LogicalType::SQLNULL);
+}
+
+template <FetchFunction FUNCTION>
 unique_ptr<FunctionData> FetchTableBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
                                         vector<Identifier> &names) {
-	for (auto &argument : input.inputs) {
-		if (argument.IsNull()) {
-			throw InvalidInputException(IS_POST ? "quackapi_post table arguments must be non-NULL"
-			                                    : "quackapi_get table argument must be non-NULL");
+	const auto leading = LeadingArguments(FUNCTION, input.inputs.size());
+	const idx_t required = FUNCTION == FetchFunction::GET ? 1 : 2;
+	for (idx_t i = 0; i < required; i++) {
+		if (input.inputs[i].IsNull()) {
+			throw InvalidInputException("%s table argument %s must be non-NULL", FunctionName(FUNCTION), leading[i]);
 		}
 	}
-	auto option = [&](const char *name) -> Value {
+	auto bind = make_uniq<FetchTableBindData>();
+	bind->request = ReadRequest(FUNCTION, [&](const char *name) {
+		for (idx_t i = 0; i < leading.size(); i++) {
+			if (StringUtil::Equals(leading[i], name)) {
+				return input.inputs[i];
+			}
+		}
 		auto entry = input.named_parameters.find(name);
 		return entry == input.named_parameters.end() ? Value() : entry->second;
-	};
-	auto bind = make_uniq<FetchTableBindData>();
-	auto &request = bind->request;
-	request.is_post = IS_POST;
-	request.url = input.inputs[0].GetValue<string>();
-	if (IS_POST) {
-		request.body = input.inputs[1].GetValue<string>();
-		const Value content_type = option("content_type");
-		if (!content_type.IsNull()) {
-			request.content_type = content_type.GetValue<string>();
-		}
-	}
-	const Value headers = option("headers");
-	if (!headers.IsNull()) {
-		request.headers = HeadersFromValue(headers);
-	}
-	if (IS_POST) {
-		request.TakeContentType(!option("content_type").IsNull());
-	}
-	const Value response_format = option("response_format");
-	if (!response_format.IsNull()) {
-		request.response_format = ParseResponseFormat(response_format.GetValue<string>());
-	}
-	ApplyResponseAccept(request.headers, request.response_format);
-	bind->timeout_ms = CallTimeoutMs(option("timeout_ms"));
+	});
 	ReceiptColumns(types, names);
 	return std::move(bind);
 }
@@ -1955,102 +1640,143 @@ unique_ptr<FunctionData> FetchTableBind(ClientContext &, TableFunctionBindInput 
 unique_ptr<GlobalTableFunctionState> FetchTableInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<FetchTableBindData>();
 	auto state = make_uniq<FetchTableGlobalState>();
-	const auto deadline = OutboundDeadline(context, bind.timeout_ms);
-	auto db = context.db;
-	state->perform = [&bind, db, deadline, &context]() {
-		ScopedOutboundDeadline scoped(deadline);
-		ScopedOutboundContext context_scope(context);
-		return bind.request.Perform(context, *db, deadline);
-	};
+	state->request = bind.request;
+	state->request.Prepare(context);
 	return std::move(state);
 }
 
-//! Adds the options both table forms take.
-void AddFetchOptions(TableFunction &function, const LogicalType &header_type) {
-	AddNamedParameter(function, "headers", header_type);
-	AddNamedParameter(function, "response_format", LogicalType::VARCHAR);
-	AddNamedParameter(function, "timeout_ms", LogicalType::BIGINT);
+TableFunction FetchTable(const char *name, FunctionSignature signature, table_function_bind_t bind) {
+	TableFunction function(name, {}, AsyncReceiptExec, bind, FetchTableInit);
+	function.GetSignature() = std::move(signature);
+	for (auto &option : FetchOptions()) {
+		AddNamedParameter(function, option.first, option.second);
+	}
+	return function;
 }
 
 } // namespace
+
+string QuackapiReadMethod(const string &method) {
+	const auto upper = StringUtil::Upper(method);
+	for (auto known : {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}) {
+		if (upper == known) {
+			return upper;
+		}
+	}
+	throw InvalidInputException("method must be GET, HEAD, OPTIONS, POST, PUT, PATCH or DELETE");
+}
+
+void QuackapiReadBody(const Value &body, QuackapiHttpRequest &request) {
+	if (body.IsNull()) {
+		return;
+	}
+	const bool blob = body.type().id() == LogicalTypeId::BLOB;
+	if (!blob && body.type().id() != LogicalTypeId::VARCHAR) {
+		throw InvalidInputException("body must be VARCHAR, JSON or BLOB, not %s. For JSON write to_json(...)",
+		                            body.type().ToString());
+	}
+	request.body = StringValue::Get(body);
+	request.content_type = blob ? "application/octet-stream" : "application/json";
+}
+
+void QuackapiReadHeaders(const Value &headers, const Value &content_type, QuackapiHttpRequest &request) {
+	if (!content_type.IsNull()) {
+		request.content_type = content_type.ToString();
+	}
+	request.headers = HeadersFromValue(headers);
+	for (auto it = request.headers.begin(); it != request.headers.end();) {
+		if (!StringUtil::CIEquals(it->first, "content-type")) {
+			++it;
+			continue;
+		}
+		if (content_type.IsNull()) {
+			request.content_type = it->second;
+		}
+		it = request.headers.erase(it);
+	}
+}
+
+void QuackapiReadSendOptions(const std::function<Value(const char *name)> &option, QuackapiHttpRequest &request) {
+	const auto flag = [&](const char *name) {
+		const auto value = option(name);
+		return !value.IsNull() && value.GetValue<bool>();
+	};
+	request.public_only = flag("public_only");
+	request.retry_unsafe = flag("retry_unsafe");
+	const auto retries = option("retries");
+	request.retries = retries.IsNull() ? -1 : retries.GetValue<int64_t>();
+	if (!retries.IsNull() && (request.retries < 0 || request.retries > MAX_RETRIES)) {
+		throw InvalidInputException("retries must be between 0 and %d", MAX_RETRIES);
+	}
+	if (request.retries > 0 && !request.retry_unsafe && !QuackapiMayRepeat(request)) {
+		throw InvalidInputException("retries with %s can do the work twice. Send an Idempotency-Key header that the "
+		                            "other server knows, or set retry_unsafe := true",
+		                            request.method);
+	}
+}
+
+idx_t QuackapiMaxResponseBytes(ClientContext &context) {
+	int64_t serving_timeout = 0, response_limit = 0;
+	if (!QuackapiGetServingBudget(context, serving_timeout, response_limit)) {
+		response_limit = QuackapiPositiveSetting(context, "quackapi_max_response_bytes", 16 * 1024 * 1024);
+	}
+	return NumericCast<idx_t>(response_limit);
+}
+
+int64_t QuackapiHttpTimeoutMs(ClientContext &context, const Value &timeout_ms) {
+	if (timeout_ms.IsNull()) {
+		return QuackapiPositiveSetting(context, "quackapi_http_timeout_ms", OUTBOUND_TIMEOUT_SECONDS * 1000);
+	}
+	const auto milliseconds = timeout_ms.GetValue<int64_t>();
+	if (milliseconds <= 0) {
+		throw InvalidInputException("timeout_ms must be > 0");
+	}
+	return milliseconds;
+}
 
 void RegisterQuackapiHttpFetchFunctions(ExtensionLoader &loader) {
 	const auto header_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
 
 	ScalarFunctionSet post_set("quackapi_post");
-	AddFetchOverload(post_set, {LogicalType::VARCHAR, LogicalType::VARCHAR}, FetchScalar<true>);
-	AddFetchOverload(post_set, {LogicalType::VARCHAR, LogicalType::JSON()}, FetchScalar<true>);
-	AddFetchOverload(post_set, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, FetchScalar<true>);
-	AddFetchOverload(post_set, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, header_type},
-	                 FetchScalar<true>);
+	const auto post = FetchScalar<FetchFunction::POST>;
+	AddFetchOverload(post_set, Arguments({LogicalType::VARCHAR, LogicalType::VARCHAR}), post);
+	AddFetchOverload(post_set, Arguments({LogicalType::VARCHAR, LogicalType::JSON()}), post);
+	AddFetchOverload(post_set, Arguments({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}), post);
+	AddFetchOverload(post_set,
+	                 Arguments({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, header_type}), post);
 	RegisterFallible(loader, post_set);
 
 	// GET parity with POST: same receipt, same knobs, no body parameter —
 	// a GET with a body is refused by having no way to supply one.
 	ScalarFunctionSet get_set("quackapi_get");
-	AddFetchOverload(get_set, {LogicalType::VARCHAR}, FetchScalar<false>);
-	AddFetchOverload(get_set, {LogicalType::VARCHAR, header_type}, FetchScalar<false>);
+	AddFetchOverload(get_set, Arguments({LogicalType::VARCHAR}), FetchScalar<FetchFunction::GET>);
+	AddFetchOverload(get_set, Arguments({LogicalType::VARCHAR, header_type}), FetchScalar<FetchFunction::GET>);
 	RegisterFallible(loader, get_set);
+
+	auto fetch_arguments = Arguments({});
+	fetch_arguments.AddParameter("method", LogicalType::VARCHAR)
+	    .AddParameter("url", LogicalType::VARCHAR)
+	    .AddParameter("body", LogicalType::ANY, Value())
+	    .AddParameter("headers", header_type, Value(header_type))
+	    .AddParameter("content_type", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+	ScalarFunctionSet fetch_set("quackapi_fetch");
+	AddFetchOverload(fetch_set, fetch_arguments, FetchScalar<FetchFunction::FETCH>);
+	RegisterFallible(loader, fetch_set);
 
 	// Table forms yield the SQL pipeline while DuckDB's async pool performs the
 	// request. Scalar overloads keep their existing receipt and row-alignment contract.
-	TableFunction post_table("quackapi_post", {LogicalType::VARCHAR, LogicalType::VARCHAR}, AsyncReceiptExec,
-	                         FetchTableBind<true>, FetchTableInit);
-	AddFetchOptions(post_table, header_type);
+	auto post_table = FetchTable("quackapi_post", Arguments({LogicalType::VARCHAR, LogicalType::VARCHAR}),
+	                             FetchTableBind<FetchFunction::POST>);
+	AddNamedParameter(post_table, "headers", header_type);
 	AddNamedParameter(post_table, "content_type", LogicalType::VARCHAR);
 	QuackapiRegister(loader, post_table);
 
-	TableFunction get_table("quackapi_get", {LogicalType::VARCHAR}, AsyncReceiptExec, FetchTableBind<false>,
-	                        FetchTableInit);
-	AddFetchOptions(get_table, header_type);
+	auto get_table = FetchTable("quackapi_get", Arguments({LogicalType::VARCHAR}), FetchTableBind<FetchFunction::GET>);
+	AddNamedParameter(get_table, "headers", header_type);
 	QuackapiRegister(loader, get_table);
 
-	// Local execution preserves native result rows in addition to receipt metadata.
-	ScalarFunction exec("quackapi_selfdispatch", {LogicalType::VARCHAR}, FetchResultType(), ExecScalar);
-	exec.SetVolatile();
-	exec.SetModifiedDatabasesCallback(QuackapiWritesElsewhere);
-	RegisterFallible(loader, exec);
-
-	TableFunction exec_tf(
-	    "quackapi_selfdispatch", {LogicalType::VARCHAR}, AsyncReceiptExec,
-	    [](ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
-	       vector<Identifier> &names) -> unique_ptr<FunctionData> {
-		    if (input.inputs[0].IsNull()) {
-			    throw InvalidInputException("quackapi_selfdispatch table argument must be non-NULL");
-		    }
-		    auto bind = make_uniq<ExecTableBindData>();
-		    bind->sql = input.inputs[0].GetValue<string>();
-		    ReceiptColumns(types, names);
-		    return std::move(bind);
-	    },
-	    [](ClientContext &context, TableFunctionInitInput &input) -> unique_ptr<GlobalTableFunctionState> {
-		    auto &bind = input.bind_data->Cast<ExecTableBindData>();
-		    auto state = make_uniq<FetchTableGlobalState>();
-		    auto call = NewExecCall(context, 1);
-		    call->sqls[0] = bind.sql;
-		    auto &registry = QuackapiState::Get(*context.db);
-		    const bool denied =
-		        !registry.SnapshotRowAccessBindings().empty() || !registry.SnapshotMaskingBindings().empty();
-		    auto operation = std::make_shared<ExecOperation>(*call, 0, &context);
-		    state->step = [call, operation, denied](QuackapiHttpFetchResult &receipt) {
-			    if (denied) {
-				    receipt = ExecReceipt(QuackapiExecPolicyDeniedResponse());
-				    return true;
-			    }
-			    if (call->nesting.AtLimit()) {
-				    receipt = ExecReceipt(ExecTooDeepResponse(*call));
-				    return true;
-			    }
-			    if (!operation->Step()) {
-				    return false;
-			    }
-			    receipt = std::move(call->out[0]);
-			    return true;
-		    };
-		    return std::move(state);
-	    });
-	QuackapiRegister(loader, exec_tf);
-
+	QuackapiRegister(loader, FetchTable("quackapi_fetch", fetch_arguments, FetchTableBind<FetchFunction::FETCH>));
+	RegisterQuackapiHttpStreamFunctions(loader);
 	QuackapiRegister(loader, QuackapiListing<QuackapiHttpPoolStats>::Function(
 	                             "quackapi_http_pool", {},
 	                             {{"host", LogicalType::VARCHAR},

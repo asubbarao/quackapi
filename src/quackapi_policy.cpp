@@ -70,6 +70,7 @@
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
 #include "quackapi_script.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_tenant.hpp"
@@ -475,6 +476,11 @@ vector<string> StoppedHandlers(ClientContext &context) {
 
 //! Binds a policy and says which handlers it stops.
 string BindAndDescribe(ClientContext &context, const string &message, const std::function<void()> &bind) {
+	if (QuackapiStaging::Current(*context.db)) {
+		// quackapi_load() checks every handler once all of the file has run.
+		bind();
+		return message;
+	}
 	auto before = StoppedHandlers(context);
 	bind();
 	vector<string> stopped;
@@ -524,7 +530,8 @@ void CheckPolicy(ClientContext &context, const string &title, const vector<strin
 		mask.second = with_claims(mask.second);
 	}
 	const auto relation = "(SELECT " + StringUtil::Join(columns, ", ") + ")";
-	Connection con(*context.db);
+	QuackapiCheckConnection connection(*context.db);
+	auto &con = *connection;
 	auto check = [&](const string &sql) {
 		auto prepared = con.Prepare(sql);
 		if (prepared->HasError()) {
@@ -763,7 +770,9 @@ string QuotePolicyTableIdentity(const PolicyTableIdentity &identity) {
 
 struct PolicyRewriteContext {
 	DatabaseInstance &db;
-	Connection con;
+	//! Of its own, except while a file is loaded: then it sees the tables and macros of that file.
+	unique_ptr<Connection> own_connection;
+	Connection &con;
 	const vector<QuackapiRowAccessBinding> &rap_bindings;
 	const vector<QuackapiMaskingBinding> &mask_bindings;
 	bool authenticated;
@@ -830,8 +839,12 @@ struct PolicyRewriteContext {
 	PolicyRewriteContext(DatabaseInstance &db_p, const vector<QuackapiRowAccessBinding> &rap_bindings_p,
 	                     const vector<QuackapiMaskingBinding> &mask_bindings_p, bool authenticated_p,
 	                     const string &tenant_database_p)
-	    : db(db_p), con(db_p), rap_bindings(rap_bindings_p), mask_bindings(mask_bindings_p),
-	      authenticated(authenticated_p), tenant_database(tenant_database_p) {
+	    : db(db_p),
+	      own_connection(QuackapiStaging::Current(db_p) && tenant_database_p.empty() ? nullptr
+	                                                                                 : make_uniq<Connection>(db_p)),
+	      con(own_connection ? *own_connection : QuackapiStaging::Current(db_p)->connection),
+	      rap_bindings(rap_bindings_p), mask_bindings(mask_bindings_p), authenticated(authenticated_p),
+	      tenant_database(tenant_database_p) {
 		QuackapiEnterTenant(con, tenant_database);
 	}
 
@@ -1032,8 +1045,12 @@ bool ReadsNoTable(const string &function) {
 	                                                 "quackapi_logins",
 	                                                 "quackapi_metrics",
 	                                                 "quackapi_middlewares",
+	                                                 "quackapi_mount_targets",
 	                                                 "quackapi_mounts",
+	                                                 "quackapi_oauth_clients",
+	                                                 "quackapi_oauth_grants",
 	                                                 "quackapi_policies",
+	                                                 "quackapi_reloads",
 	                                                 "quackapi_requests",
 	                                                 "quackapi_route_stats",
 	                                                 "quackapi_routes",
@@ -1112,6 +1129,16 @@ bool CheckTableFunction(const FunctionExpression &function, PolicyRewriteContext
 		if (arguments.empty() || arguments[0].HasName() || !NamesDataFiles(arguments[0].GetExpression())) {
 			ctx.Reject(name + "() needs the names of .parquet, .csv, .tsv or .json files written in the handler "
 			                  "while a policy exists");
+			return false;
+		}
+		return true;
+	}
+	if (StringUtil::CIEquals(name, "quackapi_load")) {
+		// What a file does is up to whoever names it.
+		if (std::any_of(arguments.begin(), arguments.end(), [](const FunctionArgument &argument) {
+			    return argument.GetExpression().HasParameter() || argument.GetExpression().HasSubquery();
+		    })) {
+			ctx.Reject("quackapi_load() needs its file written in the handler while a policy exists");
 			return false;
 		}
 		return true;
@@ -1671,6 +1698,16 @@ string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &handler_sq
 	string parsed_rewrite;
 	RewriteHandlerWithPoliciesAst(db, handler_sql, authenticated, deny_unauthenticated, policy_error, tenant_database,
 	                              log_refusal, parsed_rewrite);
+	if (!deny_unauthenticated && policy_error.empty() && QuackapiRequestDefinitions::CatalogMoved()) {
+		// A request keeps the policies it started with, but not the views, and one may read a protected table by now.
+		const QuackapiLiveDefinitions live;
+		string now;
+		RewriteHandlerWithPoliciesAst(db, handler_sql, authenticated, deny_unauthenticated, policy_error,
+		                              tenant_database, log_refusal, now);
+		if (policy_error.empty() && now != parsed_rewrite) {
+			policy_error = "a policy or a view has changed since the request began";
+		}
+	}
 	return parsed_rewrite;
 }
 

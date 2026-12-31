@@ -191,6 +191,62 @@ def send(table):
 
 ---
 
+## CSV, NDJSON and Parquet: many rows at once
+
+`BODY CSV`, `BODY NDJSON` and `BODY PARQUET` work like `BODY ARROW`: `quackapi_body()` is the rows, with the columns and
+types that you declare. One route can take several formats, `ARROW` among them. The `Content-Type` of the request says
+which one it is.
+
+```sql
+CREATE TABLE people (id INTEGER PRIMARY KEY, name VARCHAR, born DATE);
+
+CREATE ROUTE import_people POST '/people/import' STATUS 201 ENVELOPE object
+  BODY CSV, NDJSON, PARQUET, ARROW (id INTEGER, name VARCHAR, born DATE)
+  WITH (max_request_bytes := 1073741824) AS $$
+  LET added AS INSERT INTO people SELECT * FROM quackapi_body() RETURNING id;
+  SELECT count(*) AS added FROM added;
+$$;
+```
+
+```sh
+curl http://127.0.0.1:8000/people/import -H 'Content-Type: text/csv' --data-binary @people.csv
+# {"added":3}
+```
+
+| Format | `Content-Type` |
+|---|---|
+| `CSV` | `text/csv`, `application/csv` |
+| `NDJSON` | `application/x-ndjson`, `application/ndjson`, `application/jsonl` |
+| `PARQUET` | `application/vnd.apache.parquet`, `application/x-parquet`, `application/parquet` |
+| `ARROW` | `application/vnd.apache.arrow.stream` and [the others for Arrow](#arrow-many-rows-at-once) |
+
+Another type is a 415. A row that does not fit is a 422 that says where it is, here in line 3 and column `born`:
+
+```json
+{"detail":[{"loc":["body",3,"born"],"msg":"Input should be a valid date or datetime, month value is outside expected range of 1-12","type":"date_from_datetime_parsing"}]}
+```
+
+- **CSV** has the names of the columns in its first line, which is line 1, and commas between them. The order does not
+  matter and other columns are left out. An empty field is `NULL`. A row with a line break inside quotes counts as one line.
+  A line may have 2 MB.
+- **NDJSON** has one JSON object per line. A field that is not there is `NULL`, and names are case-sensitive. A line may
+  have 16 MiB.
+- **Parquet**: the number in `loc` is the row. A few bytes can stand for millions of equal values, so a body may hold at
+  most as many values, rows times declared columns, as its limit has bytes. The values inside lists count too. The size
+  of texts does not: a small file can stand for gigabytes of equal texts, and only DuckDB's `memory_limit` bounds those.
+- The file of a **Parquet** body is read once in a database of its own before the handler sees it, because a damaged one
+  can make DuckDB refuse all further work until a restart. `read_parquet($file.path)` on a [`FILE`](#large-files-on-disk)
+  has no such protection, and neither has `read_csv` with a `STRUCT` or list among its `columns`. Use `BODY PARQUET` and
+  `BODY CSV` for files from people you do not trust.
+- A CSV or Parquet body may have 4,096 columns, those left out included.
+- Only the columns that the handler reads are checked, as with Arrow. `SELECT count(*) FROM quackapi_body()` checks none.
+- `1.5` in an `INTEGER` column is rounded, as DuckDB does it everywhere. Declare the column as `DOUBLE` or `VARCHAR` to
+  check for that yourself.
+- The body goes to [a file on disk](#large-files-on-disk), so it takes no memory, and its limit may be higher than the
+  server's. An Arrow body is read in memory, and the server's limit holds for it.
+
+---
+
 ## Form urlencoded
 
 `BODY TYPE` and `BODY SCHEMA` require JSON; form and multipart requests are rejected for those routes. Path captures and server-generated request IDs take precedence over form fields.
@@ -275,6 +331,63 @@ picker for each.
 
 ---
 
+## Large files on disk
+
+An `UPLOAD` is held in memory. `PARAM <name> FILE` has the file written to disk while it arrives, and the handler gets its
+`path` in place of its content, beside `filename`, `content_type` and `size`. `FILE[]` takes any number.
+
+```sql
+CREATE TABLE videos (name VARCHAR, content_type VARCHAR, size BIGINT, path VARCHAR);
+
+CREATE ROUTE add_video POST '/videos' STATUS 201
+  PARAM video FILE
+  WITH (max_request_bytes := 4294967296) AS
+INSERT INTO videos
+SELECT $video.filename, $video.content_type, $video.size,
+       quackapi_keep_file($video.path, '/srv/videos', uuid() || '.mp4')
+RETURNING name, size;
+```
+
+```sh
+curl http://127.0.0.1:8000/videos -F video=@holiday.mp4
+# [{"name":"holiday.mp4","size":2147483648}]
+```
+
+The same route takes a request whose whole body is the file, such as `curl -T holiday.mp4 -X POST …` or `fetch(url,
+{method: "POST", body: file})`. `filename` is `NULL` then. A route with several `FILE` parameters, or a `FILE[]`, takes forms
+only.
+
+**The file is deleted when the request ends**, however it ends. To keep what is in it, do one of these in the handler:
+
+- `quackapi_keep_file(path, folder, name)` gives it a name in a folder of yours and returns the new path. On the same disk
+  that takes no time, whatever the size. It answers 409 when there is a file of that name, and 422 when the name has a
+  slash or starts with a dot, so `$video.filename` is safe to pass. When the request fails, the file is not kept.
+- `INSERT INTO photos SELECT content FROM read_blob($photo.path)` puts it into a table. This reads it into memory.
+- `COPY (SELECT * FROM read_csv($data.path)) TO 'data.parquet'` converts it. `read_csv`, `read_parquet` and `read_json`
+  open the path like any other. For rows with known columns,
+  [`BODY CSV`](#csv-ndjson-and-parquet-many-rows-at-once) checks them for you.
+
+Table functions such as `read_blob` take paths that are known before the query runs. For a `FILE[]`, give them all paths at
+once: `read_blob(to_json($photos) ->> '$[*].path')`.
+
+What else to know:
+
+- **Where.** In a folder of its own inside DuckDB's `temp_directory`, which only the server's user can open. Every file has a
+  random name. What a killed process left there is deleted when the next server starts. `SET temp_directory = '…'` chooses
+  the disk. With `enable_external_access = false`, set it before that.
+- **Checks come first.** Rate limit, login and scope are checked before the body is accepted. `BEFORE` middleware runs when it
+  is there, with an empty `$body`.
+- **Limit.** Without `max_request_bytes` a route takes 8 MiB, as always. With it, the route may go beyond the server's own
+  limit, which is there to protect the memory. The text fields of the form stay in memory and have to fit the server's
+  limit. When less than 64 MiB of the disk would be left, the answer is 507.
+- **Time.** `TIMEOUT` and `query_timeout_ms` count from when the body is there. A client has to keep sending, as for any body.
+- `IDEMPOTENT` works, and compares the content of the files. `ASYNC` does not, because the file is gone before the job runs:
+  keep it, and give its new path to a [queue](background-jobs.md). An `HMAC` scheme does not either, because it signs the body.
+  Such a route cannot be an MCP tool or a GraphQL field, and `quackapi_record()` skips its requests.
+- SQL that a client may send itself, as in `AS $sql`, can open files in `temp_directory` too.
+
+---
+
 ## BODY SCHEMA (JSON Schema validation)
 
 Add `BODY SCHEMA '<json-schema>'` to validate the JSON object **before** the handler runs. This uses DuckDB’s `json_schema` machinery under the hood. The `json_schema` extension is loaded when the route is created (and must be available from [Query.Farm's repository](install.md#extensions-that-quackapi-can-use)), so request handling never performs an installation.
@@ -325,7 +438,7 @@ SELECT * FROM quackapi_serve(
 ```
 
 Limits are bytes, must be positive, and a route limit above the serve ceiling
-is capped by the serve ceiling. `quackapi_routes()` exposes the explicit
+is capped by the serve ceiling, unless its body [goes to disk](#large-files-on-disk). `quackapi_routes()` exposes the explicit
 route limit in its `max_request_bytes` column; `NULL` means the default 8 MiB
 route limit.
 

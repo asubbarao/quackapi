@@ -36,6 +36,13 @@ string QuackapiBase64UrlEncode(const string &data);
 string QuackapiBase64Encode(const string &data);
 bool QuackapiBase64UrlDecode(const string &input, string &out);
 
+//! 256 bits from the operating system's generator, as 43 base64url characters.
+string QuackapiRandomToken();
+//! Percent-encodes everything but letters, digits and -._~, for a query or a form.
+string QuackapiUrlEncode(const string &text);
+//! The value of one cookie, matched by exact name; the first wins, which browsers make the most specific path.
+string QuackapiCookieValue(const string &cookie_header, const string &name);
+
 //===--------------------------------------------------------------------===//
 // Auth enforcement (called from HandleRequest BEFORE prepare/execute)
 //===--------------------------------------------------------------------===//
@@ -99,6 +106,11 @@ QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
                              const case_insensitive_map_t<string> &headers, const QuackapiQueryLookup &query,
                              bool optional = false, const string *body = nullptr);
 
+//! Asks a BASIC scheme's query for a user: the password hash ("" when it is NULL) and the claims, `sub` included. False
+//! when there is no such user; throws when the query fails.
+bool QuackapiFindUser(DatabaseInstance &db, const QuackapiAuth &auth, const string &username, string &hash,
+                      unordered_map<string, string> &claims);
+
 //! What the scheme says about a caller whose credential was accepted when the request was recorded.
 QuackapiAuthResult QuackapiAcceptRecordedClaims(DatabaseInstance &db, const string &require_auth,
                                                 const unordered_map<string, string> &claims);
@@ -107,6 +119,10 @@ bool QuackapiAuthHasTenants(DatabaseInstance &db, const string &require_auth);
 //! For checking a handler at CREATE time: with such a scheme, enter the database of any tenant, because the tables are
 //! theirs and not the shared database's. Throws when no tenant's database is attached.
 void QuackapiEnterExampleTenant(Connection &connection, const string &require_auth);
+
+//! What a token or key may do, separated by spaces. Providers differ in where they put it: `scope` is the standard,
+//! Okta and Microsoft use `scp`, and Auth0 has `permissions`. Each is text or a JSON list.
+string QuackapiGrantedScopes(const unordered_map<string, string> &claims);
 
 //! The second half of the check, once the credential was accepted and the request is about to run: `require_scope`
 //! (every one of them) and the quota of an API key. Counts the request in the key's usage under `route`. False when
@@ -130,11 +146,12 @@ TableFunction GetQuackapiAuthsFunction();
 void RegisterQuackapiVerifyAuthFunction(ExtensionLoader &loader);
 
 //! Read `( NAME 'value', NAME value, ... )` at the start of `rest`, and leave `rest` after it. `quoted` options take
-//! a string, `bare` ones a word or number, and `secrets` go where they point, with an empty text in `options`. Returns
-//! an error, or "".
+//! a string, `bare` ones a word or number, and `secrets` and the text of `queries` (NAME ( SELECT ... )) go where they
+//! point, with an empty text in `options`. Returns an error, or "".
 string QuackapiParseOptions(string &rest, const string &noun, const vector<string> &quoted, const vector<string> &bare,
                             unordered_map<string, string> &options,
-                            const unordered_map<string, QuackapiSecret *> &secrets = {});
+                            const unordered_map<string, QuackapiSecret *> &secrets = {},
+                            const unordered_map<string, string *> &queries = {});
 //! Read a number of seconds from the options into `out`, unchanged when absent. False when it is out of range.
 bool QuackapiReadSeconds(const unordered_map<string, string> &options, const string &name, int64_t min, int64_t max,
                          int64_t &out);

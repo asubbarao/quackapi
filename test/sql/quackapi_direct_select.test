@@ -236,3 +236,60 @@ query I
 SELECT count(*) FROM direct_rows
 ----
 3
+
+# Columns that are only a value stand beside computed ones: names, types and order stay as DuckDB has them.
+statement ok
+CREATE ROUTE direct_mixed GET '/direct/mixed' PARAM price DOUBLE PARAM n INTEGER PARAM name VARCHAR AS SELECT $name AS name, $price * $n AS total, $n AS n, upper($name) AS "Upper", 'x' AS fixed, $price AS price
+
+# A column that uses another one, a value without a name, an aggregate and an unnest each need the whole SELECT.
+statement ok
+CREATE ROUTE direct_named GET '/direct/named' PARAM n INTEGER AS SELECT $n AS a, a + 1 AS b
+
+statement ok
+CREATE ROUTE direct_unnamed GET '/direct/unnamed' PARAM n INTEGER AS SELECT $n + 1, $n AS n
+
+statement ok
+CREATE ROUTE direct_counted GET '/direct/counted' PARAM n INTEGER AS SELECT count(*) AS rows_read, 'x' AS fixed
+
+statement ok
+CREATE ROUTE direct_unnested GET '/direct/unnested' PARAM n INTEGER AS SELECT $n AS n, unnest([1, 2]) AS item
+
+statement ok
+CREATE MACRO direct_test_items(x) AS unnest([x, x + 1])
+
+statement ok
+CREATE ROUTE direct_macro_items GET '/direct/macro-items' PARAM n INTEGER AS SELECT $n AS n, direct_test_items(10) AS item
+
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/mixed?price=2.5&n=4&name=duck')
+----
+200	[{"name":"duck","total":10.0,"n":4,"Upper":"DUCK","fixed":"x","price":2.5}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/named?n=4')
+----
+200	[{"a":4,"b":5}]
+
+query II
+SELECT status, decode(body) LIKE '%"n":4}]' FROM quackapi_request('GET', '/direct/unnamed?n=4')
+----
+200	true
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/counted?n=4')
+----
+200	[{"rows_read":1,"fixed":"x"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/unnested?n=4')
+----
+200	[{"n":4,"item":1},{"n":4,"item":2}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/macro-items?n=4')
+----
+200	[{"n":4,"item":10},{"n":4,"item":11}]
+
+endloop

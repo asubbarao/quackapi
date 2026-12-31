@@ -13,7 +13,14 @@ namespace duckdb {
 
 struct QuackapiParamSpec;
 struct QuackapiRoute;
+class SQLStatement;
 struct StatementProperties;
+
+//! Whether it inserts, updates, deletes or merges. A SELECT can, too: WITH added AS (INSERT ... RETURNING ...) SELECT
+//! ...
+bool QuackapiChangesData(const SQLStatement &statement);
+//! The same for the SQL of a handler, which may be a script. False when it does not parse.
+bool QuackapiChangesData(const string &handler_sql);
 
 //! A handler of several statements, `AS $$ ...; ...; ... $$`. They run in order in one transaction and the last one
 //! answers. `LET name AS <statement>` keeps a statement's rows as a table that the later statements can read.
@@ -24,7 +31,7 @@ struct QuackapiScript {
 		string sql;
 	};
 	vector<Step> steps;
-	//! Whether one of them is more than a SELECT.
+	//! Whether one of them does what QuackapiChangesData() asks about.
 	bool changes_data = false;
 
 	//! True for a handler written between dollar quotes. `AS $sql`, which runs the caller's SQL, is not one.

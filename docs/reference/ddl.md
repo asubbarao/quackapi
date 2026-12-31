@@ -38,13 +38,14 @@ CREATE [OR REPLACE] ROUTE <name> <METHOD> '<pattern>'
   [IDEMPOTENT [(header = '<name>', required = true, keep = '24h', shared_keys = true)]]
   [BODY SCHEMA '<json-schema>']
   [BODY TYPE '<duckdb-json-structure>']
+  [BODY BLOB | BODY ARROW [(<name> <type>, …)] | BODY <format>[, <format> …] (<name> <type>, …)]
   [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', …)] [DEPRECATED]
   [HIDDEN] [OPENAPI '<json>']
   [PARAM <name> [<type>] [HEADER|COOKIE|QUERY [wire-name]]
          [DEFAULT <lit>] [GE|GT|LE|LT <n>] [MIN_LENGTH|MAX_LENGTH <n>] [PATTERN '<regex>']
          [MULTIPLE_OF <n>] [MIN_ITEMS|MAX_ITEMS <n>]
          [DESCRIPTION '<text>'] [EXAMPLE '<value>'] [DEPRECATED] [HIDDEN] …]
-  [PARAM <name> UPLOAD | UPLOAD[] …]
+  [PARAM <name> UPLOAD | UPLOAD[] | FILE | FILE[] …]
   [WITH (timeout_sec [=|:=] <n>|'30s', stream [=|:=] true, max_request_bytes := <n>, extra := 'forbid')]
   AS <select-or-dml> | $$ <statement>; … $$;
 
@@ -77,6 +78,8 @@ DROP ROUTE <name>;
 | **SUMMARY**, **DESCRIPTION**, **TAGS**, **DEPRECATED** | Shown in [the API description](../guide/openapi.md#describe-a-route) |
 | **WITH (stream)** | `stream := true` sends `FORMAT json`, `csv`, `ndjson` or `arrow` [while the query runs](../guide/response-formats.md#large-answers-sent-as-they-are-made), at any size |
 | **PARAM … UPLOAD** | One [uploaded file](../guide/request-bodies.md#several-files-their-names-and-types), or with `UPLOAD[]` any number, as `STRUCT(filename, content_type, size, content)` |
+| **PARAM … FILE** | The same [kept on disk](../guide/request-bodies.md#large-files-on-disk) until the request ends, as `STRUCT(filename, content_type, size, path)`. Also takes a request whose whole body is the file |
+| **BODY ARROW, CSV, NDJSON, PARQUET** | The body is [rows](../guide/request-bodies.md#csv-ndjson-and-parquet-many-rows-at-once), which `quackapi_body()` reads. Several formats are chosen by `Content-Type`. POST, PUT and PATCH |
 | **HIDDEN**, **OPENAPI** | Leave the route out of the API description, or [add JSON to it](../guide/openapi.md#describe-a-route) |
 | **WITH (extra)** | `'forbid'` answers 422 to query values and body fields that the route neither declares nor uses. A handler that reads `$body` may get any field, unless the route has `PARAM`s for them |
 | **AS** | Any SQL returning a result; validated at CREATE time. Between `$$` and `$$`, [several statements in one transaction](../guide/routes-and-params.md#several-statements-in-one-route) |
@@ -149,6 +152,12 @@ CREATE [OR REPLACE] AUTH <name> AS HMAC (
   [, TOLERANCE '5m']           -- 1 second to 1 hour, not github
 );
 
+-- quackapi signs AI assistants in itself
+CREATE [OR REPLACE] AUTH <name> AS OAUTH SERVER (
+  ISSUER '<https address of this server>', USERS <a BASIC auth or a LOGIN>
+  [, EXPIRES <seconds>] [, TENANT_CLAIM '<claim>']
+);
+
 DROP AUTH <name>;
 ```
 
@@ -158,13 +167,14 @@ DROP AUTH <name>;
 | `BASIC` | `Authorization` (Basic) | The query's first column is a hash from `quackapi_hash_password`; the others are claims |
 | `JWT` with `SECRET` | `Authorization` (Bearer) | HS256. `quackapi_sign_token` signs for it |
 | `JWT` with `JWKS` | `Authorization` (Bearer) | RS256 or ES256, one per scheme. Keys are fetched from the address and cached |
+| `OAUTH SERVER` | `Authorization` (Bearer) | Its own tokens, for the address `<ISSUER>/mcp`. `EXPIRES`: how long an assistant may go unused, 3600 to 7776000 seconds, default 30 days. See [Signing in with OAuth](../guide/mcp-tools.md#signing-in-with-oauth) |
 
 | JWT option | Meaning |
 |---|---|
 | `ISSUER`, `AUDIENCE` | `iss` must equal the first, `aud` must be or contain the second. Required with `JWKS` |
 | `AUDIENCE_CLAIM` | Check this claim in place of `aud` (Cognito access tokens: `client_id`) |
 | `COOKIE` | Read the token from this cookie when there is no bearer token. Writes and WebSockets then need a known `Origin` |
-| `TENANT_CLAIM` | Also for `API_KEY`, as `'sub'`. Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
+| `TENANT_CLAIM` | Also for `OAUTH SERVER`, and for `API_KEY` as `'sub'`. Run each request in the attached database `tenant_<value of this claim>`, and refuse the other tenants'. See [one database per tenant](../guide/auth.md#one-database-per-tenant) |
 | `LEEWAY` | Clock difference allowed on `exp` and `nbf`, 0 to 300 seconds, default 0 |
 | `TOKEN_URL` | Your route that gives out tokens, for [the Authorize button of `/docs`](../guide/auth.md#the-authorize-button-of-docs) |
 | `REFRESH` | Fetch the keys again after this many seconds, 1 to 86400, default 600 |
@@ -179,14 +189,21 @@ See the [auth guide](../guide/auth.md).
 
 ```text
 CREATE [OR REPLACE] LOGIN <name> AT '<path>' (
-  ISSUER '<iss>', CLIENT_ID '<id>' [, CLIENT_SECRET '<secret>'],
+  <provider>, CLIENT_ID '<id>' [, CLIENT_SECRET '<secret>'],
   CALLBACK '<full address>', SESSION <auth>
-  [, SCOPE '<scopes>'] [, CLAIMS '<a, b>'] [, RETURN_TO '<path>'] [, EXPIRES <seconds>] [, ALGORITHM RS256 | ES256]
+  [, ALLOW ( SELECT ... $claims_sub ... )]
+  [, SCOPE '<scopes>'] [, CLAIMS '<a, b AS c>'] [, RETURN_TO '<path>'] [, EXPIRES <seconds>]
 );
+-- <provider> is one of
+--   ISSUER '<iss>' [, ALGORITHM RS256 | ES256]
+--   PROVIDER github
+--   AUTHORIZE_URL '<address>', TOKEN_URL '<address>', USER_URL '<address>', SUBJECT '<member>'
+--     [, EMAILS_URL '<address>'] [, SECRET_IN header | body]
 DROP LOGIN <name>;
 ```
 
-Signs browsers in with an OpenID Connect provider. Adds the routes `<name>_login` at `AT` and `<name>_callback` at the
+Signs browsers in with an OpenID Connect provider (`ISSUER`), with GitHub, or with another OAuth 2.0 provider whose API
+says who the user is. `ALLOW` returns a row for a user who may enter. Adds the routes `<name>_login` at `AT` and `<name>_callback` at the
 path of `CALLBACK`. `SESSION` names a `JWT` scheme with a `SECRET` and a `COOKIE`. See
 [Signing in from a browser](../guide/auth.md#signing-in-from-a-browser).
 
@@ -361,7 +378,11 @@ CREATE [OR REPLACE] QUEUE <name>
      max_attempts=<n>,                 -- default 3; range 1..1000
      visibility_timeout='30s'|30,      -- s/m/h suffix or seconds
      backoff_base_seconds=<n>,         -- default 2; 0 = immediate
-     keep='168h'                       -- delete done and dead jobs after this time; default: never
+     keep='168h',                      -- delete done and dead jobs after this time; default: never
+     run='sql',                        -- a running server runs the payloads as SQL
+     at_once=<n>,                      -- with run='sql': default 4; range 1..256
+     lane=<lane>,                      -- with run='sql': every job goes through this lane
+     timeout='1h'                      -- with run='sql': time limit of one run
   )];
 
 DROP QUEUE <name>;
@@ -369,7 +390,24 @@ DROP QUEUE <name>;
 
 Queue name: `[A-Za-z0-9_-]+`, in double quotes when it has a dash.
 
-Creates durable table **`quackapi_jobs`** on first use.
+Creates durable table **`quackapi_jobs`** on first use. With `run='sql'`, `keep` is `'168h'` unless you say otherwise. See
+[queues that run SQL](../guide/queue.md#queues-that-run-sql).
+
+### CREATE LANE
+
+```sql
+CREATE [OR REPLACE] LANE <name> WITH (
+  rate='10/1s',        -- at most this many starts in any such time
+  at_once=<n>,         -- at most this many running
+  retry_refused=<n>    -- after a 429, wait and send again up to n times; default 3
+);
+
+DROP LANE <name>;
+```
+
+`rate`, `at_once` or both. Limits everything that names it: `quackapi_selfdispatch`, `quackapi_get`, `quackapi_post`,
+`quackapi_fetch`, `quackapi_fetch_events`, `quackapi_fetch_lines`, `quackapi_run`, `quackapi_run_lines` and SQL queues. A
+new definition takes effect at once, also for those who wait. A lane that a queue uses cannot be dropped. See [lanes](../guide/self-dispatch.md#lanes-how-much-at-once).
 
 ### CREATE WEBHOOK
 
@@ -520,14 +558,15 @@ of the failed request. See [your own error pages](../guide/headers-cookies-redir
 ## 12. CREATE MOUNT
 
 ```sql
-CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]'
+CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]' [, …]
   [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scope> …'] [CORS '<origins>']
-  [WITH (header = '<name>: <value>' [, …], forward_credential = true)];
+  [WITH (header = '<name>: <value>' [, …], forward_credential = true, health = '<path>')];
 
 DROP MOUNT <name>;
 ```
 
-Sends requests that no route or stream here answers to another server. See
+Sends requests that no route or stream here answers to another server, or to one of
+[several](../guide/from-fastapi.md#several-servers-behind-one-mount). See
 [moving over from a FastAPI app](../guide/from-fastapi.md).
 
 ---
@@ -564,7 +603,7 @@ Runs SQL when a server starts or stops, with `$host`, `$port` and `$url`. See [h
 
 | Object | Survives process restart? |
 |--------|---------------------------|
-| Routes, auth, groups, queues (options), webhooks, streams, policies, middleware, error handlers, mounts, GraphQL, static folders, hooks | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT, HMAC and webhook secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
+| Routes, auth, groups, queues (options), lanes, webhooks, streams, policies, middleware, error handlers, mounts, GraphQL, static folders, hooks | **When you save them:** `FROM quackapi_save()` once, then `quackapi_serve(8000, restore := true)`. JWT, HMAC and webhook secrets are left out by default. See [Keep your API after a restart](../guide/after-a-restart.md) |
 | `quackapi_jobs` rows, answers of `ASYNC` and `IDEMPOTENT` routes | **Yes** — normal tables in your `.db` file |
 | Table data | **Yes** |
 
@@ -613,3 +652,11 @@ write it; the JavaScript library puts it only at the end, so send a stream from 
 only where DuckDB can trust them (`arrow.uuid`, `arrow.bool8`, `geoarrow.wkb`, `HUGEINT` and `UHUGEINT`); others arrive
 as the type they are stored in. Middleware sees `$body` as the exact BLOB. See
 [the guide](../guide/request-bodies.md#arrow-many-rows-at-once) for an example with pyarrow.
+
+### CSV, NDJSON and Parquet request bodies
+
+`BODY CSV (<name> <type>, ...)`, `BODY NDJSON (...)` and `BODY PARQUET (...)` do the same for these formats, and a list
+such as `BODY CSV, NDJSON, ARROW (...)` takes each of them. The columns are required, except for `BODY ARROW` alone. A body
+of another `Content-Type` answers 415, and a row that does not fit 422 with its line and column. The body is written to a
+[file on disk](../guide/request-bodies.md#large-files-on-disk) while it arrives, so middleware sees an empty `$body`. See
+[the guide](../guide/request-bodies.md#csv-ndjson-and-parquet-many-rows-at-once).

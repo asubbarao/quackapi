@@ -50,6 +50,9 @@ one command:
 duckdb orders.duckdb -f examples/orders/app.sql
 ```
 
+While you write your own, add `reload := 'app.sql'` to its `quackapi_serve` line, and the server
+[follows the file](docs/guide/reload.md) each time you save it.
+
 This is its endpoint for adding an order:
 
 ```sql
@@ -72,6 +75,8 @@ Three larger apps, each tested on every change:
 - [`examples/shop`](examples/shop/README.md): an online shop API with accounts, carts, coupons, checkout and an admin side.
 - [`examples/chat`](examples/chat/README.md): a team chat with web pages, private channels and live updates.
 - [`examples/from-fastapi`](examples/from-fastapi/README.md): a FastAPI blogging API, and the same API in SQL next to it.
+- [`examples/agent-replay`](examples/agent-replay/README.md): which past calls of AI agents would break after a change of your routes.
+- [`examples/browser-timing`](examples/browser-timing/README.md): how much of a page's wait is SQL, and how much is the network.
 
 ## What it can do
 
@@ -87,6 +92,7 @@ Three larger apps, each tested on every change:
 | HTML, CSV, Parquet, Arrow or files | a column named `html`, or `FORMAT …` | [Response formats](docs/guide/response-formats.md) |
 | Live updates | `CREATE STREAM …` | [Streams and WebSockets](docs/guide/stream.md) |
 | Slow work in the background | `ASYNC` on a route, or `CREATE QUEUE …` | [Background jobs](docs/guide/background-jobs.md), [queues](docs/guide/queue.md) |
+| Running a program, with its output live | `quackapi_run`, `quackapi_run_lines` | [Running programs](docs/guide/run-programs.md) |
 | Webhooks in and out, signed | `CREATE AUTH … AS HMAC`, `CREATE WEBHOOK …` | [Webhooks](docs/guide/webhooks.md) |
 | Data from Postgres | `ATTACH … (TYPE postgres)` | [Postgres](docs/guide/postgres.md) |
 | An OpenAPI description | nothing, it is built in | [OpenAPI](docs/guide/openapi.md) |

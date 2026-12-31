@@ -62,7 +62,7 @@ curl -sS "http://127.0.0.1:18080/http_util"
 
 [`examples/proxy_curl_httpfs.sql`](../../examples/proxy_curl_httpfs.sql) is this as a file to run.
 
-`quackapi_get` and `quackapi_post` call other services and reuse connections ([outbound HTTP](../curl_httpfs.md)). For remote data
+`quackapi_fetch`, `quackapi_get` and `quackapi_post` [call other services](call-other-services.md) and reuse connections. For remote data
 files, DuckDB's `read_json`, `read_csv`, and `read_parquet` are alternatives
 that parse the data directly. For general HTTP calls, community extensions
 `http_client` and `http_request` are separate alternatives; `http_request`
@@ -129,7 +129,7 @@ these native fields directly before JSON serialization, using a fresh local
 connection and the caller's privileges. It does not apply route authentication
 or middleware. JSON text in `body` remains available for callers that need it.
 See [request budgets](../RESOURCE_LIMITS.md) for buffering and temporary-storage
-limits and the [function reference](../reference/functions.md#outbound-post-and-local-execution)
+limits and the [function reference](../reference/functions.md#outbound-calls-and-local-execution)
 for receipt and timeout details.
 
 ### POST with headers
@@ -170,6 +170,15 @@ SELECT quackapi_selfdispatch('SELECT content FROM read_text(''' || replace(path,
 FROM documents WHERE id = $id::INTEGER;
 -- {"rows":[{"content":"…"}]}
 ```
+
+---
+
+### Programs on this machine
+
+`quackapi_run(['wc', '-l', '--', $file])` starts a program without a shell, stops it with its request, and returns its
+exit code and output: [running programs](run-programs.md). The community extension `shellfs` runs a shell command as if
+it were a file. Use it for commands that you write yourself. With a value from a request in the command, a caller can
+run anything on your server.
 
 ---
 

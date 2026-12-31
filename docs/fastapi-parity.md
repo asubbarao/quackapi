@@ -97,8 +97,8 @@ objects and runs one data loader per relation, and Quackapi builds the answer in
 
 These come from what quackapi is, and are not going to be closed:
 
-- **Your handler needs Python.** A quackapi handler is a SQL query. It can call other services
-  ([`quackapi_get`, `quackapi_post`](curl_httpfs.md)) and any DuckDB extension, but not a Python library, a model in
+- **Your handler needs Python.** A quackapi handler is a SQL query. It can [call other
+  services](guide/call-other-services.md) and any DuckDB extension, but not a Python library, a model in
   memory or an SDK. If most of your routes are Python code, use FastAPI. If a few are, keep those in FastAPI
   [behind quackapi](guide/from-fastapi.md).
 - **Validators and dependencies written in Python.** Here a rule is a constraint on a `PARAM`, a JSON Schema, or a
@@ -124,7 +124,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `Header()`, `Cookie()` | `PARAM x HEADER`, `PARAM s COOKIE` |
 | Pydantic body model | `$field` for each field, or [`BODY TYPE` or `BODY SCHEMA`](guide/request-bodies.md) for the whole body |
 | `Form()` | the same `$field` |
-| `File()`, `UploadFile`, `list[UploadFile]` | `$file`, `$filename`, or [`PARAM photos UPLOAD[]`](guide/request-bodies.md#several-files-their-names-and-types) |
+| `File()`, `UploadFile`, `list[UploadFile]` | `$file`, `$filename`, or [`PARAM photos UPLOAD[]`](guide/request-bodies.md#several-files-their-names-and-types). `UploadFile` moves a large file to disk; [`PARAM video FILE`](guide/request-bodies.md#large-files-on-disk) does |
 | `ConfigDict(extra="forbid")` | `WITH (extra := 'forbid')` |
 | A session with several statements and one commit | [`AS $$ …; …; $$`](guide/routes-and-params.md#several-statements-in-one-route) |
 | `status_code=201` | `STATUS 201` |
@@ -154,16 +154,19 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `CORSMiddleware` | `cors_origins := '…'` in `quackapi_serve`, and `CORS '…'` on one route |
 | `TrustedHostMiddleware`, `HTTPSRedirectMiddleware` | [`trusted_hosts`, `https_redirect`](guide/running-a-server.md#which-sites-and-hosts-may-use-it) |
 | `GZipMiddleware` | built in, see [compression](guide/compression.md) |
+| `subprocess.run`, `asyncio.create_subprocess_exec` | [`quackapi_run`, `quackapi_run_lines`](guide/run-programs.md) |
 | `BackgroundTasks`, Celery | [`ASYNC` on a route](guide/background-jobs.md), [`CREATE QUEUE`](guide/queue.md) |
 | Strawberry types, resolvers and data loaders | [`CREATE GRAPHQL FOR TABLE`](guide/graphql.md), and `CREATE GRAPHQL FOR ROUTE` for a query of your own |
 | Server-sent events, `WebSocket` | [`CREATE STREAM … GET` and `CREATE STREAM … WS`](guide/stream.md) |
 | `EventSourceResponse` from any route | [`FORMAT sse`](guide/stream.md#events-from-a-route) |
 | `app.mount("/v1", other_app)` | [`CREATE MOUNT v1 AT '/v1' TO 'http://…'`](guide/from-fastapi.md), for an app that runs on its own |
+| nginx in front of several uvicorn machines | [`CREATE MOUNT app AT '/' TO 'http://…', 'http://…'`](guide/from-fastapi.md#several-servers-behind-one-mount) |
 | `openapi_extra`, `include_in_schema=False` | `OPENAPI '{…}'`, `HIDDEN` |
 | `docs_url`, `redoc_url`, `swagger_ui_parameters` | [the same names](guide/openapi.md#move-or-change-the-pages) |
 | `StaticFiles` | [`CREATE STATIC assets '/assets' FROM './static'`](guide/static-files.md) |
 | `FileResponse(filename=…)` | `CREATE STATIC … WITH (download = true)` |
 | `lifespan` | [`CREATE HOOK … ON START` and `ON STOP`](guide/hooks.md) |
+| `fastapi dev`, `uvicorn --reload` | [`quackapi_serve(8000, reload := 'app.sql')`](guide/reload.md), which drops no connection and keeps the old API when the file has a mistake |
 | `TestClient` | `quackapi_request('GET', '/x')`, called from SQL |
 | `/openapi.json`, `/docs`, `/redoc` | the same addresses |
 | 422 errors | the same `{"detail":[{"loc","msg","type"}]}` shape, with [the same types and messages](PYDANTIC_PARITY.md#error-types) |
@@ -188,7 +191,7 @@ What has no equivalent, such as HTTPS, is under
 | fastapi-pagination | Lists in pages | [`PAGINATE BY id`](guide/pagination.md) |
 | prometheus-fastapi-instrumentator, OpenTelemetry | Metrics and traces | [built in](guide/monitoring.md) |
 | sqladmin | An admin page | [one for the server](guide/admin-page.md), not for editing tables |
-| fastapi-mcp | Routes as tools for AI assistants | [`MCP TOOL`](guide/mcp-tools.md) |
+| fastapi-mcp | Routes as tools for AI assistants, with [sign-in](guide/mcp-tools.md#signing-in-with-oauth) | [`MCP TOOL`](guide/mcp-tools.md) |
 | strawberry-graphql | GraphQL | [`CREATE GRAPHQL`](guide/graphql.md), see [below](#graphql) |
 | SQLAlchemy, SQLModel | Talking to the database | not needed: a handler is the query |
 | Alembic | Changing tables over time | nothing; run your migrations as SQL files |

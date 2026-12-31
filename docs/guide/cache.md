@@ -39,8 +39,11 @@ is defined in.
 
 `CREATE ROUTE` refuses plain `CACHE` when a change could go unnoticed, and says why. That is the case for `now()`,
 `random()` and similar functions, for files, for Postgres and other attached systems, and for functions like
-`quackapi_get`, and for a `$$` handler of several statements. Those routes need a TTL. `SET GLOBAL` is not noticed either; run `FROM quackapi_clear_cache();` after
-it.
+`quackapi_get`, and for a `$$` handler of several statements. Those routes need a TTL. `SET GLOBAL` is not noticed
+either; run `FROM quackapi_clear_cache();` after it.
+
+A handler that writes cannot be cached at all, because an answer from the cache would skip the write. That includes a
+write inside a `WITH`.
 
 ## Who gets which answer
 

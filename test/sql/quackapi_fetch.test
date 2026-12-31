@@ -1,0 +1,198 @@
+# name: test/sql/quackapi_fetch.test
+# description: quackapi_fetch and its streaming forms: arguments, options, refusals and errors as values
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE ROUTE seen_get GET '/seen' AS SELECT 'GET' AS method, $q AS q;
+
+statement ok
+CREATE ROUTE seen_put PUT '/seen' AS SELECT 'PUT' AS method, $a::INTEGER AS a;
+
+statement ok
+CREATE ROUTE seen_patch PATCH '/seen' AS SELECT 'PATCH' AS method, $a::INTEGER AS a;
+
+statement ok
+CREATE ROUTE seen_delete DELETE '/seen' STATUS 204 AS SELECT 1 AS x WHERE false;
+
+statement ok
+CREATE ROUTE events GET '/events' FORMAT sse AS
+SELECT i AS sse_id, 'tick' AS sse_event, i AS n FROM range(3) t(i);
+
+statement ok
+CREATE ROUTE teapot GET '/teapot' AS SELECT quackapi_error(418, 'short and stout') AS x;
+
+statement ok
+CREATE ROUTE lines GET '/lines' FORMAT ndjson WITH (stream := true) AS SELECT i FROM range($n::BIGINT) t(i);
+
+query I
+SELECT * FROM quackapi_serve(29388, host := '127.0.0.1', access_log := false);
+----
+http://127.0.0.1:29388
+
+statement ok
+CREATE MACRO here(path) AS 'http://127.0.0.1:29388' || path;
+
+# --- every method, scalar and table ------------------------------------------
+query II
+SELECT status, body FROM quackapi_fetch('get', here('/seen?q=1'));
+----
+200	[{"method":"GET","q":"1"}]
+
+query III
+SELECT m, (r).status, (r).body
+FROM (SELECT m, quackapi_fetch(m, here('/seen?q=1'), body := CASE WHEN m LIKE 'P%' THEN '{"a": 2}' END) AS r
+      FROM (VALUES ('GET'), ('HEAD'), ('PUT'), ('PATCH'), ('DELETE'), ('POST')) t(m))
+ORDER BY m;
+----
+DELETE	204	(empty)
+GET	200	[{"method":"GET","q":"1"}]
+HEAD	200	(empty)
+PATCH	200	[{"method":"PATCH","a":2}]
+POST	405	{"detail":"Method Not Allowed"}
+PUT	200	[{"method":"PUT","a":2}]
+
+# The body as JSON and as bytes; a type of one's own.
+query I
+SELECT body FROM quackapi_fetch('PUT', here('/seen'), '{"a": 3}'::JSON);
+----
+[{"method":"PUT","a":3}]
+
+query I
+SELECT status FROM quackapi_fetch('PUT', here('/seen'), '{"a": 3}'::BLOB);
+----
+422
+
+query I
+SELECT status FROM quackapi_fetch('PUT', here('/seen'), '{"a": 3}'::BLOB, content_type := 'application/json');
+----
+200
+
+query I
+SELECT status FROM quackapi_fetch('PUT', here('/seen'), '{"a": 3}'::BLOB, MAP {'content-type': 'application/json'});
+----
+200
+
+statement error
+SELECT quackapi_fetch('PUT', here('/seen'), {'a': 3});
+----
+write to_json(...)
+
+# Decoded as quackapi_post does.
+query I
+SELECT rows[1].method::VARCHAR FROM quackapi_fetch('GET', here('/seen?q=1'), response_format := 'arrow');
+----
+GET
+
+# --- NULLs ---------------------------------------------------------------------
+query II
+SELECT quackapi_fetch(NULL, here('/seen')), quackapi_fetch('GET', NULL);
+----
+NULL	NULL
+
+statement error
+FROM quackapi_fetch('GET', NULL);
+----
+url must be non-NULL
+
+statement error
+FROM quackapi_fetch_lines(NULL, 'http://127.0.0.1/');
+----
+must be non-NULL
+
+query I
+SELECT status FROM quackapi_fetch('GET', here('/seen?q=1'), NULL, NULL, NULL, timeout_ms := NULL, retries := NULL, public_only := NULL);
+----
+200
+
+# --- refusals ------------------------------------------------------------------
+statement error
+SELECT quackapi_fetch('BREW', here('/seen'));
+----
+method must be GET, HEAD, OPTIONS, POST, PUT, PATCH or DELETE
+
+statement error
+SELECT quackapi_fetch('GET', here('/seen'), retries := 11);
+----
+retries must be between 0 and 10
+
+statement error
+SELECT quackapi_fetch('GET', here('/seen'), retries := -1);
+----
+retries must be between 0 and 10
+
+statement error
+SELECT quackapi_fetch('GET', here('/seen'), timeout_ms := 0);
+----
+timeout_ms must be > 0
+
+statement error
+FROM quackapi_fetch_events('GET', here('/seen'), timeout_ms := 0);
+----
+timeout_ms must be > 0
+
+statement error
+SELECT quackapi_post(here('/seen'), '1', retries := 1);
+----
+retries with POST can do the work twice
+
+query II
+SELECT u, quackapi_fetch('GET', u, public_only := true).error
+FROM (VALUES ('http://127.0.0.1:29388/seen'), ('http://10.1.2.3/'), ('http://169.254.169.254/'), ('http://[fe80::1]/'),
+             ('ftp://127.0.0.1/'), ('http://')) t(u)
+WHERE quackapi_fetch('GET', u, public_only := true).error IS NULL;
+----
+
+query I
+SELECT error FROM quackapi_get('http://10.1.2.3/', public_only := true);
+----
+<REGEX>:.*is not a public address.*
+
+query I
+SELECT error LIKE '%line break%' FROM quackapi_fetch('PUT', here('/seen'), '1', content_type := E'a\r\nX: y');
+----
+true
+
+# --- lines and events ----------------------------------------------------------
+query IIIII
+FROM quackapi_fetch_events('GET', here('/events'));
+----
+{"n":0}	tick	0	200	NULL
+{"n":1}	tick	1	200	NULL
+{"n":2}	tick	2	200	NULL
+
+query III
+FROM quackapi_fetch_lines('GET', here('/lines?n=3'));
+----
+{"i":0}	200	NULL
+{"i":1}	200	NULL
+{"i":2}	200	NULL
+
+# More than one chunk, in order.
+query II
+SELECT count(*), bool_and((line->>'i')::BIGINT = n - 1)
+FROM (SELECT line, row_number() OVER () AS n FROM quackapi_fetch_lines('GET', here('/lines?n=100000')));
+----
+100000	true
+
+query III
+FROM quackapi_fetch_lines('GET', here('/teapot'));
+----
+{"detail":"short and stout"}	418	NULL
+
+# With arguments from a table, for each row.
+query II
+SELECT t.n, count(*) FROM (VALUES (1), (2), (5000)) t(n), quackapi_fetch_lines('GET', here('/lines?n=' || t.n)) GROUP BY ALL ORDER BY ALL;
+----
+1	1
+2	2
+5000	5000
+
+statement error
+FROM quackapi_fetch_events('GET', 'https://example.com/');
+----
+reads http:// addresses only
+
+statement ok
+SELECT * FROM quackapi_stop(29388);

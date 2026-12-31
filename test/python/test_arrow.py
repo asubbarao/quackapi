@@ -301,6 +301,8 @@ def refusals():
     refused("/load-big", stream_bytes(pa.table({"i": ["one"], "name": ["x"]})), 422, "value_error")
     refused("/load-big", stream_bytes(pa.table({"i": [[1]], "name": ["x"]})), 422, "value_error")
     refused("/shown?least=1", stream_bytes(pa.table({"j": [1]})), 422, "value_error")
+    same_key = pa.array([[("k", 1), ("k", 2)]], pa.map_(pa.string(), pa.int32()))
+    refused("/anything", stream_bytes(pa.table({"m": same_key})), 422, "duplicate key")
     # Text that is not UTF-8 and times outside a day would break whoever reads the table later.
     wrong_text = pa.Array.from_buffers(pa.binary(), 1, pa.array([b"\xff\xfe"]).buffers()).view(pa.string())
     refused("/anything", stream_bytes(pa.table({"i": wrong_text})), 422, "UTF-8")

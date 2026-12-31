@@ -3,7 +3,7 @@
 What we are doing to quackapi, in what order, what we decided not to do, and what is done.
 The goal: the DuckDB community extension listing, with a rigorous FastAPI comparison as its evidence.
 
-Reviewed at main `e363a3b` on 2026-12-23. Statuses last updated on 2026-12-25 at main `7f7725a`.
+Reviewed at main `e363a3b` on 2026-12-23. Statuses last updated on 2026-12-30 at main `4dcafcc`.
 
 ## How to keep this file current
 
@@ -37,7 +37,7 @@ Sizes are estimates of one agent's time: S is under 2 hours, M is 2 to 6, L is m
 | 0 | Done, apart from T1n to T1r | S2, T1, T5, I1 to I3, B1, R0; PRs 75 and 88 from S1 | Yes |
 | 1 | Done | F1, F2, F3, F4, F5, F17 | Yes. None of them edits `HandleRequest`. F1, F2 and F4 add `CREATE` clauses in the files R0 rewrites, so whichever merges second resolves the conflict; they get easier after R0. |
 | 2 | Done, PR 102 | R1 | No. It is the only change allowed in `src/quackapi_server.cpp` while it runs. |
-| 3 | Now. F8, R2, I4 and I5 are done | F6, F7, F8, F9, F10, F11, F12, R2, R3, I4, I5 | Yes. After R1 each lands in its own stage. |
+| 3 | Now. F8, R2, R3, I4 and I5 are done | F6, F7, F8, F9, F10, F11, F12, R2, R3, I4, I5 | Yes. After R1 each lands in its own stage. |
 | 4 | When their dependencies are on main | F13, F15, F16, F18 | Yes |
 | 5 | Last | T4, the final 100-repeat run on the final build, P1 release, P2 | In that order |
 
@@ -95,7 +95,7 @@ Each row is a reason someone could give today for choosing FastAPI, or something
 
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
-| F13 | Browser login with an identity provider: OIDC code flow | F1 already gives cookie sessions and the `Origin` check; this adds the redirect, callback and token exchange. Done, PR 96. Not included: SAML, and OAuth2 providers without OpenID Connect, such as GitHub login. | M | F1 |
+| F13 | Browser login with an identity provider: OIDC code flow | F1 already gives cookie sessions and the `Origin` check; this adds the redirect, callback and token exchange. Done, PR 96. Not included: SAML. OAuth2 providers without OpenID Connect, such as GitHub, came with C5. | M | F1 |
 | F18 | HTTPS through a proxy | `trusted_proxies` gives rate limits and logs the visitor's address, and `/openapi.json` uses a relative URL so `/docs` works over https. Replaces F14. Done, PR 97, which makes small edits in `src/quackapi_server.cpp` on top of 87; R1 should expect them. | S | 87 |
 | F15 | Export traces as OpenTelemetry | Trace and span IDs are already recorded per request. Done, PR 107: `otlp_endpoint` on `quackapi_serve`, and `quackapi_spans()`. Left out: gRPC and protobuf, and spans for calls a handler makes. | M | I1 |
 | F16 | Serve routes as MCP tools | The OpenAPI description already has what a tool needs. `duckdb_mcp` does not cover it: by its docs it runs a separate server with one shared token, so quackapi's auth and row policies never apply. Done, PR 95. Includes OAuth sign-in for hosted assistants. Left out: resources and prompts. | M | none |
@@ -107,7 +107,7 @@ These went beyond FastAPI when they were planned. All are on main except A2.
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
 | A1 | Arrow both ways: streamed answers, and `BODY ARROW` with `quackapi_body()` | `INSERT INTO t SELECT * FROM quackapi_body()` loads an upload in one statement. Done, PR 109. | M | F7's streaming |
-| A2 | Parquet, CSV and NDJSON request bodies through `quackapi_body()` | The same for people who have files. DuckDB's readers want a file, so the body needs an in-memory one that only its own request can open. | M | A1 |
+| A2 | Parquet, CSV and NDJSON request bodies through `quackapi_body()` | Done as part of [C3](#next-features-routes-that-do-more-than-a-query). | M | A1 |
 | G1 | GraphQL over tables and routes. Done. | Related rows, filters, paging, totals, groups, writes and introspection, read by one SQL statement per query. [Guide](guide/graphql.md). What was left out is [below](#left-out-of-graphql). | L | none |
 | N1 | Handlers with several statements in one transaction. Built (99): [`AS $$ …; … $$`](guide/routes-and-params.md#several-statements-in-one-route). | A handler is one statement, and DuckDB has no data-modifying CTEs, so "insert an order and its lines" cannot be one route. In FastAPI that is ordinary code. Check first what an exec route already does with several statements. | M | R1 |
 | N2 | API key lifecycle and usage. Done, PR 111. | Keys can only be added. Add expiry, scopes, revoke, rotate and a listing; quotas per key per day or month; and a usage table per key and route. FastAPI needs three add-ons for this. Here usage is a table anyone can query. | M | none |
@@ -119,7 +119,8 @@ These went beyond FastAPI when they were planned. All are on main except A2.
 | N8 | Admin page. Done, PR 92. | A built-in page, behind auth, with routes, requests running now, rates and errors per route, the log, and queue depth. It reads the same table functions anyone can query. FastAPI has none. | M | 92 |
 | N9 | Per-route CORS, trusted hosts and security headers. Built (99): [which sites and hosts](guide/running-a-server.md#which-sites-and-hosts-may-use-it). | CORS is one setting for the whole server. Add it per route and group, a `Host` allowlist, and a preset for HSTS, `nosniff` and frame headers. FastAPI ships these as middleware. | S | 97 |
 | N10 | One database per tenant | Each request already has its own connection. Pick the attached database from a JWT claim, so tenants are separate files. Done, PR 110. API keys came later. Not included: attaching a tenant's file on its first request. | M | F1 |
-| T6 | SQLite, MySQL and Parquet files in the rig | Done, PR 106: the same routes and data behind both servers, answers checked, with a guide page. quackapi against FastAPI, 6 short repeats: a one-row lookup is 1.24 times as fast on Parquet, 0.25 on SQLite and 0.14 on MySQL; a list of 1,000 rows is 2.05, 2.23 and 0.57. Small SQLite and MySQL pages lose because DuckDB plans every request again and its extensions reopen the SQLite file, or send MySQL seven statements for one. | S to M each | 82 |
+| N11 | Self-dispatch for real work. Done, PR 154. | Values, time limits, lists of steps on one connection, trial runs that roll back, lanes that keep to a server's rate limit, and queues that run SQL ten at a time. [Guide](guide/self-dispatch.md). Left out: retrying a failed statement by itself (the plan table in the guide does it) and a word for interleaving (`ORDER BY` does it). | L | N7 |
+| T6 | SQLite, MySQL and Parquet files in the rig | Done, PR 106: the same routes and data behind both servers, answers checked, with a guide page. How each compares with FastAPI is in the [results](../bench/RESULTS.md). Small MySQL queries are the weak spot: DuckDB's extension prepares, executes and closes a statement for each request, and asyncmy sends one query. | S to M each | 82 |
 
 ### Left out of GraphQL
 
@@ -133,17 +134,41 @@ These went beyond FastAPI when they were planned. All are on main except A2.
 | Tables outside the schema `main` | A view in `main` does it. |
 | Federation | It joins the schemas of several services behind a gateway. Nobody has asked. |
 
+## Next features: routes that do more than a query
+
+Chosen on 2026-12-30, at main `4dcafcc`, after trying what a handler can do today with a shell command, another server and a
+posted body. All of it works with the `shellfs` extension and `quackapi_post`, and three things are wrong with it:
+
+- A value from the request becomes part of a shell command: `/host/:h` with `read_text('echo ' || $h || ' |')` runs
+  `id` when asked for `/host/$(id)`.
+- A command outlives its request: after a 504 at 1 second, `sleep 5` was still running.
+- The command and its error text go to the client, and its exit code and stderr cannot be read.
+
+Self-dispatch, lanes (shared rate and concurrency limits) and queues that run their own SQL were built at the same time:
+[N11](#net-new-each-row-is-one-pull-request).
+
+| ID | Item | Why | Size | Status |
+|----|------|-----|------|--------|
+| C1 | Run a program from a handler: `quackapi_run(['git', 'log', …], stdin := $body)`, and its output line by line while it runs | A list of arguments and no shell, so no value can become a command. Off until the operator names the programs. Stopped with its request. Exit code, stdout and stderr come back as columns. | M | done, PR 154 |
+| C2 | Call another server with any method, try again when it is busy, and pass its answer on while it arrives | Only GET and POST existed, and an LLM's answer could not be passed on as it was written, which is the most common AI route there is. Built: `quackapi_fetch`, `quackapi_fetch_events` and `quackapi_fetch_lines` ([guide](guide/call-other-services.md)). Streaming takes `http://` only, because DuckDB's HTTP client gives an answer when it is complete. | M | done, PR 154 |
+| C3 | Uploads kept on disk, and Parquet, CSV and NDJSON bodies through `quackapi_body()` (this is A2) | A body is held in memory, so a 2 GB video needs 2 GB. With C1, an upload can go straight to a program such as `ffmpeg`. | L | done, PR 154 |
+| C4 | Reload the API when its SQL file changes | `fastapi dev` does it. Here definitions follow a transaction, so a file with a mistake can leave the running API as it was, and no connection drops. [Guide](guide/reload.md) | M | done, PR 154 |
+| C5 | Sign-in with GitHub, and other OAuth2 providers without OpenID Connect | `CREATE LOGIN … (PROVIDER github, …)`, or the provider's addresses and the member that holds the user's ID. `ALLOW ( SELECT … )` says who may enter, also with OpenID Connect. | S to M | done, PR 154 |
+| C6 | Sign-in for AI assistants without an identity provider | `CREATE AUTH … AS OAUTH SERVER ( ISSUER …, USERS … )`: quackapi signs the user in with a password or a `CREATE LOGIN`, asks for consent, and issues short tokens for its own `/mcp`. Not included: several processes that share grants, and assistants whose redirect address is a scheme of their own. | M | done, PR 154 |
+| C7 | SQL functions from another service's OpenAPI document | Point at the document and call `github.repos_get('duckdb', 'duckdb')` in any handler or query. The reverse of what quackapi does for its own routes. Built as `quackapi_openapi_macros` ([guide](guide/call-other-services.md#sql-functions-from-an-openapi-document)). | M | done, PR 154 |
+| C8 | One mount in front of several servers | Share requests between them, skip one that is down, try the next. For moving from FastAPI with more than one worker machine. WebSockets pass through a mount too. No sticky sessions: they would tie a client to a server that can go away. | M | done, PR 154 |
+
 ## Refactor, release and upstream
 
 | ID | Item | Status | Why, and done when |
 |----|------|--------|--------------------|
 | R1 | Split `HandleRequest` into stages | done, PR 102 | One function does CORS, health, static files, route matching, auth, policy, body parsing, binding, execution, encoding, compression and logging. Done when each is a function taking one request context, no behaviour changes, every test passes unchanged, and the rig shows no route slower. Size L. |
-| R3 | Per-request waste and duplication around request handling | next | API-key auth copied every key of a scheme on each request, looked the scheme up twice and scanned linearly (done with N2); middleware definitions are copied under a lock per request; `SplitPath` and the response-mode rule exist in both server and OpenAPI code; the GraphQL mount repeats auth and error handling four times. Done when each exists once and the rig shows the API-key route no slower. Size M. |
+| R3 | Per-request waste and duplication around request handling | done, PR 154 | Three of the four parts were already gone: API-key auth (with N2), `SplitPath` and the response-mode rule (each exists once, and the OpenAPI code uses it), and the GraphQL mount, which checks access and answers errors in one place. Done now: a request asks whether middleware applies without copying the definitions; one function each for the answer that middleware leaves, for watching the client's connection and for whether CORS is answered here; SQL-built answers use the shared content types. A small GET runs 0.5% fewer instructions, too little to see in its time, and the API-key route is no slower. Left out because it does not pay: middleware that does run still copies its definitions, which is nothing beside preparing its SQL. Left for whoever next changes request bodies: the log line of a streamed answer from a mount keeps a copy of the whole request, body included. |
 | T3 | Run the rig's answer tests in CI | done | `bench/check_answers.sh` asks quackapi and FastAPI every request of the benchmark once, 197 of them, and fails if an answer differs. MySQL and the ten million rows are left out. |
 | D4 | Retire the old harness | done | The first harness (`bench/run.sh`, k6) is gone. Its fan-out and LLM gateway routes are tests now, in `bench/setup_upstream.sql`. `bench/arrow/` stays: the two servers write different Arrow bytes for the same rows, so comparing answers byte for byte would fail. |
 | T4 | A machine fit for published numbers | needs alok | Four-core results are preliminary. Published numbers need at least 8 dedicated cores, so server, load generator, runner and Postgres each have their own. |
-| P1 | Release | changelog done (PR 91); version and pin next, now that waves 1 to 3 are on main | `description.yml` pins `d5c0e67` (2026-10-27), 56 commits behind main. Raise the version and pin a commit that has the speed work and the features. |
-| P2 | Submit the new pin to duckdb/community-extensions | needs alok | A pull request in another organisation's repository. |
+| P1 | Release | 0.4.0 prepared, PR 154 | 0.3.0 (`a5da62e`, 2026-12-26) is in the community repository. 0.4.0 adds programs, calls to other services, uploads on disk, reload, sign-in for assistants and self-dispatch lanes. Checked on DuckDB 2.0.0 and 2.0.1, which the community repository builds with. |
+| P2 | Submit 0.4.0 to duckdb/community-extensions | needs alok | Copy `description.yml` over the one there and open the pull request. |
 | U1 | DuckDB's `postgres` extension sends Parse, Describe and Execute as three round trips, then `DISCARD ALL` | needs alok | What is left of the Postgres gap. The fix belongs in duckdb-postgres. |
 | U2 | Report the DuckDB lost-update bug | needs alok | A reproduction exists. It is a report to another project. |
 
@@ -220,6 +245,9 @@ Where FastAPI has no equivalent, record that as a row. Do not drop the test.
 | TPC-H, taxi trips or another public data set | They measure DuckDB, not the server in front of it, and need a download. The rig's own tables already cover joins, skew and size. |
 | 100 million rows or more | 10 million already reach the disk. More rows would measure the disk. |
 | Lookups after a long run of updates | Tried by hand: after 30,000 and 62,000 updates without a restart, lookups ran at 3,397 and 2,354 requests/s, against 2,085 and 2,790 before. That is noise, not a trend. |
+| A shell in a route by default | `quackapi_run` takes a list of arguments and runs only programs that the operator named (C1). Pipes and globs need a shell; `shellfs` has one for commands without request values. |
+| TLS to the servers behind a mount | It needs a TLS client in quackapi, see F14. A proxy next to it does it. |
+| Suggestions for slow routes | `quackapi_routes()` already says why a route is slow (F8). Turning that into changes belongs to the improvement loops, which are SQL on top. |
 
 ## Done
 

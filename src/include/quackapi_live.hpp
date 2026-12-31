@@ -52,6 +52,8 @@ struct QuackapiLiveSlot {
 	QuackapiActiveRequest request;
 	std::chrono::steady_clock::time_point started, stage_started;
 	std::weak_ptr<QuackapiDeadlineState> query;
+	//! Without a query, but the worker looks at `cancelled` while it waits.
+	bool polls = false;
 };
 
 static constexpr idx_t QUACKAPI_LATENCY_OCTAVES = 28;
@@ -165,6 +167,8 @@ public:
 	//! The handler's SQL starts; until `deadline` ends, Cancel() can interrupt it.
 	void Querying(const QuackapiQueryDeadline &deadline);
 	void Streaming();
+	//! From here on the caller asks Cancelled() while it waits, so there is something to cancel without a query.
+	void Polling();
 	bool Cancelled() const;
 
 private:

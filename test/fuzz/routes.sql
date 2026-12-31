@@ -68,6 +68,16 @@ CREATE ROUTE out_arrow GET '/out/arrow' FORMAT arrow AS SELECT id, name FROM ite
 CREATE ROUTE out_arrow_stream GET '/out/arrow-stream' FORMAT arrow WITH (stream := true) AS SELECT id, name FROM items;
 CREATE ROUTE body_arrow POST '/body/arrow' BODY ARROW AS SELECT * FROM quackapi_body();
 CREATE ROUTE body_arrow_typed POST '/body/arrow-typed' BODY ARROW (id INTEGER, name VARCHAR) AS SELECT * FROM quackapi_body();
+CREATE ROUTE body_rows POST '/body/rows'
+  BODY CSV, NDJSON, PARQUET, ARROW (id INTEGER, name VARCHAR, l INTEGER[], s STRUCT(a DATE, b VARCHAR), j JSON)
+  AS SELECT * FROM quackapi_body() ORDER BY id;
+-- The policies below refuse read_blob() and quackapi_run_lines(), so these do without.
+CREATE ROUTE body_file POST '/body/file' PARAM f FILE PARAM note VARCHAR DEFAULT ''
+  AS SELECT $f.filename AS name, $f.content_type AS type, $f.size AS size, $note AS note;
+CREATE ROUTE body_files POST '/body/files' PARAM f FILE[] MAX_ITEMS 3 AS SELECT [x.filename FOR x IN $f] AS names;
+SET GLOBAL quackapi_run_programs = ['cat'];
+CREATE ROUTE run_program POST '/run' BODY BLOB PARAM name VARCHAR DEFAULT 'x'
+  AS SELECT r.exit_code, r.stdout FROM (SELECT quackapi_run(['cat', '-'], stdin := $body, env := MAP {'NAME': $name}) AS r);
 CREATE ROUTE out_binary GET '/out/binary' FORMAT binary AS SELECT 'abc'::BLOB AS body, 'image/png' AS content_type;
 CREATE ROUTE out_html GET '/out/html' AS SELECT '<p>hi</p>' AS html;
 

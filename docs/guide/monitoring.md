@@ -43,6 +43,33 @@ the time until the last row is `sql_execute_ms`. Event streams and WebSockets ha
 
 An access-log table can have any of these columns; those it has are filled in.
 
+### What the user waited
+
+The server only sees its own part. [`examples/browser-timing`](../../examples/browser-timing/README.md) keeps the
+browser's timings beside it and shows, for each request, how much of the wait was SQL, network, download or the browser.
+
+### Timings in the browser
+
+```sql
+FROM quackapi_serve(8000, server_timing := true);
+```
+
+Every answer then says how long the server took, in a header that the browser's developer tools draw under *Timing* and
+that a page's own JavaScript can read:
+
+```http
+Server-Timing: request;desc="0199f1c2-7f0a-7c39-9b1e-2f6d5a0c8e11";dur=6.204, sql;dur=4.871
+```
+
+`request` has the request ID and all of the server's milliseconds, up to the moment the answer starts. `sql` is the
+handler's SQL. It is missing when none ran, and when the answer is sent while its query still runs. A page on another
+origin sees the header only when the answer also has a `Timing-Allow-Origin` header.
+
+It is off by default, because it tells everyone who may call a route how long the work inside took, without the noise of
+the network. A stranger can learn from that whether an account exists, when a wrong password takes longer than an unknown
+name, whether an answer came from a cache, and which requests cost you the most. Turn it on where the callers are your
+own people, or while you look for something slow.
+
 ## Why a route is fast or slow
 
 DuckDB plans a query each time it runs, and for a small query that costs more than the work. Quackapi skips it where it
@@ -118,6 +145,7 @@ Without `REQUIRE`, anyone can read it. `http_headers` needs Prometheus 2.55 or l
 | `quackapi_connections_open`, `quackapi_connections_rejected_total`, `quackapi_streams_open` | `port` |
 | `quackapi_start_time_seconds` | `port` |
 | `quackapi_telemetry_exported_total`, `quackapi_telemetry_dropped_total` | `port`, `sink` |
+| `quackapi_mount_target_up`, `quackapi_mount_target_open_requests`, `quackapi_mount_target_requests_total`, `quackapi_mount_target_failures_total` | `mount`, `target` ([servers behind a mount](from-fastapi.md#several-servers-behind-one-mount)) |
 | `quackapi_duckdb_memory_bytes`, `quackapi_duckdb_memory_limit_bytes` | |
 
 `path` is the route's pattern, such as `/items/:id`, never the address a client asked for. No metric holds SQL, values
@@ -146,7 +174,8 @@ A scrape is a request like any other, so it waits when every worker is busy.
 ```sql
 FROM quackapi_serve(8000,
   otlp_endpoint := 'http://localhost:4318',
-  service_name := 'shop');
+  service_name := 'shop',
+  service_version := '1.4.2');
 ```
 
 This sends one span per request and one for each of its stages to any collector that takes OTLP over HTTP, such as the
@@ -158,6 +187,7 @@ OpenTelemetry Collector, Jaeger, Tempo, or a hosted service.
 | `otlp_headers` | none | `MAP {'Authorization': 'Bearer ...'}`, for a collector that asks for credentials |
 | `trace_sample` | 1 | The share of traces to send, from 0 to 1 |
 | `service_name` | `quackapi` | How this server is called in the trace viewer |
+| `service_version` | not sent | Which release of it this is, such as `'1.4.2'` or a commit, so that traces before and after a deployment can be told apart |
 
 A request that arrives with a W3C `traceparent` header joins the caller's trace, and the caller decides whether it is
 sent. `trace_sample` is for the others. To go on with the trace in the next service, pass it along:

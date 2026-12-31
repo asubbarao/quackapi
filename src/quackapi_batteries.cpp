@@ -8,14 +8,23 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/extension_install_info.hpp"
+#include "duckdb/main/http/http_util.hpp"
 #include "duckdb/main/query_result.hpp"
 
 #include "quackapi_memory.hpp"
 #include "quackapi_state.hpp"
 
+#include "httplib.hpp"
+
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 namespace duckdb {
 
@@ -237,23 +246,77 @@ static void SetUpLogging(ClientContext &context, Connection &con, const Quackapi
 	}
 }
 
+//! How long a download server gets to show that it is there.
+static constexpr int EXTENSION_SERVER_SECONDS = 3;
+
+//! Whether the server of DuckDB's own extensions, or its backup, answers. INSTALL asks each of them four times, with up
+//! to 30 seconds for each, which would hold up every start on a host without internet access. http_retries and
+//! http_timeout would shorten that, but they are settings of httpfs, which is what is missing here.
+static bool ExtensionServerAnswers(ClientContext &context) {
+	const auto repository = ExtensionRepository::GetDefaultRepository(context).path;
+	if (!StringUtil::StartsWith(repository, "http://")) {
+		return true; // A directory, or a server that only httpfs can ask. INSTALL finds out.
+	}
+	struct Answer {
+		std::mutex mutex;
+		std::condition_variable changed;
+		idx_t waiting = 0;
+		bool reached = false;
+	};
+	auto answer = std::make_shared<Answer>();
+	for (auto &server : {repository, ExtensionRepository::TryGetBackupRepositoryUrl(repository)}) {
+		if (server.empty()) {
+			continue;
+		}
+		string origin, path;
+		HTTPUtil::DecomposeURL(server + "/", path, origin);
+		auto params = HTTPUtil::Get(*context.db).InitializeParameters(context, server);
+		auto client = std::make_shared<quackapi_httplib::Client>(origin);
+		client->set_connection_timeout(EXTENSION_SERVER_SECONDS);
+		client->set_read_timeout(EXTENSION_SERVER_SECONDS);
+		if (!params->http_proxy.empty()) {
+			client->set_proxy(params->http_proxy, static_cast<int>(params->http_proxy_port));
+			if (!params->http_proxy_username.empty()) {
+				client->set_proxy_basic_auth(params->http_proxy_username, params->http_proxy_password);
+			}
+		}
+		answer->waiting++;
+		// Not joined: looking up a name can take longer than anyone wants to wait.
+		std::thread([answer, client]() {
+			auto response = client->Head("/");
+			std::lock_guard<std::mutex> guard(answer->mutex);
+			answer->reached |= response && response->status < 500;
+			answer->waiting--;
+			answer->changed.notify_all();
+		}).detach();
+	}
+	std::unique_lock<std::mutex> guard(answer->mutex);
+	answer->changed.wait_for(guard, std::chrono::seconds(EXTENSION_SERVER_SECONDS),
+	                         [&]() { return answer->reached || answer->waiting == 0; });
+	return answer->reached;
+}
+
 //! Loads curl_httpfs, installing it when it has to. False with the reason in `failure`.
 static bool LoadCurlHttpfs(Connection &con, bool give_up_offline, string &failure) {
 	// Best-effort: ensure core httpfs first (curl_httpfs is 100% compatible
 	// with it and usually loads it, but explicit order matches the README).
 	// httpfs failure is non-fatal here — curl_httpfs may still provide the layer.
-	string httpfs_error;
-	if (!RunSet(con, "LOAD httpfs", httpfs_error) && RunSet(con, "INSTALL httpfs", httpfs_error)) {
-		httpfs_error.clear();
-		RunSet(con, "LOAD httpfs", failure);
-	}
+	string ignored;
+	const bool has_httpfs = RunSet(con, "LOAD httpfs", ignored);
 	if (RunSet(con, "LOAD curl_httpfs", failure)) {
 		return true;
 	}
-	if (give_up_offline && httpfs_error.find("Could not establish connection") != string::npos) {
-		// The download host cannot be reached. Trying again takes seconds, on every start.
-		failure = httpfs_error;
-		return false;
+	if (!has_httpfs) {
+		if (give_up_offline && !ExtensionServerAnswers(*con.context)) {
+			failure = "The server that DuckDB downloads extensions from does not answer";
+			return false;
+		}
+		RunSet(con, "INSTALL httpfs", ignored) && RunSet(con, "LOAD httpfs", ignored);
+	}
+	if (give_up_offline) {
+		// Only for this connection. There is a backup server, which is the second try.
+		RunSet(con, "SET SESSION http_retries = 0", ignored);
+		RunSet(con, StringUtil::Format("SET SESSION http_timeout = %d", EXTENSION_SERVER_SECONDS), ignored);
 	}
 	return RunSet(con, "INSTALL curl_httpfs FROM community", failure) && RunSet(con, "LOAD curl_httpfs", failure);
 }
@@ -474,6 +537,8 @@ void ProbeQuackapiRequestIdSource(DatabaseInstance &db, QuackapiServeOptions &op
 
 void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptions &opts) {
 	auto &state = QuackapiState::Get(db);
+	// Not while a file is being loaded, which would lose them.
+	std::lock_guard<std::recursive_mutex> statements(state.StatementMutex());
 	if (!opts.health_routes) {
 		// Re-serve with health_routes:=false must drop prior auto-routes; a no-op
 		// left __quackapi_health* in the registry (and still HTTP-reachable).

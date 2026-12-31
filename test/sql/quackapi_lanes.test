@@ -1,0 +1,191 @@
+# name: test/sql/quackapi_lanes.test
+# description: CREATE LANE limits how much starts and runs, for quackapi_selfdispatch, quackapi_get and quackapi_post together
+# group: [sql]
+
+require quackapi
+
+statement ok
+CREATE LANE slow WITH (rate = '2/300ms');
+
+statement ok
+CREATE LANE one WITH (at_once = 1);
+
+statement ok
+CREATE LANE wide WITH (at_once = 16);
+
+query IIIII
+SELECT name, rate, at_once, free_now, retry_refused FROM quackapi_lanes() ORDER BY name;
+----
+one	NULL	1	1	3
+slow	2/300ms	NULL	2	3
+wide	NULL	16	16	3
+
+statement error
+CREATE LANE one WITH (at_once = 2);
+----
+already exists
+
+statement error
+CREATE LANE bad WITH (rate = 'fast');
+----
+rate must be a number of starts and a time
+
+statement error
+SELECT quackapi_selfdispatch('SELECT 1', lane := 'nowhere');
+----
+Lane "nowhere" does not exist
+
+# Six starts, two in each 300 ms: the last pair starts 600 ms after the first.
+query II
+SELECT list(DISTINCT r.status), epoch_ms(max(r.started_at)) - epoch_ms(min(r.started_at)) BETWEEN 590 AND 5000
+FROM (SELECT quackapi_selfdispatch('SELECT ' || i, lane := 'slow') AS r FROM range(6) t(i));
+----
+[200]	true
+
+# One at a time: no two of them overlap.
+statement ok
+CREATE TABLE runs AS
+SELECT i, epoch_us(r.started_at) AS began, epoch_us(r.started_at) + (r.elapsed_ms * 1000)::BIGINT AS ended, r.status
+FROM (SELECT i, quackapi_selfdispatch('SELECT sleep_ms(30)', lane := 'one') AS r FROM range(6) t(i));
+
+query II
+SELECT count(*) FILTER (status = 200), (SELECT count(*) FROM runs a JOIN runs b ON a.i < b.i AND a.began < b.ended - 1000 AND b.began < a.ended - 1000) FROM runs;
+----
+6	0
+
+# In a lane, waiting statements overlap also when DuckDB has few threads.
+statement ok
+SET threads = 2;
+
+query II
+SELECT count(*), epoch_ms(max(r.started_at)) - epoch_ms(min(r.started_at)) < 1000
+FROM (SELECT quackapi_selfdispatch('SELECT sleep_ms(1000)', lane := 'wide') AS r FROM range(6) t(i));
+----
+6	true
+
+statement ok
+RESET threads;
+
+# The lanes of a list, statement by statement.
+query I
+SELECT list_transform(quackapi_selfdispatch(['SELECT 1', 'SELECT 2', 'SELECT 3'], lane := ['one', 'wide', NULL]), lambda r: r.status);
+----
+[200, 200, 200]
+
+statement error
+SELECT quackapi_selfdispatch(['SELECT 1', 'SELECT 2'], lane := ['one']);
+----
+lane has 1 entries for 2 statements
+
+# What runs in a lane has its turn already.
+query I
+SELECT quackapi_selfdispatch('SELECT quackapi_selfdispatch(''SELECT 1'', lane := ''one'').status AS s', lane := 'one').rows[1]::VARCHAR;
+----
+{'s': 200}
+
+# Waiting for a turn is not part of the time limit.
+statement ok
+SET quackapi_query_timeout_ms = 300;
+
+query I
+SELECT list(r.status) FROM (SELECT quackapi_selfdispatch('SELECT sleep_ms(200)', lane := 'one') AS r FROM range(4) t(i));
+----
+[200, 200, 200, 200]
+
+query I
+SELECT [r.status FOR r IN quackapi_selfdispatch(['SELECT sleep_ms(200)', 'SELECT 2'], lane := ['one', NULL])] FROM range(3);
+----
+[200, 200]
+[200, 200]
+[200, 200]
+
+# A list that starts late still rolls back all of itself.
+statement ok
+CREATE TABLE kept (v INTEGER);
+
+statement ok
+SELECT quackapi_selfdispatch(['SELECT sleep_ms(400)', 'INSERT INTO kept VALUES (1)'], lane := [NULL, 'one'], rollback := true, keep_going := true) FROM range(4);
+
+query I
+SELECT count(*) FROM kept;
+----
+0
+
+statement ok
+RESET quackapi_query_timeout_ms;
+
+# Nobody keeps a turn.
+query III
+SELECT name, running, waiting FROM quackapi_lanes() ORDER BY name;
+----
+one	0	0
+slow	0	0
+wide	0	0
+
+# ---------------------------------------------------------------------------
+# Calls to other servers
+# ---------------------------------------------------------------------------
+statement ok
+CREATE ROUTE limited GET '/limited' RATE LIMIT 2 PER 1 AS SELECT 1 AS ok;
+
+statement ok
+CREATE ROUTE free GET '/free' AS SELECT 1 AS ok;
+
+statement ok
+FROM quackapi_serve(29717, access_log := false);
+
+statement ok
+CREATE LANE patient WITH (at_once = 8, retry_refused = 5);
+
+# The server refuses two of four. The lane waits as long as it says and sends them again.
+query II
+SELECT list(DISTINCT r.status), max(r.attempts) > 1
+FROM (SELECT quackapi_get('http://127.0.0.1:29717/limited?i=' || i, lane := 'patient') AS r FROM range(4) t(i));
+----
+[200]	true
+
+query II
+SELECT refused > 0, running FROM quackapi_lanes() WHERE name = 'patient';
+----
+true	0
+
+# Also for a call inside a dispatch in that lane, which does not name it.
+query I
+SELECT list(DISTINCT r.rows[1].status::INTEGER)
+FROM (SELECT quackapi_selfdispatch('SELECT status FROM quackapi_get($url)', params := {url: 'http://127.0.0.1:29717/limited?j=' || i}, lane := 'patient') AS r FROM range(4) t(i));
+----
+[200]
+
+query III
+SELECT status, attempts, started_at IS NOT NULL FROM quackapi_get('http://127.0.0.1:29717/free', lane := 'one');
+----
+200	1	true
+
+# Without retries the refusals come back.
+statement ok
+CREATE OR REPLACE LANE patient WITH (at_once = 8, retry_refused = 0);
+
+query I
+SELECT max(r.attempts) FROM (SELECT quackapi_get('http://127.0.0.1:29717/limited?k=' || i, lane := 'patient') AS r FROM range(4) t(i));
+----
+1
+
+# A lane that is replaced keeps count of what it started.
+statement ok
+CREATE OR REPLACE LANE patient WITH (rate = '100/1m');
+
+query III
+SELECT rate, at_once, started > 0 FROM quackapi_lanes() WHERE name = 'patient';
+----
+100/1m	NULL	true
+
+statement ok
+DROP LANE patient;
+
+statement error
+DROP LANE patient;
+----
+does not exist
+
+statement ok
+FROM quackapi_stop(29717);

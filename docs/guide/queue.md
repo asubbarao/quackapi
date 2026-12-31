@@ -5,7 +5,8 @@ Jobs live in an ordinary DuckDB table: **`quackapi_jobs`**. No external broker. 
 All examples run against `build/release/duckdb -unsigned` with `LOAD quackapi;`.
 
 To run a slow route in the background you don't need a queue of your own: see [`ASYNC` routes](background-jobs.md),
-which run on this one. This page is for jobs that you claim and finish with your own SQL.
+which run on this one. If a job is SQL, let the queue [run it](#queues-that-run-sql). The rest of this page is for jobs that
+you claim and finish with your own SQL.
 
 ---
 
@@ -167,10 +168,51 @@ machines, use a broker such as Redis or NATS.
 
 ---
 
+## Queues that run SQL
+
+```sql
+CREATE QUEUE nightly WITH (run = 'sql', at_once = 10, lane = 'crm', timeout = '5m');
+SELECT quackapi_enqueue('nightly', 'INSERT INTO totals SELECT sum(amount) FROM orders');
+```
+
+While a server is running, it runs each payload like
+[`quackapi_selfdispatch`](self-dispatch.md) does, and finishes or retries the job. Without a server, jobs wait.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `run = 'sql'` | | The payload is SQL and quackapi runs it |
+| `at_once` | 4 | How many jobs run at the same time, 1 to 256, over all servers of the process |
+| `lane` | none | The [lane](self-dispatch.md#lanes-how-much-at-once) that every job goes through |
+| `timeout` | `'1h'` | Time limit of one run |
+| `keep` | `'168h'` | How long finished jobs and the rows of their runs stay |
+
+```sql
+-- In order: jobs with the same key never run at the same time, and the older one goes first.
+SELECT quackapi_enqueue('nightly', 'CALL rebuild()', key := 'customer 7');
+-- Not before this time.
+SELECT quackapi_enqueue('nightly', 'CHECKPOINT', run_at := now() + INTERVAL 1 HOUR);
+-- What ran: one row for each attempt.
+SELECT job_id, attempt, started_at, elapsed_ms, status, error, answer FROM quackapi_queue_runs('nightly');
+```
+
+- The SQL can use `$job_id` and `$attempt`.
+- A job that fails is tried again after the queue's backoff, up to `max_attempts`. SQL that cannot succeed, such as a
+  syntax error or a missing column, is `dead` at once.
+- **A job can run more than once**, for example when the process ends in the middle. Write it so that a repeat does no
+  harm, or use `$job_id` to recognise one.
+- A job that waits for a retry or for its `run_at` holds back the later jobs of its `key`.
+- **Whoever can add a job can run any SQL.** Never enqueue text from a request; put its values into a table, or use an
+  [`ASYNC` route](background-jobs.md). A tenant cannot add to such a queue. While a row or masking policy is bound, jobs
+  wait, because policies cannot be applied to arbitrary SQL.
+- `CREATE OR REPLACE QUEUE … WITH (run = 'sql')` on an ordinary queue runs the payloads that already wait in it.
+- Expect about a hundred small jobs a second. Put many small statements into one job.
+
+---
+
 ## Worker options
 
-quackapi's own workers only run [`ASYNC` routes](background-jobs.md) and send [webhooks](webhooks.md). Something else has
-to claim the jobs that you enqueue yourself.
+quackapi's own workers run [`ASYNC` routes](background-jobs.md), send [webhooks](webhooks.md) and run the jobs of
+[SQL queues](#queues-that-run-sql). In any other queue, something else has to claim the jobs that you enqueue.
 
 1. **An endpoint**, as `/drain` above, called by cron or another process.
 2. **A schedule inside DuckDB**, with the `cronjob` extension from

@@ -24,6 +24,7 @@
 #include "quackapi_stages.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_postgres_call.hpp"
+#include "quackapi_reload.hpp"
 #include "quackapi_saved.hpp"
 #include "quackapi_util.hpp"
 
@@ -45,6 +46,7 @@ class DatabaseInstance;
 struct QuackapiRouteCall;
 struct QuackapiRouteCaller;
 class QuackapiQueryDeadline;
+class SQLStatement;
 struct QuackapiReplayedRequest;
 class Value;
 struct QuackapiAuthResult;
@@ -53,8 +55,10 @@ struct QuackapiAsyncOutcome;
 struct QuackapiRoute;
 struct QuackapiStream;
 struct QuackapiStreamAccess;
+struct QuackapiPendingWebSocket;
 class QuackapiJobLease;
 class QuackapiJobRunner;
+struct QuackapiAuth;
 struct QuackapiMount;
 bool QuackapiInRequest();
 
@@ -100,6 +104,8 @@ struct QuackapiTraceOptions {
 	//! Extra request headers, such as the collector's credentials.
 	unordered_map<string, string> headers;
 	string service_name = "quackapi";
+	//! Which release this is. Empty: not said.
+	string service_version;
 	//! The share of traces that start here to export. A caller's trace follows the caller's choice.
 	double sample_rate = 1;
 };
@@ -157,10 +163,15 @@ struct QuackapiServeOptions {
 	//! Zero disables the ring and its allocation.
 	int64_t request_ring = 10000;
 	QuackapiTraceOptions trace;
+	//! Tell every client in a Server-Timing header how long its request took. A stranger could learn from that what the
+	//! handler does, for example whether an account exists, so it is off by default.
+	bool server_timing = false;
 
 	// --- Batteries: health routes (ON by default) ---
 	//! Auto-register GET /health + GET /healthz. Default true.
 	bool health_routes = true;
+
+	QuackapiReloadOptions reload;
 
 	// --- Batteries: transport (overridable; sensible server defaults) ---
 	//! Requests answered at the same time. 0: QUACKAPI_DEFAULT_WORKER_THREADS, and up to QUACKAPI_MAX_WORKER_THREADS
@@ -367,6 +378,9 @@ std::vector<std::string> ParseQuackapiTrustedProxies(const Value &value);
 //! HttpQuackServer / QuackServer (StopAccepting vs Close, synchronous
 //! bind_to_port, detached destroy) so this file would read as a natural
 //! chapter of duckdb-quack if a route hook were ever added.
+//! Who an address belongs to, for limits: an IPv4 address itself, and the first half of an IPv6 address.
+string QuackapiClientNetwork(const string &address);
+
 class QuackapiHttpServer {
 public:
 	//! opts.static_dir: optional directory of files for unrouted GETs.
@@ -441,6 +455,8 @@ private:
 	bool RouteHangs(const string &route_name);
 	//! The stages of ServeRoute. Each calls the next; true means the request was answered and finished.
 	bool StartRoute(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	//! Writes the body to disk for a route that wants it there. False: answered with what was wrong, but not finished.
+	bool ReceiveBody(struct QuackapiRequestRun &run, const string &media);
 	//! In place of the later stages: GET /jobs/<id>, a route with IDEMPOTENT, and a route with ASYNC.
 	bool ServeJob(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool ServeIdempotentRoute(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
@@ -466,6 +482,12 @@ private:
 
 	//! Answer a request to /mcp when some route is an MCP TOOL. Returns false when it is not MCP's to answer.
 	bool HandleMcp(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! Answer a request to an endpoint of CREATE AUTH ... AS OAUTH SERVER. Returns false when there is none.
+	bool HandleOAuth(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
+	//! Request ID, CORS, compression and the access log for these two.
+	void FinishOwnEndpoint(DatabaseInstance &db, const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
+	                       const string &name, std::chrono::steady_clock::time_point started, int64_t received_at,
+	                       bool log);
 	//! Before a WebSocket upgrade: match a WS stream, check policy/Origin and bind
 	//! its parameters. Returns true after answering 4xx over HTTP instead.
 	bool RejectWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
@@ -483,6 +505,19 @@ private:
 	                                const quackapi_httplib::Request &req, const case_insensitive_map_t<string> &headers,
 	                                const string &route_cors = string(), bool optional = false) const;
 	void ServeMount(QuackapiRequestRun &run, const QuackapiMount &mount);
+	//! Passes a WebSocket on to the server behind a mount, until it ends. False when `res` holds a refusal.
+	bool ServeMountSocket(DatabaseInstance &db, const QuackapiMount &mount, QuackapiPendingWebSocket &pending,
+	                      const quackapi_httplib::Request &req, quackapi_httplib::Response &res, bool &let_in);
+	//! Checks REQUIRE and SCOPE of a mount. False when `res` holds a refusal. `checked` is set when the credential must
+	//! not go further.
+	bool LetIntoMount(DatabaseInstance &db, const QuackapiMount &mount, const quackapi_httplib::Request &req,
+	                  quackapi_httplib::Response &res, QuackapiAuthResult &auth,
+	                  unique_ptr<QuackapiAuth> &checked) const;
+	//! Whether this server decides about other sites here. Behind a mount without CORS, the other server does.
+	bool AnswersCors(const string &route_cors) const;
+	//! Whether an answer that nobody waits for any more ends early.
+	bool WatchesClient(const quackapi_httplib::Request &req) const;
+	void WatchMountHealth();
 	//! Answers a request that httplib refused while it read it, so that no route ever saw it.
 	void AnswerUnreadRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	bool AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res, const string &request_id,
@@ -506,6 +541,8 @@ private:
 	void SetRequestPayloadLimit(quackapi_httplib::Request &req) const;
 
 	weak_ptr<DatabaseInstance> db_ptr;
+	//! Of its own, because the last request may end after the database.
+	const std::shared_ptr<QuackapiDefinitionGate> definition_gate;
 	string host;
 	int port;
 	string cors_origins;
@@ -530,8 +567,12 @@ private:
 	std::vector<unique_ptr<QuackapiTelemetrySink>> telemetry_sinks;
 	unique_ptr<QuackapiTelemetrySink> trace_sink;
 	unique_ptr<QuackapiUsageSaver> usage_saver;
+	std::mutex mount_health_mutex;
+	unique_ptr<class QuackapiMountHealth> mount_health;
 	//! Last, so that its threads end before what they use.
 	unique_ptr<QuackapiJobRunner> job_runner;
+	//! With reload := '<file>'.
+	unique_ptr<QuackapiReloader> reloader;
 };
 
 struct QuackapiRoute;
@@ -584,6 +625,9 @@ QuackapiExecResponse QuackapiExecSql(Connection &con, const string &sql, idx_t m
                                      const QuackapiQueryDeadline &deadline, const string &loc, const string &param,
                                      const std::function<bool()> &cancelled = nullptr, bool collect_typed_rows = false,
                                      const string &origin = "quackapi");
+//! Why SQL inside a call or a request cannot run this statement, or nothing when it can. It cannot change DuckDB's
+//! thread counts, because DuckDB would then wait for the thread that runs it.
+string QuackapiNestedStatementError(const SQLStatement &statement);
 //! The 504 an exec route answers past its deadline.
 QuackapiExecResponse QuackapiExecTimeoutResponse();
 //! The 403 an exec route answers while any row access or masking policy is bound.

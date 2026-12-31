@@ -568,7 +568,7 @@ class TraceTarget final : public BatchTarget {
 public:
 	TraceTarget(DatabaseInstance &db, const QuackapiTraceOptions &options)
 	    : db_ptr(db.shared_from_this()), url(options.endpoint), service_name(options.service_name),
-	      headers(options.headers) {
+	      service_version(options.service_version), headers(options.headers) {
 		// Without this a collector that is itself a quackapi route would trace every export, forever.
 		headers["traceparent"] = "00-" + QuackapiNewTraceId() + "-" + QuackapiNewSpanId() + "-00";
 	}
@@ -591,7 +591,7 @@ public:
 	}
 
 	void Export(const vector<QuackapiRequestRecord> &batch) override {
-		const auto body = QuackapiTracesJson(batch, service_name);
+		const auto body = QuackapiTracesJson(batch, service_name, service_version);
 		QuackapiSetCurrentDeadline(std::chrono::steady_clock::now() + std::chrono::seconds(EXPORT_TIMEOUT_SECONDS));
 		auto result = Post(body);
 		if (!result.request_error.empty()) {
@@ -612,19 +612,26 @@ private:
 	static constexpr int64_t EXPORT_TIMEOUT_SECONDS = 5;
 
 	QuackapiHttpFetchResult Post(const string &body) const {
+		QuackapiHttpRequest request;
+		request.method = "POST";
+		request.url = url;
+		request.body = body;
+		request.content_type = "application/json";
+		request.headers = headers;
 		if (StringUtil::StartsWith(url, "http://")) {
-			return QuackapiHttpFetch::PostPlain(url, body, "application/json", headers);
+			return QuackapiHttpFetch::SendPlain(request);
 		}
 		auto db = db_ptr.lock();
 		if (!db) {
 			throw InvalidInputException("database is shutting down");
 		}
-		return QuackapiHttpFetch::Post(*db, url, body, "application/json", headers);
+		return QuackapiHttpFetch::Send(*db, request);
 	}
 
 	const weak_ptr<DatabaseInstance> db_ptr;
 	const string url;
 	const string service_name;
+	const string service_version;
 	unordered_map<string, string> headers;
 };
 

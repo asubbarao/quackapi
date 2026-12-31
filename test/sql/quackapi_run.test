@@ -1,0 +1,409 @@
+# name: test/sql/quackapi_run.test
+# description: quackapi_run and quackapi_run_lines start the programs the operator allowed, without a shell
+# group: [sql]
+
+require quackapi
+
+require notwindows
+
+# Off until the operator names the programs.
+statement error
+SELECT quackapi_run(['echo', 'x']);
+----
+SET GLOBAL quackapi_run_programs = ['echo']
+
+statement error
+FROM quackapi_run_lines(['echo', 'x']);
+----
+may not start 'echo'
+
+statement error
+SET quackapi_run_programs = ['./git'];
+----
+absolute path
+
+statement error
+SET quackapi_run_programs = ['no-such-program'];
+----
+no program 'no-such-program' in PATH
+
+statement error
+SET quackapi_run_programs = ['/tmp'];
+----
+is not a program
+
+statement error
+SET quackapi_run_programs = NULL;
+----
+must not be NULL
+
+statement error
+SET SESSION quackapi_run_programs = ['echo'];
+----
+only be set globally
+
+statement ok
+SET GLOBAL quackapi_run_programs = ['echo', 'cat', 'env', 'sleep', 'yes', 'seq', '/bin/sh'];
+
+# A name stands for one path from now on.
+query I
+SELECT bool_and(starts_with(path, '/')) FROM (SELECT unnest(current_setting('quackapi_run_programs')) AS path);
+----
+true
+
+# A program of the same name elsewhere is another program.
+foreach path /tmp/echo ./echo ../bin/echo
+
+statement error
+SELECT quackapi_run(['{path}']);
+----
+may not start 'echo'
+
+endloop
+
+# No shell reads the arguments.
+query III
+SELECT exit_code, stdout, error FROM quackapi_run(['echo', '-n', '$(id)', '; ls', '*', '`id`', '| cat']);
+----
+0	$(id) ; ls * `id` | cat	NULL
+
+query IIII
+SELECT exit_code, stdout, stderr, error FROM quackapi_run(['sh', '-c', 'printf out; printf err >&2; exit 3']);
+----
+3	out	err	NULL
+
+query III
+SELECT r.exit_code, r.stdout, r.stdout_blob FROM (SELECT quackapi_run(['sh', '-c', 'printf "\377\0"; kill -9 $$']) AS r);
+----
+137	NULL	\xFF\x00
+
+# Input is passed on byte for byte.
+query I
+SELECT stdout = 'a\x41"' || chr(10) FROM quackapi_run(['cat'], stdin := 'a\x41"' || chr(10));
+----
+true
+
+query I
+SELECT stdout_blob FROM quackapi_run(['cat'], stdin := '\x00\xFF'::BLOB);
+----
+\x00\xFF
+
+# More than a pipe holds, in both directions at once, and a program that does not read.
+query II
+SELECT r.exit_code, length(r.stdout) FROM (SELECT quackapi_run(['cat'], stdin := repeat('x', 5000000)) AS r);
+----
+0	5000000
+
+query II
+SELECT exit_code, stdout FROM quackapi_run(['echo', '-n', 'x'], stdin := repeat('x', 5000000));
+----
+0	x
+
+statement error
+SELECT quackapi_run(['cat'], stdin := 5);
+----
+stdin must be VARCHAR or BLOB
+
+# Once per row, also when the arguments are the same.
+query I
+SELECT count(DISTINCT (quackapi_run(['sh', '-c', 'echo $$'])).stdout) FROM range(3);
+----
+3
+
+# What can come from a request is a receipt, not an SQL error.
+query IIII
+SELECT exit_code, stdout, stdout_blob, error FROM quackapi_run(['echo', 'a' || chr(0) || 'b']);
+----
+NULL	NULL	NULL	could not start: args[2] has a NUL byte
+
+query I
+SELECT error FROM quackapi_run(['echo', NULL]);
+----
+could not start: args[2] is NULL
+
+query I
+SELECT error FROM quackapi_run(['echo', repeat('x', 5000000)]);
+----
+could not start: Argument list too long
+
+query I
+SELECT error FROM quackapi_run(['echo'], cwd := '/no/such/place');
+----
+could not start: cwd: No such file or directory
+
+query I
+SELECT quackapi_run(NULL);
+----
+NULL
+
+statement error
+SELECT quackapi_run([]);
+----
+needs the name of a program
+
+query III
+SELECT exit_code, stdout, error FROM quackapi_run(['sh', '-c', 'echo half; exec sleep 60'], timeout_ms := 200);
+----
+NULL	NULL	timed out after 200 ms
+
+statement error
+SELECT quackapi_run(['echo'], timeout_ms := 0);
+----
+timeout_ms must be > 0
+
+query II
+SELECT exit_code, error FROM quackapi_run(['yes']);
+----
+NULL	output is larger than quackapi_max_response_bytes
+
+query I
+SELECT stdout FROM quackapi_run(['sh', '-c', 'printf %s "$PWD"'], cwd := '/');
+----
+/
+
+# Only some variables of the server are passed on.
+query I
+SELECT list_filter(string_split(trim(stdout, chr(10)), chr(10)),
+                   lambda v: NOT regexp_matches(v, '^(PATH|HOME|USER|LOGNAME|LANG|LANGUAGE|TZ|TMPDIR|LC_[A-Z]+|GREETING)='))
+FROM quackapi_run(['env'], env := MAP {'GREETING': 'hi'});
+----
+[]
+
+query I
+SELECT stdout FROM quackapi_run(['sh', '-c', 'printf %s "$GREETING-$HOME"'], env := MAP {'GREETING': 'hi', 'HOME': NULL});
+----
+hi-
+
+foreach name LD_PRELOAD DYLD_INSERT_LIBRARIES BASH_ENV BASH_FUNC_ls%% SHELLOPTS PS4 PATH
+
+statement error
+SELECT quackapi_run(['env'], env := MAP {'{name}': '/tmp/x'});
+----
+which decides what code a program runs
+
+endloop
+
+# A program left behind neither holds up the answer nor lives on.
+query II
+SELECT exit_code, duration_ms < 20000 FROM quackapi_run(['sh', '-c', 'sleep 60 & echo x']);
+----
+0	true
+
+query IIII
+FROM quackapi_run_lines(['sh', '-c', 'echo a; printf "b\r\n\nc"; exit 2']);
+----
+1	stdout	a	NULL
+2	stdout	b	NULL
+3	stdout	(empty)	NULL
+4	stdout	c	NULL
+5	exit	NULL	2
+
+query II
+SELECT text, exit_code FROM quackapi_run_lines(['sh', '-c', 'echo oops >&2']) WHERE stream <> 'stdout';
+----
+oops	NULL
+NULL	0
+
+query III
+SELECT stream, text, exit_code FROM quackapi_run_lines(['sleep', '60'], timeout_ms := 100);
+----
+exit	timed out after 100 ms	NULL
+
+query III
+SELECT count(*), max(line), max(exit_code) FROM quackapi_run_lines(['seq', '300000']);
+----
+300001	300001	0
+
+query I
+SELECT count(*) FROM (FROM quackapi_run_lines(['yes']) LIMIT 5000);
+----
+5000
+
+# With one thread, nothing else can take the rows while the program runs.
+statement ok
+SET threads = 1;
+
+query I
+SELECT count(*) FROM quackapi_run_lines(['sh', '-c', 'sleep 0.1; echo a; sleep 0.1; echo b']);
+----
+3
+
+statement ok
+RESET threads;
+
+# The time limit of the query counts too.
+statement ok
+CREATE TABLE began AS SELECT epoch_ms(get_current_timestamp()) AS since;
+
+statement ok
+SET max_execution_time = 300;
+
+foreach call quackapi_run quackapi_run_lines
+
+statement error
+FROM {call}(['sleep', '60']);
+----
+INTERRUPT
+
+endloop
+
+statement error
+SELECT quackapi_run(['sleep', '60']);
+----
+INTERRUPT
+
+statement ok
+RESET max_execution_time;
+
+query I
+SELECT epoch_ms(get_current_timestamp()) - since < 30000 FROM began;
+----
+true
+
+# In a route. A request can use what is allowed, and cannot allow more.
+statement ok
+CREATE ROUTE say GET '/say/:what' AS SELECT (quackapi_run(['echo', $what])).stdout AS said;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/say/$(id)');
+----
+200	[{"said":"$(id)\n"}]
+
+statement ok
+CREATE ROUTE any_sql POST '/sql' AS $sql;
+
+query II
+SELECT status, contains(decode(body), 'A request cannot change quackapi_run_programs')
+FROM quackapi_request('POST', '/sql', '{"sql": "SET GLOBAL quackapi_run_programs = []"}');
+----
+422	true
+
+query II
+SELECT status, contains(decode(body), 'A request cannot change quackapi_run_programs')
+FROM quackapi_request('POST', '/sql', '{"sql": "RESET GLOBAL quackapi_run_programs"}');
+----
+422	true
+
+# Not through what runs beside the request's own query either: an error handler, a definitions file that the client
+# wrote, and a hook of a server that the request starts.
+statement ok
+CREATE ERROR HANDLER FOR 404 AS
+SELECT quackapi_selfdispatch('SET GLOBAL quackapi_run_programs = [''ls'']').status AS s;
+
+statement ok
+FROM quackapi_request('GET', '/nowhere');
+
+statement ok
+DROP ERROR HANDLER FOR 404;
+
+statement ok
+COPY (SELECT 'SET GLOBAL quackapi_run_programs = [''ls''];') TO '__TEST_DIR__/widen.sql' (FORMAT csv, HEADER false, QUOTE '');
+
+query II
+SELECT status, contains(decode(body), 'the API stays as it was')
+FROM quackapi_request('POST', '/sql', '{"sql": "FROM quackapi_load(''__TEST_DIR__/widen.sql'')"}');
+----
+422	true
+
+statement ok
+CREATE HOOK widen ON START AS SET GLOBAL quackapi_run_programs = ['ls'];
+
+statement ok
+FROM quackapi_request('POST', '/sql',
+  '{"sql": "FROM quackapi_serve(18973, host := ''127.0.0.1'', http_client := ''httplib'', access_log := false)"}');
+
+query I
+SELECT list_contains(list_transform(current_setting('quackapi_run_programs'), lambda p: parse_filename(p)), 'ls');
+----
+false
+
+# Nor later, when the operator starts a server and the request left the hook behind.
+statement ok
+DROP HOOK widen;
+
+statement ok
+FROM quackapi_request('POST', '/sql',
+  '{"sql": "CREATE HOOK widen ON START AS SET GLOBAL quackapi_run_programs = [''ls'']"}');
+
+statement ok
+FROM quackapi_stop();
+
+statement error
+FROM quackapi_serve(18973, host := '127.0.0.1', http_client := 'httplib', access_log := false);
+----
+A request cannot change quackapi_run_programs
+
+# The operator's own hook may.
+statement ok
+CREATE OR REPLACE HOOK widen ON START AS SET GLOBAL quackapi_run_programs = ['ls'];
+
+statement ok
+FROM quackapi_serve(18973, host := '127.0.0.1', http_client := 'httplib', access_log := false);
+
+query I
+SELECT list_transform(current_setting('quackapi_run_programs'), lambda p: parse_filename(p));
+----
+[ls]
+
+statement ok
+FROM quackapi_stop();
+
+statement ok
+DROP HOOK widen;
+
+statement ok
+SET GLOBAL quackapi_run_programs = ['echo', 'sh'];
+
+statement ok
+CREATE ROUTE other GET '/other' AS SELECT quackapi_run(['ls', '/root/secret']) AS r;
+
+query II
+SELECT status, contains(decode(body), 'secret') FROM quackapi_request('GET', '/other');
+----
+500	false
+
+# Checking a route does not run its program.
+statement ok
+CREATE ROUTE touches GET '/touches' AS FROM quackapi_run(['sh', '-c', 'echo x >> __TEST_DIR__/ran']);
+
+query I
+SELECT count(*) FROM quackapi_check() WHERE name = 'touches' AND status = 'ok';
+----
+1
+
+query I
+SELECT count(*) FROM glob('__TEST_DIR__/ran');
+----
+0
+
+statement ok
+RESET GLOBAL quackapi_run_programs;
+
+statement error
+SELECT quackapi_run(['echo']);
+----
+may not start 'echo'
+
+statement ok
+SET GLOBAL quackapi_run_programs = ['echo'];
+
+statement ok
+SET enable_external_access = false;
+
+statement error
+SELECT quackapi_run(['echo']);
+----
+enable_external_access is false
+
+statement error
+SET GLOBAL quackapi_run_programs = ['sleep'];
+----
+enable_external_access is false
+
+statement ok
+SET lock_configuration = true;
+
+statement error
+SET GLOBAL quackapi_run_programs = ['sleep'];
+----
+the configuration has been locked

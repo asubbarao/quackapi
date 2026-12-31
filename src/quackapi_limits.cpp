@@ -1,4 +1,5 @@
 #include "quackapi_limits.hpp"
+#include "quackapi_row_stream.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -25,6 +26,10 @@ struct QuackapiContextBudget : public ClientContextState {
 	void QueryBegin(ClientContext &context) override {
 		auto absolute = deadline.load();
 		if (absolute == QuackapiClock::time_point::max().time_since_epoch().count()) {
+			return;
+		}
+		if (QuackapiRunsRowStream(context)) {
+			// This deadline is the first piece's. DuckDB would hold the whole query to it.
 			return;
 		}
 		// BeginQueryInternal has already installed max_execution_time. Tighten it

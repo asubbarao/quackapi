@@ -146,6 +146,8 @@ public:
 		return active.load(std::memory_order_relaxed);
 	}
 	void Record(const QuackapiExchange &exchange);
+	//! Counts a request to `route` that cannot be kept.
+	void Skip(const string &route);
 	QuackapiRecordingStatus Status() const;
 	vector<QuackapiRecordedRequest> Snapshot() const;
 

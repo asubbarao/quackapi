@@ -36,6 +36,7 @@ static void Begin(QuackapiLiveSlot &slot, bool on_worker) {
 	slot.request.route_path.clear();
 	slot.request.client_ip.clear();
 	slot.request.cancelled = false;
+	slot.polls = false;
 	slot.request.on_worker = on_worker;
 	EnterStage(slot, QuackapiRequestStage::READING);
 	slot.started = slot.stage_started;
@@ -122,7 +123,7 @@ bool QuackapiLive::CancelRequests(const string *request_id) {
 		}
 		auto query = slot->query.lock();
 		const bool interrupted = query && QuackapiCancelQuery(*query);
-		if (interrupted || slot->request.stage == QuackapiRequestStage::STREAMING) {
+		if (interrupted || slot->polls || slot->request.stage == QuackapiRequestStage::STREAMING) {
 			slot->request.cancelled = true;
 			found = true;
 		}
@@ -350,6 +351,11 @@ void QuackapiHandlingScope::Querying(const QuackapiQueryDeadline &deadline) {
 void QuackapiHandlingScope::Streaming() {
 	std::lock_guard<std::mutex> guard(slot->mutex);
 	EnterStage(*slot, QuackapiRequestStage::STREAMING);
+}
+
+void QuackapiHandlingScope::Polling() {
+	std::lock_guard<std::mutex> guard(slot->mutex);
+	slot->polls = true;
 }
 
 bool QuackapiHandlingScope::Cancelled() const {

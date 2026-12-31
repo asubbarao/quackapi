@@ -102,4 +102,4 @@ What is not saved: options of `quackapi_serve`, settings, and extensions you loa
 
 Folders from [`CREATE STATIC`](static-files.md) are saved as a path; the files are not in the database. Saved [hooks](hooks.md) run again when a server starts after a restore, as they would have before.
 
-The definitions are in the table `_quackapi.definitions`, and what API keys used is in `_quackapi.api_key_usage`. Their layout can change between versions, so read them through `quackapi_saved()` and `quackapi_api_key_usage()`.
+The definitions are in the table `_quackapi.definitions`, and what API keys used is in `_quackapi.api_key_usage`. Their layout can change between versions, so read them through `quackapi_saved()` and `quackapi_api_key_usage()`. What an [`OAUTH SERVER`](mcp-tools.md#who-has-access-and-ending-it) remembers is there too, in `oauth_clients` and `oauth_grants`, with or without `quackapi_save()`; `quackapi_forget()` leaves it.

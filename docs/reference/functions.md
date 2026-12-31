@@ -6,7 +6,7 @@ Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ## Server lifecycle
 
-### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, job_workers := …, max_queued_jobs := …, docs := …, api_title := …, api_version := …, api_description := …, openapi := …, docs_url := …, redoc_url := …, openapi_url := …, docs_assets := …, swagger_ui_parameters := …, cors_credentials := …, cors_methods := …, cors_headers := …, cors_expose_headers := …, cors_max_age := …, trusted_hosts := …, https_redirect := …, security_headers := …, hide_errors := …, strict_content_type := …, drain_timeout_sec := …, error_format := …)`
+### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reload := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, job_workers := …, max_queued_jobs := …, docs := …, api_title := …, api_version := …, api_description := …, openapi := …, docs_url := …, redoc_url := …, openapi_url := …, docs_assets := …, swagger_ui_parameters := …, cors_credentials := …, cors_methods := …, cors_headers := …, cors_expose_headers := …, cors_max_age := …, trusted_hosts := …, https_redirect := …, security_headers := …, hide_errors := …, strict_content_type := …, drain_timeout_sec := …, error_format := …, otlp_endpoint := …, otlp_headers := …, trace_sample := …, service_name := …, service_version := …, server_timing := …)`
 
 The former `pg_dsn` / `quackapi_pg_dsn` native adapter is removed. Nonempty
 legacy settings fail explicitly; use DuckDB's `postgres` extension and an
@@ -17,7 +17,7 @@ attached catalog instead.
 |--|--|
 | **Kind** | Table function |
 | **Args** | `port INTEGER` optional (default in implementation if omitted — prefer passing explicitly, e.g. `8000`) |
-| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`, and up to 128 while slow requests hold those up; a number you set is exact), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `restore BOOLEAN` (default `false`), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `admin_auth VARCHAR` and `admin_claim VARCHAR` (default: no admin page), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `max_streams BIGINT` (default `1000`; open event streams, WebSockets and streamed answers), `job_workers INTEGER` (default `2`, `0` to `64`; threads that run [`ASYNC` handlers](../guide/background-jobs.md); `0` also stops sending webhooks), `max_queued_jobs BIGINT` (default `10000`; jobs that may wait in the queue of an `ASYNC` route before it answers 503), `docs BOOLEAN` (default `true`; `false` turns off `/docs`, `/redoc` and `/openapi.json`), `api_title VARCHAR`, `api_version VARCHAR`, `api_description VARCHAR` (what the API description says about itself), `openapi VARCHAR` (JSON merged into it), `docs_url`, `redoc_url`, `openapi_url VARCHAR` (`''` turns one off), `docs_assets VARCHAR` (default unpkg.com), `swagger_ui_parameters VARCHAR`, `cors_credentials BOOLEAN` (default `false`), `cors_methods`, `cors_headers`, `cors_expose_headers VARCHAR`, `cors_max_age`, `trusted_hosts VARCHAR` (default empty: any), `https_redirect`, `security_headers`, `hide_errors BOOLEAN` (default `false`; see [which sites and hosts may use it](../guide/running-a-server.md#which-sites-and-hosts-may-use-it)), `strict_content_type BOOLEAN` (default `true`; a JSON body needs its `Content-Type`), `drain_timeout_sec INTEGER` (omitted: a stop waits for running requests as long as they take; `0` cancels them at once), `error_format VARCHAR` (default `detail`, FastAPI's shape; `problem` for [problem+json](../guide/headers-cookies-redirects.md#errors-as-problemjson)), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
+| **Named** | `host VARCHAR` (default `127.0.0.1`), `static_dir VARCHAR` (default empty), `cors_origins VARCHAR` (default empty), `memory_limit VARCHAR` (default empty), `log_level VARCHAR` (default `info`), `slow_request_ms BIGINT` (default `1000`; at `warn`, requests this slow are logged), `log_headers VARCHAR` (default empty; comma-separated header allowlist), `log_query BOOLEAN` (default `false`; redacted raw query), `access_log ANY` (default `true`: stderr JSON; `false`: off; table name: table-backed), `enable_logging BOOLEAN` (default `false`), `health_routes BOOLEAN` (default `true`), `threads VARCHAR` (default empty), `preserve_insertion_order BOOLEAN` (omitted: left as it is), `enable_http_metadata_cache BOOLEAN` (default `true`), `worker_threads INTEGER` (default `32`, and up to 128 while slow requests hold those up; a number you set is exact), `keep_alive_max_count INTEGER` (default `10000`), `keep_alive_timeout_sec INTEGER` (default `10`), `read_timeout_sec INTEGER` (default `30`), `write_timeout_sec INTEGER` (default `30`), `compression ANY` (default `auto`; `true`/`false` map to `auto`/`off`), `compression_min_bytes BIGINT` (default `1024`), `http_client VARCHAR` (default `auto`; `auto`\|`curl`\|`httplib`), `block BOOLEAN` (default `false`), `restore BOOLEAN` (default `false`), `reload ANY` (a path, a pattern or a list of them; omitted: no file is watched), `reuse_port BOOLEAN` (default `false`), `trusted_proxies VARCHAR` (default empty), `admin_auth VARCHAR` and `admin_claim VARCHAR` (default: no admin page), `query_timeout_ms BIGINT` (default `30000`), `max_response_bytes BIGINT` (default `16777216`), `max_request_bytes BIGINT` (default `8388608`, maximum `1073741824`; server hard ceiling), `cancel_on_disconnect BOOLEAN` (default `false`), `max_pending_requests BIGINT` (default `10000`), `max_streams BIGINT` (default `1000`; open event streams, WebSockets and streamed answers), `job_workers INTEGER` (default `2`, `0` to `64`; threads that run [`ASYNC` handlers](../guide/background-jobs.md); `0` also stops sending webhooks), `max_queued_jobs BIGINT` (default `10000`; jobs that may wait in the queue of an `ASYNC` route before it answers 503), `docs BOOLEAN` (default `true`; `false` turns off `/docs`, `/redoc` and `/openapi.json`), `api_title VARCHAR`, `api_version VARCHAR`, `api_description VARCHAR` (what the API description says about itself), `openapi VARCHAR` (JSON merged into it), `docs_url`, `redoc_url`, `openapi_url VARCHAR` (`''` turns one off), `docs_assets VARCHAR` (default unpkg.com), `swagger_ui_parameters VARCHAR`, `cors_credentials BOOLEAN` (default `false`), `cors_methods`, `cors_headers`, `cors_expose_headers VARCHAR`, `cors_max_age`, `trusted_hosts VARCHAR` (default empty: any), `https_redirect`, `security_headers`, `hide_errors BOOLEAN` (default `false`; see [which sites and hosts may use it](../guide/running-a-server.md#which-sites-and-hosts-may-use-it)), `strict_content_type BOOLEAN` (default `true`; a JSON body needs its `Content-Type`), `drain_timeout_sec INTEGER` (omitted: a stop waits for running requests as long as they take; `0` cancels them at once), `error_format VARCHAR` (default `detail`, FastAPI's shape; `problem` for [problem+json](../guide/headers-cookies-redirects.md#errors-as-problemjson)), `handler_cache BOOLEAN` (default `true`; a repeat request plans its handler once instead of twice, or not at all when it is one `SELECT` of plain expressions with no `FROM`, and catalog changes are noticed) |
 | **Returns** | `listen_url VARCHAR` |
 
 ```sql
@@ -41,10 +41,15 @@ SELECT * FROM quackapi_serve(8000, block := true);
 **`block`:** default `false` — serve returns immediately after bind (backward compatible).
 With `block := true`, the query emits `listen_url` then waits until `quackapi_stop`
 (or SIGINT/SIGTERM / query interrupt). It returns once the requests that were running have finished; SIGTERM
-stops every server of the process. Prefer this over shell `sleep` / `lsof` keepalive loops.
+stops every server of the process. Prefer this over shell `sleep` / `lsof` keepalive loops. It waits after its own
+transaction has ended. Between `BEGIN` and `COMMIT` that transaction stays open while it serves, and DuckDB can then not
+clean up after updates or move its log into the database file, so don't put it there.
 
 **`restore`:** default `false` — `true` first brings back the definitions that `quackapi_save()` keeps in the
 database file. See [Keep your API after a restart](../guide/after-a-restart.md).
+
+**`reload`:** loads these SQL files as `quackapi_load` does, watches them, and loads them again when they change. Not
+together with `restore`. See [Reload when the file changes](../guide/reload.md).
 
 **`reuse_port`:** default `false` — serving a port that is already in use is an error, also when the other
 server is a `quackapi_serve` in another process. With `reuse_port := true` on every one of them, several processes
@@ -53,6 +58,12 @@ serve the same port and the kernel spreads connections over them (`SO_REUSEPORT`
 **`trusted_proxies`:** default empty. A comma-separated list of the IP addresses of your own proxies. On connections from
 them, the client address comes from `X-Forwarded-For`; it is what `RATE LIMIT ... BY ip`, `$client_ip` in middleware and
 the access log use. See [HTTPS](../guide/https.md#what-trusted_proxies-accepts).
+
+**`server_timing`:** default `false`. With `true`, every answer has a `Server-Timing` header with the request ID, the
+server's time and the time of the handler's SQL. [What it tells a stranger](../guide/monitoring.md#timings-in-the-browser).
+
+**`otlp_endpoint`, `otlp_headers`, `trace_sample`, `service_name`, `service_version`:** where traces go and how this
+server is called there. See [OpenTelemetry traces](../guide/monitoring.md#opentelemetry-traces).
 
 **`admin_auth`, `admin_claim`:** without `admin_auth` there is no admin page. With the name of a `CREATE AUTH` scheme,
 `/quackapi/admin` lets in its keys or tokens that have the claim `admin_claim := 'name=value'`, such as `'scope=admin'`.
@@ -63,8 +74,9 @@ Each option needs the other. See [the admin page](../guide/admin-page.md).
 **Outbound HTTP client:** default `auto` INSTALL/LOADs community `curl_httpfs` and sets
 `httpfs_client_implementation='curl'` (connection pool, HTTP/2, async). If unavailable
 (Windows/WASM/offline), logs `quackapi.http_client=httplib reason=curl_httpfs_unavailable`
-and continues. Override with `http_client := 'httplib'` or `SET quackapi_http_client`: quackapi then installs
-nothing and leaves the choice of client to DuckDB.
+and continues. A start without internet access waits at most a few seconds for that. Override with
+`http_client := 'httplib'` or `SET quackapi_http_client`: quackapi then installs nothing and leaves the choice of client
+to DuckDB.
 Inbound server remains httplib. See [curl_httpfs.md](../curl_httpfs.md).
 
 **Start log:** one line with the address on stderr. `log_level := 'debug'` also lists every setting that the server
@@ -320,7 +332,7 @@ SELECT name, prefix, members FROM quackapi_groups();
 
 | | |
 |--|--|
-| **Returns** | `name`, `depth`, `in_flight`, `dead`, `max_attempts`, `visibility_timeout_sec`, `backoff_base_sec` |
+| **Returns** | `name`, `depth`, `in_flight`, `dead`, `max_attempts`, `visibility_timeout_sec`, `backoff_base_sec`, `run`, `at_once`, `lane` |
 
 ```sql
 SELECT name, depth, in_flight, dead FROM quackapi_queues();
@@ -352,7 +364,21 @@ SELECT name, pattern, transport, interval_ms FROM quackapi_streams();
 
 | | |
 |--|--|
-| **Returns** | `name`, `path`, `target`, `require_auth`, `auth_optional`, `cors`, `require_scope`, `headers` (the names only), `forward_credential` |
+| **Returns** | `name`, `path`, `target`, `require_auth`, `auth_optional`, `cors`, `require_scope`, `headers` (the names only), `forward_credential`, `health` |
+
+---
+
+### `quackapi_mount_targets()`
+
+| | |
+|--|--|
+| **Returns** | One row for each server behind a [mount](../guide/from-fastapi.md#several-servers-behind-one-mount): `mount`, `target`, `up` (`false` while requests go to the others), `open_requests`, `requests`, `failures`, `last_error`, `last_error_at` |
+
+The numbers are of this process, since the mount was created.
+
+```sql
+SELECT mount, target, up, open_requests, last_error FROM quackapi_mount_targets();
+```
 
 ---
 
@@ -444,6 +470,32 @@ Lists what the file holds without registering or running any of it.
 | **Returns** | `status VARCHAR` |
 
 Removes the saved definitions from the file. Those in use stay until the database closes.
+
+---
+
+## Loading the API from its file
+
+Guide: [Reload when the file changes](../guide/reload.md).
+
+### `quackapi_load(files)`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Args** | `files VARCHAR` or `VARCHAR[]`: a path, a pattern such as `'api/*.sql'`, or a list of them |
+| **Returns** | `action VARCHAR` (`created`, `replaced`, `dropped`, `skipped` or `broken`), `kind VARCHAR`, `name VARCHAR`, `file VARCHAR`, `line BIGINT`, `detail VARCHAR` |
+
+Makes the definitions, macros and views what the files say, all at once or not at all. What the files made before and no
+longer have is dropped. Missing tables are created, and statements that change data do not run. One row per change.
+
+### `quackapi_reloads()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `file VARCHAR`, `watched BOOLEAN`, `loaded_at TIMESTAMP WITH TIME ZONE`, `loads BIGINT`, `error VARCHAR`, `error_line BIGINT`, `error_at TIMESTAMP WITH TIME ZONE` |
+
+The files that were loaded. `error` is why the last try failed, and NULL when it worked.
 
 ---
 
@@ -600,9 +652,44 @@ SELECT (quackapi_verify_auth('site', 'wrong')).status;    -- 401
 | | |
 |--|--|
 | **Kind** | Table function |
-| **Returns** | `name`, `path`, `issuer`, `client_id`, `callback`, `session`, `last_error` — **never** the client secret |
+| **Returns** | `name`, `path`, `issuer`, `client_id`, `callback`, `session`, `last_error`, `user_url`, `allow` — **never** the client secret |
 
-`last_error` is why the latest failed login failed.
+`last_error` is why the latest failed login failed. `issuer` is `NULL` for a login without OpenID Connect, and `user_url`
+for one with it. `allow` is the query that says who may enter.
+
+---
+
+### `quackapi_oauth_clients()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `client_id`, `name`, `redirect_uris`, `created_at` |
+
+The AI assistants that have registered with the `OAUTH SERVER`. A `name` is the assistant's own word.
+
+---
+
+### `quackapi_oauth_grants()`
+
+| | |
+|--|--|
+| **Kind** | Table function |
+| **Returns** | `grant_id`, `auth_name`, `user`, `client_id`, `client_name`, `scope`, `created_at`, `last_used_at`, `expires_at` |
+
+Which user allowed which assistant to act for them. `last_used_at` is the latest renewal, so it can be 10 minutes behind.
+Tokens are never shown.
+
+---
+
+### `quackapi_revoke_oauth_grant(grant_id)`
+
+| | |
+|--|--|
+| **Kind** | Scalar function |
+| **Returns** | `BOOLEAN`: whether there was such a grant |
+
+Ends a grant and its tokens at once.
 
 ---
 
@@ -639,12 +726,26 @@ as a wrong password. Text that is not a hash, such as a password stored as it is
 
 ### `quackapi_body()`
 
-The rows of an Arrow request body, inside the handler of a [`BODY ARROW`](ddl.md#arrow-request-bodies) route. Its columns
+The rows of an Arrow, CSV, NDJSON or Parquet request body, inside the handler of a route with
+[`BODY ARROW`](ddl.md#arrow-request-bodies) or [the others](ddl.md#csv-ndjson-and-parquet-request-bodies). Its columns
 are the ones the route declares, or the client's when it declares none. It is an error anywhere else.
 
 ```sql
 CREATE ROUTE add_items POST '/items' BODY ARROW (id INTEGER, name VARCHAR) AS
 INSERT INTO items SELECT * FROM quackapi_body();
+```
+
+### `quackapi_keep_file(path, folder, name)`
+
+Scalar. Keeps a file that the request sent for a [`PARAM … FILE`](../guide/request-bodies.md#large-files-on-disk) under
+`name` in `folder`, which must exist, and returns its new path. `path` must be that of such a file; `NULL` gives `NULL`. A
+file that is there already is never replaced: the answer is 409. A `name` with a slash, backslash, colon or control
+character, or with a dot in front, is a 422. Only the server's user can read the kept file. It is removed again when the
+request fails.
+
+```sql
+CREATE ROUTE keep_video POST '/videos' PARAM video FILE AS
+SELECT quackapi_keep_file($video.path, '/srv/videos', $video.filename) AS path;
 ```
 
 ## Errors
@@ -660,18 +761,26 @@ that is joined to the data.
 
 ## Queue
 
-### `quackapi_enqueue(queue, payload [, max_attempts [, priority]])`
+### `quackapi_enqueue(queue, payload [, max_attempts [, priority]], key := …, run_at := …)`
 
 | | |
 |--|--|
 | **Kind** | Scalar |
 | **Args** | `queue VARCHAR`, `payload VARCHAR` or `JSON`, optional `max_attempts INTEGER` (`NULL`: the queue's), optional `priority INTEGER` (default 0; higher runs first) |
+| **Named** | `key`: jobs with the same key run one after another in a [SQL queue](../guide/queue.md#queues-that-run-sql). `run_at TIMESTAMPTZ`: not before this time |
 | **Returns** | `job_id BIGINT` |
 
 ```sql
 SELECT quackapi_enqueue('default', '{"task":"email"}');
 -- 1
 ```
+
+---
+
+### `quackapi_queue_runs([queue])`
+
+Every run of the jobs in queues [`WITH (run = 'sql')`](../guide/queue.md#queues-that-run-sql): `job_id, queue, attempt,
+started_at, elapsed_ms, status, error, answer, sql, job_status, key`. `answer` is the last result as JSON, up to 64 KB.
 
 ---
 
@@ -804,11 +913,79 @@ status, duration_ms, error, answer`. Rows go when their message does.
 
 ---
 
-## Outbound POST and local execution
+## Outbound calls and local execution
 
 The scalar forms of these functions return a struct. Do not write `unnest(quackapi_post(…))`: DuckDB copies the call for
 every field, so **it runs once per field**. Use the table form, `FROM quackapi_post(…)`, or keep the struct first:
 `WITH r AS MATERIALIZED (SELECT quackapi_post(…) AS r) SELECT unnest(r) FROM r`.
+
+### `quackapi_fetch(method, url[, body[, headers[, content_type]]])`
+
+One HTTP call, as a scalar or as a table: `FROM quackapi_fetch(…)`. The [guide](../guide/call-other-services.md) has
+examples.
+
+| Argument | Meaning |
+|----------|---------|
+| `method VARCHAR` | GET, HEAD, OPTIONS, POST, PUT, PATCH or DELETE, in any letter case |
+| `url VARCHAR` | `http://…`, or `https://…` with `httpfs` or `curl_httpfs` loaded. Over `https://` there is no PATCH, and a body only with POST and PUT |
+| `body` | VARCHAR, JSON or BLOB; NULL for none |
+| `headers MAP(VARCHAR, VARCHAR)` | A header with a NULL value is not sent |
+| `content_type VARCHAR` | By default the `Content-Type` of `headers`, or else `application/json` for text and JSON and `application/octet-stream` for a BLOB |
+
+These options go by name only. `quackapi_get` and `quackapi_post` take them too:
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `response_format` | `'raw'` | `'arrow'` or `'parquet'` decodes such an answer, as described for `quackapi_post` |
+| `timeout_ms` | `quackapi_http_timeout_ms` | For the whole call with its retries, and in a lane for each try. An earlier deadline of the query or the request wins |
+| `retries` | `0`; in a lane its `retry_refused`, for refused calls | How often to try again, up to 10, after a failed connection, 429, 502, 503 or 504. Pauses start at half a second, double up to 30 seconds, vary at random and are never shorter than `Retry-After`. A pause that would pass the deadline is not begun: the last answer is returned |
+| `retry_unsafe` | `false` | Allows `retries` with POST and PATCH without an `Idempotency-Key` header |
+| `public_only` | `false` | Refuses private, loopback and link-local addresses and follows no redirect. For addresses that come from users |
+| `lane` | none | Waits for a turn in this [lane](../guide/self-dispatch.md#lanes-how-much-at-once), until the deadline of the query or the request. A call whose turn did not come has `status` 0 and an `error` |
+
+Returns `status INTEGER, reason VARCHAR, body VARCHAR, headers MAP, error VARCHAR, reused_connection BOOLEAN, body_blob
+BLOB, columns, rows, started_at TIMESTAMPTZ, elapsed_ms DOUBLE, attempts INTEGER`, as `quackapi_post` does. A failed connection or a refused address is `status` 0 with an `error`,
+and no SQL error. A NULL `method` or `url` gives NULL in the scalar form.
+
+### `quackapi_fetch_events(method, url[, body[, headers]])`
+
+The [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) of an answer, each as a row as
+soon as it arrives. `http://` only.
+
+| Column | Meaning |
+|--------|---------|
+| `data VARCHAR` | The event's data, or the whole body of an answer other than 2xx |
+| `event VARCHAR`, `id VARCHAR` | NULL when the event has none |
+| `status INTEGER` | Of the answer; `0` when there was none |
+| `error VARCHAR` | Set in the last row when the connection failed or broke off, with `data` NULL |
+
+Named options: `content_type`, `retries`, `retry_unsafe`, `public_only` and `lane` as for `quackapi_fetch`, and
+`timeout_ms`, which here is the longest wait for the next piece. Retries happen only before the first row, and a turn in
+a lane lasts until the last row has arrived. One event is at most `quackapi_max_response_bytes`; the whole answer has no
+limit. The arguments may come from other tables or a subquery. A column that has the name of an option is then taken for
+that option. With columns of another table, equal rows of arguments share one call, and the rows come
+when the last call is over; a subquery in parentheses keeps them coming.
+
+### `quackapi_fetch_lines(method, url[, body[, headers]])`
+
+The same for an answer in lines, such as NDJSON. Columns `line, status, error`. Lines end with `\n`, `\r\n` or `\r`,
+which are not part of `line`.
+
+### `quackapi_openapi_macros(document, schema_name[, base_url[, auth]])`
+
+Reads the OpenAPI 3.0 or 3.1 document of another service and writes a macro for each operation. It makes nothing by
+itself; the [guide](../guide/call-other-services.md#sql-functions-from-an-openapi-document) shows how to run all rows.
+
+| Argument | Meaning |
+|----------|---------|
+| `document VARCHAR` | The document as JSON. For a file: `(SELECT content FROM read_text('api.json'))` |
+| `schema_name VARCHAR` | Where the macros go. The schema has to exist when the statements run. One that is searched without its name, such as `main`, is refused |
+| `base_url VARCHAR` | The default server address in the macros, instead of the first of the document's `servers` |
+| `auth VARCHAR` | A SQL expression for the macros' `auth` argument when a call leaves it out, such as `'getenv(''KEY'')'` |
+
+Returns `name, method, path, summary, note, statement`, all `VARCHAR`. `statement` is `CREATE OR REPLACE MACRO …`, and
+NULL when the operation cannot be called; `note` says why, or what the macro leaves out. Texts of the document become
+quoted literals and names of letters, digits and `_`, never SQL.
 
 ### `quackapi_post(url, body[, content_type[, headers]], response_format := 'raw', timeout_ms := …)`
 
@@ -857,6 +1034,9 @@ setup. There is no body parameter — a GET with a body is refused by
 having no way to supply one. `response_format`, `timeout_ms`, and the
 `quackapi_max_response_bytes` cap behave exactly as for POST.
 
+Both take `lane := 'name'`: the call waits for its turn in that [lane](../guide/self-dispatch.md#lanes-how-much-at-once)
+and is sent again after a 429. Their receipts end with `started_at`, `elapsed_ms` and `attempts`.
+
 ```sql
 SELECT status, body_blob FROM quackapi_get(
   'https://api.example.com/rows?since=2026-12-01',
@@ -867,15 +1047,43 @@ SELECT status, columns, rows FROM quackapi_get(
   'https://api.example.com/export.arrow', response_format := 'arrow');
 ```
 
+### `quackapi_lanes()`
+
+Lists the [lanes](../guide/self-dispatch.md#lanes-how-much-at-once), with their limits, how many statements and calls run
+and wait in each, how many it started, and how often a server refused one.
+
 ### `quackapi_http_pool()`
 
 Reports `host, idle, dialed, reused` per origin. Retention is bounded to 64 idle
 clients per origin, 256 idle clients overall, and 256 origin entries.
 
-### `quackapi_selfdispatch(sql)`
+### `quackapi_run(args, stdin := …, timeout_ms := …, cwd := …, env := MAP {…}, lane := …)`
+
+Runs a program that `quackapi_run_programs` allows, without a shell: `args VARCHAR[]` is its name and its arguments, as
+they are. Both the scalar and the table form return `exit_code INTEGER, stdout VARCHAR, stdout_blob BLOB, stderr
+VARCHAR, duration_ms DOUBLE, error VARCHAR`. A program that fails, does not start or takes too long is a row, not an SQL
+error. It ends with the query that started it. In a `lane` it
+waits for its turn first and holds it until it has ended. Not on Windows. See [running programs](../guide/run-programs.md).
+
+```sql
+SET GLOBAL quackapi_run_programs = ['wc'];
+SELECT exit_code, stdout FROM quackapi_run(['wc', '-w'], stdin := 'three small words');
+```
+
+### `quackapi_run_lines(args, stdin := …, timeout_ms := …, cwd := …, env := MAP {…}, lane := …)`
+
+Table function: `line BIGINT, stream VARCHAR, text VARCHAR, exit_code INTEGER`, one row for each line of output, as soon
+as the program writes it. `stream` is `stdout` or `stderr`. The last row has `stream` = `exit` and the exit code, or in
+`text` why there is none. In a [streamed answer](../guide/run-programs.md#the-output-of-a-build-live) each line is sent
+at once.
+
+### `quackapi_selfdispatch(sql, params := …, timeout_ms := …, lane := …, rollback := …)`
+### `quackapi_selfdispatch(statements, …, keep_going := …)`
 
 Scalar/table execution of a SQL batch on a fresh local connection, returning
-`status, reason, body, headers, error, reused_connection, body_blob, columns, rows`.
+`status, reason, body, headers, error, reused_connection, body_blob, columns, rows, started_at, elapsed_ms, attempts`.
+A list of statements runs in order on one connection and returns a list of receipts. The
+[self-dispatch guide](../guide/self-dispatch.md) shows every named argument.
 `columns` is `LIST<STRUCT(name VARCHAR, type TYPE)>` and retains native names and
 logical types for successful results, including
 empty results; `rows` contains native `VARIANT` row objects. Statements run in order and the final result
@@ -919,7 +1127,7 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `SET quackapi_compression = 'auto' \| 'gzip' \| 'zstd' \| 'off'` | Response compression; default `auto` |
 | `SET quackapi_compression_min_bytes = N` | Minimum response size; default `1024` |
 | `SET quackapi_http_client = 'auto' \| 'curl' \| 'httplib'` | Outbound httpfs client preference (default `auto` → curl_httpfs) |
-| `SET quackapi_http_timeout_ms = N` | Default per-call outbound POST timeout; default `600000` ms, with shorter outer deadlines taking precedence |
+| `SET quackapi_http_timeout_ms = N` | Default timeout of a call to another server; default `600000` ms, with shorter outer deadlines taking precedence |
 | `SET quackapi_pg_dsn = '…'` | Retired; a nonempty value triggers a migration error. Use `ATTACH … (TYPE postgres)`. |
 | `SET quackapi_query_timeout_ms = N` | Query execution budget; default `30000` |
 | `SET quackapi_max_response_bytes = N` | Uncompressed response cap; default `16777216` |
@@ -929,6 +1137,7 @@ server, registry, auth, queue, and outbound HTTP surfaces above.
 | `SET GLOBAL quackapi_keep_database_sessions = false` | Reset the Postgres or MySQL connection, and open the SQLite file again, for every request of a [single `postgres_query`, `mysql_query` or `sqlite_query` route](../guide/postgres.md#the-fastest-way-to-write-a-route); default `true` hands the connection or the open file to the next request as it is |
 | `SET GLOBAL quackapi_cache_max_bytes = N` | Memory for [cached answers](../guide/cache.md); default `67108864`, `0` keeps none |
 | `SET quackapi_error_format = 'detail' \| 'problem'` | The form of error answers; default `detail` |
+| `SET GLOBAL quackapi_run_programs = ['git', '/srv/app/bin/resize']` | Programs that [`quackapi_run`](../guide/run-programs.md) may start; default none. Names are looked up in `PATH` once, when you set it. Requests cannot change it |
 | `SET quackapi_job_workers = N` | Threads of each server that run `ASYNC` handlers; default `2`, at most `64`. `0`: no background work, and no webhooks are sent |
 | `SET quackapi_max_queued_jobs = N` | Jobs that may wait in the queue of an [`ASYNC` route](../guide/background-jobs.md#workers) before it answers 503; default `10000` |
 | `SET quackapi_selfdispatch_max_threads = N` | Process-wide self-dispatch task admission cap (no private worker threads); exhausted admission runs inline; default `256`, `0` always inline |

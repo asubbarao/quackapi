@@ -157,10 +157,15 @@ jobs:
         run: python3 test/python/test_web_edge.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify requests sent on to another server
-        run: python3 test/python/test_mount.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+        run: |
+          python3 test/python/test_mount.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+          python3 test/python/test_mount_targets.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify uploads arrive whole
         run: python3 test/python/test_upload.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify uploads that go to disk
+        run: python3 test/python/test_upload_files.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Run keep-alive connection regression
         run: python3 test/python/test_keep_alive.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
@@ -183,6 +188,12 @@ jobs:
       - name: Verify the chat example
         run: python3 test/python/test_example_chat.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify replaying the calls of AI agents
+        run: python3 test/python/test_example_agent_replay.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify the browser timing example
+        run: python3 test/python/test_example_browser_timing.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify a port in use is reported
         run: python3 test/python/test_port_in_use.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
@@ -200,6 +211,9 @@ jobs:
       - name: Verify streamed rows
         run: python3 test/python/test_stream_rows.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify programs started by routes
+        run: python3 test/python/test_run_programs.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify event streams and WebSockets
         run: python3 test/python/test_streams.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
@@ -212,6 +226,12 @@ jobs:
       - name: Verify definitions saved in a database file
         run: python3 test/python/test_saved_definitions.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Verify that the API reloads under load without a failed request
+        run: python3 test/python/test_reload.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: A reload never opens what the file closes
+        run: python3 test/python/test_reload_rights.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify API keys under load and after a restart
         run: python3 test/python/test_api_keys.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
@@ -220,8 +240,20 @@ jobs:
       - name: Verify background jobs and idempotency keys
         run: python3 test/python/test_background_jobs.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
+      - name: Self-dispatch guide
+        run: python3 test/python/test_self_dispatch_guide.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify signed webhooks in and out
         run: python3 test/python/test_webhooks.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify that a start without internet access is quick
+        run: python3 test/python/test_start_offline.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify calls to other services
+        run: python3 test/python/test_fetch.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify calls and mounts with other servers that mean harm
+        run: python3 test/python/test_hostile_upstream.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify errors in WebSockets, replay, static files and outbound calls
         run: python3 test/python/test_error_paths.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
@@ -312,6 +344,9 @@ jobs:
       - name: Verify identity provider tokens and stream auth
         run: uv run --with cryptography python test/python/test_identity_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension --https
 
+      - name: Verify calls to an identity provider over https
+        run: uv run --with cryptography python test/python/test_https_provider.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
       - name: Verify browser login with an identity provider
         run: uv run --with cryptography python test/python/test_browser_login.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
@@ -320,6 +355,9 @@ jobs:
 
       - name: Verify that AI assistants can sign in with OAuth
         run: uv run --with cryptography --with mcp==2.4.1 python test/python/test_mcp_sign_in.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
+
+      - name: Verify the OAuth server for AI assistants
+        run: uv run --with cryptography --with mcp==2.4.1 python test/python/test_oauth_server.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 
       - name: Verify disconnect cancellation
         run: |

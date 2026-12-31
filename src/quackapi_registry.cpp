@@ -17,6 +17,7 @@
 #include "quackapi_ddl.hpp"
 #include "quackapi_http_fetch.hpp"
 #include "quackapi_server.hpp"
+#include "quackapi_staging.hpp"
 
 namespace duckdb {
 
@@ -53,6 +54,7 @@ typename vector<ENTRY>::iterator FindNamed(vector<ENTRY> &entries, const string 
 template <class ENTRY>
 void PutNamed(vector<ENTRY> &entries, const ENTRY &entry, bool or_replace, const char *title, const char *noun) {
 	auto existing = FindNamed(entries, entry.name);
+	or_replace = QuackapiMayReplace(typeid(ENTRY), entry.name, existing != entries.end(), or_replace);
 	if (existing == entries.end()) {
 		entries.push_back(entry);
 		return;
@@ -118,16 +120,104 @@ QuackapiHttpServer *SelectServer(SERVERS &servers, int port, const char *functio
 } // namespace
 
 QuackapiState::~QuackapiState() {
-	StopAllServers();
+	if (stopped_servers > 0 || !servers.empty()) {
+		StopAllServers();
+	}
 	RunLateClosers();
 }
 
 QuackapiState &QuackapiState::Get(DatabaseInstance &db) {
+	auto staging = QuackapiStaging::Current(db);
+	return staging ? *staging->copy.state : Live(db);
+}
+
+QuackapiState &QuackapiState::Live(DatabaseInstance &db) {
 	auto state = db.GetObjectCache().GetOrCreate<QuackapiState>(CACHE_KEY);
 	if (!state) {
 		throw InternalException("quackapi: failed to create extension state");
 	}
 	return *state;
+}
+
+//! Reads a registry on behalf of a request that may have started before the last reload.
+template <class READ>
+static auto ReadForRequest(QuackapiState &state, READ read) {
+	auto now = read(state);
+	auto old = QuackapiRequestDefinitions::Old(state);
+	return old ? read(*old) : now;
+}
+
+void QuackapiState::CopyDefinitions(QuackapiState &from) {
+	std::scoped_lock locks(from.auths_mutex, from.policies_mutex, from.error_handlers_mutex, from.mounts_mutex,
+	                       from.groups_mutex, from.queues_mutex, from.webhooks_mutex, from.hooks_mutex,
+	                       from.graphql_mutex, from.streams_mutex, from.statics_mutex, from.routes_mutex);
+	auto copy = [](std::mutex &mutex, auto &to, const auto &what) {
+		std::lock_guard<std::mutex> lock(mutex);
+		to = what;
+	};
+	{
+		std::lock_guard<std::mutex> lock(auths_mutex);
+		auths = from.auths;
+		auth_versions = from.auth_versions;
+		last_auth_version = MaxValue(last_auth_version, from.last_auth_version);
+	}
+	{
+		std::lock_guard<std::mutex> lock(policies_mutex);
+		row_access_policies = from.row_access_policies;
+		row_access_bindings = from.row_access_bindings;
+		masking_policies = from.masking_policies;
+		masking_bindings = from.masking_bindings;
+	}
+	{
+		std::lock_guard<std::mutex> lock(graphql_mutex);
+		graphql_tables = from.graphql_tables;
+		graphql_relations = from.graphql_relations;
+		graphql_routes = from.graphql_routes;
+	}
+	{
+		std::lock_guard<std::mutex> lock(statics_mutex);
+		live_statics = from.live_statics;
+		closed_statics = from.closed_statics;
+	}
+	{
+		std::lock_guard<std::mutex> lock(streams_mutex);
+		streams = from.streams;
+		PublishStreams();
+	}
+	copy(error_handlers_mutex, error_handlers, from.error_handlers);
+	copy(mounts_mutex, mounts, from.mounts);
+	copy(groups_mutex, groups, from.groups);
+	lanes.Set(from.lanes.Snapshot());
+	copy(queues_mutex, queues, from.queues);
+	copy(webhooks_mutex, webhooks, from.webhooks);
+	copy(hooks_mutex, hooks, from.hooks);
+	{
+		std::lock_guard<std::mutex> lock(routes_mutex);
+		routes = from.routes;
+		PublishRoutes();
+	}
+	described_version = MaxValue<idx_t>(described_version, from.described_version) + 1;
+}
+
+void QuackapiState::KeepAuthVersion(const string &name, QuackapiState &from) {
+	const auto version = from.AuthVersion(name);
+	std::lock_guard<std::mutex> lock(auths_mutex);
+	auth_versions[name] = version;
+}
+
+void QuackapiState::KeepMountTargets(const string &name, QuackapiState &from) {
+	QuackapiMount known;
+	{
+		std::lock_guard<std::mutex> lock(from.mounts_mutex);
+		if (!GetNamed(from.mounts, name, known)) {
+			return;
+		}
+	}
+	std::lock_guard<std::mutex> lock(mounts_mutex);
+	auto mount = FindNamed(mounts, name);
+	if (mount != mounts.end()) {
+		mount->targets = known.targets;
+	}
 }
 
 void QuackapiState::PublishRoutes() {
@@ -181,6 +271,7 @@ void QuackapiState::AddTableApi(const string &table, const vector<QuackapiRoute>
 		auto proposed = routes;
 		auto existing = std::find_if(routes.begin(), routes.end(),
 		                             [&](const QuackapiRoute &route) { return IsTableApiRoute(route, table); });
+		or_replace = QuackapiMayReplace(typeid(QuackapiTableApi), table, existing != routes.end(), or_replace);
 		if (or_replace) {
 			dropped = EraseTableApi(proposed, table);
 		} else if (existing != routes.end()) {
@@ -330,6 +421,10 @@ vector<QuackapiRoute> QuackapiState::SnapshotRoutes() {
 }
 
 shared_ptr<const vector<QuackapiRoute>> QuackapiState::LiveRoutes() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.LiveRoutesNow(); });
+}
+
+shared_ptr<const vector<QuackapiRoute>> QuackapiState::LiveRoutesNow() {
 	std::lock_guard<std::mutex> lock(routes_mutex);
 	if (!routes_live) {
 		PublishRoutes();
@@ -362,6 +457,10 @@ vector<QuackapiStream> QuackapiState::SnapshotStreams() {
 }
 
 shared_ptr<const vector<QuackapiStream>> QuackapiState::LiveStreams() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.LiveStreamsNow(); });
+}
+
+shared_ptr<const vector<QuackapiStream>> QuackapiState::LiveStreamsNow() {
 	std::lock_guard<std::mutex> lock(streams_mutex);
 	if (!streams_live) {
 		PublishStreams();
@@ -377,7 +476,9 @@ void QuackapiState::AddMount(const QuackapiMount &mount, bool or_replace) {
 			throw InvalidInputException("Path \"%s\" already belongs to mount \"%s\"", mount.path, other.name);
 		}
 	}
-	PutNamed(mounts, mount, or_replace, "Mount", "MOUNT");
+	auto added = mount;
+	added.targets = make_shared_ptr<QuackapiMountTargets>(mount.target);
+	PutNamed(mounts, added, or_replace, "Mount", "MOUNT");
 }
 
 bool QuackapiState::DropMount(const string &name) {
@@ -386,6 +487,10 @@ bool QuackapiState::DropMount(const string &name) {
 }
 
 bool QuackapiState::FindMount(const string &path, QuackapiMount &out) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.FindMountNow(path, out); });
+}
+
+bool QuackapiState::FindMountNow(const string &path, QuackapiMount &out) {
 	// The server behind may read //private/x, /\private/x and, if it is written in Java, /private;v=1/x as /private/x.
 	// So the mount at /private decides about them all.
 	string plain;
@@ -423,6 +528,10 @@ bool QuackapiState::FindMount(const string &path, QuackapiMount &out) {
 }
 
 vector<QuackapiMount> QuackapiState::SnapshotMounts() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.SnapshotMountsNow(); });
+}
+
+vector<QuackapiMount> QuackapiState::SnapshotMountsNow() {
 	std::lock_guard<std::mutex> lock(mounts_mutex);
 	return mounts;
 }
@@ -441,6 +550,10 @@ bool QuackapiState::DropErrorHandler(const string &name) {
 }
 
 bool QuackapiState::FindErrorHandler(int status, QuackapiErrorHandler &out) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.FindErrorHandlerNow(status, out); });
+}
+
+bool QuackapiState::FindErrorHandlerNow(int status, QuackapiErrorHandler &out) {
 	std::lock_guard<std::mutex> lock(error_handlers_mutex);
 	return !error_handlers.empty() &&
 	       (GetNamed(error_handlers, std::to_string(status), out) ||
@@ -448,6 +561,10 @@ bool QuackapiState::FindErrorHandler(int status, QuackapiErrorHandler &out) {
 }
 
 vector<QuackapiErrorHandler> QuackapiState::SnapshotErrorHandlers() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.SnapshotErrorHandlersNow(); });
+}
+
+vector<QuackapiErrorHandler> QuackapiState::SnapshotErrorHandlersNow() {
 	std::lock_guard<std::mutex> lock(error_handlers_mutex);
 	return error_handlers;
 }
@@ -469,6 +586,10 @@ void QuackapiState::CloseStatic(const string &name) {
 }
 
 bool QuackapiState::StaticIsClosed(const string &name) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.StaticIsClosedNow(name); });
+}
+
+bool QuackapiState::StaticIsClosedNow(const string &name) {
 	std::lock_guard<std::mutex> lock(statics_mutex);
 	return closed_statics.count(name) > 0;
 }
@@ -484,6 +605,10 @@ bool QuackapiState::DropStatic(const string &name) {
 }
 
 shared_ptr<const vector<QuackapiStaticFolder>> QuackapiState::LiveStatics() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.LiveStaticsNow(); });
+}
+
+shared_ptr<const vector<QuackapiStaticFolder>> QuackapiState::LiveStaticsNow() {
 	std::lock_guard<std::mutex> lock(statics_mutex);
 	return live_statics;
 }
@@ -621,6 +746,10 @@ bool QuackapiState::DropGroup(const string &name) {
 }
 
 bool QuackapiState::GetGroup(const string &name, QuackapiGroup &out) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.GetGroupNow(name, out); });
+}
+
+bool QuackapiState::GetGroupNow(const string &name, QuackapiGroup &out) {
 	std::lock_guard<std::mutex> lock(groups_mutex);
 	return GetNamed(groups, name, out);
 }
@@ -633,6 +762,10 @@ vector<QuackapiGroup> QuackapiState::SnapshotGroups() {
 void QuackapiState::AddAuth(const QuackapiAuth &auth, bool or_replace) {
 	std::lock_guard<std::mutex> lock(auths_mutex);
 	// Match REQUIRE / GetAuth: scheme names are case-insensitive.
+	const bool exists = std::any_of(auths.begin(), auths.end(), [&](const QuackapiAuth &other) {
+		return StringUtil::CIEquals(other.name, auth.name);
+	});
+	or_replace = QuackapiMayReplace(typeid(QuackapiAuth), auth.name, exists, or_replace);
 	for (auto it = auths.begin(); it != auths.end(); ++it) {
 		if (StringUtil::CIEquals(it->name, auth.name)) {
 			if (!or_replace) {
@@ -660,6 +793,10 @@ void QuackapiState::AddAuth(const QuackapiAuth &auth, bool or_replace) {
 }
 
 idx_t QuackapiState::AuthVersion(const string &name) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.AuthVersionNow(name); });
+}
+
+idx_t QuackapiState::AuthVersionNow(const string &name) {
 	std::lock_guard<std::mutex> lock(auths_mutex);
 	auto version = auth_versions.find(name);
 	return version == auth_versions.end() ? 0 : version->second;
@@ -688,6 +825,10 @@ bool QuackapiState::DropAuth(const string &name) {
 }
 
 bool QuackapiState::GetAuth(const string &name, QuackapiAuth &out) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.GetAuthNow(name, out); });
+}
+
+bool QuackapiState::GetAuthNow(const string &name, QuackapiAuth &out) {
 	std::lock_guard<std::mutex> lock(auths_mutex);
 	// Case-insensitive lookup: REQUIRE <scheme> must resolve regardless of the
 	// case used at CREATE AUTH time or in the route DDL — a mismatch here must
@@ -702,6 +843,10 @@ bool QuackapiState::GetAuth(const string &name, QuackapiAuth &out) {
 }
 
 vector<QuackapiAuth> QuackapiState::SnapshotAuths() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.SnapshotAuthsNow(); });
+}
+
+vector<QuackapiAuth> QuackapiState::SnapshotAuthsNow() {
 	std::lock_guard<std::mutex> lock(auths_mutex);
 	return auths;
 }
@@ -737,6 +882,10 @@ bool QuackapiState::DropQueue(const string &name) {
 }
 
 bool QuackapiState::GetQueue(const string &name, QuackapiQueue &out) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.GetQueueNow(name, out); });
+}
+
+bool QuackapiState::GetQueueNow(const string &name, QuackapiQueue &out) {
 	std::lock_guard<std::mutex> lock(queues_mutex);
 	return GetNamed(queues, name, out);
 }
@@ -757,6 +906,10 @@ bool QuackapiState::DropWebhook(const string &name) {
 }
 
 bool QuackapiState::GetWebhook(const string &name, QuackapiWebhook &out) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.GetWebhookNow(name, out); });
+}
+
+bool QuackapiState::GetWebhookNow(const string &name, QuackapiWebhook &out) {
 	std::lock_guard<std::mutex> lock(webhooks_mutex);
 	return GetNamed(webhooks, name, out);
 }
@@ -775,7 +928,12 @@ void QuackapiState::StartServer(DatabaseInstance &db, const string &host, int po
 	if (servers.find(key) != servers.end()) {
 		throw InvalidInputException("quackapi already serving on %s", key);
 	}
+	QuackapiUploadStore::RemoveAbandoned(db);
 	servers.emplace(key, make_uniq<QuackapiHttpServer>(db, host, port, opts));
+}
+
+idx_t QuackapiState::DescribedVersion() {
+	return ReadForRequest(*this, [](QuackapiState &state) { return state.described_version.load(); });
 }
 
 void QuackapiState::RetireServer(unique_ptr<QuackapiHttpServer> server) {
@@ -886,6 +1044,7 @@ void QuackapiState::Shutdown(bool at_once) {
 	WaitForStoppedServers();
 	std::unique_lock<std::mutex> lock(servers_mutex);
 	native_sql_drained.wait(lock, [this] { return native_sql_calls == 0; });
+	upload_store.Close();
 }
 
 bool QuackapiState::StopServer(int port) {
@@ -1010,6 +1169,10 @@ bool QuackapiState::DropRowAccessPolicy(const string &name) {
 }
 
 bool QuackapiState::GetRowAccessPolicy(const string &name, QuackapiRowAccessPolicy &out) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.GetRowAccessPolicyNow(name, out); });
+}
+
+bool QuackapiState::GetRowAccessPolicyNow(const string &name, QuackapiRowAccessPolicy &out) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
 	return GetNamed(row_access_policies, name, out);
 }
@@ -1041,6 +1204,10 @@ bool QuackapiState::DropMaskingPolicy(const string &name) {
 }
 
 bool QuackapiState::GetMaskingPolicy(const string &name, QuackapiMaskingPolicy &out) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.GetMaskingPolicyNow(name, out); });
+}
+
+bool QuackapiState::GetMaskingPolicyNow(const string &name, QuackapiMaskingPolicy &out) {
 	std::lock_guard<std::mutex> lock(policies_mutex);
 	return GetNamed(masking_policies, name, out);
 }
@@ -1061,6 +1228,11 @@ void QuackapiState::BindRowAccessPolicy(const QuackapiRowAccessBinding &binding,
 		                            (unsigned long long)pol->arg_columns.size(),
 		                            (unsigned long long)binding.columns.size());
 	}
+	const bool exists =
+	    std::any_of(row_access_bindings.begin(), row_access_bindings.end(), [&](const QuackapiRowAccessBinding &other) {
+		    return StringUtil::CIEquals(other.table_name, binding.table_name);
+	    });
+	or_replace = QuackapiMayReplace(typeid(QuackapiRowAccessBinding), binding.table_name, exists, or_replace);
 	// One RAP per table (replace same policy name, or or_replace any).
 	for (auto it = row_access_bindings.begin(); it != row_access_bindings.end(); ++it) {
 		if (StringUtil::Lower(it->table_name) == StringUtil::Lower(binding.table_name)) {
@@ -1091,6 +1263,10 @@ bool QuackapiState::UnbindRowAccessPolicy(const string &table_name, const string
 }
 
 vector<QuackapiRowAccessBinding> QuackapiState::SnapshotRowAccessBindings() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.SnapshotRowAccessBindingsNow(); });
+}
+
+vector<QuackapiRowAccessBinding> QuackapiState::SnapshotRowAccessBindingsNow() {
 	std::lock_guard<std::mutex> lock(policies_mutex);
 	return row_access_bindings;
 }
@@ -1101,6 +1277,13 @@ void QuackapiState::BindMaskingPolicy(const QuackapiMaskingBinding &binding, boo
 	if (policy == masking_policies.end()) {
 		throw InvalidInputException("Masking policy \"%s\" does not exist", binding.policy_name);
 	}
+	const bool exists =
+	    std::any_of(masking_bindings.begin(), masking_bindings.end(), [&](const QuackapiMaskingBinding &other) {
+		    return StringUtil::CIEquals(other.table_name, binding.table_name) &&
+		           StringUtil::CIEquals(other.column_name, binding.column_name);
+	    });
+	or_replace = QuackapiMayReplace(typeid(QuackapiMaskingBinding), binding.table_name + "." + binding.column_name,
+	                                exists, or_replace);
 	for (auto it = masking_bindings.begin(); it != masking_bindings.end(); ++it) {
 		if (StringUtil::Lower(it->table_name) == StringUtil::Lower(binding.table_name) &&
 		    StringUtil::Lower(it->column_name) == StringUtil::Lower(binding.column_name)) {
@@ -1130,12 +1313,22 @@ bool QuackapiState::UnbindMaskingPolicy(const string &table_name, const string &
 }
 
 vector<QuackapiMaskingBinding> QuackapiState::SnapshotMaskingBindings() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.SnapshotMaskingBindingsNow(); });
+}
+
+vector<QuackapiMaskingBinding> QuackapiState::SnapshotMaskingBindingsNow() {
 	std::lock_guard<std::mutex> lock(policies_mutex);
 	return masking_bindings;
 }
 
 void QuackapiState::AddGraphqlTable(const QuackapiGraphqlTable &table, bool or_replace) {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
+	const bool exists =
+	    std::any_of(graphql_tables.begin(), graphql_tables.end(), [&](const QuackapiGraphqlTable &other) {
+		    return QuackapiSameName(other.name, table.name) && other.is_route == table.is_route;
+	    });
+	or_replace = QuackapiMayReplace(typeid(QuackapiGraphqlTable), (table.is_route ? "route " : "table ") + table.name,
+	                                exists, or_replace);
 	for (auto &existing : graphql_tables) {
 		if (QuackapiSameName(existing.name, table.name) && existing.is_route == table.is_route) {
 			if (!or_replace) {
@@ -1168,6 +1361,10 @@ void QuackapiState::ClearGraphqlTables() {
 }
 
 vector<QuackapiGraphqlTable> QuackapiState::SnapshotGraphqlTables() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.SnapshotGraphqlTablesNow(); });
+}
+
+vector<QuackapiGraphqlTable> QuackapiState::SnapshotGraphqlTablesNow() {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
 	auto out = graphql_tables;
 	std::sort(out.begin(), out.end(),
@@ -1177,6 +1374,12 @@ vector<QuackapiGraphqlTable> QuackapiState::SnapshotGraphqlTables() {
 
 void QuackapiState::AddGraphqlRelation(const QuackapiGraphqlRelation &relation, bool or_replace) {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
+	const bool exists =
+	    std::any_of(graphql_relations.begin(), graphql_relations.end(), [&](const QuackapiGraphqlRelation &other) {
+		    return StringUtil::CIEquals(other.table, relation.table) && other.name == relation.name;
+	    });
+	or_replace =
+	    QuackapiMayReplace(typeid(QuackapiGraphqlRelation), relation.table + "." + relation.name, exists, or_replace);
 	for (auto &existing : graphql_relations) {
 		if (StringUtil::CIEquals(existing.table, relation.table) && existing.name == relation.name) {
 			if (!or_replace) {
@@ -1203,6 +1406,10 @@ bool QuackapiState::DropGraphqlRelation(const string &table, const string &name)
 }
 
 vector<QuackapiGraphqlRelation> QuackapiState::SnapshotGraphqlRelations() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.SnapshotGraphqlRelationsNow(); });
+}
+
+vector<QuackapiGraphqlRelation> QuackapiState::SnapshotGraphqlRelationsNow() {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
 	return graphql_relations;
 }
@@ -1270,6 +1477,10 @@ bool QuackapiState::DropGraphqlRoute(const string &name) {
 }
 
 bool QuackapiState::GetGraphqlRoute(const string &path, QuackapiGraphqlRoute &out) {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.GetGraphqlRouteNow(path, out); });
+}
+
+bool QuackapiState::GetGraphqlRouteNow(const string &path, QuackapiGraphqlRoute &out) {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
 	for (auto &route : graphql_routes) {
 		if (route.path == path) {
@@ -1300,6 +1511,10 @@ void QuackapiState::KeepGraphqlSchema(const string &key, const QuackapiCatalogSt
 }
 
 vector<QuackapiGraphqlRoute> QuackapiState::SnapshotGraphqlRoutes() {
+	return ReadForRequest(*this, [&](QuackapiState &state) { return state.SnapshotGraphqlRoutesNow(); });
+}
+
+vector<QuackapiGraphqlRoute> QuackapiState::SnapshotGraphqlRoutesNow() {
 	std::lock_guard<std::mutex> lock(graphql_mutex);
 	auto out = graphql_routes;
 	std::sort(out.begin(), out.end(),

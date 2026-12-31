@@ -10,6 +10,7 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/literal.hpp"
 
+#include "quackapi_body_format.hpp"
 #include "quackapi_api_keys.hpp"
 #include "quackapi_arrow.hpp"
 #include "quackapi_auth.hpp"
@@ -23,6 +24,7 @@
 #include "quackapi_param.hpp"
 #include "quackapi_returns.hpp"
 #include "quackapi_script.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
@@ -377,10 +379,16 @@ string RouteClauses::Empty() {
 	if (!QuackapiParseWholeNumber(token, route.empty_status) || route.empty_status < 200 || route.empty_status > 599) {
 		return "EMPTY STATUS must be an HTTP status from 200 to 599";
 	}
-	// BODY BLOB, BODY ARROW and BODY TYPE are clauses of the route, not of EMPTY STATUS.
+	// BODY BLOB, BODY TYPE, and BODY ARROW and the like are clauses of the route, not of EMPTY STATUS.
 	auto body = rest;
 	if (!QuackapiConsumeKeyword(body, "BODY") || body.empty() || QuackapiStartsWithKeyword(body, "BLOB") ||
-	    QuackapiStartsWithKeyword(body, "TYPE") || StringUtil::StartsWith(StringUtil::Upper(body), "ARROW")) {
+	    QuackapiStartsWithKeyword(body, "TYPE")) {
+		return string();
+	}
+	auto formats = body;
+	vector<QuackapiBodyFormat> known;
+	string format_error;
+	if (QuackapiConsumeBodyFormats(formats, known, format_error)) {
 		return string();
 	}
 	if (QuackapiStartsWithKeyword(body, "SCHEMA")) {
@@ -544,8 +552,9 @@ string RouteClauses::McpTool() {
 	return string();
 }
 
-//! BODY BLOB | BODY ARROW [(<name> <type>, ...)] | BODY SCHEMA '<json-schema>' | BODY TYPE '<duckdb-json-structure>'.
-//! BODY TYPE is DuckDB's json_transform structure syntax, not a second application-model language.
+//! BODY BLOB | BODY ARROW|CSV|NDJSON|PARQUET [, ...] (<name> <type>, ...) | BODY SCHEMA '<json-schema>' | BODY TYPE
+//! '<duckdb-json-structure>'. BODY TYPE is DuckDB's json_transform structure syntax, not a second application-model
+//! language.
 string RouteClauses::Body() {
 	if (QuackapiConsumeKeyword(rest, "BLOB")) {
 		if (route.body_blob) {
@@ -554,30 +563,38 @@ string RouteClauses::Body() {
 		route.body_blob = true;
 		return string();
 	}
-	// The columns may follow without a space.
-	if (StringUtil::StartsWith(StringUtil::Upper(rest), "ARROW(")) {
-		rest.insert(5, " ");
-	}
-	if (QuackapiConsumeKeyword(rest, "ARROW")) {
-		if (route.body_arrow) {
-			return "BODY ARROW specified more than once";
+	vector<QuackapiBodyFormat> formats;
+	string format_error;
+	if (QuackapiConsumeBodyFormats(rest, formats, format_error)) {
+		if (!format_error.empty()) {
+			return format_error;
 		}
-		route.body_arrow = true;
+		if (route.body_rows) {
+			return QuackapiBodyClause(route) + " is there already: name all formats in one BODY, as in BODY ARROW, CSV";
+		}
+		route.body_rows = true;
+		if (formats.size() > 1 || formats[0] != QuackapiBodyFormat::ARROW) {
+			route.body_formats = QuackapiWriteBodyFormats(formats);
+		}
+		const auto clause = QuackapiBodyClause(route);
 		if (StringUtil::StartsWith(rest, "(")) {
 			if (!QuackapiConsumeParens(rest, route.body_columns)) {
-				return "BODY ARROW: the column list has no closing parenthesis";
+				return clause + ": the column list has no closing parenthesis";
 			}
 			try {
 				QuackapiParseBodyColumns(route.body_columns);
 			} catch (std::exception &ex) {
-				return "BODY ARROW (<name> <type>, ...): " + ErrorData(ex).RawMessage();
+				return clause + " (<name> <type>, ...): " + ErrorData(ex).RawMessage();
 			}
+		} else if (!route.body_formats.empty()) {
+			return clause + " has to name the columns, as in " + clause + " (id INTEGER, name VARCHAR)";
 		}
 		return string();
 	}
 	const bool is_schema = QuackapiConsumeKeyword(rest, "SCHEMA");
 	if (!is_schema && !QuackapiConsumeKeyword(rest, "TYPE")) {
-		return "Expected BODY BLOB, BODY ARROW, BODY SCHEMA '<json-schema>' or BODY TYPE '<duckdb-json-structure>'";
+		return "Expected BODY BLOB, BODY ARROW, CSV, NDJSON or PARQUET, BODY SCHEMA '<json-schema>' or BODY TYPE "
+		       "'<duckdb-json-structure>'";
 	}
 	const string clause = is_schema ? "BODY SCHEMA" : "BODY TYPE";
 	auto &text = is_schema ? route.body_schema : route.body_type;
@@ -900,16 +917,24 @@ string RouteClauses::CheckRawBody() const {
 		if (!QuackapiIsUpload(param)) {
 			continue;
 		}
-		if (!route.body_schema.empty() || !route.body_type.empty() || route.body_blob || route.body_arrow) {
-			return "PARAM " + param.name + " UPLOAD reads a multipart form, which BODY cannot describe";
+		const string type = QuackapiIsFile(param) ? "FILE" : "UPLOAD";
+		if (!route.body_schema.empty() || !route.body_type.empty() || route.body_blob || route.body_rows) {
+			return "PARAM " + param.name + " " + type +
+			       (type == "FILE" ? " takes the body itself" : " reads a multipart form") +
+			       ", which BODY cannot describe";
 		}
 		if (!QuackapiMethodHasBody(route.method)) {
-			return "PARAM UPLOAD requires POST, PUT or PATCH";
+			return "PARAM " + type + " requires POST, PUT or PATCH";
+		}
+		if (QuackapiIsFile(param) != QuackapiRouteReceivesFiles(route)) {
+			return "PARAM UPLOAD and PARAM FILE cannot be used together: the files of a request are all in memory or "
+			       "all "
+			       "on disk";
 		}
 		if (param.source == QuackapiParamSource::HEADER || param.source == QuackapiParamSource::COOKIE ||
 		    (param.has_default && !param.default_is_null)) {
-			return "PARAM " + param.name +
-			       " UPLOAD takes only DEFAULT NULL, MIN_ITEMS, MAX_ITEMS and notes for the docs";
+			return "PARAM " + param.name + " " + type +
+			       " takes only DEFAULT NULL, MIN_ITEMS, MAX_ITEMS and notes for the docs";
 		}
 	}
 	if ((route.method == "GET" || route.method == "HEAD") && (!route.body_type.empty() || !route.body_schema.empty())) {
@@ -921,12 +946,12 @@ string RouteClauses::CheckRawBody() const {
 			return string(route.body_blob ? "BODY BLOB" : "BODY TYPE") + " reserves $body; PARAM body is not allowed";
 		}
 	}
-	if (!route.body_blob && !route.body_arrow) {
+	if (!route.body_blob && !route.body_rows) {
 		return string();
 	}
-	const string clause = route.body_blob ? "BODY BLOB" : "BODY ARROW";
-	if (route.body_blob && route.body_arrow) {
-		return "BODY BLOB cannot be combined with BODY ARROW";
+	const string clause = route.body_blob ? "BODY BLOB" : QuackapiBodyClause(route);
+	if (route.body_blob && route.body_rows) {
+		return "BODY BLOB cannot be combined with " + QuackapiBodyClause(route);
 	}
 	if (!route.body_schema.empty() || !route.body_type.empty()) {
 		return clause + " cannot be combined with BODY TYPE or BODY SCHEMA";
@@ -934,7 +959,7 @@ string RouteClauses::CheckRawBody() const {
 	if (!QuackapiMethodHasBody(route.method)) {
 		return clause + " requires POST, PUT or PATCH";
 	}
-	if (route.body_arrow) {
+	if (route.body_rows) {
 		return string();
 	}
 	for (auto &segment : StringUtil::Split(route.pattern, '/')) {
@@ -1029,7 +1054,7 @@ string RouteClauses::Parse() {
 //!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED] [MCP TOOL '<description>']
 //!     [RETURNS (<column> <type>, ...)] [CORS '<origins>'|'none'] [HIDDEN] [OPENAPI '<json>']
 //!     [BODY SCHEMA '<json-schema>'] [BODY TYPE '<duckdb-json-structure>'] | BODY BLOB
-//!     | BODY ARROW [(<name> <type>, ...)]
+//!     | BODY ARROW [(<name> <type>, ...)] | BODY ARROW|CSV|NDJSON|PARQUET [, ...] (<name> <type>, ...)
 //!     [PARAM <name> [<type>] [HEADER|COOKIE [wire-name]]
 //!              [DEFAULT <lit>] [GE/GT/LE/LT/MIN_LENGTH/MAX_LENGTH <n>] [PATTERN '<regex>']
 //!              [MULTIPLE_OF <n>] [MIN_ITEMS/MAX_ITEMS <n>] [DESCRIPTION '<text>'] [EXAMPLE '<value>'] [DEPRECATED]
@@ -1069,13 +1094,13 @@ ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &qu
 	return QuackapiStatement<RouteStatement>::Parsed(std::move(statement));
 }
 
-//! Refuses BODY ARROW columns of a type that does not exist, and an EMPTY STATUS body that is not JSON.
+//! Refuses body columns of a type that does not exist, and an EMPTY STATUS body that is not JSON.
 void ValidateBodies(Connection &con, const QuackapiRoute &route) {
 	if (!route.body_columns.empty()) {
 		for (auto &column : QuackapiParseBodyColumns(route.body_columns)) {
 			auto check = con.Prepare("SELECT NULL::" + column.type);
 			if (check->HasError()) {
-				throw InvalidInputException("BODY ARROW: column \"%s\": %s", column.name,
+				throw InvalidInputException("%s: column \"%s\": %s", QuackapiBodyClause(route), column.name,
 				                            check->GetErrorObject().RawMessage());
 			}
 		}
@@ -1177,11 +1202,9 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 		}
 	}
 	string exec_param;
-	QuackapiEnterExampleTenant(con, route.require_auth);
-	ValidateBodyType(con, route);
 	// Checking a handler takes a connection from the pool, which has none left if it has a hard limit by now and the
 	// connections that earlier requests left waiting use it up.
-	auto &kept = QuackapiState::Get(*con.context->db).KeptConnections();
+	auto &kept = QuackapiState::Live(*con.context->db).KeptConnections();
 	if (kept.Any()) {
 		con.context->RunFunctionInTransaction([&]() { kept.CloseAll(*con.context); });
 	}
@@ -1189,12 +1212,13 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 		if (route.stream) {
 			throw InvalidInputException("A streamed answer needs a handler of one statement");
 		}
-		if (route.body_arrow && route.body_columns.empty()) {
+		if (route.body_rows && route.body_columns.empty()) {
 			throw InvalidInputException("A handler of several statements is checked when it is created, so BODY ARROW "
 			                            "has to name the columns: BODY ARROW (id INTEGER, name VARCHAR)");
 		}
-		if (route.body_arrow) {
-			QuackapiSetRequestBody(con, route, nullptr);
+		unique_ptr<QuackapiPlannedBody> body;
+		if (route.body_rows) {
+			body = make_uniq<QuackapiPlannedBody>(*con.context, route.body_columns);
 		}
 		try {
 			auto description = QuackapiDescribeScript(con, QuackapiScript::Parse(route.handler_sql),
@@ -1209,9 +1233,10 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 	if (route.body_blob && QuackapiExecRouteParam(route.handler_sql, exec_param)) {
 		throw InvalidInputException("BODY BLOB cannot supply executable SQL");
 	}
-	if (route.body_arrow) {
+	unique_ptr<QuackapiPlannedBody> body;
+	if (route.body_rows) {
 		if (QuackapiExecRouteParam(route.handler_sql, exec_param)) {
-			throw InvalidInputException("BODY ARROW cannot supply executable SQL");
+			throw InvalidInputException("%s cannot supply executable SQL", QuackapiBodyClause(route));
 		}
 		if (route.body_columns.empty()) {
 			// Its columns are the client's, so until a request comes only the syntax can be checked.
@@ -1223,7 +1248,7 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 			}
 			return;
 		}
-		QuackapiSetRequestBody(con, route, nullptr);
+		body = make_uniq<QuackapiPlannedBody>(*con.context, route.body_columns);
 	}
 	auto prepared = QuackapiExecRouteParam(route.handler_sql, exec_param) ? unique_ptr<PreparedStatement>()
 	                                                                      : con.Prepare(route.handler_sql);
@@ -1247,6 +1272,10 @@ void PrepareCache(ClientContext &context, Connection &con, const QuackapiRoute &
 	string exec_param;
 	if (QuackapiExecRouteParam(route.handler_sql, exec_param)) {
 		throw InvalidInputException("CACHE cannot be used on a route that runs the SQL of its request");
+	}
+	if (QuackapiChangesData(route.handler_sql)) {
+		throw InvalidInputException("CACHE would skip what route \"%s\" writes for every answer that it keeps",
+		                            route.name);
 	}
 	QuackapiReplaceParameters(route.handler_sql, [&](const string &name) -> string {
 		auto lower = StringUtil::Lower(name);
@@ -1278,7 +1307,7 @@ void PrepareCache(ClientContext &context, Connection &con, const QuackapiRoute &
 		}
 	}
 	// With a TTL too: answers under a row policy are also dropped when the data changes.
-	QuackapiState::Get(*context.db).ResponseCache().WatchChanges(*context.db);
+	QuackapiState::Live(*context.db).ResponseCache().WatchChanges(*context.db);
 }
 
 //! What ASYNC and IDEMPOTENT cannot be combined with. After the group, which may bring the REQUIRE.
@@ -1297,11 +1326,18 @@ void ValidateKeptAnswers(const QuackapiRoute &route) {
 	}
 	if (!route.async_queue.empty()) {
 		// A job keeps the request's values, and runs without the request.
-		for (auto &clause : {std::make_pair("CACHE", route.cache), std::make_pair("BODY ARROW", route.body_arrow),
+		for (auto &clause : {std::make_pair("CACHE", route.cache),
+		                     std::make_pair("BODY ARROW, CSV, NDJSON and PARQUET", route.body_rows),
 		                     std::make_pair("PAGINATE", !route.page_keys.empty())}) {
 			if (clause.second) {
 				throw InvalidInputException("ASYNC cannot be combined with %s", clause.first);
 			}
+		}
+		if (QuackapiRouteReceivesFiles(route)) {
+			throw InvalidInputException(
+			    "ASYNC cannot be combined with PARAM FILE: the file is deleted when the request "
+			    "ends, before the job runs. Keep it with quackapi_keep_file() and pass its new "
+			    "path to a queue");
 		}
 	}
 	if (route.idempotency_header.empty()) {
@@ -1333,6 +1369,11 @@ void QuackapiCheckRouteAccess(DatabaseInstance &db, const QuackapiRoute &route) 
 		                            "database: SQL can open files",
 		                            route.name, route.require_auth);
 	}
+	if (QuackapiRouteReceivesFiles(route) && QuackapiAuthSignsBody(db, route.require_auth)) {
+		throw InvalidInputException("Auth \"%s\" signs the body, so it has to be read before the caller is known, and "
+		                            "route \"%s\" writes the body to disk only for a known caller",
+		                            route.require_auth, route.name);
+	}
 	ValidateKeptAnswers(route);
 }
 
@@ -1353,9 +1394,9 @@ string RouteStatement::Apply(ClientContext &context) {
 	// Validate the handler SQL now so a broken route fails at CREATE time,
 	// not at first request. Do this BEFORE mutating the registry so
 	// CREATE OR REPLACE does not leave a half-applied route on failure.
-	Connection con(*context.db);
+	QuackapiCheckConnection check(*context.db, route.require_auth);
+	auto &con = *check;
 	if (!route.page_keys.empty()) {
-		QuackapiEnterExampleTenant(con, route.require_auth);
 		QuackapiPaginateHandler(con, route);
 	}
 	case_insensitive_set_t param_names;
@@ -1367,10 +1408,15 @@ string RouteStatement::Apply(ClientContext &context) {
 	QuackapiResolveParams(context, route.params);
 	QuackapiCheckParams(route.params);
 	QuackapiResolveReturns(context, route.returns);
-	if (!route.body_schema.empty()) {
-		ValidateBodySchema(con, route);
+	{
+		// Of its own, because these run SQL, and an error in it would end the transaction of a file that is loaded.
+		Connection bodies(*context.db);
+		if (!route.body_schema.empty()) {
+			ValidateBodySchema(bodies, route);
+		}
+		ValidateBodies(bodies, route);
+		ValidateBodyType(bodies, route);
 	}
-	ValidateBodies(con, route);
 	ValidateHandler(con, route);
 	if (route.cache) {
 		PrepareCache(context, con, route);
@@ -1383,7 +1429,7 @@ string RouteStatement::Apply(ClientContext &context) {
 	}
 	state.AddRoute(route, or_replace);
 	// Jobs may have been waiting for this route.
-	state.JobSignal()->Notify();
+	QuackapiState::Live(*context.db).JobSignal()->Notify();
 	return StringUtil::Format("Route %s: %s %s", route.name, route.method, route.pattern);
 }
 

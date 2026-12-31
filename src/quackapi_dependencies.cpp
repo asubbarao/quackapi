@@ -31,7 +31,9 @@
 #include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_param.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_recording.hpp"
 #include "quackapi_returns.hpp"
@@ -42,27 +44,20 @@
 
 namespace duckdb {
 
+QuackapiFreshSearchPath::QuackapiFreshSearchPath(ClientContext &context, const string &tenant_database)
+    : data(ClientData::Get(context)), other(QuackapiReplayDatabase::SearchPath(context)) {
+	if (!tenant_database.empty()) {
+		other->Set(CatalogSearchEntry(Identifier(tenant_database), Identifier(DEFAULT_SCHEMA)),
+		           CatalogSetPathType::SET_DIRECTLY);
+	}
+	std::swap(data.catalog_search_path, other);
+}
+
+QuackapiFreshSearchPath::~QuackapiFreshSearchPath() {
+	std::swap(data.catalog_search_path, other);
+}
+
 namespace {
-
-//! While alive, `context` finds unqualified names like a connection that has just been opened for a request.
-class FreshSearchPath {
-public:
-	FreshSearchPath(ClientContext &context, const string &tenant_database)
-	    : data(ClientData::Get(context)), other(QuackapiReplayDatabase::SearchPath(context)) {
-		if (!tenant_database.empty()) {
-			other->Set(CatalogSearchEntry(Identifier(tenant_database), Identifier(DEFAULT_SCHEMA)),
-			           CatalogSetPathType::SET_DIRECTLY);
-		}
-		std::swap(data.catalog_search_path, other);
-	}
-	~FreshSearchPath() {
-		std::swap(data.catalog_search_path, other);
-	}
-
-private:
-	ClientData &data;
-	unique_ptr<CatalogSearchPath> other;
-};
 
 QuackapiDependency DependencyOn(CatalogEntry &entry, const char *object_type) {
 	QuackapiDependency dependency;
@@ -208,9 +203,13 @@ bool IsHarmlessOfOurs(const string &function) {
 	                  "quackapi_groups",
 	                  "quackapi_auths",
 	                  "quackapi_logins",
+	                  "quackapi_oauth_clients",
+	                  "quackapi_oauth_grants",
 	                  "quackapi_queues",
+	                  "quackapi_lanes",
 	                  "quackapi_policies",
 	                  "quackapi_mounts",
+	                  "quackapi_mount_targets",
 	                  "quackapi_error_handlers",
 	                  "quackapi_statics",
 	                  "quackapi_hooks",
@@ -226,6 +225,7 @@ bool IsHarmlessOfOurs(const string &function) {
 	                  "quackapi_telemetry_status",
 	                  "quackapi_route_dependencies",
 	                  "quackapi_check",
+	                  "quackapi_reloads",
 	                  "quackapi_record_status",
 	                  "quackapi_recorded",
 	                  "quackapi_api_keys",
@@ -323,6 +323,9 @@ vector<string> InsertColumns(SQLStatement &statement) {
 LogicalType ParameterType(ClientContext &context, const QuackapiHandler &handler, const string &name) {
 	for (auto &param : handler.params) {
 		if (StringUtil::CIEquals(param.name, name) && !param.type_name.empty()) {
+			if (QuackapiIsUpload(param)) {
+				return param.type;
+			}
 			return TransformStringToLogicalType(param.type_name, context);
 		}
 	}
@@ -470,6 +473,8 @@ static QuackapiHandlerPlan PlanScript(ClientContext &context, const QuackapiHand
 bool QuackapiRequestSql(Connection &requests, const QuackapiHandler &handler, bool policies, string &sql,
                         string &error) {
 	sql = handler.sql;
+	// Who may sign in is asked before there is a caller, so it runs without policies.
+	policies = policies && handler.kind != "auth" && handler.kind != "login";
 	if (policies && handler.table_api && QuackapiTableRouteWrites(*handler.table_api)) {
 		// These apply the policies themselves, which a write written by hand can't.
 		if (!QuackapiTableWriteAllowed(*requests.context->db, *handler.table_api, handler.authenticated,
@@ -516,14 +521,14 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 	if (handler.has_tenants && handler.tenant_database.empty()) {
 		return Unknown("works in the database of a tenant, and none is attached");
 	}
-	if (handler.body_arrow && handler.body_columns.empty()) {
+	if (handler.body_rows && handler.body_columns.empty()) {
 		return Unknown("reads the columns that each request sends: declare them with BODY ARROW (<name> <type>, ...)");
 	}
 	if (handler.table_api && QuackapiTableRouteWrites(*handler.table_api)) {
 		string write;
 		unordered_map<string, string> parameter_columns;
 		try {
-			FreshSearchPath search_path(context, handler.tenant_database);
+			QuackapiFreshSearchPath search_path(context, handler.tenant_database);
 			write = QuackapiTableWriteSql(context, *handler.table_api, parameter_columns);
 		} catch (std::exception &ex) {
 			return Broken(QuackapiWithoutSql(ErrorData(ex).Message()));
@@ -555,9 +560,9 @@ QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHa
 static QuackapiHandlerPlan PlanStatement(ClientContext &context, const QuackapiHandler &handler, const string &sql) {
 	bool typed_parameters = false;
 	try {
-		FreshSearchPath search_path(context, handler.tenant_database);
+		QuackapiFreshSearchPath search_path(context, handler.tenant_database);
 		unique_ptr<QuackapiPlannedBody> body;
-		if (handler.body_arrow) {
+		if (handler.body_rows) {
 			body = make_uniq<QuackapiPlannedBody>(context, handler.body_columns);
 		}
 		auto parser = Parser::GetBuiltinParser();
@@ -591,32 +596,50 @@ static QuackapiHandlerPlan PlanStatement(ClientContext &context, const QuackapiH
 	return Unknown("needs the type of a parameter: declare it with PARAM");
 }
 
+static void SetAuth(DatabaseInstance &db, QuackapiHandler &handler, const string &require_auth) {
+	handler.authenticated = !require_auth.empty();
+	handler.has_tenants = QuackapiAuthHasTenants(db, require_auth);
+	handler.tenant_database = handler.has_tenants ? QuackapiExampleTenantDatabase(db) : string();
+}
+
+static QuackapiHandler HandlerOf(DatabaseInstance &db, const QuackapiRoute &route) {
+	QuackapiHandler handler;
+	handler.kind = "route";
+	handler.name = route.name;
+	handler.method = route.method;
+	handler.path = route.pattern;
+	handler.sql = route.handler_sql;
+	SetAuth(db, handler, route.require_auth);
+	handler.group_name = route.group_name;
+	handler.params = route.params;
+	handler.body_type = route.body_type;
+	handler.body_blob = route.body_blob;
+	handler.body_rows = route.body_rows;
+	handler.body_columns = route.body_columns;
+	handler.returns = route.returns;
+	handler.table_api = route.table_api;
+	return handler;
+}
+
+bool QuackapiRouteOnlyReads(Connection &con, const QuackapiRoute &route) {
+	const auto handler = HandlerOf(*con.context->db, route);
+	string sql, error;
+	if (!QuackapiRequestSql(con, handler, false, sql, error)) {
+		return false;
+	}
+	QuackapiHandlerPlan plan;
+	con.context->RunFunctionInTransaction([&]() { plan = QuackapiPlanHandler(*con.context, handler, sql); });
+	return plan.status == QuackapiPlanStatus::OK && plan.read_only && plan.outside_functions.empty();
+}
+
 vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 	vector<QuackapiHandler> handlers;
 	auto &state = QuackapiState::Get(db);
-	const auto example_tenant = QuackapiExampleTenantDatabase(db);
 	auto set_auth = [&](QuackapiHandler &handler, const string &require_auth) {
-		handler.authenticated = !require_auth.empty();
-		handler.has_tenants = QuackapiAuthHasTenants(db, require_auth);
-		handler.tenant_database = handler.has_tenants ? example_tenant : string();
+		SetAuth(db, handler, require_auth);
 	};
 	for (auto &route : state.SnapshotRoutes()) {
-		QuackapiHandler handler;
-		handler.kind = "route";
-		handler.name = route.name;
-		handler.method = route.method;
-		handler.path = route.pattern;
-		handler.sql = route.handler_sql;
-		set_auth(handler, route.require_auth);
-		handler.group_name = route.group_name;
-		handler.params = route.params;
-		handler.body_type = route.body_type;
-		handler.body_blob = route.body_blob;
-		handler.body_arrow = route.body_arrow;
-		handler.body_columns = route.body_columns;
-		handler.returns = route.returns;
-		handler.table_api = route.table_api;
-		handlers.push_back(std::move(handler));
+		handlers.push_back(HandlerOf(db, route));
 	}
 	for (auto &stream : state.SnapshotStreams()) {
 		QuackapiHandler handler;
@@ -651,6 +674,15 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 			handler.kind = "auth";
 			handler.name = auth.name;
 			handler.sql = auth.users_sql;
+			handlers.push_back(std::move(handler));
+		}
+	}
+	for (auto &login : QuackapiSnapshotLogins(db)) {
+		if (!login.allow_sql.empty()) {
+			QuackapiHandler handler;
+			handler.kind = "login";
+			handler.name = login.name;
+			handler.sql = login.allow_sql;
 			handlers.push_back(std::move(handler));
 		}
 	}

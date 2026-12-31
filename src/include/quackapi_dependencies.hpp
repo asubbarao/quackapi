@@ -3,6 +3,8 @@
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 
 #include "quackapi_state.hpp"
 
@@ -32,7 +34,7 @@ struct QuackapiHandler {
 	vector<QuackapiParamSpec> params;
 	string body_type;
 	bool body_blob = false;
-	bool body_arrow = false;
+	bool body_rows = false;
 	string body_columns;
 	//! The columns that RETURNS declares.
 	vector<QuackapiReturnColumn> returns;
@@ -89,9 +91,26 @@ struct QuackapiHandlerPlan {
 bool QuackapiRequestSql(Connection &requests, const QuackapiHandler &handler, bool policies, string &sql,
                         string &error);
 
+//! While alive, `context` finds unqualified names like a connection that has just been opened for a request.
+class QuackapiFreshSearchPath {
+public:
+	QuackapiFreshSearchPath(ClientContext &context, const string &tenant_database);
+	~QuackapiFreshSearchPath();
+	QuackapiFreshSearchPath(const QuackapiFreshSearchPath &) = delete;
+	QuackapiFreshSearchPath &operator=(const QuackapiFreshSearchPath &) = delete;
+
+private:
+	ClientData &data;
+	unique_ptr<CatalogSearchPath> other;
+};
+
 //! Plans the SQL of QuackapiRequestSql in the active transaction of `context`, so a migration that is not committed
 //! yet counts, but finds names the way a request does, without the USE and temporary tables of `context`.
 QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHandler &handler, const string &sql);
+
+//! Whether a request to the route changes nothing: neither data nor anything a function in it could reach, such as
+//! another server or a program. False when that is not known.
+bool QuackapiRouteOnlyReads(Connection &con, const QuackapiRoute &route);
 
 //! quackapi_route_dependencies() and quackapi_check().
 void RegisterQuackapiDependencyFunctions(ExtensionLoader &loader);

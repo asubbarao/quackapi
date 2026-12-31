@@ -92,7 +92,7 @@ A route lists the errors that its clients can meet:
 | 403 | the caller lacks a `SCOPE`, or a policy denies a write to a [table API](table-api.md) |
 | 409 | the handler writes and the row conflicts with another, or an `IDEMPOTENT` request is still running |
 | 413 | the route has its own `max_request_bytes` |
-| 415 | the route takes `BODY BLOB` or `BODY ARROW` |
+| 415 | the route takes `BODY BLOB`, a `FILE`, or rows, as with `BODY ARROW` or `BODY CSV` |
 | 422 | the request has anything to validate |
 | 429, with `Retry-After` | the route has a `RATE LIMIT`, or its sign-in has an API key with a quota |
 | `EMPTY STATUS` | the handler gives no row |
@@ -119,7 +119,7 @@ written without a name. Different types with one name, in two schemas, become `g
 
 ### Bodies
 
-A body is listed as JSON, or as `multipart/form-data` for a route with an `UPLOAD`. A route also reads simple fields from
+A body is listed as JSON, or as `multipart/form-data` for a route with an `UPLOAD` or a `FILE`. A route also reads simple fields from
 [a form](request-bodies.md#form-urlencoded). FastAPI's documents list one kind of body too, and generated clients such as
 openapi-python-client's do not work with two. To describe a form in place of JSON:
 

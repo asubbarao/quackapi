@@ -1,3 +1,4 @@
+#include "quackapi_body_format.hpp"
 #include "quackapi_route_call.hpp"
 
 #include "duckdb/common/string_util.hpp"
@@ -270,14 +271,16 @@ string QuackapiRouteCallError(const QuackapiRoute &route, const string &answer) 
 	}
 	for (auto &param : route.params) {
 		if (QuackapiIsUpload(param)) {
-			return "PARAM UPLOAD takes a file, and arguments are JSON";
+			return string("PARAM ") + (QuackapiIsFile(param) ? "FILE" : "UPLOAD") +
+			       " takes a file, and arguments are JSON";
 		}
 	}
 	if (route.body_blob) {
 		return "BODY BLOB takes raw bytes, and arguments are JSON";
 	}
-	if (route.body_arrow) {
-		return "BODY ARROW takes Arrow data, and arguments are JSON";
+	if (route.body_rows) {
+		return QuackapiBodyClause(route) + (QuackapiBodyNeedsFile(route) ? " takes rows" : " takes Arrow data") +
+		       ", and arguments are JSON";
 	}
 	if (route.response_format == "parquet" || route.response_format == "arrow" || route.response_format == "binary") {
 		return "FORMAT " + route.response_format + " answers with bytes, and " + answer + " is text";

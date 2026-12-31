@@ -117,8 +117,9 @@ WHERE job_id = $job_id::BIGINT;
 ```
 
 Each poll reads the latest row. This is useful for long-running work started by
-a queue worker or another process; a normal `quackapi_post` call waits for the
-whole upstream response and does not forward its incremental output as SSE.
+a queue worker or another process. To pass on what another service sends while it
+sends it, such as an LLM's answer, use
+[`quackapi_fetch_events`](call-other-services.md#an-llms-answer-while-it-is-being-written).
 
 ### Send only what is new
 

@@ -1,7 +1,8 @@
 """Check CREATE LOGIN: a browser signs in with an identity provider and gets a session.
 
 The provider is a stand-in on this machine. It insists on PKCE, the registered redirect address and
-codes that work once, and it can be told to answer with a wrong or forged ID token.
+codes that work once, and it can be told to answer with a wrong or forged ID token. A second one has only
+OAuth 2.0 and tells who signed in at an API address, the way GitHub does.
 
 Usage: uv run --with cryptography python test/python/test_browser_login.py DUCKDB_BINARY QUACKAPI_EXTENSION
 """
@@ -155,6 +156,126 @@ class Browser:
 
     def sign_in(self, path):
         return self.get(self.to_callback(path))
+
+
+class PlainOAuth(StandIn):
+    """GitHub's manners: secret in the body, errors with status 200, no ID token, a User-Agent or nothing."""
+
+    codes = {}
+    user = emails = token_answer = None  # what to answer instead
+    calls = []
+
+    HONEST = {"id": 583231, "login": "octocat", "name": "Mona", "email": "public@example.com", "bio": None}
+    EMAILS = [
+        {"email": "old@example.com", "primary": False, "verified": True},
+        {"email": "mona@example.com", "primary": True, "verified": True, "visibility": None},
+    ]
+    ACCESS = "gho_SECRET-access-token"
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path == "/authorize":
+            query = dict(parse_qsl(url.query))
+            code = secrets.token_urlsafe(8)
+            self.codes[code] = query
+            # GitHub has sent iss without telling anyone.
+            back = urlencode({"code": code, "state": query["state"], "iss": "https://github.com/login/oauth"})
+            return self.answer(302, {}, Location=f"{query['redirect_uri']}?{back}")
+        self.calls.append((url.path, dict(self.headers)))
+        if self.headers.get("Authorization") != f"Bearer {self.ACCESS}" or not self.headers.get("User-Agent"):
+            return self.answer(403, {})
+        honest, instead = {
+            "/user": (self.HONEST, PlainOAuth.user),
+            "/user/emails": (self.EMAILS, PlainOAuth.emails),
+            "/deep": ({"data": {"id": "u-7", "username": "deep"}}, None),
+        }[url.path]
+        return self.answer(*(instead or (200, honest)))
+
+    def do_POST(self):
+        form = dict(parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode()))
+        if self.headers.get("Authorization"):
+            user, _, password = base64.b64decode(self.headers["Authorization"].split()[1]).decode().partition(":")
+            form.update(client_id=unquote(user), client_secret=unquote(password), place="header")
+        grant = self.codes.pop(form.get("code"), None)
+        challenge = b64(hashlib.sha256(form.get("code_verifier", "").encode()).digest())
+        if (form.get("client_id"), form.get("client_secret")) != ("orders", CLIENT_SECRET):
+            return self.answer(200, {"error": "incorrect_client_credentials"})
+        if (form.get("place") == "header") != grant["redirect_uri"].endswith("/general"):
+            return self.answer(200, {"error": "secret_in_the_wrong_place"})
+        if not grant or grant["code_challenge"] != challenge or grant["redirect_uri"] != form["redirect_uri"]:
+            return self.answer(200, {"error": "bad_verification_code"})
+        return self.answer(200, PlainOAuth.token_answer or {"access_token": self.ACCESS, "token_type": "bearer"})
+
+
+def check_plain_oauth():
+    browser = Browser()
+    status, location, body = browser.sign_in("/login/hub?return_to=/orders")
+    check((status, location) == (302, "/orders"), f"GitHub: signed in ({status} {body} {last_error('hub')})")
+    user = json.loads(browser.get("/who")[2])
+    expected = {"sub": "583231", "login": "hub", "email": "mona@example.com", "verified": "true"}
+    expected.update(username="octocat", role=None)
+    check(user == [expected], f"GitHub: the number is the subject, the address is the verified one ({user})")
+    session = base64.urlsafe_b64decode(browser.cookies["sid"].split(".")[1] + "==").decode()
+    check("gho_" not in session and "gho_" not in str(browser.cookies), "the access token is not in a cookie")
+    query = dict(parse_qsl(urlsplit(Browser().get("/login/hub")[1]).query))
+    check(query["scope"] == "read:user user:email" and "nonce" not in query, "GitHub: scopes, and no nonce")
+
+    browser = Browser()
+    check(browser.sign_in("/login/general")[0] == 302, f"general form ({last_error('general')})")
+    user = json.loads(browser.get("/who")[2])[0]
+    check((user["sub"], user["username"]) == ("u-7", "deep"), f"a subject inside an object ({user})")
+    check("scope" not in dict(parse_qsl(urlsplit(Browser().get("/login/general")[1]).query)), "no scope unless asked")
+
+    # Who may enter
+    browser = Browser()
+    check(browser.sign_in("/login/members")[0] == 302, f"a member may enter ({last_error('members')})")
+    check(json.loads(browser.get("/who")[2])[0]["role"] == "admin", "a column of ALLOW is a claim")
+    browser = Browser()
+    check(browser.sign_in("/login/recased")[0] == 302, f"ALLOW in other case ({last_error('recased')})")
+    user = json.loads(browser.get("/who")[2])[0]
+    check((user["username"], user["email"]) == ("ours", None), f"ALLOW wins over the provider in any case ({user})")
+    PlainOAuth.user = (200, {**PlainOAuth.HONEST, "id": 99})  # the member's old name, now someone else's
+    browser = Browser()
+    status, location, body = browser.sign_in("/login/members")
+    check(status == 403 and "may not sign in" in body and not browser.set_cookies, f"a stranger may not ({body})")
+    check("no row for the user 99" in last_error("members"), "the operator is told who")
+    check(idp.request("/health")[0] == 200, "the server is fine")
+    PlainOAuth.user = None
+    browser = Browser()
+    check(browser.sign_in("/login/allowed")[0] == 302, "ALLOW works with OpenID Connect")
+    browser = Browser()
+    check(browser.sign_in("/login/not_allowed")[0] == 403, "and refuses with it")
+
+    for what, change, reason in (
+        ("no subject", {"user": (200, {"login": "octocat"})}, 'no "id"'),
+        ("a null subject", {"user": (200, {"id": None})}, 'no "id"'),
+        ("a list as subject", {"user": (200, {"id": [1]})}, 'no "id"'),
+        ("a list for a user", {"user": (200, [1])}, "not a JSON object"),
+        ("an unknown token", {"user": (401, {"message": "Bad credentials"})}, "HTTP status 401"),
+        ("no access to addresses", {"emails": (404, {})}, "HTTP status 404"),
+        ("addresses that are no list", {"emails": (200, {})}, "not a JSON list"),
+        ("a refusal with status 200", {"token_answer": {"error": "bad_verification_code"}}, "bad_verification_code"),
+        ("no access token", {"token_answer": {"scope": ""}}, "no access_token"),
+        ("another kind of token", {"token_answer": {"access_token": "x", "token_type": "mac"}}, "not a bearer"),
+        ("a token with a line break", {"token_answer": {"access_token": "x\r\nHost: y"}}, "into a header"),
+    ):
+        for name, value in change.items():
+            setattr(PlainOAuth, name, value)
+        browser = Browser()
+        refused(f"GitHub: {what}", browser.sign_in("/login/hub"), "hub", reason, browser)
+        PlainOAuth.user = PlainOAuth.emails = PlainOAuth.token_answer = None
+    PlainOAuth.emails = (200, [{"email": "mona@example.com", "primary": True, "verified": False}])
+    browser = Browser()
+    browser.sign_in("/login/hub")
+    user = json.loads(browser.get("/who")[2])[0]
+    check(user["email"] is None and user["verified"] is None, f"an unverified address is left out ({user})")
+    PlainOAuth.emails = None
+
+    browser = Browser()
+    callback = browser.to_callback("/login/hub")
+    refused("GitHub: another browser", Browser().get(callback), "hub", "no login was started", Browser())
+    check(browser.get(callback)[0] == 302, "GitHub: the right browser")
+    check("gho_" not in str(idp.rows("/logins")), "the access token is not in an error")
 
 
 def last_error(name):
@@ -354,6 +475,17 @@ def main():
     }
     StandIn.down.add("down")
 
+    hub = ThreadingHTTPServer(("127.0.0.1", 0), PlainOAuth)
+    hub.daemon_threads = True
+    threading.Thread(target=hub.serve_forever, daemon=True).start()
+    api = f"http://127.0.0.1:{hub.server_port}"
+    client = "CLIENT_ID 'orders', CLIENT_SECRET '{}', SESSION session".format(CLIENT_SECRET.replace("'", "''"))
+    github = (
+        f"PROVIDER github, AUTHORIZE_URL '{api}/authorize', TOKEN_URL '{api}/token', USER_URL '{api}/user', "
+        f"EMAILS_URL '{api}/user/emails'"
+    )
+    basic = f"ISSUER '{StandIn.base}/basic'"
+
     sql = f"CREATE AUTH session AS JWT (SECRET '{SECRET}', ISSUER 'orders-app', COOKIE 'sid');\n"
     for name in ("basic", "post", "public", "es", "iss", "secure", "down", "liar", "far", "odd"):
         secret = "" if name == "public" else "CLIENT_SECRET '{}', ".format(CLIENT_SECRET.replace("'", "''"))
@@ -364,6 +496,21 @@ def main():
             f"{', ALGORITHM ES256' if name == 'es' else ''});\n"
         )
     sql += f"""
+CREATE TABLE members AS SELECT 583231 AS github_id, 'admin' AS role;
+CREATE LOGIN hub AT '/login/hub' ({github}, {client}, CALLBACK '{APP}/callback/hub');
+CREATE LOGIN members AT '/login/members' ({github}, {client}, CALLBACK '{APP}/callback/members',
+  ALLOW (SELECT role FROM members WHERE github_id = $claims_sub));
+CREATE LOGIN general AT '/login/general' (AUTHORIZE_URL '{api}/authorize', TOKEN_URL '{api}/token',
+  USER_URL '{api}/deep', SUBJECT 'data.id', CLAIMS 'data.username AS username', {client},
+  CALLBACK '{APP}/callback/general');
+CREATE LOGIN allowed AT '/login/allowed' ({basic}, {client}, CALLBACK '{APP}/callback/allowed',
+  ALLOW (SELECT 'x' AS role WHERE $claims_sub = 'alice' AND $claims_email_verified = 'true'));
+CREATE LOGIN not_allowed AT '/login/not_allowed' ({basic}, {client}, CALLBACK '{APP}/callback/not_allowed',
+  ALLOW (SELECT 'x' AS role WHERE $claims_sub = 'bob'));
+CREATE LOGIN recased AT '/login/recased' ({github}, {client}, CALLBACK '{APP}/callback/recased',
+  ALLOW (SELECT 'ours' AS "UserName", NULL AS "EMAIL" WHERE $claims_username = 'octocat'));
+CREATE ROUTE who GET '/who' REQUIRE session AS SELECT $claims_sub AS sub, $claims_login AS login,
+  $claims_email AS email, $claims_email_verified AS verified, $claims_username AS username, $claims_role AS role;
 CREATE ROUTE me GET '/me' REQUIRE session AS SELECT $claims_sub AS sub, $claims_login AS login,
   $claims_email AS email, $claims_email_verified AS verified, $claims_groups AS groups;
 CREATE ROUTE logins GET '/logins' AS SELECT name, last_error FROM quackapi_logins();
@@ -391,6 +538,7 @@ SELECT * FROM quackapi_serve({PORT}, host := '127.0.0.1', access_log := false, h
         check_return_to()
         check_forged_callbacks()
         check_id_tokens()
+        check_plain_oauth()
         check_provider_trouble()
         # Row policies rewrite handlers; a login must still work. Runs last: they also rule out /logins.
         process.stdin.write(

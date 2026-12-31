@@ -1,6 +1,7 @@
 #include "quackapi_middleware.hpp"
 #include "quackapi_answer.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 
@@ -20,6 +21,7 @@
 #include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_policy.hpp"
+#include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
 #include "quackapi_util.hpp"
@@ -211,7 +213,8 @@ string MiddlewareStatement::Apply(ClientContext &context) {
 		}
 		middleware.group_name = group.name;
 	}
-	Connection con(*context.db);
+	QuackapiCheckConnection check(*context.db);
+	auto &con = *check;
 	auto problem = QuackapiMiddlewareProblem(con, middleware.handler_sql);
 	if (!problem.empty()) {
 		throw InvalidInputException("Invalid handler SQL for middleware \"%s\": %s", middleware.name, problem);
@@ -269,6 +272,9 @@ string QuackapiMiddlewarePhaseName(QuackapiMiddlewarePhase phase) {
 }
 
 QuackapiMiddlewareRegistry &QuackapiMiddlewareRegistry::Get(DatabaseInstance &db) {
+	if (auto staging = QuackapiStaging::Current(db)) {
+		return *staging->copy.middlewares;
+	}
 	auto state = db.GetObjectCache().GetOrCreate<QuackapiMiddlewareRegistry>(CACHE_KEY);
 	if (!state) {
 		throw InternalException("quackapi: failed to create middleware registry");
@@ -278,6 +284,10 @@ QuackapiMiddlewareRegistry &QuackapiMiddlewareRegistry::Get(DatabaseInstance &db
 
 void QuackapiMiddlewareRegistry::Add(const QuackapiMiddleware &middleware, bool or_replace) {
 	std::lock_guard<std::mutex> lock(mutex);
+	const bool exists = std::any_of(middlewares.begin(), middlewares.end(), [&](const QuackapiMiddleware &other) {
+		return QuackapiSameName(other.name, middleware.name);
+	});
+	or_replace = QuackapiMayReplace(typeid(QuackapiMiddleware), middleware.name, exists, or_replace);
 	for (auto it = middlewares.begin(); it != middlewares.end(); ++it) {
 		if (QuackapiSameName(it->name, middleware.name)) {
 			if (!or_replace) {
@@ -311,16 +321,46 @@ bool QuackapiMiddlewareRegistry::Drop(const string &name) {
 	return false;
 }
 
+static bool RunsIn(const QuackapiMiddleware &middleware, QuackapiMiddlewarePhase phase) {
+	return middleware.phase == phase ||
+	       (phase == QuackapiMiddlewarePhase::AFTER && middleware.phase == QuackapiMiddlewarePhase::AFTER_ALL);
+}
+
+bool QuackapiMiddlewareRegistry::Has(QuackapiMiddlewarePhase phase, const string &group_name) {
+	const bool result = HasNow(phase, group_name);
+	auto old = QuackapiRequestDefinitions::Old(*this);
+	return old ? old->HasNow(phase, group_name) : result;
+}
+
+bool QuackapiMiddlewareRegistry::HasNow(QuackapiMiddlewarePhase phase, const string &group_name) {
+	std::lock_guard<std::mutex> lock(mutex);
+	return std::any_of(middlewares.begin(), middlewares.end(), [&](const QuackapiMiddleware &middleware) {
+		return RunsIn(middleware, phase) &&
+		       (middleware.group_name.empty() || StringUtil::CIEquals(middleware.group_name, group_name));
+	});
+}
+
 vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::Snapshot(QuackapiMiddlewarePhase phase,
                                                                 const string &group_name) {
+	auto result = SnapshotNow(phase, group_name);
+	auto old = QuackapiRequestDefinitions::Old(*this);
+	return old ? old->SnapshotNow(phase, group_name) : result;
+}
+
+void QuackapiMiddlewareRegistry::CopyDefinitions(QuackapiMiddlewareRegistry &from) {
+	std::scoped_lock locks(mutex, from.mutex);
+	middlewares = from.middlewares;
+	next_registration_order = from.next_registration_order;
+}
+
+vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::SnapshotNow(QuackapiMiddlewarePhase phase,
+                                                                   const string &group_name) {
 	std::lock_guard<std::mutex> lock(mutex);
 	vector<QuackapiMiddleware> result;
 	result.reserve(middlewares.size());
 	auto append_scope = [&](bool global) {
 		for (auto &middleware : middlewares) {
-			const bool runs = middleware.phase == phase || (phase == QuackapiMiddlewarePhase::AFTER &&
-			                                                middleware.phase == QuackapiMiddlewarePhase::AFTER_ALL);
-			if (runs &&
+			if (RunsIn(middleware, phase) &&
 			    (global ? middleware.group_name.empty() : StringUtil::CIEquals(middleware.group_name, group_name))) {
 				result.push_back(middleware);
 			}

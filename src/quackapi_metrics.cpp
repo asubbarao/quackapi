@@ -9,6 +9,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_live.hpp"
+#include "quackapi_mount.hpp"
 #include "quackapi_state.hpp"
 
 #include <cmath>
@@ -87,6 +88,11 @@ constexpr Family EXPORTED {"quackapi_telemetry_exported_total", "counter",
                            "Requests written to a log or sent to a trace collector."};
 constexpr Family LOST {"quackapi_telemetry_dropped_total", "counter",
                        "Requests a log or trace collector did not take."};
+constexpr Family TARGET_UP {"quackapi_mount_target_up", "gauge", "1 when requests are sent to this target of a mount."};
+constexpr Family TARGET_OPEN {"quackapi_mount_target_open_requests", "gauge", "Requests a target is answering now."};
+constexpr Family TARGET_REQUESTS {"quackapi_mount_target_requests_total", "counter", "Requests sent to a target."};
+constexpr Family TARGET_FAILURES {"quackapi_mount_target_failures_total", "counter",
+                                  "Requests a target did not take or did not answer to the end."};
 constexpr Family MEMORY {"quackapi_duckdb_memory_bytes", "gauge", "Memory DuckDB's buffer manager holds."};
 constexpr Family MEMORY_LIMIT {"quackapi_duckdb_memory_limit_bytes", "gauge", "DuckDB's memory_limit."};
 
@@ -149,6 +155,13 @@ vector<Sample> Collect(ClientContext &context) {
 			samples.Add(LOST, {{"port", port}, {"sink", sink.sink}}, static_cast<double>(sink.dropped_total));
 		}
 	});
+	for (auto &target : QuackapiListMountTargets(*context.db)) {
+		const Labels labels {{"mount", target.mount}, {"target", target.address}};
+		samples.Add(TARGET_UP, labels, target.up ? 1 : 0);
+		samples.Add(TARGET_OPEN, labels, static_cast<double>(target.open_requests));
+		samples.Add(TARGET_REQUESTS, labels, static_cast<double>(target.requests));
+		samples.Add(TARGET_FAILURES, labels, static_cast<double>(target.failures));
+	}
 	auto &buffers = BufferManager::GetBufferManager(context);
 	samples.Add(MEMORY, {}, static_cast<double>(buffers.GetUsedMemory()));
 	samples.Add(MEMORY_LIMIT, {}, static_cast<double>(buffers.GetMaxMemory()));

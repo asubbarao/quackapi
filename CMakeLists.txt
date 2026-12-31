@@ -53,11 +53,16 @@ set(EXTENSION_SOURCES
     src/quackapi_auth.cpp
     src/quackapi_jwt.cpp
     src/quackapi_login.cpp
+    src/quackapi_oauth.cpp
     src/quackapi_tenant.cpp
     src/quackapi_untyped_parameters.cpp
     src/quackapi_clause.cpp
     src/quackapi_hook.cpp
+    src/quackapi_fetch_threads.cpp
     src/quackapi_http_fetch.cpp
+    src/quackapi_http_retry.cpp
+    src/quackapi_http_stream.cpp
+    src/quackapi_public_address.cpp
     src/quackapi_limits.cpp
     src/quackapi_live.cpp
     src/quackapi_live_functions.cpp
@@ -72,6 +77,7 @@ set(EXTENSION_SOURCES
     src/quackapi_trace.cpp
     src/quackapi_type_issue.cpp
     src/quackapi_openapi.cpp
+    src/quackapi_openapi_client.cpp
     src/quackapi_param.cpp
     src/quackapi_password.cpp
     src/quackapi_script.cpp
@@ -88,8 +94,12 @@ set(EXTENSION_SOURCES
     src/quackapi_mcp.cpp
     src/quackapi_mount.cpp
     src/quackapi_queue.cpp
+    src/quackapi_lane.cpp
+    src/quackapi_queue_runs.cpp
+    src/quackapi_selfdispatch.cpp
     src/quackapi_function_docs.cpp
     src/quackapi_recording.cpp
+    src/quackapi_reload.cpp
     src/quackapi_replay.cpp
     src/quackapi_route_call.cpp
     src/quackapi_jobs.cpp
@@ -101,15 +111,20 @@ set(EXTENSION_SOURCES
     src/quackapi_paginate.cpp
     src/quackapi_shell_exit.cpp
     src/quackapi_stack.cpp
+    src/quackapi_staging.cpp
     src/quackapi_static.cpp
     src/quackapi_stream.cpp
     src/quackapi_from_x.cpp
+    src/quackapi_upload.cpp
+    src/quackapi_process.cpp
+    src/quackapi_run.cpp
     src/quackapi_util.cpp
     src/quackapi_write_conflict.cpp
     src/quackapi_response_cache.cpp
     src/quackapi_row_stream.cpp
     src/quackapi_row_writer.cpp
     src/quackapi_arrow.cpp
+    src/quackapi_body_format.cpp
     src/quackapi_arrow_codecs.cpp
     ${NANOARROW_SOURCES}
     third_party/p256-m/p256-m.c)

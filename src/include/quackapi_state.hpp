@@ -23,6 +23,7 @@
 #include "quackapi_handler_cache.hpp"
 #include "quackapi_password.hpp"
 #include "quackapi_hook.hpp"
+#include "quackapi_lane.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_paginate.hpp"
 #include "quackapi_response_cache.hpp"
@@ -31,6 +32,8 @@
 #include "quackapi_server.hpp"
 #include "quackapi_static.hpp"
 #include "quackapi_table_routes.hpp"
+#include "quackapi_staging.hpp"
+#include "quackapi_upload.hpp"
 
 namespace duckdb_re2 {
 class RE2;
@@ -51,12 +54,14 @@ enum class QuackapiAuthKind : uint8_t {
 	HMAC = 4,
 	//! A user name and password in every request, checked against a hash a query returns.
 	BASIC = 5,
+	//! quackapi itself signs AI assistants in and issues their tokens (quackapi_oauth.hpp).
+	OAUTH_SERVER = 6,
 };
 
 inline bool QuackapiAuthIsJwt(QuackapiAuthKind kind) {
 	return kind != QuackapiAuthKind::API_KEY && kind != QuackapiAuthKind::HMAC && kind != QuackapiAuthKind::BASIC;
 }
-//! "API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256", "HMAC" or "BASIC".
+//! "API_KEY", "JWT_HS256", "JWT_RS256", "JWT_ES256", "HMAC", "BASIC" or "OAUTH_SERVER".
 const char *QuackapiAuthKindName(QuackapiAuthKind kind);
 
 //! What an HMAC scheme signs, and where the signature is.
@@ -100,6 +105,11 @@ struct QuackapiAuth {
 	string token_url;
 	//! BASIC: SELECT with $username. Its first column is the password hash; the others become claims.
 	string users_sql;
+	//! OAUTH_SERVER: the BASIC scheme or, with users_login, the CREATE LOGIN that says who may sign in.
+	string users_from;
+	bool users_login = false;
+	//! OAUTH_SERVER: an assistant that does nothing for this long has to sign in again.
+	int64_t idle_seconds = 30 * 86400;
 
 	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every request must be
 	//! refused: anyone can sign with an empty key.
@@ -209,14 +219,24 @@ struct QuackapiQueue {
 	int32_t backoff_base_sec = 2;
 	//! How long done and dead jobs are kept. 0: until somebody deletes them.
 	int64_t keep_sec = 0;
+	//! WITH (run = 'sql'): each payload is SQL, which a running server runs.
+	bool runs_sql = false;
+	//! How many of them at a time.
+	int32_t at_once = 4;
+	//! The lane in which they run. Empty for none.
+	string lane;
+	//! The time limit of each.
+	int64_t timeout_ms = 3600000;
 };
+
+class QuackapiMountTargets;
 
 //! CREATE MOUNT: a path below which another server answers what no route here does.
 struct QuackapiMount {
 	string name;
 	//! '/legacy', or '/' for everything.
 	string path;
-	//! 'http://host:port', with a path that takes the place of `path` when there is one.
+	//! 'http://host:port', with a path that takes the place of `path` when there is one. Several are joined with ", ".
 	string target;
 	string require_auth;
 	bool auth_optional = false;
@@ -230,6 +250,10 @@ struct QuackapiMount {
 	bool headers_missing = false;
 	//! Also send on the credential that REQUIRE checked.
 	bool forward_credential = false;
+	//! The path that each target is asked for regularly, or empty.
+	string health;
+	//! What is known about the targets now. Not part of the definition; AddMount() makes it.
+	shared_ptr<QuackapiMountTargets> targets;
 };
 
 //! CREATE ERROR HANDLER: what answers a request that failed.
@@ -330,9 +354,11 @@ struct QuackapiRoute {
 	string body_type;
 	//! Explicit BODY BLOB: reserved $body binds exact application/octet-stream bytes.
 	bool body_blob = false;
-	//! BODY ARROW: quackapi_body() returns the rows of an Arrow IPC request body.
-	bool body_arrow = false;
-	//! The text of BODY ARROW (<name> <type>, ...). Empty = the columns the client sends.
+	//! BODY ARROW, CSV, NDJSON, PARQUET: quackapi_body() returns the rows of the request body.
+	bool body_rows = false;
+	//! Which of them, as in BODY CSV, NDJSON. Empty = ARROW alone. See QuackapiBodyFormats().
+	string body_formats;
+	//! The text between the parentheses after them. Empty = the columns the client sends, for ARROW alone.
 	string body_columns;
 	//! Group this route joined (empty if none). Pattern/auth already expanded.
 	string group_name;
@@ -420,6 +446,9 @@ struct QuackapiJobSignal {
 	std::mutex mutex;
 	std::condition_variable changed;
 	uint64_t count = 0;
+	//! How many jobs of each queue WITH (run = 'sql') run, on all servers together, and how many have ended.
+	unordered_map<string, int32_t> sql_running;
+	uint64_t sql_ended = 0;
 
 	void Notify() {
 		{
@@ -551,7 +580,23 @@ public:
 		return optional_idx();
 	}
 
+	//! The registries, or the copy of them that this thread is changing: see QuackapiStaging.
 	static QuackapiState &Get(DatabaseInstance &db);
+	//! Always the ones that requests read, with the servers, caches and signals.
+	static QuackapiState &Live(DatabaseInstance &db);
+	//! Takes over every definition of `from` except API keys. Requests see all of the changes to one registry at once.
+	void CopyDefinitions(QuackapiState &from);
+	//! Says that this scheme is the same as in `from`, so that streams it opened stay open.
+	void KeepAuthVersion(const string &name, QuackapiState &from);
+	//! The mount has not changed, so what `from` knows about its targets still holds.
+	void KeepMountTargets(const string &name, QuackapiState &from);
+	//! Tells the servers that all routes may be other ones.
+	void TellServersOfReload(const vector<string> &dropped) {
+		TellServers(dropped, SnapshotRoutes());
+	}
+	const std::shared_ptr<QuackapiDefinitionGate> &DefinitionGate() const {
+		return definition_gate;
+	}
 	//! Database-scoped quotas; raw credentials are never retained as keys.
 	bool AllowRateLimit(const string &route, const string &client, int limit, int per_sec, int &retry_after);
 	void ClearRouteRateLimit(const string &route);
@@ -568,6 +613,9 @@ public:
 	vector<QuackapiRoute> SnapshotRoutes();
 	//! Shared immutable view for the HTTP hot path (refcount only — no deep copy).
 	shared_ptr<const vector<QuackapiRoute>> LiveRoutes();
+	QuackapiUploadStore &UploadStore() {
+		return upload_store;
+	}
 	QuackapiHandlerCache &HandlerCache() {
 		return handler_cache;
 	}
@@ -643,9 +691,7 @@ public:
 	idx_t AuthVersion(const string &name);
 	//! Another number after every change to what the OpenAPI document says besides routes: auth schemes, API keys with
 	//! a quota and error handlers.
-	idx_t DescribedVersion() const {
-		return described_version;
-	}
+	idx_t DescribedVersion();
 	vector<QuackapiAuth> SnapshotAuths();
 
 	//! Store an issued key. Throws if its scheme is missing or not API_KEY. Fills in what the caller left out.
@@ -680,6 +726,9 @@ public:
 	//! and loadable copies of the extension.
 	std::mutex &DequeueClaimMutex() {
 		return dequeue_claim_mutex;
+	}
+	QuackapiLanes &Lanes() {
+		return lanes;
 	}
 	QuackapiHeldJobs &HeldJobs() {
 		return *held_jobs;
@@ -797,6 +846,7 @@ public:
 		edit_locked(mounts_mutex, mounts);
 		edit_locked(groups_mutex, groups);
 		edit_locked(queues_mutex, queues);
+		lanes.Edit(edit);
 		edit_locked(webhooks_mutex, webhooks);
 		edit_locked(hooks_mutex, hooks);
 		edit_locked(graphql_mutex, graphql_tables);
@@ -848,6 +898,32 @@ private:
 	};
 	static constexpr idx_t MAX_RATE_LIMIT_CLIENTS = 100000;
 	std::recursive_mutex statement_mutex;
+	const std::shared_ptr<QuackapiDefinitionGate> definition_gate = std::make_shared<QuackapiDefinitionGate>(*this);
+
+	// The readers that a request can call, without regard for when it started.
+	shared_ptr<const vector<QuackapiRoute>> LiveRoutesNow();
+	shared_ptr<const vector<QuackapiStream>> LiveStreamsNow();
+	shared_ptr<const vector<QuackapiStaticFolder>> LiveStaticsNow();
+	bool StaticIsClosedNow(const string &name);
+	bool FindMountNow(const string &path, QuackapiMount &out);
+	bool FindErrorHandlerNow(int status, QuackapiErrorHandler &out);
+	bool GetGroupNow(const string &name, QuackapiGroup &out);
+	bool GetAuthNow(const string &name, QuackapiAuth &out);
+	vector<QuackapiAuth> SnapshotAuthsNow();
+	idx_t AuthVersionNow(const string &name);
+	bool GetQueueNow(const string &name, QuackapiQueue &out);
+	bool GetWebhookNow(const string &name, QuackapiWebhook &out);
+	vector<QuackapiRowAccessBinding> SnapshotRowAccessBindingsNow();
+	vector<QuackapiMaskingBinding> SnapshotMaskingBindingsNow();
+	bool GetRowAccessPolicyNow(const string &name, QuackapiRowAccessPolicy &out);
+	bool GetMaskingPolicyNow(const string &name, QuackapiMaskingPolicy &out);
+	vector<QuackapiGraphqlTable> SnapshotGraphqlTablesNow();
+	vector<QuackapiGraphqlRelation> SnapshotGraphqlRelationsNow();
+	bool GetGraphqlRouteNow(const string &path, QuackapiGraphqlRoute &out);
+	vector<QuackapiGraphqlRoute> SnapshotGraphqlRoutesNow();
+	vector<QuackapiErrorHandler> SnapshotErrorHandlersNow();
+	vector<QuackapiMount> SnapshotMountsNow();
+
 	std::mutex rate_limit_mutex;
 	unordered_map<string, RateLimitBuckets> rate_limits;
 
@@ -889,6 +965,8 @@ private:
 	std::atomic<idx_t> described_version {0};
 	QuackapiApiKeys api_keys;
 
+	QuackapiLanes lanes;
+
 	std::mutex queues_mutex;
 	vector<QuackapiQueue> queues;
 	//! Serialize queue delivery transitions for this database. Function-local
@@ -899,6 +977,7 @@ private:
 
 	std::mutex webhooks_mutex;
 	vector<QuackapiWebhook> webhooks;
+	QuackapiUploadStore upload_store;
 	const std::shared_ptr<QuackapiJobSignal> job_signal = std::make_shared<QuackapiJobSignal>();
 	QuackapiRunningKeys running_keys;
 
