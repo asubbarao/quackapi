@@ -6,6 +6,7 @@
 // already answers and handed to the ordinary request path, so nothing about auth, rate limits, middleware,
 // policies or validation is repeated here.
 //===--------------------------------------------------------------------===//
+#include "quackapi_dependencies.hpp"
 #include "quackapi_mcp.hpp"
 #include "quackapi_edge.hpp"
 #include "quackapi_param.hpp"
@@ -83,14 +84,6 @@ string SupportedVersionsJson(bool with_legacy) {
 // Tools
 //===--------------------------------------------------------------------===//
 
-bool IsReadOnly(Connection &con, const QuackapiRoute &route) {
-	if (route.method != "GET") {
-		return false;
-	}
-	auto prepared = con.Prepare(route.handler_sql);
-	return !prepared->HasError() && prepared->GetStatementProperties().IsReadOnly();
-}
-
 string ToolJson(const QuackapiRouteCall &tool, bool read_only) {
 	string properties, required;
 	for (auto &argument : tool.arguments) {
@@ -115,7 +108,8 @@ string ToolsJson(DatabaseInstance &db) {
 	for (auto &route : *routes) {
 		if (!route.mcp_description.empty()) {
 			auto &con = QuackapiAuthHasTenants(db, route.require_auth) ? tenant_con : shared_con;
-			tools += (tools.empty() ? "" : ",") + ToolJson(QuackapiDescribeRoute(db, route), IsReadOnly(con, route));
+			tools += (tools.empty() ? "" : ",") + ToolJson(QuackapiDescribeRoute(db, route),
+			                                               route.method == "GET" && QuackapiRouteOnlyReads(con, route));
 		}
 	}
 	return "\"tools\":[" + tools + "]";

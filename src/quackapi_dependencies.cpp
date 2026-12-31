@@ -596,32 +596,50 @@ static QuackapiHandlerPlan PlanStatement(ClientContext &context, const QuackapiH
 	return Unknown("needs the type of a parameter: declare it with PARAM");
 }
 
+static void SetAuth(DatabaseInstance &db, QuackapiHandler &handler, const string &require_auth) {
+	handler.authenticated = !require_auth.empty();
+	handler.has_tenants = QuackapiAuthHasTenants(db, require_auth);
+	handler.tenant_database = handler.has_tenants ? QuackapiExampleTenantDatabase(db) : string();
+}
+
+static QuackapiHandler HandlerOf(DatabaseInstance &db, const QuackapiRoute &route) {
+	QuackapiHandler handler;
+	handler.kind = "route";
+	handler.name = route.name;
+	handler.method = route.method;
+	handler.path = route.pattern;
+	handler.sql = route.handler_sql;
+	SetAuth(db, handler, route.require_auth);
+	handler.group_name = route.group_name;
+	handler.params = route.params;
+	handler.body_type = route.body_type;
+	handler.body_blob = route.body_blob;
+	handler.body_rows = route.body_rows;
+	handler.body_columns = route.body_columns;
+	handler.returns = route.returns;
+	handler.table_api = route.table_api;
+	return handler;
+}
+
+bool QuackapiRouteOnlyReads(Connection &con, const QuackapiRoute &route) {
+	const auto handler = HandlerOf(*con.context->db, route);
+	string sql, error;
+	if (!QuackapiRequestSql(con, handler, false, sql, error)) {
+		return false;
+	}
+	QuackapiHandlerPlan plan;
+	con.context->RunFunctionInTransaction([&]() { plan = QuackapiPlanHandler(*con.context, handler, sql); });
+	return plan.status == QuackapiPlanStatus::OK && plan.read_only && plan.outside_functions.empty();
+}
+
 vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 	vector<QuackapiHandler> handlers;
 	auto &state = QuackapiState::Get(db);
-	const auto example_tenant = QuackapiExampleTenantDatabase(db);
 	auto set_auth = [&](QuackapiHandler &handler, const string &require_auth) {
-		handler.authenticated = !require_auth.empty();
-		handler.has_tenants = QuackapiAuthHasTenants(db, require_auth);
-		handler.tenant_database = handler.has_tenants ? example_tenant : string();
+		SetAuth(db, handler, require_auth);
 	};
 	for (auto &route : state.SnapshotRoutes()) {
-		QuackapiHandler handler;
-		handler.kind = "route";
-		handler.name = route.name;
-		handler.method = route.method;
-		handler.path = route.pattern;
-		handler.sql = route.handler_sql;
-		set_auth(handler, route.require_auth);
-		handler.group_name = route.group_name;
-		handler.params = route.params;
-		handler.body_type = route.body_type;
-		handler.body_blob = route.body_blob;
-		handler.body_rows = route.body_rows;
-		handler.body_columns = route.body_columns;
-		handler.returns = route.returns;
-		handler.table_api = route.table_api;
-		handlers.push_back(std::move(handler));
+		handlers.push_back(HandlerOf(db, route));
 	}
 	for (auto &stream : state.SnapshotStreams()) {
 		QuackapiHandler handler;

@@ -163,7 +163,7 @@ class Other(BaseHTTPRequestHandler):
             with Other.lock:
                 Other.open -= 1
             self.chunk(b"")
-        elif path == "/slow":
+        elif path == "/waits":
             with Other.lock:
                 Other.now += 1
                 Other.most = max(Other.most, Other.now)
@@ -220,8 +220,8 @@ CREATE ROUTE no_one GET '/no-one' AS
   SELECT status FROM quackapi_fetch('GET', 'http://127.0.0.1:1/', retries := 10);
 CREATE ROUTE slow GET '/slow' TIMEOUT 30 PARAM n INTEGER DEFAULT 1 PARAM who INTEGER DEFAULT 0 AS
   SELECT count(*) FILTER (body = $who || '-' || i) AS n
-  FROM (SELECT i, unnest(quackapi_get(other('/slow?' || $who || '-' || i))) FROM range($n) t(i));
-CREATE ROUTE slow_table GET '/slow-table' AS SELECT body FROM quackapi_get(other('/slow?1'));
+  FROM (SELECT i, unnest(quackapi_get(other('/waits?' || $who || '-' || i))) FROM range($n) t(i));
+CREATE ROUTE slow_table GET '/slow-table' AS SELECT body FROM quackapi_get(other('/waits?1'));
 CREATE ROUTE plain GET '/plain' AS SELECT 1 AS ok;
 CREATE LANE one WITH (at_once = 1);
 CREATE LANE four WITH (at_once = 4);

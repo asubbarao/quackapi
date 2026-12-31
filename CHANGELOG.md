@@ -21,6 +21,9 @@ In this repository, but not in version 0.2.0. To use these, [build from source](
 - `OAUTH SERVER`: accents piled on one letter of an assistant's name no longer cover the rest of the consent page.
 - `CREATE LOGIN`: a column of `ALLOW` replaces the provider's claim of that name in any case. `"Role"` used to stand
   beside the provider's `role`.
+- A `GET` route whose SQL writes inside a `WITH` (`WITH x AS (INSERT … RETURNING …) SELECT …`) is treated as a write
+  everywhere: `CACHE` refuses it, and the write is undone when the answer cannot be sent. MCP tools are marked read-only
+  only when their SQL also calls no function that could do more than read, such as `quackapi_run`.
 - A damaged CSV or Parquet body could stop the whole server. A few bytes of Parquet lists, 100,000 CSV columns, or a form
   with megabytes before its first part could also use up its memory or a core. All are 4xx answers now.
 - A request that could run SQL could change `quackapi_run_programs` through an error handler, `AFTER` middleware, a

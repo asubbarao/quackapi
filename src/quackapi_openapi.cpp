@@ -941,7 +941,7 @@ private:
 				types = std::move(description.types);
 				expected_types = std::move(description.expected_types);
 				planned = true;
-				writes = QuackapiScript::Parse(route.handler_sql).changes_data;
+				writes = QuackapiChangesData(route.handler_sql);
 				for (auto &entry : description.named_parameters) {
 					named_params.push_back(entry.first.GetIdentifierName());
 				}
@@ -952,10 +952,7 @@ private:
 			auto prepared = con.Prepare(exec_route ? "SELECT $" + exec_param + "::VARCHAR" : route.handler_sql);
 			if (!prepared->HasError()) {
 				planned = true;
-				const auto statement = prepared->GetStatementType();
-				writes = statement == StatementType::INSERT_STATEMENT || statement == StatementType::UPDATE_STATEMENT ||
-				         statement == StatementType::DELETE_STATEMENT ||
-				         statement == StatementType::MERGE_INTO_STATEMENT;
+				writes = !exec_route && QuackapiChangesData(route.handler_sql);
 				if (!exec_route) {
 					try {
 						auto answer = QuackapiDescribeAnswer(con, route, *prepared);

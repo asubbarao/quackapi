@@ -108,6 +108,10 @@ private:
 //! yet counts, but finds names the way a request does, without the USE and temporary tables of `context`.
 QuackapiHandlerPlan QuackapiPlanHandler(ClientContext &context, const QuackapiHandler &handler, const string &sql);
 
+//! Whether a request to the route changes nothing: neither data nor anything a function in it could reach, such as
+//! another server or a program. False when that is not known.
+bool QuackapiRouteOnlyReads(Connection &con, const QuackapiRoute &route);
+
 //! quackapi_route_dependencies() and quackapi_check().
 void RegisterQuackapiDependencyFunctions(ExtensionLoader &loader);
 

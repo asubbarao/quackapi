@@ -8,6 +8,7 @@
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/sql_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 
 #include "quackapi_clause.hpp"
 #include "quackapi_middleware.hpp"
@@ -145,6 +146,50 @@ bool QuackapiScript::Is(const string &handler_sql) {
 	return DollarQuote(QuackapiTrim(handler_sql)) > 0;
 }
 
+bool QuackapiChangesData(const SQLStatement &statement) {
+	switch (statement.type) {
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
+		return true;
+	case StatementType::SELECT_STATEMENT:
+		break;
+	default:
+		return false;
+	}
+	// DuckDB takes a write only in the outermost WITH, never in a subquery, a view or a macro.
+	for (auto &entry : statement.Cast<SelectStatement>().node->cte_map.map) {
+		switch (entry.second->query_node->type) {
+		case QueryNodeType::INSERT_QUERY_NODE:
+		case QueryNodeType::UPDATE_QUERY_NODE:
+		case QueryNodeType::DELETE_QUERY_NODE:
+		case QueryNodeType::MERGE_QUERY_NODE:
+			return true;
+		default:
+			break;
+		}
+	}
+	return false;
+}
+
+bool QuackapiChangesData(const string &handler_sql) {
+	try {
+		if (QuackapiScript::Is(handler_sql)) {
+			return QuackapiScript::Parse(handler_sql).changes_data;
+		}
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery(handler_sql);
+		for (auto &statement : parser.statements) {
+			if (QuackapiChangesData(*statement)) {
+				return true;
+			}
+		}
+	} catch (std::exception &) {
+	}
+	return false;
+}
+
 QuackapiScript QuackapiScript::Parse(const string &handler_sql) {
 	auto text = QuackapiTrim(handler_sql);
 	const auto quote = DollarQuote(text);
@@ -173,7 +218,7 @@ QuackapiScript QuackapiScript::Parse(const string &handler_sql) {
 			    "<statement>. Not possible here: %s",
 			    step.sql);
 		}
-		script.changes_data = script.changes_data || parser.statements[0]->type != StatementType::SELECT_STATEMENT;
+		script.changes_data = script.changes_data || QuackapiChangesData(*parser.statements[0]);
 		script.steps.push_back(std::move(step));
 	}
 	if (script.steps.empty()) {

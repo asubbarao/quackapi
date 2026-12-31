@@ -46,8 +46,9 @@ SELECT name, mcp_tool FROM quackapi_routes() WHERE mcp_tool IS NOT NULL;
   named `body`.
 - **Header and cookie parameters are not arguments.** The route reads them from the assistant's own request, so set
   them where you configure the connection. The model can neither see nor choose them.
-- A `GET` route whose SQL only reads is marked read-only, which some assistants use to skip a confirmation. A `SELECT`
-  that calls a function with side effects also counts as reading, so give such a route another method.
+- A `GET` route whose SQL only reads is marked read-only, which some assistants use to skip a confirmation. It is not
+  marked when the SQL writes, also inside a `WITH`, or calls a function that could do more than read: `nextval`,
+  `quackapi_fetch`, `quackapi_run`, or any function of an extension that does not come with DuckDB.
 
 The list of tools, like `/openapi.json`, is visible to anyone who can reach the server, unless every tool needs
 [a sign-in](#signing-in-with-oauth). Calling one is not.

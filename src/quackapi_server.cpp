@@ -9083,11 +9083,6 @@ bool QuackapiHttpServer::AnswerFromCache(QuackapiRequestRun &run, QuackapiRouteR
 	return false;
 }
 
-static bool ChangesData(StatementType type) {
-	return type == StatementType::INSERT_STATEMENT || type == StatementType::UPDATE_STATEMENT ||
-	       type == StatementType::DELETE_STATEMENT || type == StatementType::MERGE_INTO_STATEMENT;
-}
-
 //! What DuckDB's Query() and Execute() do with a submitted statement, but at rest while DuckDB's threads work for it.
 //! Query() and Execute() look for work without a pause then, which costs a whole core for each request whose handler
 //! waits for another server.
@@ -9333,7 +9328,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			};
 			auto plan_and_run = [&]() {
 				run.execution_path = QuackapiExecutionPath::PLANNED;
-				result = run_handler(ChangesData(signature->statement->type), execute);
+				result = run_handler(QuackapiChangesData(*signature->statement), execute);
 			};
 			// The columnar formats serialize a whole query result.
 			if (signature->direct && body_format != BodyFormat::ARROW && body_format != BodyFormat::PARQUET) {
@@ -9387,7 +9382,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		} else {
 			run.execution_path = QuackapiExecutionPath::REPLANNED;
 			auto run_prepared = [&]() {
-				result = run_handler(ChangesData(prepared->GetStatementType()), [&]() -> unique_ptr<QueryResult> {
+				result = run_handler(QuackapiChangesData(handler_sql), [&]() -> unique_ptr<QueryResult> {
 					return CompleteAtRest(prepared->Submit(named_values));
 				});
 			};

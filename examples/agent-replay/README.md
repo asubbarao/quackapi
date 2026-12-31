@@ -69,8 +69,8 @@ FROM agent_calls GROUP BY tool ORDER BY errors DESC;
 
 ## Good to know
 
-- **Use a copy of the database.** Only tools marked read-only are called, which means a `GET` whose SQL reads. A `SELECT`
-  that calls a function with side effects, such as `nextval`, counts as reading and does run.
+- **Use a copy of the database.** Only tools marked read-only are called, which means a `GET` whose SQL only reads. The
+  middleware around them runs too, and may write.
 - **Transcripts hold personal data**, and so do the tables made from them. Keep both out of git.
 - It starts a new recording, so don't run it in a server that is recording requests.
 - It does not work in a database with row policies, because it uses `quackapi_selfdispatch`. It stops with an error.

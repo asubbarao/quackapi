@@ -1273,6 +1273,10 @@ void PrepareCache(ClientContext &context, Connection &con, const QuackapiRoute &
 	if (QuackapiExecRouteParam(route.handler_sql, exec_param)) {
 		throw InvalidInputException("CACHE cannot be used on a route that runs the SQL of its request");
 	}
+	if (QuackapiChangesData(route.handler_sql)) {
+		throw InvalidInputException("CACHE would skip what route \"%s\" writes for every answer that it keeps",
+		                            route.name);
+	}
 	QuackapiReplaceParameters(route.handler_sql, [&](const string &name) -> string {
 		auto lower = StringUtil::Lower(name);
 		if (lower == "request_id" || lower == "trace_id" || lower == "span_id") {
