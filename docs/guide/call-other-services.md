@@ -91,6 +91,20 @@ In a lane, a refused call (429, or 503 with `Retry-After`) is sent again up to t
 default and also for a POST, and `retries := n` in the call takes the place of that number and covers the other
 failures too.
 
+## How many calls at once
+
+`SELECT quackapi_get(url) FROM …` makes one call for each row, many of them at a time. The answer is there when the
+slowest has come back, not after the sum of all of them.
+
+One query has at most 65 calls on the way, and the whole server 512 besides the ones that requests wait for themselves.
+The rest wait their turn. Requests take turns too, so one with a thousand calls does not hold up one with a single call.
+Waiting costs next to no CPU time.
+
+A request keeps its worker until the answer is there. The server has 32, so with calls that take 20 ms it answers up to
+1,600 requests per second. `quackapi_serve(8000, worker_threads := 128)` allows more at a time.
+
+A service that allows fewer at a time answers 429; see [the section above](#try-again-when-the-other-service-is-busy).
+
 ## Addresses that come from users
 
 A user who can choose the address can point it at a server that only yours can reach. `public_only := true` refuses

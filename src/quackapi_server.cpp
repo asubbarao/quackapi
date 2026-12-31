@@ -236,6 +236,36 @@ constexpr std::chrono::seconds QUACKAPI_SSE_SILENCE {15};
 
 thread_local unique_ptr<QuackapiPendingWebSocket> quackapi_pending_ws;
 
+//! With server_timing: from the handler to the moment the headers are written, which is on the same thread.
+struct AnswerTiming {
+	std::chrono::steady_clock::time_point started;
+	//! Below 0: no SQL ran, or it still runs while the answer is sent.
+	double sql_ms;
+};
+thread_local AnswerTiming answer_timing {{}, -1};
+
+void AddServerTiming(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+	const auto timing = answer_timing;
+	answer_timing = {{}, -1};
+	// A request that no handler saw, such as one with a body that is too large, only has the time of its first line.
+	const auto started = timing.started == decltype(timing.started)() ? req.start_time_ : timing.started;
+	const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+	string id;
+	// The client may have chosen it.
+	for (auto c : res.get_header_value("X-Request-ID")) {
+		if (c == '"' || c == '\\') {
+			id += '\\';
+		}
+		id += c;
+	}
+	auto value = "request;desc=\"" + id + "\"" + StringUtil::Format(";dur=%.3f", elapsed);
+	if (timing.sql_ms >= 0) {
+		value += StringUtil::Format(", sql;dur=%.3f", timing.sql_ms);
+	}
+	// Besides one of the handler's own.
+	res.headers.emplace("Server-Timing", std::move(value));
+}
+
 //! Read/write deadlines of one connection: the stream's poll timeouts and SO_*TIMEO.
 //! How long a client may take to acknowledge what was sent before the system gives the connection up, given how long a
 //! write may take. Larger than that, because Linux also counts the time in which a living client reads nothing.
@@ -3467,6 +3497,9 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	});
 	server->set_post_routing_handler([this](const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
 		QuackapiApplySecurityHeaders(options.edge, req, res);
+		if (options.server_timing) {
+			AddServerTiming(req, res);
+		}
 	});
 
 	// Transport defaults (overridable via serve opts) — correct-by-default for servers.
@@ -3634,6 +3667,9 @@ bool QuackapiHttpServer::RefuseAtEdge(const quackapi_httplib::Request &req, quac
 }
 
 void QuackapiHttpServer::Dispatch(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
+	if (options.server_timing) {
+		answer_timing = {std::chrono::steady_clock::now(), -1};
+	}
 	QuackapiRequestDefinitions definitions(definition_gate, false);
 	if (QuackapiIsOAuthPath(req.path) && HandleOAuth(req, res)) {
 		return;
@@ -5471,6 +5507,12 @@ void QuackapiHttpServer::HandleRequest(const quackapi_httplib::Request &req, qua
 		}
 		record.stages = stages.Stop(t1);
 		record.execution_path = execution_path;
+		if (options.server_timing) {
+			answer_timing.sql_ms =
+			    record.stages[QuackapiStage::EXECUTE] < 0
+			        ? -1
+			        : record.stages[QuackapiStage::EXECUTE] + std::max(record.stages[QuackapiStage::PREPARE], 0.0);
+		}
 		EmitAccessLog(std::move(record));
 	};
 
@@ -9015,6 +9057,24 @@ static bool ChangesData(StatementType type) {
 	       type == StatementType::DELETE_STATEMENT || type == StatementType::MERGE_INTO_STATEMENT;
 }
 
+//! What DuckDB's Query() and Execute() do with a submitted statement, but at rest while DuckDB's threads work for it.
+//! Query() and Execute() look for work without a pause then, which costs a whole core for each request whose handler
+//! waits for another server.
+static unique_ptr<QueryResult> CompleteAtRest(unique_ptr<QueryResult> result) {
+	result->Materialize();
+	while (!result->HasError()) {
+		const auto state = result->ExecuteTask();
+		if (IsTerminal(state)) {
+			break;
+		}
+		if (state != QueryResultState::NOT_READY) {
+			result->WaitForTask();
+		}
+	}
+	result->Complete();
+	return result;
+}
+
 //! Runs a handler that changes data, writes the response, and only then commits, so that an answer that cannot be made
 //! or sent undoes the change. An error in the result comes from the handler or the commit, and nothing is written.
 unique_ptr<QueryResult> QuackapiHttpServer::AnswerThenCommit(QuackapiRequestRun &run, QuackapiRouteRun &route,
@@ -9218,7 +9278,7 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 			auto execute = [&]() {
 				QueryParameters parameters;
 				parameters.statement_args = named_values;
-				return con.context->Query(signature->statement->Copy(), parameters);
+				return CompleteAtRest(con.context->Submit(signature->statement->Copy(), parameters));
 			};
 			auto plan_and_run = [&]() {
 				run.execution_path = QuackapiExecutionPath::PLANNED;
@@ -9276,8 +9336,9 @@ bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRo
 		} else {
 			run.execution_path = QuackapiExecutionPath::REPLANNED;
 			auto run_prepared = [&]() {
-				result = run_handler(ChangesData(prepared->GetStatementType()),
-				                     [&]() -> unique_ptr<QueryResult> { return prepared->Execute(named_values); });
+				result = run_handler(ChangesData(prepared->GetStatementType()), [&]() -> unique_ptr<QueryResult> {
+					return CompleteAtRest(prepared->Submit(named_values));
+				});
 			};
 			run_prepared();
 			repeat_when_lost(may_repeat, [&]() {

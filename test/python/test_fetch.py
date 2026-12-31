@@ -42,6 +42,7 @@ class Other(BaseHTTPRequestHandler):
     lock = threading.Lock()
     keys = set()
     open = 0
+    now = 0
     most = 0
 
     def log_message(self, *_):
@@ -162,6 +163,14 @@ class Other(BaseHTTPRequestHandler):
             with Other.lock:
                 Other.open -= 1
             self.chunk(b"")
+        elif path == "/slow":
+            with Other.lock:
+                Other.now += 1
+                Other.most = max(Other.most, Other.now)
+            time.sleep(PAUSE)
+            with Other.lock:
+                Other.now -= 1
+            self.send(200, query.encode())
         elif path == "/hangs":
             time.sleep(20)
         elif path == "/moved":
@@ -209,6 +218,10 @@ CREATE ROUTE hangs GET '/hangs' FORMAT sse AS FROM quackapi_fetch_lines('GET', o
 CREATE ROUTE wait_long GET '/wait-long' AS SELECT status FROM quackapi_fetch('GET', other('/wait-long'), retries := 5);
 CREATE ROUTE no_one GET '/no-one' AS
   SELECT status FROM quackapi_fetch('GET', 'http://127.0.0.1:1/', retries := 10);
+CREATE ROUTE slow GET '/slow' TIMEOUT 30 PARAM n INTEGER DEFAULT 1 PARAM who INTEGER DEFAULT 0 AS
+  SELECT count(*) FILTER (body = $who || '-' || i) AS n
+  FROM (SELECT i, unnest(quackapi_get(other('/slow?' || $who || '-' || i))) FROM range($n) t(i));
+CREATE ROUTE slow_table GET '/slow-table' AS SELECT body FROM quackapi_get(other('/slow?1'));
 CREATE ROUTE plain GET '/plain' AS SELECT 1 AS ok;
 CREATE LANE one WITH (at_once = 1);
 CREATE LANE four WITH (at_once = 4);
@@ -540,6 +553,49 @@ def check_routes():
         check(parts[-1][0] - parts[0][0] > PAUSE * 2, "a stream came in one piece")
 
 
+def cpu_seconds(process):
+    fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def check_many_calls(server):
+    def slow(n, who=0):
+        started = time.monotonic()
+        response = ask("GET", f"/slow?n={n}&who={who}")
+        body = response.read()
+        check(response.status == 200 and json.loads(body) == [{"n": n}], (n, response.status, body))
+        return time.monotonic() - started
+
+    # All of them wait at the same time, up to a limit.
+    took = slow(50)
+    check(took < PAUSE * 3, f"50 calls took {took:.2f} s")
+    Other.most = 0
+    slow(300)
+    check(50 < Other.most <= 65, f"{Other.most} calls of one request at once")
+
+    # A request with many calls leaves room for others, and nothing is lost when there are more than threads.
+    crowd = [threading.Thread(target=slow, args=(300, who)) for who in range(1, 11)]
+    Other.most = 0
+    for thread in crowd:
+        thread.start()
+    time.sleep(PAUSE)
+    took = max(slow(1), slow(1))
+    check(took < PAUSE * 6, f"one call took {took:.2f} s beside requests with many")
+    for thread in crowd:
+        thread.join()
+    check(Other.most <= 512 + len(crowd) + 1, f"{Other.most} calls at once")
+
+    # Waiting is free, in both forms.
+    if sys.platform == "linux":
+        for path in ("/slow", "/slow-table", "/slow?n=10"):
+            ask("GET", path).read()
+            before = cpu_seconds(server)
+            for _ in range(8):
+                check(ask("GET", path).status == 200, path)
+            used = cpu_seconds(server) - before
+            check(used < PAUSE * 8 / 4, f"{path} used {used:.2f} s of CPU while it waited {PAUSE * 8} s")
+
+
 def check_guide(binary, extension):
     """Runs the SQL of the guide, and compares what its curl commands print."""
     page = GUIDE.read_text()
@@ -613,6 +669,7 @@ def main():
                 time.sleep(0.1)
         check_routes()
         check_lane_routes()
+        check_many_calls(server)
 
         # Stopping the server ends the open streams and their calls.
         before = Other.left["/chat"]

@@ -43,6 +43,7 @@
 
 #include "quackapi_api_keys.hpp"
 #include "quackapi_auth.hpp"
+#include "quackapi_background_scan.hpp"
 #include "quackapi_ddl.hpp"
 #include "quackapi_dependencies.hpp"
 #include "quackapi_recording.hpp"
@@ -185,45 +186,123 @@ static bool InsideRequest(ClientContext &context) {
 	       (submission && submission->id != DConstants::INVALID_INDEX);
 }
 
-//! Hold until the server on port is gone, or SIGINT/SIGTERM / query interrupt.
-//! On signal/interrupt, stop the port (or all servers) so listen threads exit.
-static void QuackapiBlockUntilStopped(ClientContext &context, int32_t port) {
-	const QuackapiSignalScope signals;
-	auto &state = QuackapiState::Get(*context.db);
-	const bool inside_request = InsideRequest(context);
-	auto &valid = ValidChecker::Get(*context.db);
-	string broken;
-	// A request may have stopped the server it runs on, and started another one on the same port.
-	const auto stopped_before = state.CountStoppedServers();
-	while (state.HasServerOnPort(port)) {
-		if (valid.IsInvalidated()) {
-			// For example after a full disk. DuckDB refuses every query until the file is opened again, so all that a
-			// server still can do is make room for the next one.
-			broken = valid.InvalidatedMessage();
-			state.StopAllServers();
-			break;
-		}
-		if (context.IsInterrupted() || signals.Signalled()) {
-			const bool terminate = signals.Signalled() && quackapi_signal_terminate.load();
-			if (port <= 0 || (terminate && !inside_request)) {
+//! Waits until a server that this query started is gone, or SIGINT/SIGTERM, or an interrupt of the query, which stop
+//! it.
+class QuackapiServerWait {
+public:
+	//! Before the server starts: from then on it can be stopped.
+	QuackapiServerWait(ClientContext &context, int32_t port)
+	    : port(port), inside_request(InsideRequest(context)),
+	      stopped_before(QuackapiState::Get(*context.db).CountStoppedServers()) {
+	}
+
+	void Wait(ClientContext &context) {
+		auto &state = QuackapiState::Get(*context.db);
+		auto &valid = ValidChecker::Get(*context.db);
+		string broken;
+		while (state.HasServerOnPort(port)) {
+			if (valid.IsInvalidated()) {
+				// For example after a full disk. DuckDB refuses every query until the file is opened again, so all that
+				// a server still can do is make room for the next one.
+				broken = valid.InvalidatedMessage();
 				state.StopAllServers();
-			} else {
-				state.StopServer(port);
+				break;
 			}
-			break;
+			if (context.IsInterrupted() || signals.Signalled()) {
+				const bool terminate = signals.Signalled() && quackapi_signal_terminate.load();
+				if (port <= 0 || (terminate && !inside_request)) {
+					state.StopAllServers();
+				} else {
+					state.StopServer(port);
+				}
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		// The caller may end the process as soon as this query returns. A worker still inside a request would then run
+		// in a database and shell that are being torn down. A request that serves cannot wait for the server it is
+		// running on.
+		state.WaitForStoppedServers(inside_request ? port : 0, inside_request ? stopped_before : 0);
+		if (!broken.empty()) {
+			throw IOException("quackapi stopped, because DuckDB has to open the database again: %s", broken);
+		}
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
 	}
-	// The caller may end the process as soon as this query returns. A worker still inside a request would then run in a
-	// database and shell that are being torn down. A request that serves cannot wait for the server it is running on.
-	state.WaitForStoppedServers(inside_request ? port : 0, inside_request ? stopped_before : 0);
-	if (!broken.empty()) {
-		throw IOException("quackapi stopped, because DuckDB has to open the database again: %s", broken);
+
+	bool Signalled() const {
+		return signals.Signalled();
 	}
-	if (context.IsInterrupted()) {
-		throw InterruptException();
+
+private:
+	const QuackapiSignalScope signals;
+	const int32_t port;
+	const bool inside_request;
+	//! A request may have stopped the server it runs on, and started another one on the same port.
+	const idx_t stopped_before;
+};
+
+//! Waits for the servers of `block := true` when the query that started them has ended and its transaction is gone. An
+//! open transaction would keep DuckDB from cleaning up after updates and from writing the log into the database file.
+//! Not in QueryEnd(): what is thrown here becomes the error of the query, and there it would not.
+class QuackapiWaitAfterCommit : public ClientContextState {
+public:
+	static constexpr const char *KEY = "quackapi.wait_after_commit";
+
+	void Add(unique_ptr<QuackapiServerWait> wait) {
+		std::lock_guard<std::mutex> guard(mutex);
+		waits.push_back(std::move(wait));
 	}
-}
+	void TransactionCommit(MetaTransaction &, ClientContext &context) override {
+		for (auto &wait : Take()) {
+			wait->Wait(context);
+		}
+	}
+	//! Also when the client did not read the result to its end.
+	void TransactionRollback(MetaTransaction &, ClientContext &context, optional_ptr<ErrorData> error) override {
+		for (auto &wait : Take()) {
+			// A query that failed for another reason leaves its server running and does not wait for it.
+			if (!error || error->Type() == ExceptionType::INTERRUPT || wait->Signalled()) {
+				wait->Wait(context);
+			}
+		}
+	}
+
+private:
+	vector<unique_ptr<QuackapiServerWait>> Take() {
+		vector<unique_ptr<QuackapiServerWait>> taken;
+		std::lock_guard<std::mutex> guard(mutex);
+		taken.swap(waits);
+		return taken;
+	}
+
+	std::mutex mutex;
+	vector<unique_ptr<QuackapiServerWait>> waits;
+};
+
+//! What a table function of this file does while the scan is parked.
+class QuackapiBackgroundWait : public QuackapiBackgroundScan {
+public:
+	~QuackapiBackgroundWait() override {
+		Stop();
+	}
+	//! False when the scan has to return and will be called again, with `work` done by then.
+	template <class WORK>
+	bool Do(ClientContext &context, TableFunctionInput &input, WORK work) {
+		if (!started) {
+			started = true;
+			Start(std::move(work));
+		}
+		return Ready(context, input);
+	}
+	static unique_ptr<GlobalTableFunctionState> Init(ClientContext &, TableFunctionInitInput &) {
+		return make_uniq<QuackapiBackgroundWait>();
+	}
+
+private:
+	bool started = false;
+};
 
 //===--------------------------------------------------------------------===//
 // quackapi_serve([port[, host]]) — start serving registered routes
@@ -263,8 +342,8 @@ struct ServeBindData : public TableFunctionData {
 	bool block = false;
 	//! Register the definitions saved in the database file before listening.
 	bool restore = false;
-	//! First Exec emitted listen_url; second Exec blocks when block=true.
-	bool started = false;
+	//! With block=true in an explicit transaction: the second Exec waits.
+	shared_ptr<QuackapiServerWait> wait;
 	bool finished = false;
 	int64_t request_ring = 10000;
 };
@@ -460,7 +539,8 @@ static void BindTraceOptions(TableFunctionBindInput &input, QuackapiTraceOptions
 	for (auto &parameter : input.named_parameters) {
 		auto name = StringUtil::Lower(parameter.first.GetIdentifierName());
 		auto &value = parameter.second;
-		if (name != "otlp_endpoint" && name != "otlp_headers" && name != "trace_sample" && name != "service_name") {
+		if (name != "otlp_endpoint" && name != "otlp_headers" && name != "trace_sample" && name != "service_name" &&
+		    name != "service_version") {
 			continue;
 		}
 		if (value.IsNull()) {
@@ -481,6 +561,8 @@ static void BindTraceOptions(TableFunctionBindInput &input, QuackapiTraceOptions
 			if (!(trace.sample_rate >= 0 && trace.sample_rate <= 1)) {
 				throw InvalidInputException("quackapi_serve: trace_sample must be between 0 and 1");
 			}
+		} else if (name == "service_version") {
+			trace.service_version = value.GetValue<string>();
 		} else {
 			trace.service_name = value.GetValue<string>();
 		}
@@ -514,6 +596,7 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 		throw InvalidInputException("quackapi_serve: request_ring must be between 0 and 1000000");
 	}
 	BindTraceOptions(input, bind_data->limits.trace);
+	ReadNamed(input, "server_timing", bind_data->limits.server_timing);
 	auto access_entry = input.named_parameters.find("access_log");
 	if (access_entry != input.named_parameters.end()) {
 		bind_data->access_log = AccessLogValueString(access_entry->second);
@@ -629,12 +712,14 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 	if (bind_data.finished) {
 		return;
 	}
-	// Phase 2: listen_url already emitted; hold until stop / signal.
-	if (bind_data.started) {
-		if (bind_data.block) {
-			QuackapiBlockUntilStopped(context, bind_data.port);
+	if (bind_data.wait) {
+		auto &scan = data_p.global_state->Cast<QuackapiBackgroundWait>();
+		auto wait = bind_data.wait;
+		if (scan.Do(context, data_p, [&context, wait]() { wait->Wait(context); })) {
+			bind_data.finished = true;
+			bind_data.wait.reset();
+			data_p.async_result = AsyncResultType::FINISHED;
 		}
-		bind_data.finished = true;
 		return;
 	}
 	if (bind_data.restore) {
@@ -707,6 +792,7 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		throw InvalidInputException("quackapi already serving on %s:%d", bind_data.host, bind_data.port);
 	}
 	QuackapiStopWithShell(context);
+	auto wait = bind_data.block ? make_uniq<QuackapiServerWait>(context, bind_data.port) : nullptr;
 	QuackapiRunStartHooks(context, bind_data.host, bind_data.port);
 	try {
 		state.StartServer(*context.db, bind_data.host, bind_data.port, opts);
@@ -722,11 +808,15 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 	}
 	output.SetValue(0, 0, Value(listen_url));
 	output.SetChildCardinality(1);
-	bind_data.started = true;
-	// Emit listen_url now; block on the next Exec so the row reaches the client
-	// before we hold the query open (supervised-process / launchd recipe).
-	if (!bind_data.block) {
-		bind_data.finished = true;
+	if (wait && !context.transaction.IsAutoCommit()) {
+		// The transaction ends with the caller's COMMIT, and this query has to wait before that.
+		bind_data.wait = std::move(wait);
+		return;
+	}
+	bind_data.finished = true;
+	if (wait) {
+		context.registered_state->GetOrCreate<QuackapiWaitAfterCommit>(QuackapiWaitAfterCommit::KEY)
+		    ->Add(std::move(wait));
 	}
 }
 
@@ -737,6 +827,9 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 struct StopBindData : public TableFunctionData {
 	bool wait = false;
 	int32_t port = 0; // 0 = all
+	bool wait_for_hooks = false;
+	bool waiting = false;
+	string message;
 	bool finished = false;
 };
 
@@ -762,16 +855,10 @@ static unique_ptr<FunctionData> StopBind(ClientContext &, TableFunctionBindInput
 	return std::move(bind_data);
 }
 
-static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<StopBindData>();
-	if (bind_data.finished) {
-		return;
-	}
+static string StopServers(ClientContext &context, const StopBindData &bind_data, bool wait_for_hooks) {
 	auto &state = QuackapiState::Get(*context.db);
 	string message;
 	if (bind_data.wait) {
-		if (InsideRequest(context))
-			throw InvalidInputException("Blocking shutdown must run outside HTTP and self-dispatch");
 		state.Shutdown();
 		message = "Drained all quackapi servers and native SQL calls";
 	} else if (bind_data.port == 0) {
@@ -784,15 +871,41 @@ static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 	}
 	// Connections that wait for a next request go back to their pools. A server that is still running takes new ones.
 	state.KeptConnections().CloseAll(context);
-	// The caller may close the database next, and the stop hooks need it. A request cannot wait for its own server.
-	auto hooks = state.SnapshotHooks();
-	if (!InsideRequest(context) &&
-	    std::any_of(hooks.begin(), hooks.end(), [](const QuackapiHook &hook) { return hook.on_stop; })) {
+	if (wait_for_hooks) {
 		state.WaitForStoppedServers(bind_data.port);
 	}
-	output.SetValue(0, 0, Value(message));
+	return message;
+}
+
+static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &bind_data = data_p.bind_data->CastNoConst<StopBindData>();
+	if (bind_data.finished) {
+		data_p.async_result = AsyncResultType::FINISHED;
+		return;
+	}
+	if (!bind_data.waiting) {
+		const bool inside_request = InsideRequest(context);
+		if (bind_data.wait && inside_request) {
+			throw InvalidInputException("Blocking shutdown must run outside HTTP and self-dispatch");
+		}
+		// The caller may close the database next, and the stop hooks need it. A request cannot wait for its own server.
+		auto hooks = QuackapiState::Get(*context.db).SnapshotHooks();
+		bind_data.wait_for_hooks =
+		    !inside_request &&
+		    std::any_of(hooks.begin(), hooks.end(), [](const QuackapiHook &hook) { return hook.on_stop; });
+		bind_data.waiting = bind_data.wait || bind_data.wait_for_hooks;
+	}
+	if (!bind_data.waiting) {
+		bind_data.message = StopServers(context, bind_data, false);
+	} else if (!data_p.global_state->Cast<QuackapiBackgroundWait>().Do(context, data_p, [&context, &bind_data]() {
+		           bind_data.message = StopServers(context, bind_data, bind_data.wait_for_hooks);
+	           })) {
+		return;
+	}
+	output.SetValue(0, 0, Value(bind_data.message));
 	output.SetChildCardinality(1);
 	bind_data.finished = true;
+	data_p.async_result = AsyncResultType::HAVE_MORE_OUTPUT;
 }
 
 //===--------------------------------------------------------------------===//
@@ -805,6 +918,7 @@ struct WaitBindData : public TableFunctionData {
 	//! Negative = wait forever (until accepting or interrupt).
 	int64_t timeout_ms = -1;
 	string host = "127.0.0.1";
+	bool ready = false;
 	bool finished = false;
 };
 
@@ -833,48 +947,44 @@ static unique_ptr<FunctionData> WaitBind(ClientContext &, TableFunctionBindInput
 	return std::move(bind_data);
 }
 
-static void WaitExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<WaitBindData>();
-	if (bind_data.finished) {
-		return;
-	}
+static void WaitForPort(ClientContext &context, WaitBindData &bind_data) {
 	const QuackapiSignalScope signals;
 	// Prefer the in-process host when this DB already started the server.
-	string host = bind_data.host;
 	string registered_host;
 	if (QuackapiState::Get(*context.db).GetServerHost(bind_data.port, registered_host) && !registered_host.empty()) {
-		host = registered_host;
+		bind_data.host = registered_host;
 	}
-
 	const auto deadline = bind_data.timeout_ms < 0
 	                          ? std::chrono::steady_clock::time_point::max()
 	                          : std::chrono::steady_clock::now() + std::chrono::milliseconds(bind_data.timeout_ms);
-	bool ready = false;
-	while (true) {
+	while (!signals.Signalled()) {
 		if (context.IsInterrupted()) {
 			throw InterruptException();
 		}
-		if (signals.Signalled()) {
-			break;
-		}
-		if (QuackapiPortIsAccepting(host, bind_data.port)) {
-			ready = true;
-			break;
-		}
-		if (std::chrono::steady_clock::now() >= deadline) {
+		bind_data.ready = QuackapiPortIsAccepting(bind_data.host, bind_data.port);
+		if (bind_data.ready || std::chrono::steady_clock::now() >= deadline) {
 			break;
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(25));
 	}
+}
 
-	output.SetValue(0, 0, Value::BOOLEAN(ready));
-	if (ready) {
-		output.SetValue(1, 0, Value(StringUtil::Format("http://%s:%d", host, bind_data.port)));
-	} else {
-		output.SetValue(1, 0, Value());
+static void WaitExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &bind_data = data_p.bind_data->CastNoConst<WaitBindData>();
+	if (bind_data.finished) {
+		data_p.async_result = AsyncResultType::FINISHED;
+		return;
 	}
+	if (!data_p.global_state->Cast<QuackapiBackgroundWait>().Do(
+	        context, data_p, [&context, &bind_data]() { WaitForPort(context, bind_data); })) {
+		return;
+	}
+	output.SetValue(0, 0, Value::BOOLEAN(bind_data.ready));
+	output.SetValue(
+	    1, 0, bind_data.ready ? Value(StringUtil::Format("http://%s:%d", bind_data.host, bind_data.port)) : Value());
 	output.SetChildCardinality(1);
 	bind_data.finished = true;
+	data_p.async_result = AsyncResultType::HAVE_MORE_OUTPUT;
 }
 
 //===--------------------------------------------------------------------===//
@@ -1280,7 +1390,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// All logging / health / server SETs ON by default; every knob overridable.
 	// Also carries compression + compression_min_bytes + http_client.
 	TableFunctionSet serve_set("quackapi_serve");
-	TableFunction serve("quackapi_serve", {LogicalType::INTEGER}, ServeExec, ServeBind);
+	TableFunction serve("quackapi_serve", {LogicalType::INTEGER}, ServeExec, ServeBind, QuackapiBackgroundWait::Init);
 	AddNamedParameter(serve, "host", LogicalType::VARCHAR);
 	AddNamedParameter(serve, "static_dir", LogicalType::VARCHAR);
 	AddEdgeParameters(serve);
@@ -1326,6 +1436,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	AddNamedParameter(serve, "otlp_headers", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
 	AddNamedParameter(serve, "trace_sample", LogicalType::DOUBLE);
 	AddNamedParameter(serve, "service_name", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "service_version", LogicalType::VARCHAR);
+	AddNamedParameter(serve, "server_timing", LogicalType::BOOLEAN);
 	AddNamedParameter(serve, "job_workers", LogicalType::INTEGER);
 	AddNamedParameter(serve, "max_queued_jobs", LogicalType::BIGINT);
 	serve_set.AddFunction(serve);
@@ -1334,7 +1446,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// quackapi_stop() / quackapi_stop(port)
 	TableFunctionSet stop_set("quackapi_stop");
-	TableFunction stop("quackapi_stop", {LogicalType::INTEGER}, StopExec, StopBind);
+	TableFunction stop("quackapi_stop", {LogicalType::INTEGER}, StopExec, StopBind, QuackapiBackgroundWait::Init);
 	AddNamedParameter(stop, "wait", LogicalType::BOOLEAN);
 	stop_set.AddFunction(stop);
 	stop_set.AddFunction(WithoutPositionalArguments(stop));
@@ -1342,7 +1454,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	// quackapi_wait(port) / quackapi_wait(port, timeout_ms) — readiness probe
 	TableFunctionSet wait_set("quackapi_wait");
-	TableFunction wait1("quackapi_wait", {LogicalType::INTEGER}, WaitExec, WaitBind);
+	TableFunction wait1("quackapi_wait", {LogicalType::INTEGER}, WaitExec, WaitBind, QuackapiBackgroundWait::Init);
 	AddNamedParameter(wait1, "host", LogicalType::VARCHAR);
 	AddNamedParameter(wait1, "timeout_ms", LogicalType::BIGINT);
 	wait_set.AddFunction(wait1);

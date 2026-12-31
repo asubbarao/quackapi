@@ -1,4 +1,5 @@
 #include "quackapi_http_fetch.hpp"
+#include "quackapi_fetch_threads.hpp"
 #include "quackapi_http_retry.hpp"
 #include "quackapi_queue.hpp"
 #include "quackapi_lane.hpp"
@@ -324,14 +325,12 @@ struct ScopedOutboundContext {
 	ClientContext *previous;
 };
 
-constexpr idx_t MAX_IDLE_PER_HOST = 64;
-constexpr idx_t MAX_IDLE_TOTAL = 256;
+// About as many as are in use at the same time (quackapi_fetch_threads.cpp), or every burst would open connections only
+// to close them again.
+constexpr idx_t MAX_IDLE_PER_HOST = 256;
+constexpr idx_t MAX_IDLE_TOTAL = 512;
 constexpr idx_t MAX_POOL_HOSTS = 256;
 constexpr auto IDLE_POOL_TTL = std::chrono::minutes(5);
-// Concurrency cap when one chunk carries many independent calls. Kept at or below
-// MAX_IDLE_PER_HOST so a fan-out cannot dial more sockets than the pool will keep,
-// which would turn every burst into a churn of one-shot connections.
-constexpr idx_t MAX_OUTBOUND_FANOUT = 32;
 // Read/write: LLM upstreams are slow; the caller cancels. Connect stays short so
 // a dead peer (or CI loopback after stop) fails fast instead of parking a worker.
 constexpr time_t OUTBOUND_TIMEOUT_SECONDS = 600;
@@ -1230,24 +1229,6 @@ struct ScopedOutboundDeadline {
 	std::chrono::steady_clock::time_point previous;
 };
 
-//! Scalar callbacks cannot yield a pipeline. Their compatibility adapter uses
-//! the engine's async pool and participates in its drain instead of owning OS threads.
-class OutboundExecutorTask : public BaseExecutorTask {
-public:
-	OutboundExecutorTask(TaskExecutor &executor, std::function<void()> work)
-	    : BaseExecutorTask(executor), work(std::move(work)) {
-	}
-	void ExecuteTask() override {
-		work();
-	}
-	string TaskType() const override {
-		return "QuackapiOutbound";
-	}
-
-private:
-	std::function<void()> work;
-};
-
 //! Issue one independent outbound call per row of a chunk, CONCURRENTLY.
 //!
 //! Why this exists: these are scalar functions, so a chunk can carry up to
@@ -1294,82 +1275,35 @@ void FanOutRequests(ClientContext &context, const vector<bool> &skip, const vect
 			active++;
 		}
 	}
-	auto run_all = [&]() {
-		for (;;) {
-			context.BlockingInterruptCheck();
+	// Each piece of work is one row: the next whose lane has room.
+	QuackapiFetchAtOnce(active, [&](idx_t) {
+		while (!context.IsInterrupted()) {
 			idx_t row;
 			QuackapiLaneTurn turn;
 			std::chrono::steady_clock::time_point look_again;
-			bool found;
 			{
 				std::lock_guard<std::mutex> guard(line_mutex);
 				if (line.Empty()) {
 					return;
 				}
-				found = line.Next(row, turn, look_again);
-				if (!found && std::chrono::steady_clock::now() >= deadline) {
-					for (auto &rest : line.TakeRest()) {
-						out[rest.first] = NotSent(*rest.second);
+				if (!line.Next(row, turn, look_again)) {
+					if (std::chrono::steady_clock::now() >= deadline) {
+						for (auto &rest : line.TakeRest()) {
+							out[rest.first] = NotSent(*rest.second);
+						}
+						return;
 					}
-					return;
+					row = DConstants::INVALID_INDEX;
 				}
 			}
-			if (found) {
+			if (row != DConstants::INVALID_INDEX) {
 				run_one(row);
-			} else {
-				std::this_thread::sleep_until(
-				    std::min(look_again, std::chrono::steady_clock::now() + std::chrono::milliseconds(5)));
+				return;
 			}
+			std::this_thread::sleep_until(
+			    std::min(look_again, std::chrono::steady_clock::now() + std::chrono::milliseconds(5)));
 		}
-	};
-	if (active <= 1) {
-		run_all();
-		context.BlockingInterruptCheck();
-		return;
-	}
-
-	const idx_t n_tasks = active < MAX_OUTBOUND_FANOUT ? active : MAX_OUTBOUND_FANOUT;
-	std::mutex running_mutex;
-	std::condition_variable ended;
-	idx_t running = 0;
-	TaskExecutor executor(context, TaskSchedulerType::ASYNC);
-	// This thread is one of them.
-	for (idx_t t = 1; t < n_tasks; t++) {
-		executor.ScheduleTask(make_uniq<OutboundExecutorTask>(executor, [&]() {
-			struct Running {
-				std::mutex &mutex;
-				std::condition_variable &ended;
-				idx_t &count;
-				Running(std::mutex &mutex_p, std::condition_variable &ended_p, idx_t &count_p)
-				    : mutex(mutex_p), ended(ended_p), count(count_p) {
-					std::lock_guard<std::mutex> guard(mutex);
-					count++;
-				}
-				~Running() {
-					std::lock_guard<std::mutex> guard(mutex);
-					count--;
-					ended.notify_all();
-				}
-			} scope(running_mutex, ended, running);
-			run_all();
-		}));
-	}
-	std::exception_ptr failure;
-	try {
-		run_all();
-	} catch (...) {
-		failure = std::current_exception();
-	}
-	{
-		// No row is left, so a task that starts now ends at once. WorkOnTasks() would burn a core until the last
-		// answer.
-		std::unique_lock<std::mutex> guard(running_mutex);
-		ended.wait(guard, [&]() { return running == 0; });
-	}
-	executor.WorkOnTasks();
-	if (failure) {
-		std::rethrow_exception(failure);
-	}
+	});
 	context.BlockingInterruptCheck();
 }
 
@@ -1590,6 +1524,9 @@ struct FetchTableGlobalState : public GlobalTableFunctionState {
 	OutboundRequest request;
 	bool ready = false;
 	bool finished = false;
+	ErrorData failure;
+	//! Runs `perform`. Last, so that it has ended before the others go.
+	QuackapiFetchInBackground waiting;
 };
 
 void AsyncReceiptExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
@@ -1599,28 +1536,41 @@ void AsyncReceiptExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		data_p.async_result = AsyncResultType::FINISHED;
 		return;
 	}
-	// A resumed scan arrives only after the previously scheduled step finished.
-	while (!state.ready) {
-		vector<unique_ptr<AsyncTask>> tasks;
-		tasks.push_back(make_uniq<CallbackAsyncTask>([&state, &context]() {
-			auto &request = state.request;
-			const auto deadline = QuackapiContextDeadline(context);
-			ScopedOutboundDeadline scoped(deadline);
-			ScopedOutboundContext context_scope(context);
-			QuackapiLaneTurn turn;
-			if (request.lane.turn &&
-			    !QuackapiWaitForTurn(
-			        request.lane.turn, deadline, [&]() { return context.IsInterrupted(); }, turn)) {
-				state.receipt = NotSent(*request.lane.turn);
-			} else {
-				state.receipt = request.Perform(context, *context.db);
-			}
-			state.ready = true;
-		}));
-		auto pending = AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
-		if (data_p.HandleBlocked(pending)) {
-			return;
+	auto perform = [&state, &context]() {
+		auto &request = state.request;
+		const auto deadline = QuackapiContextDeadline(context);
+		ScopedOutboundDeadline scoped(deadline);
+		ScopedOutboundContext context_scope(context);
+		QuackapiLaneTurn turn;
+		if (request.lane.turn && !QuackapiWaitForTurn(
+		                             request.lane.turn, deadline, [&]() { return context.IsInterrupted(); }, turn)) {
+			state.receipt = NotSent(*request.lane.turn);
+		} else {
+			state.receipt = request.Perform(context, *context.db);
 		}
+	};
+	if (!state.ready) {
+		if (data_p.interrupt_state && data_p.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR) {
+			const auto scan = *data_p.interrupt_state;
+			const bool started = state.waiting.Start([&state, perform, scan]() {
+				try {
+					perform();
+				} catch (std::exception &ex) {
+					state.failure = ErrorData(ex);
+				}
+				state.ready = true;
+				scan.Callback();
+			});
+			if (started) {
+				data_p.async_result = AsyncResultType::BLOCKED;
+				return;
+			}
+		}
+		perform();
+		state.ready = true;
+	}
+	if (state.failure.HasError()) {
+		state.failure.Throw();
 	}
 	context.BlockingInterruptCheck();
 	auto value = QuackapiReceiptValue(state.receipt);

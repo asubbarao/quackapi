@@ -1,6 +1,7 @@
 -- Puts the browser's wait for each request beside the server's time for it. Load it after your own routes.
 --
--- 1. Every answer carries its request ID in a Server-Timing header, the one answer header a page's timings show.
+-- 1. With quackapi_serve(..., server_timing := true), every answer carries its request ID in a Server-Timing header, the
+--    one answer header a page's timings show.
 -- 2. static/timings.js sends the browser's own timings of those requests to POST /browser-timings.
 -- 3. That route looks up the server's record of each request and keeps both in one row.
 
@@ -14,10 +15,6 @@ CREATE TABLE IF NOT EXISTS browser_timings (
   sql_ms DOUBLE,        -- of that, the handler's SQL
   bytes BIGINT, protocol VARCHAR
 );
-
-CREATE OR REPLACE MIDDLEWARE request_id_for_the_browser AFTER ALL AS
-SELECT true AS allow, NULL::INTEGER AS status, NULL::VARCHAR AS body,
-       'Server-Timing' AS header_name, concat('request;desc="', $request_id, '"') AS header_value;
 
 -- Anyone can call this route, so it only keeps timings of requests that this server answered, and one row for each.
 CREATE OR REPLACE ROUTE browser_timings_add POST '/browser-timings' STATUS 204 HIDDEN

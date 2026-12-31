@@ -22,7 +22,7 @@ being written. This page is about the connections underneath.
 | `quackapi_http_pool()` | per-origin `host, idle, dialed, reused` |
 | `quackapi_selfdispatch(sql)` | the receipt `quackapi_post` gives from an exec route, computed in-process — see [`quackapi_selfdispatch`](guide/sql-over-http.md#quackapi_selfdispatchsql-the-exec-route-without-http) |
 
-The pool retains at most 64 idle clients per origin, 256 idle clients overall,
+The pool retains at most 256 idle clients per origin, 512 idle clients overall,
 and 256 origin entries; overflow clients are not retained for reuse.
 
 The plain-HTTP client keeps connections across route executions. See

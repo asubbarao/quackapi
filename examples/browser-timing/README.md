@@ -44,7 +44,7 @@ speaks HTTP/1.1, so six charts wait for the first six.
 ## Use it in your own app
 
 1. Copy `timings.sql` next to your app and `static/timings.js` into your [static folder](../../docs/guide/static-files.md).
-2. After your routes: `.read timings.sql`.
+2. After your routes: `.read timings.sql`, and add `server_timing := true` to your `quackapi_serve` call.
 3. In each page: `<script src="/static/timings.js" defer></script>`.
 
 `browser_timings` has one row per request, with the page it came from. `browser_metrics` has the same numbers one per
@@ -53,22 +53,21 @@ one query can hold them next to numbers from elsewhere. `browser_metric_kinds` s
 
 ## How it works
 
-1. A [middleware](../../docs/MIDDLEWARE.md) puts the request ID in a `Server-Timing` header, the one answer header that
-   a page's own timings show.
+1. [`server_timing := true`](../../docs/guide/monitoring.md#timings-in-the-browser) puts the request ID in a
+   `Server-Timing` header, the one answer header that a page's own timings show.
 2. `timings.js` reads the browser's timings and sends them to `POST /browser-timings` every five seconds and when the
    page is hidden.
 3. That route looks the ID up in [`quackapi_requests()`](../../docs/guide/monitoring.md) and stores both sides.
 
 ## Good to know
 
-- **The middleware takes about 1 ms per request** (order lookup: 0.8 ms without it, 1.9 ms with it, one client, on a
-  4-core cloud machine). To pay it on some routes only, put them in a [group](../../docs/guide/groups.md) and write
-  `AFTER ALL GROUP <name>`.
+- **`server_timing` tells everyone how long the server took**, also people you don't know.
+  [What that gives away](../../docs/guide/monitoring.md#timings-in-the-browser).
 - **Anyone can post timings**, as with every page statistic. The route only keeps those of requests this server
   answered, once each, so nobody can fill the table with made-up requests. The numbers themselves can be made up.
 - `quackapi_requests()` remembers the last 10,000 requests. On a busy server raise `request_ring`, or timings arrive too
   late to find theirs.
 - Only requests to the page's own server are seen. Browsers hide the timings of other origins unless those send
   `Timing-Allow-Origin`, and the script skips them.
-- If your app sends a `Server-Timing` header of its own, add `request;desc="…"` to it instead of using the middleware.
+- A `Server-Timing` header that your app sends is kept beside this one.
 - Rows stay until you delete them: `DELETE FROM browser_timings WHERE received_at < now() - INTERVAL 30 DAY`.

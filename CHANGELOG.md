@@ -116,6 +116,9 @@ A third one, on the newest code:
 
 ### Added
 
+- `quackapi_serve(..., server_timing := true)` tells the browser's developer tools how long the server and its SQL took,
+  in a [`Server-Timing` header](docs/guide/monitoring.md#timings-in-the-browser).
+- `quackapi_serve(..., service_version := '1.4.2')` says in every trace which release it comes from.
 - `CREATE MOUNT … TO 'http://a:9000', 'http://b:9000'` shares requests between
   [several servers](docs/guide/from-fastapi.md#several-servers-behind-one-mount), leaves out one that is down and tries
   the next, without sending a write twice. `WITH (health = '/health')` asks them regularly.
@@ -514,6 +517,16 @@ and testing the code that no test reached ([#135]).
   check the certificate, whatever DuckDB's own setting says.
 - `quackapi_fetch` and mounts took `103 Early Hints` for the answer. The real one comes through now.
 - `quackapi_fetch` shows an unusual status such as 999 as it is, where it was 0.
+- `quackapi_serve(..., block := true)` kept a transaction open for as long as it served. After updates, DuckDB could not
+  clean up, its log grew without end, and `CHECKPOINT` was refused. The query now waits after its transaction has ended.
+- A start without internet access took 8 to 10 seconds, and minutes where a firewall drops packets, because quackapi
+  tried to download `curl_httpfs` many times. It takes 3 seconds at most now, and next to nothing when the connection is
+  refused.
+- Calls to other services from many requests at once waited for each other: DuckDB's 16 `async_threads` made all of
+  them. They have [threads of their own](docs/guide/call-other-services.md#how-many-calls-at-once) now, and a request
+  that waits for another service no longer uses a processor core for that.
+- An idle server with `block := true` used a whole processor core, as did `quackapi_wait` and
+  `quackapi_stop(wait := true)` while they waited.
 - A streamed answer (`FORMAT sse`, `stream := true`) that DuckDB was still working on ended after `query_timeout_ms` in
   total. That limits the wait for each piece, as documented, so a stream can go on for hours.
 - `FORMAT sse` on a busy server, or with `threads = 1`, held events back until many had come together.

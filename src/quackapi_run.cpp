@@ -1,4 +1,5 @@
 #include "quackapi_run.hpp"
+#include "quackapi_background_scan.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -454,83 +455,7 @@ unique_ptr<RunBindData> ReadCall(TableFunctionBindInput &input) {
 	return bind;
 }
 
-//! Runs a program on a thread of its own, because one that waits would take a DuckDB thread from all other queries.
-//! The scan is parked until there is something to read.
-class BackgroundRun : public GlobalTableFunctionState {
-public:
-	~BackgroundRun() override {
-		D_ASSERT(!thread.joinable());
-	}
-
-	//! True when there are results or the program has ended. False when the scan has to return and will be called
-	//! again.
-	bool Ready(ClientContext &context, TableFunctionInput &input) {
-		std::unique_lock<std::mutex> guard(mutex);
-		if (!HasResults() && !ended) {
-			if (input.interrupt_state && input.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR) {
-				waiting = make_uniq<InterruptState>(*input.interrupt_state);
-				input.async_result = AsyncResultType::BLOCKED;
-				return false;
-			}
-			changed.wait(guard, [&]() { return HasResults() || ended; });
-		}
-		guard.unlock();
-		context.BlockingInterruptCheck();
-		if (failure.HasError()) {
-			failure.Throw();
-		}
-		return true;
-	}
-
-protected:
-	template <class WORK>
-	void Start(WORK work) {
-		thread = std::thread([this, work]() {
-			ErrorData error;
-			try {
-				work();
-			} catch (std::exception &ex) {
-				error = ErrorData(ex);
-			}
-			std::unique_lock<std::mutex> guard(mutex);
-			failure = std::move(error);
-			ended = true;
-			Notify(guard);
-		});
-	}
-	//! For destructors: what the thread uses belongs to the subclass.
-	void Stop() {
-		abandoned = true;
-		if (thread.joinable()) {
-			thread.join();
-		}
-	}
-	//! Lets the scan go on. Lets go of the lock.
-	void Notify(std::unique_lock<std::mutex> &guard) {
-		auto scan = std::move(waiting);
-		changed.notify_all();
-		guard.unlock();
-		if (scan) {
-			scan->Callback();
-		}
-	}
-	virtual bool HasResults() const {
-		return false;
-	}
-
-	std::mutex mutex;
-	std::atomic<bool> abandoned {false};
-
-private:
-	std::condition_variable changed;
-	unique_ptr<InterruptState> waiting;
-	bool ended = false;
-	//! Set before `ended`, and not changed after.
-	ErrorData failure;
-	std::thread thread;
-};
-
-class ReceiptRun : public BackgroundRun {
+class ReceiptRun : public QuackapiBackgroundScan {
 public:
 	ReceiptRun(ClientContext &context, RunCall call_p) : call(std::move(call_p)) {
 		const auto max_bytes = MaxOutputBytes(context);
@@ -555,7 +480,7 @@ struct OutputLine {
 	Value exit_code = Value(LogicalType::INTEGER);
 };
 
-class LinesRun : public BackgroundRun {
+class LinesRun : public QuackapiBackgroundScan {
 public:
 	LinesRun(ClientContext &context, RunCall call_p) : call(std::move(call_p)) {
 		const auto max_bytes = MaxOutputBytes(context);

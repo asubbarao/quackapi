@@ -90,8 +90,8 @@ FROM quackapi_post('https://example.com/api', '{"n":42}', content_type := 'appli
 FROM quackapi_selfdispatch('SELECT 42 AS answer');
 ```
 
-They emit the receipt fields as columns. HTTP tasks run on DuckDB's `async_threads`
-pool; submitted SQL advances through native query tasks and completion. The scalar
+They emit the receipt fields as columns. HTTP calls run on threads
+of their own, see [how many at once](call-other-services.md#how-many-calls-at-once); submitted SQL advances through native query tasks and completion. The scalar
 forms retain row-wise NULL handling and the existing STRUCT result. Native VARIANT
 objects, arrays, scalars, and nulls serialize as JSON values rather than display
 strings. `quackapi_post` sends the supplied body text unchanged; it does not

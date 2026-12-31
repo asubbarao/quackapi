@@ -18,7 +18,7 @@ check = Checks()
 
 
 def request_id(answer):
-    return re.fullmatch(r'request;desc="([^"]+)"', answer.headers["Server-Timing"])[1]
+    return re.fullmatch(r'request;desc="([^"]+)";dur=[\d.]+(, sql;dur=[\d.]+)?', answer.headers["Server-Timing"])[1]
 
 
 def timing(request, **parts):

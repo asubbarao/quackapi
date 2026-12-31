@@ -6,7 +6,7 @@ Every function and setting quackapi adds to DuckDB. Run `LOAD quackapi;` first.
 
 ## Server lifecycle
 
-### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reload := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, job_workers := …, max_queued_jobs := …, docs := …, api_title := …, api_version := …, api_description := …, openapi := …, docs_url := …, redoc_url := …, openapi_url := …, docs_assets := …, swagger_ui_parameters := …, cors_credentials := …, cors_methods := …, cors_headers := …, cors_expose_headers := …, cors_max_age := …, trusted_hosts := …, https_redirect := …, security_headers := …, hide_errors := …, strict_content_type := …, drain_timeout_sec := …, error_format := …)`
+### `quackapi_serve([port], host := …, static_dir := …, cors_origins := …, memory_limit := …, log_level := …, slow_request_ms := …, log_headers := …, log_query := …, request_ring := …, access_log := …, enable_logging := …, health_routes := …, threads := …, preserve_insertion_order := …, enable_http_metadata_cache := …, worker_threads := …, keep_alive_max_count := …, keep_alive_timeout_sec := …, read_timeout_sec := …, write_timeout_sec := …, compression := …, compression_min_bytes := …, http_client := …, block := …, restore := …, reload := …, reuse_port := …, trusted_proxies := …, admin_auth := …, admin_claim := …, query_timeout_ms := …, max_response_bytes := …, max_request_bytes := …, cancel_on_disconnect := …, max_pending_requests := …, max_streams := …, handler_cache := …, job_workers := …, max_queued_jobs := …, docs := …, api_title := …, api_version := …, api_description := …, openapi := …, docs_url := …, redoc_url := …, openapi_url := …, docs_assets := …, swagger_ui_parameters := …, cors_credentials := …, cors_methods := …, cors_headers := …, cors_expose_headers := …, cors_max_age := …, trusted_hosts := …, https_redirect := …, security_headers := …, hide_errors := …, strict_content_type := …, drain_timeout_sec := …, error_format := …, otlp_endpoint := …, otlp_headers := …, trace_sample := …, service_name := …, service_version := …, server_timing := …)`
 
 The former `pg_dsn` / `quackapi_pg_dsn` native adapter is removed. Nonempty
 legacy settings fail explicitly; use DuckDB's `postgres` extension and an
@@ -41,7 +41,9 @@ SELECT * FROM quackapi_serve(8000, block := true);
 **`block`:** default `false` — serve returns immediately after bind (backward compatible).
 With `block := true`, the query emits `listen_url` then waits until `quackapi_stop`
 (or SIGINT/SIGTERM / query interrupt). It returns once the requests that were running have finished; SIGTERM
-stops every server of the process. Prefer this over shell `sleep` / `lsof` keepalive loops.
+stops every server of the process. Prefer this over shell `sleep` / `lsof` keepalive loops. It waits after its own
+transaction has ended. Between `BEGIN` and `COMMIT` that transaction stays open while it serves, and DuckDB can then not
+clean up after updates or move its log into the database file, so don't put it there.
 
 **`restore`:** default `false` — `true` first brings back the definitions that `quackapi_save()` keeps in the
 database file. See [Keep your API after a restart](../guide/after-a-restart.md).
@@ -57,6 +59,12 @@ serve the same port and the kernel spreads connections over them (`SO_REUSEPORT`
 them, the client address comes from `X-Forwarded-For`; it is what `RATE LIMIT ... BY ip`, `$client_ip` in middleware and
 the access log use. See [HTTPS](../guide/https.md#what-trusted_proxies-accepts).
 
+**`server_timing`:** default `false`. With `true`, every answer has a `Server-Timing` header with the request ID, the
+server's time and the time of the handler's SQL. [What it tells a stranger](../guide/monitoring.md#timings-in-the-browser).
+
+**`otlp_endpoint`, `otlp_headers`, `trace_sample`, `service_name`, `service_version`:** where traces go and how this
+server is called there. See [OpenTelemetry traces](../guide/monitoring.md#opentelemetry-traces).
+
 **`admin_auth`, `admin_claim`:** without `admin_auth` there is no admin page. With the name of a `CREATE AUTH` scheme,
 `/quackapi/admin` lets in its keys or tokens that have the claim `admin_claim := 'name=value'`, such as `'scope=admin'`.
 Each option needs the other. See [the admin page](../guide/admin-page.md).
@@ -66,8 +74,9 @@ Each option needs the other. See [the admin page](../guide/admin-page.md).
 **Outbound HTTP client:** default `auto` INSTALL/LOADs community `curl_httpfs` and sets
 `httpfs_client_implementation='curl'` (connection pool, HTTP/2, async). If unavailable
 (Windows/WASM/offline), logs `quackapi.http_client=httplib reason=curl_httpfs_unavailable`
-and continues. Override with `http_client := 'httplib'` or `SET quackapi_http_client`: quackapi then installs
-nothing and leaves the choice of client to DuckDB.
+and continues. A start without internet access waits at most a few seconds for that. Override with
+`http_client := 'httplib'` or `SET quackapi_http_client`: quackapi then installs nothing and leaves the choice of client
+to DuckDB.
 Inbound server remains httplib. See [curl_httpfs.md](../curl_httpfs.md).
 
 **Start log:** one line with the address on stderr. `log_level := 'debug'` also lists every setting that the server

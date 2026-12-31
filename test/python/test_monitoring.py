@@ -3,6 +3,7 @@
 Usage: python test/python/test_monitoring.py DUCKDB_BINARY QUACKAPI_EXTENSION
 """
 
+import http.client
 import json
 import re
 import sys
@@ -128,7 +129,7 @@ def test_caller_trace_is_continued_and_exported(shell):
     check(path == "/v1/traces" and headers["Content-Type"] == "application/json", f"request: {path} {headers}")
     check(headers.get("X-Collector-Key") == "k1", f"otlp_headers: {headers}")
     resource = json.loads(body)["resourceSpans"][0]["resource"]
-    check(attributes(resource) == {"service.name": "shop"}, f"resource: {resource}")
+    check(attributes(resource) == {"service.name": "shop", "service.version": "1.4.2"}, f"resource: {resource}")
     everything = b"".join(body for _, _, body in Collector.received)
     for private in (b"hunter2", b"/trace/9", b"SELECT", b"127.0.0.1"):
         check(private not in everything, f"{private} was exported")
@@ -161,6 +162,43 @@ def test_collector_down_loses_traces_only(shell):
     check("k1" not in json.dumps(status), "the status shows no credentials")
     check(get("/item/2")[0] == 200, "requests go on")
     Collector.status = 200
+
+
+def timings(headers):
+    """The entries of Server-Timing by name, as (description, milliseconds)."""
+    entries = {}
+    for entry in (headers["Server-Timing"] or "").split(", "):
+        name, *rest = entry.split(";")
+        values = dict(value.split("=", 1) for value in rest)
+        entries[name] = (values.get("desc", "").strip('"'), float(values.get("dur", "nan")))
+    return entries
+
+
+def test_server_timing(shell):
+    check(get("/rows")[1]["Server-Timing"] is None, "off unless asked for")
+    shell.query("FROM quackapi_stop()")
+    serve(shell, "server_timing := true, max_request_bytes := 1000")
+    _, headers, _ = get("/slow")
+    seen = timings(headers)
+    row = requests(shell, f"request_id = '{headers['X-Request-ID']}'")[0]
+    sql = row["sql_prepare_ms"] + row["sql_execute_ms"]
+    check(seen["request"][0] == headers["X-Request-ID"], f"the request ID: {headers}")
+    check(sql > 5 and abs(seen["sql"][1] - sql) < 0.01, f"the time of the SQL: {seen}, {row}")
+    check(row["duration_ms"] <= seen["request"][1] < row["duration_ms"] + 50, f"all of the time: {seen}, {row}")
+    for path, status in (("/nope", 404), ("/item/x", 422), ("/openapi.json", 200), ("/ndjson", 200)):
+        found, headers, _ = get(path)
+        seen = timings(headers)
+        check(found == status and seen["request"][0] == headers["X-Request-ID"], f"{path}: {headers}")
+        check("sql" not in seen or path == "/ndjson", f"{path} ran no SQL: {seen}")
+    # A client chooses its ID, and must not end the quotes with it.
+    _, headers, _ = get("/item/1", {"X-Request-ID": 'a"b\\c, sql;dur=9'})
+    check(headers["Server-Timing"].startswith('request;desc="a\\"b\\\\c,sql;dur=9";dur='), f"quotes: {headers}")
+    connection = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    connection.request("POST", "/item/1", b"x" * 5000)
+    response = connection.getresponse()
+    check(response.status == 413 and 0 <= timings(response.headers)["request"][1] < 5000, f"{response.headers}")
+    shell.query("FROM quackapi_stop()")
+    serve(shell)
 
 
 def test_metrics(shell):
@@ -271,7 +309,7 @@ def serve(shell, options=""):
     shell.query(
         f"""FROM quackapi_serve({PORT}, host := '127.0.0.1', access_log := false,
 otlp_endpoint := 'http://127.0.0.1:{COLLECTOR_PORT}', otlp_headers := MAP {{'X-Collector-Key': 'k1'}},
-service_name := 'shop'{', ' + options if options else ''})"""
+service_name := 'shop', service_version := '1.4.2'{', ' + options if options else ''})"""
     )
     check(shell.query(f"FROM quackapi_wait({PORT}, 10000)")[0]["ready"], "server did not become ready")
 
@@ -293,6 +331,8 @@ CREATE AUTH scraper AS API_KEY;
 SELECT * FROM quackapi_add_api_key('scraper', 'metrics-key', 'prometheus');
 CREATE ROUTE item GET '/item/:id' AS SELECT $id::INTEGER AS id;
 CREATE ROUTE rows GET '/rows' AS SELECT i FROM numbers;
+CREATE ROUTE slow GET '/slow' AS SELECT count(DISTINCT hash(i, j)) AS n FROM numbers, range(20000) t(j);
+CREATE ROUTE ndjson GET '/ndjson' FORMAT ndjson AS SELECT i FROM numbers;
 CREATE ROUTE trace GET '/trace/:id' AS SELECT $trace_id AS trace_id, $span_id AS span_id;
 CREATE ROUTE metrics GET '/metrics' REQUIRE scraper AS SELECT quackapi_metrics_text() AS text;
 CREATE STREAM tail GET '/tail' REQUIRE scraper WITH (interval = '100ms') AS
@@ -313,6 +353,7 @@ SELECT coalesce($last_id::BIGINT, 0) + 1 AS sse_id, 'event' AS id"""
             test_next_poll_starts_at_the_last_event,
             test_stopping_ends_the_tail,
             test_sampling,
+            test_server_timing,
         ):
             test(shell)
             print("ok", test.__name__, flush=True)
