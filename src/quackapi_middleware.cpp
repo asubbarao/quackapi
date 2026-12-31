@@ -1,6 +1,7 @@
 #include "quackapi_middleware.hpp"
 #include "quackapi_answer.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 
@@ -311,6 +312,19 @@ bool QuackapiMiddlewareRegistry::Drop(const string &name) {
 	return false;
 }
 
+static bool RunsIn(const QuackapiMiddleware &middleware, QuackapiMiddlewarePhase phase) {
+	return middleware.phase == phase ||
+	       (phase == QuackapiMiddlewarePhase::AFTER && middleware.phase == QuackapiMiddlewarePhase::AFTER_ALL);
+}
+
+bool QuackapiMiddlewareRegistry::Has(QuackapiMiddlewarePhase phase, const string &group_name) {
+	std::lock_guard<std::mutex> lock(mutex);
+	return std::any_of(middlewares.begin(), middlewares.end(), [&](const QuackapiMiddleware &middleware) {
+		return RunsIn(middleware, phase) &&
+		       (middleware.group_name.empty() || StringUtil::CIEquals(middleware.group_name, group_name));
+	});
+}
+
 vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::Snapshot(QuackapiMiddlewarePhase phase,
                                                                 const string &group_name) {
 	std::lock_guard<std::mutex> lock(mutex);
@@ -318,9 +332,7 @@ vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::Snapshot(QuackapiMiddlewa
 	result.reserve(middlewares.size());
 	auto append_scope = [&](bool global) {
 		for (auto &middleware : middlewares) {
-			const bool runs = middleware.phase == phase || (phase == QuackapiMiddlewarePhase::AFTER &&
-			                                                middleware.phase == QuackapiMiddlewarePhase::AFTER_ALL);
-			if (runs &&
+			if (RunsIn(middleware, phase) &&
 			    (global ? middleware.group_name.empty() : StringUtil::CIEquals(middleware.group_name, group_name))) {
 				result.push_back(middleware);
 			}

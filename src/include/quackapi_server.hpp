@@ -493,10 +493,10 @@ private:
 	bool LetIntoMount(DatabaseInstance &db, const QuackapiMount &mount, const quackapi_httplib::Request &req,
 	                  quackapi_httplib::Response &res, QuackapiAuthResult &auth,
 	                  unique_ptr<QuackapiAuth> &checked) const;
-	//! Whether quackapi, and not the server behind it, decides about other sites that use a mount.
-	bool AnswersCors(const QuackapiMount &mount) const;
-	//! Whether nobody waits for the answer any more.
-	bool ClientGone(const quackapi_httplib::Request &req) const;
+	//! Whether this server decides about other sites here. Behind a mount without CORS, the other server does.
+	bool AnswersCors(const string &route_cors) const;
+	//! Whether an answer that nobody waits for any more ends early.
+	bool WatchesClient(const quackapi_httplib::Request &req) const;
 	void WatchMountHealth();
 	//! Answers a request that httplib refused while it read it, so that no route ever saw it.
 	void AnswerUnreadRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
