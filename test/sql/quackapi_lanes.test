@@ -13,12 +13,12 @@ CREATE LANE one WITH (at_once = 1);
 statement ok
 CREATE LANE wide WITH (at_once = 16);
 
-query IIII
-SELECT name, rate, at_once, free_now FROM quackapi_lanes() ORDER BY name;
+query IIIII
+SELECT name, rate, at_once, free_now, retry_refused FROM quackapi_lanes() ORDER BY name;
 ----
-one	NULL	1	1
-slow	2/300ms	NULL	2
-wide	NULL	16	16
+one	NULL	1	1	3
+slow	2/300ms	NULL	2	3
+wide	NULL	16	16	3
 
 statement error
 CREATE LANE one WITH (at_once = 2);
@@ -160,6 +160,15 @@ query III
 SELECT status, attempts, started_at IS NOT NULL FROM quackapi_get('http://127.0.0.1:29717/free', lane := 'one');
 ----
 200	1	true
+
+# Without retries the refusals come back.
+statement ok
+CREATE OR REPLACE LANE patient WITH (at_once = 8, retry_refused = 0);
+
+query I
+SELECT max(r.attempts) FROM (SELECT quackapi_get('http://127.0.0.1:29717/limited?k=' || i, lane := 'patient') AS r FROM range(4) t(i));
+----
+1
 
 # A lane that is replaced keeps count of what it started.
 statement ok

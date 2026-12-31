@@ -220,8 +220,17 @@ std::chrono::steady_clock::time_point QuackapiJobRunner::StartSqlJobs(const shar
 			places.free = std::max(0, queue.at_once - running);
 			running += places.free;
 		}
+		auto wanted = static_cast<size_t>(places.free);
+		if (gate && wanted > 0) {
+			// Others use the lane too, so no more turns are taken than there are jobs, even for a moment.
+			Connection con(*db);
+			auto waiting = Checked(con.Query(
+			    "SELECT count(*) FROM (FROM quackapi_jobs WHERE queue = " + QuackapiQuoteLiteral(queue.name) + " AND " +
+			    QuackapiJobsToClaim(*db) + " AND " + condition + " LIMIT " + std::to_string(wanted) + ")"));
+			wanted = waiting->Collection().GetValue(0, 0).GetValue<uint64_t>();
+		}
 		std::vector<QuackapiLaneTurn> turns;
-		while (turns.size() < static_cast<size_t>(places.free)) {
+		while (turns.size() < wanted) {
 			if (gate) {
 				std::chrono::steady_clock::time_point look_again;
 				if (!gate->TryStart(look_again)) {

@@ -37,7 +37,7 @@ struct QuackapiLane {
 	//! At most this many running. 0: as many as you like.
 	int64_t at_once = 0;
 	//! How often a call that the other server refused (429, or 503 with Retry-After) is sent again.
-	int64_t retry_refused = 0;
+	int64_t retry_refused = 3;
 
 	//! '10/1s', or an empty string.
 	string RateText() const;

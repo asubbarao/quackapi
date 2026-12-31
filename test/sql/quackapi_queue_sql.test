@@ -123,8 +123,11 @@ SELECT quackapi_post('http://127.0.0.1:29718/later', '{}').status;
 ----
 202
 
+# Looks every 100 ms until only job 41 waits, at most a minute.
 statement ok
-SELECT sleep_ms(3500);
+SELECT quackapi_selfdispatch([
+    'SELECT sleep_ms(100) FROM (SELECT count(*) AS n FROM quackapi_jobs WHERE status IN (''pending'', ''running'') AND id != 41) WHERE n > 0'
+    FOR i IN range(600)], timeout_ms := 5000);
 
 query III
 SELECT (SELECT count(*) FROM fired), (SELECT count(DISTINCT i) FROM fired), (SELECT count(*) FROM fired WHERE i = 100);
