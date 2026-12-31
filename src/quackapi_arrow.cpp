@@ -5,6 +5,7 @@
 #include "duckdb/common/arrow/arrow_type_extension.hpp"
 #include "duckdb/common/arrow/schema_metadata.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types/decimal.hpp"
@@ -28,8 +29,10 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 
 #include "quackapi_arrow_codecs.hpp"
+#include "quackapi_body_format.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_state.hpp"
+#include "quackapi_upload.hpp"
 
 namespace duckdb {
 
@@ -582,18 +585,21 @@ struct BodyScanFactory : public ArrowScanFactory {
 	shared_ptr<QuackapiArrowBody> body;
 };
 
-//! SELECT CAST(<column> AS <type>) AS <name>, ... FROM <source>. Without a source, NULLs and no rows.
-unique_ptr<TableRef> BodyColumns(const vector<QuackapiBodyColumn> &columns, unique_ptr<TableRef> source) {
+//! SELECT CAST(<column> AS <type>) AS <name>, ... FROM <source>, which is given as SQL or as `ref`. Without one, NULLs
+//! and no rows.
+unique_ptr<TableRef> BodyColumns(const vector<QuackapiBodyColumn> &columns, const string &source,
+                                 unique_ptr<TableRef> ref = nullptr) {
 	string sql = "SELECT ";
 	for (idx_t i = 0; i < columns.size(); i++) {
 		auto name = QuackapiQuoteIdentifier(columns[i].name);
-		sql += (i ? ", CAST(" : "CAST(") + (source ? name : string("NULL")) + " AS " + columns[i].type + ") AS " + name;
+		sql += (i ? ", CAST(" : "CAST(") + (source.empty() ? string("NULL") : name) + " AS " + columns[i].type +
+		       ") AS " + name;
 	}
 	auto parser = Parser::GetBuiltinParser();
-	parser.ParseQuery(sql + (source ? " FROM source" : " LIMIT 0"));
+	parser.ParseQuery(sql + (source.empty() ? string(" LIMIT 0") : " FROM " + source));
 	auto select = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
-	if (source) {
-		select->node->Cast<SelectNode>().from_table = std::move(source);
+	if (ref) {
+		select->node->Cast<SelectNode>().from_table = std::move(ref);
 	}
 	return make_uniq<SubqueryRef>(std::move(select));
 }
@@ -601,7 +607,11 @@ unique_ptr<TableRef> BodyColumns(const vector<QuackapiBodyColumn> &columns, uniq
 unique_ptr<TableRef> BodyBindReplace(ClientContext &context, TableFunctionBindInput &) {
 	auto state = context.registered_state->Get<QuackapiBodyState>(QuackapiBodyState::KEY);
 	if (!state) {
-		throw BinderException("quackapi_body() works only in the SQL of a route with BODY ARROW");
+		throw BinderException("quackapi_body() works only in the SQL of a route with BODY ARROW, CSV, NDJSON or "
+		                      "PARQUET");
+	}
+	if (state->file) {
+		return BodyColumns(state->columns, state->file->ScanSql(state->columns));
 	}
 	if (!state->body) {
 		if (state->columns.empty()) {
@@ -609,7 +619,7 @@ unique_ptr<TableRef> BodyBindReplace(ClientContext &context, TableFunctionBindIn
 			    "the columns of quackapi_body() are known only while a request is answered; name them "
 			    "with BODY ARROW (<name> <type>, ...)");
 		}
-		return BodyColumns(state->columns, nullptr);
+		return BodyColumns(state->columns, string());
 	}
 	auto scan = make_uniq<TableFunctionRef>();
 	scan->function = make_uniq<FunctionExpression>("arrow_scan_dumb", vector<unique_ptr<ParsedExpression>>());
@@ -617,7 +627,7 @@ unique_ptr<TableRef> BodyBindReplace(ClientContext &context, TableFunctionBindIn
 	if (state->columns.empty()) {
 		return std::move(scan);
 	}
-	return BodyColumns(state->columns, std::move(scan));
+	return BodyColumns(state->columns, "source", std::move(scan));
 }
 
 unique_ptr<FunctionData> BodyBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
@@ -632,14 +642,22 @@ void BodyExec(ClientContext &, TableFunctionInput &, DataChunk &) {
 
 bool QuackapiScansRequestBody(const FunctionData &data) {
 	auto scan = dynamic_cast<const ArrowScanFunctionData *>(&data);
-	return scan && dynamic_cast<const BodyScanFactory *>(scan->factory.get());
+	if (scan) {
+		return dynamic_cast<const BodyScanFactory *>(scan->factory.get());
+	}
+	// The files of a request stay the same as long as it runs.
+	auto files = dynamic_cast<const MultiFileBindData *>(&data);
+	return files && files->file_list && QuackapiIsUploadPath(files->file_list->GetFirstFile().path) &&
+	       files->file_list->GetExpandResult() == FileExpandResult::SINGLE_FILE;
 }
 
-void QuackapiSetRequestBody(Connection &connection, const QuackapiRoute &route, shared_ptr<QuackapiArrowBody> body) {
+void QuackapiSetRequestBody(Connection &connection, const QuackapiRoute &route, shared_ptr<QuackapiArrowBody> body,
+                            shared_ptr<QuackapiFileBody> file) {
 	auto state = connection.context->registered_state->GetOrCreate<QuackapiBodyState>(QuackapiBodyState::KEY);
 	state->columns =
 	    route.body_columns.empty() ? vector<QuackapiBodyColumn>() : QuackapiParseBodyColumns(route.body_columns);
 	state->body = std::move(body);
+	state->file = std::move(file);
 }
 
 QuackapiPlannedBody::QuackapiPlannedBody(ClientContext &context_p, const string &columns)
@@ -662,6 +680,7 @@ void QuackapiCopyRequestBody(Connection &from, Connection &to) {
 	auto target = to.context->registered_state->GetOrCreate<QuackapiBodyState>(QuackapiBodyState::KEY);
 	target->columns = source->columns;
 	target->body = source->body;
+	target->file = source->file;
 }
 
 vector<QuackapiBodyColumn> QuackapiGetBodyColumns(Connection &connection) {

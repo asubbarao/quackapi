@@ -1763,6 +1763,13 @@ struct Request {
   std::string body;
   // quackapi: per-request body ceiling, set by the header-phase setup hook.
   size_t payload_max_length = CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
+  // quackapi: set by the setup hook when the handler wants to check the request
+  // before it takes the body. It then calls read_body, which hands the body, or
+  // every part of a form, on piece by piece and keeps only the text fields of
+  // the form. False when the body was not read to its end, with the reason in
+  // the status of the response.
+  bool body_on_demand = false;
+  std::function<bool(FormDataHeader, ContentReceiver)> read_body;
 
   std::string remote_addr;
   // quackapi: the connection came from one of the trusted proxies.
@@ -6578,6 +6585,30 @@ inline void drain_and_close_socket(socket_t sock) noexcept {
 
   shutdown_socket(sock);
   close_socket(sock);
+}
+
+// quackapi: closing a socket with unread input resets the connection, and the
+// client may lose the answer it was sent. A client that is still sending its
+// body gets a moment to notice the answer.
+inline void discard_input(socket_t sock) noexcept {
+  if (sock == INVALID_SOCKET) { return; }
+#ifdef _WIN32
+  shutdown(sock, SD_SEND);
+#else
+  shutdown(sock, SHUT_WR);
+#endif
+  char buf[CPPHTTPLIB_RECV_BUFSIZ];
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+  while (true) {
+    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0 || select_read(sock, 0, static_cast<time_t>(left)) <= 0 ||
+        read_socket(sock, buf, sizeof(buf), CPPHTTPLIB_RECV_FLAGS) <= 0) {
+      return;
+    }
+  }
 }
 
 inline std::string escape_abstract_namespace_unix_domain(const std::string &s) {
@@ -13493,6 +13524,48 @@ inline bool Server::dispatch_request(Request &req, Response &res,
         return true;
       }
 
+      // quackapi: see Request::body_on_demand.
+      if (req.body_on_demand && detail::expect_content(req)) {
+        bool body_unread = false;
+        req.read_body = [&](FormDataHeader part, ContentReceiver data) {
+          if (req.get_header_value("Expect") == "100-continue") {
+            detail::write_response_line(strm, StatusCode::Continue_100);
+            strm.write("\r\n");
+          }
+          std::string *text = nullptr;
+          body_unread = !read_content_core(
+              strm, req, res, data,
+              [&](const FormData &file) {
+                if (!part(file)) { return false; }
+                text = nullptr;
+                if (file.filename.empty()) {
+                  text = &req.form.fields
+                              .emplace(file.name, FormField{file.name, file.content,
+                                                            file.headers})
+                              ->second.content;
+                }
+                return true;
+              },
+              [&](const char *buf, size_t n) {
+                if (!data(buf, n)) { return false; }
+                if (text) { text->append(buf, n); }
+                return true;
+              });
+          return !body_unread;
+        };
+        handler(req, res);
+        req.read_body = nullptr;
+        // Nobody knows where the next request begins after half a body, and a
+        // long one is not worth reading only to throw it away.
+        if (!req.body_consumed_ && detail::has_framed_body(req) &&
+            (body_unread || req.has_header("Expect") ||
+             detail::is_chunked_transfer_encoding(req.headers) ||
+             req.get_header_value_u64("Content-Length") > 65536)) {
+          res.set_header("Connection", "close");
+        }
+        return true;
+      }
+
       // The route matched and the request was approved; read the body now.
       if (detail::expect_content(req) && !read_content(strm, req, res)) {
         output_error_log(Error::Read, &req);
@@ -13799,10 +13872,14 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     connection_closed = true;
     res.status = StatusCode::PayloadTooLarge_413;
     output_error_log(Error::ExceedMaxPayloadSize, &req);
-    return write_response(strm, close_connection, req, res);
+    auto written = write_response(strm, close_connection, req, res);
+    detail::discard_input(strm.socket());
+    return written;
   }
 
-  if (req.get_header_value("Expect") == "100-continue") {
+  // quackapi: a body on demand is asked for once the handler wants it.
+  if (req.get_header_value("Expect") == "100-continue" &&
+      !req.body_on_demand) {
     int status = StatusCode::Continue_100;
     if (expect_100_continue_handler_) {
       status = expect_100_continue_handler_(req, res);
@@ -13997,6 +14074,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   if (!req.body_consumed_ && detail::has_framed_body(req)) {
     if (res.get_header_value("Connection") == "close") {
       connection_closed = true;
+      if (req.body_on_demand) { detail::discard_input(strm.socket()); }
     } else {
       int dummy_status;
       if (!detail::read_content(

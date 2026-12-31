@@ -51,6 +51,10 @@ public:
 		stage = next;
 		started = now;
 	}
+	//! Leaves the time since `from` out of the current stage.
+	void Skip(time_point from) {
+		started += std::chrono::steady_clock::now() - from;
+	}
 	//! Ends the last stage.
 	const QuackapiStageTimes &Stop(time_point now) {
 		End(now);

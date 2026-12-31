@@ -32,7 +32,7 @@ struct QuackapiHandler {
 	vector<QuackapiParamSpec> params;
 	string body_type;
 	bool body_blob = false;
-	bool body_arrow = false;
+	bool body_rows = false;
 	string body_columns;
 	//! The columns that RETURNS declares.
 	vector<QuackapiReturnColumn> returns;

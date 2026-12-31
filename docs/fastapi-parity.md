@@ -124,7 +124,7 @@ What is planned is in the [roadmap](ROADMAP.md), and what is missing today is un
 | `Header()`, `Cookie()` | `PARAM x HEADER`, `PARAM s COOKIE` |
 | Pydantic body model | `$field` for each field, or [`BODY TYPE` or `BODY SCHEMA`](guide/request-bodies.md) for the whole body |
 | `Form()` | the same `$field` |
-| `File()`, `UploadFile`, `list[UploadFile]` | `$file`, `$filename`, or [`PARAM photos UPLOAD[]`](guide/request-bodies.md#several-files-their-names-and-types) |
+| `File()`, `UploadFile`, `list[UploadFile]` | `$file`, `$filename`, or [`PARAM photos UPLOAD[]`](guide/request-bodies.md#several-files-their-names-and-types). `UploadFile` moves a large file to disk; [`PARAM video FILE`](guide/request-bodies.md#large-files-on-disk) does |
 | `ConfigDict(extra="forbid")` | `WITH (extra := 'forbid')` |
 | A session with several statements and one commit | [`AS $$ …; …; $$`](guide/routes-and-params.md#several-statements-in-one-route) |
 | `status_code=201` | `STATUS 201` |

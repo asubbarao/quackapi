@@ -441,6 +441,8 @@ private:
 	bool RouteHangs(const string &route_name);
 	//! The stages of ServeRoute. Each calls the next; true means the request was answered and finished.
 	bool StartRoute(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	//! Writes the body to disk for a route that wants it there. False: answered with what was wrong, but not finished.
+	bool ReceiveBody(struct QuackapiRequestRun &run, const string &media);
 	//! In place of the later stages: GET /jobs/<id>, a route with IDEMPOTENT, and a route with ASYNC.
 	bool ServeJob(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool ServeIdempotentRoute(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);

@@ -31,6 +31,7 @@
 #include "quackapi_server.hpp"
 #include "quackapi_static.hpp"
 #include "quackapi_table_routes.hpp"
+#include "quackapi_upload.hpp"
 
 namespace duckdb_re2 {
 class RE2;
@@ -330,9 +331,11 @@ struct QuackapiRoute {
 	string body_type;
 	//! Explicit BODY BLOB: reserved $body binds exact application/octet-stream bytes.
 	bool body_blob = false;
-	//! BODY ARROW: quackapi_body() returns the rows of an Arrow IPC request body.
-	bool body_arrow = false;
-	//! The text of BODY ARROW (<name> <type>, ...). Empty = the columns the client sends.
+	//! BODY ARROW, CSV, NDJSON, PARQUET: quackapi_body() returns the rows of the request body.
+	bool body_rows = false;
+	//! Which of them, as in BODY CSV, NDJSON. Empty = ARROW alone. See QuackapiBodyFormats().
+	string body_formats;
+	//! The text between the parentheses after them. Empty = the columns the client sends, for ARROW alone.
 	string body_columns;
 	//! Group this route joined (empty if none). Pattern/auth already expanded.
 	string group_name;
@@ -568,6 +571,9 @@ public:
 	vector<QuackapiRoute> SnapshotRoutes();
 	//! Shared immutable view for the HTTP hot path (refcount only — no deep copy).
 	shared_ptr<const vector<QuackapiRoute>> LiveRoutes();
+	QuackapiUploadStore &UploadStore() {
+		return upload_store;
+	}
 	QuackapiHandlerCache &HandlerCache() {
 		return handler_cache;
 	}
@@ -899,6 +905,7 @@ private:
 
 	std::mutex webhooks_mutex;
 	vector<QuackapiWebhook> webhooks;
+	QuackapiUploadStore upload_store;
 	const std::shared_ptr<QuackapiJobSignal> job_signal = std::make_shared<QuackapiJobSignal>();
 	QuackapiRunningKeys running_keys;
 

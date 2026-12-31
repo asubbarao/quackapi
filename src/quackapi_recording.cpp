@@ -562,6 +562,18 @@ bool RedactBody(QuackapiRedactor &redactor, const QuackapiExchange &exchange, st
 
 } // namespace
 
+static bool WantsRoute(const QuackapiRecordingOptions &options, const string &route) {
+	return options.routes.empty() || std::any_of(options.routes.begin(), options.routes.end(),
+	                                             [&](const string &name) { return StringUtil::CIEquals(name, route); });
+}
+
+void QuackapiRecorder::Skip(const string &route) {
+	std::lock_guard<std::mutex> guard(mutex);
+	if (status.recording && WantsRoute(status.options, route)) {
+		status.skipped++;
+	}
+}
+
 void QuackapiRecorder::Record(const QuackapiExchange &exchange) {
 	QuackapiRecordingOptions options;
 	{
@@ -571,9 +583,7 @@ void QuackapiRecorder::Record(const QuackapiExchange &exchange) {
 		}
 		options = status.options;
 	}
-	if (!options.routes.empty() && std::none_of(options.routes.begin(), options.routes.end(), [&](const string &name) {
-		    return StringUtil::CIEquals(name, exchange.route.name);
-	    })) {
+	if (!WantsRoute(options, exchange.route.name)) {
 		return;
 	}
 	QuackapiRecordedRequest recorded;

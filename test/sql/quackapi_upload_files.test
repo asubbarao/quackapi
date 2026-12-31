@@ -1,0 +1,385 @@
+# name: test/sql/quackapi_upload_files.test
+# description: PARAM FILE, BODY CSV, NDJSON and PARQUET, quackapi_keep_file(), and what CREATE refuses
+# group: [sql]
+
+require quackapi
+
+require json
+
+require parquet
+
+load {TEST_DIR}/quackapi_upload_files.db
+
+statement ok
+CREATE MACRO part(name, file, text) AS '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="' || name || '"' ||
+  CASE WHEN file = '' THEN '' ELSE '; filename="' || file || '"' || chr(13) || chr(10) || 'Content-Type: text/plain' END ||
+  chr(13) || chr(10) || chr(13) || chr(10) || text || chr(13) || chr(10);
+
+statement ok
+CREATE MACRO form() AS part('f', '../a.png', 'abc') || part('f', 'b.txt', 'hello') || part('title', '', 'Trip') || '--XX--' || chr(13) || chr(10);
+
+statement ok
+CREATE MACRO send(path, data, type) AS TABLE
+SELECT status, decode(body) AS answer FROM quackapi_request('POST', path, data, headers := MAP {'Content-Type': type});
+
+statement ok
+CREATE ROUTE files POST '/files' PARAM f FILE[] MAX_ITEMS 2 AS
+SELECT $title AS title, x.filename, x.content_type, x.size, x.path LIKE '%quackapi-uploads-%' AS there, contains(x.path, 'a.png') AS named
+FROM unnest($f) t(x);
+
+query II
+FROM send('/files', form(), 'multipart/form-data; boundary=XX');
+----
+200	[{"title":"Trip","filename":"../a.png","content_type":"text/plain","size":3,"there":true,"named":false},{"title":"Trip","filename":"b.txt","content_type":"text/plain","size":5,"there":true,"named":false}]
+
+statement ok
+CREATE ROUTE texts POST '/texts' PARAM f FILE[] AS SELECT string_agg(content, ',' ORDER BY content) AS texts FROM read_text(to_json($f) ->> '$[*].path');
+
+query II
+FROM send('/texts', form(), 'multipart/form-data; boundary=XX');
+----
+200	[{"texts":"abc,hello"}]
+
+# Several files need a form.
+query II
+FROM send('/texts', 'hello', 'text/plain');
+----
+415	{"detail":[{"loc":["body"],"msg":"Send the files as multipart/form-data","type":"unsupported_media_type"}]}
+
+statement ok
+CREATE ROUTE one POST '/one' PARAM f FILE AS SELECT $f.filename AS name, $f.content_type AS type, $f.size AS size, content FROM read_text($f.path);
+
+# The last one of a name, as for any field.
+query II
+FROM send('/one', form(), 'multipart/form-data; boundary=XX');
+----
+200	[{"name":"b.txt","type":"text/plain","size":5,"content":"hello"}]
+
+# The whole body.
+query II
+FROM send('/one', 'hello', 'text/plain; charset=utf-8');
+----
+200	[{"name":null,"type":"text/plain; charset=utf-8","size":5,"content":"hello"}]
+
+query II
+FROM send('/one', 'f=1', 'application/x-www-form-urlencoded');
+----
+415	{"detail":[{"loc":["body"],"msg":"Send the file as multipart/form-data, or as the whole body with the Content-Type of the file","type":"unsupported_media_type"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/one');
+----
+422	{"detail":[{"loc":["body","f"],"msg":"Field required","type":"missing"}]}
+
+query II
+FROM send('/one', part('f', '', 'text') || '--XX--', 'multipart/form-data; boundary=XX');
+----
+422	{"detail":[{"loc":["body","f"],"msg":"Input should be an uploaded file","type":"value_error"}]}
+
+statement ok
+CREATE ROUTE may POST '/may' PARAM f FILE DEFAULT NULL AS SELECT $f IS NULL AS none, quackapi_keep_file($f.path, '{TEST_DIR}', 'x') AS kept;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/may');
+----
+200	[{"none":true,"kept":null}]
+
+# Kept under a name of its own, and never over another file or outside of the folder.
+statement ok
+CREATE ROUTE keep POST '/keep' PARAM f FILE AS SELECT parse_filename(quackapi_keep_file($f.path, '{TEST_DIR}', $name)) AS kept;
+
+query II
+FROM send('/keep?name=quackapi_kept.txt', 'hello', 'text/plain');
+----
+200	[{"kept":"quackapi_kept.txt"}]
+
+query II
+FROM send('/keep?name=quackapi_kept.txt', 'hello', 'text/plain');
+----
+409	{"detail":"There is already a file with this name"}
+
+query II
+FROM send('/keep?name=..%2Fx', 'hello', 'text/plain');
+----
+422	{"detail":"The file needs a name of at most 255 bytes, without slashes, colons and control characters, that does not start with a dot"}
+
+query II
+FROM send('/keep?name=.x', 'hello', 'text/plain');
+----
+422	{"detail":"The file needs a name of at most 255 bytes, without slashes, colons and control characters, that does not start with a dot"}
+
+query II
+FROM send('/keep?name=a%5Cb', 'hello', 'text/plain');
+----
+422	{"detail":"The file needs a name of at most 255 bytes, without slashes, colons and control characters, that does not start with a dot"}
+
+query II
+FROM send('/keep?name=', 'hello', 'text/plain');
+----
+422	{"detail":"The file needs a name of at most 255 bytes, without slashes, colons and control characters, that does not start with a dot"}
+
+query I
+SELECT content FROM read_text('{TEST_DIR}/quackapi_kept.txt');
+----
+hello
+
+statement ok
+CREATE ROUTE keep_all POST '/keep-all' PARAM f FILE[] AS
+SELECT parse_filename(quackapi_keep_file(x.path, '{TEST_DIR}', 'quackapi_all_' || parse_filename(x.filename))) AS kept FROM unnest($f) t(x);
+
+query II
+FROM send('/keep-all', form(), 'multipart/form-data; boundary=XX');
+----
+200	[{"kept":"quackapi_all_a.png"},{"kept":"quackapi_all_b.txt"}]
+
+# Only a file of this request.
+statement ok
+CREATE ROUTE keep_other POST '/keep-other' PARAM f FILE AS SELECT quackapi_keep_file('{TEST_DIR}/quackapi_kept.txt', '{TEST_DIR}', 'y') AS kept;
+
+query I
+SELECT status FROM send('/keep-other', 'x', 'text/plain');
+----
+500
+
+statement error
+SELECT quackapi_keep_file('a', 'b', 'c');
+----
+quackapi_keep_file() works only in the SQL of a route with PARAM ... FILE
+
+statement ok
+CREATE TABLE people (id INTEGER PRIMARY KEY, name VARCHAR, born DATE);
+
+statement ok
+CREATE ROUTE load POST '/load' STATUS 201 BODY CSV, NDJSON, PARQUET, ARROW (id INTEGER, name VARCHAR, born DATE) AS
+INSERT INTO people SELECT * FROM quackapi_body() RETURNING id, name, born;
+
+statement ok
+CREATE ROUTE rows POST '/rows' BODY PARQUET, NDJSON,CSV(id INTEGER, name VARCHAR, born DATE) AS FROM quackapi_body();
+
+query II
+FROM send('/load', E'id,name,born\n1,ann,2001-02-03\n2,"b,ob",\n', 'text/csv');
+----
+201	[{"id":1,"name":"ann","born":"2001-02-03"},{"id":2,"name":"b,ob","born":null}]
+
+query II
+SELECT status, (SELECT count(*) FROM people) FROM send('/load', E'id,name,born\n3,cy,\n1,ann,\n', 'text/csv');
+----
+409	2
+
+query II
+FROM send('/load', E'{"id":4,"name":"dee","born":"2001-02-03"}\n\n{"id":5}', 'application/x-ndjson');
+----
+201	[{"id":4,"name":"dee","born":"2001-02-03"},{"id":5,"name":null,"born":null}]
+
+# The names are in the first line, in any order.
+query II
+FROM send('/rows', chr(65279) || E'BORN,extra,Id,extra,NAME\n,x,2,y,"q""uote"\n', 'text/csv; charset=utf-8');
+----
+200	[{"id":2,"name":"q\"uote","born":null}]
+
+# Which line, and which column.
+query II
+FROM send('/rows', E'id,name,born\n1,ann,\n2,bob,x\n3,b\n4,b,,4\nz,f,\n', 'text/csv');
+----
+422	{"detail":[{"loc":["body",3,"born"],"msg":"Input should be a valid date or datetime, input is too short","type":"date_from_datetime_parsing"},{"loc":["body",4],"msg":"The line has fewer fields than the first line","type":"csv_invalid"},{"loc":["body",5],"msg":"The line has more fields than the first line","type":"csv_invalid"},{"loc":["body",6,"id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
+
+query II
+FROM send('/rows', E'id,nam\n1,ann\n', 'text/csv');
+----
+422	{"detail":[{"loc":["body","name"],"msg":"Field required","type":"missing"},{"loc":["body","born"],"msg":"Field required","type":"missing"}]}
+
+query II
+FROM send('/rows', '', 'text/csv');
+----
+422	{"detail":[{"loc":["body"],"msg":"The CSV data has no first line with the names of its columns","type":"csv_invalid"}]}
+
+query II
+FROM send('/rows', E'\n', 'text/csv');
+----
+422	{"detail":[{"loc":["body"],"msg":"The CSV data has no first line with the names of its columns","type":"csv_invalid"}]}
+
+query II
+FROM send('/rows', 'id,name,born', 'text/csv');
+----
+200	[]
+
+query II
+FROM send('/rows', E'id,name,born\n1,"x,\n', 'text/csv');
+----
+422	{"detail":[{"loc":["body",2],"msg":"A quoted value has no closing quote or goes on after it","type":"csv_invalid"}]}
+
+query II
+FROM send('/rows', E'{"id":1}\n{"id":"x","born":true,"name":[1]}\n', 'application/x-ndjson');
+----
+422	{"detail":[{"loc":["body",2,"id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
+
+query II
+FROM send('/rows', E'{"id":1}\n{"id":1,\n{"id":3}\n', 'application/x-ndjson');
+----
+422	{"detail":[{"loc":["body",2],"msg":"The line is not valid JSON","type":"json_invalid"}]}
+
+query II
+FROM send('/rows', E'{"id":1}\n[1]\n', 'application/x-ndjson');
+----
+422	{"detail":[{"loc":["body",2],"msg":"Input should be a JSON object","type":"model_attributes_type"}]}
+
+query II
+FROM send('/rows', E'', 'application/x-ndjson');
+----
+200	[]
+
+query II
+FROM send('/rows', E'{"id":99999999999}', 'application/x-ndjson');
+----
+422	{"detail":[{"loc":["body",1,"id"],"msg":"Input should be less than or equal to 2147483647","type":"less_than_equal"}]}
+
+query II
+FROM send('/rows', '{"id":' || repeat('[', 300) || repeat(']', 300) || '}', 'application/x-ndjson');
+----
+422	{"detail":[{"loc":["body",1],"msg":"JSON is nested more than 256 levels deep","type":"json_invalid"}]}
+
+query II
+FROM send('/rows', '{"born":true}', 'application/x-ndjson');
+----
+422	{"detail":[{"loc":["body",1,"born"],"msg":"Input should be a valid DATE","type":"value_error"}]}
+
+# Only the columns that the handler reads are checked.
+statement ok
+CREATE ROUTE counted POST '/counted' BODY CSV (id INTEGER) AS SELECT count(*) AS n FROM quackapi_body();
+
+query II
+FROM send('/counted', E'id\nx\n', 'text/csv');
+----
+200	[{"n":1}]
+
+# The rows are known to be good before a streamed answer begins.
+statement ok
+CREATE ROUTE streamed POST '/streamed' BODY CSV (id INTEGER) WITH (stream := true) AS FROM quackapi_body();
+
+query II
+FROM send('/streamed', E'id\n1\nx\n', 'text/csv');
+----
+422	{"detail":[{"loc":["body",3,"id"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
+
+query II
+FROM send('/rows', 'x', 'application/json');
+----
+415	{"detail":[{"loc":["body"],"msg":"BODY PARQUET, NDJSON, CSV requires application/vnd.apache.parquet or application/x-ndjson or text/csv","type":"unsupported_media_type"}]}
+
+statement ok
+COPY (SELECT i AS id, 'n' || i AS name, DATE '2001-02-03' AS born, 5 AS other FROM range(2) t(i)) TO '{TEST_DIR}/quackapi_good.parquet';
+
+statement ok
+SET VARIABLE body = (SELECT content FROM read_blob('{TEST_DIR}/quackapi_good.parquet'));
+
+query II
+FROM send('/rows', getvariable('body'), 'application/vnd.apache.parquet');
+----
+200	[{"id":0,"name":"n0","born":"2001-02-03"},{"id":1,"name":"n1","born":"2001-02-03"}]
+
+statement ok
+COPY (SELECT i AS id, 'n' || i AS name, CASE WHEN i = 2 THEN 'x' ELSE '2001-02-03' END AS born FROM range(5) t(i)) TO '{TEST_DIR}/quackapi_bad.parquet';
+
+statement ok
+SET VARIABLE body = (SELECT content FROM read_blob('{TEST_DIR}/quackapi_bad.parquet'));
+
+query II
+FROM send('/rows', getvariable('body'), 'application/vnd.apache.parquet');
+----
+422	{"detail":[{"loc":["body",3,"born"],"msg":"Input should be a valid date or datetime, input is too short","type":"date_from_datetime_parsing"}]}
+
+statement ok
+COPY (SELECT i AS id FROM range(5) t(i)) TO '{TEST_DIR}/quackapi_missing.parquet';
+
+statement ok
+SET VARIABLE body = (SELECT content FROM read_blob('{TEST_DIR}/quackapi_missing.parquet'));
+
+query II
+FROM send('/rows', getvariable('body'), 'application/vnd.apache.parquet');
+----
+422	{"detail":[{"loc":["body","name"],"msg":"Field required","type":"missing"},{"loc":["body","born"],"msg":"Field required","type":"missing"}]}
+
+statement ok
+COPY (SELECT i AS id, 'n' AS name, [1] AS born FROM range(5) t(i)) TO '{TEST_DIR}/quackapi_nested.parquet';
+
+statement ok
+SET VARIABLE body = (SELECT content FROM read_blob('{TEST_DIR}/quackapi_nested.parquet'));
+
+query II
+FROM send('/rows', getvariable('body'), 'application/vnd.apache.parquet');
+----
+422	{"detail":[{"loc":["body",1,"born"],"msg":"Input should be a valid date or datetime, input is too short","type":"date_from_datetime_parsing"}]}
+
+query II
+FROM send('/rows', 'PAR1aaaaaaaaaaaaaaaaaaaaPAR1', 'application/vnd.apache.parquet');
+----
+422	{"detail":[{"loc":["body"],"msg":"The body is not valid Parquet data","type":"parquet_invalid"}]}
+
+query II
+SELECT decode(body)::JSON -> '$.paths."/rows".post.requestBody', decode(body)::JSON -> '$.paths."/files".post.requestBody' FROM quackapi_request('GET', '/openapi.json');
+----
+{"required":true,"description":"The rows, with the columns id INTEGER, name VARCHAR, born DATE","content":{"application/vnd.apache.parquet":{"schema":{"type":"string","format":"binary"}},"application/x-ndjson":{"schema":{"type":"string"}},"text/csv":{"schema":{"type":"string"}}}}	{"required":true,"content":{"multipart/form-data":{"schema":{"type":"object","properties":{"f":{"type":"array","items":{"type":"string","format":"binary"},"maxItems":2},"title":{"type":"string"}},"required":["f","title"]}}}}
+
+statement error
+CREATE ROUTE x POST '/x' PARAM f FILE BODY CSV (id INTEGER) AS SELECT 1;
+----
+PARAM f FILE takes the body itself, which BODY cannot describe
+
+statement error
+CREATE ROUTE x POST '/x' PARAM f FILE PARAM g UPLOAD AS SELECT 1;
+----
+PARAM UPLOAD and PARAM FILE cannot be used together: the files of a request are all in memory or all on disk
+
+statement error
+CREATE ROUTE x POST '/x' ASYNC PARAM f FILE AS SELECT 1;
+----
+ASYNC cannot be combined with PARAM FILE: the file is deleted when the request ends, before the job runs. Keep it with quackapi_keep_file() and pass its new path to a queue
+
+statement error
+CREATE ROUTE x GET '/x' PARAM f FILE AS SELECT 1;
+----
+PARAM FILE requires POST, PUT or PATCH
+
+statement error
+CREATE ROUTE x POST '/x' PARAM f FILE DEFAULT 'x' AS SELECT 1;
+----
+PARAM f FILE takes only DEFAULT NULL, MIN_ITEMS, MAX_ITEMS and notes for the docs
+
+statement error
+CREATE ROUTE x POST '/x' BODY CSV AS SELECT 1;
+----
+BODY CSV has to name the columns, as in BODY CSV (id INTEGER, name VARCHAR)
+
+statement error
+CREATE ROUTE x POST '/x' BODY CSV, CSV (id INTEGER) AS SELECT 1;
+----
+BODY CSV specified more than once
+
+statement error
+CREATE ROUTE x POST '/x' BODY CSV, XLSX (id INTEGER) AS SELECT 1;
+----
+BODY: expected ARROW, CSV, NDJSON or PARQUET after the comma
+
+statement error
+CREATE ROUTE x POST '/x' BODY CSV (id NOTYPE) AS SELECT 1;
+----
+BODY CSV: column "id": Type with name NOTYPE does not exist!
+
+# Both come back after a restart.
+statement ok
+FROM quackapi_save();
+
+restart
+
+statement ok
+FROM quackapi_restore();
+
+query II
+FROM send('/rows', E'id,name,born\n1,ann,x\n', 'text/csv');
+----
+422	{"detail":[{"loc":["body",2,"born"],"msg":"Input should be a valid date or datetime, input is too short","type":"date_from_datetime_parsing"}]}
+
+query II
+FROM send('/one', 'hello', 'text/plain');
+----
+200	[{"name":null,"type":"text/plain","size":5,"content":"hello"}]

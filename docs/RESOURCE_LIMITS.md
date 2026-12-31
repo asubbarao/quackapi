@@ -33,7 +33,15 @@ each row is appended. Arrow responses collect the rows into record batches of
 about 1 MiB and check the encoded size after each. Both formats retain the
 completed HTTP body in memory unless the route has `WITH (stream := true)`. An
 [Arrow request body](guide/request-bodies.md#arrow-many-rows-at-once) may take no
-more than `max_request_bytes` before and after decompression. The completed uncompressed body is
+more than `max_request_bytes` before and after decompression.
+
+Files of a [`PARAM ... FILE`](guide/request-bodies.md#large-files-on-disk) and the bodies of `BODY CSV`, `NDJSON` and
+`PARQUET` are written to disk as they arrive. They take no memory, so the `max_request_bytes` of the route may be higher
+than that of the server: a 2 GiB upload raised the peak memory of a server by 1 MiB. A larger body is a 413, before it is read when `Content-Length` says so. Uploads that would leave
+less than 64 MiB on the disk are a 507. How much all uploads take together is not limited otherwise: it is at most the
+limit of the route times the requests that send at the same time, so use `RATE LIMIT` and `REQUIRE` on such a route.
+
+The completed uncompressed body is
 checked before compression. The response cap does not replace DuckDB's
 `memory_limit`: query operators and materialized results can allocate memory
 before serialization.

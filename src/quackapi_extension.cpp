@@ -1389,6 +1389,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// CREATE STREAM + quackapi_streams() (SSE and WebSocket push).
 	RegisterQuackapiStreamFunctions(loader);
 	RegisterQuackapiBodyFunction(loader);
+	RegisterQuackapiKeepFileFunction(loader);
 	RegisterQuackapiNestingLimit(loader);
 
 	// Outbound HTTP with a connection pool that survives ACROSS requests:

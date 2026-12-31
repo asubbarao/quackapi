@@ -775,6 +775,7 @@ void QuackapiState::StartServer(DatabaseInstance &db, const string &host, int po
 	if (servers.find(key) != servers.end()) {
 		throw InvalidInputException("quackapi already serving on %s", key);
 	}
+	QuackapiUploadStore::RemoveAbandoned(db);
 	servers.emplace(key, make_uniq<QuackapiHttpServer>(db, host, port, opts));
 }
 
@@ -886,6 +887,7 @@ void QuackapiState::Shutdown(bool at_once) {
 	WaitForStoppedServers();
 	std::unique_lock<std::mutex> lock(servers_mutex);
 	native_sql_drained.wait(lock, [this] { return native_sql_calls == 0; });
+	upload_store.Close();
 }
 
 bool QuackapiState::StopServer(int port) {

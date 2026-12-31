@@ -107,7 +107,7 @@ These went beyond FastAPI when they were planned. All are on main except A2.
 | ID | Item | Value | Size | Depends on |
 |----|------|-------|------|------------|
 | A1 | Arrow both ways: streamed answers, and `BODY ARROW` with `quackapi_body()` | `INSERT INTO t SELECT * FROM quackapi_body()` loads an upload in one statement. Done, PR 109. | M | F7's streaming |
-| A2 | Parquet, CSV and NDJSON request bodies through `quackapi_body()` | Now part of [C3](#next-features-routes-that-do-more-than-a-query). | M | A1 |
+| A2 | Parquet, CSV and NDJSON request bodies through `quackapi_body()` | Done as part of [C3](#next-features-routes-that-do-more-than-a-query). | M | A1 |
 | G1 | GraphQL over tables and routes. Done. | Related rows, filters, paging, totals, groups, writes and introspection, read by one SQL statement per query. [Guide](guide/graphql.md). What was left out is [below](#left-out-of-graphql). | L | none |
 | N1 | Handlers with several statements in one transaction. Built (99): [`AS $$ …; … $$`](guide/routes-and-params.md#several-statements-in-one-route). | A handler is one statement, and DuckDB has no data-modifying CTEs, so "insert an order and its lines" cannot be one route. In FastAPI that is ordinary code. Check first what an exec route already does with several statements. | M | R1 |
 | N2 | API key lifecycle and usage. Done, PR 111. | Keys can only be added. Add expiry, scopes, revoke, rotate and a listing; quotas per key per day or month; and a usage table per key and route. FastAPI needs three add-ons for this. Here usage is a table anyone can query. | M | none |
@@ -150,7 +150,7 @@ as SD1 to SD3.
 |----|------|-----|------|--------|
 | C1 | Run a program from a handler: `quackapi_run(['git', 'log', …], stdin := $body)`, and its output line by line while it runs | A list of arguments and no shell, so no value can become a command. Off until the operator names the programs. Stopped with its request. Exit code, stdout and stderr come back as columns. | M | in progress |
 | C2 | Call another server with any method, try again when it is busy, and pass its answer on while it arrives | Only GET and POST exist. The guide says that an LLM's answer cannot be passed on as it is written; that is the most common AI route there is. | M | in progress |
-| C3 | Uploads kept on disk, and Parquet, CSV and NDJSON bodies through `quackapi_body()` (this is A2) | A body is held in memory, so a 2 GB video needs 2 GB. With C1, an upload can go straight to a program such as `ffmpeg`. | L | in progress |
+| C3 | Uploads kept on disk, and Parquet, CSV and NDJSON bodies through `quackapi_body()` (this is A2) | A body is held in memory, so a 2 GB video needs 2 GB. With C1, an upload can go straight to a program such as `ffmpeg`. | L | done |
 | C4 | Reload the API when its SQL file changes | `fastapi dev` does it. Here definitions follow a transaction, so a file with a mistake can leave the running API as it was, and no connection drops. | M | in progress |
 | C5 | Sign-in with GitHub, and other OAuth2 providers without OpenID Connect | Listed as not built. | S to M | in progress |
 | C6 | Sign-in for AI assistants without an identity provider | Hosted assistants only connect to MCP servers that offer OAuth. Today that needs Auth0 or similar; quackapi already has users, passwords, sessions and signed tokens. | M | in progress, after C5 |
