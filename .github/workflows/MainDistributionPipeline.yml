@@ -279,7 +279,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: asubbarao/bench-runner
-          ref: 46018106b852ce01de6dad2627cd2f830bbed137
+          ref: 661df77c39cef77f908ad69e8c698e1247b0a8ee
           path: build/bench-runner
 
       - name: Ask quackapi and FastAPI every request of the benchmark and compare the answers
