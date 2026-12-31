@@ -79,8 +79,6 @@ Speed is measured separately, in [`bench/`](../bench/README.md).
 | Memory in the last tenth | 201 MB | 206 MB |
 | Requests answered in that time | 475,555 | 119,579 |
 | Wrong or missing answers | 0 | 0 |
-| A GraphQL query for 20 authors with 400 essays, 8 clients, median | 22.7 ms | 272.2 ms |
-| Such queries a second | 341 | 29 |
 
 Lines of code: app.sql 104, app.py 260, shop_graphql.py 90.
 Run 2026-12-23: fastapi 0.168.4, strawberry-graphql 0.348.0, uvicorn 0.58.0, pydantic 2.14.4, duckdb 2.0.0, Python 3.13.18.
@@ -90,7 +88,12 @@ The last table comes from one shared 4-core machine, with the load on the same c
 `uvicorn app:app` starts it. Read it for steadiness, not for speed. Both servers keep the books that the clients add,
 which is most of the growth in memory.
 
-The GraphQL query reads the same rows from the same DuckDB engine on both sides. Strawberry turns each row into Python
+A GraphQL query for 20 authors with their 400 essays has a measurement of its own, with the same two cores for both servers, two FastAPI
+processes, and the load on another core. Quackapi answered 140 a second and FastAPI 55, 8 clients, 2.56 times as many (2.52 to 2.62, 100 paired
+repeats on 2026-12-31 by [`graphql_speed.py`](../test/side_by_side/graphql_speed.py)). Half of the answers took under 55 ms and 138 ms.
+An earlier table here said 341 against 29, because FastAPI had one process and Quackapi all four cores.
+
+The query reads the same rows from the same DuckDB engine on both sides. Strawberry turns each row into Python
 objects and runs one data loader per relation, and Quackapi builds the answer inside one SQL statement.
 
 ## Reasons to choose FastAPI

@@ -570,30 +570,6 @@ def resident_mib(server):
     return int(re.search(r"VmRSS:\s+(\d+)", status)[1]) / 1024
 
 
-def graphql_speed(server, seconds=20):
-    """Nested queries from 8 clients: median milliseconds, and queries a second."""
-    query = "{ authors(limit: 20) { name essays(limit: 100) { id title words published author { name } } } }"
-    body = json.dumps({"query": query})
-    times = []
-    end = time.monotonic() + seconds
-
-    def client():
-        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=30)
-        while time.monotonic() < end:
-            started = time.monotonic()
-            connection.request("POST", "/graphql", body, JSON)
-            answer = json.loads(connection.getresponse().read())
-            assert len(answer["data"]["authors"][0]["essays"]) == 20
-            times.append((time.monotonic() - started) * 1000)
-
-    threads = [threading.Thread(target=client) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    return statistics.median(times), len(times) / seconds
-
-
 def soak(server, minutes):
     """Mixed requests from 16 clients. Returns requests, wrong answers, and memory at the first and last tenth."""
     end = time.monotonic() + minutes * 60
@@ -689,7 +665,6 @@ def main():
                 server.stop()
             server = start(arguments)
             idle = resident_mib(server)
-            nested_ms, nested_rate = graphql_speed(server)
             requests, wrong, first, last = soak(server, arguments.minutes)
             stopping = time.monotonic()
             server.process.send_signal(signal.SIGTERM)
@@ -703,8 +678,6 @@ def main():
                     first,
                     last,
                     time.monotonic() - stopping,
-                    nested_ms,
-                    nested_rate,
                 )
             )
         rows = list(zip(*measured))
@@ -718,12 +691,6 @@ def main():
         lines.append("| Memory in the last tenth | {:.0f} MB | {:.0f} MB |".format(*rows[5]))
         lines.append("| Requests answered in that time | {:,} | {:,} |".format(*rows[2]))
         lines.append("| Wrong or missing answers | {} | {} |".format(*(sum(w.values()) for w in rows[3])))
-        lines.append(
-            "| A GraphQL query for 20 authors with 400 essays, 8 clients, median | {:.1f} ms | {:.1f} ms |".format(
-                *rows[7]
-            )
-        )
-        lines.append("| Such queries a second | {:,.0f} | {:,.0f} |".format(*rows[8]))
         print("Wrong answers:", *rows[3])
     lines.append("")
     lines.append(
