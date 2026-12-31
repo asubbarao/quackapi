@@ -327,6 +327,12 @@ static bool RunsIn(const QuackapiMiddleware &middleware, QuackapiMiddlewarePhase
 }
 
 bool QuackapiMiddlewareRegistry::Has(QuackapiMiddlewarePhase phase, const string &group_name) {
+	const bool result = HasNow(phase, group_name);
+	auto old = QuackapiRequestDefinitions::Old(*this);
+	return old ? old->HasNow(phase, group_name) : result;
+}
+
+bool QuackapiMiddlewareRegistry::HasNow(QuackapiMiddlewarePhase phase, const string &group_name) {
 	std::lock_guard<std::mutex> lock(mutex);
 	return std::any_of(middlewares.begin(), middlewares.end(), [&](const QuackapiMiddleware &middleware) {
 		return RunsIn(middleware, phase) &&

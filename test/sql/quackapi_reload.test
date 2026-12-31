@@ -469,3 +469,131 @@ query T
 SELECT status FROM quackapi_check() WHERE name = 'deploy';
 ----
 ok
+
+# With a policy in the file as well. The route that deploys it goes on working, because it names its file itself.
+
+statement ok
+COPY (SELECT encode($f$
+CREATE TABLE accounts(owner VARCHAR, password_hash VARCHAR);
+CREATE AUTH owners AS BASIC ( SELECT password_hash FROM accounts WHERE owner = $username );
+CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
+ALTER TABLE accounts ADD ROW ACCESS POLICY own ON (owner);
+$f$)) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+loop i 0 2
+
+query I
+SELECT status FROM quackapi_request('POST', '/deploy');
+----
+200
+
+endloop
+
+statement ok
+CREATE ROUTE any_file POST '/any' AS SELECT action FROM quackapi_load($file);
+
+query T
+SELECT detail FROM quackapi_check() WHERE name = 'any_file';
+----
+answers 403: quackapi_load() needs its file written in the handler while a policy exists
+
+statement ok
+DROP ROUTE any_file;
+
+statement ok
+CREATE ROUTE files POST '/files' AS SELECT action FROM quackapi_load(['{TEST_DIR}/reload.sql']);
+
+query T
+SELECT status FROM quackapi_check() WHERE name = 'files';
+----
+ok
+
+statement ok
+DROP ROUTE files;
+
+# One definition of each kind, using what the same file creates. Nothing runs a program until there is a request.
+
+statement ok
+SET GLOBAL quackapi_run_programs = ['touch'];
+
+statement ok
+COPY (SELECT encode($f$
+CREATE TABLE members(id VARCHAR, role VARCHAR);
+CREATE MACRO role_of(who) AS (SELECT max(role) FROM members WHERE id = who);
+CREATE AUTH web AS JWT ( SECRET '0123456789012345678901234567890123456789', COOKIE 'sid' );
+CREATE LOGIN github AT '/login' ( PROVIDER github, CLIENT_ID 'c', CLIENT_SECRET 's',
+  CALLBACK 'https://api.example/cb', SESSION web, ALLOW ( SELECT role_of($claims_sub) AS role ) );
+CREATE AUTH assistants AS OAUTH SERVER ( ISSUER 'https://api.example', USERS github );
+CREATE MOUNT old AT '/old' TO 'http://127.0.0.1:1', 'http://127.0.0.1:2' REQUIRE web WITH (health = '/ok');
+CREATE ROUTE photo POST '/photo' PARAM f FILE AS SELECT $f.size AS size;
+CREATE ROUTE photos POST '/photos' PARAM f UPLOAD[] AS SELECT len($f) AS n, $f[1].filename AS first;
+CREATE ROUTE import POST '/import' BODY CSV, NDJSON, PARQUET, ARROW (id INTEGER) AS SELECT count(*) AS n FROM quackapi_body();
+CREATE ROUTE program GET '/program' AS SELECT exit_code FROM quackapi_run(['touch', '{TEST_DIR}/ran']);
+CREATE STREAM program_lines GET '/lines' AS SELECT text FROM quackapi_run_lines(['touch', '{TEST_DIR}/ran']);
+$f$)) TO '{TEST_DIR}/all.sql' (FORMAT BLOB);
+
+query I
+SELECT count(*) FROM quackapi_check() WHERE status = 'broken';
+----
+0
+
+statement ok
+COPY (SELECT encode('CREATE TABLE accounts(owner VARCHAR, password_hash VARCHAR);')) TO '{TEST_DIR}/reload.sql' (FORMAT BLOB);
+
+query I
+SELECT status FROM quackapi_request('POST', '/deploy');
+----
+200
+
+query T
+SELECT kind || ' ' || name FROM quackapi_load('{TEST_DIR}/all.sql') WHERE action = 'created' ORDER BY ALL;
+----
+auth assistants
+auth web
+login github
+macro role_of
+mount old
+route github_callback
+route github_login
+route import
+route photo
+route photos
+route program
+stream program_lines
+table members
+
+query TTT
+SELECT name, status, detail FROM quackapi_check()
+WHERE name IN ('photo', 'photos', 'import', 'program', 'program_lines', 'github') ORDER BY name;
+----
+github	ok	NULL
+import	ok	NULL
+photo	ok	NULL
+photos	ok	NULL
+program	ok	NULL
+program_lines	ok	NULL
+
+query T
+SELECT DISTINCT execution_path FROM quackapi_routes() WHERE name IN ('photo', 'photos');
+----
+replanned
+
+query I
+SELECT count(*) FROM quackapi_load('{TEST_DIR}/all.sql');
+----
+0
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/ran');
+----
+0
+
+# Who may sign in is a query as well, so it breaks like a route.
+
+statement ok
+DROP MACRO role_of;
+
+query TT
+SELECT kind, name FROM quackapi_check() WHERE status = 'broken';
+----
+login	github

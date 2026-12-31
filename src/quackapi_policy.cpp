@@ -1050,6 +1050,7 @@ bool ReadsNoTable(const string &function) {
 	                                                 "quackapi_oauth_clients",
 	                                                 "quackapi_oauth_grants",
 	                                                 "quackapi_policies",
+	                                                 "quackapi_reloads",
 	                                                 "quackapi_requests",
 	                                                 "quackapi_route_stats",
 	                                                 "quackapi_routes",
@@ -1128,6 +1129,16 @@ bool CheckTableFunction(const FunctionExpression &function, PolicyRewriteContext
 		if (arguments.empty() || arguments[0].HasName() || !NamesDataFiles(arguments[0].GetExpression())) {
 			ctx.Reject(name + "() needs the names of .parquet, .csv, .tsv or .json files written in the handler "
 			                  "while a policy exists");
+			return false;
+		}
+		return true;
+	}
+	if (StringUtil::CIEquals(name, "quackapi_load")) {
+		// What a file does is up to whoever names it.
+		if (std::any_of(arguments.begin(), arguments.end(), [](const FunctionArgument &argument) {
+			    return argument.GetExpression().HasParameter() || argument.GetExpression().HasSubquery();
+		    })) {
+			ctx.Reject("quackapi_load() needs its file written in the handler while a policy exists");
 			return false;
 		}
 		return true;
@@ -1687,6 +1698,16 @@ string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &handler_sq
 	string parsed_rewrite;
 	RewriteHandlerWithPoliciesAst(db, handler_sql, authenticated, deny_unauthenticated, policy_error, tenant_database,
 	                              log_refusal, parsed_rewrite);
+	if (!deny_unauthenticated && policy_error.empty() && QuackapiRequestDefinitions::CatalogMoved()) {
+		// A request keeps the policies it started with, but not the views, and one may read a protected table by now.
+		const QuackapiLiveDefinitions live;
+		string now;
+		RewriteHandlerWithPoliciesAst(db, handler_sql, authenticated, deny_unauthenticated, policy_error,
+		                              tenant_database, log_refusal, now);
+		if (policy_error.empty() && now != parsed_rewrite) {
+			policy_error = "a policy or a view has changed since the request began";
+		}
+	}
 	return parsed_rewrite;
 }
 

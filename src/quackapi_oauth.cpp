@@ -288,6 +288,8 @@ struct Code {
 	Pending request;
 	User user;
 	string auth_name;
+	//! The scheme's USERS. When they have changed since, the user is another person there.
+	string users;
 	int64_t created_at = 0;
 	string grant_id;
 	bool replayed = false;
@@ -1247,6 +1249,7 @@ private:
 		code.request.scope = Common(request.scope, user.Scopes());
 		code.user = std::move(user);
 		code.auth_name = auth.name;
+		code.users = UsersOf(auth);
 		code.created_at = Now();
 		const auto text = registry.AddCode(std::move(code));
 		Redirect(res, Back(request, {{"code", text}, {"state", request.state}, {"iss", auth.issuer}}));
@@ -1453,7 +1456,7 @@ private:
 			           (!form.Has("redirect_uri") || form["redirect_uri"] == known.request.redirect_uri) &&
 			           verifier.size() >= 43 && verifier.size() <= 128 &&
 			           QuackapiConstantTimeEquals(Hash(verifier), known.request.challenge) &&
-			           StringUtil::CIEquals(known.auth_name, auth.name);
+			           StringUtil::CIEquals(known.auth_name, auth.name) && known.users == UsersOf(auth);
 		    },
 		    code, replayed);
 		if (!replayed.empty()) {

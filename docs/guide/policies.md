@@ -106,6 +106,8 @@ quackapi reads the SQL of every route, stream and middleware before it runs. Tab
 | Writes to a table whose trigger reads or writes a protected table | **403** |
 | Uses something quackapi cannot look inside: a view, a macro, most table functions, `CREATE`, `ALTER`, `DROP`, or SQL from the request (`AS $sql`) | **403**, even when no protected table is involved |
 
+The query of a [`BASIC`](auth.md) sign-in and the `ALLOW` of a login run before there is a caller, so policies do not apply to them.
+
 A view that lives in an attached Postgres, MySQL or SQLite database is the exception: DuckDB shows it as a table of its own, so a policy on the table it reads does not reach it. Add the policy to such a view as well, or keep it out of routes.
 
 The statement that binds a policy names the routes that it stops, and [`quackapi_check()`](catch-breaking-changes.md) says why. A client that is signed in reads "This endpoint is not allowed to read or write protected data".
@@ -117,6 +119,7 @@ These table functions are allowed, because they cannot reach a protected table:
 | `unnest`, `range`, `generate_series`, `json_each`, `json_tree` | |
 | `read_parquet`, `read_csv`, `read_json` and their variants | The file names are written in the route and end in `.parquet`, `.csv`, `.tsv` or `.json` (also `.gz` and `.zst`). `FROM 'plays/*.parquet'` works as well |
 | `postgres_query`, `mysql_query` | The database and the SQL are written in the route, and no policy is on a table outside DuckDB. An attached table, `FROM pg.orders`, works too |
+| [`quackapi_load`](reload.md#deploy-without-a-restart) | The file names are written in the route |
 | quackapi's own lists, such as `quackapi_api_keys()`, `quackapi_requests()` and `quackapi_metrics()` | Not `quackapi_queues()`, `quackapi_recorded()` and `quackapi_spans()` |
 
 `read_text`, `read_blob` and `FROM 'other.db'` are refused, because they can read a database file. A file that you exported from a protected table has no policy. `quackapi_selfdispatch` answers 403 in its receipt.

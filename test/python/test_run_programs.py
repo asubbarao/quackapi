@@ -44,6 +44,8 @@ CREATE ROUTE build_ndjson GET '/build-ndjson' FORMAT ndjson WITH (stream := true
   SELECT line, text, exit_code
   FROM quackapi_run_lines(['sh', '-c', 'for i in 1 2 3 4 5; do echo $i; sleep 0.4; done; exit 3'])
   WHERE stream <> 'stderr';
+CREATE ROUTE build_arrow GET '/build-arrow' FORMAT arrow TIMEOUT '1s' WITH (stream := true) AS
+  SELECT text FROM quackapi_run_lines(['sh', '-c', 'for i in 1 2 3 4 5; do echo $i; sleep 0.4; done']);
 CREATE ROUTE job POST '/job' ASYNC AS
   SELECT exit_code, stdout FROM quackapi_run(['sh', '-c', 'sleep 0.5; echo done']);
 CREATE ROUTE endless_job POST '/endless-job' ASYNC AS SELECT exit_code FROM quackapi_run(['sleep', '{NAP}']);
@@ -185,6 +187,14 @@ def check_live():
         # Longer than TIMEOUT in total, which limits the wait for each piece.
         late = [round(came - i * 0.4, 2) for i, (came, _) in enumerate(lines)]
         check(max(late) - min(late) < 0.35, f"{path}: lines did not come one by one: {lines}")
+    # A binary format sends a batch for each line, and does not run into the TIMEOUT either.
+    connection = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+    connection.request("GET", "/build-arrow")
+    answer, started, came = connection.getresponse(), time.monotonic(), []
+    while answer.read1(65536):
+        came.append(time.monotonic() - started)
+    connection.close()
+    check(len([at for at in came if at < 1.4]) >= 3, f"/build-arrow: lines did not come one by one: {came}")
     # Also while other queries want every thread.
     stop = [threading.Thread(target=lambda: call("/heavy")) for _ in range(os.cpu_count() + 1)]
     for thread in stop:

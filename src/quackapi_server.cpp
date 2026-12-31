@@ -4801,6 +4801,8 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 			return false;
 		}
 		try {
+			// Each run is a request of its own, as in ServeStream.
+			QuackapiRequestDefinitions definitions(definition_gate, false);
 			if (ended_by_change()) {
 				return false;
 			}
@@ -4811,6 +4813,7 @@ void QuackapiHttpServer::HandleWebSocket(const quackapi_httplib::Request &req, q
 				BindLastId(pending->named_values, last_id);
 				result = pending->prepared->Execute(pending->named_values);
 			}
+			definitions.End();
 			if (result->HasError()) {
 				close_failed(result->GetErrorObject());
 				return false;
@@ -5094,6 +5097,9 @@ struct QuackapiRequestRun {
 	unique_ptr<QuackapiCacheClaim> cache_claim;
 	//! Set once the route's sign-in was checked.
 	const QuackapiAuthResult *auth_result = nullptr;
+	//! The handler with the policies that held when the request was let in, and whether time has passed since then.
+	string policed_sql;
+	bool waited_for_body = false;
 	//! The body, when the route has it written to disk. Its files are deleted with the last copy of this.
 	shared_ptr<QuackapiReceivedBody> received;
 	//! Set for GET /jobs/<id>, which goes through the stages of a route for its authorization and middleware.
@@ -5288,6 +5294,7 @@ static string BodyTooLarge(size_t limit) {
 void QuackapiHttpServer::AnswerUnreadRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
 	ScopedQuackapiRequest request_scope;
 	const auto received_at = Timestamp::GetCurrentTimestamp().value;
+	const QuackapiRequestDefinitions definitions(definition_gate, false);
 	if (res.status == 413) {
 		SetJson(res, 413, BodyTooLarge(req.payload_max_length));
 	} else if (res.status == 400) {
@@ -5618,14 +5625,28 @@ bool QuackapiHttpServer::ServeMountSocket(DatabaseInstance &db, const QuackapiMo
 #ifdef QUACKAPI_EVENT_CONNECTIONS
 	QuackapiConnectionPool::CurrentRequestReceives(true);
 #endif
+	// The session can go on for hours, and has to notice what changes meanwhile.
+	QuackapiRequestDefinitions::Current()->End();
+	auto next_look = std::chrono::steady_clock::now();
+	auto changed = [&]() {
+		if (state.AuthVersion(mount.require_auth) != access.auth_version) {
+			return true;
+		}
+		if (std::chrono::steady_clock::now() < next_look) {
+			return false;
+		}
+		next_look = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+		QuackapiMount now;
+		return !state.FindMount(req.path, now) || now.name != mount.name || now.target != mount.target ||
+		       now.require_auth != mount.require_auth || now.auth_optional != mount.auth_optional ||
+		       now.require_scope != mount.require_scope;
+	};
 	idx_t sent = 0;
 	if (quackapi_httplib::detail::write_data(*quackapi_tls_stream, head.data(), head.size())) {
 		sent = answer->Relay(
 		    *quackapi_tls_stream,
-		    options.write_timeout_sec > 0 ? options.write_timeout_sec : QUACKAPI_DEFAULT_IO_TIMEOUT_SEC, [&]() {
-			    return is_running.load() && !live_request.Cancelled() && !access.Expired() &&
-			           state.AuthVersion(mount.require_auth) == access.auth_version;
-		    });
+		    options.write_timeout_sec > 0 ? options.write_timeout_sec : QUACKAPI_DEFAULT_IO_TIMEOUT_SEC,
+		    [&]() { return is_running.load() && !live_request.Cancelled() && !access.Expired() && !changed(); });
 	}
 	quackapi_httplib::Response completed;
 	completed.status = 101;
@@ -6534,11 +6555,14 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 				    try {
 					    QuackapiQueryDeadline deadline(*state->con, state->query_timeout_ms);
 					    QuackapiServingScope::Querying(deadline);
-					    if (state->need_execute && access->Changed(*state->con->context->db)) {
-						    sink.done();
-						    return true;
-					    }
 					    if (state->need_execute) {
+						    // Each run is a request of its own: a reload that changes a view and the policy behind it
+						    // must not come between the look at one and the use of the other.
+						    const QuackapiRequestDefinitions definitions(definition_gate, options.nesting.depth > 0);
+						    if (access->Changed(*state->con->context->db)) {
+							    sink.done();
+							    return true;
+						    }
 						    BindLastId(state->named_values, state->last_id);
 						    state->result = state->prepared->Execute(state->named_values);
 						    if (state->result->HasError()) {
@@ -6816,7 +6840,11 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 
 	const auto body_media = ContentTypeMedia(headers);
 	const bool to_disk = GoesToDisk(*match.route, body_media);
+	if (!match.route->table_api) {
+		run.policed_sql = handler_sql;
+	}
 	if (to_disk || req.body_on_demand) {
+		run.waited_for_body = true;
 		if (!ReceiveBody(run, body_media)) {
 			finish();
 			return;
@@ -7429,6 +7457,7 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 		string policy_error;
 		auto handler_sql = RewriteHandlerWithPolicies(*db, definition.handler_sql, job.authenticated,
 		                                              deny_unauthenticated, policy_error, job.tenant);
+		run.policed_sql = handler_sql;
 		if (deny_unauthenticated || !policy_error.empty()) {
 			SetJson(res, 403, "{\"detail\":\"" + QuackapiPolicyDenied(job.authenticated) + "\"}");
 		} else {
@@ -7503,6 +7532,8 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 			route.body_format = &body_format;
 			route.named_values = &named_values;
 			route.bound_raw = &bound_raw;
+			// It can run for hours, and no reload has to wait for that.
+			QuackapiRequestDefinitions::Current()->LetGo();
 			ExecuteRouteHandler(run, route);
 		}
 	} catch (std::exception &ex) {
@@ -9050,9 +9081,29 @@ static bool AnswerBadRows(QuackapiRequestRun &run, const QuackapiServeOptions &o
 	}
 }
 
+//! Whether `run.policed_sql` lacks a policy that holds by now. A client decides how long it takes to send its body, and
+//! a reload goes on without a request that has run for a second: a view of the handler can then read other tables than
+//! when the policies were applied.
+static bool PoliciesHaveChanged(const QuackapiRequestRun &run, const QuackapiRouteRun &route) {
+	if (run.policed_sql.empty() || (!run.waited_for_body && !QuackapiRequestDefinitions::CatalogMoved())) {
+		return false;
+	}
+	const QuackapiLiveDefinitions live;
+	bool denied = false;
+	string error;
+	return RewriteHandlerWithPolicies(*run.db, run.match.route->handler_sql, *route.authenticated, denied, error,
+	                                  route.auth_result->tenant_database) != run.policed_sql ||
+	       denied || !error.empty();
+}
+
 //! Runs the handler.
 bool QuackapiHttpServer::ExecuteRouteHandler(QuackapiRequestRun &run, QuackapiRouteRun &route) {
 	run.stages.Enter(QuackapiStage::EXECUTE);
+	if (PoliciesHaveChanged(run, route)) {
+		SetJson(run.res, 503, "{\"detail\":\"The API has changed. Send the request again\"}");
+		run.finish_step(run.finish_argument);
+		return true;
+	}
 	auto &req = run.req;
 	auto &res = run.res;
 	auto &rows_out = run.rows_out;
@@ -10000,6 +10051,9 @@ QuackapiHandlerPath QuackapiDescribeHandler(DatabaseInstance &db, const Quackapi
 		                                      QuackapiGetTenant(*con.context));
 		if (denied || !error.empty()) {
 			return {Path::NONE, "Answers 403: " + (error.empty() ? string("a protected table needs a login") : error)};
+		}
+		if (std::any_of(route.params.begin(), route.params.end(), QuackapiIsUpload)) {
+			return {Path::REPLANNED, "DuckDB plans it twice per request, because it takes files."};
 		}
 		QuackapiQueryDeadline deadline(con, 5000);
 		if (route.body_blob) {

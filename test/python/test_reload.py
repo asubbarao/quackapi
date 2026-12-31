@@ -174,6 +174,13 @@ def saved_by_an_editor(server):
         time.sleep(0.05)
         file.write(text[300:])
     server.shows(101, "a file that was written in two parts was not loaded")
+    # Twice within a second, with as many bytes.
+    for first, second in ((98, 99), (100, 101)):
+        time.sleep(1 - time.time() % 1)
+        server.file.write_text(server.app(first))
+        server.shows(first, "a file that was written over was not loaded")
+        server.file.write_text(server.app(second))
+        server.shows(second, "the second save within a second was not loaded")
 
 
 def mistakes(server):

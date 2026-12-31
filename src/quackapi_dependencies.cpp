@@ -31,7 +31,9 @@
 #include "quackapi_auth.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
+#include "quackapi_param.hpp"
 #include "quackapi_policy.hpp"
 #include "quackapi_recording.hpp"
 #include "quackapi_returns.hpp"
@@ -320,6 +322,9 @@ vector<string> InsertColumns(SQLStatement &statement) {
 LogicalType ParameterType(ClientContext &context, const QuackapiHandler &handler, const string &name) {
 	for (auto &param : handler.params) {
 		if (StringUtil::CIEquals(param.name, name) && !param.type_name.empty()) {
+			if (QuackapiIsUpload(param)) {
+				return param.type;
+			}
 			return TransformStringToLogicalType(param.type_name, context);
 		}
 	}
@@ -467,6 +472,8 @@ static QuackapiHandlerPlan PlanScript(ClientContext &context, const QuackapiHand
 bool QuackapiRequestSql(Connection &requests, const QuackapiHandler &handler, bool policies, string &sql,
                         string &error) {
 	sql = handler.sql;
+	// Who may sign in is asked before there is a caller, so it runs without policies.
+	policies = policies && handler.kind != "auth" && handler.kind != "login";
 	if (policies && handler.table_api && QuackapiTableRouteWrites(*handler.table_api)) {
 		// These apply the policies themselves, which a write written by hand can't.
 		if (!QuackapiTableWriteAllowed(*requests.context->db, *handler.table_api, handler.authenticated,
@@ -648,6 +655,15 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 			handler.kind = "auth";
 			handler.name = auth.name;
 			handler.sql = auth.users_sql;
+			handlers.push_back(std::move(handler));
+		}
+	}
+	for (auto &login : QuackapiSnapshotLogins(db)) {
+		if (!login.allow_sql.empty()) {
+			QuackapiHandler handler;
+			handler.kind = "login";
+			handler.name = login.name;
+			handler.sql = login.allow_sql;
 			handlers.push_back(std::move(handler));
 		}
 	}

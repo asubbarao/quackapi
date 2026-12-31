@@ -60,8 +60,14 @@ The whole file is loaded in one transaction. It takes effect at once, when every
 - If a route outside of the file, or one further down in it, would stop working, nothing changes either, and the
   message names it. [`quackapi_check()`](catch-breaking-changes.md) finds these.
 
-When a macro or view changes, new requests wait until the running ones have finished, for one second at most. A request
+When a macro or view changes, new requests wait until the running ones have finished, for one second at most. A query
 that runs longer than that may see the new macro.
+
+A request that has not come to its query by then, such as a slow upload, is not answered with a mix of both. If a policy
+or view that it needs has changed, the client gets a 503 and can send it again.
+
+Event streams and WebSockets that are open end when their own definition or their auth changes, and the client connects
+again. That goes for a WebSocket through a [mount](from-fastapi.md#websockets) as well.
 
 `LOAD`, `INSTALL`, `ATTACH` and `SET` run before the transaction, so they stay when a later statement fails.
 
@@ -83,7 +89,8 @@ A new file that fits the pattern is found as well. Paths start at the folder tha
 SELECT file, watched, loaded_at, error, error_line FROM quackapi_reloads();
 ```
 
-`error` is empty when the last load worked.
+`error` is empty when the last load worked. Otherwise the API is the one from before, also when the disk was full or
+another connection was in the way.
 
 ## Deploy without a restart
 

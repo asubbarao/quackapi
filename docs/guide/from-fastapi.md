@@ -110,6 +110,8 @@ A WebSocket that no [stream](stream.md#websocket) of yours answers goes to the a
 close codes as they are. `REQUIRE`, `SCOPE` and the headers above work as for other requests. The session counts for
 `max_streams`, and ends when the key or token that opened it expires or is revoked.
 
+Changing or dropping the mount, or its auth, ends the open WebSockets within a second or so.
+
 A browser names the page that opens a WebSocket in `Origin`. With `CORS` on the mount or the server, quackapi checks it.
 Without, the app gets it and has to check it.
 
