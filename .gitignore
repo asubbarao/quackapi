@@ -22,16 +22,10 @@ test/ultra/__pycache__/
 # concurrent agent proposals (hive partitions)
 agent_signature/
 
-bench/bench_*.duckdb
-bench/bench_*.duckdb.wal
 bench/__pycache__/
 bench/arrow/__pycache__/
-bench/rig/__pycache__/
-bench/rig/env
-bench/.tmp/
+bench/env
 bench/.venv/
-# Preserve raw benchmark runs locally; publish reviewed summaries in docs.
-bench/results/
 test/side_by_side/__pycache__/
 test/soak/__pycache__/
 

@@ -1,0 +1,12 @@
+# The FastAPI side of the benchmark.
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+python-multipart==0.0.37
+asyncpg==0.32.0
+psycopg[binary]==3.3.10
+psycopg_pool
+duckdb==2.0.0
+pytz
+asyncmy==0.3.0
+aiohttp==3.14.5
