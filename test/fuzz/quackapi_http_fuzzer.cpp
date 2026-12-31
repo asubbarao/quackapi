@@ -44,6 +44,8 @@ constexpr int ANSWER_TIMEOUT_SEC = 8;
 constexpr int STREAM_PAUSE_MS = 50;
 
 duckdb::DuckDB *database = nullptr;
+//! What ResetState() uses. Not a static of its own: that would hold the database until after StopServer().
+duckdb::unique_ptr<duckdb::Connection> reset_connection;
 sockaddr_in server_address;
 //! The same routes with the options that change every answer: error_format := 'problem' and hide_errors.
 sockaddr_in problem_address;
@@ -127,14 +129,22 @@ void StopServer() {
 			duckdb::Connection con(*database);
 			Run(con, "SELECT * FROM quackapi_stop(wait := true)");
 		}
+		reset_connection.reset();
+		duckdb::weak_ptr<duckdb::DatabaseInstance> instance(database->instance);
 		delete database;
 		database = nullptr;
+		if (!instance.expired()) {
+			Fail("shutdown: something still holds the database, which would close later, on the main thread");
+		}
 	}).join();
 }
 
 //! Undo what the routes under /state/ change, so that an input does the same on its own as in a long run.
 void ResetState() {
-	static duckdb::Connection con(*database);
+	if (!reset_connection) {
+		reset_connection = duckdb::make_uniq<duckdb::Connection>(*database);
+	}
+	auto &con = *reset_connection;
 	static size_t resets = 0;
 	// A request whose client went away may still hold a row. Then the next reset puts it back.
 	con.Query("BEGIN; DELETE FROM rows; INSERT INTO rows FROM reset.rows; DELETE FROM lines; "
