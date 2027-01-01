@@ -99,6 +99,16 @@ SELECT exit_code, stdout FROM quackapi_run(['echo', '-n', 'x'], stdin := repeat(
 ----
 0	x
 
+# The input breaks off at another moment each time. On macOS that could end the whole server.
+loop i 0 50
+
+query I
+SELECT exit_code FROM quackapi_run(['echo', '-n', 'x'], stdin := repeat('x', 5000000));
+----
+0
+
+endloop
+
 statement error
 SELECT quackapi_run(['cat'], stdin := 5);
 ----
