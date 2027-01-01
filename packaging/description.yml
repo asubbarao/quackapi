@@ -16,7 +16,7 @@ extension:
     FastAPI-class HTTP framework inside DuckDB — CREATE ROUTE turns SQL into
     typed, validated endpoints; one process is DB + HTTP (+ PDF/renderer via
     companion extensions).
-  version: 0.4.0
+  version: 0.4.1
   language: C++
   build: cmake
   license: MIT
@@ -29,8 +29,8 @@ extension:
 
 repo:
   github: asubbarao/quackapi
-  # Pin to the packaging commit SHA (set by release engineer; never a branch).
-  ref: 3f2b50525819a5fcac4abbc9b0d2519197388677
+  # The release commit on main, filled in when the file is sent to the community repository.
+  ref: RELEASE_COMMIT_SHA
   # Preserve the community registry's pre-2.0 compatibility build.
   variegata: 9da900bcaa1da48b64dbcab5cc3470c849b851a0
 
