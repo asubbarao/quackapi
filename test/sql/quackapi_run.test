@@ -381,6 +381,24 @@ SELECT count(*) FROM quackapi_check() WHERE name = 'touches' AND status = 'ok';
 ----
 1
 
+# Nor does loading a file with such routes.
+statement ok
+COPY (SELECT encode($f$
+CREATE ROUTE program GET '/program' AS SELECT exit_code FROM quackapi_run(['sh', '-c', 'echo x >> __TEST_DIR__/ran']);
+CREATE STREAM program_lines GET '/lines' AS SELECT text FROM quackapi_run_lines(['sh', '-c', 'echo x >> __TEST_DIR__/ran']);
+$f$)) TO '__TEST_DIR__/programs.sql' (FORMAT BLOB);
+
+query T
+SELECT kind || ' ' || name FROM quackapi_load('__TEST_DIR__/programs.sql') WHERE action = 'created' ORDER BY ALL;
+----
+route program
+stream program_lines
+
+query I
+SELECT count(*) FROM quackapi_check() WHERE name IN ('program', 'program_lines') AND status = 'ok';
+----
+2
+
 query I
 SELECT count(*) FROM glob('__TEST_DIR__/ran');
 ----
