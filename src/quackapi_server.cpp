@@ -5191,8 +5191,8 @@ struct QuackapiRequestRun {
 	bool undone = false;
 };
 
-//! How long the SQL of this request may take: the route's TIMEOUT, or else the server's query_timeout_ms. For a job, the
-//! timeout of its ASYNC clause.
+//! How long the SQL of this request may take: the route's TIMEOUT, or else the server's query_timeout_ms. For a job,
+//! the timeout of its ASYNC clause.
 static int64_t QueryTimeoutMs(const QuackapiRequestRun &run, const QuackapiServeOptions &options) {
 	if (run.job_timeout_ms > 0) {
 		return run.job_timeout_ms;
