@@ -2,12 +2,16 @@
 
 What changed for people who use quackapi, newest first. Numbers in brackets are pull requests.
 
-## Unreleased
+## 0.4.1 (2026-12-31)
+
+For DuckDB 2.0.0 and 2.0.1. The builds of 0.2.2 and 0.3.0 failed in the community repository and 0.4.0 was not sent, so
+`INSTALL quackapi FROM community` goes from 0.2.1 to this version.
 
 ### Fixed
 
 - A request whose time ran out while it waited for `quackapi_get` or `quackapi_post` could answer 200 with a `status` of
-  0 instead of 504, because the call gave up in the last millisecond before the request's deadline.
+  0 instead of 504, because the call gave up in the last millisecond before the request's deadline. The test of this
+  stopped the community build of 0.3.0.
 
 ## 0.4.0 (2026-12-31)
 
