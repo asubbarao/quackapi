@@ -2,6 +2,13 @@
 
 What changed for people who use quackapi, newest first. Numbers in brackets are pull requests.
 
+## Unreleased
+
+### Fixed
+
+- A request whose time ran out while it waited for `quackapi_get` or `quackapi_post` could answer 200 with a `status` of
+  0 instead of 504, because the call gave up in the last millisecond before the request's deadline.
+
 ## 0.4.0 (2026-12-31)
 
 For DuckDB 2.0.0 and 2.0.1.
@@ -604,8 +611,6 @@ and testing the code that no test reached ([#135]).
 - The table API and GraphQL can filter and sort by `BIGNUM`, `TIME_NS` and `TIMESTAMPTZ_NS` columns.
 - A NULL port or start option, such as `quackapi_serve(health_routes := NULL)`, is refused. It used to end the whole
   DuckDB session with an internal error.
-- A request whose time ran out while it waited for `quackapi_get` or `quackapi_post` could answer 200 with a `status` of
-  0 instead of 504, because the call gave up in the last millisecond before the request's deadline.
 - **Long runs under load.** These were found by reading the code for it and by keeping servers busy:
   - Clients that upload slowly used up the threads that answer everyone else.
   - Cancelling a request that was still connecting to a dead address held up all other requests until it gave up.
