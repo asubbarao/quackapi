@@ -82,22 +82,26 @@ The slowdown that `83229a5` repairs came with `35cda5a`. Run `2026-12-31-setback
 - `8a1556a`: a route that calls `encode` reset its Postgres connection after each request. It now keeps it, as other routes do.
 - `95358b9`: SQLite lets one writer at a time in, and a writer that waits sleeps for longer than the write takes. Writers of one file now queue inside quackapi.
 
-**Postgres plans (`2026-12-27-plan-small`).** DuckDB's `postgres` extension sends a statement in three round trips, and Postgres parsed it twice and planned it every time. quackapi now has
-Postgres keep the statement on the connections it keeps. 20 repeats with both builds side by side:
+**Postgres plans (`2026-12-31-plans`).** DuckDB's `postgres` extension sends a statement in three round trips, and Postgres parsed it twice and planned it every time. With `bcb517f`, quackapi has
+Postgres keep the statement on the connections it keeps. 100 repeats of `8669937` and `bcb517f` side by side. The last two columns are the time that core 2, which Postgres shares with the benchmark's runner, was busy for each request:
 
-| Test | Connections | Times FastAPI before | After | 95% range |
-|---|---|---|---|---|
-| `point lookup` | 1 | 1.07 | 1.17 | 1.14 to 1.19 |
-| `point lookup` | 32 | 0.97 | 1.16 | 1.10 to 1.20 |
-| `point lookup` | 256 | 0.84 | 1.17 | 1.11 to 1.27 |
-| `lookup during a report` | 32 | 0.74 | 1.09 | 1.06 to 1.18 |
-| `list 20` | 32 | 0.90 | 1.08 | 1.00 to 1.17 |
-| `join 20` | 32 | 0.77 | 0.86 | 0.81 to 0.90 |
-| `insert` | 32 | 0.93 | 1.18 | 1.10 to 1.23 |
-| `response 120 B` | 32 | 0.84 | 1.07 | 0.96 to 1.11 |
-| `response 1 KB` | 32 | 1.02 | 1.19 | 1.07 to 1.24 |
-| `every type` | 32 | 1.23 | 1.37 | 1.30 to 1.49 |
-| `50 columns` | 32 | 1.02 | 1.03 | 0.96 to 1.14 |
+| Test | Connections | Times FastAPI before | After | New build against old | 95% range | Core 2 before, µs | After, µs |
+|---|---|---|---|---|---|---|---|
+| `insert` | 32 | 1.18 | 1.39 | 1.19 | 1.16 to 1.22 | 113 | 94 |
+| `lookup during a report` | 32 | 1.08 | 1.23 | 1.14 | 1.13 to 1.16 | 123 | 107 |
+| `join 20` | 32 | 0.73 | 0.83 | 1.14 | 1.12 to 1.16 | 333 | 294 |
+| `point lookup` | 1 | 1.17 | 1.27 | 1.11 | 1.08 to 1.13 | 146 | 106 |
+| `50 columns` | 32 | 0.99 | 1.03 | 1.04 | 1.01 to 1.06 | 299 | 266 |
+| `every type` | 32 | 1.46 | 1.62 | 1.03 | 1.00 to 1.09 | 195 | 160 |
+| `point lookup` | 256 | 1.29 | 1.31 | 1.01 | 0.99 to 1.09 | 86 | 65 |
+| `list 20` | 32 | 1.31 | 1.29 | 0.99 | 0.97 to 1.04 | 127 | 122 |
+| `point lookup` | 32 | 1.29 | 1.32 | 0.99 | 0.97 to 1.02 | 86 | 66 |
+| `response 1 KB` | 32 | 1.29 | 1.27 | 0.98 | 0.96 to 1.02 | 106 | 99 |
+| `response 120 B` | 32 | 1.17 | 1.15 | 0.97 | 0.95 to 0.99 | 100 | 91 |
+
+The change takes 4% to 27% of the work off that core in every test. That makes quackapi faster only where Postgres is what holds it back. On this machine quackapi's own two cores are full in
+most of these tests, so they stay level, and `response 120 B` is 3% slower. An earlier run (`2026-12-27-plan-small`, 20 repeats, a 2.8 GHz machine) had Postgres's core up to 98% busy, and there
+`point lookup` with 32 connections went from 0.97 to 1.16 times FastAPI.
 
 **The engine build.** Until 2026-12-26, quackapi ran inside a DuckDB that we compiled, and FastAPI used the official Python package. Both are DuckDB 2.0.0 from the
 same commit (`d54cbbe3df`), but ours is slower. People load the extension into the official DuckDB, so the benchmark now does the same. Run `2026-12-31-engine`

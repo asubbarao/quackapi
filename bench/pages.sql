@@ -46,8 +46,8 @@ FROM (SELECT UNNEST([
      story: 'SQLite lets one writer in at a time, and a writer that finds the door closed sleeps for longer than the write takes. Writers of one file now queue inside Quackapi, and the next one goes in at once.'},
     {run_id: '2026-12-31-engine', kind: 'benchmark', measure: 'speed', pull_request: 143, title: 'Quackapi runs in the official DuckDB',
      story: 'The benchmark ran Quackapi in a DuckDB that we had compiled, which is slower than the released one that FastAPI had. Both now use the released one, as people will.'},
-    {run_id: '2026-12-27-plan-small', kind: 'fix', measure: 'speed', pull_request: 149, title: 'Postgres keeps the plan of a query',
-     story: 'Postgres read each query twice and planned it again for every request. It now does so once per connection, and later requests only send their values.'},
+    {run_id: '2026-12-31-plans', kind: 'fix', measure: 'speed', pull_request: 149, title: 'Postgres keeps the plan of a query',
+     story: 'Postgres read each query twice and planned it again for every request. It now does so once per connection, and later requests only send their values. That takes up to a quarter of the work off Postgres, and makes Quackapi faster where Postgres is what holds it back.'},
     {run_id: '2026-12-31-first', kind: 'total', measure: 'speed', pull_request: NULL, title: 'All of it together',
      story: 'The version from before this work beside version 0.4.0, on DuckDB data, with the same settings. This is more than the fixes above add up to, because the first round of speed work came before the benchmark could measure single fixes.'}
 ], recursive := true));
