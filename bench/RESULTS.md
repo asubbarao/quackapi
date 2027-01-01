@@ -57,8 +57,8 @@ An audit recomputed every row of the older tables from the saved measurements. T
 
 ## What single changes did
 
-Each pair of builds ran side by side on one machine, with the same number of workers. Rows with "New build against old" have 100 repeats and were measured again on
-2026-12-31, because the first measurement gave the builds 32 and 8 workers. The others have 20 repeats:
+Each pair of builds ran side by side on one machine, 100 repeats, with the same number of workers. All were measured again on 2026-12-31 or 2027-01-01, because the first measurements had 10 to 20 repeats, and some
+gave the builds 32 and 8 workers:
 
 | Test | Change | Times FastAPI before | After | New build against old | 95% range | Run |
 |---|---|---|---|---|---|---|
@@ -67,11 +67,15 @@ Each pair of builds ran side by side on one machine, with the same number of wor
 | `body 100 KB`, DuckDB | `83229a5` | 1.44 | 1.46 | 1.00 | 0.96 to 1.01 | `2026-12-31-check` |
 | `upload 1 MB`, DuckDB | `e731811` | 1.24 | 1.72 | 1.36 | 1.32 to 1.40 | `2026-12-31-content` |
 | `body 1 MB`, DuckDB | `e731811` | 1.43 | 1.44 | 1.02 | 0.97 to 1.05 | `2026-12-31-content` |
-| `every type`, Postgres | `8a1556a` | 0.91 | 1.34 | | | `2026-12-26-pg-encode` |
-| `every type with NULLs`, Postgres | `8a1556a` | 0.87 | 1.33 | | | `2026-12-26-pg-encode` |
-| `delete a row`, SQLite | `95358b9` | 0.86 | 1.77 | | | `2026-12-26-sqlite-writes` |
-| `insert a row`, SQLite | `95358b9` | 1.38 | 2.78 | | | `2026-12-26-sqlite-writes` |
-| `update a row`, SQLite | `95358b9` | 1.40 | 2.76 | | | `2026-12-26-sqlite-writes` |
+| `every type`, Postgres | `8a1556a` | 1.04 | 1.67 | 1.61 | 1.57 to 1.62 | `2026-12-31-encode` |
+| `every type with NULLs`, Postgres | `8a1556a` | 1.04 | 1.60 | 1.54 | 1.49 to 1.57 | `2026-12-31-encode` |
+| `insert a row`, SQLite | `95358b9` | 1.65 | 3.40 | 2.01 | 1.97 to 2.05 | `2026-12-31-writes` |
+| `delete a row`, SQLite | `95358b9` | 1.05 | 2.09 | 1.97 | 1.90 to 2.01 | `2026-12-31-writes` |
+| `update a row`, SQLite | `95358b9` | 1.65 | 3.23 | 1.94 | 1.90 to 1.98 | `2026-12-31-writes` |
+| `update 5 hot rows`, SQLite | `95358b9` | 4.64 | 4.95 | 1.03 | 1.01 to 1.04 | `2026-12-31-writes` |
+| `lookup, nothing writing`, SQLite | `95358b9` | 2.42 | 2.41 | 1.00 | 0.98 to 1.01 | `2026-12-31-writes` |
+| `insert 1000 rows`, SQLite | `95358b9` | 1.31 | 1.32 | 0.99 | 0.98 to 1.01 | `2026-12-31-writes` |
+| `lookup during 200 writes/s`, SQLite | `95358b9` | 2.46 | 2.48 | 0.99 | 0.98 to 1.00 | `2026-12-31-writes` |
 
 An earlier version of this table gave `83229a5` credit for `body 1 MB` (1.18 to 1.35). That was the worker count, not the change.
 The slowdown that `83229a5` repairs came with `35cda5a`. Run `2026-12-31-setback` puts it at 0.85 (0.84 to 0.87) on `upload 1 MB`, 0.97 (0.95 to 0.98) on
