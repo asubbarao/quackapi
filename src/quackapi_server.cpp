@@ -5174,6 +5174,8 @@ struct QuackapiRequestRun {
 	//! Set for GET /jobs/<id>, which goes through the stages of a route for its authorization and middleware.
 	unique_ptr<QuackapiAsyncJobStatus> job;
 	bool job_result_only = false;
+	//! Set while a worker runs the handler of an ASYNC job, whose own limit replaces that of a request.
+	int64_t job_timeout_ms = 0;
 	//! The handler runs in a transaction that its caller opened and ends, so nothing on the way may open or end one.
 	bool in_transaction = false;
 	//! Every check before the handler has passed, BEFORE middleware included.
@@ -5185,10 +5187,16 @@ struct QuackapiRequestRun {
 	ErrorData handler_error;
 	//! What the handler changed is committed, so the answer may no longer turn into an error.
 	bool committed = false;
+	//! What the handler changed was undone, although it made an answer: the time was up, or the answer too large.
+	bool undone = false;
 };
 
-//! How long the SQL of this request may take: the route's TIMEOUT, or else the server's query_timeout_ms.
+//! How long the SQL of this request may take: the route's TIMEOUT, or else the server's query_timeout_ms. For a job,
+//! the timeout of its ASYNC clause.
 static int64_t QueryTimeoutMs(const QuackapiRequestRun &run, const QuackapiServeOptions &options) {
+	if (run.job_timeout_ms > 0) {
+		return run.job_timeout_ms;
+	}
 	return run.match.matched && run.match.route && run.match.route->timeout_sec > 0
 	           ? static_cast<int64_t>(run.match.route->timeout_sec) * 1000
 	           : options.query_timeout_ms;
@@ -7509,6 +7517,7 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 	Connection con(*db);
 	con.context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
 	const auto timeout_ms = definition.async_timeout_sec * 1000;
+	run.job_timeout_ms = timeout_ms;
 	QuackapiQueryDeadline deadline(con, timeout_ms);
 	live_request.Querying(deadline);
 	deadline.WatchDisconnect([&lease]() { return lease.Stopped(); });
@@ -7621,12 +7630,14 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 
 	QuackapiAsyncOutcome outcome;
 	// An interrupted handler may leave no status at all.
-	outcome.failed = !run.handler_answered && (res.status < 200 || res.status >= 400);
+	outcome.failed = run.undone || (!run.handler_answered && (res.status < 200 || res.status >= 400));
 	if (outcome.failed) {
 		// The answer of a failed attempt has nothing of the handler's own.
 		if (live_request.Cancelled()) {
 			SetJson(res, 503, "{\"detail\":\"Job cancelled\"}");
-		} else if (deadline.Expired()) {
+		} else if (run.undone && res.body.size() > static_cast<size_t>(options.max_response_bytes)) {
+			SetJson(res, 507, "{\"detail\":\"Response exceeds configured byte limit\"}");
+		} else if (deadline.Expired() || run.undone) {
 			SetJson(res, 504,
 			        "{\"detail\":\"Job exceeded its time limit of " + std::to_string(definition.async_timeout_sec) +
 			            " seconds\"}");
@@ -9129,6 +9140,8 @@ unique_ptr<QueryResult> QuackapiHttpServer::AnswerThenCommit(QuackapiRequestRun 
 			run.own_answer = false;
 			return make_uniq<QueryResult>(ErrorData(ex));
 		}
+	} else {
+		run.undone = run.handler_answered;
 	}
 	route.answered = true;
 	return result;

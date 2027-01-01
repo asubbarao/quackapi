@@ -669,6 +669,39 @@ CREATE ROUTE busy POST '/busy' ASYNC AS {handler};
         list(several.map(leave, cases))
 
 
+def test_done_means_written(start, directory):
+    """A job may take longer than a request may. It is done only when what it wrote is kept."""
+    slow = SLOW.format(n=1000)
+    big = "INSERT INTO written SELECT '{0}' FROM range(5000) RETURNING who, repeat('x', 500) AS padding"
+    app = start(
+        Path(directory) / "long.db",
+        f"""
+CREATE TABLE written (who VARCHAR);
+CREATE ROUTE script POST '/script' ASYNC AS $$
+  LET slow AS SELECT {slow} AS n;
+  INSERT INTO written SELECT 'script' FROM slow RETURNING who;
+$$;
+CREATE ROUTE single POST '/single' ASYNC AS INSERT INTO written SELECT 'single' WHERE {slow} IS NOT NULL RETURNING who;
+CREATE ROUTE big POST '/big' ASYNC AS {big.format('big')};
+CREATE ROUTE big_script POST '/big_script' ASYNC AS $$ LET one AS SELECT 1 AS n; {big.format('big_script')}; $$;
+CREATE ROUTE limited POST '/limited' ASYNC (timeout = '1s') AS
+  INSERT INTO written SELECT 'limited' WHERE {SLOW.format(n=10000000)} IS NOT NULL RETURNING who;
+""",
+        ", query_timeout_ms := 100, max_response_bytes := 1000000",
+    )
+    for name, status, rows in (
+        ("script", "done", 1),
+        ("single", "done", 1),
+        ("big", "failed", 0),
+        ("big_script", "failed", 0),
+        ("limited", "failed", 0),
+    ):
+        job = app.job(app.request("POST", f"/{name}", {}).headers["Location"])
+        kept = app.sql(f"SELECT count(*) AS n FROM written WHERE who = '{name}';")[0]["n"]
+        assert (job["status"], kept) == (status, rows), (name, job, kept)
+    app.close()
+
+
 def test_server_from_a_dispatch(start, directory):
     """Leaving the shell when a self-dispatch, whose connection is long gone, has started the server."""
     app = start(Path(directory) / "dispatch.db", "CREATE ROUTE one GET '/one' AS SELECT 1 AS one;")
@@ -704,6 +737,7 @@ def main():
             test_time_zones,
             test_old_rows_are_deleted,
             test_lost_lease,
+            test_done_means_written,
             test_clock_is_set,
             test_two_servers,
             test_leaving_the_shell,
