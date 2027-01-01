@@ -52,7 +52,8 @@ protected:
 			} catch (std::exception &ex) {
 				error = ErrorData(ex);
 			}
-			std::unique_lock<std::mutex> guard(mutex);
+			// `this->`, because MSVC takes `guard(mutex)` in a template for a function with a duckdb::mutex.
+			std::unique_lock<std::mutex> guard(this->mutex);
 			failure = std::move(error);
 			ended = true;
 			Notify(guard);

@@ -511,10 +511,7 @@ ok
 statement ok
 DROP ROUTE files;
 
-# One definition of each kind, using what the same file creates. Nothing runs a program until there is a request.
-
-statement ok
-SET GLOBAL quackapi_run_programs = ['touch'];
+# One definition of each kind, using what the same file creates. Routes that run programs: quackapi_run.test.
 
 statement ok
 COPY (SELECT encode($f$
@@ -528,8 +525,6 @@ CREATE MOUNT old AT '/old' TO 'http://127.0.0.1:1', 'http://127.0.0.1:2' REQUIRE
 CREATE ROUTE photo POST '/photo' PARAM f FILE AS SELECT $f.size AS size;
 CREATE ROUTE photos POST '/photos' PARAM f UPLOAD[] AS SELECT len($f) AS n, $f[1].filename AS first;
 CREATE ROUTE import POST '/import' BODY CSV, NDJSON, PARQUET, ARROW (id INTEGER) AS SELECT count(*) AS n FROM quackapi_body();
-CREATE ROUTE program GET '/program' AS SELECT exit_code FROM quackapi_run(['touch', '{TEST_DIR}/ran']);
-CREATE STREAM program_lines GET '/lines' AS SELECT text FROM quackapi_run_lines(['touch', '{TEST_DIR}/ran']);
 $f$)) TO '{TEST_DIR}/all.sql' (FORMAT BLOB);
 
 query I
@@ -558,20 +553,16 @@ route github_login
 route import
 route photo
 route photos
-route program
-stream program_lines
 table members
 
 query TTT
 SELECT name, status, detail FROM quackapi_check()
-WHERE name IN ('photo', 'photos', 'import', 'program', 'program_lines', 'github') ORDER BY name;
+WHERE name IN ('photo', 'photos', 'import', 'github') ORDER BY name;
 ----
 github	ok	NULL
 import	ok	NULL
 photo	ok	NULL
 photos	ok	NULL
-program	ok	NULL
-program_lines	ok	NULL
 
 query T
 SELECT DISTINCT execution_path FROM quackapi_routes() WHERE name IN ('photo', 'photos');
@@ -580,11 +571,6 @@ replanned
 
 query I
 SELECT count(*) FROM quackapi_load('{TEST_DIR}/all.sql');
-----
-0
-
-query I
-SELECT count(*) FROM glob('{TEST_DIR}/ran');
 ----
 0
 

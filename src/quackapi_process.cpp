@@ -235,7 +235,8 @@ vector<char *> Pointers(const vector<string> &texts) {
 }
 
 //! A program that ends before it has read its input makes write() raise SIGPIPE, which ends a process that does not
-//! expect it. The signal goes to the thread that writes, so this thread takes it back.
+//! expect it. On Linux the signal goes to the thread that writes, so this thread takes it back. macOS sends it to any
+//! thread that does not block it, so there the pipe is told not to raise it (see Start).
 class WithoutBrokenPipeSignal {
 public:
 	WithoutBrokenPipeSignal() {
@@ -319,6 +320,9 @@ string QuackapiProcess::Start(const QuackapiProgram &program) {
 	for (auto fd : {stdin_fd, stdout_fd, stderr_fd}) {
 		fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 	}
+#ifdef F_SETNOSIGPIPE
+	fcntl(stdin_fd, F_SETNOSIGPIPE, 1);
+#endif
 	return string();
 }
 
