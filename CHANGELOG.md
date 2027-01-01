@@ -9,6 +9,9 @@ For DuckDB 2.0.0 and 2.0.1. The builds of 0.2.2 and 0.3.0 failed in the communit
 
 ### Fixed
 
+- An `ASYNC` handler that writes and runs longer than `query_timeout_ms` (30 seconds) lost its writes: the job was `done`
+  and gave its rows back, but nothing was stored. A job has the limit of its `ASYNC` clause now, and is `done` only when
+  what it wrote is stored.
 - A request whose time ran out while it waited for `quackapi_get` or `quackapi_post` could answer 200 with a `status` of
   0 instead of 504, because the call gave up in the last millisecond before the request's deadline. The test of this
   stopped the community build of 0.3.0.
