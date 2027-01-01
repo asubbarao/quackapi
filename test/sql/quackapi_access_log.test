@@ -98,7 +98,7 @@ SELECT (test_http_get('http://127.0.0.1:29461/access-log')).status;
 200
 
 statement ok
-SELECT sleep_ms(1100);
+FROM quackapi_telemetry_flush(29461);
 
 query I
 SELECT count(*) FROM access_log_retry;
@@ -116,7 +116,7 @@ SELECT (test_http_get('http://127.0.0.1:29461/access-log')).status;
 200
 
 statement ok
-SELECT sleep_ms(1200);
+FROM quackapi_telemetry_flush(29461);
 
 statement ok
 CREATE TABLE access_log_retry (
@@ -141,7 +141,7 @@ SELECT (test_http_get('http://127.0.0.1:29461/access-log')).status;
 200
 
 statement ok
-SELECT sleep_ms(1100);
+FROM quackapi_telemetry_flush(29461);
 
 query I
 SELECT count(*) FROM access_log_retry;

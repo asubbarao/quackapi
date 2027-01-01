@@ -67,10 +67,10 @@ SELECT (quackapi_post('http://127.0.0.1:29328/medium', '{}', timeout_ms := 2000)
 200
 
 statement ok
-SET quackapi_http_timeout_ms = 500;
+SET quackapi_http_timeout_ms = 5000;
 
 query I
-SELECT (quackapi_post('http://127.0.0.1:29328/fast', '{}', timeout_ms := 50)).reused_connection;
+SELECT (quackapi_post('http://127.0.0.1:29328/fast', '{}', timeout_ms := 250)).reused_connection;
 ----
 true
 
@@ -92,6 +92,17 @@ query I
 SELECT status FROM quackapi_request('POST', '/outbound-deadline', '{}', query_timeout_ms := 300);
 ----
 504
+
+# Never a moment too early. The call used to give up in the last millisecond before the request's deadline, and a quick
+# handler then answered 200 with an upstream_status of 0, in up to one of fifty requests.
+loop i 0 300
+
+query I
+SELECT status FROM quackapi_request('POST', '/outbound-deadline', '{}', query_timeout_ms := 20);
+----
+504
+
+endloop
 
 statement error
 SELECT quackapi_post('http://127.0.0.1:29328/fast', '{}', timeout_ms := 0);

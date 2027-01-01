@@ -2,6 +2,13 @@
 
 What changed for people who use quackapi, newest first. Numbers in brackets are pull requests.
 
+## Unreleased
+
+### Fixed
+
+- A request whose time ran out while it waited for `quackapi_get` or `quackapi_post` could answer 200 with a `status` of
+  0 instead of 504, because the call gave up in the last millisecond before the request's deadline.
+
 ## 0.4.0 (2026-12-31)
 
 For DuckDB 2.0.0 and 2.0.1.

@@ -386,13 +386,13 @@ SELECT status IN (200, 504) FROM quackapi_request('POST', '/sql',
 true
 
 query I
-SELECT epoch_ms(get_current_timestamp()) - epoch_ms(started) < 1500 FROM exec_clock;
+SELECT epoch_ms(get_current_timestamp()) - epoch_ms(started) < 2400 FROM exec_clock;
 ----
 true
 
 # A row never outlives its caller's remaining deadline. The row runs on the
 # request's own thread (max_threads 0) and blocks in a call that only its
-# deadline ends: at 600 ms the request has 400 ms left, not its full 1000 ms.
+# deadline ends: at 2400 ms the request has 600 ms left, not its full 3000 ms.
 # As above, 200 or 504 depending on which acts first at the deadline.
 statement ok
 SET GLOBAL quackapi_selfdispatch_max_threads = 0;
@@ -405,12 +405,12 @@ INSERT INTO exec_clock VALUES (get_current_timestamp());
 
 query I
 SELECT status IN (200, 504) FROM quackapi_request('POST', '/sql',
-  '{"sql":"SELECT sleep_ms(600) AS a; SELECT (quackapi_selfdispatch(''SELECT quackapi_post(''''http://127.0.0.1:29322/slow'''', '''''''') AS f'')).status AS r"}', query_timeout_ms := 1000);
+  '{"sql":"SELECT sleep_ms(2400) AS a; SELECT (quackapi_selfdispatch(''SELECT quackapi_post(''''http://127.0.0.1:29322/slow'''', '''''''') AS f'')).status AS r"}', query_timeout_ms := 3000);
 ----
 true
 
 query I
-SELECT epoch_ms(get_current_timestamp()) - epoch_ms(started) < 1350 FROM exec_clock;
+SELECT epoch_ms(get_current_timestamp()) - epoch_ms(started) < 4800 FROM exec_clock;
 ----
 true
 

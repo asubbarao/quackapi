@@ -11,8 +11,9 @@ What holds for all of them:
 - **Texts** can be written as `'…'`, `E'…'` or `$$…$$`.
 - **Clauses** stand in any order between the head of the statement and `AS`, each of them once. Only `TAGS` and `PARAM`
   repeat.
-- **Transactions** do not hold definitions: a `CREATE` or `DROP` counts at once, for every connection, and `ROLLBACK`
-  does not undo it. A definition can use a table only after the transaction that creates the table has committed.
+- **Transactions**: a `CREATE`, `ALTER` or `DROP` counts at once, for every connection, also before `COMMIT`. `ROLLBACK`
+  takes it back. One connection at a time can have such changes open. A definition can use a table only after the
+  transaction that creates the table has committed.
 - `IF NOT EXISTS` and `IF EXISTS` do not exist. `CREATE OR REPLACE` can run again without an error.
 
 ---

@@ -374,6 +374,11 @@ jobs:
           c++ -std=c++17 -pthread -Wall -Wextra -Werror -Isrc/include -isystem duckdb/src/include test/cpp/quackapi_typed_row_budget_test.cpp src/quackapi_util.cpp -Lbuild/release/src -lduckdb -Wl,-rpath,"$PWD/build/release/src" -o /tmp/quackapi-typed-row-budget-test
           /tmp/quackapi-typed-row-budget-test
 
+      - name: Verify every refused password costs the same work
+        run: |
+          c++ -std=c++17 -pthread -Wall -Wextra -Werror -Wno-deprecated-declarations -Isrc/include -isystem duckdb/src/include -isystem duckdb/third_party/mbedtls/include test/cpp/quackapi_password_rounds_test.cpp -Lbuild/release/src -lduckdb build/release/third_party/mbedtls/libduckdb_mbedtls.a -Wl,-rpath,"$PWD/build/release/src" -o /tmp/quackapi-password-rounds-test
+          /tmp/quackapi-password-rounds-test
+
       - name: Verify handlers that read nothing match DuckDB
         run: |
           c++ -std=c++17 -pthread -Wall -Wextra -Werror -Isrc/include -isystem duckdb/src/include test/cpp/quackapi_direct_select_test.cpp src/quackapi_direct_select.cpp -Lbuild/release/src -lduckdb -Wl,-rpath,"$PWD/build/release/src" -o /tmp/quackapi-direct-select-test
