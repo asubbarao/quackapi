@@ -134,6 +134,43 @@ The tables of older runs are in this file [at `e230e66`](https://github.com/asub
 Since `f2c2ae6`, quackapi raises its Postgres and MySQL pools to two connections for each handler, so up to 64 here against FastAPI's 32. Two
 quackapi servers beside FastAPI need `max_connections` above Postgres's default of 100.
 
+## The first version against 0.4.0
+
+Run `2026-12-31-first` puts commit `7281e02` of 14 December, from before this work, beside version 0.4.0 on DuckDB data: 100 repeats, 8 workers each, both in the official DuckDB 2.0.0.
+Version 0.4.0 is faster in all 23 tests. The machine was restarted after repeat 55, and both parts give the same picture. The first version has no static folders and no upload parameter, so
+the upload route here reads the file as text in both builds.
+
+<details>
+<summary>23 tests on both versions</summary>
+
+| Test | Connections | Times FastAPI, first version | 0.4.0 | 0.4.0 against the first | 95% range |
+|---|---|---|---|---|---|
+| `plaintext` | 32 | 0.17 | 1.75 | 9.94 | 9.84 to 10.04 |
+| `json` | 256 | 0.18 | 1.77 | 9.92 | 9.73 to 9.98 |
+| `json` | 32 | 0.18 | 1.79 | 9.88 | 9.83 to 9.98 |
+| `api key` | 32 | 0.35 | 3.40 | 9.65 | 9.60 to 9.76 |
+| `validated post` | 32 | 0.19 | 1.61 | 8.62 | 8.52 to 8.66 |
+| `json` | 1 | 0.21 | 1.63 | 7.82 | 7.74 to 7.92 |
+| `body 1 KB` | 32 | 0.18 | 1.36 | 7.71 | 7.64 to 7.76 |
+| `body 100 KB` | 32 | 0.23 | 1.43 | 6.30 | 6.25 to 6.33 |
+| `rejected post` | 32 | 0.40 | 2.45 | 6.06 | 6.01 to 6.14 |
+| `body 1 MB` | 32 | 0.29 | 1.76 | 6.05 | 5.98 to 6.12 |
+| `upload 1 MB` | 32 | 0.26 | 1.35 | 5.19 | 5.17 to 5.24 |
+| `point lookup` | 32 | 0.77 | 3.72 | 4.81 | 4.74 to 4.85 |
+| `point lookup` | 256 | 0.77 | 3.69 | 4.78 | 4.74 to 4.81 |
+| `point lookup` | 1 | 1.10 | 4.15 | 3.80 | 3.78 to 3.85 |
+| `response 1 MB` | 32 | 1.31 | 4.27 | 3.26 | 3.24 to 3.27 |
+| `list 1000` | 32 | 1.00 | 2.07 | 2.07 | 2.06 to 2.09 |
+| `mixed reads` | 32 | 0.76 | 1.44 | 1.91 | 1.89 to 1.93 |
+| `list 1000, gzip` | 32 | 0.89 | 1.44 | 1.63 | 1.62 to 1.64 |
+| `hard text` | 32 | 0.81 | 1.29 | 1.58 | 1.58 to 1.60 |
+| `aggregate 100k` | 32 | 0.85 | 1.23 | 1.45 | 1.44 to 1.46 |
+| `list 20` | 32 | 0.83 | 1.20 | 1.44 | 1.43 to 1.44 |
+| `join 20` | 32 | 0.84 | 1.18 | 1.40 | 1.39 to 1.41 |
+| `filtered search` | 32 | 0.96 | 1.17 | 1.24 | 1.23 to 1.24 |
+
+</details>
+
 ## Memory
 
 The median over all measurements, for all processes of a server.

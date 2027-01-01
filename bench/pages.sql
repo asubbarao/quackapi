@@ -48,8 +48,8 @@ FROM (SELECT UNNEST([
      story: 'The benchmark ran Quackapi in a DuckDB that we had compiled, which is slower than the released one that FastAPI had. Both now use the released one, as people will.'},
     {run_id: '2026-12-27-plan-small', kind: 'fix', measure: 'speed', pull_request: 149, title: 'Postgres keeps the plan of a query',
      story: 'Postgres read each query twice and planned it again for every request. It now does so once per connection, and later requests only send their values.'},
-    {run_id: '2026-12-27-first', kind: 'total', measure: 'speed', pull_request: NULL, title: 'All of it together',
-     story: 'The version from before this work beside today’s, on DuckDB data. This is more than the fixes above add up to, because the first round of speed work came before the benchmark could measure single fixes. The older build ran with 32 workers and the newer one with 8, which alone makes the newer one about 7% faster.'}
+    {run_id: '2026-12-31-first', kind: 'total', measure: 'speed', pull_request: NULL, title: 'All of it together',
+     story: 'The version from before this work beside version 0.4.0, on DuckDB data, with the same settings. This is more than the fixes above add up to, because the first round of speed work came before the benchmark could measure single fixes.'}
 ], recursive := true));
 
 -- What each part of a quackapi request looks like in a stack. Where two rules match one function, the later rule wins.
