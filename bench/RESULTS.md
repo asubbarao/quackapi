@@ -137,7 +137,7 @@ quackapi servers beside FastAPI need `max_connections` above Postgres's default 
 ## The first version against 0.4.0
 
 Run `2026-12-31-first` puts commit `7281e02` of 14 December, from before this work, beside version 0.4.0 on DuckDB data: 100 repeats, 8 workers each, both in the official DuckDB 2.0.0.
-Version 0.4.0 is faster in all 23 tests. The machine was restarted after repeat 55, and both parts give the same picture. The first version has no static folders and no upload parameter, so
+Version 0.4.0 is faster in all 23 tests, 1.24 to 9.94 times. With 32 workers for the first version (run `2026-12-27-first`, 10 repeats, against main at the time) it was 1.25 to 8.55 times. The machine was restarted after repeat 55, and both parts give the same picture. The first version has no static folders and no upload parameter, so
 the upload route here reads the file as text in both builds.
 
 <details>
