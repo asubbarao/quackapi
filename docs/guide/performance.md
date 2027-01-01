@@ -36,30 +36,30 @@ later, which is why `quackapi_serve` cannot apply it for you.
 
 ### What it gives
 
-Requests per second on a 2-core server with 32 connections, three interleaved
-3-second rounds per setting (the box is noisy, so read the ranges, not single
-numbers):
+Version 0.4.0 in DuckDB 2.0.0, on two cores of a 4-core cloud machine, 32 connections. Each setting
+was measured 100 times, beside the others. The table has the median requests per second, and
+how many times the default that is, with its 95% range:
 
 | Route | Default | `tcache_count=65535` | jemalloc |
 |---|---|---|---|
-| Small JSON, no table | 17,700 to 20,600 | 20,000 to 22,500 | 21,000 to 25,300 |
-| Validated POST | 11,100 to 13,200 | 12,200 to 14,800 | 13,600 to 15,600 |
-| One row by key (DuckDB file) | 2,450 to 2,460 | 2,630 to 3,040 | 3,070 to 3,230 |
-| 20 rows (DuckDB file) | 640 to 790 | 660 to 920 | 740 to 930 |
+| Small JSON, no table | 35,700 | 39,900, 1.12x (1.11 to 1.13) | 42,200, 1.19x (1.18 to 1.19) |
+| Validated POST | 24,600 | 27,400, 1.11x (1.11 to 1.12) | 28,900, 1.17x (1.17 to 1.19) |
+| One row by key (DuckDB file) | 7,810 | 9,700, 1.24x (1.23 to 1.25) | 10,060, 1.29x (1.28 to 1.30) |
+| 20 rows (DuckDB file) | 906 | 1,018, 1.12x (1.11 to 1.13) | 1,055, 1.16x (1.15 to 1.17) |
 
-99th-percentile latency drops with it (one row by key: 17 to 18 ms down to
-14 to 17 ms). Resident memory after the load was 87 MB by default and 93 to
-96 MB with the setting. Smaller values gave less: 64 and 512 landed between the
-default and 65535.
+99th-percentile latency drops too on three of the routes (one row by key: 9.0 ms down to 7.9 ms), and stays at
+2.1 ms on the small JSON. The server used 118 to 145 MB by default, 132 to 158 MB with the
+setting and 121 to 153 MB with jemalloc. In an earlier, shorter test, smaller values gave less: 64 and 512
+landed between the default and 65535.
 
-The same setting on a FastAPI + uvicorn server over the same DuckDB file moved
-its numbers by 0 to 10%, inside the run-to-run spread. Python serves most of
-its small objects from its own allocator, so there is less for glibc's cache to
-win. If you benchmark the two against each other, set it for both.
+A FastAPI + uvicorn server over the same DuckDB file gains 10 to 12% from the setting on
+the two routes that query DuckDB, and nothing to speak of on the other two, where Python serves
+most of its small objects from its own allocator. If you benchmark the two against each other, set it for both.
+The [benchmark](../../bench/RESULTS.md) sets it for neither.
 
 ### jemalloc instead
 
-Preloading jemalloc gives the same gain or slightly more:
+Preloading jemalloc gives a little more:
 
 ```sh
 LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
@@ -68,7 +68,7 @@ LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
 
 Use whichever is easier to deploy. The environment variable needs no extra
 package. Adding the three settings below on top of `tcache_count` closed most
-of the remaining distance to jemalloc in the same test; on their own they made
+of the remaining distance to jemalloc in an earlier, shorter test; on their own they made
 no measurable difference:
 
 ```sh
