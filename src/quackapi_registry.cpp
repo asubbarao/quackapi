@@ -170,8 +170,7 @@ static void CheckAccess(const char *kind, const string &name, bool auth_optional
 	}
 }
 
-//! Routes that quackapi_serve registers by itself: /health and /healthz.
-static bool IsBuiltInRoute(const QuackapiRoute &route) {
+bool QuackapiIsBuiltInRoute(const QuackapiRoute &route) {
 	return StringUtil::StartsWith(route.name, "__quackapi_");
 }
 
@@ -206,7 +205,7 @@ static void CheckPathIsFree(const vector<QuackapiStaticFolder> &all, const Quack
 static void PutRoutes(vector<QuackapiRoute> &routes, const vector<QuackapiRoute> &new_routes, bool or_replace) {
 	for (const auto &route : new_routes) {
 		CheckAccess("Route", route.name, route.auth_optional, route.require_auth, route.require_scope);
-		if (IsBuiltInRoute(route) && route.name != "__quackapi_health" && route.name != "__quackapi_healthz") {
+		if (QuackapiIsBuiltInRoute(route) && route.name != "__quackapi_health" && route.name != "__quackapi_healthz") {
 			// It would give way to other routes and be left out when definitions are saved.
 			throw InvalidInputException("Route \"%s\": names that start with __quackapi_ are reserved", route.name);
 		}
@@ -215,15 +214,16 @@ static void PutRoutes(vector<QuackapiRoute> &routes, const vector<QuackapiRoute>
 			return !QuackapiSameName(other.name, route.name) && other.method == route.method &&
 			       other.pattern == route.pattern;
 		};
-		if (IsBuiltInRoute(route)) {
+		if (QuackapiIsBuiltInRoute(route)) {
 			if (std::any_of(routes.begin(), routes.end(), same_path)) {
 				continue;
 			}
 		} else {
-			routes.erase(
-			    std::remove_if(routes.begin(), routes.end(),
-			                   [&](const QuackapiRoute &other) { return IsBuiltInRoute(other) && same_path(other); }),
-			    routes.end());
+			routes.erase(std::remove_if(routes.begin(), routes.end(),
+			                            [&](const QuackapiRoute &other) {
+				                            return QuackapiIsBuiltInRoute(other) && same_path(other);
+			                            }),
+			             routes.end());
 		}
 		auto existing = QuackapiFindNamed(routes, route.name);
 		CheckPathIsFree(routes, route, existing == routes.end() ? nullptr : &*existing);
@@ -451,7 +451,8 @@ void QuackapiState::AddGroup(DatabaseInstance &db, const QuackapiGroup &group, b
 		new_routes.erase(
 		    std::remove_if(new_routes.begin(), new_routes.end(),
 		                   [&, method = route.method, pattern = route.pattern](const QuackapiRoute &other) {
-			                   return IsBuiltInRoute(other) && other.method == method && other.pattern == pattern;
+			                   return QuackapiIsBuiltInRoute(other) && other.method == method &&
+			                          other.pattern == pattern;
 		                   }),
 		    new_routes.end());
 		CheckPathIsFree(new_routes, *QuackapiFindNamed(new_routes, name));

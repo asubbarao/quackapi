@@ -139,7 +139,7 @@ void FindNestedIssues(yyjson_val *node, const LogicalType &type, const string &l
 				return;
 			}
 			auto &name = child.first.GetIdentifierName();
-			auto child_loc = inner_loc("\"" + QuackapiJsonEscape(name) + "\"");
+			auto child_loc = inner_loc(QuackapiQuoteJson(name));
 			auto member = FindTransformMember(node, name);
 			if (member) {
 				FindNestedIssues(member, child.second, child_loc, fields_required, issues);
@@ -176,8 +176,7 @@ void FindNestedIssues(yyjson_val *node, const LogicalType &type, const string &l
 		}
 		yyjson_obj_foreach(node, index, count, key, child_node) {
 			FindNestedIssues(child_node, MapType::ValueType(type),
-			                 inner_loc("\"" + QuackapiJsonEscape(QuackapiJsonString(key)) + "\""), fields_required,
-			                 issues);
+			                 inner_loc(QuackapiQuoteJson(QuackapiJsonString(key))), fields_required, issues);
 		}
 		return;
 	case LogicalTypeId::VARCHAR:
@@ -391,7 +390,7 @@ string QuackapiValidationBodyPointerLoc(const string &pointer, const string &jso
 			// More digits than any array has elements.
 			current = segment.size() > 18 ? nullptr : yyjson_arr_get(current, std::stoull(segment));
 		} else {
-			result += "\"" + QuackapiJsonEscape(segment) + "\"";
+			result += QuackapiQuoteJson(segment);
 			current = yyjson_obj_getn(current, segment.data(), segment.size());
 		}
 		if (end == string::npos) {

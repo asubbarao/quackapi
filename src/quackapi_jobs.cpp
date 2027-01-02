@@ -328,7 +328,7 @@ string ErrorJson(const string &error) {
 	auto document = QuackapiReadJson(error);
 	return document && yyjson_is_obj(yyjson_doc_get_root(document.get()))
 	           ? error
-	           : "{\"detail\":\"" + QuackapiJsonEscape(QuackapiWithoutSql(error)) + "\"}";
+	           : QuackapiDetailBody(QuackapiWithoutSql(error));
 }
 
 //! The message in it, for a person.
@@ -366,28 +366,27 @@ bool QuackapiCancelAsyncJob(DatabaseInstance &db, const string &id) {
 }
 
 string QuackapiAsyncJobJson(const QuackapiAsyncJobStatus &job, idx_t max_answer_bytes) {
-	auto text = [](const string &value) {
-		return "\"" + QuackapiJsonEscape(value) + "\"";
-	};
 	auto time = [&](const Value &value) {
-		return value.IsNull() ? string("null") : text(StringUtil::Replace(value.ToString(), " ", "T") + "Z");
+		return value.IsNull() ? string("null")
+		                      : QuackapiQuoteJson(StringUtil::Replace(value.ToString(), " ", "T") + "Z");
 	};
 	const auto address = "/jobs/" + job.id;
-	string json = "{\"job_id\":" + text(job.id) + ",\"route\":" + text(job.route) + ",\"status\":" + text(job.state) +
-	              ",\"attempts\":" + std::to_string(job.attempts) + ",\"created_at\":" + time(job.created_at) +
-	              ",\"finished_at\":" + time(job.finished_at) + ",\"status_url\":" + text(address);
+	string json = "{\"job_id\":" + QuackapiQuoteJson(job.id) + ",\"route\":" + QuackapiQuoteJson(job.route) +
+	              ",\"status\":" + QuackapiQuoteJson(job.state) + ",\"attempts\":" + std::to_string(job.attempts) +
+	              ",\"created_at\":" + time(job.created_at) + ",\"finished_at\":" + time(job.finished_at) +
+	              ",\"status_url\":" + QuackapiQuoteJson(address);
 	if (!job.progress.IsNull()) {
 		json += ",\"progress\":" + job.progress.ToString();
 	}
 	if (!job.progress_message.IsNull()) {
-		json += ",\"message\":" + text(StringValue::Get(job.progress_message));
+		json += ",\"message\":" + QuackapiQuoteJson(StringValue::Get(job.progress_message));
 	}
 	if (job.state == "failed") {
 		json += ",\"error\":" + ErrorJson(job.last_error);
 	}
 	if (job.answer.status != 0) {
 		json += ",\"response_status\":" + std::to_string(job.answer.status) +
-		        ",\"result_url\":" + text(address + "/result");
+		        ",\"result_url\":" + QuackapiQuoteJson(address + "/result");
 		for (auto &header : job.answer.headers) {
 			if (StringUtil::CIEquals(header.first, "Content-Type") && header.second == "application/json" &&
 			    !job.answer.body.empty() && job.answer.body.size() <= max_answer_bytes) {

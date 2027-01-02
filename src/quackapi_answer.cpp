@@ -11,6 +11,8 @@
 #include "quackapi_row_writer.hpp"
 #include "quackapi_util.hpp"
 
+#include <cstring>
+
 namespace duckdb {
 
 namespace {
@@ -116,6 +118,38 @@ void QuackapiThrowAnswer(int status, const string &detail) {
 	throw InvalidInputException(extra, "HTTP " + std::to_string(status) + ": " + detail);
 }
 
+//! Whether the message says that a column may not be NULL, and which one.
+static bool IsMissingValue(const string &message, const string &lower, bool constraint, string &column) {
+	if (StringUtil::StartsWith(lower, "not null constraint failed: ") ||
+	    (constraint && StringUtil::Contains(lower, "not null constraint failed"))) {
+		// DuckDB and SQLite: "NOT NULL constraint failed: table.column", where a name that is also a keyword has
+		// quotes.
+		if (message.back() == '"') {
+			auto start = message.rfind(".\"");
+			column = start == string::npos ? string() : message.substr(start + 2, message.size() - start - 3);
+			column = StringUtil::Replace(column, "\"\"", "\"");
+		} else {
+			auto dot = message.rfind('.');
+			column = dot == string::npos ? string() : message.substr(dot + 1);
+		}
+		return true;
+	}
+	// Postgres, then the two of MySQL.
+	static constexpr const char *AROUND_NAME[][2] = {{"null value in column \"", "\" of relation \""},
+	                                                 {": column '", "' cannot be null"},
+	                                                 {": field '", "' doesn't have a default value"}};
+	for (auto &around : AROUND_NAME) {
+		const auto before = lower.find(around[0]);
+		const auto start = before + strlen(around[0]);
+		const auto end = before == string::npos ? string::npos : lower.find(around[1], start);
+		if (end != string::npos) {
+			column = message.substr(start, end - start);
+			return true;
+		}
+	}
+	return false;
+}
+
 bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer, bool hide_message) {
 	auto &extra = error.ExtraInfo();
 	auto status = extra.find(STATUS_KEY);
@@ -142,6 +176,7 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer,
 	    StringUtil::Contains(lower, "violates foreign key constraint") ||
 	    StringUtil::Contains(lower, "violates exclusion constraint") ||
 	    (StringUtil::Contains(lower, ": duplicate entry '") && StringUtil::Contains(lower, "' for key '")) ||
+	    StringUtil::Contains(lower, " row: a foreign key constraint fails (") ||
 	    StringUtil::StartsWith(lower, "unique constraint failed: ")) {
 		answer.status = 409;
 		// DuckDB's last sentence sends the reader to its own documentation.
@@ -158,24 +193,16 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer,
 		}
 		return true;
 	}
-	if (constraint && StringUtil::Contains(lower, "not null constraint failed")) {
-		// "NOT NULL constraint failed: table.column", where a name that is also a keyword has quotes.
-		string column;
-		if (!message.empty() && message.back() == '"') {
-			auto start = message.rfind(".\"");
-			column = start == string::npos ? string() : message.substr(start + 2, message.size() - start - 3);
-			column = StringUtil::Replace(column, "\"\"", "\"");
-		} else {
-			auto dot = message.rfind('.');
-			column = dot == string::npos ? string() : message.substr(dot + 1);
-		}
+	string column;
+	if (IsMissingValue(message, lower, constraint, column)) {
 		answer.status = 422;
 		answer.body = FieldBody(column, hide_message ? "Input should not be null" : message, "not_null");
 		return true;
 	}
 	if ((constraint && StringUtil::Contains(lower, "check constraint failed")) ||
 	    StringUtil::Contains(lower, "violates check constraint") ||
-	    StringUtil::Contains(lower, "violates not-null constraint")) {
+	    (StringUtil::Contains(lower, ": check constraint '") && StringUtil::Contains(lower, "' is violated")) ||
+	    StringUtil::StartsWith(lower, "check constraint failed: ")) {
 		answer.status = 422;
 		answer.body = FieldBody(string(), hide_message ? "A value is not allowed" : message, "value_error");
 		return true;

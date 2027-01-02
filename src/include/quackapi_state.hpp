@@ -448,6 +448,8 @@ struct QuackapiRoute {
 	//! Why a restored route cannot answer, for example because a type it names is gone. Every request gets a 500.
 	string problem;
 };
+//! quackapi_serve registers /health and /healthz itself.
+bool QuackapiIsBuiltInRoute(const QuackapiRoute &route);
 
 //! CREATE WEBHOOK: where messages go and how they are signed. The secret is never shown.
 struct QuackapiWebhook {

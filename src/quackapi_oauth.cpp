@@ -84,14 +84,10 @@ constexpr int MAX_DOCUMENT_FETCHES = 4;
 constexpr int64_t DOCUMENT_SECONDS = 3600;
 constexpr int64_t MAX_DOCUMENT_SECONDS = 86400;
 
-string Quote(const string &text) {
-	return "\"" + QuackapiJsonEscape(text) + "\"";
-}
-
 string JsonList(const vector<string> &texts) {
 	string out;
 	for (auto &text : texts) {
-		out += (out.empty() ? "" : ",") + Quote(text);
+		out += (out.empty() ? "" : ",") + QuackapiQuoteJson(text);
 	}
 	return "[" + out + "]";
 }
@@ -771,7 +767,8 @@ void Json(Response &res, int status, const string &body) {
 }
 
 void Refuse(Response &res, int status, const string &error, const string &description) {
-	Json(res, status, "{\"error\":" + Quote(error) + ",\"error_description\":" + Quote(description) + "}");
+	Json(res, status,
+	     "{\"error\":" + QuackapiQuoteJson(error) + ",\"error_description\":" + QuackapiQuoteJson(description) + "}");
 }
 
 void Redirect(Response &res, const string &location) {
@@ -921,10 +918,11 @@ private:
 			}
 		}
 		auto address = [&](const char *path) {
-			return Quote(auth.issuer + path);
+			return QuackapiQuoteJson(auth.issuer + path);
 		};
 		Json(res, 200,
-		     "{\"issuer\":" + Quote(auth.issuer) + ",\"authorization_endpoint\":" + address(AUTHORIZE_PATH) +
+		     "{\"issuer\":" + QuackapiQuoteJson(auth.issuer) +
+		         ",\"authorization_endpoint\":" + address(AUTHORIZE_PATH) +
 		         ",\"token_endpoint\":" + address(TOKEN_PATH) + ",\"registration_endpoint\":" + address(REGISTER_PATH) +
 		         ",\"revocation_endpoint\":" + address(REVOKE_PATH) + ",\"scopes_supported\":" + JsonList(scopes) +
 		         ",\"response_types_supported\":[\"code\"],\"response_modes_supported\":[\"query\"],"
@@ -951,10 +949,10 @@ private:
 		if (!Allowed("register", network, REGISTER_LIMIT)) {
 			return Refuse(res, 429, "temporarily_unavailable", "Too many registrations; try again later");
 		}
-		auto document =
-		    req.body.size() <= MAX_BODY_BYTES && QuackapiMediaType(req.get_header_value("Content-Type")) == "application/json"
-		        ? QuackapiReadJson(req.body)
-		        : QuackapiReadJson("");
+		auto document = req.body.size() <= MAX_BODY_BYTES &&
+		                        QuackapiMediaType(req.get_header_value("Content-Type")) == "application/json"
+		                    ? QuackapiReadJson(req.body)
+		                    : QuackapiReadJson("");
 		auto root = document ? yyjson_doc_get_root(document.get()) : nullptr;
 		if (!yyjson_is_obj(root)) {
 			return Refuse(res, 400, "invalid_client_metadata", "Expected a JSON object of at most 16 KB");
@@ -968,8 +966,9 @@ private:
 		client.created_at = QuackapiNowSeconds();
 		registry->AddClient(db, client);
 		Json(res, 201,
-		     "{\"client_id\":" + Quote(client.id) + ",\"client_id_issued_at\":" + std::to_string(client.created_at) +
-		         ",\"client_name\":" + Quote(client.name) + ",\"redirect_uris\":" + JsonList(client.redirect_uris) +
+		     "{\"client_id\":" + QuackapiQuoteJson(client.id) + ",\"client_id_issued_at\":" +
+		         std::to_string(client.created_at) + ",\"client_name\":" + QuackapiQuoteJson(client.name) +
+		         ",\"redirect_uris\":" + JsonList(client.redirect_uris) +
 		         ",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],"
 		         "\"token_endpoint_auth_method\":\"none\"}");
 	}
@@ -1197,9 +1196,9 @@ private:
 	void Consent() {
 		Fields query, form;
 		const bool answered = req.method == "POST";
-		if (!query.Read(QueryText(req)) ||
-		    (answered && (req.body.size() > MAX_BODY_BYTES || !form.Read(req.body) ||
-		                  QuackapiMediaType(req.get_header_value("Content-Type")) != "application/x-www-form-urlencoded"))) {
+		if (!query.Read(QueryText(req)) || (answered && (req.body.size() > MAX_BODY_BYTES || !form.Read(req.body) ||
+		                                                 QuackapiMediaType(req.get_header_value("Content-Type")) !=
+		                                                     "application/x-www-form-urlencoded"))) {
 			return Stop(res, 400, "The request cannot be read.");
 		}
 		if (answered && !FromThisSite()) {
@@ -1556,11 +1555,12 @@ private:
 	//! New tokens for a grant, which gets their hashes and a new end.
 	void Issue(Grant &grant, const string &scope, const string &family, string &access, string &refresh) const {
 		const auto now = QuackapiNowSeconds();
-		const auto claims = "{\"iss\":" + Quote(auth.issuer) + ",\"aud\":" + Quote(auth.audience) +
-		                    ",\"sub\":" + Quote(grant.user.id) + ",\"client_id\":" + Quote(grant.client_id) +
-		                    ",\"scope\":" + Quote(scope) + ",\"grant_id\":" + Quote(grant.id) +
-		                    ",\"jti\":" + Quote(QuackapiRandomToken()) + ",\"iat\":" + std::to_string(now) +
-		                    ",\"exp\":" + std::to_string(now + ACCESS_SECONDS) + "}";
+		const auto claims =
+		    "{\"iss\":" + QuackapiQuoteJson(auth.issuer) + ",\"aud\":" + QuackapiQuoteJson(auth.audience) +
+		    ",\"sub\":" + QuackapiQuoteJson(grant.user.id) + ",\"client_id\":" + QuackapiQuoteJson(grant.client_id) +
+		    ",\"scope\":" + QuackapiQuoteJson(scope) + ",\"grant_id\":" + QuackapiQuoteJson(grant.id) +
+		    ",\"jti\":" + QuackapiQuoteJson(QuackapiRandomToken()) + ",\"iat\":" + std::to_string(now) +
+		    ",\"exp\":" + std::to_string(now + ACCESS_SECONDS) + "}";
 		// RFC 9068
 		const auto signed_part =
 		    QuackapiBase64UrlEncode(R"({"alg":"HS256","typ":"at+jwt"})") + "." + QuackapiBase64UrlEncode(claims);
@@ -1575,9 +1575,9 @@ private:
 
 	void AnswerTokens(const string &access, const string &refresh, const string &scope) {
 		Json(res, 200,
-		     "{\"access_token\":" + Quote(access) +
+		     "{\"access_token\":" + QuackapiQuoteJson(access) +
 		         ",\"token_type\":\"Bearer\",\"expires_in\":" + std::to_string(ACCESS_SECONDS) +
-		         ",\"refresh_token\":" + Quote(refresh) + ",\"scope\":" + Quote(scope) + "}");
+		         ",\"refresh_token\":" + QuackapiQuoteJson(refresh) + ",\"scope\":" + QuackapiQuoteJson(scope) + "}");
 	}
 
 	//! RFC 7009. Either token ends the whole grant. An unknown one is as good as revoked.

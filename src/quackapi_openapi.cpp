@@ -333,10 +333,12 @@ string UnnamedTypeToOas(const LogicalType &type, OasSchemas &schemas, bool null_
 	case LogicalTypeId::BIGINT:
 		return "{\"type\":\"integer\",\"format\":\"int64\"}";
 	case LogicalTypeId::UBIGINT:
+		return "{\"type\":\"integer\",\"format\":\"uint64\"}";
 	case LogicalTypeId::HUGEINT:
 	case LogicalTypeId::UHUGEINT:
 	case LogicalTypeId::BIGNUM:
-		return "{\"type\":\"integer\"}";
+		// No format has a name for these. One that says "larger" is better than none, which reads as 32 bits.
+		return "{\"type\":\"integer\",\"format\":\"bigint\"}";
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE:
 		return "{\"type\":\"number\",\"format\":\"double\"}";

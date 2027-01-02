@@ -207,6 +207,30 @@ endloop
 
 endloop
 
+# What the table's other rules refuse: the same answers as for a table of DuckDB.
+statement ok
+SELECT * FROM sqlite_query('qc_lite', 'CREATE TABLE ruled (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER CHECK (age > 0))');
+
+statement ok
+CREATE ROUTE qc_ruled POST '/qc/insert-ruled' AS INSERT INTO qc_lite.ruled VALUES ($id::BIGINT, nullif($name::VARCHAR, ''), $age::BIGINT);
+
+statement ok
+CREATE ROUTE qc_ruled_call POST '/qc/call-ruled' AS SELECT * FROM sqlite_query('qc_lite', 'INSERT INTO ruled VALUES (?1, ?2, ?3) RETURNING id', params := row($id::BIGINT, nullif($name::VARCHAR, ''), $age::BIGINT));
+
+foreach path call insert
+
+query III
+SELECT status, decode(body)::JSON->'$.detail[0].loc', decode(body)::JSON->>'$.detail[0].type' FROM quackapi_request('POST', '/qc/{path}-ruled', '{"id": 1, "name": "", "age": 3}', headers := MAP {'Content-Type': 'application/json'});
+----
+422	["body","name"]	not_null
+
+query III
+SELECT status, decode(body)::JSON->'$.detail[0].loc', decode(body)::JSON->>'$.detail[0].type' FROM quackapi_request('POST', '/qc/{path}-ruled', '{"id": 1, "name": "a", "age": 0}', headers := MAP {'Content-Type': 'application/json'});
+----
+422	["body"]	value_error
+
+endloop
+
 # ---------------------------------------------------------------------------
 # A table that changes between requests: the next request reads it as it is.
 # ---------------------------------------------------------------------------

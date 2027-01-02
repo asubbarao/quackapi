@@ -887,7 +887,7 @@ private:
 			return EnumType(title.empty() ? name : title, values);
 		}
 		if (type == "integer") {
-			return Scalar(format == "int64" ? "BigInt" : "Int");
+			return Scalar(format.empty() ? "Int" : "BigInt");
 		}
 		if (type == "number") {
 			return Scalar(format.empty() ? "Decimal" : "Float");

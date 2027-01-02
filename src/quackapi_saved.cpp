@@ -611,7 +611,7 @@ private:
 		return result;
 	}
 	static string Json(const string &value) {
-		return "\"" + QuackapiJsonEscape(value) + "\"";
+		return QuackapiQuoteJson(value);
 	}
 	static string Json(const Value &value) {
 		if (value.IsNull()) {
@@ -836,11 +836,6 @@ void ForEachKind(Definitions &definitions, F f) {
 	    definitions);
 }
 
-//! quackapi_serve registers /health and /healthz itself.
-bool IsBuiltInRoute(const QuackapiRoute &route) {
-	return StringUtil::StartsWith(route.name, "__quackapi_");
-}
-
 idx_t CountDefinitions(Definitions &definitions) {
 	idx_t count = 0;
 	ForEachKind(definitions, [&](const char *, auto &list) { count += list.size(); });
@@ -850,7 +845,7 @@ idx_t CountDefinitions(Definitions &definitions) {
 Definitions SnapshotDefinitions(DatabaseInstance &db) {
 	auto result = QuackapiState::Get(db).Definitions();
 	auto &routes = Of<QuackapiRoute>(result);
-	routes.erase(std::remove_if(routes.begin(), routes.end(), IsBuiltInRoute), routes.end());
+	routes.erase(std::remove_if(routes.begin(), routes.end(), QuackapiIsBuiltInRoute), routes.end());
 	return result;
 }
 
@@ -919,7 +914,7 @@ void Unregister(DatabaseInstance &db) {
 	state.EditDefinitions([](auto &list) {
 		if constexpr (std::is_same<decltype(list), vector<QuackapiRoute> &>::value) {
 			list.erase(std::remove_if(list.begin(), list.end(),
-			                          [](const QuackapiRoute &route) { return !IsBuiltInRoute(route); }),
+			                          [](const QuackapiRoute &route) { return !QuackapiIsBuiltInRoute(route); }),
 			           list.end());
 		} else {
 			list.clear();
@@ -1170,11 +1165,7 @@ private:
 	}
 	template <class... ARGS>
 	unique_ptr<QueryResult> Run(const string &sql, ARGS... args) {
-		unique_ptr<QueryResult> result = con.Query(sql, args...);
-		if (result->HasError()) {
-			result->ThrowError();
-		}
-		return result;
+		return QuackapiChecked(con.Query(sql, args...));
 	}
 
 	Connection con;

@@ -6542,9 +6542,10 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 			}
 		}
 		const auto body_media = ContentTypeMedia(route.headers);
-		auto plan = QuackapiPlanTableRequest(con, *match.route, match.path_params,
-		                                     {query, req.body, body_media.empty() || QuackapiIsJsonMediaType(body_media),
-		                                      route.authenticated, route.auth_result.claims});
+		auto plan =
+		    QuackapiPlanTableRequest(con, *match.route, match.path_params,
+		                             {query, req.body, body_media.empty() || QuackapiIsJsonMediaType(body_media),
+		                              route.authenticated, route.auth_result.claims});
 		if (plan.status != 0) {
 			return run.FinishWith(plan.status, std::move(plan.error_body));
 		}

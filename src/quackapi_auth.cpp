@@ -1,3 +1,4 @@
+#include "quackapi_answer.hpp"
 #include "quackapi_auth.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -149,22 +150,16 @@ string QuackapiSetCookie(const string &name, const string &value, int64_t max_ag
 string QuackapiClaimsJson(const unordered_map<string, string> &claims) {
 	string out;
 	for (auto &claim : claims) {
-		out += string(out.empty() ? "\"" : ",\"") + QuackapiJsonEscape(claim.first) + "\":\"" +
-		       QuackapiJsonEscape(claim.second) + "\"";
+		out += (out.empty() ? "" : ",") + QuackapiQuoteJson(claim.first) + ":" + QuackapiQuoteJson(claim.second);
 	}
 	return "{" + out + "}";
 }
 
 namespace {
 
-string DetailJson(const string &detail) {
-	// FastAPI-shaped simple string detail (not the 422 array form).
-	return "{\"detail\":\"" + QuackapiJsonEscape(detail) + "\"}";
-}
-
 QuackapiAuthResult Fail401(const string &detail, const string &www_auth = "") {
 	QuackapiAuthResult r;
-	r.body = DetailJson(detail);
+	r.body = QuackapiDetailBody(detail);
 	r.www_authenticate = www_auth;
 	return r;
 }
@@ -173,7 +168,7 @@ QuackapiAuthResult Fail401(const string &detail, const string &www_auth = "") {
 QuackapiAuthResult Unavailable(const string &reason) {
 	QuackapiAuthResult r;
 	r.status = 503;
-	r.body = DetailJson("Authentication is temporarily unavailable");
+	r.body = QuackapiDetailBody("Authentication is temporarily unavailable");
 	r.reason = reason;
 	return r;
 }
@@ -368,7 +363,7 @@ static QuackapiAuthResult ChooseTenant(DatabaseInstance &db, const QuackapiAuth 
 	}
 	QuackapiAuthResult refused;
 	refused.status = 403;
-	refused.body = DetailJson("No database for this account");
+	refused.body = QuackapiDetailBody("No database for this account");
 	refused.reason = "claim \"" + auth.tenant_claim + "\" does not name an attached tenant database";
 	return refused;
 }
@@ -553,14 +548,14 @@ bool QuackapiAuthorize(QuackapiAuthResult &auth, const string &require_scope, co
 		}
 		auth.ok = false;
 		auth.status = 403;
-		auth.body = DetailJson("Not enough permissions");
+		auth.body = QuackapiDetailBody("Not enough permissions");
 		auth.www_authenticate = "Bearer scope=\"" + require_scope + "\"";
 		return false;
 	}
 	if (auth.api_key && !QuackapiApiKeys::Charge(*auth.api_key, route, now, auth.retry_after)) {
 		auth.ok = false;
 		auth.status = 429;
-		auth.body = DetailJson("API key quota exceeded");
+		auth.body = QuackapiDetailBody("API key quota exceeded");
 		return false;
 	}
 	return true;

@@ -277,7 +277,7 @@ string QuackapiValueToJson(const Value &value) {
 		return result;
 	}
 	default:
-		return "\"" + QuackapiJsonEscape(value.ToString()) + "\"";
+		return QuackapiQuoteJson(value.ToString());
 	}
 }
 

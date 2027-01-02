@@ -51,9 +51,7 @@ void RunHook(DatabaseInstance &db, const QuackapiHook &hook, const string &host,
 	auto result = prepared->Execute(values);
 	while (!result->HasError() && result->Fetch()) {
 	}
-	if (result->HasError()) {
-		result->ThrowError();
-	}
+	QuackapiChecked(std::move(result));
 }
 
 //! CREATE [OR REPLACE] HOOK <name> ON START|STOP AS <statement>

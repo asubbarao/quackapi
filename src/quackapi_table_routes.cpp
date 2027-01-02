@@ -71,10 +71,6 @@ string Location(const char *place, const string &name) {
 	return "[\"" + string(place) + "\"," + QuackapiQuoteJson(name) + "]";
 }
 
-string Detail(const string &message) {
-	return "{\"detail\":" + QuackapiQuoteJson(message) + "}";
-}
-
 //! Declared as VARCHAR, so that text which happens to look like a number is left alone.
 void AddParameters(QuackapiTablePlan &plan, const QuackapiTableParameters &parameters) {
 	for (auto &value : parameters.Values()) {
@@ -521,7 +517,7 @@ TriggerEventType WriteEvent(QuackapiTableOperation operation) {
 QuackapiTablePlan PolicyDenied(bool authenticated) {
 	QuackapiTablePlan plan;
 	plan.status = 403;
-	plan.error_body = Detail(QuackapiPolicyDenied(authenticated));
+	plan.error_body = QuackapiDetailBody(QuackapiPolicyDenied(authenticated));
 	return plan;
 }
 
@@ -761,7 +757,7 @@ bool QuackapiTableError(QueryResult &result, int &status, string &body) {
 	auto error = QuackapiWithoutSql(result.GetError());
 	if (StringUtil::Contains(error, POLICY_DENIED)) {
 		status = 403;
-		body = Detail(POLICY_DENIED);
+		body = QuackapiDetailBody(POLICY_DENIED);
 		return true;
 	}
 	if (result.GetErrorType() != ExceptionType::CONSTRAINT) {
@@ -774,7 +770,7 @@ bool QuackapiTableError(QueryResult &result, int &status, string &body) {
 		body = std::move(answer.body);
 	} else {
 		status = 409;
-		body = Detail(result.GetErrorObject().RawMessage());
+		body = QuackapiDetailBody(result.GetErrorObject().RawMessage());
 	}
 	return true;
 }

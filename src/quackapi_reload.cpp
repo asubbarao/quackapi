@@ -540,10 +540,7 @@ private:
 	}
 
 	void Execute(unique_ptr<SQLStatement> statement) {
-		auto result = con.Query(std::move(statement));
-		if (result->HasError()) {
-			result->ThrowError();
-		}
+		QuackapiChecked(con.Query(std::move(statement)));
 	}
 
 	bool IsNew(const FileStatement &statement) const {

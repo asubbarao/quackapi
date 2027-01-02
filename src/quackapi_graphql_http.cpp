@@ -318,15 +318,12 @@ bool GraphqlAllowsAll(ClientContext &context) {
 //! Without quackapi's own tables: they hold answers that were meant for one caller, and queued work.
 vector<string> GraphqlAllTables(ClientContext &context) {
 	Connection con(*context.db);
-	auto result =
+	auto result = QuackapiChecked(
 	    con.Query("SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND "
 	              "schema_name = 'main' AND NOT internal AND NOT temporary AND "
 	              "table_name NOT IN ('quackapi_async_jobs', 'quackapi_idempotency_keys', 'quackapi_jobs') UNION ALL "
 	              "SELECT view_name FROM duckdb_views() WHERE database_name = current_database() AND "
-	              "schema_name = 'main' AND NOT internal AND NOT temporary ORDER BY 1");
-	if (result->HasError()) {
-		result->ThrowError();
-	}
+	              "schema_name = 'main' AND NOT internal AND NOT temporary ORDER BY 1"));
 	vector<string> names;
 	for (auto &row : *result) {
 		names.push_back(row.GetValue<string>(0));

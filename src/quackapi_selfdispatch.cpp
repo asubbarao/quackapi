@@ -1,3 +1,4 @@
+#include "quackapi_answer.hpp"
 #include "quackapi_selfdispatch.hpp"
 
 #include "quackapi_http_fetch.hpp"
@@ -174,7 +175,7 @@ QuackapiExecResponse ExecTooDeepResponse(const ExecCall &call) {
 QuackapiExecResponse ExecDetailResponse(int status, const string &detail) {
 	QuackapiExecResponse response;
 	response.status = status;
-	response.body = "{\"detail\":\"" + QuackapiJsonEscape(detail) + "\"}";
+	response.body = QuackapiDetailBody(detail);
 	response.headers.emplace_back("Content-Type", "application/json");
 	return response;
 }
