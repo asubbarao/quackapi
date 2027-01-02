@@ -48,13 +48,8 @@ constexpr auto TEND_INTERVAL = std::chrono::seconds(2);
 //! How long a worker tries to write down that a job has ended.
 constexpr auto CONCLUDE_TIME = std::chrono::seconds(30);
 constexpr auto RENEWAL_RETRY = std::chrono::seconds(1);
-
-unique_ptr<QueryResult> Checked(unique_ptr<QueryResult> result) {
-	if (result->HasError()) {
-		result->ThrowError();
-	}
-	return result;
-}
+//! What a worker answers that has found a job: there may be more, so it looks at once.
+constexpr auto AGAIN = quackapi_time_t();
 
 LogicalType HeadersType() {
 	return LogicalType::LIST(LogicalType::STRUCT({{"name", LogicalType::VARCHAR}, {"value", LogicalType::VARCHAR}}));
@@ -185,29 +180,50 @@ void UnpackRequest(const Value &packed, QuackapiAsyncJob &job) {
 }
 
 void EnsureAsyncJobsTable(Connection &con) {
-	Checked(con.Query("CREATE TABLE IF NOT EXISTS quackapi_async_jobs ("
-	                  "id VARCHAR PRIMARY KEY, "
-	                  "job_id BIGINT NOT NULL, "
-	                  "route VARCHAR NOT NULL, "
-	                  "auth_scheme VARCHAR NOT NULL, "
-	                  "caller VARCHAR NOT NULL, "
-	                  "authenticated BOOLEAN NOT NULL, "
-	                  // The database the handler works in; empty without TENANT_CLAIM.
-	                  "tenant VARCHAR NOT NULL, "
-	                  // Cleared once the job has ended.
-	                  "request BLOB, "
-	                  "accept VARCHAR NOT NULL, "
-	                  "keep_seconds BIGINT NOT NULL, "
-	                  "status INTEGER, "
-	                  "headers STRUCT(\"name\" VARCHAR, \"value\" VARCHAR)[], "
-	                  "body BLOB, "
-	                  "subject VARCHAR, "
-	                  "progress DOUBLE, "
-	                  "progress_message VARCHAR)"));
+	QuackapiChecked(con.Query("CREATE TABLE IF NOT EXISTS quackapi_async_jobs ("
+	                          "id VARCHAR PRIMARY KEY, "
+	                          "job_id BIGINT NOT NULL, "
+	                          "route VARCHAR NOT NULL, "
+	                          "auth_scheme VARCHAR NOT NULL, "
+	                          "caller VARCHAR NOT NULL, "
+	                          "authenticated BOOLEAN NOT NULL, "
+	                          // The database the handler works in; empty without TENANT_CLAIM.
+	                          "tenant VARCHAR NOT NULL, "
+	                          // Cleared once the job has ended.
+	                          "request BLOB, "
+	                          "accept VARCHAR NOT NULL, "
+	                          "keep_seconds BIGINT NOT NULL, "
+	                          "status INTEGER, "
+	                          "headers STRUCT(\"name\" VARCHAR, \"value\" VARCHAR)[], "
+	                          "body BLOB, "
+	                          "subject VARCHAR, "
+	                          "progress DOUBLE, "
+	                          "progress_message VARCHAR)"));
 	for (auto &column : {"subject VARCHAR", "progress DOUBLE", "progress_message VARCHAR"}) {
-		Checked(con.Query(string("ALTER TABLE quackapi_async_jobs ADD COLUMN IF NOT EXISTS ") + column));
+		QuackapiChecked(con.Query(string("ALTER TABLE quackapi_async_jobs ADD COLUMN IF NOT EXISTS ") + column));
 	}
 }
+
+//! Stores how the job ended. Its request has done its service.
+void KeepAnswer(Connection &con, const string &id, const QuackapiKeptAnswer &answer) {
+	QuackapiChecked(
+	    con.Query("UPDATE quackapi_async_jobs SET request = NULL, status = ?, headers = ?, body = ? WHERE id = ?",
+	              answer.status == 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(answer.status),
+	              answer.HeadersValue(), Value::BLOB_RAW(answer.body), Value(id)));
+}
+
+//! Whether quackapi has made this table in the database. A route that used it may be gone, and its rows still old.
+bool HasTable(Connection &con, const string &table) {
+	// Not from duckdb_tables(), which also asks every attached Postgres or MySQL server for its tables.
+	return con.TableInfo(Identifier(table)) != nullptr;
+}
+
+//! What a client is told about the row `j` of quackapi_jobs. A lease that ran out had a worker that is gone: the job
+//! waits for the next one.
+constexpr const char *JOB_STATE =
+    "CASE WHEN j.status = 'pending' OR (j.status = 'running' AND j.visible_at <= " QUACKAPI_UTC_NOW
+    ") THEN 'queued' WHEN j.status = 'dead' THEN 'failed' ELSE j.status END";
+constexpr const char *JOB_FINISHED_AT = "CASE WHEN j.status IN ('done', 'dead') THEN j.updated_at END";
 
 } // namespace
 
@@ -234,9 +250,9 @@ bool QuackapiIsJobParameter(const string &name) {
 }
 
 bool QuackapiQueueIsFull(Connection &con, const QuackapiQueue &queue, idx_t limit) {
-	auto waiting = Checked(con.Query("SELECT count(*) FROM " + QuackapiSharedPrefix(con) +
-	                                     "quackapi_jobs WHERE status = 'pending' AND queue = ?",
-	                                 Value(queue.name)));
+	auto waiting = QuackapiChecked(con.Query("SELECT count(*) FROM " + QuackapiSharedPrefix(con) +
+	                                             "quackapi_jobs WHERE status = 'pending' AND queue = ?",
+	                                         Value(queue.name)));
 	return waiting->Collection().GetValue(0, 0).GetValue<idx_t>() >= limit;
 }
 
@@ -244,7 +260,7 @@ void QuackapiSubmitAsyncJob(Connection &con, const QuackapiQueue &queue, Quackap
 	job.id = JOB_ID_PREFIX + QuackapiSecureRandomHex(JOB_ID_RANDOM_BYTES);
 	const auto job_id = QuackapiInsertJob(con, queue, job.id, job.priority);
 	const auto subject = job.claims.find("sub");
-	Checked(
+	QuackapiChecked(
 	    con.Query("INSERT INTO " + QuackapiSharedPrefix(con) +
 	                  "quackapi_async_jobs "
 	                  "(id, job_id, route, auth_scheme, caller, authenticated, tenant, request, accept, keep_seconds, "
@@ -274,36 +290,32 @@ bool QuackapiParseJobPath(const string &path, string &id, bool &result_only) {
 }
 
 bool QuackapiFindAsyncJob(Connection &con, const string &id, QuackapiAsyncJobStatus &job) {
-	auto result = Checked(con.Query("SELECT a.route, a.auth_scheme, a.caller, a.status, a.headers, a.body, j.status, "
-	                                "j.attempts, j.last_error, j.created_at, j.updated_at, "
-	                                "j.visible_at <= " QUACKAPI_UTC_NOW ", a.progress, a.progress_message "
-	                                "FROM quackapi_async_jobs a JOIN quackapi_jobs j ON j.id = a.job_id WHERE a.id = ?",
-	                                Value(id)));
-	if (result->RowCount() == 0) {
+	auto rows = QuackapiRows(*QuackapiChecked(
+	    con.Query(string("SELECT a.route, a.auth_scheme, a.caller, a.status, a.headers, a.body, j.attempts, "
+	                     "j.last_error, j.created_at, a.progress, a.progress_message, ") +
+	                  JOB_STATE + ", " + JOB_FINISHED_AT +
+	                  " FROM quackapi_async_jobs a JOIN quackapi_jobs j ON j.id = a.job_id WHERE a.id = ?",
+	              Value(id))));
+	if (rows.empty()) {
 		return false;
 	}
-	auto get = [&](idx_t column) {
-		return result->Collection().GetValue(column, 0);
-	};
+	auto &row = rows[0];
 	job.id = id;
-	job.route = get(0).GetValue<string>();
-	job.auth_scheme = get(1).GetValue<string>();
-	job.caller = get(2).GetValue<string>();
-	if (!get(3).IsNull()) {
-		job.answer.status = get(3).GetValue<int32_t>();
-		job.answer.ReadHeaders(get(4));
-		job.answer.body = StringValue::Get(get(5));
+	job.route = row[0].GetValue<string>();
+	job.auth_scheme = row[1].GetValue<string>();
+	job.caller = row[2].GetValue<string>();
+	if (!row[3].IsNull()) {
+		job.answer.status = row[3].GetValue<int32_t>();
+		job.answer.ReadHeaders(row[4]);
+		job.answer.body = StringValue::Get(row[5]);
 	}
-	const auto state = get(6).GetValue<string>();
-	// A lease that ran out had a worker that is gone. The job waits for the next one.
-	const bool abandoned = state == "running" && !get(11).IsNull() && get(11).GetValue<bool>();
-	job.state = state == "pending" || abandoned ? "queued" : state == "dead" ? "failed" : state;
-	job.attempts = get(7).GetValue<int64_t>();
-	job.last_error = get(8).IsNull() ? string() : get(8).GetValue<string>();
-	job.created_at = get(9);
-	job.progress = get(12);
-	job.progress_message = get(13);
-	job.finished_at = state == "done" || state == "dead" ? get(10) : Value();
+	job.attempts = row[6].GetValue<int64_t>();
+	job.last_error = row[7].IsNull() ? string() : row[7].GetValue<string>();
+	job.created_at = row[8];
+	job.progress = row[9];
+	job.progress_message = row[10];
+	job.state = row[11].GetValue<string>();
+	job.finished_at = row[12];
 	return true;
 }
 
@@ -333,23 +345,19 @@ Value PlainError(const Value &error) {
 
 bool QuackapiCancelAsyncJob(DatabaseInstance &db, const string &id) {
 	Connection con(db);
-	if (!con.TableInfo("quackapi_async_jobs")) {
+	if (!HasTable(con, "quackapi_async_jobs")) {
 		return false;
 	}
-	auto found = Checked(con.Query("SELECT job_id FROM quackapi_async_jobs WHERE id = ?", Value(id)));
+	auto found = QuackapiChecked(con.Query("SELECT job_id FROM quackapi_async_jobs WHERE id = ?", Value(id)));
 	if (found->RowCount() == 0) {
 		return false;
 	}
 	QuackapiKeptAnswer answer;
 	answer.status = 503;
 	answer.headers = {{"Content-Type", "application/json"}};
-	const bool cancelled = QuackapiCancelJob(
-	    db, found->Collection().GetValue(0, 0).GetValue<int64_t>(), JOB_CANCELLED, [&](Connection &own) {
-		    Checked(own.Query(
-		        "UPDATE quackapi_async_jobs SET request = NULL, status = ?, headers = ?, body = ? WHERE id = ?",
-		        Value::INTEGER(answer.status), answer.HeadersValue(), Value::BLOB_RAW(string(JOB_CANCELLED)),
-		        Value(id)));
-	    });
+	answer.body = JOB_CANCELLED;
+	const bool cancelled = QuackapiCancelJob(db, found->Collection().GetValue(0, 0).GetValue<int64_t>(), JOB_CANCELLED,
+	                                         [&](Connection &own) { KeepAnswer(own, id, answer); });
 	if (cancelled) {
 		// From here on, whatever a running handler answers is void. This stops it as well.
 		QuackapiState::Get(db).ForEachServer([&](QuackapiHttpServer &server) { server.Live().Cancel(id); });
@@ -441,27 +449,22 @@ bool QuackapiJobLease::Stopped() const {
 
 QuackapiJobRunner::QuackapiJobRunner(DatabaseInstance &db, idx_t async_threads, run_handler_t run_handler_p)
     : db_ptr(db.shared_from_this()), run_handler(std::move(run_handler_p)), signal(QuackapiState::Get(db).JobSignal()) {
+	const auto add_worker = [this](std::function<void()> work) {
+		working++;
+		threads.emplace_back([this, work]() {
+			work();
+			working--;
+		});
+	};
 	try {
 		for (idx_t i = 0; i < async_threads; i++) {
-			working++;
-			threads.emplace_back([this]() {
-				Work([this](const shared_ptr<DatabaseInstance> &db) { return RunAsyncJob(db); });
-				working--;
-			});
+			add_worker([this]() { Work([this](const shared_ptr<DatabaseInstance> &db) { return RunAsyncJob(db); }); });
 		}
 		for (idx_t i = 0; i < WEBHOOK_THREADS && async_threads > 0; i++) {
-			working++;
-			threads.emplace_back([this]() {
-				Work([this](const shared_ptr<DatabaseInstance> &db) { return SendWebhook(db); });
-				working--;
-			});
+			add_worker([this]() { Work([this](const shared_ptr<DatabaseInstance> &db) { return SendWebhook(db); }); });
 		}
 		if (async_threads > 0) {
-			working++;
-			threads.emplace_back([this]() {
-				RunSqlQueues();
-				working--;
-			});
+			add_worker([this]() { RunSqlQueues(); });
 		}
 		// Also without workers: answers of IDEMPOTENT routes, and what an earlier run left, are deleted all the same.
 		threads.emplace_back([this]() { DeleteOld(); });
@@ -508,32 +511,37 @@ void QuackapiJobRunner::Stop() {
 	}
 }
 
-void QuackapiJobRunner::Work(const std::function<bool(const shared_ptr<DatabaseInstance> &)> &run_one) {
-	uint64_t seen = 0;
+void QuackapiJobRunner::Work(const std::function<quackapi_time_t(const shared_ptr<DatabaseInstance> &)> &look,
+                             bool also_when_sql_ends) {
+	// Expects the lock.
+	const auto news = [&]() {
+		return signal->count + (also_when_sql_ends ? signal->sql_ended : 0);
+	};
 	while (!stopping) {
+		uint64_t seen;
 		{
 			std::lock_guard<std::mutex> guard(signal->mutex);
-			seen = signal->count;
+			seen = news();
 		}
-		bool worked = false;
+		auto next = quackapi_time_t::max();
 		{
 			auto db = db_ptr.lock();
 			if (!db) {
 				return;
 			}
 			try {
-				worked = run_one(db);
+				next = look(db);
 			} catch (const std::exception &ex) {
 				fprintf(stderr, "quackapi: background worker: %s\n", ErrorData(ex).Message().c_str());
 			} catch (...) {
 				fprintf(stderr, "quackapi: background worker: unknown error\n");
 			}
 		}
-		if (!worked) {
-			std::unique_lock<std::mutex> guard(signal->mutex);
-			// KeepLeases() looks for jobs that nobody announced, such as a retry that is due.
-			signal->changed.wait(guard, [&]() { return stopping || signal->count != seen; });
-		}
+		std::unique_lock<std::mutex> guard(signal->mutex);
+		// KeepLeases() looks for jobs that nobody announced, such as a retry that is due. The hour keeps the clock's
+		// arithmetic away from its end.
+		signal->changed.wait_until(guard, std::min(next, std::chrono::steady_clock::now() + std::chrono::hours(1)),
+		                           [&]() { return stopping || news() != seen; });
 	}
 }
 
@@ -548,9 +556,28 @@ std::shared_ptr<QuackapiJobLease> QuackapiJobRunner::Hold(QuackapiDelivery deliv
 	return lease;
 }
 
-void QuackapiJobRunner::Release(const std::shared_ptr<QuackapiJobLease> &lease) {
+std::shared_ptr<QuackapiJobLease> QuackapiJobRunner::Claim(DatabaseInstance &db, const string &queue_name,
+                                                           const string &condition) {
+	QuackapiQueue queue;
+	if (!QuackapiState::Get(db).GetQueue(queue_name, queue)) {
+		return nullptr;
+	}
+	auto claimed = QuackapiClaimJobs(db, queue, condition, 1);
+	return claimed.empty() ? nullptr : Hold(std::move(claimed[0]));
+}
+
+std::vector<std::shared_ptr<QuackapiJobLease>> QuackapiJobRunner::Held() {
+	std::vector<std::shared_ptr<QuackapiJobLease>> held;
 	std::lock_guard<std::mutex> guard(leases_mutex);
-	leases.erase(std::remove(leases.begin(), leases.end(), lease), leases.end());
+	for (auto lease = leases.begin(); lease != leases.end();) {
+		if (auto still_there = lease->lock()) {
+			held.push_back(std::move(still_there));
+			++lease;
+		} else {
+			lease = leases.erase(lease);
+		}
+	}
+	return held;
 }
 
 namespace {
@@ -561,26 +588,20 @@ constexpr idx_t PURGE_ROWS = 5000;
 //! Deletes at most PURGE_ROWS ASYNC jobs with their requests and answers.
 idx_t PurgeAsyncJobs(Connection &con) {
 	con.BeginTransaction();
-	auto old = Checked(con.Query("SELECT list(job_id) FROM (SELECT a.job_id FROM quackapi_async_jobs a "
-	                             "LEFT JOIN quackapi_jobs j ON j.id = a.job_id WHERE j.id IS NULL OR "
-	                             "(j.status IN ('done', 'dead') AND "
-	                             "j.updated_at + to_seconds(a.keep_seconds) <= " QUACKAPI_UTC_NOW ") LIMIT " +
-	                             std::to_string(PURGE_ROWS) + ")"));
+	auto old = QuackapiChecked(con.Query("SELECT list(job_id) FROM (SELECT a.job_id FROM quackapi_async_jobs a "
+	                                     "LEFT JOIN quackapi_jobs j ON j.id = a.job_id WHERE j.id IS NULL OR "
+	                                     "(j.status IN ('done', 'dead') AND "
+	                                     "j.updated_at + to_seconds(a.keep_seconds) <= " QUACKAPI_UTC_NOW ") LIMIT " +
+	                                     std::to_string(PURGE_ROWS) + ")"));
 	const auto ids = old->Collection().GetValue(0, 0);
 	idx_t count = 0;
 	if (!ids.IsNull()) {
 		count = ListValue::GetChildren(ids).size();
-		Checked(con.Query("DELETE FROM quackapi_jobs WHERE id IN (SELECT unnest(?::BIGINT[]))", ids));
-		Checked(con.Query("DELETE FROM quackapi_async_jobs WHERE job_id IN (SELECT unnest(?::BIGINT[]))", ids));
+		QuackapiChecked(con.Query("DELETE FROM quackapi_jobs WHERE id IN (SELECT unnest(?::BIGINT[]))", ids));
+		QuackapiChecked(con.Query("DELETE FROM quackapi_async_jobs WHERE job_id IN (SELECT unnest(?::BIGINT[]))", ids));
 	}
 	con.Commit();
 	return count;
-}
-
-//! Whether quackapi has made this table in the database. A route that used it may be gone, and its rows still old.
-bool HasTable(Connection &con, const string &table) {
-	// Not from duckdb_tables(), which also asks every attached Postgres or MySQL server for its tables.
-	return con.TableInfo(Identifier(table)) != nullptr;
 }
 
 //! One query for all workers of a server, so that an idle server does next to nothing.
@@ -621,7 +642,7 @@ void QuackapiJobRunner::DeleteOld() {
 				return;
 			}
 			// One kind after the other, each until nothing is left. An error of one does not keep the others.
-			auto purge = [&](const char *table, const std::function<idx_t(Connection &)> &some) {
+			auto purge = [&](const string &table, const std::function<idx_t(Connection &)> &some) {
 				try {
 					Connection con(*db);
 					if (stopping || !HasTable(con, table)) {
@@ -630,7 +651,7 @@ void QuackapiJobRunner::DeleteOld() {
 					while (!stopping && some(con) == PURGE_ROWS) {
 					}
 				} catch (const std::exception &ex) {
-					fprintf(stderr, "quackapi: could not delete old rows of %s: %s\n", table, ex.what());
+					fprintf(stderr, "quackapi: could not delete old rows of %s: %s\n", table.c_str(), ex.what());
 				}
 			};
 			purge("quackapi_async_jobs", PurgeAsyncJobs);
@@ -639,15 +660,15 @@ void QuackapiJobRunner::DeleteOld() {
 			auto &state = QuackapiState::Get(*db);
 			for (auto &webhook : state.SnapshotWebhooks()) {
 				QuackapiQueue queue;
-				const auto keep_sec = state.GetQueue(webhook.queue, queue) && queue.keep_sec > 0
-				                          ? queue.keep_sec
-				                          : QUACKAPI_KEEP_MESSAGES_SEC;
+				if (state.GetQueue(webhook.queue, queue) && queue.keep_sec > 0) {
+					// Below, with what else is in the queue.
+					continue;
+				}
 				purge("quackapi_jobs", [&](Connection &con) {
-					return QuackapiPurgeQueue(con, webhook.queue, keep_sec, PURGE_ROWS, QUACKAPI_IS_WEBHOOK_MESSAGE);
+					return QuackapiPurgeQueue(con, webhook.queue, QUACKAPI_KEEP_MESSAGES_SEC, PURGE_ROWS,
+					                          QUACKAPI_IS_WEBHOOK_MESSAGE);
 				});
 			}
-			purge("quackapi_webhook_attempts",
-			      [](Connection &con) { return QuackapiPurgeWebhookAttempts(con, PURGE_ROWS); });
 			for (auto &queue : state.SnapshotQueues()) {
 				if (queue.keep_sec > 0) {
 					purge("quackapi_jobs", [&](Connection &con) {
@@ -659,12 +680,14 @@ void QuackapiJobRunner::DeleteOld() {
 					});
 				}
 			}
-			purge("quackapi_queue_runs", [](Connection &con) {
-				return Checked(con.Query("DELETE FROM quackapi_queue_runs WHERE rowid IN (SELECT r.rowid FROM "
-				                         "quackapi_queue_runs r ANTI JOIN quackapi_jobs j ON j.id = r.job_id LIMIT " +
-				                         std::to_string(PURGE_ROWS) + ") RETURNING 1"))
-				    ->RowCount();
-			});
+			for (const string table : {"quackapi_webhook_attempts", "quackapi_queue_runs"}) {
+				purge(table, [&](Connection &con) {
+					return QuackapiChecked(con.Query("DELETE FROM " + table + " WHERE rowid IN (SELECT r.rowid FROM " +
+					                                 table + " r ANTI JOIN quackapi_jobs j ON j.id = r.job_id LIMIT " +
+					                                 std::to_string(PURGE_ROWS) + ") RETURNING 1"))
+					    ->RowCount();
+				});
+			}
 		}
 		std::unique_lock<std::mutex> guard(leases_mutex);
 		if (leases_changed.wait_for(guard, PURGE_INTERVAL, [&]() { return stopping.load(); })) {
@@ -698,13 +721,15 @@ void QuackapiJobRunner::TendConnections(std::shared_ptr<Tending> tending, weak_p
 	tending->changed.notify_all();
 }
 
-bool QuackapiJobRunner::Renew(const std::vector<std::shared_ptr<QuackapiJobLease>> &held) {
+void QuackapiJobRunner::Renew(const std::vector<std::shared_ptr<QuackapiJobLease>> &held) {
 	const auto now = std::chrono::steady_clock::now();
-	auto db = db_ptr.lock();
-	bool all = true;
 	for (auto &lease : held) {
-		if (!db || now < lease->next_renewal) {
+		if (now < lease->next_renewal) {
 			continue;
+		}
+		auto db = db_ptr.lock();
+		if (!db) {
+			return;
 		}
 		lease->next_renewal = NextRenewal(lease->delivery);
 		try {
@@ -712,59 +737,45 @@ bool QuackapiJobRunner::Renew(const std::vector<std::shared_ptr<QuackapiJobLease
 				lease->Stop(true);
 			}
 		} catch (const std::exception &ex) {
-			// Soon again, and before anybody looks for work: this job must not seem to be left alone.
 			lease->next_renewal = now + RENEWAL_RETRY;
-			all = false;
 			fprintf(stderr, "quackapi: could not renew the lease of job %lld: %s\n",
 			        static_cast<long long>(lease->delivery.job_id), ex.what());
 		}
 	}
-	return all;
 }
 
 void QuackapiJobRunner::KeepLeases() {
 	auto next_poll = std::chrono::steady_clock::now();
 	uint64_t seen = 0;
 	while (!stopping) {
-		std::vector<std::shared_ptr<QuackapiJobLease>> held;
 		{
 			std::unique_lock<std::mutex> guard(leases_mutex);
 			const auto wait = leases.empty() ? std::chrono::milliseconds(1000) : std::chrono::milliseconds(200);
 			leases_changed.wait_for(guard, wait, [&]() { return stopping || leases_changed_count != seen; });
 			seen = leases_changed_count;
-			held = leases;
 		}
+		// Before anybody looks for work: a job that is held must not seem to be left alone.
+		Renew(Held());
 		const auto now = std::chrono::steady_clock::now();
-		held.erase(
-		    std::remove_if(held.begin(), held.end(),
-		                   [&](const std::shared_ptr<QuackapiJobLease> &lease) { return now < lease->next_renewal; }),
-		    held.end());
-		if (stopping || (held.empty() && now < next_poll)) {
+		if (stopping || now < next_poll) {
 			continue;
 		}
 		auto db = db_ptr.lock();
 		if (!db) {
 			break;
 		}
-		const bool renewed = Renew(held);
-		if (now >= next_poll && renewed) {
-			next_poll = now + POLL_INTERVAL;
-			try {
-				if (JobsAreDue(*db)) {
-					signal->Notify();
-				}
-			} catch (const std::exception &ex) {
-				fprintf(stderr, "quackapi: could not look for jobs: %s\n", ErrorData(ex).Message().c_str());
+		next_poll = now + POLL_INTERVAL;
+		try {
+			if (JobsAreDue(*db)) {
+				signal->Notify();
 			}
+		} catch (const std::exception &ex) {
+			fprintf(stderr, "quackapi: could not look for jobs: %s\n", ErrorData(ex).Message().c_str());
 		}
 	}
 	// Until the workers have let go of everything: a webhook that is about to connect does not notice the first call.
 	while (working > 0) {
-		std::vector<std::shared_ptr<QuackapiJobLease>> held;
-		{
-			std::lock_guard<std::mutex> guard(leases_mutex);
-			held = leases;
-		}
+		const auto held = Held();
 		for (auto &lease : held) {
 			lease->Mark();
 		}
@@ -780,7 +791,7 @@ void QuackapiJobRunner::KeepLeases() {
 //! not count as an attempt, except that a job which may run only once stays at that.
 void QuackapiJobRunner::GiveBack(DatabaseInstance &db, const QuackapiDelivery &delivery, bool started) {
 	if (started && delivery.max_attempts == 1) {
-		QuackapiFailJob(db, delivery, true, "the server stopped while this was running", 0);
+		QuackapiFailJob(db, delivery, false, "the server stopped while this was running");
 	} else {
 		QuackapiReturnJob(db, delivery);
 	}
@@ -788,20 +799,19 @@ void QuackapiJobRunner::GiveBack(DatabaseInstance &db, const QuackapiDelivery &d
 
 //! Writes down how a job ended, and tries again when that fails: the work is done, and must not be done twice because
 //! of a write conflict or a disk that is full for a moment. Meanwhile the lease is still held and renewed.
-bool QuackapiJobRunner::Conclude(QuackapiJobLease &lease, const std::function<void()> &write, string &error) {
+string QuackapiJobRunner::Conclude(const QuackapiJobLease &lease, const std::function<void()> &write) {
 	const auto give_up = std::chrono::steady_clock::now() + CONCLUDE_TIME;
 	auto pause = std::chrono::milliseconds(20);
 	while (true) {
 		try {
 			write();
-			return true;
+			return string();
 		} catch (const std::exception &ex) {
-			error = ErrorData(ex).RawMessage();
 			// A stopping server has no time: it tries for a second.
 			const auto now = std::chrono::steady_clock::now();
 			if (lease.Lost() || now >= give_up ||
 			    (stopping && now >= give_up - CONCLUDE_TIME + std::chrono::seconds(1))) {
-				return false;
+				return ErrorData(ex).RawMessage();
 			}
 		}
 		std::this_thread::sleep_for(pause);
@@ -809,7 +819,7 @@ bool QuackapiJobRunner::Conclude(QuackapiJobLease &lease, const std::function<vo
 	}
 }
 
-bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
+quackapi_time_t QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 	auto &state = QuackapiState::Get(*db);
 	auto routes = state.LiveRoutes();
 	// Queue -> its routes. A job waits until its route exists, for example while a restarted app is still loading.
@@ -829,41 +839,35 @@ bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 		}
 	}
 	for (auto &list : route_lists) {
-		QuackapiQueue queue;
-		QuackapiDelivery delivery;
-		if (!state.GetQueue(list.first, queue) ||
-		    // A job also waits while the database of its tenant is not attached.
-		    !QuackapiClaimJob(*db, queue,
-		                      "id IN (SELECT job_id FROM quackapi_async_jobs WHERE route IN (" + list.second +
-		                          ") AND (tenant = '' OR tenant IN (SELECT database_name FROM duckdb_databases())))",
-		                      delivery)) {
+		// A job also waits while the database of its tenant is not attached.
+		auto lease = Claim(*db, list.first,
+		                   "id IN (SELECT job_id FROM quackapi_async_jobs WHERE route IN (" + list.second +
+		                       ") AND (tenant = '' OR tenant IN (SELECT database_name FROM duckdb_databases())))");
+		if (!lease) {
 			continue;
 		}
-		auto lease = Hold(std::move(delivery));
 		QuackapiAsyncOutcome outcome;
 		QuackapiAsyncJob job;
 		bool started = false;
 		try {
 			Connection con(*db);
-			auto stored = Checked(con.Query("SELECT id, route, auth_scheme, caller, authenticated, request, accept, "
-			                                "tenant "
-			                                "FROM quackapi_async_jobs WHERE job_id = ?",
-			                                Value::BIGINT(lease->delivery.job_id)));
+			const auto stored = QuackapiRows(*QuackapiChecked(
+			    con.Query("SELECT id, route, auth_scheme, caller, authenticated, request, accept, tenant "
+			              "FROM quackapi_async_jobs WHERE job_id = ?",
+			              Value::BIGINT(lease->delivery.job_id))));
 			// Also when it was cancelled a moment ago.
-			if (stored->RowCount() == 0 || stored->Collection().GetValue(5, 0).IsNull()) {
+			if (stored.empty() || stored[0][5].IsNull()) {
 				throw InvalidInputException("the job's request is missing");
 			}
-			auto get = [&](idx_t column) {
-				return stored->Collection().GetValue(column, 0);
-			};
-			job.id = get(0).GetValue<string>();
-			job.route = get(1).GetValue<string>();
-			job.auth_scheme = get(2).GetValue<string>();
-			job.caller = get(3).GetValue<string>();
-			job.authenticated = get(4).GetValue<bool>();
-			UnpackRequest(get(5), job);
-			job.accept = get(6).GetValue<string>();
-			job.tenant = get(7).GetValue<string>();
+			auto &row = stored[0];
+			job.id = row[0].GetValue<string>();
+			job.route = row[1].GetValue<string>();
+			job.auth_scheme = row[2].GetValue<string>();
+			job.caller = row[3].GetValue<string>();
+			job.authenticated = row[4].GetValue<bool>();
+			UnpackRequest(row[5], job);
+			job.accept = row[6].GetValue<string>();
+			job.tenant = row[7].GetValue<string>();
 			// The handler runs with the route, the policies and the views of one moment, as a request does.
 			const QuackapiRequestDefinitions definitions(state.DefinitionGate(), false);
 			routes = state.LiveRoutes();
@@ -884,44 +888,35 @@ bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 			outcome.retry = true;
 			outcome.error = ErrorData(ex).RawMessage();
 		}
-		const LeaseEnd end {*this, lease};
 		if (lease->Lost()) {
 			// Another worker has the job, or will have it: this attempt's answer is void.
-			return true;
+			return AGAIN;
 		}
 		const auto keep_answer = [&](Connection &con) {
-			Checked(con.Query(
-			    "UPDATE quackapi_async_jobs SET request = NULL, status = ?, headers = ?, body = ? WHERE id = ?",
-			    outcome.answer.status == 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(outcome.answer.status),
-			    outcome.answer.HeadersValue(), Value::BLOB_RAW(outcome.answer.body), Value(job.id)));
+			KeepAnswer(con, job.id, outcome.answer);
 		};
-		string error;
-		if (outcome.failed) {
-			Conclude(
-			    *lease,
-			    [&]() {
-				    if (lease->Stopped()) {
-					    GiveBack(*db, lease->delivery, started);
-				    } else {
-					    QuackapiFailJob(*db, lease->delivery, outcome.retry, outcome.error, -1, keep_answer);
-				    }
-			    },
-			    error);
-		} else if (!Conclude(
-		               *lease, [&]() { QuackapiFinishJob(*db, lease->delivery, keep_answer); }, error) &&
-		           !lease->Lost() && !stopping) {
+		const auto error = Conclude(*lease, [&]() {
+			if (!outcome.failed) {
+				QuackapiFinishJob(*db, lease->delivery, keep_answer);
+			} else if (lease->Stopped()) {
+				GiveBack(*db, lease->delivery, started);
+			} else {
+				QuackapiFailJob(*db, lease->delivery, outcome.retry, outcome.error, keep_answer);
+			}
+		});
+		if (!error.empty() && !outcome.failed && !lease->Lost() && !stopping) {
 			// Perhaps the answer is what cannot be stored. The handler has done its work: don't run it again.
-			error = "the handler finished, but its answer could not be stored: " + error;
-			string ignored;
-			Conclude(
-			    *lease, [&]() { QuackapiFailJob(*db, lease->delivery, false, error); }, ignored);
+			Conclude(*lease, [&]() {
+				QuackapiFailJob(*db, lease->delivery, false,
+				                "the handler finished, but its answer could not be stored: " + error);
+			});
 		}
-		return true;
+		return AGAIN;
 	}
-	return false;
+	return quackapi_time_t::max();
 }
 
-bool QuackapiJobRunner::SendWebhook(const shared_ptr<DatabaseInstance> &db) {
+quackapi_time_t QuackapiJobRunner::SendWebhook(const shared_ptr<DatabaseInstance> &db) {
 	auto &state = QuackapiState::Get(*db);
 	vector<string> queues;
 	for (auto &webhook : state.SnapshotWebhooks()) {
@@ -930,41 +925,34 @@ bool QuackapiJobRunner::SendWebhook(const shared_ptr<DatabaseInstance> &db) {
 		}
 	}
 	for (auto &name : queues) {
-		QuackapiQueue queue;
-		QuackapiDelivery delivery;
-		if (!state.GetQueue(name, queue) || !QuackapiClaimJob(*db, queue, QUACKAPI_IS_WEBHOOK_MESSAGE, delivery)) {
+		auto lease = Claim(*db, name, QUACKAPI_IS_WEBHOOK_MESSAGE);
+		if (!lease) {
 			continue;
 		}
-		auto lease = Hold(std::move(delivery));
 		QuackapiWebhookOutcome outcome;
 		try {
 			outcome = QuackapiDeliverWebhook(*db, *lease);
 		} catch (const std::exception &ex) {
 			outcome.error = ErrorData(ex).RawMessage();
 		}
-		const LeaseEnd end {*this, lease};
 		try {
 			QuackapiLogWebhookAttempt(*db, lease->delivery, outcome);
 		} catch (const std::exception &ex) {
 			// The message counts, not its log.
 			fprintf(stderr, "quackapi: could not log a webhook attempt: %s\n", ex.what());
 		}
-		string error;
-		Conclude(
-		    *lease,
-		    [&]() {
-			    if (outcome.delivered) {
-				    QuackapiFinishJob(*db, lease->delivery, nullptr);
-			    } else if (lease->Stopped()) {
-				    GiveBack(*db, lease->delivery, true);
-			    } else {
-				    QuackapiFailJob(*db, lease->delivery, outcome.retry, outcome.error);
-			    }
-		    },
-		    error);
-		return true;
+		Conclude(*lease, [&]() {
+			if (outcome.delivered) {
+				QuackapiFinishJob(*db, lease->delivery, nullptr);
+			} else if (lease->Stopped()) {
+				GiveBack(*db, lease->delivery, true);
+			} else {
+				QuackapiFailJob(*db, lease->delivery, outcome.retry, outcome.error);
+			}
+		});
+		return AGAIN;
 	}
-	return false;
+	return quackapi_time_t::max();
 }
 
 //===--------------------------------------------------------------------===//
@@ -977,26 +965,17 @@ vector<vector<Value>> ListAsyncJobs(ClientContext &context, const vector<Value> 
 	if (!QuackapiGetTenant(context).empty()) {
 		QuackapiThrowAnswer(403, "quackapi_async_jobs() lists the jobs of every tenant");
 	}
-	vector<vector<Value>> jobs;
 	QuackapiUpgradeJobTables(*context.db);
 	Connection con(*context.db);
 	if (!HasTable(con, "quackapi_async_jobs")) {
-		return jobs;
+		return {};
 	}
-	auto result = Checked(
-	    con.Query("SELECT a.id, a.route, a.subject, CASE WHEN j.status = 'pending' OR (j.status = 'running' AND "
-	              "j.visible_at <= " QUACKAPI_UTC_NOW ") THEN 'queued' WHEN j.status = 'dead' THEN 'failed' "
-	              "ELSE j.status END, j.attempts, j.max_attempts, j.last_error, a.progress, "
-	              "a.progress_message, j.created_at, CASE WHEN j.status IN ('done', 'dead') THEN j.updated_at "
-	              "END, j.queue, j.id FROM quackapi_async_jobs a JOIN quackapi_jobs j ON j.id = a.job_id "
-	              "ORDER BY j.id"));
-	for (idx_t row = 0; row < result->RowCount(); row++) {
-		vector<Value> job;
-		for (idx_t column = 0; column < result->ColumnCount(); column++) {
-			job.push_back(result->Collection().GetValue(column, row));
-		}
+	auto jobs = QuackapiRows(*QuackapiChecked(con.Query(
+	    string("SELECT a.id, a.route, a.subject, ") + JOB_STATE +
+	    ", j.attempts, j.max_attempts, j.last_error, a.progress, a.progress_message, j.created_at, " + JOB_FINISHED_AT +
+	    ", j.queue, j.id FROM quackapi_async_jobs a JOIN quackapi_jobs j ON j.id = a.job_id ORDER BY j.id")));
+	for (auto &job : jobs) {
 		job[6] = PlainError(job[6]);
-		jobs.push_back(std::move(job));
 	}
 	return jobs;
 }
@@ -1024,9 +1003,9 @@ void JobProgressScalar(DataChunk &args, ExpressionState &state, Vector &result) 
 		std::lock_guard<std::mutex> lock(QuackapiState::Get(*state.GetContext().db).DequeueClaimMutex());
 		// The request is cleared when the job ends, and then its progress stays as it is.
 		const bool stored =
-		    has_table && Checked(con.Query("UPDATE quackapi_async_jobs SET progress = ?, progress_message = ? "
-		                                   "WHERE id = ? AND request IS NOT NULL RETURNING 1",
-		                                   Value::DOUBLE(value), message, id))
+		    has_table && QuackapiChecked(con.Query("UPDATE quackapi_async_jobs SET progress = ?, progress_message = ? "
+		                                           "WHERE id = ? AND request IS NOT NULL RETURNING 1",
+		                                           Value::DOUBLE(value), message, id))
 		                         ->RowCount() > 0;
 		result.SetValue(row, Value::BOOLEAN(stored));
 	}
