@@ -76,7 +76,7 @@ endloop
 query II
 SELECT key, value FROM json_each((SELECT decode(body) FROM quackapi_request('GET', '/openapi.json')), '$.paths."/odd/{id}".get.responses."200".content."application/json".schema.properties') WHERE key <> 'id' ORDER BY id;
 ----
-b	{"type":["integer","null"]}
+b	{"type":["integer","null"],"format":"bigint"}
 t	{"type":["array","null"],"prefixItems":[{"type":["integer","null"]},{"type":["string","null"]}]}
 ts	{"type":["array","null"],"items":{"type":["array","null"],"prefixItems":[{"type":["integer","null"]},{"type":["string","null"]}]}}
 m	{"type":["object","null"],"additionalProperties":{"type":["integer","null"]}}
