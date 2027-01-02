@@ -92,27 +92,22 @@ ParserExtensionParseResult HookDdlParse(ParserExtensionInfo *, const string &que
 	auto rest = QuackapiTrim(query);
 	HookStatement statement;
 	auto &hook = statement.hook;
-	if (QuackapiConsumePrefix(rest, "DROP HOOK")) {
-		auto error = QuackapiConsumeLastName(rest, "DROP HOOK", hook.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		statement.drop = true;
-	} else if (QuackapiConsumeCreate(rest, "HOOK", statement.or_replace)) {
-		auto error = QuackapiConsumeName(rest, "CREATE HOOK", hook.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		const bool start = QuackapiConsumeKeyword(rest, "ON START");
-		if ((!start && !QuackapiConsumeKeyword(rest, "ON STOP")) || !QuackapiConsumeKeyword(rest, "AS") ||
-		    rest.empty()) {
-			return ParserExtensionParseResult("Expected CREATE HOOK <name> ON START|STOP AS <statement>");
-		}
-		hook.on_stop = !start;
-		hook.sql = rest;
-	} else {
+	string error;
+	if (!QuackapiConsumeCreateOrDrop(rest, "HOOK", statement.drop, statement.or_replace, hook.name, error)) {
 		return ParserExtensionParseResult();
 	}
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
+	}
+	if (statement.drop) {
+		return QuackapiStatement<HookStatement>::Parsed(std::move(statement));
+	}
+	const bool start = QuackapiConsumeKeyword(rest, "ON START");
+	if ((!start && !QuackapiConsumeKeyword(rest, "ON STOP")) || !QuackapiConsumeKeyword(rest, "AS") || rest.empty()) {
+		return ParserExtensionParseResult("Expected CREATE HOOK <name> ON START|STOP AS <statement>");
+	}
+	hook.on_stop = !start;
+	hook.sql = rest;
 	return QuackapiStatement<HookStatement>::Parsed(std::move(statement));
 }
 
