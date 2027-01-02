@@ -478,7 +478,8 @@ private:
 	bool StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool SendInPieces(struct QuackapiRequestRun &run, shared_ptr<class QuackapiBodySource> source,
 	                  shared_ptr<void> place, string first, bool more);
-	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route, QueryResult *result,
+	                        class QuackapiDirectResult *direct);
 	//! Whether a handler that met a write conflict must not run again: no time, no client or no server is left.
 	bool StopsRetrying(const struct QuackapiRouteRun &route) const;
 	//! Runs a registered route for the protocols that offer routes under another shape.
@@ -498,7 +499,7 @@ private:
 	//! Rewrites an error body when the server answers with problem details.
 	void ApplyErrorFormat(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	const string &Origins(const string &route_cors) const {
-		return route_cors.empty() ? cors_origins : route_cors;
+		return route_cors.empty() ? options.cors_origins : route_cors;
 	}
 	bool OriginAllowed(const quackapi_httplib::Request &req, const string &route_cors) const;
 	bool OriginNamed(const quackapi_httplib::Request &req, const string &route_cors) const;
@@ -548,14 +549,11 @@ private:
 	const std::shared_ptr<QuackapiDefinitionGate> definition_gate;
 	string host;
 	int port;
-	string cors_origins;
 	QuackapiServeOptions options;
 	//! The folder of static_dir. Its directory is empty without one.
 	QuackapiStaticFolder static_root;
 	std::chrono::steady_clock::time_point started_at;
 	const int64_t started_at_micros = Timestamp::GetCurrentTimestamp().value;
-	QuackapiCompressionMode compression = QuackapiCompressionMode::AUTO;
-	idx_t compression_min_bytes = 1024;
 	unique_ptr<quackapi_httplib::Server> server;
 	std::vector<std::thread> listen_threads;
 	std::atomic<bool> cancel_requests {false};
