@@ -16,7 +16,12 @@ class ExtensionLoader;
 //! serializes as row data (json / ndjson / csv / parquet / arrow via FORMAT + Accept).
 enum class ResponseMode { JSON, HTML, TEXT };
 
+//! {"detail": "..."}, as FastAPI answers a refusal.
+string QuackapiDetailBody(const string &detail);
+
 ResponseMode ResponseModeFor(const vector<string> &names);
+//! The same for those of `names` that are data columns.
+ResponseMode ResponseModeFor(const vector<string> &names, const vector<idx_t> &data_columns);
 const char *ResponseModeContentType(ResponseMode mode);
 
 //! The answer a failed handler asked for, or that its failure stands for.

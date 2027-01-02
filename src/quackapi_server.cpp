@@ -3,13 +3,11 @@
 #include "quackapi_query_log.hpp"
 
 #include <algorithm>
-#include <condition_variable>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <mutex>
 #include <numeric>
@@ -2643,7 +2641,7 @@ string SerializeResultArrow(Connection &con, QueryResult &result, const vector<s
 
 //! {"detail": "..."}, as FastAPI answers a refusal.
 void SetDetail(quackapi_httplib::Response &res, int status, const string &detail) {
-	SetJson(res, status, "{\"detail\":\"" + QuackapiJsonEscape(detail) + "\"}");
+	SetJson(res, status, QuackapiDetailBody(detail));
 }
 
 void SetInternalError(const QuackapiServeOptions &options, quackapi_httplib::Response &res, const string &error) {
@@ -2697,27 +2695,6 @@ case_insensitive_map_t<string> CollectHeaders(const quackapi_httplib::Request &r
 	return headers;
 }
 
-//! True if a prepared named parameter is a claims binding ($claims_<k>).
-bool IsClaimsParam(const string &param_name, string &claim_key) {
-	static const string prefix = "claims_";
-	if (param_name.size() <= prefix.size()) {
-		return false;
-	}
-	// named_param_map keys are without '$'. Match prefix case-insensitively;
-	// claim key preserves the suffix casing from the SQL parameter name.
-	if (!StringUtil::StartsWith(StringUtil::Lower(param_name), prefix)) {
-		return false;
-	}
-	claim_key = param_name.substr(prefix.size());
-	return true;
-}
-
-//! What a $claims_ parameter is bound to. Only ever from the verified credential; NULL without the claim.
-Value ClaimValue(const unordered_map<string, string> &claims, const string &claim_key) {
-	auto claim = claims.find(claim_key);
-	return claim == claims.end() ? Value() : Value(claim->second);
-}
-
 //! True if `param_name` is a path-pattern capture (`:name` or `{name}`).
 bool IsPathParam(const string &pattern, const string &param_name) {
 	auto segments = QuackapiSplitPath(pattern);
@@ -2741,8 +2718,8 @@ bool BindStreamParams(PreparedStatement &prepared, const string &pattern,
 	for (auto &entry : prepared.GetNamedParameterMap()) {
 		auto &param_name = entry.first.GetIdentifierName();
 		string claim_key;
-		if (IsClaimsParam(param_name, claim_key)) {
-			named_values[Identifier(param_name)] = BoundParameterData(ClaimValue(claims, claim_key));
+		if (QuackapiIsClaimsParameter(param_name, claim_key)) {
+			named_values[Identifier(param_name)] = BoundParameterData(QuackapiClaimValue(claims, claim_key));
 			continue;
 		}
 		auto type_it = expected_types.find(param_name);
@@ -2879,7 +2856,7 @@ static QuackapiExecResponse ExecJsonResponse(int status, string body) {
 }
 
 static QuackapiExecResponse ExecDetail(int status, const string &detail) {
-	return ExecJsonResponse(status, "{\"detail\":\"" + QuackapiJsonEscape(detail) + "\"}");
+	return ExecJsonResponse(status, QuackapiDetailBody(detail));
 }
 
 static QuackapiExecResponse ExecFailure(const std::exception &ex) {
@@ -2910,11 +2887,7 @@ QuackapiExecResponse QuackapiExecResult(QueryResult &result, idx_t max_response_
 		}
 		QuackapiControlColumns control(names);
 		auto &data_cols = control.DataColumns();
-		vector<string> data_names;
-		for (auto col : data_cols) {
-			data_names.push_back(names[col]);
-		}
-		auto mode = ResponseModeFor(data_names);
+		auto mode = ResponseModeFor(names, data_cols);
 		const bool json = mode == ResponseMode::JSON && !data_cols.empty();
 		if (json) {
 			out.body = "[";
@@ -6809,7 +6782,7 @@ bool QuackapiHttpServer::SubmitJob(QuackapiRequestRun &run, QuackapiRouteRun &ro
 	job.claims = route.auth_result.claims;
 	for (auto &argument : in.named_values) {
 		string claim;
-		if (!IsClaimsParam(argument.first.GetIdentifierName(), claim)) {
+		if (!QuackapiIsClaimsParameter(argument.first.GetIdentifierName(), claim)) {
 			job.arguments.emplace_back(argument.first.GetIdentifierName(), argument.second.GetValue());
 		}
 	}
@@ -6921,8 +6894,8 @@ QuackapiAsyncOutcome QuackapiHttpServer::RunAsyncJob(const shared_ptr<DatabaseIn
 				const auto &name = entry.first.GetIdentifierName();
 				Value value;
 				string claim_key;
-				if (IsClaimsParam(name, claim_key)) {
-					value = ClaimValue(job.claims, claim_key);
+				if (QuackapiIsClaimsParameter(name, claim_key)) {
+					value = QuackapiClaimValue(job.claims, claim_key);
 				} else {
 					auto argument = std::find_if(
 					    job.arguments.begin(), job.arguments.end(),
@@ -7127,7 +7100,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 		                                                     DollarNames);
 		auto look_for = [&](const string &pname, const QuackapiParamSpec *ps) {
 			string ck;
-			if (IsClaimsParam(pname, ck)) {
+			if (QuackapiIsClaimsParameter(pname, ck)) {
 				return;
 			}
 			auto known = provided.find(pname);
@@ -7664,8 +7637,9 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 		}
 
 		string claim_key;
-		if (IsClaimsParam(param_name, claim_key)) {
-			named_values[Identifier(param_name)] = BoundParameterData(ClaimValue(route.auth_result.claims, claim_key));
+		if (QuackapiIsClaimsParameter(param_name, claim_key)) {
+			named_values[Identifier(param_name)] =
+			    BoundParameterData(QuackapiClaimValue(route.auth_result.claims, claim_key));
 			continue;
 		}
 
@@ -8868,12 +8842,8 @@ bool QuackapiHttpServer::WriteRouteResponse(QuackapiRequestRun &run, QuackapiRou
 		return finish();
 	};
 
-	vector<string> data_names;
-	for (auto c : data_cols) {
-		data_names.push_back(names[c]);
-	}
-	auto mode =
-	    match.route->table_api || body_format == BodyFormat::SSE ? ResponseMode::JSON : ResponseModeFor(data_names);
+	auto mode = match.route->table_api || body_format == BodyFormat::SSE ? ResponseMode::JSON
+	                                                                     : ResponseModeFor(names, data_cols);
 	const bool object_envelope =
 	    StringUtil::Lower(match.route->response_envelope.empty() ? "array" : match.route->response_envelope) ==
 	    "object";

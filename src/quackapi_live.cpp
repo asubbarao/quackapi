@@ -71,23 +71,30 @@ std::shared_ptr<QuackapiLiveSlot> QuackapiLive::AddSlot() {
 	return slot;
 }
 
-std::vector<QuackapiActiveRequest> QuackapiLive::ActiveRequests() const {
-	std::vector<QuackapiActiveRequest> result;
-	std::lock_guard<std::mutex> guard(slots_mutex);
+//! Calls `visit` for each slot that serves a request, with the slot locked.
+template <class VISIT>
+static void ForEachActive(const std::vector<std::weak_ptr<QuackapiLiveSlot>> &slots, VISIT visit) {
 	for (auto &item : slots) {
 		auto slot = item.lock();
 		if (!slot) {
 			continue;
 		}
-		std::lock_guard<std::mutex> slot_guard(slot->mutex);
-		if (!slot->active) {
-			continue;
+		std::lock_guard<std::mutex> guard(slot->mutex);
+		if (slot->active) {
+			visit(*slot);
 		}
-		const auto now = LiveClock::now();
-		result.push_back(slot->request);
-		result.back().age_ms = MillisSince(slot->started, now);
-		result.back().stage_ms = MillisSince(slot->stage_started, now);
 	}
+}
+
+std::vector<QuackapiActiveRequest> QuackapiLive::ActiveRequests() const {
+	std::vector<QuackapiActiveRequest> result;
+	std::lock_guard<std::mutex> guard(slots_mutex);
+	ForEachActive(slots, [&](QuackapiLiveSlot &slot) {
+		const auto now = LiveClock::now();
+		result.push_back(slot.request);
+		result.back().age_ms = MillisSince(slot.started, now);
+		result.back().stage_ms = MillisSince(slot.stage_started, now);
+	});
 	return result;
 }
 
@@ -112,22 +119,17 @@ void QuackapiLive::CancelAll() {
 bool QuackapiLive::CancelRequests(const string *request_id) {
 	bool found = false;
 	std::lock_guard<std::mutex> guard(slots_mutex);
-	for (auto &item : slots) {
-		auto slot = item.lock();
-		if (!slot) {
-			continue;
+	ForEachActive(slots, [&](QuackapiLiveSlot &slot) {
+		if (request_id && slot.request.request_id != *request_id) {
+			return;
 		}
-		std::lock_guard<std::mutex> slot_guard(slot->mutex);
-		if (!slot->active || (request_id && slot->request.request_id != *request_id)) {
-			continue;
-		}
-		auto query = slot->query.lock();
+		auto query = slot.query.lock();
 		const bool interrupted = query && QuackapiCancelQuery(*query);
-		if (interrupted || slot->polls || slot->request.stage == QuackapiRequestStage::STREAMING) {
-			slot->request.cancelled = true;
+		if (interrupted || slot.polls || slot.request.stage == QuackapiRequestStage::STREAMING) {
+			slot.request.cancelled = true;
 			found = true;
 		}
-	}
+	});
 	return found;
 }
 

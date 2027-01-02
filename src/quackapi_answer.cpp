@@ -34,14 +34,10 @@ void AddHeader(const string &name, const Value &value, vector<std::pair<string, 
 	if (value.IsNull()) {
 		return;
 	}
-	if (value.type().id() == LogicalTypeId::LIST) {
-		for (auto &element : ListValue::GetChildren(value)) {
-			AddHeader(name, element, headers);
-		}
-		return;
-	}
-	if (value.type().id() == LogicalTypeId::ARRAY) {
-		for (auto &element : ArrayValue::GetChildren(value)) {
+	const auto type = value.type().id();
+	if (type == LogicalTypeId::LIST || type == LogicalTypeId::ARRAY) {
+		for (auto &element :
+		     type == LogicalTypeId::LIST ? ListValue::GetChildren(value) : ArrayValue::GetChildren(value)) {
 			AddHeader(name, element, headers);
 		}
 		return;
@@ -98,10 +94,6 @@ void QuackapiErrorFunction(DataChunk &args, ExpressionState &, Vector &) {
 	throw InvalidInputException(extra, "HTTP " + status.ToString() + ": " + detail.ToString());
 }
 
-string DetailBody(const string &message) {
-	return "{\"detail\":\"" + QuackapiJsonEscape(message) + "\"}";
-}
-
 string FieldBody(const string &column, const string &message, const string &type) {
 	string loc = "\"body\"";
 	if (!column.empty()) {
@@ -113,10 +105,14 @@ string FieldBody(const string &column, const string &message, const string &type
 
 } // namespace
 
+string QuackapiDetailBody(const string &detail) {
+	return "{\"detail\":\"" + QuackapiJsonEscape(detail) + "\"}";
+}
+
 void QuackapiThrowAnswer(int status, const string &detail) {
 	unordered_map<string, string> extra;
 	extra[STATUS_KEY] = std::to_string(status);
-	extra[BODY_KEY] = DetailBody(detail);
+	extra[BODY_KEY] = QuackapiDetailBody(detail);
 	throw InvalidInputException(extra, "HTTP " + std::to_string(status) + ": " + detail);
 }
 
@@ -149,13 +145,14 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer,
 		// DuckDB's last sentence sends the reader to its own documentation.
 		const auto hint = message.find(" If this is an unexpected constraint violation");
 		if (hide_message) {
-			answer.body = DetailBody("This conflicts with data that is already there");
+			answer.body = QuackapiDetailBody("This conflicts with data that is already there");
 		} else if (hint == string::npos || !StringUtil::Contains(lower, "still referenced")) {
-			answer.body = DetailBody(message);
+			answer.body = QuackapiDetailBody(message);
 		} else {
-			answer.body = DetailBody(message.substr(0, hint) +
-			                         " DuckDB refuses UPDATE ... RETURNING on such a row too: leave out RETURNING and "
-			                         "SELECT the row in the next statement");
+			answer.body =
+			    QuackapiDetailBody(message.substr(0, hint) +
+			                       " DuckDB refuses UPDATE ... RETURNING on such a row too: leave out RETURNING and "
+			                       "SELECT the row in the next statement");
 		}
 		return true;
 	}
@@ -202,6 +199,10 @@ ResponseMode ResponseModeFor(const vector<string> &names) {
 		return ResponseMode::TEXT;
 	}
 	return ResponseMode::JSON;
+}
+
+ResponseMode ResponseModeFor(const vector<string> &names, const vector<idx_t> &data_columns) {
+	return data_columns.size() == 1 ? ResponseModeFor({names[data_columns[0]]}) : ResponseMode::JSON;
 }
 
 const char *ResponseModeContentType(ResponseMode mode) {

@@ -112,15 +112,6 @@ ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const strin
 	return QuackapiStatement<MiddlewareStatement>::Parsed(std::move(statement));
 }
 
-bool IsClaimsParameter(const string &name, string &claim_key) {
-	auto lower = StringUtil::Lower(name);
-	if (!StringUtil::StartsWith(lower, "claims_") || name.size() == 7) {
-		return false;
-	}
-	claim_key = name.substr(7);
-	return true;
-}
-
 bool IsValidHttpStatus(int32_t status) {
 	return status >= 200 && status <= 599;
 }
@@ -139,62 +130,87 @@ void SetMiddlewareFailure(QuackapiMiddlewareContext &context, const string &name
 	context.status = status;
 	context.response_body =
 	    status == 408 ? "{\"detail\":\"Request timed out\"}" : "{\"detail\":\"Middleware execution failed\"}";
-	context.middleware_failed = true;
 }
 
+struct MiddlewareColumns {
+	optional_idx allow, status, body, header_name, header_value;
+};
+
 //! False when these are not the columns of a middleware.
-bool GetMiddlewareResultColumns(const vector<Identifier> &names, const vector<LogicalType> &types, idx_t &allow_col,
-                                idx_t &status_col, idx_t &body_col, idx_t &header_name_col, idx_t &header_value_col) {
-	auto invalid = names.size();
-	allow_col = status_col = body_col = header_name_col = header_value_col = invalid;
+bool FindMiddlewareColumns(const vector<Identifier> &names, const vector<LogicalType> &types,
+                           MiddlewareColumns &columns) {
+	const struct {
+		const char *name;
+		LogicalTypeId type;
+		optional_idx &column;
+	} KNOWN[] = {{"allow", LogicalTypeId::BOOLEAN, columns.allow},
+	             {"status", LogicalTypeId::INTEGER, columns.status},
+	             {"body", LogicalTypeId::VARCHAR, columns.body},
+	             {"header_name", LogicalTypeId::VARCHAR, columns.header_name},
+	             {"header_value", LogicalTypeId::VARCHAR, columns.header_value}};
 	for (idx_t col = 0; col < names.size(); col++) {
-		auto lower = StringUtil::Lower(names[col].GetIdentifierName());
-		idx_t *slot = nullptr;
-		if (lower == "allow") {
-			slot = &allow_col;
-		} else if (lower == "status") {
-			slot = &status_col;
-		} else if (lower == "body") {
-			slot = &body_col;
-		} else if (lower == "header_name") {
-			slot = &header_name_col;
-		} else if (lower == "header_value") {
-			slot = &header_value_col;
-		}
-		if (slot) {
-			if (*slot != invalid) {
-				return false; // duplicate control column, even with casing variation
+		for (auto &known : KNOWN) {
+			if (!StringUtil::CIEquals(names[col].GetIdentifierName(), known.name)) {
+				continue;
 			}
-			*slot = col;
+			// A second column of the name, even with casing variation, says something else.
+			if (known.column.IsValid() || types[col].id() != known.type) {
+				return false;
+			}
+			known.column = col;
 		}
 	}
-	if (allow_col == invalid || allow_col >= types.size() || types[allow_col].id() != LogicalTypeId::BOOLEAN) {
+	return columns.allow.IsValid() && columns.header_name.IsValid() == columns.header_value.IsValid();
+}
+
+//! What the request gives a middleware for the parameter `name`. False when it gives nothing under that name.
+bool GetMiddlewareParameter(const string &name, const QuackapiMiddlewareContext &context,
+                            const unordered_map<string, string> &claims, Value &value) {
+	auto lower = StringUtil::Lower(name);
+	string claim_key;
+	if (QuackapiIsClaimsParameter(name, claim_key)) {
+		value = QuackapiClaimValue(claims, claim_key);
+	} else if (lower == "request_id") {
+		value = Value(context.request_id);
+	} else if (lower == "method") {
+		value = Value(context.method);
+	} else if (lower == "path") {
+		value = Value(context.path);
+	} else if (lower == "route") {
+		value = QuackapiTextOrNull(context.route_name);
+	} else if (lower == "group") {
+		value = QuackapiTextOrNull(context.group_name);
+	} else if (lower == "client_ip") {
+		value = QuackapiTextOrNull(context.client_ip);
+	} else if (lower == "auth_subject") {
+		value = QuackapiTextOrNull(context.auth_subject);
+	} else if (lower == "headers_json") {
+		value = Value(context.headers_json);
+	} else if (lower == "query_json") {
+		value = Value(context.query_json);
+	} else if (lower == "path_json") {
+		value = Value(context.path_json);
+	} else if (lower == "body") {
+		value = context.body_blob ? Value::BLOB_RAW(context.request_body) : Value(context.request_body);
+	} else if (lower == "status") {
+		value = context.status == 0 ? Value() : Value::INTEGER(context.status);
+	} else if (lower == "elapsed_ms") {
+		value = Value::BIGINT(context.elapsed_ms);
+	} else {
 		return false;
 	}
-	if ((status_col != invalid && (status_col >= types.size() || types[status_col].id() != LogicalTypeId::INTEGER)) ||
-	    (body_col != invalid && (body_col >= types.size() || types[body_col].id() != LogicalTypeId::VARCHAR)) ||
-	    (header_name_col != invalid &&
-	     (header_name_col >= types.size() || types[header_name_col].id() != LogicalTypeId::VARCHAR)) ||
-	    (header_value_col != invalid &&
-	     (header_value_col >= types.size() || types[header_value_col].id() != LogicalTypeId::VARCHAR))) {
-		return false;
-	}
-	return (header_name_col == invalid) == (header_value_col == invalid);
+	return true;
 }
 
 //! The type of the request value a middleware reads as $name. INVALID when there is no such value.
 LogicalType RequestValueType(const string &name) {
-	string claim_key;
-	static const case_insensitive_set_t TEXT = {"request_id",   "method",     "path",         "route",
-	                                            "group",        "client_ip",  "auth_subject", "path_json",
-	                                            "headers_json", "query_json", "body"};
-	if (IsClaimsParameter(name, claim_key) || TEXT.find(name) != TEXT.end()) {
-		return LogicalType::VARCHAR;
+	QuackapiMiddlewareContext example;
+	example.status = 200;
+	Value value;
+	if (!GetMiddlewareParameter(name, example, {}, value)) {
+		return LogicalType::INVALID;
 	}
-	if (StringUtil::CIEquals(name, "status")) {
-		return LogicalType::INTEGER;
-	}
-	return StringUtil::CIEquals(name, "elapsed_ms") ? LogicalType::BIGINT : LogicalType::INVALID;
+	return value.IsNull() ? LogicalType::VARCHAR : value.type();
 }
 
 string MiddlewareStatement::Apply(ClientContext &context) {
@@ -251,9 +267,8 @@ string QuackapiMiddlewareProblem(Connection &con, const string &handler_sql) {
 		// SQL that needs a value where NULL cannot be, or that returns no rows, which lets the request pass.
 		return string();
 	}
-	idx_t allow, status, body, header_name, header_value;
-	if (GetMiddlewareResultColumns(prepared->GetNames(), prepared->GetTypes(), allow, status, body, header_name,
-	                               header_value)) {
+	MiddlewareColumns columns;
+	if (FindMiddlewareColumns(prepared->GetNames(), prepared->GetTypes(), columns)) {
 		return string();
 	}
 	if (StringUtil::Contains(StringUtil::Lower(handler_sql), "error(") ||
@@ -284,22 +299,21 @@ QuackapiMiddlewareRegistry &QuackapiMiddlewareRegistry::Get(DatabaseInstance &db
 
 void QuackapiMiddlewareRegistry::Add(const QuackapiMiddleware &middleware, bool or_replace) {
 	std::lock_guard<std::mutex> lock(mutex);
-	const bool exists = std::any_of(middlewares.begin(), middlewares.end(), [&](const QuackapiMiddleware &other) {
+	auto existing = std::find_if(middlewares.begin(), middlewares.end(), [&](const QuackapiMiddleware &other) {
 		return QuackapiSameName(other.name, middleware.name);
 	});
+	const bool exists = existing != middlewares.end();
 	or_replace = QuackapiMayReplace(typeid(QuackapiMiddleware), middleware.name, exists, or_replace);
-	for (auto it = middlewares.begin(); it != middlewares.end(); ++it) {
-		if (QuackapiSameName(it->name, middleware.name)) {
-			if (!or_replace) {
-				throw InvalidInputException("Middleware \"%s\" already exists — use CREATE OR REPLACE MIDDLEWARE",
-				                            middleware.name);
-			}
-			auto replacement = middleware;
-			replacement.name = it->name;
-			replacement.registration_order = it->registration_order;
-			*it = std::move(replacement);
-			return;
-		}
+	if (exists && !or_replace) {
+		throw InvalidInputException("Middleware \"%s\" already exists — use CREATE OR REPLACE MIDDLEWARE",
+		                            middleware.name);
+	}
+	if (exists) {
+		auto replacement = middleware;
+		replacement.name = existing->name;
+		replacement.registration_order = existing->registration_order;
+		*existing = std::move(replacement);
+		return;
 	}
 	if (middlewares.size() >= QUACKAPI_MIDDLEWARE_MAX_DEFINITIONS) {
 		throw InvalidInputException("Middleware registry limit is %llu definitions",
@@ -358,24 +372,15 @@ vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::SnapshotNow(QuackapiMiddl
 	std::lock_guard<std::mutex> lock(mutex);
 	vector<QuackapiMiddleware> result;
 	result.reserve(middlewares.size());
-	auto append_scope = [&](bool global) {
+	// BEFORE runs those for every route first, AFTER runs them last.
+	const bool global_first = phase == QuackapiMiddlewarePhase::BEFORE;
+	for (const bool global : {global_first, !global_first}) {
 		for (auto &middleware : middlewares) {
-			if (RunsIn(middleware, phase) &&
-			    (global ? middleware.group_name.empty() : StringUtil::CIEquals(middleware.group_name, group_name))) {
+			if (RunsIn(middleware, phase) && middleware.group_name.empty() == global &&
+			    (global || StringUtil::CIEquals(middleware.group_name, group_name))) {
 				result.push_back(middleware);
 			}
 		}
-	};
-	if (phase == QuackapiMiddlewarePhase::BEFORE) {
-		append_scope(true);
-		if (!group_name.empty()) {
-			append_scope(false);
-		}
-	} else {
-		if (!group_name.empty()) {
-			append_scope(false);
-		}
-		append_scope(true);
 	}
 	return result;
 }
@@ -383,46 +388,6 @@ vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::SnapshotNow(QuackapiMiddl
 vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::SnapshotAll() {
 	std::lock_guard<std::mutex> lock(mutex);
 	return middlewares;
-}
-
-//! What the request gives a middleware for the parameter `name`. False when it gives nothing under that name.
-static bool GetMiddlewareParameter(const string &name, const QuackapiMiddlewareContext &context,
-                                   const unordered_map<string, string> &claims, Value &value) {
-	auto lower = StringUtil::Lower(name);
-	string claim_key;
-	if (IsClaimsParameter(name, claim_key)) {
-		auto claim = claims.find(claim_key);
-		value = claim == claims.end() ? Value() : Value(claim->second);
-	} else if (lower == "request_id") {
-		value = Value(context.request_id);
-	} else if (lower == "method") {
-		value = Value(context.method);
-	} else if (lower == "path") {
-		value = Value(context.path);
-	} else if (lower == "route") {
-		value = QuackapiTextOrNull(context.route_name);
-	} else if (lower == "group") {
-		value = QuackapiTextOrNull(context.group_name);
-	} else if (lower == "client_ip") {
-		value = QuackapiTextOrNull(context.client_ip);
-	} else if (lower == "auth_subject") {
-		value = QuackapiTextOrNull(context.auth_subject);
-	} else if (lower == "headers_json") {
-		value = Value(context.headers_json);
-	} else if (lower == "query_json") {
-		value = Value(context.query_json);
-	} else if (lower == "path_json") {
-		value = Value(context.path_json);
-	} else if (lower == "body") {
-		value = context.body_blob ? Value::BLOB_RAW(context.request_body) : Value(context.request_body);
-	} else if (lower == "status") {
-		value = context.status == 0 ? Value() : Value::INTEGER(context.status);
-	} else if (lower == "elapsed_ms") {
-		value = Value::BIGINT(context.elapsed_ms);
-	} else {
-		return false;
-	}
-	return true;
 }
 
 //! What the rows of a middleware say about the request. No rows change nothing.
@@ -436,16 +401,14 @@ struct MiddlewareVerdict {
 
 //! Reads the rows of a middleware. Returns what is wrong with them, or an empty string.
 static string ReadMiddlewareVerdict(QueryResult &result, MiddlewareVerdict &verdict) {
-	idx_t allow_col = 0, status_col = 0, body_col = 0, header_name_col = 0, header_value_col = 0;
-	const auto column_count = result.GetNames().size();
+	MiddlewareColumns columns;
 	idx_t row_count = 0;
 	while (true) {
 		auto chunk = result.Fetch();
 		if (!chunk || chunk->size() == 0) {
 			return string();
 		}
-		if (row_count == 0 && !GetMiddlewareResultColumns(result.GetNames(), result.GetTypes(), allow_col, status_col,
-		                                                  body_col, header_name_col, header_value_col)) {
+		if (row_count == 0 && !FindMiddlewareColumns(result.GetNames(), result.GetTypes(), columns)) {
 			return "its columns are not those of a middleware: allow, and perhaps status, body, header_name and "
 			       "header_value";
 		}
@@ -453,29 +416,30 @@ static string ReadMiddlewareVerdict(QueryResult &result, MiddlewareVerdict &verd
 			if (++row_count > QUACKAPI_MIDDLEWARE_MAX_RESULT_ROWS) {
 				return "it answered more than " + std::to_string(QUACKAPI_MIDDLEWARE_MAX_RESULT_ROWS) + " rows";
 			}
-			auto allow = chunk->GetValue(allow_col, row);
+			auto value_of = [&](const optional_idx &column) {
+				return column.IsValid() ? chunk->GetValue(column.GetIndex(), row) : Value();
+			};
+			auto allow = value_of(columns.allow);
 			if (allow.IsNull()) {
 				return "allow is NULL";
 			}
-			auto status = status_col < column_count ? chunk->GetValue(status_col, row) : Value();
-			auto body = body_col < column_count ? chunk->GetValue(body_col, row) : Value();
+			auto status = value_of(columns.status);
+			auto body = value_of(columns.body);
 			if (allow.GetValue<bool>() && (!status.IsNull() || !body.IsNull())) {
 				return "status and body are only for allow = false";
 			}
-			if (header_name_col < column_count) {
-				auto header_name = chunk->GetValue(header_name_col, row);
-				auto header_value = chunk->GetValue(header_value_col, row);
-				if (header_name.IsNull() != header_value.IsNull()) {
-					return "header_name and header_value have to be NULL together";
+			auto header_name = value_of(columns.header_name);
+			auto header_value = value_of(columns.header_value);
+			if (header_name.IsNull() != header_value.IsNull()) {
+				return "header_name and header_value have to be NULL together";
+			}
+			if (!header_name.IsNull()) {
+				auto name = header_name.ToString();
+				auto value = header_value.ToString();
+				if (!QuackapiIsSafeResponseHeader(name, value)) {
+					return "it may not set the response header \"" + name + "\" to this value";
 				}
-				if (!header_name.IsNull()) {
-					auto name = header_name.ToString();
-					auto value = header_value.ToString();
-					if (!QuackapiIsSafeResponseHeader(name, value)) {
-						return "it may not set the response header \"" + name + "\" to this value";
-					}
-					verdict.headers.emplace_back(std::move(name), std::move(value));
-				}
+				verdict.headers.emplace_back(std::move(name), std::move(value));
 			}
 			if (allow.GetValue<bool>()) {
 				continue;
@@ -606,12 +570,26 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 	}
 }
 
-bool QuackapiIsSafeResponseHeader(const string &name, const string &value) {
-	if (name.empty() || name.size() > 256 || value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES ||
-	    name.size() + value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES || IsForbiddenResponseHeader(name)) {
+bool QuackapiIsClaimsParameter(const string &name, string &claim_key) {
+	static const string PREFIX = "claims_";
+	if (name.size() <= PREFIX.size() || !StringUtil::StartsWith(StringUtil::Lower(name), PREFIX)) {
 		return false;
 	}
-	return QuackapiIsHttpToken(name) && value.find('\r') == string::npos && value.find('\n') == string::npos;
+	claim_key = name.substr(PREFIX.size());
+	return true;
+}
+
+Value QuackapiClaimValue(const unordered_map<string, string> &claims, const string &claim_key) {
+	auto claim = claims.find(claim_key);
+	return claim == claims.end() ? Value() : Value(claim->second);
+}
+
+bool QuackapiIsSafeResponseHeader(const string &name, const string &value) {
+	if (name.empty() || name.size() > 256 || name.size() + value.size() > QUACKAPI_MIDDLEWARE_MAX_HEADER_BYTES ||
+	    IsForbiddenResponseHeader(name)) {
+		return false;
+	}
+	return QuackapiIsHttpToken(name) && value.find_first_of("\r\n") == string::npos;
 }
 
 ParserExtension MiddlewareDdlParserExtension() {
