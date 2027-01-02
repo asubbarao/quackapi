@@ -6399,10 +6399,11 @@ bool QuackapiHttpServer::ReceiveBody(QuackapiRequestRun &run, const string &medi
 	bool refused = false;
 	// A body of no bytes and no type is no body.
 	if (!form && (has_body || req.has_header("Content-Type") || route.body_rows)) {
+		// The whole header is kept, so all of it has to be text: bytes that are not UTF-8 may follow the media type.
+		const auto sent_type = req.get_header_value("Content-Type");
 		complete = received->BeginFile(string(), Value(LogicalType::VARCHAR),
-		                               media.empty() || !Value::StringIsValid(media)
-		                                   ? Value(LogicalType::VARCHAR)
-		                                   : Value(req.get_header_value("Content-Type")));
+		                               media.empty() || !Value::StringIsValid(sent_type) ? Value(LogicalType::VARCHAR)
+		                                                                                 : Value(sent_type));
 		refused = !complete;
 	}
 	if (complete && has_body && req.read_body) {

@@ -40,17 +40,17 @@ def multipart(*files, note=None):
     return body + f"--{BOUNDARY}--\r\n".encode()
 
 
-def upload(port, body, chunked=False, piece=65536, path="/upload"):
+def upload(port, body, chunked=False, piece=65536, path="/upload", content_type=None):
     with socket.create_connection(("127.0.0.1", port), timeout=15) as client:
         client.settimeout(30)
         headers = [
-            f"POST {path} HTTP/1.1",
-            "Host: localhost",
-            f"Content-Type: multipart/form-data; boundary={BOUNDARY}",
-            "Connection: close",
-            "Transfer-Encoding: chunked" if chunked else f"Content-Length: {len(body)}",
+            f"POST {path} HTTP/1.1".encode(),
+            b"Host: localhost",
+            b"Content-Type: " + (content_type or f"multipart/form-data; boundary={BOUNDARY}".encode()),
+            b"Connection: close",
+            b"Transfer-Encoding: chunked" if chunked else f"Content-Length: {len(body)}".encode(),
         ]
-        client.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
+        client.sendall(b"\r\n".join(headers) + b"\r\n\r\n")
         for offset in range(0, len(body), piece):
             part = body[offset : offset + piece]
             client.sendall(f"{len(part):x}\r\n".encode() + part + b"\r\n" if chunked else part)
@@ -79,6 +79,7 @@ SELECT $file_filename::VARCHAR AS filename, strlen($file::VARCHAR) AS bytes, md5
 CREATE ROUTE bytes POST '/bytes' AS SELECT octet_length($file::BLOB) AS bytes, md5($file::BLOB) AS digest;
 CREATE ROUTE named_sql POST '/named-sql' AS SELECT $sql::VARCHAR AS sql, $sql_filename::VARCHAR AS name;
 CREATE ROUTE pair POST '/pair' AS SELECT $x::VARCHAR AS x, $x_filename::VARCHAR AS x_filename;
+CREATE ROUTE whole POST '/whole' PARAM f FILE AS SELECT $f.content_type AS type, $f.size AS size;
 SELECT * FROM quackapi_serve({port}, host := '127.0.0.1', access_log := false, block := true);
 """
     with subprocess.Popen(
@@ -127,6 +128,14 @@ SELECT * FROM quackapi_serve({port}, host := '127.0.0.1', access_log := false, b
             code, payload = upload(port, multipart(("file", "raw.bin", not_text), note="x"))
             message = "Input should be a valid string, unable to parse raw data as a unicode string"
             assert (code, json.loads(payload)["detail"][0]["msg"]) == (422, message), (code, payload[:200])
+            # Catches a 500 for a body that is the file itself when its Content-Type is not text after the media type:
+            # the whole header is the file's type, and only the part before the ";" was checked (found by the fuzzer).
+            for sent, kept in (
+                (b"text/plain; charset=utf-8", "text/plain; charset=utf-8"),
+                (b"text/plain; x=\x94\x94", None),
+            ):
+                code, payload = upload(port, b"hi", path="/whole", content_type=sent)
+                assert (code, json.loads(payload)) == (200, [{"type": kept, "size": 2}]), (sent, code, payload[:200])
             print("Uploads: files up to 1 MB arrive whole, by length and chunked, in small pieces")
         finally:
             server.terminate()

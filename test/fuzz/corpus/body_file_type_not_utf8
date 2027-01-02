@@ -1,0 +1,11 @@
+POST /body/file HTTP/1.1
+Host: x
+Content-Type: multiposition: fsposition: form-data; name="f"; filen”””””””””””””””””””””””””””””””””””ame="a.txt"
+Content-Type: text/plain
+
+hi
+--b
+Content-Disposition: form-data; name="note"
+
+1
+--b--
