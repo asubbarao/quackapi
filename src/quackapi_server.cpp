@@ -3955,7 +3955,7 @@ void QuackapiSendRecorded(DatabaseInstance &db, const QuackapiServeOptions &opti
 
 string QuackapiHttpServer::NextRequestId(DatabaseInstance &db) {
 	// Always C++ uuidv7 — never SELECT per request (tsid() was a multi-ms tax
-	// on every route including /hello). request_id_source is informational.
+	// on every route including /hello).
 	(void)db;
 	return QuackapiRandomUuid();
 }
@@ -6096,17 +6096,15 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 				// is never silent: reason=curl_httpfs_unavailable when httplib.
 				const string http_client =
 				    options.http_client_active.empty() ? string("httplib") : options.http_client_active;
-				SetJson(
-				    res, 200,
-				    StringUtil::Format(
-				        "{\"status\":\"ok\",\"version\":\"%s\",\"uptime_sec\":%lld,"
-				        "\"request_id_source\":\"%s\",\"http_client\":\"%s\","
-				        "\"http_client_reason\":\"%s\",\"access_log_overflow_count\":%llu,"
-				        "\"telemetry\":%s}",
-				        QuackapiJsonEscape(version), (long long)uptime_sec,
-				        QuackapiJsonEscape(options.request_id_source.empty() ? "uuidv7" : options.request_id_source),
-				        QuackapiJsonEscape(http_client), QuackapiJsonEscape(options.http_client_reason),
-				        (unsigned long long)access_log_overflow_count, TelemetryHealthJson(telemetry_status)));
+				SetJson(res, 200,
+				        StringUtil::Format(
+				            "{\"status\":\"ok\",\"version\":\"%s\",\"uptime_sec\":%lld,"
+				            "\"request_id_source\":\"uuidv7\",\"http_client\":\"%s\","
+				            "\"http_client_reason\":\"%s\",\"access_log_overflow_count\":%llu,"
+				            "\"telemetry\":%s}",
+				            QuackapiJsonEscape(version), (long long)uptime_sec, QuackapiJsonEscape(http_client),
+				            QuackapiJsonEscape(options.http_client_reason),
+				            (unsigned long long)access_log_overflow_count, TelemetryHealthJson(telemetry_status)));
 			} else {
 				SetJson(res, 503, "{\"status\":\"not_ready\",\"detail\":\"database handle check failed\"}");
 			}
