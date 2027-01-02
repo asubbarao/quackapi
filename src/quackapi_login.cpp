@@ -15,6 +15,7 @@
 #include "quackapi_jwt.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_provider_document.hpp"
 #include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -36,14 +37,11 @@ namespace duckdb {
 
 namespace {
 
-using steady = std::chrono::steady_clock;
-
 constexpr int64_t PROVIDER_TIMEOUT_MS = 5000;
 constexpr idx_t MAX_PROVIDER_BYTES = 512 * 1024;
 //! How long a person may take on the provider's pages.
 constexpr int64_t FLOW_SECONDS = 600;
 constexpr int64_t DISCOVERY_REFRESH_SECONDS = 3600;
-constexpr int64_t DISCOVERY_RETRY_SECONDS = 5;
 //! The provider issued the token a moment ago, by its own clock.
 constexpr int64_t ID_TOKEN_LEEWAY_SECONDS = 60;
 constexpr idx_t MAX_RETURN_TO_BYTES = 1024;
@@ -57,17 +55,14 @@ struct ProviderEndpoints {
 	string jwks;
 	bool secret_in_body = false;
 	bool sends_issuer = false;
-	steady::time_point fetched_at;
 };
 
-int64_t SecondsSince(steady::time_point then) {
-	return std::chrono::duration_cast<std::chrono::seconds>(steady::now() - then).count();
-}
+} // namespace
 
 //! A login and what is known of its provider.
-class Login {
+class QuackapiLogin {
 public:
-	explicit Login(QuackapiLoginOptions options_p) : options(std::move(options_p)) {
+	explicit QuackapiLogin(QuackapiLoginOptions options_p) : options(std::move(options_p)) {
 	}
 
 	const QuackapiLoginOptions options;
@@ -81,34 +76,10 @@ public:
 			known->secret_in_body = options.secret_in_body;
 			return known;
 		}
-		std::unique_lock<std::mutex> fetching(fetch_lock, std::try_to_lock);
-		std::unique_lock<std::mutex> guard(state_lock);
-		if (!fetching.owns_lock()) {
-			if (attempted) {
-				// Another request asks the provider. Waiting for it too would take one more worker.
-				error = discovery_error;
-				return endpoints;
-			}
-			guard.unlock();
-			fetching.lock();
-			guard.lock();
-		}
-		const bool due = !endpoints || SecondsSince(endpoints->fetched_at) >= DISCOVERY_REFRESH_SECONDS;
-		if (due && (!attempted || SecondsSince(attempted_at) >= DISCOVERY_RETRY_SECONDS)) {
-			auto fetched = make_shared_ptr<ProviderEndpoints>();
-			guard.unlock();
-			auto problem = Discover(db, *fetched);
-			guard.lock();
-			discovery_error = std::move(problem);
-			attempted = true;
-			attempted_at = steady::now();
-			if (discovery_error.empty()) {
-				fetched->fetched_at = attempted_at;
-				endpoints = std::move(fetched);
-			}
-		}
-		error = discovery_error;
-		return endpoints;
+		auto known = discovered.Current(DISCOVERY_REFRESH_SECONDS, NumericLimits<int64_t>::Maximum(),
+		                                [&](ProviderEndpoints &out) { return Discover(db, out); });
+		error = discovered.Error();
+		return known;
 	}
 
 	void Fail(string reason) {
@@ -137,12 +108,9 @@ private:
 			base.pop_back();
 		}
 		const auto url = base + "/.well-known/openid-configuration";
-		auto response = QuackapiHttpFetch::Trusted(db, url, nullptr, {}, PROVIDER_TIMEOUT_MS, MAX_PROVIDER_BYTES);
-		if (!response.request_error.empty()) {
-			return url + ": " + response.request_error;
-		}
-		if (response.status != HTTPStatusCode::OK_200) {
-			return url + ": HTTP status " + std::to_string(static_cast<int>(response.status));
+		auto response = QuackapiHttpFetch::Trusted(db, {"GET", url}, PROVIDER_TIMEOUT_MS, MAX_PROVIDER_BYTES);
+		if (!response.Problem().empty()) {
+			return url + ": " + response.Problem();
 		}
 		unordered_map<string, string> document;
 		if (!QuackapiReadJsonObject(response.body, document)) {
@@ -178,80 +146,17 @@ private:
 		return "";
 	}
 
-	//! Held during a fetch, and taken before state_lock.
-	std::mutex fetch_lock;
-	//! Guards what follows.
-	std::mutex state_lock;
-	shared_ptr<ProviderEndpoints> endpoints;
-	string discovery_error;
-	bool attempted = false;
-	steady::time_point attempted_at;
+	QuackapiProviderDocument<ProviderEndpoints> discovered;
 
 	std::mutex error_lock;
 	string last_error;
 };
 
-//! The logins of one database. In the object cache, like the middleware registry.
-class LoginRegistry : public ObjectCacheEntry {
-public:
-	static string ObjectType() {
-		return "quackapi_logins";
-	}
-	string GetObjectType() override {
-		return ObjectType();
-	}
-	optional_idx GetEstimatedCacheMemory() const override {
-		return optional_idx();
-	}
-	static shared_ptr<LoginRegistry> Get(DatabaseInstance &db) {
-		auto staging = QuackapiStaging::Current(db);
-		auto registry = staging ? shared_ptr_cast<ObjectCacheEntry, LoginRegistry>(staging->copy.logins)
-		                        : db.GetObjectCache().GetOrCreate<LoginRegistry>("quackapi_logins");
-		if (!registry) {
-			throw InternalException("quackapi: failed to create the login registry");
-		}
-		return registry;
-	}
+shared_ptr<QuackapiLogin> QuackapiMakeLogin(const QuackapiLoginOptions &options) {
+	return make_shared_ptr<QuackapiLogin>(options);
+}
 
-	shared_ptr<Login> Find(const string &name) {
-		std::lock_guard<std::mutex> guard(lock);
-		auto entry = logins.find(name);
-		if (entry == logins.end()) {
-			// Names that differ only in case can both come from a restored file; otherwise there is one.
-			entry = std::find_if(logins.begin(), logins.end(),
-			                     [&](const auto &login) { return StringUtil::CIEquals(login.first, name); });
-		}
-		return entry == logins.end() ? nullptr : entry->second;
-	}
-	void Set(const QuackapiLoginOptions &options) {
-		std::lock_guard<std::mutex> guard(lock);
-		logins[options.name] = make_shared_ptr<Login>(options);
-	}
-	void Keep(const shared_ptr<Login> &login) {
-		std::lock_guard<std::mutex> guard(lock);
-		logins[login->options.name] = login;
-	}
-	void CopyLogins(LoginRegistry &from) {
-		std::scoped_lock locks(lock, from.lock);
-		logins = from.logins;
-	}
-	bool Drop(const string &name) {
-		std::lock_guard<std::mutex> guard(lock);
-		return logins.erase(name) > 0;
-	}
-	vector<shared_ptr<Login>> All() {
-		std::lock_guard<std::mutex> guard(lock);
-		vector<shared_ptr<Login>> all;
-		for (auto &entry : logins) {
-			all.push_back(entry.second);
-		}
-		return all;
-	}
-
-private:
-	std::mutex lock;
-	std::map<string, shared_ptr<Login>> logins;
-};
+namespace {
 
 //===--------------------------------------------------------------------===//
 // The flow
@@ -260,18 +165,9 @@ private:
 string FormEncode(const vector<std::pair<string, string>> &fields) {
 	string out;
 	for (auto &field : fields) {
-		out += (out.empty() ? "" : "&") + field.first + "=" + QuackapiUrlEncode(field.second);
+		out += (out.empty() ? "" : "&") + field.first + "=" + StringUtil::URLEncode(field.second);
 	}
 	return out;
-}
-
-string JsonOfStrings(const vector<std::pair<string, string>> &members) {
-	string out;
-	for (auto &member : members) {
-		out += string(out.empty() ? "{" : ",") + "\"" + QuackapiJsonEscape(member.first) + "\":\"" +
-		       QuackapiJsonEscape(member.second) + "\"";
-	}
-	return out + "}";
 }
 
 //! The names that the session sets itself.
@@ -342,9 +238,7 @@ QuackapiAuth FlowSigner(const QuackapiLoginOptions &options, const QuackapiAuth 
 }
 
 string CookieHeader(const QuackapiLoginOptions &options, const string &name, const string &value, int64_t max_age) {
-	const bool secure = options.Secure() || StringUtil::StartsWith(name, "__");
-	return name + "=" + value + "; Path=/; Max-Age=" + std::to_string(max_age) + "; HttpOnly; SameSite=Lax" +
-	       (secure ? "; Secure" : "");
+	return QuackapiSetCookie(name, value, max_age, options.Secure() || StringUtil::StartsWith(name, "__"));
 }
 
 struct LoginStep {
@@ -380,51 +274,32 @@ bool RunAllow(DatabaseInstance &db, const QuackapiLoginOptions &options, ClientC
 	const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(PROVIDER_TIMEOUT_MS);
 	Connection con(db);
 	QuackapiQueryDeadline deadline(con, parent ? MinValue(limit, QuackapiContextDeadline(*parent)) : limit, parent);
-	auto prepared = con.Prepare(options.allow_sql);
-	if (prepared->HasError()) {
-		prepared->GetErrorObject().Throw();
-	}
-	identifier_map_t<BoundParameterData> values;
-	for (auto &parameter : prepared->GetNamedParameterMap()) {
-		auto claim = claims.find(parameter.first.GetIdentifierName().substr(strlen("claims_")));
-		values.emplace(parameter.first,
-		               BoundParameterData(claim == claims.end() ? Value(LogicalType::VARCHAR) : Value(claim->second)));
-	}
-	auto answer = prepared->Execute(values);
-	if (answer->HasError()) {
-		answer->GetErrorObject().Throw();
-	}
-	auto user = answer->Fetch();
-	if (!user || user->size() == 0) {
-		if (answer->HasError()) {
-			answer->GetErrorObject().Throw();
-		}
-		return false;
-	}
-	auto next = answer->Fetch();
-	if (user->size() > 1 || (next && next->size() > 0)) {
-		throw InvalidInputException("ALLOW returned several rows for one user");
-	}
-	for (idx_t column = 0; column < user->ColumnCount(); column++) {
-		const auto name = answer->GetNames()[column].GetIdentifierName();
+	const auto user = QuackapiFindRow(
+	    con, options.allow_sql,
+	    [&](const string &name) {
+		    auto claim = claims.find(name.substr(strlen("claims_")));
+		    return claim == claims.end() ? Value(LogicalType::VARCHAR) : Value(claim->second);
+	    },
+	    "ALLOW returned several rows for one user");
+	for (auto &column : user) {
+		auto &name = column.first;
 		if (IsReservedClaim(name)) {
 			throw InvalidInputException("ALLOW must not return a column named \"%s\"", name);
 		}
 		// Names of columns ignore case. What the provider said must not stay beside this under another spelling.
 		auto claim = std::find_if(claims.begin(), claims.end(),
 		                          [&](const auto &known) { return StringUtil::CIEquals(known.first, name); });
-		auto value = user->GetValue(column, 0);
-		if (!value.IsNull()) {
-			claims[claim == claims.end() ? name : claim->first] = value.ToString();
+		if (!column.second.IsNull()) {
+			claims[claim == claims.end() ? name : claim->first] = column.second.ToString();
 		} else if (claim != claims.end()) {
 			claims.erase(claim);
 		}
 	}
-	return true;
+	return !user.empty();
 }
 
 //! Send the browser to the provider.
-LoginStep Begin(DatabaseInstance &db, Login &login, const string &return_to) {
+LoginStep Begin(DatabaseInstance &db, QuackapiLogin &login, const string &return_to) {
 	auto &options = login.options;
 	QuackapiAuth session;
 	auto error = GetSession(db, options, session);
@@ -439,12 +314,13 @@ LoginStep Begin(DatabaseInstance &db, Login &login, const string &return_to) {
 		return Failed("the provider is not available: " + error);
 	}
 	const auto state = QuackapiRandomToken(), nonce = QuackapiRandomToken(), verifier = QuackapiRandomToken();
-	auto flow = QuackapiSignJwt(FlowSigner(options, session),
-	                            JsonOfStrings({{"state", state},
-	                                           {"nonce", nonce},
-	                                           {"verifier", verifier},
-	                                           {"return_to", IsLocalPath(return_to) ? return_to : options.return_to}}),
-	                            FLOW_SECONDS);
+	auto flow =
+	    QuackapiSignJwt(FlowSigner(options, session),
+	                    QuackapiClaimsJson({{"state", state},
+	                                        {"nonce", nonce},
+	                                        {"verifier", verifier},
+	                                        {"return_to", IsLocalPath(return_to) ? return_to : options.return_to}}),
+	                    FLOW_SECONDS);
 	LoginStep step;
 	step.ok = true;
 	step.cookies.push_back(CookieHeader(options, options.FlowCookie(), flow, FLOW_SECONDS));
@@ -488,12 +364,12 @@ string Exchange(ClientContext &context, const QuackapiLoginOptions &options, con
 		}
 	} else {
 		// RFC 6749 2.3.1: both halves are urlencoded first.
-		headers["Authorization"] = "Basic " + QuackapiBase64Encode(QuackapiUrlEncode(options.client_id) + ":" +
-		                                                           QuackapiUrlEncode(options.client_secret.value));
+		headers["Authorization"] = "Basic " + QuackapiBase64Encode(StringUtil::URLEncode(options.client_id) + ":" +
+		                                                           StringUtil::URLEncode(options.client_secret.value));
 	}
-	const auto form = FormEncode(fields);
-	auto response =
-	    QuackapiHttpFetch::Trusted(*context.db, endpoints.token, &form, headers, TimeLeft(context), MAX_PROVIDER_BYTES);
+	auto response = QuackapiHttpFetch::Trusted(
+	    *context.db, {"POST", endpoints.token, FormEncode(fields), "application/x-www-form-urlencoded", headers},
+	    TimeLeft(context), MAX_PROVIDER_BYTES);
 	if (!response.request_error.empty()) {
 		return "the token request failed: " + response.request_error;
 	}
@@ -536,14 +412,15 @@ string FindMember(unordered_map<string, string> &object, const string &path) {
 string CallApi(ClientContext &context, const string &url, const string &access_token, string &body) {
 	// GitHub refuses requests without a User-Agent.
 	auto response = QuackapiHttpFetch::Trusted(
-	    *context.db, url, nullptr,
-	    {{"Accept", "application/json"}, {"User-Agent", "quackapi"}, {"Authorization", "Bearer " + access_token}},
+	    *context.db,
+	    {"GET",
+	     url,
+	     "",
+	     "",
+	     {{"Accept", "application/json"}, {"User-Agent", "quackapi"}, {"Authorization", "Bearer " + access_token}}},
 	    TimeLeft(context), MAX_PROVIDER_BYTES);
-	if (!response.request_error.empty()) {
-		return url + ": " + response.request_error;
-	}
-	if (response.status != HTTPStatusCode::OK_200) {
-		return url + ": HTTP status " + std::to_string(static_cast<int>(response.status));
+	if (!response.Problem().empty()) {
+		return url + ": " + response.Problem();
 	}
 	body = std::move(response.body);
 	return "";
@@ -629,7 +506,7 @@ string ReadIdToken(DatabaseInstance &db, const QuackapiLoginOptions &options, co
 }
 
 //! The browser is back from the provider: check everything, then start the session.
-LoginStep Finish(ClientContext &context, Login &login, const CallbackQuery &query) {
+LoginStep Finish(ClientContext &context, QuackapiLogin &login, const CallbackQuery &query) {
 	auto &db = *context.db;
 	auto &options = login.options;
 	QuackapiAuth session;
@@ -694,8 +571,7 @@ LoginStep Finish(ClientContext &context, Login &login, const CallbackQuery &quer
 		step.denied = true;
 		return step;
 	}
-	const auto session_token =
-	    QuackapiSignJwt(session, JsonOfStrings({kept.begin(), kept.end()}), options.expires_seconds);
+	const auto session_token = QuackapiSignJwt(session, QuackapiClaimsJson(kept), options.expires_seconds);
 	if (session.cookie.size() + 1 + session_token.size() > MAX_COOKIE_BYTES) {
 		return Failed("the session does not fit in a cookie (4 KB): name fewer CLAIMS");
 	}
@@ -730,8 +606,9 @@ void RunStep(DataChunk &args, ExpressionState &state, Vector &result, STEP step_
 			return value.IsNull() ? string() : value.GetValue<string>();
 		};
 		LoginStep step;
-		auto login = LoginRegistry::Get(*context.db)->Find(text(0));
-		if (login) {
+		QuackapiLoginOptions options;
+		if (QuackapiState::Get(*context.db).Find(text(0), options)) {
+			auto &login = options.live;
 			try {
 				step = step_function(context, *login, text);
 			} catch (std::exception &ex) {
@@ -752,21 +629,23 @@ void RunStep(DataChunk &args, ExpressionState &state, Vector &result, STEP step_
 }
 
 void LoginBeginFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	RunStep(args, state, result, [](ClientContext &context, Login &login, const std::function<string(idx_t)> &text) {
-		return Begin(*context.db, login, text(1));
-	});
+	RunStep(args, state, result,
+	        [](ClientContext &context, QuackapiLogin &login, const std::function<string(idx_t)> &text) {
+		        return Begin(*context.db, login, text(1));
+	        });
 }
 
 void LoginFinishFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	RunStep(args, state, result, [](ClientContext &context, Login &login, const std::function<string(idx_t)> &text) {
-		CallbackQuery query;
-		query.code = text(1);
-		query.state = text(2);
-		query.issuer = text(3);
-		query.error = text(4);
-		query.flow_cookie = text(5);
-		return Finish(context, login, query);
-	});
+	RunStep(args, state, result,
+	        [](ClientContext &context, QuackapiLogin &login, const std::function<string(idx_t)> &text) {
+		        CallbackQuery query;
+		        query.code = text(1);
+		        query.state = text(2);
+		        query.issuer = text(3);
+		        query.error = text(4);
+		        query.flow_cookie = text(5);
+		        return Finish(context, login, query);
+	        });
 }
 
 //===--------------------------------------------------------------------===//
@@ -810,20 +689,6 @@ vector<QuackapiRoute> LoginRoutes(const QuackapiLoginOptions &options) {
 	finish.empty_body = "{\"detail\":\"Login failed; start again\"}";
 	return {begin, finish};
 }
-
-//! CREATE [OR REPLACE] LOGIN / DROP LOGIN.
-struct LoginStatement {
-	static constexpr const char *FUNCTION = "quackapi_apply_login";
-
-	bool drop = false;
-	bool or_replace = false;
-	QuackapiLoginOptions login;
-
-	string ToString() const {
-		return (drop ? "DROP LOGIN " : "CREATE LOGIN ") + login.name;
-	}
-	string Apply(ClientContext &context);
-};
 
 bool IsLoginName(const string &name) {
 	for (char c : name) {
@@ -983,47 +848,24 @@ string ReadLoginOptions(string &rest, QuackapiLoginOptions &login) {
 //!                 [, EMAILS_URL '<address>'] [, SECRET_IN header | body]
 //!     <secret>: '<text>' | getenv('<NAME>')
 //!   DROP LOGIN <name>;
-ParserExtensionParseResult LoginDdlParse(ParserExtensionInfo *, const string &query) {
-	auto rest = QuackapiTrim(query);
-	LoginStatement statement;
-	auto &login = statement.login;
-	if (QuackapiConsumePrefix(rest, "DROP LOGIN")) {
-		statement.drop = true;
-		auto error = QuackapiConsumeLastName(rest, "DROP LOGIN", login.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		return QuackapiStatement<LoginStatement>::Parsed(std::move(statement));
-	}
-	if (!QuackapiConsumeCreate(rest, "LOGIN", statement.or_replace)) {
-		return ParserExtensionParseResult();
-	}
-
-	auto error = QuackapiConsumeName(rest, "CREATE LOGIN", login.name);
-	if (!error.empty()) {
-		return ParserExtensionParseResult(error);
-	}
+string ParseLogin(string &rest, QuackapiLoginOptions &login) {
 	if (!IsLoginName(login.name)) {
-		return ParserExtensionParseResult("CREATE LOGIN: a name has letters, digits and _, at most 64");
+		return "CREATE LOGIN: a name has letters, digits and _, at most 64";
 	}
 	if (!QuackapiConsumeKeyword(rest, "AT") || !QuackapiConsumeQuoted(rest, login.path)) {
-		return ParserExtensionParseResult("Expected AT '<path>' after the login name");
+		return "Expected AT '<path>' after the login name";
 	}
 	if (!IsPlainRoutePath(login.path)) {
-		return ParserExtensionParseResult("CREATE LOGIN: AT expects a plain path such as '/login'");
+		return "CREATE LOGIN: AT expects a plain path such as '/login'";
 	}
 	if (rest.empty() || rest[0] != '(') {
-		return ParserExtensionParseResult(
-		    "Expected ( ISSUER '<iss>' | PROVIDER github, CLIENT_ID '<id>', ... ) after the path");
+		return "Expected ( ISSUER '<iss>' | PROVIDER github, CLIENT_ID '<id>', ... ) after the path";
 	}
-	error = ReadLoginOptions(rest, login);
+	auto error = ReadLoginOptions(rest, login);
 	if (!error.empty()) {
-		return ParserExtensionParseResult(error);
+		return error;
 	}
-	if (!rest.empty()) {
-		return ParserExtensionParseResult("Unexpected tokens after LOGIN options");
-	}
-	return QuackapiStatement<LoginStatement>::Parsed(std::move(statement));
+	return rest.empty() ? string() : "Unexpected tokens after LOGIN options";
 }
 
 //! A misspelled claim would be NULL for everyone, and a changed one could let everyone in.
@@ -1057,27 +899,28 @@ void CheckAllow(DatabaseInstance &db, const QuackapiLoginOptions &login) {
 	}
 }
 
-string LoginStatement::Apply(ClientContext &context) {
+string DropLogin(ClientContext &context, const string &name) {
+	auto &state = QuackapiState::Get(*context.db);
+	QuackapiLoginOptions login;
+	state.Find(name, login);
+	auto message = QuackapiDropDefinition<QuackapiLoginOptions>(context, name);
+	for (auto &route : LoginRoutes(login)) {
+		state.Drop<QuackapiRoute>(route.name);
+	}
+	return message;
+}
+
+string CreateLogin(ClientContext &context, QuackapiLoginOptions &login, bool or_replace) {
 	auto &db = *context.db;
 	auto &state = QuackapiState::Get(db);
-	auto registry = LoginRegistry::Get(db);
-	auto existing = registry->Find(login.name);
-	if (drop) {
-		if (!existing) {
-			throw InvalidInputException("Login \"%s\" does not exist", login.name);
-		}
-		registry->Drop(existing->options.name);
-		for (auto &route : LoginRoutes(existing->options)) {
-			state.DropRoute(route.name);
-		}
-		return "Dropped login " + login.name;
-	}
-	or_replace = QuackapiMayReplace(typeid(QuackapiLoginOptions), login.name, existing != nullptr, or_replace);
-	if (existing && !or_replace) {
+	QuackapiLoginOptions existing;
+	const bool exists = state.Find(login.name, existing);
+	or_replace = QuackapiMayReplace(typeid(QuackapiLoginOptions), login.name, exists, or_replace);
+	if (exists && !or_replace) {
 		throw InvalidInputException("Login \"%s\" already exists — use CREATE OR REPLACE LOGIN", login.name);
 	}
-	if (existing) {
-		login.name = existing->options.name;
+	if (exists) {
+		login.name = existing.name;
 	}
 	QuackapiAuth session;
 	auto error = GetSession(db, login, session);
@@ -1088,7 +931,7 @@ string LoginStatement::Apply(ClientContext &context) {
 	login.client_secret.Read(db);
 	// Refuses a name or path that another route has, so the login is only registered once its routes are.
 	state.AddRoutes(LoginRoutes(login), or_replace);
-	registry->Set(login);
+	state.Add(login, true);
 	return StringUtil::Format("Login %s: GET %s, GET %s", login.name, login.path, login.callback_path);
 }
 
@@ -1099,50 +942,8 @@ bool QuackapiLoginAllows(DatabaseInstance &db, const QuackapiLoginOptions &login
 	return RunAllow(db, login, nullptr, claims);
 }
 
-bool QuackapiGetLogin(DatabaseInstance &db, const string &name, QuackapiLoginOptions &login) {
-	auto found = LoginRegistry::Get(db)->Find(name);
-	if (found) {
-		login = found->options;
-	}
-	return found != nullptr;
-}
-
-vector<QuackapiLoginOptions> QuackapiSnapshotLogins(DatabaseInstance &db) {
-	vector<QuackapiLoginOptions> logins;
-	for (auto &login : LoginRegistry::Get(db)->All()) {
-		logins.push_back(login->options);
-	}
-	return logins;
-}
-
-void QuackapiRestoreLogin(DatabaseInstance &db, const QuackapiLoginOptions &options) {
-	LoginRegistry::Get(db)->Set(options);
-}
-
-shared_ptr<ObjectCacheEntry> QuackapiCopyLogins(DatabaseInstance &db) {
-	auto copy = make_shared_ptr<LoginRegistry>();
-	copy->CopyLogins(*LoginRegistry::Get(db));
-	return copy;
-}
-
-void QuackapiPutLogins(DatabaseInstance &db, ObjectCacheEntry &copy, const std::set<string> &unchanged) {
-	auto &from = static_cast<LoginRegistry &>(copy);
-	auto live = LoginRegistry::Get(db);
-	for (auto &login : live->All()) {
-		// It knows the provider's keys, and its last error.
-		if (unchanged.count(StringUtil::Lower(login->options.name)) > 0) {
-			from.Keep(login);
-		}
-	}
-	live->CopyLogins(from);
-}
-
-bool QuackapiForgetLogin(DatabaseInstance &db, const string &name) {
-	return LoginRegistry::Get(db)->Drop(name);
-}
-
 ParserExtension LoginDdlParserExtension() {
-	return QuackapiStatement<LoginStatement>::Extension<LoginDdlParse>();
+	return QuackapiNamedStatement<QuackapiLoginOptions, ParseLogin, CreateLogin, DropLogin>::Extension();
 }
 
 void RegisterQuackapiLogin(ExtensionLoader &loader) {
@@ -1157,7 +958,7 @@ void RegisterQuackapiLogin(ExtensionLoader &loader) {
 		RegisterFallible(loader, *function);
 	}
 	// Never the client secret.
-	QuackapiRegister(loader, QuackapiListing<shared_ptr<Login>>::Function(
+	QuackapiRegister(loader, QuackapiListing<QuackapiLoginOptions>::Function(
 	                             "quackapi_logins", {},
 	                             {{"name", text},
 	                              {"path", text},
@@ -1169,11 +970,10 @@ void RegisterQuackapiLogin(ExtensionLoader &loader) {
 	                              {"user_url", text},
 	                              {"allow", text}},
 	                             [](ClientContext &context, const vector<Value> &) {
-		                             return LoginRegistry::Get(*context.db)->All();
+		                             return QuackapiState::Get(*context.db).Snapshot<QuackapiLoginOptions>();
 	                             },
-	                             [](const shared_ptr<Login> &login) -> vector<Value> {
-		                             auto &options = login->options;
-		                             auto error = login->LastError();
+	                             [](const QuackapiLoginOptions &options) -> vector<Value> {
+		                             auto error = options.live->LastError();
 		                             return {Value(options.name),
 		                                     Value(options.path),
 		                                     QuackapiTextOrNull(options.issuer),

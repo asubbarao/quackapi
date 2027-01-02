@@ -35,7 +35,6 @@ constexpr idx_t MAX_MUTATIONS = 100;
 constexpr idx_t MAX_ROUTE_CALLS = 20;
 
 using Shape = QuackapiJsonShape;
-//! Numbers stay as written, so that a DECIMAL keeps every digit.
 //! A SQL expression and how its value is written.
 struct Part {
 	string sql;
@@ -48,7 +47,7 @@ constexpr const char *KEY_PARAMETER = "quackapi_key";
 string JsonPath(const vector<string> &path) {
 	string json = "[";
 	for (auto &key : path) {
-		json += (json.size() > 1 ? "," : "") + GraphqlQuoteJson(key);
+		json += (json.size() > 1 ? "," : "") + QuackapiQuoteJson(key);
 	}
 	return json + "]";
 }
@@ -167,7 +166,7 @@ private:
 		counted_rows += rows;
 		if (counted_rows > execution.limits.max_rows) {
 			Fail("This query could answer with more than " + std::to_string(execution.limits.max_rows) +
-			         " rows, counting every list at its limit. Give " + GraphqlQuoteJson(selected.field->name) +
+			         " rows, counting every list at its limit. Give " + QuackapiQuoteJson(selected.field->name) +
 			         " or the lists around it a smaller limit.",
 			     selected.location, GRAPHQL_TOO_COMPLEX);
 		}
@@ -194,7 +193,7 @@ private:
 		auto &type = schema.Get(type_name);
 		vector<string> conditions;
 		for (auto &field : filter.fields) {
-			auto &input = *type.FindInput(field.first);
+			auto &input = *GraphqlFind(type.inputs, field.first);
 			if (field.second.IsNull()) {
 				continue;
 			}
@@ -234,10 +233,13 @@ private:
 	                         vector<string> &conditions) {
 		auto &column = Table(table).shape.columns[column_index];
 		for (auto &entry : filter.fields) {
-			auto &input = *type.FindInput(entry.first);
+			auto &input = *GraphqlFind(type.inputs, entry.first);
 			CountCondition(entry.second.location);
+			if (entry.second.IsNull()) {
+				Fail(QuackapiQuoteJson(column.name) + " cannot be compared with null. Use isnull instead.",
+				     entry.second.location);
+			}
 			vector<string> values;
-			bool has_null = entry.second.IsNull();
 			if (entry.second.kind == GraphqlValueKind::LIST) {
 				for (auto &item : entry.second.items) {
 					values.push_back(item.text);
@@ -249,13 +251,9 @@ private:
 			} else {
 				values.push_back(entry.second.text);
 			}
-			if (has_null) {
-				Fail(GraphqlQuoteJson(column.name) + " cannot be compared with null. Use isnull instead.",
-				     entry.second.location);
-			}
 			auto problem = QuackapiCheckFilter(context, column, input.filter, values);
 			if (!problem.message.empty()) {
-				Fail(problem.message + ", to compare with " + GraphqlQuoteJson(column.name) + ".",
+				Fail(problem.message + ", to compare with " + QuackapiQuoteJson(column.name) + ".",
 				     entry.second.location);
 			}
 			conditions.push_back(QuackapiFilterSql(column, input.filter, values, parameters));
@@ -271,19 +269,14 @@ private:
 		if (!filter || filter->IsNull()) {
 			return "true";
 		}
-		for (auto &argument : selected.field->arguments) {
-			if (argument.name == "where") {
-				return Condition(*filter, argument.type.name, table, 0);
-			}
-		}
-		return "true";
+		return Condition(*filter, ArgumentType(selected, "where"), table, 0);
 	}
 
 	string EqualsKey(idx_t table, idx_t column_index, const GraphqlValue &value) {
 		auto &column = Table(table).shape.columns[column_index];
 		auto problem = QuackapiCheckValue(context, column.type, value.text);
 		if (!problem.message.empty()) {
-			Fail(problem.message + ", for " + GraphqlQuoteJson(column.name) + ".", value.location);
+			Fail(problem.message + ", for " + QuackapiQuoteJson(column.name) + ".", value.location);
 		}
 		return QuackapiFilterSql(column, QuackapiFilterOperator::EQ, {value.text}, parameters);
 	}
@@ -313,7 +306,7 @@ private:
 			auto &type = schema.Get(ArgumentType(selected, "order_by"));
 			for (auto &item : sent->items) {
 				for (auto &entry : item.fields) {
-					auto column = type.FindInput(entry.first)->column;
+					auto column = GraphqlFind(type.inputs, entry.first)->column;
 					if (entry.second.IsNull() || !ordered.insert(column).second) {
 						continue;
 					}
@@ -327,7 +320,7 @@ private:
 		if (after && !after->IsNull()) {
 			if (!ordered.empty() && (ordered.size() > 1 || !ordered.count(key[0]))) {
 				Fail("\"after\" pages by the key. Order by " +
-				         GraphqlQuoteJson(Table(table).shape.columns[key[0]].name) + " alone, or page with offset.",
+				         QuackapiQuoteJson(Table(table).shape.columns[key[0]].name) + " alone, or page with offset.",
 				     after->location);
 			}
 			auto &column = Table(table).shape.columns[key[0]];
@@ -347,14 +340,9 @@ private:
 		return result;
 	}
 
+	//! The type of an argument that was sent.
 	static const string &ArgumentType(const GraphqlSelected &selected, const char *name) {
-		static const string NONE;
-		for (auto &argument : selected.field->arguments) {
-			if (argument.name == name) {
-				return argument.type.BaseName();
-			}
-		}
-		return NONE;
+		return GraphqlFind(selected.field->arguments, name)->type.BaseName();
 	}
 
 	idx_t PagingNumber(const GraphqlSelected &selected, const char *name, idx_t otherwise, idx_t maximum) {
@@ -364,7 +352,7 @@ private:
 		}
 		auto number = std::strtoll(value->text.c_str(), nullptr, 10);
 		if (number < 0 || static_cast<idx_t>(number) > maximum) {
-			Fail(GraphqlQuoteJson(name) + " must be between 0 and " + std::to_string(maximum) + ".", value->location);
+			Fail(QuackapiQuoteJson(name) + " must be between 0 and " + std::to_string(maximum) + ".", value->location);
 		}
 		return static_cast<idx_t>(number);
 	}
@@ -579,7 +567,7 @@ private:
 	//! One field of an aggregate. `empty` becomes its answer when there are no rows.
 	Part AggregatePart(const GraphqlSelected &field, idx_t table, string &empty) {
 		if (field.field->kind == GraphqlFieldKind::TYPENAME) {
-			empty = GraphqlQuoteJson(field.parent);
+			empty = QuackapiQuoteJson(field.parent);
 			return TypeName(field);
 		}
 		if (field.field->kind == GraphqlFieldKind::COUNT) {
@@ -591,9 +579,9 @@ private:
 		vector<Part> parts;
 		empty = "{";
 		for (auto &column : field.selections) {
-			empty += (parts.empty() ? "" : ",") + GraphqlQuoteJson(column.key) + ":";
+			empty += (parts.empty() ? "" : ",") + QuackapiQuoteJson(column.key) + ":";
 			if (column.field->kind == GraphqlFieldKind::TYPENAME) {
-				empty += GraphqlQuoteJson(column.parent);
+				empty += QuackapiQuoteJson(column.parent);
 				parts.push_back(TypeName(column));
 				continue;
 			}
@@ -612,7 +600,7 @@ private:
 		for (auto &field : selected.selections) {
 			string empty_field;
 			parts.push_back(AggregatePart(field, table, empty_field));
-			empty += (empty.size() > 1 ? "," : "") + GraphqlQuoteJson(field.key) + ":" + empty_field;
+			empty += (empty.size() > 1 ? "," : "") + QuackapiQuoteJson(field.key) + ":" + empty_field;
 		}
 		auto part = Pack(selected.selections, std::move(parts));
 		part.shape.null_text = empty + "}";
@@ -673,10 +661,10 @@ private:
 						add("count(*)", Direction(entry.second));
 						continue;
 					}
-					auto &columns = schema.Get(type.FindInput(entry.first)->type.name);
-					auto &function = group.FindField(entry.first)->function;
+					auto &columns = schema.Get(GraphqlFind(type.inputs, entry.first)->type.name);
+					auto &function = GraphqlFind(group.fields, entry.first)->function;
 					for (auto &direction : entry.second.fields) {
-						auto column = columns.FindInput(direction.first)->column;
+						auto column = GraphqlFind(columns.inputs, direction.first)->column;
 						if (direction.second.IsNull()) {
 							continue;
 						}
@@ -779,7 +767,7 @@ public:
 			for (idx_t i = 0; i < fields.size(); i++) {
 				auto &field = fields[i];
 				if (field.field->kind == GraphqlFieldKind::TYPENAME) {
-					answers[i] = GraphqlQuoteJson(field.parent);
+					answers[i] = QuackapiQuoteJson(field.parent);
 				} else if (field.field->kind == GraphqlFieldKind::INTROSPECTION) {
 					answers[i] = GraphqlIntrospect(schema, field, bytes_left);
 					bytes_left -= MinValue<idx_t>(bytes_left, answers[i].size());
@@ -821,11 +809,11 @@ public:
 				const bool is_route = field.field->kind == GraphqlFieldKind::ROUTE;
 				if (!is_route && field.field->kind != GraphqlFieldKind::TYPENAME) {
 					throw GraphqlException(
-					    "A route saves its own changes, so " + GraphqlQuoteJson(field.key) +
+					    "A route saves its own changes, so " + QuackapiQuoteJson(field.key) +
 					        " could not be undone together with it. Send the two in separate requests.",
 					    field.location, GRAPHQL_BAD_USER_INPUT);
 				}
-				answers.push_back(is_route ? CallRoute(field) : GraphqlQuoteJson(field.parent));
+				answers.push_back(is_route ? CallRoute(field) : QuackapiQuoteJson(field.parent));
 			}
 			return Object(fields, answers);
 		}
@@ -855,11 +843,6 @@ public:
 						return error;
 					}
 				}
-			} catch (...) {
-				con.Rollback();
-				throw;
-			}
-			try {
 				// Before the commit, because an answer that is too large has to undo the writes.
 				data = Object(fields, answers);
 			} catch (...) {
@@ -879,7 +862,7 @@ private:
 	string Object(const vector<GraphqlSelected> &fields, const vector<string> &answers) const {
 		string data = "{";
 		for (idx_t i = 0; i < fields.size(); i++) {
-			data += (i ? "," : "") + GraphqlQuoteJson(fields[i].key) + ":" + answers[i];
+			data += (i ? "," : "") + QuackapiQuoteJson(fields[i].key) + ":" + answers[i];
 			if (data.size() > execution.max_response_bytes) {
 				throw GraphqlException("The answer is larger than this server allows. Ask for fewer rows or fields.",
 				                       GraphqlLocation(), GRAPHQL_TOO_COMPLEX);
@@ -917,7 +900,7 @@ private:
 		for (auto &argument : field.field->arguments) {
 			auto value = field.Argument(argument.name);
 			if (value) {
-				body += (body.size() > 1 ? "," : "") + GraphqlQuoteJson(route.call.arguments[argument.column].name) +
+				body += (body.size() > 1 ? "," : "") + QuackapiQuoteJson(route.call.arguments[argument.column].name) +
 				        ":" + value->ToJson();
 			}
 		}
@@ -938,11 +921,11 @@ private:
 			return "null";
 		}
 		if (type.BaseName() == "String") {
-			return GraphqlQuoteJson(answer.body);
+			return QuackapiQuoteJson(answer.body);
 		}
 		auto json = QuackapiReadJson(answer.body);
 		if (!json) {
-			return type.BaseName() == "JSON" ? GraphqlQuoteJson(answer.body)
+			return type.BaseName() == "JSON" ? QuackapiQuoteJson(answer.body)
 			                                 : fail("The route did not answer with JSON.", GRAPHQL_EXECUTION_FAILED);
 		}
 		string result;
@@ -974,10 +957,10 @@ private:
 		out += "{";
 		bool first = true;
 		for (auto &selected : field.selections) {
-			out += (first ? "" : ",") + GraphqlQuoteJson(selected.key) + ":";
+			out += (first ? "" : ",") + QuackapiQuoteJson(selected.key) + ":";
 			first = false;
 			if (selected.field->kind == GraphqlFieldKind::TYPENAME) {
-				out += GraphqlQuoteJson(selected.parent);
+				out += QuackapiQuoteJson(selected.parent);
 				continue;
 			}
 			auto &column = route.columns[selected.field->index];
@@ -992,7 +975,7 @@ private:
 		auto json = QuackapiReadJson(answer.body);
 		auto detail = yyjson_obj_get(yyjson_doc_get_root(json.get()), "detail");
 		if (yyjson_is_str(detail)) {
-			return string(yyjson_get_str(detail), yyjson_get_len(detail));
+			return QuackapiJsonString(detail);
 		}
 		string message;
 		size_t index, count;
@@ -1105,7 +1088,7 @@ private:
 	unique_ptr<QueryResult> RunMutation(const GraphqlSelected &field, vector<QuackapiRanStatement> &ran,
 	                                    string &answer) {
 		if (field.field->kind == GraphqlFieldKind::TYPENAME) {
-			answer = GraphqlQuoteJson(field.parent);
+			answer = QuackapiQuoteJson(field.parent);
 			return nullptr;
 		}
 		answer = "null";
@@ -1153,7 +1136,7 @@ private:
 	                              vector<QuackapiRanStatement> &ran) {
 		QuackapiRoute route;
 		auto api = make_shared_ptr<QuackapiTableApi>();
-		api->table = table.name;
+		api->table = table.shape.name;
 		api->key = key_column.name;
 		api->key_parameter = KEY_PARAMETER;
 		api->operation = field.field->kind == GraphqlFieldKind::CREATE   ? QuackapiTableOperation::CREATE
@@ -1192,8 +1175,8 @@ private:
 		con.context->RunFunctionInTransaction([&]() {
 			auto problem = QuackapiCheckValue(*con.context, column.type, key.text);
 			if (!problem.message.empty()) {
-				throw GraphqlException({{problem.message + ", for " + GraphqlQuoteJson(column.name) + ".", key.location,
-				                         JsonPath({field.key}), GRAPHQL_BAD_USER_INPUT}});
+				throw GraphqlException({{problem.message + ", for " + QuackapiQuoteJson(column.name) + ".",
+				                         key.location, JsonPath({field.key}), GRAPHQL_BAD_USER_INPUT}});
 			}
 			value = Value(QuackapiCastableText(column.type, key.text)).CastAs(*con.context, column.type);
 		});
@@ -1209,8 +1192,8 @@ private:
 			}
 			auto &type = schema.Get(argument.type.name);
 			for (auto &entry : field.Argument(argument.name)->fields) {
-				auto &column = table.shape.columns[type.FindInput(entry.first)->column];
-				body += (body.size() > 1 ? "," : "") + GraphqlQuoteJson(column.name) + ":" + entry.second.ToJson();
+				auto &column = table.shape.columns[GraphqlFind(type.inputs, entry.first)->column];
+				body += (body.size() > 1 ? "," : "") + QuackapiQuoteJson(column.name) + ":" + entry.second.ToJson();
 			}
 		}
 		return body + "}";

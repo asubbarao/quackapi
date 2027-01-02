@@ -41,10 +41,6 @@ struct GraphqlParameters {
 	throw GraphqlException(message, GraphqlLocation(), GRAPHQL_BAD_USER_INPUT);
 }
 
-string Text(yyjson_val *value) {
-	return string(yyjson_get_str(value), yyjson_get_len(value));
-}
-
 GraphqlValue FromJson(yyjson_val *json) {
 	GraphqlValue value;
 	value.from_json = true;
@@ -52,7 +48,7 @@ GraphqlValue FromJson(yyjson_val *json) {
 	yyjson_val *name, *item;
 	if (yyjson_is_str(json)) {
 		value.kind = GraphqlValueKind::STRING;
-		value.text = Text(json);
+		value.text = QuackapiJsonString(json);
 	} else if (yyjson_is_raw(json)) {
 		// The number as written, so that a DECIMAL keeps every digit.
 		value.text = string(yyjson_get_raw(json), yyjson_get_len(json));
@@ -68,7 +64,7 @@ GraphqlValue FromJson(yyjson_val *json) {
 	} else if (yyjson_is_obj(json)) {
 		value.kind = GraphqlValueKind::OBJECT;
 		yyjson_obj_foreach(json, index, count, name, item) {
-			value.fields.emplace_back(Text(name), FromJson(item));
+			value.fields.emplace_back(QuackapiJsonString(name), FromJson(item));
 		}
 	}
 	return value;
@@ -117,16 +113,12 @@ GraphqlParameters ReadParameters(const GraphqlHttpRequest &request) {
 		if (!yyjson_is_obj(root)) {
 			BadRequest("The request body must be a JSON object with a \"query\". Batches are not supported.");
 		}
-		auto query = yyjson_obj_get(root, "query");
-		if (yyjson_is_str(query)) {
-			result.query = Text(query);
-		}
+		result.query = QuackapiJsonString(yyjson_obj_get(root, "query"));
 		auto name = yyjson_obj_get(root, "operationName");
-		if (yyjson_is_str(name)) {
-			result.operation_name = Text(name);
-		} else if (name && !yyjson_is_null(name)) {
+		if (name && !yyjson_is_null(name) && !yyjson_is_str(name)) {
 			BadRequest("\"operationName\" must be a string.");
 		}
+		result.operation_name = QuackapiJsonString(name);
 		read_variables(yyjson_obj_get(root, "variables"));
 	}
 	if (result.query.empty()) {
@@ -187,7 +179,7 @@ shared_ptr<const GraphqlSchema> SchemaOf(Connection &con, const QuackapiGraphqlR
 	parts.page_size = endpoint.limit;
 	parts.authenticated = authenticated;
 	parts.tables = endpoint.tables;
-	parts.relations = state.SnapshotGraphqlRelations();
+	parts.relations = state.Snapshot<QuackapiGraphqlRelation>();
 	parts.live_routes = state.LiveRoutes();
 	if (IsBuiltIn(endpoint) && GraphqlAllowsAll(*con.context)) {
 		parts.tables.erase(std::remove_if(parts.tables.begin(), parts.tables.end(),
@@ -217,10 +209,10 @@ shared_ptr<const GraphqlSchema> SchemaOf(Connection &con, const QuackapiGraphqlR
 		key.insert(key.end(), relation.columns.begin(), relation.columns.end());
 		key.insert(key.end(), relation.target_columns.begin(), relation.target_columns.end());
 	}
-	for (auto &binding : state.SnapshotRowAccessBindings()) {
+	for (auto &binding : state.Snapshot<QuackapiRowAccessBinding>()) {
 		key.insert(key.end(), {"p", binding.table_name, binding.policy_name});
 	}
-	for (auto &binding : state.SnapshotMaskingBindings()) {
+	for (auto &binding : state.Snapshot<QuackapiMaskingBinding>()) {
 		key.insert(key.end(), {"m", binding.table_name, binding.policy_name});
 		key.insert(key.end(), {binding.column_name});
 	}
@@ -239,16 +231,16 @@ shared_ptr<const GraphqlSchema> SchemaOf(Connection &con, const QuackapiGraphqlR
 
 //! Tables and columns, for scripts that have no use for the whole schema language.
 string SchemaJson(const GraphqlSchema &schema, const string &mode, const string &route) {
-	string json = "{\"mode\":" + GraphqlQuoteJson(mode);
+	string json = "{\"mode\":" + QuackapiQuoteJson(mode);
 	if (!route.empty()) {
-		json += ",\"route\":" + GraphqlQuoteJson(route);
+		json += ",\"route\":" + QuackapiQuoteJson(route);
 	}
 	json += ",\"tables\":{";
 	for (idx_t i = 0; i < schema.tables.size(); i++) {
-		json += (i ? "," : "") + GraphqlQuoteJson(schema.tables[i].name) + ":[";
+		json += (i ? "," : "") + QuackapiQuoteJson(schema.tables[i].shape.name) + ":[";
 		auto &columns = schema.tables[i].shape.columns;
 		for (idx_t c = 0; c < columns.size(); c++) {
-			json += (c ? "," : "") + GraphqlQuoteJson(columns[c].name);
+			json += (c ? "," : "") + QuackapiQuoteJson(columns[c].name);
 		}
 		json += "]";
 	}
@@ -256,7 +248,7 @@ string SchemaJson(const GraphqlSchema &schema, const string &mode, const string 
 	if (!schema.routes.empty()) {
 		json += ",\"routes\":[";
 		for (idx_t i = 0; i < schema.routes.size(); i++) {
-			json += (i ? "," : "") + GraphqlQuoteJson(schema.routes[i].call.route.name);
+			json += (i ? "," : "") + QuackapiQuoteJson(schema.routes[i].call.route.name);
 		}
 		json += "]";
 	}
@@ -299,7 +291,7 @@ bool GraphqlFindEndpoint(DatabaseInstance &db, const string &path, QuackapiGraph
 			endpoint = QuackapiGraphqlRoute();
 			endpoint.name = "graphql";
 			endpoint.path = BUILT_IN;
-			endpoint.tables = state.SnapshotGraphqlTables();
+			endpoint.tables = state.Snapshot<QuackapiGraphqlTable>();
 		} else if (!state.GetGraphqlRoute(candidate, endpoint)) {
 			return false;
 		}
@@ -326,23 +318,15 @@ bool GraphqlAllowsAll(ClientContext &context) {
 //! Without quackapi's own tables: they hold answers that were meant for one caller, and queued work.
 vector<string> GraphqlAllTables(ClientContext &context) {
 	Connection con(*context.db);
-	auto result =
+	auto result = QuackapiChecked(
 	    con.Query("SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND "
 	              "schema_name = 'main' AND NOT internal AND NOT temporary AND "
 	              "table_name NOT IN ('quackapi_async_jobs', 'quackapi_idempotency_keys', 'quackapi_jobs') UNION ALL "
 	              "SELECT view_name FROM duckdb_views() WHERE database_name = current_database() AND "
-	              "schema_name = 'main' AND NOT internal AND NOT temporary ORDER BY 1");
-	if (result->HasError()) {
-		result->GetErrorObject().Throw();
-	}
+	              "schema_name = 'main' AND NOT internal AND NOT temporary ORDER BY 1"));
 	vector<string> names;
-	while (auto chunk = result->Fetch()) {
-		if (chunk->size() == 0) {
-			break;
-		}
-		for (idx_t row = 0; row < chunk->size(); row++) {
-			names.push_back(chunk->GetValue(0, row).ToString());
-		}
+	for (auto &row : *result) {
+		names.push_back(row.GetValue<string>(0));
 	}
 	return names;
 }

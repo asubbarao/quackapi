@@ -84,18 +84,10 @@ constexpr int MAX_DOCUMENT_FETCHES = 4;
 constexpr int64_t DOCUMENT_SECONDS = 3600;
 constexpr int64_t MAX_DOCUMENT_SECONDS = 86400;
 
-int64_t Now() {
-	return Timestamp::GetEpochSeconds(Timestamp::GetCurrentTimestamp());
-}
-
-string Quote(const string &text) {
-	return "\"" + QuackapiJsonEscape(text) + "\"";
-}
-
 string JsonList(const vector<string> &texts) {
 	string out;
 	for (auto &text : texts) {
-		out += (out.empty() ? "" : ",") + Quote(text);
+		out += (out.empty() ? "" : ",") + QuackapiQuoteJson(text);
 	}
 	return "[" + out + "]";
 }
@@ -308,14 +300,6 @@ string UsersOf(const QuackapiAuth &auth) {
 	return (auth.users_login ? "login " : "basic ") + StringUtil::Lower(auth.users_from);
 }
 
-string ClaimsJson(const unordered_map<string, string> &claims) {
-	string out;
-	for (auto &claim : claims) {
-		out += (out.empty() ? "" : ",") + Quote(claim.first) + ":" + Quote(claim.second);
-	}
-	return "{" + out + "}";
-}
-
 //! Clients and grants in the default database. One in memory, or open read-only, keeps nothing.
 class Tables {
 public:
@@ -384,7 +368,7 @@ public:
 		Write("oauth_grants", "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
 		      {Value(grant.id), Value(grant.auth_name), Value(grant.users), Value(grant.resource),
 		       Value(grant.client_id), Value(grant.client_name), Value(grant.user.id),
-		       Value(ClaimsJson(grant.user.claims)), Value(grant.user.password_check), Value(grant.scope),
+		       Value(QuackapiClaimsJson(grant.user.claims)), Value(grant.user.password_check), Value(grant.scope),
 		       Value(grant.family), Value(grant.refresh), Value(grant.access), Time(grant.created_at),
 		       Time(grant.used_at), Time(grant.expires_at)});
 	}
@@ -560,7 +544,7 @@ public:
 
 	void AddPending(const string &id, Pending request) {
 		std::lock_guard<std::mutex> guard(lock);
-		const auto now = Now();
+		const auto now = QuackapiNowSeconds();
 		auto oldest = pending.end();
 		for (auto entry = pending.begin(); entry != pending.end();) {
 			if (entry->second.expires_at <= now) {
@@ -581,7 +565,7 @@ public:
 	bool FindPending(const string &id, const string &browser, Pending &request) {
 		std::lock_guard<std::mutex> guard(lock);
 		auto entry = pending.find(id);
-		if (entry == pending.end() || entry->second.expires_at <= Now() ||
+		if (entry == pending.end() || entry->second.expires_at <= QuackapiNowSeconds() ||
 		    !QuackapiConstantTimeEquals(entry->second.browser, Hash(browser))) {
 			return false;
 		}
@@ -608,7 +592,8 @@ public:
 		const auto text = QuackapiRandomToken();
 		std::lock_guard<std::mutex> guard(lock);
 		for (auto entry = codes.begin(); entry != codes.end();) {
-			entry = Now() - entry->second.created_at > USED_CODE_SECONDS ? codes.erase(entry) : std::next(entry);
+			entry = QuackapiNowSeconds() - entry->second.created_at > USED_CODE_SECONDS ? codes.erase(entry)
+			                                                                            : std::next(entry);
 		}
 		codes[Hash(text)] = std::move(code);
 		return text;
@@ -632,7 +617,7 @@ public:
 			return false;
 		}
 		found.grant_id = QuackapiBase64UrlEncode(QuackapiSha256(QuackapiRandomToken()).substr(0, 16));
-		if (!good || Now() - found.created_at > CODE_SECONDS) {
+		if (!good || QuackapiNowSeconds() - found.created_at > CODE_SECONDS) {
 			return false;
 		}
 		code = found;
@@ -650,7 +635,7 @@ public:
 	bool FindGrant(const string &id, Grant &grant) {
 		std::lock_guard<std::mutex> guard(lock);
 		auto entry = grants.find(id);
-		if (entry == grants.end() || entry->second.expires_at <= Now()) {
+		if (entry == grants.end() || entry->second.expires_at <= QuackapiNowSeconds()) {
 			return false;
 		}
 		grant = entry->second;
@@ -660,7 +645,8 @@ public:
 	bool FindFamily(const string &family, Grant &grant) {
 		std::lock_guard<std::mutex> guard(lock);
 		for (auto &entry : grants) {
-			if (QuackapiConstantTimeEquals(entry.second.family, family) && entry.second.expires_at > Now()) {
+			if (QuackapiConstantTimeEquals(entry.second.family, family) &&
+			    entry.second.expires_at > QuackapiNowSeconds()) {
 				grant = entry.second;
 				return true;
 			}
@@ -675,7 +661,7 @@ public:
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			for (auto &entry : grants) {
-				if (entry.second.expires_at <= Now()) {
+				if (entry.second.expires_at <= QuackapiNowSeconds()) {
 					expired.push_back(entry.first);
 				}
 			}
@@ -725,7 +711,7 @@ public:
 		std::lock_guard<std::mutex> guard(lock);
 		vector<Grant> all;
 		for (auto &grant : grants) {
-			if (grant.second.expires_at > Now()) {
+			if (grant.second.expires_at > QuackapiNowSeconds()) {
 				all.push_back(grant.second);
 			}
 		}
@@ -737,7 +723,7 @@ public:
 	bool FindDocument(const string &url, Client &client) {
 		std::lock_guard<std::mutex> guard(lock);
 		auto entry = documents.find(url);
-		if (entry == documents.end() || entry->second.second <= Now()) {
+		if (entry == documents.end() || entry->second.second <= QuackapiNowSeconds()) {
 			return false;
 		}
 		client = entry->second.first;
@@ -749,7 +735,7 @@ public:
 		if (documents.size() >= MAX_DOCUMENTS) {
 			documents.clear();
 		}
-		documents[client.id] = {client, Now() + seconds};
+		documents[client.id] = {client, QuackapiNowSeconds() + seconds};
 	}
 
 	//! Addresses that strangers name are fetched by at most this many workers at a time.
@@ -781,7 +767,8 @@ void Json(Response &res, int status, const string &body) {
 }
 
 void Refuse(Response &res, int status, const string &error, const string &description) {
-	Json(res, status, "{\"error\":" + Quote(error) + ",\"error_description\":" + Quote(description) + "}");
+	Json(res, status,
+	     "{\"error\":" + QuackapiQuoteJson(error) + ",\"error_description\":" + QuackapiQuoteJson(description) + "}");
 }
 
 void Redirect(Response &res, const string &location) {
@@ -862,10 +849,6 @@ string QueryText(const Request &req) {
 	return start == string::npos ? string() : req.target.substr(start + 1);
 }
 
-bool IsMedia(const string &header, const string &wanted) {
-	return StringUtil::Lower(QuackapiTrim(header.substr(0, header.find(';')))) == wanted;
-}
-
 //===--------------------------------------------------------------------===//
 // The endpoints
 //===--------------------------------------------------------------------===//
@@ -874,8 +857,8 @@ class OAuthServer {
 public:
 	OAuthServer(DatabaseInstance &db_p, const QuackapiAuth &auth_p, const Request &req_p, const string &network_p,
 	            Response &res_p)
-	    : db(db_p), state(QuackapiState::Get(db_p)), registry(*(registry_owner = OAuthRegistry::Get(db_p))),
-	      auth(auth_p), req(req_p), network(network_p), res(res_p) {
+	    : db(db_p), state(QuackapiState::Get(db_p)), registry(OAuthRegistry::Get(db_p)), auth(auth_p), req(req_p),
+	      network(network_p), res(res_p) {
 	}
 
 	void Handle() {
@@ -935,10 +918,11 @@ private:
 			}
 		}
 		auto address = [&](const char *path) {
-			return Quote(auth.issuer + path);
+			return QuackapiQuoteJson(auth.issuer + path);
 		};
 		Json(res, 200,
-		     "{\"issuer\":" + Quote(auth.issuer) + ",\"authorization_endpoint\":" + address(AUTHORIZE_PATH) +
+		     "{\"issuer\":" + QuackapiQuoteJson(auth.issuer) +
+		         ",\"authorization_endpoint\":" + address(AUTHORIZE_PATH) +
 		         ",\"token_endpoint\":" + address(TOKEN_PATH) + ",\"registration_endpoint\":" + address(REGISTER_PATH) +
 		         ",\"revocation_endpoint\":" + address(REVOKE_PATH) + ",\"scopes_supported\":" + JsonList(scopes) +
 		         ",\"response_types_supported\":[\"code\"],\"response_modes_supported\":[\"query\"],"
@@ -965,10 +949,10 @@ private:
 		if (!Allowed("register", network, REGISTER_LIMIT)) {
 			return Refuse(res, 429, "temporarily_unavailable", "Too many registrations; try again later");
 		}
-		auto document =
-		    req.body.size() <= MAX_BODY_BYTES && IsMedia(req.get_header_value("Content-Type"), "application/json")
-		        ? QuackapiReadJson(req.body)
-		        : QuackapiReadJson("");
+		auto document = req.body.size() <= MAX_BODY_BYTES &&
+		                        QuackapiMediaType(req.get_header_value("Content-Type")) == "application/json"
+		                    ? QuackapiReadJson(req.body)
+		                    : QuackapiReadJson("");
 		auto root = document ? yyjson_doc_get_root(document.get()) : nullptr;
 		if (!yyjson_is_obj(root)) {
 			return Refuse(res, 400, "invalid_client_metadata", "Expected a JSON object of at most 16 KB");
@@ -979,11 +963,12 @@ private:
 			return Refuse(res, 400, "invalid_redirect_uri", error);
 		}
 		client.id = "client-" + QuackapiRandomToken().substr(0, 22);
-		client.created_at = Now();
-		registry.AddClient(db, client);
+		client.created_at = QuackapiNowSeconds();
+		registry->AddClient(db, client);
 		Json(res, 201,
-		     "{\"client_id\":" + Quote(client.id) + ",\"client_id_issued_at\":" + std::to_string(client.created_at) +
-		         ",\"client_name\":" + Quote(client.name) + ",\"redirect_uris\":" + JsonList(client.redirect_uris) +
+		     "{\"client_id\":" + QuackapiQuoteJson(client.id) + ",\"client_id_issued_at\":" +
+		         std::to_string(client.created_at) + ",\"client_name\":" + QuackapiQuoteJson(client.name) +
+		         ",\"redirect_uris\":" + JsonList(client.redirect_uris) +
 		         ",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],"
 		         "\"token_endpoint_auth_method\":\"none\"}");
 	}
@@ -1010,7 +995,7 @@ private:
 	//! A client ID that is an address describes itself there (draft-ietf-oauth-client-id-metadata-document). Returns an
 	//! error, or "".
 	string FetchClient(const string &url, Client &client) {
-		if (registry.FindDocument(url, client)) {
+		if (registry->FindDocument(url, client)) {
 			return "";
 		}
 		Address address;
@@ -1025,27 +1010,27 @@ private:
 		if (!Allowed("document", network, DOCUMENT_LIMIT)) {
 			return "Too many new assistants were looked up from your network. Try again in a minute.";
 		}
-		if (registry.fetching.fetch_add(1) >= MAX_DOCUMENT_FETCHES) {
-			registry.fetching--;
+		if (registry->fetching.fetch_add(1) >= MAX_DOCUMENT_FETCHES) {
+			registry->fetching--;
 			return "The server is busy. Try again in a moment.";
 		}
 		QuackapiHttpFetchResult answer;
 		try {
 			if (!address.https || QuackapiIsPublicHttps(url)) {
-				answer = QuackapiHttpFetch::Trusted(db, url, nullptr, {{"Accept", "application/json"}},
+				answer = QuackapiHttpFetch::Trusted(db, {"GET", url, "", "", {{"Accept", "application/json"}}},
 				                                    DOCUMENT_TIMEOUT_MS, MAX_DOCUMENT_BYTES);
 			}
 		} catch (std::exception &) {
 			answer.status = HTTPStatusCode::INVALID;
 		}
-		registry.fetching--;
+		registry->fetching--;
 		const auto media =
 		    answer.headers.HasHeader("Content-Type") ? answer.headers.GetHeaderValue("Content-Type") : "";
-		const auto type = StringUtil::Lower(QuackapiTrim(media.substr(0, media.find(';'))));
-		auto document = answer.request_error.empty() && answer.status == HTTPStatusCode::OK_200 &&
-		                        (type == "application/json" || StringUtil::EndsWith(type, "+json"))
-		                    ? QuackapiReadJson(answer.body)
-		                    : QuackapiReadJson("");
+		const auto type = QuackapiMediaType(media);
+		auto document =
+		    answer.request_error.empty() && answer.status == HTTPStatusCode::OK_200 && QuackapiIsJsonMediaType(type)
+		        ? QuackapiReadJson(answer.body)
+		        : QuackapiReadJson("");
 		auto root = document ? yyjson_doc_get_root(document.get()) : nullptr;
 		if (!yyjson_is_obj(root) || QuackapiJsonString(yyjson_obj_get(root, "client_id")) != url) {
 			return "The description of the assistant at its client ID could not be read.";
@@ -1061,7 +1046,7 @@ private:
 		if (!ReadClient(root, client).empty()) {
 			return "The description of the assistant has no usable redirect address.";
 		}
-		registry.KeepDocument(client, MaxAge(answer.headers));
+		registry->KeepDocument(client, MaxAge(answer.headers));
 		return "";
 	}
 
@@ -1107,7 +1092,7 @@ private:
 		for (auto &field : fields) {
 			if (!field.second.empty()) {
 				location += (location.find('?') == string::npos ? "?" : "&") + field.first + "=" +
-				            QuackapiUrlEncode(field.second);
+				            StringUtil::URLEncode(field.second);
 			}
 		}
 		return location;
@@ -1132,7 +1117,7 @@ private:
 			if (!error.empty()) {
 				return Stop(res, 400, error);
 			}
-		} else if (!registry.FindClient(client_id, request.client)) {
+		} else if (!registry->FindClient(client_id, request.client)) {
 			return Stop(
 			    res, 400,
 			    "This server does not know the assistant. Remove the connection in the assistant and add it again.");
@@ -1172,12 +1157,10 @@ private:
 			browser = QuackapiRandomToken();
 		}
 		request.browser = Hash(browser);
-		request.expires_at = Now() + CONSENT_SECONDS;
+		request.expires_at = QuackapiNowSeconds() + CONSENT_SECONDS;
 		const auto id = QuackapiRandomToken();
-		registry.AddPending(id, std::move(request));
-		res.set_header("Set-Cookie", CookieName() + "=" + browser +
-		                                 "; Path=/; Max-Age=" + std::to_string(CONSENT_SECONDS) +
-		                                 "; HttpOnly; SameSite=Lax" + (Development() ? "" : "; Secure"));
+		registry->AddPending(id, std::move(request));
+		res.set_header("Set-Cookie", QuackapiSetCookie(CookieName(), browser, CONSENT_SECONDS, !Development()));
 		Redirect(res, string(CONSENT_PATH) + "?request=" + id);
 	}
 
@@ -1207,15 +1190,15 @@ private:
 	//! Only a form that this page made for this browser, this request and this user counts as a yes.
 	string FormToken(const string &id, const string &browser, const string &user) const {
 		return QuackapiBase64UrlEncode(
-		    QuackapiHmacSha256(registry.key, "consent\n" + id + "\n" + browser + "\n" + user));
+		    QuackapiHmacSha256(registry->key, "consent\n" + id + "\n" + browser + "\n" + user));
 	}
 
 	void Consent() {
 		Fields query, form;
 		const bool answered = req.method == "POST";
-		if (!query.Read(QueryText(req)) ||
-		    (answered && (req.body.size() > MAX_BODY_BYTES || !form.Read(req.body) ||
-		                  !IsMedia(req.get_header_value("Content-Type"), "application/x-www-form-urlencoded")))) {
+		if (!query.Read(QueryText(req)) || (answered && (req.body.size() > MAX_BODY_BYTES || !form.Read(req.body) ||
+		                                                 QuackapiMediaType(req.get_header_value("Content-Type")) !=
+		                                                     "application/x-www-form-urlencoded"))) {
 			return Stop(res, 400, "The request cannot be read.");
 		}
 		if (answered && !FromThisSite()) {
@@ -1224,7 +1207,7 @@ private:
 		const auto id = answered ? form["request"] : query["request"];
 		const auto browser = BrowserCookie();
 		Pending request;
-		if (!registry.FindPending(id, browser, request)) {
+		if (!registry->FindPending(id, browser, request)) {
 			return Stop(
 			    res, 400,
 			    "The request is no longer valid, or was started in another browser. Start again in the assistant.");
@@ -1232,7 +1215,7 @@ private:
 		User user;
 		if (auth.users_login) {
 			QuackapiLoginOptions login;
-			if (!QuackapiGetLogin(db, auth.users_from, login)) {
+			if (!QuackapiState::Get(db).Find(auth.users_from, login)) {
 				return Stop(res, 503, "Nobody can sign in at the moment.");
 			}
 			string error;
@@ -1241,8 +1224,8 @@ private:
 					return Stop(res, 403, error);
 				}
 				const auto address =
-				    login.path + "?return_to=" + QuackapiUrlEncode(string(CONSENT_PATH) + "?request=" + id);
-				if (registry.SendToLogin(id)) {
+				    login.path + "?return_to=" + StringUtil::URLEncode(string(CONSENT_PATH) + "?request=" + id);
+				if (registry->SendToLogin(id)) {
 					return Redirect(res, address);
 				}
 				// Been there already. Sending the browser again could go round for ever.
@@ -1258,7 +1241,7 @@ private:
 			return Stop(res, 403, "The form is not valid. Start again in the assistant.");
 		}
 		if (form["answer"] != "allow") {
-			if (registry.TakePending(id)) {
+			if (registry->TakePending(id)) {
 				return Redirect(res, BackWithError(request, "access_denied"));
 			}
 			return Stop(res, 400, "The request was answered already.");
@@ -1270,7 +1253,7 @@ private:
 				return ConsentPage(status, id, request, user, form_token, error);
 			}
 		}
-		if (!registry.TakePending(id)) {
+		if (!registry->TakePending(id)) {
 			return Stop(res, 400, "The request was answered already.");
 		}
 		Code code;
@@ -1280,8 +1263,8 @@ private:
 		code.auth_name = auth.name;
 		code.users = UsersOf(auth);
 		code.resource = auth.audience;
-		code.created_at = Now();
-		const auto text = registry.AddCode(std::move(code));
+		code.created_at = QuackapiNowSeconds();
+		const auto text = registry->AddCode(std::move(code));
 		Redirect(res, Back(request, {{"code", text}, {"state", request.state}, {"iss", auth.issuer}}));
 	}
 
@@ -1377,7 +1360,6 @@ private:
 
 	void ConsentPage(int status, const string &id, const Pending &request, const User &user, const string &form_token,
 	                 const string &error) {
-		const auto host = HostOf(request.redirect_uri);
 		Address back;
 		ReadAddress(request.redirect_uri, back);
 		const auto name = request.client.name.empty() ? string("An assistant without a name") : request.client.name;
@@ -1388,10 +1370,10 @@ private:
 		                        "</strong>. The name is its own word.</p>"
 		                  : "<p>The name is its own word. Nobody has checked it.</p>";
 		if (back.Loopback()) {
-			body += "<p class=\"note\">You will be sent to a program on <strong>this computer</strong> (" + Html(host) +
-			        "). Go on only if you have just started this in a program that you trust.</p>";
+			body += "<p class=\"note\">You will be sent to a program on <strong>this computer</strong> (" +
+			        Html(back.host) + "). Go on only if you have just started this in a program that you trust.</p>";
 		} else {
-			body += "<p class=\"note\">You will be sent to <strong>" + Html(host) +
+			body += "<p class=\"note\">You will be sent to <strong>" + Html(back.host) +
 			        "</strong>. Go on only if you know it and have just started this there.</p>";
 		}
 		const auto scopes = user.id.empty() ? request.scope : Common(request.scope, user.Scopes());
@@ -1435,7 +1417,7 @@ private:
 			Refuse(res, 429, "temporarily_unavailable", "Too many requests; try again later");
 			return false;
 		}
-		if (!IsMedia(req.get_header_value("Content-Type"), "application/x-www-form-urlencoded") ||
+		if (QuackapiMediaType(req.get_header_value("Content-Type")) != "application/x-www-form-urlencoded" ||
 		    req.body.size() > MAX_BODY_BYTES || !form.Read(req.body)) {
 			Refuse(res, 400, "invalid_request", "Expected a form with each field at most once");
 			return false;
@@ -1478,7 +1460,7 @@ private:
 		const auto verifier = form["code_verifier"];
 		Code code;
 		string replayed;
-		const bool taken = registry.TakeCode(
+		const bool taken = registry->TakeCode(
 		    form["code"],
 		    [&](const Code &known) {
 			    // OAuth 2.1 no longer has redirect_uri here; a client that sends it must send the same one.
@@ -1489,7 +1471,7 @@ private:
 		    },
 		    code, replayed);
 		if (!replayed.empty()) {
-			registry.Revoke(db, replayed);
+			registry->Revoke(db, replayed);
 		}
 		// A code lasts a minute, in which the user can be deleted or get a new password.
 		if (!taken || !StillWelcome(code.user)) {
@@ -1504,14 +1486,14 @@ private:
 		grant.client_name = code.request.client.name;
 		grant.user = code.user;
 		grant.scope = Common(code.request.scope, code.user.Scopes());
-		grant.created_at = Now();
+		grant.created_at = QuackapiNowSeconds();
 		const auto family = QuackapiRandomToken();
 		grant.family = Hash(family);
 		string access, refresh;
 		Issue(grant, grant.scope, family, access, refresh);
-		registry.AddGrant(db, grant);
-		if (registry.WasReplayed(form["code"])) {
-			registry.Revoke(db, grant.id);
+		registry->AddGrant(db, grant);
+		if (registry->WasReplayed(form["code"])) {
+			registry->Revoke(db, grant.id);
 			return Refuse(res, 400, "invalid_grant", refused);
 		}
 		AnswerTokens(access, refresh, grant.scope);
@@ -1523,18 +1505,18 @@ private:
 		const auto dot = token.find('.');
 		const auto family = token.substr(0, dot);
 		Grant grant;
-		if (dot == string::npos || !registry.FindFamily(Hash(family), grant) || grant.client_id != form["client_id"] ||
+		if (dot == string::npos || !registry->FindFamily(Hash(family), grant) || grant.client_id != form["client_id"] ||
 		    !IsOurs(auth, grant)) {
 			return Refuse(res, 400, "invalid_grant", refused);
 		}
 		const auto used = Hash(token.substr(dot + 1));
 		if (!QuackapiConstantTimeEquals(grant.refresh, used)) {
 			// Used before, so two parties have it and nobody can tell which one this is (OAuth 2.1 4.3.1).
-			registry.Revoke(db, grant.id);
+			registry->Revoke(db, grant.id);
 			return Refuse(res, 400, "invalid_grant", refused);
 		}
 		if (!StillWelcome(grant.user)) {
-			registry.Revoke(db, grant.id);
+			registry->Revoke(db, grant.id);
 			return Refuse(res, 400, "invalid_grant", refused);
 		}
 		// The user can have lost a scope since.
@@ -1546,8 +1528,8 @@ private:
 		const auto scope = wanted.empty() ? held : Common(wanted, held);
 		string access, refresh;
 		Issue(grant, scope, family, access, refresh);
-		if (!registry.Rotate(db, grant, used)) {
-			registry.Revoke(db, grant.id);
+		if (!registry->Rotate(db, grant, used)) {
+			registry->Revoke(db, grant.id);
 			return Refuse(res, 400, "invalid_grant", refused);
 		}
 		AnswerTokens(access, refresh, scope);
@@ -1564,7 +1546,7 @@ private:
 			return ReadPasswordUser(users, user.id, user) && user.password_check == check;
 		}
 		QuackapiLoginOptions login;
-		if (!QuackapiGetLogin(db, auth.users_from, login)) {
+		if (!QuackapiState::Get(db).Find(auth.users_from, login)) {
 			throw InvalidInputException("login \"%s\" does not exist", auth.users_from);
 		}
 		return MayEnter(login, user);
@@ -1572,16 +1554,17 @@ private:
 
 	//! New tokens for a grant, which gets their hashes and a new end.
 	void Issue(Grant &grant, const string &scope, const string &family, string &access, string &refresh) const {
-		const auto now = Now();
-		const auto claims = "{\"iss\":" + Quote(auth.issuer) + ",\"aud\":" + Quote(auth.audience) +
-		                    ",\"sub\":" + Quote(grant.user.id) + ",\"client_id\":" + Quote(grant.client_id) +
-		                    ",\"scope\":" + Quote(scope) + ",\"grant_id\":" + Quote(grant.id) +
-		                    ",\"jti\":" + Quote(QuackapiRandomToken()) + ",\"iat\":" + std::to_string(now) +
-		                    ",\"exp\":" + std::to_string(now + ACCESS_SECONDS) + "}";
+		const auto now = QuackapiNowSeconds();
+		const auto claims =
+		    "{\"iss\":" + QuackapiQuoteJson(auth.issuer) + ",\"aud\":" + QuackapiQuoteJson(auth.audience) +
+		    ",\"sub\":" + QuackapiQuoteJson(grant.user.id) + ",\"client_id\":" + QuackapiQuoteJson(grant.client_id) +
+		    ",\"scope\":" + QuackapiQuoteJson(scope) + ",\"grant_id\":" + QuackapiQuoteJson(grant.id) +
+		    ",\"jti\":" + QuackapiQuoteJson(QuackapiRandomToken()) + ",\"iat\":" + std::to_string(now) +
+		    ",\"exp\":" + std::to_string(now + ACCESS_SECONDS) + "}";
 		// RFC 9068
 		const auto signed_part =
 		    QuackapiBase64UrlEncode(R"({"alg":"HS256","typ":"at+jwt"})") + "." + QuackapiBase64UrlEncode(claims);
-		access = signed_part + "." + QuackapiBase64UrlEncode(QuackapiHmacSha256(registry.key, signed_part));
+		access = signed_part + "." + QuackapiBase64UrlEncode(QuackapiHmacSha256(registry->key, signed_part));
 		const auto secret = QuackapiRandomToken();
 		refresh = family + "." + secret;
 		grant.access = Hash(access);
@@ -1592,9 +1575,9 @@ private:
 
 	void AnswerTokens(const string &access, const string &refresh, const string &scope) {
 		Json(res, 200,
-		     "{\"access_token\":" + Quote(access) +
+		     "{\"access_token\":" + QuackapiQuoteJson(access) +
 		         ",\"token_type\":\"Bearer\",\"expires_in\":" + std::to_string(ACCESS_SECONDS) +
-		         ",\"refresh_token\":" + Quote(refresh) + ",\"scope\":" + Quote(scope) + "}");
+		         ",\"refresh_token\":" + QuackapiQuoteJson(refresh) + ",\"scope\":" + QuackapiQuoteJson(scope) + "}");
 	}
 
 	//! RFC 7009. Either token ends the whole grant. An unknown one is as good as revoked.
@@ -1608,12 +1591,12 @@ private:
 		bool found = false;
 		if (std::count(token.begin(), token.end(), '.') == 2) {
 			auto access = QuackapiVerifyOAuthToken(db, auth, token);
-			found = access.status == QuackapiJwtStatus::VALID && registry.FindGrant(access.claims["grant_id"], grant);
+			found = access.status == QuackapiJwtStatus::VALID && registry->FindGrant(access.claims["grant_id"], grant);
 		} else {
-			found = registry.FindFamily(Hash(token.substr(0, token.find('.'))), grant);
+			found = registry->FindFamily(Hash(token.substr(0, token.find('.'))), grant);
 		}
 		if (found && grant.client_id == form["client_id"] && IsOurs(auth, grant)) {
-			registry.Revoke(db, grant.id);
+			registry->Revoke(db, grant.id);
 		}
 		Json(res, 200, "{}");
 	}
@@ -1629,8 +1612,7 @@ public:
 private:
 	DatabaseInstance &db;
 	QuackapiState &state;
-	shared_ptr<OAuthRegistry> registry_owner;
-	OAuthRegistry &registry;
+	const shared_ptr<OAuthRegistry> registry;
 	const QuackapiAuth &auth;
 	const Request &req;
 	const string &network;
@@ -1644,7 +1626,7 @@ QuackapiJwtResult Invalid(const string &reason) {
 }
 
 bool FindServer(QuackapiState &state, QuackapiAuth &server) {
-	for (auto &auth : state.SnapshotAuths()) {
+	for (auto &auth : state.Snapshot<QuackapiAuth>()) {
 		if (auth.kind == QuackapiAuthKind::OAUTH_SERVER) {
 			server = auth;
 			return true;
@@ -1722,7 +1704,7 @@ QuackapiJwtResult QuackapiVerifyOAuthToken(DatabaseInstance &db, const QuackapiA
 	}
 	QuackapiJwtResult result;
 	result.expires_at = std::stoll(claims["exp"]);
-	if (result.expires_at <= Now()) {
+	if (result.expires_at <= QuackapiNowSeconds()) {
 		return Invalid("the token has expired");
 	}
 	result.claims = std::move(grant.user.claims);
@@ -1795,7 +1777,7 @@ string QuackapiParseOAuthServer(string &rest, QuackapiAuth &auth) {
 
 void QuackapiCheckOAuthServer(DatabaseInstance &db, QuackapiAuth &auth) {
 	auto &state = QuackapiState::Get(db);
-	for (auto &other : state.SnapshotAuths()) {
+	for (auto &other : state.Snapshot<QuackapiAuth>()) {
 		if (other.kind == QuackapiAuthKind::OAUTH_SERVER && !StringUtil::CIEquals(other.name, auth.name)) {
 			throw InvalidInputException("Auth \"%s\" is an OAUTH SERVER already, and there can be one", other.name);
 		}
@@ -1810,7 +1792,7 @@ void QuackapiCheckOAuthServer(DatabaseInstance &db, QuackapiAuth &auth) {
 	QuackapiAuth users;
 	QuackapiLoginOptions login;
 	const bool has_auth = state.GetAuth(auth.users_from, users);
-	auth.users_login = QuackapiGetLogin(db, auth.users_from, login);
+	auth.users_login = QuackapiState::Get(db).Find(auth.users_from, login);
 	if (has_auth && auth.users_login) {
 		throw InvalidInputException("USERS: \"%s\" is both an auth and a login; rename one of them", auth.users_from);
 	}

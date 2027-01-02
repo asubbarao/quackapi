@@ -2,15 +2,14 @@
 
 #include <functional>
 #include <cstdint>
-#include <mutex>
 #include <utility>
 
 #include "duckdb/common/unordered_map.hpp"
-#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parser_extension.hpp"
-#include "duckdb/storage/object_cache.hpp"
+
+#include "quackapi_registry.hpp"
 
 namespace duckdb {
 
@@ -26,9 +25,9 @@ enum class QuackapiMiddlewarePhase : uint8_t {
 };
 
 //! A SQL middleware definition. `group_name` empty means every route.
-//! Definitions are kept in their own ObjectCache entry so separately-loaded
-//! extension copies share one registry for each DatabaseInstance.
 struct QuackapiMiddleware {
+	static constexpr QuackapiKind KIND {"middleware", "Middleware", "MIDDLEWARE"};
+
 	string name;
 	QuackapiMiddlewarePhase phase = QuackapiMiddlewarePhase::BEFORE;
 	string group_name;
@@ -75,9 +74,12 @@ struct QuackapiMiddlewareContext {
 	//! inherits a tighter active deadline when one is already installed.
 	int64_t timeout_ms = 30000;
 	int64_t elapsed_ms = 0;
-	//! Set only for a malformed or failing hook. Its error never reaches HTTP.
-	bool middleware_failed = false;
 };
+
+//! Whether a handler's parameter is a claim, as in $claims_sub, and which.
+bool QuackapiIsClaimsParameter(const string &name, string &claim_key);
+//! What it is bound to. Only ever from the verified credential; NULL without the claim.
+Value QuackapiClaimValue(const unordered_map<string, string> &claims, const string &claim_key);
 
 //! False for a header that could split the response or that only the server may set.
 bool QuackapiIsSafeResponseHeader(const string &name, const string &value);
@@ -108,55 +110,14 @@ constexpr idx_t QUACKAPI_MIDDLEWARE_MAX_BODY_BYTES = 1024 * 1024;
 
 string QuackapiMiddlewarePhaseName(QuackapiMiddlewarePhase phase);
 
-//! Database-scoped middleware registry. This deliberately does not live in
-//! QuackapiState: middleware has its own lifecycle and remains collision-free
-//! if a static and a loadable copy of the extension are both present.
-class QuackapiMiddlewareRegistry : public ObjectCacheEntry {
-public:
-	//! Up to 15 characters, so that no request has to allocate it to look the registry up.
-	static constexpr const char *CACHE_KEY = "quackapi_mw";
+class QuackapiState;
 
-	static string ObjectType() {
-		return CACHE_KEY;
-	}
-	string GetObjectType() override {
-		return ObjectType();
-	}
-	optional_idx GetEstimatedCacheMemory() const override {
-		// DDL-defined behavior must not disappear under object-cache pressure.
-		return optional_idx();
-	}
-
-	static QuackapiMiddlewareRegistry &Get(DatabaseInstance &db);
-
-	//! CREATE [OR REPLACE] MIDDLEWARE. Replacing preserves registration order.
-	void Add(const QuackapiMiddleware &middleware, bool or_replace);
-	//! DROP MIDDLEWARE. Returns false if absent.
-	bool Drop(const string &name);
-	//! Applicable snapshot in deterministic lifecycle order. BEFORE runs global
-	//! then group middleware; AFTER runs group then global middleware, AFTER ALL included.
-	vector<QuackapiMiddleware> Snapshot(QuackapiMiddlewarePhase phase, const string &group_name);
-	//! Whether that snapshot would hold any. Copies none of them.
-	bool Has(QuackapiMiddlewarePhase phase, const string &group_name);
-	//! Takes over every middleware of `from`.
-	void CopyDefinitions(QuackapiMiddlewareRegistry &from);
-	//! Full registration-order snapshot for quackapi_middlewares().
-	vector<QuackapiMiddleware> SnapshotAll();
-	//! As QuackapiState::EditDefinitions.
-	template <class EDIT>
-	void EditDefinitions(EDIT edit) {
-		std::lock_guard<std::mutex> lock(mutex);
-		edit(middlewares);
-	}
-
-private:
-	bool HasNow(QuackapiMiddlewarePhase phase, const string &group_name);
-	vector<QuackapiMiddleware> SnapshotNow(QuackapiMiddlewarePhase phase, const string &group_name);
-
-	std::mutex mutex;
-	vector<QuackapiMiddleware> middlewares;
-	uint64_t next_registration_order = 1;
-};
+//! What runs in a phase for a route of this group, in order. BEFORE runs global then group middleware; AFTER runs group
+//! then global middleware, AFTER ALL included.
+vector<QuackapiMiddleware> QuackapiMiddlewaresFor(QuackapiState &state, QuackapiMiddlewarePhase phase,
+                                                  const string &group_name);
+//! Whether there is any. Copies none of them.
+bool QuackapiHasMiddleware(QuackapiState &state, QuackapiMiddlewarePhase phase, const string &group_name);
 
 //! Parser extension for CREATE [OR REPLACE] / DROP MIDDLEWARE.
 ParserExtension MiddlewareDdlParserExtension();
@@ -172,8 +133,7 @@ TableFunction GetQuackapiMiddlewaresFunction();
 //!
 //! Returns true when all hooks allow the next lifecycle stage. Returns false
 //! when a hook blocks the request or when execution/output validation fails;
-//! `context.status`/`response_body` then contain a safe response and
-//! `context.middleware_failed` distinguishes a 500 from a declared block.
+//! `context.status`/`response_body` then contain a safe response.
 bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, QuackapiMiddlewarePhase phase,
                                const string &group_name, QuackapiMiddlewareContext &context, bool authenticated,
                                const unordered_map<string, string> &claims);

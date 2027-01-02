@@ -1,3 +1,4 @@
+R"sql(
 -- quack_from_rails_models — validates + strong params via sitting_duck
 -- Placeholder: __REPO__  (app root; C++ maps bare dirs to models+controllers globs)
 -- Returns: model_name, field_name, field_type, is_required, is_optional, has_default,
@@ -95,3 +96,4 @@ SELECT model_name, field_name, field_type, is_required, is_optional, has_default
        default_expr, file, field_line
 FROM models
 ORDER BY model_name, field_name
+)sql"

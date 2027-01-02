@@ -1,3 +1,4 @@
+#include "quackapi_answer.hpp"
 #include "quackapi_selfdispatch.hpp"
 
 #include "quackapi_http_fetch.hpp"
@@ -174,7 +175,7 @@ QuackapiExecResponse ExecTooDeepResponse(const ExecCall &call) {
 QuackapiExecResponse ExecDetailResponse(int status, const string &detail) {
 	QuackapiExecResponse response;
 	response.status = status;
-	response.body = "{\"detail\":\"" + QuackapiJsonEscape(detail) + "\"}";
+	response.body = QuackapiDetailBody(detail);
 	response.headers.emplace_back("Content-Type", "application/json");
 	return response;
 }
@@ -318,7 +319,7 @@ public:
 			index++;
 			return false;
 		}
-		if (!started && !Start(statement)) {
+		if (!statement.started && !Start(statement)) {
 			return finished;
 		}
 		return Advance(statement);
@@ -357,14 +358,11 @@ private:
 			const auto timeout_ms = row.timeout_ms > 0 ? row.timeout_ms : call.default_timeout_ms;
 			deadline = std::min(call.caller_deadline, now + std::chrono::milliseconds(timeout_ms));
 		}
-		began = now;
-		started_at = Timestamp::GetCurrentTimestamp();
-		started = true;
 		std::lock_guard<std::mutex> guard(call.mutex);
 		row.deadline = deadline;
 		statement.started = true;
-		statement.started_at = started_at;
-		statement.began = began;
+		statement.started_at = Timestamp::GetCurrentTimestamp();
+		statement.began = now;
 		return true;
 	}
 
@@ -517,14 +515,15 @@ private:
 	//! Writes down how one statement of the row ended. The rest of a list runs only when this one went well.
 	bool End(ExecStatement &statement, QuackapiExecResponse response) {
 		const bool failed = response.status >= 400;
-		const double seconds = started ? std::chrono::duration<double>(steady::now() - began).count() : 0;
-		if (started) {
+		const double seconds =
+		    statement.started ? std::chrono::duration<double>(steady::now() - statement.began).count() : 0;
+		if (statement.started) {
 			if (!connection) {
 				Connect();
 				QuackapiBeginSqlSubmission(*connection, "selfdispatch", call.parent_query_id,
 				                           call.parent_connection_id);
 			}
-			QuackapiLogSqlSubmission(*connection, statement.sql, started_at, seconds, "selfdispatch", !failed,
+			QuackapiLogSqlSubmission(*connection, statement.sql, statement.started_at, seconds, "selfdispatch", !failed,
 			                         response.body);
 		}
 		result.reset();
@@ -533,8 +532,8 @@ private:
 		query_deadline.reset();
 		turn.End();
 		auto receipt = ExecReceipt(std::move(response));
-		if (started) {
-			receipt.SetTiming(started_at, seconds * 1000);
+		if (statement.started) {
+			receipt.SetTiming(statement.started_at, seconds * 1000);
 		}
 		const bool out_of_time = Stopped() || steady::now() >= call.caller_deadline;
 		std::lock_guard<std::mutex> guard(call.mutex);
@@ -542,7 +541,6 @@ private:
 		statement.receipt = std::move(receipt);
 		statement.done = true;
 		index++;
-		started = false;
 		prepared = false;
 		if (failed && (!row.keep_going || out_of_time)) {
 			for (; index < row.statements.size(); index++) {
@@ -585,15 +583,12 @@ private:
 	idx_t index = 0;
 	QuackapiLaneTurn turn;
 	lane_gate_t waiting;
-	bool started = false;
 	bool prepared = false;
 	//! A lane has kept this row waiting, so the time since the call began says nothing about it.
 	bool has_waited = false;
 	bool in_transaction = false;
 	quackapi_time_t idle_since = quackapi_time_t::min();
 	quackapi_time_t deadline;
-	quackapi_time_t began;
-	timestamp_t started_at;
 	unique_ptr<QuackapiQueryDeadline> query_deadline;
 	//! Its text can be several statements, of which this one runs.
 	vector<unique_ptr<SQLStatement>> parsed;
@@ -804,7 +799,8 @@ void AnswerAll(ExecRow &row, const std::function<QuackapiExecResponse(const Exec
 bool Refuse(ClientContext &context, ExecCall &call) {
 	// An exec route answers 403 while any policy is bound: its SQL cannot be rewritten.
 	auto &state = QuackapiState::Get(*context.db);
-	const bool denied = !state.SnapshotRowAccessBindings().empty() || !state.SnapshotMaskingBindings().empty();
+	const bool denied =
+	    !state.Snapshot<QuackapiRowAccessBinding>().empty() || !state.Snapshot<QuackapiMaskingBinding>().empty();
 	if (!denied && !call.nesting.AtLimit()) {
 		return false;
 	}
@@ -816,19 +812,20 @@ bool Refuse(ClientContext &context, ExecCall &call) {
 	return true;
 }
 
+Value ReceiptValue(const ExecStatement &statement) {
+	return statement.skip ? Value(QuackapiReceiptType()) : QuackapiReceiptValue(statement.receipt);
+}
+
 Value RowValue(const ExecRow &row) {
-	auto receipt = [](const ExecStatement &statement) {
-		return statement.skip ? Value(QuackapiReceiptType()) : QuackapiReceiptValue(statement.receipt);
-	};
 	if (!row.is_list) {
-		return row.skip ? Value(QuackapiReceiptType()) : receipt(row.statements[0]);
+		return row.skip ? Value(QuackapiReceiptType()) : ReceiptValue(row.statements[0]);
 	}
 	if (row.skip) {
 		return Value(LogicalType::LIST(QuackapiReceiptType()));
 	}
 	vector<Value> receipts;
 	for (auto &statement : row.statements) {
-		receipts.push_back(receipt(statement));
+		receipts.push_back(ReceiptValue(statement));
 	}
 	return Value::LIST(QuackapiReceiptType(), std::move(receipts));
 }
@@ -1100,15 +1097,12 @@ void ExecScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 		auto &row = call->rows[i];
 		bool first = true;
 		AnswerAll(row, [&](const ExecStatement &statement) {
-			if (first && statement.lane && !statement.started) {
-				first = false;
-				return ExecNotStartedResponse(statement.lane->Limits().name);
-			}
 			if (!first) {
 				return ExecDetailResponse(424, "Not run: an earlier statement failed");
 			}
 			first = false;
-			return QuackapiExecTimeoutResponse();
+			return statement.lane && !statement.started ? ExecNotStartedResponse(statement.lane->Limits().name)
+			                                            : QuackapiExecTimeoutResponse();
 		});
 		result.SetValue(i, RowValue(row));
 	}
@@ -1137,13 +1131,13 @@ unique_ptr<FunctionData> ExecTableBind(ClientContext &, TableFunctionBindInput &
 	if (input.inputs[0].IsNull()) {
 		throw InvalidInputException("quackapi_selfdispatch table argument must be non-NULL");
 	}
-	auto option = [&](const char *name) {
-		auto entry = input.named_parameters.find(name);
-		return entry == input.named_parameters.end() ? Value() : entry->second;
-	};
 	auto bind = make_uniq<ExecTableBindData>();
-	bind->arguments = {input.inputs[0], option("params"),   option("timeout_ms"),
-	                   option("lane"),  option("rollback"), option("keep_going")};
+	bind->arguments = {input.inputs[0],
+	                   NamedArgument(input, "params"),
+	                   NamedArgument(input, "timeout_ms"),
+	                   NamedArgument(input, "lane"),
+	                   NamedArgument(input, "rollback"),
+	                   NamedArgument(input, "keep_going")};
 	const auto receipt = QuackapiReceiptType();
 	for (auto &child : StructType::GetChildTypes(receipt)) {
 		names.push_back(child.first);
@@ -1183,10 +1177,10 @@ void ExecTable(ClientContext &context, TableFunctionInput &input, DataChunk &out
 	idx_t count = 0;
 	for (; state.offset < statements.size() && count < STANDARD_VECTOR_SIZE; state.offset++) {
 		auto &statement = statements[state.offset];
-		auto value = statement.skip ? Value(QuackapiReceiptType()) : QuackapiReceiptValue(statement.receipt);
+		const auto receipt = ReceiptValue(statement);
 		for (idx_t column = 0; column < output.ColumnCount(); column++) {
 			output.data[column].SetValue(count, statement.skip ? Value(output.data[column].GetType())
-			                                                   : StructValue::GetChildren(value)[column]);
+			                                                   : StructValue::GetChildren(receipt)[column]);
 		}
 		count++;
 	}

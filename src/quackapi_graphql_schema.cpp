@@ -11,7 +11,6 @@
 #include "quackapi_tenant.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_yyjson.hpp"
-#include "yyjson.hpp"
 
 namespace duckdb {
 
@@ -190,13 +189,9 @@ public:
 		}
 		ReadTables();
 		ReadRelations();
-		GraphqlType query;
-		query.name = "Query";
-		query.kind = GraphqlTypeKind::OBJECT;
-		GraphqlType mutation;
-		mutation.name = "Mutation";
-		mutation.kind = GraphqlTypeKind::OBJECT;
-		mutation.description = "All fields of one mutation are applied together, or none of them.";
+		auto query = NewType(GraphqlTypeKind::OBJECT, "Query");
+		auto mutation = NewType(GraphqlTypeKind::OBJECT, "Mutation",
+		                        "All fields of one mutation are applied together, or none of them.");
 		// Root fields named after a table come first, so that no generated name takes their place.
 		Names query_names;
 		vector<string> row_fields;
@@ -253,7 +248,6 @@ private:
 					table.shape.columns[column].masked = true;
 				}
 			}
-			table.name = table.shape.name;
 			for (auto &column : table.shape.primary_key) {
 				table.key.push_back(table.shape.IndexOf(column));
 			}
@@ -261,7 +255,7 @@ private:
 			writes.push_back(entry.writes);
 		}
 		for (auto &table : schema.tables) {
-			table_types.push_back(type_names.Take(ToGraphqlName(table.name)));
+			table_types.push_back(type_names.Take(ToGraphqlName(table.shape.name)));
 		}
 		fields.resize(schema.tables.size());
 		relation_names.resize(schema.tables.size());
@@ -284,7 +278,7 @@ private:
 
 	idx_t FindTableByName(const string &name) const {
 		for (idx_t i = 0; i < schema.tables.size(); i++) {
-			if (StringUtil::CIEquals(schema.tables[i].name, name)) {
+			if (StringUtil::CIEquals(schema.tables[i].shape.name, name)) {
 				return i;
 			}
 		}
@@ -390,15 +384,15 @@ private:
 			if (!HasRelation(key.table, key.columns, key.target, key.target_columns)) {
 				auto name = key.columns.size() == 1 ? WithoutIdSuffix(column_text) : string();
 				AddRelation(key.table, key.columns, key.target, key.target_columns, false,
-				            RelationName(key.table, name.empty() ? target.name : name, column_text));
+				            RelationName(key.table, name.empty() ? target.shape.name : name, column_text));
 			}
 			if (!HasRelation(key.target, key.target_columns, key.table, key.columns)) {
 				const auto same_pair = std::count_if(keys.begin(), keys.end(), [&](const Key &other) {
 					return other.table == key.table && other.target == key.target;
 				});
 				AddRelation(key.target, key.target_columns, key.table, key.columns, true,
-				            same_pair > 1 ? ToGraphqlName(table.name + "_by_" + column_text)
-				                          : RelationName(key.target, table.name, column_text));
+				            same_pair > 1 ? ToGraphqlName(table.shape.name + "_by_" + column_text)
+				                          : RelationName(key.target, table.shape.name, column_text));
 			}
 		}
 	}
@@ -407,20 +401,27 @@ private:
 	// Types
 	//===--------------------------------------------------------------------===//
 
-	GraphqlType &AddType(GraphqlTypeKind kind, const string &name, const string &description = string()) {
+	static GraphqlType NewType(GraphqlTypeKind kind, const string &name, const string &description = string()) {
 		GraphqlType type;
-		type.kind = kind;
 		type.name = name;
+		type.kind = kind;
 		type.description = description;
+		return type;
+	}
+
+	void AddEnum(const string &name, const vector<string> &values, const string &description = string()) {
+		auto type = NewType(GraphqlTypeKind::ENUM, name, description);
+		for (auto &value : values) {
+			type.values.push_back({value, DConstants::INVALID_INDEX});
+		}
 		schema.types.push_back(std::move(type));
-		return schema.types.back();
 	}
 
 	string Scalar(const string &name) {
 		if (made.insert(name).second) {
 			for (auto &scalar : SCALARS) {
 				if (name == scalar.name) {
-					AddType(GraphqlTypeKind::SCALAR, name, scalar.description);
+					schema.types.push_back(NewType(GraphqlTypeKind::SCALAR, name, scalar.description));
 				}
 			}
 		}
@@ -454,12 +455,7 @@ private:
 			return found->second;
 		}
 		auto type_name = type_names.Take(ToGraphqlName(name));
-		auto &result = AddType(GraphqlTypeKind::ENUM, type_name);
-		for (auto &value : values) {
-			GraphqlEnumValue enum_value;
-			enum_value.name = value;
-			result.values.push_back(std::move(enum_value));
-		}
+		AddEnum(type_name, values);
 		enums[key] = type_name;
 		return type_name;
 	}
@@ -499,9 +495,7 @@ private:
 		}
 		const bool is_list = value_type.IsList();
 		auto name = type_names.Take(value_type.BaseName() + (is_list ? "ListFilter" : "Filter"));
-		GraphqlType result;
-		result.name = name;
-		result.kind = GraphqlTypeKind::INPUT_OBJECT;
+		auto result = NewType(GraphqlTypeKind::INPUT_OBJECT, name);
 		for (auto &filter : QuackapiFilters()) {
 			if (!QuackapiAllowsFilter(type, filter.op)) {
 				continue;
@@ -528,12 +522,7 @@ private:
 	string OrderDirection() {
 		if (direction.empty()) {
 			direction = type_names.Take("OrderDirection");
-			auto &type = AddType(GraphqlTypeKind::ENUM, direction, "Rows without a value come last either way.");
-			for (auto name : {"asc", "desc"}) {
-				GraphqlEnumValue value;
-				value.name = name;
-				type.values.push_back(std::move(value));
-			}
+			AddEnum(direction, {"asc", "desc"}, "Rows without a value come last either way.");
 		}
 		return direction;
 	}
@@ -609,16 +598,15 @@ private:
 	void AddTableTypes(idx_t table) {
 		AddRowType(table);
 		AddFilterType(table);
-		AddOrderTypes(table);
+		if (HasSortableColumn(table)) {
+			AddDirections(NamesOf(table).order, table, QuackapiIsComparable);
+		}
 		AddAggregateTypes(table);
 	}
 
 	void AddRowType(idx_t table) {
 		auto &shape = schema.tables[table].shape;
-		GraphqlType type;
-		type.name = table_types[table];
-		type.kind = GraphqlTypeKind::OBJECT;
-		type.description = shape.comment;
+		auto type = NewType(GraphqlTypeKind::OBJECT, table_types[table], shape.comment);
 		for (idx_t i = 0; i < shape.columns.size(); i++) {
 			// A mask can answer NULL for a column that never holds one.
 			auto field = Field(column_names[table][i], ColumnType(table, i, false), GraphqlFieldKind::COLUMN, i);
@@ -651,10 +639,7 @@ private:
 	void AddFilterType(idx_t table) {
 		auto &names = NamesOf(table);
 		Names used;
-		GraphqlType type;
-		type.name = names.filter;
-		type.kind = GraphqlTypeKind::INPUT_OBJECT;
-		type.description = "Every condition given has to hold.";
+		auto type = NewType(GraphqlTypeKind::INPUT_OBJECT, names.filter, "Every condition given has to hold.");
 		auto self = TypeRef::Named(names.filter, true);
 		type.inputs.push_back(Input(used.Take("AND"), TypeRef::List(self), "All of these hold."));
 		type.inputs.push_back(Input(used.Take("OR"), TypeRef::List(self), "At least one of these holds."));
@@ -677,9 +662,7 @@ private:
 
 	//! An input with one direction for each of the columns.
 	void AddDirections(const string &name, idx_t table, bool (*accepts)(const LogicalType &)) {
-		GraphqlType type;
-		type.name = name;
-		type.kind = GraphqlTypeKind::INPUT_OBJECT;
+		auto type = NewType(GraphqlTypeKind::INPUT_OBJECT, name);
 		auto &columns = schema.tables[table].shape.columns;
 		for (idx_t i = 0; i < columns.size(); i++) {
 			if (accepts(columns[i].type)) {
@@ -689,12 +672,6 @@ private:
 			}
 		}
 		schema.types.push_back(std::move(type));
-	}
-
-	void AddOrderTypes(idx_t table) {
-		if (HasSortableColumn(table)) {
-			AddDirections(NamesOf(table).order, table, QuackapiIsComparable);
-		}
 	}
 
 	struct AggregateFunction {
@@ -732,9 +709,7 @@ private:
 		vector<GraphqlField> aggregate_fields;
 		aggregate_fields.push_back(
 		    Field("count", TypeRef::Named(Scalar("BigInt"), true), GraphqlFieldKind::COUNT, table));
-		GraphqlType group_order;
-		group_order.name = names.group_order;
-		group_order.kind = GraphqlTypeKind::INPUT_OBJECT;
+		auto group_order = NewType(GraphqlTypeKind::INPUT_OBJECT, names.group_order);
 		if (HasSortableColumn(table)) {
 			group_order.inputs.push_back(Input("key", TypeRef::Named(names.order), "Only columns in `by`."));
 		}
@@ -765,32 +740,26 @@ private:
 			AddDirections(order, table, function.accepts);
 			group_order.inputs.push_back(Input(function.name, TypeRef::Named(order)));
 		}
-		auto &aggregate = AddType(GraphqlTypeKind::OBJECT, names.aggregate);
-		aggregate.fields = aggregate_fields;
+		schema.types.push_back(NewType(GraphqlTypeKind::OBJECT, names.aggregate));
+		schema.types.back().fields = aggregate_fields;
 		if (!HasSortableColumn(table)) {
 			return;
 		}
-		GraphqlType column_enum;
-		column_enum.name = names.columns;
-		column_enum.kind = GraphqlTypeKind::ENUM;
-		GraphqlType group_key;
-		group_key.name = names.group_key;
-		group_key.kind = GraphqlTypeKind::OBJECT;
-		group_key.description = "The values the rows of a group share. Null for a column that is not in `by`.";
+		auto column_enum = NewType(GraphqlTypeKind::ENUM, names.columns);
+		auto group_key = NewType(GraphqlTypeKind::OBJECT, names.group_key,
+		                         "The values the rows of a group share. Null for a column that is not in `by`.");
 		for (idx_t i = 0; i < columns.size(); i++) {
 			auto &name = column_names[table][i];
 			if (!QuackapiIsComparable(columns[i].type) || name == "true" || name == "false" || name == "null") {
 				continue;
 			}
-			GraphqlEnumValue value;
-			value.name = name;
-			value.column = i;
-			column_enum.values.push_back(std::move(value));
+			column_enum.values.push_back({name, i});
 			group_key.fields.push_back(Field(name, ColumnType(table, i, false), GraphqlFieldKind::COLUMN, i));
 		}
-		auto &group = AddType(GraphqlTypeKind::OBJECT, names.group);
+		auto group = NewType(GraphqlTypeKind::OBJECT, names.group);
 		group.fields.push_back(Field("key", TypeRef::Named(names.group_key, true), GraphqlFieldKind::GROUP_KEY, table));
 		group.fields.insert(group.fields.end(), aggregate_fields.begin(), aggregate_fields.end());
+		schema.types.push_back(std::move(group));
 		schema.types.push_back(std::move(column_enum));
 		schema.types.push_back(std::move(group_key));
 		schema.types.push_back(std::move(group_order));
@@ -863,13 +832,13 @@ private:
 	static string TypeKeyword(yyjson_val *json) {
 		auto type = yyjson_obj_get(json, "type");
 		if (yyjson_is_str(type)) {
-			return yyjson_get_str(type);
+			return QuackapiJsonString(type);
 		}
 		size_t index, count;
 		yyjson_val *name;
 		yyjson_arr_foreach(type, index, count, name) {
 			if (!yyjson_equals_str(name, "null")) {
-				return yyjson_is_str(name) ? yyjson_get_str(name) : "";
+				return QuackapiJsonString(name);
 			}
 		}
 		return string();
@@ -902,8 +871,7 @@ private:
 
 	string ScalarOfJsonSchema(yyjson_val *json, const string &name) {
 		json = WithoutNull(json);
-		auto format_value = yyjson_obj_get(json, "format");
-		const string format = yyjson_is_str(format_value) ? yyjson_get_str(format_value) : "";
+		const auto format = QuackapiJsonString(yyjson_obj_get(json, "format"));
 		const auto type = TypeKeyword(json);
 		auto choices = yyjson_obj_get(json, "enum");
 		if (type == "string" && choices) {
@@ -919,7 +887,7 @@ private:
 			return EnumType(title.empty() ? name : title, values);
 		}
 		if (type == "integer") {
-			return Scalar(format == "int64" ? "BigInt" : "Int");
+			return Scalar(format.empty() ? "Int" : "BigInt");
 		}
 		if (type == "number") {
 			return Scalar(format.empty() ? "Decimal" : "Float");
@@ -948,15 +916,13 @@ private:
 			// anything.
 			return TypeRef::Named(Scalar(TypeKeyword(json) == "string" ? "String" : "JSON"));
 		}
-		GraphqlType type;
-		type.name = type_names.Take(ToGraphqlName(route.call.route.name + "_row"));
-		type.kind = GraphqlTypeKind::OBJECT;
-		type.description = "A row of the route " + route.call.route.name + ".";
+		auto type = NewType(GraphqlTypeKind::OBJECT, type_names.Take(ToGraphqlName(route.call.route.name + "_row")),
+		                    "A row of the route " + route.call.route.name + ".");
 		Names names;
 		size_t position, count;
 		yyjson_val *key, *value;
 		yyjson_obj_foreach(properties, position, count, key, value) {
-			route.columns.emplace_back(yyjson_get_str(key), yyjson_get_len(key));
+			route.columns.push_back(QuackapiJsonString(key));
 			type.fields.push_back(Field(names.Take(ToGraphqlName(route.columns.back())),
 			                            TypeOfJsonSchema(value, route.call.route.name + "_" + route.columns.back()),
 			                            GraphqlFieldKind::ROUTE_COLUMN, route.columns.size() - 1));
@@ -969,29 +935,23 @@ private:
 	//! Always nullable: a route can refuse its caller, and the rest of the query should still be answered.
 	void AddRouteField(idx_t index, Names &used, GraphqlType &root) {
 		auto &call = schema.routes[index].call;
-		auto answer = ReadSchema(call.answer_schema);
+		auto answer = QuackapiReadJson(call.answer_schema);
 		auto field = Field(used.Take(ToGraphqlName(call.route.name)),
 		                   RouteAnswer(index, yyjson_doc_get_root(answer.get())), GraphqlFieldKind::ROUTE, index);
 		field.description = call.route.docs.description.empty() ? call.route.docs.summary : call.route.docs.description;
 		Names names;
 		for (idx_t i = 0; i < call.arguments.size(); i++) {
 			auto &argument = call.arguments[i];
-			auto json = ReadSchema(argument.schema);
-			auto type = TypeOfJsonSchema(yyjson_doc_get_root(json.get()), call.route.name + "_" + argument.name);
+			auto document = QuackapiReadJson(argument.schema);
+			auto json = yyjson_doc_get_root(document.get());
+			auto type = TypeOfJsonSchema(json, call.route.name + "_" + argument.name);
 			type.non_null = argument.required;
-			auto input = Input(names.Take(ToGraphqlName(argument.name)), std::move(type));
-			auto description = yyjson_obj_get(yyjson_doc_get_root(json.get()), "description");
-			if (yyjson_is_str(description)) {
-				input.description = yyjson_get_str(description);
-			}
+			auto input = Input(names.Take(ToGraphqlName(argument.name)), std::move(type),
+			                   QuackapiJsonString(yyjson_obj_get(json, "description")));
 			input.column = i;
 			field.arguments.push_back(std::move(input));
 		}
 		root.fields.push_back(std::move(field));
-	}
-
-	static std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> ReadSchema(const string &json) {
-		return {yyjson_read(json.data(), json.size(), YYJSON_READ_NOFLAG), yyjson_doc_free};
 	}
 
 	bool Allows(idx_t table, QuackapiTableOperation operation) const {
@@ -1001,9 +961,7 @@ private:
 	//! The columns a client may send. An update takes any of them; a create needs those without a default.
 	TypeRef BodyType(idx_t table, const char *suffix, bool create) {
 		auto &shape = schema.tables[table].shape;
-		GraphqlType type;
-		type.name = type_names.Take(table_types[table] + suffix);
-		type.kind = GraphqlTypeKind::INPUT_OBJECT;
+		auto type = NewType(GraphqlTypeKind::INPUT_OBJECT, type_names.Take(table_types[table] + suffix));
 		for (idx_t i = 0; i < shape.columns.size(); i++) {
 			auto &column = shape.columns[i];
 			const bool is_key = schema.tables[table].key[0] == i;
@@ -1092,24 +1050,17 @@ private:
 
 	void AddIntrospection() {
 		for (auto &entry : IntrospectionTypes()) {
-			auto &type = AddType(GraphqlTypeKind::OBJECT, entry.name);
+			auto type = NewType(GraphqlTypeKind::OBJECT, entry.name);
 			for (auto text : entry.fields) {
 				type.fields.push_back(ParseField(text));
 			}
+			schema.types.push_back(std::move(type));
 		}
-		auto add_enum = [&](const char *name, const vector<const char *> &values) {
-			auto &type = AddType(GraphqlTypeKind::ENUM, name);
-			for (auto text : values) {
-				GraphqlEnumValue value;
-				value.name = text;
-				type.values.push_back(std::move(value));
-			}
-		};
-		add_enum("__TypeKind", {"SCALAR", "OBJECT", "INTERFACE", "UNION", "ENUM", "INPUT_OBJECT", "LIST", "NON_NULL"});
-		add_enum("__DirectiveLocation", {"QUERY", "MUTATION", "SUBSCRIPTION", "FIELD", "FRAGMENT_DEFINITION",
-		                                 "FRAGMENT_SPREAD", "INLINE_FRAGMENT", "VARIABLE_DEFINITION", "SCHEMA",
-		                                 "SCALAR", "OBJECT", "FIELD_DEFINITION", "ARGUMENT_DEFINITION", "INTERFACE",
-		                                 "UNION", "ENUM", "ENUM_VALUE", "INPUT_OBJECT", "INPUT_FIELD_DEFINITION"});
+		AddEnum("__TypeKind", {"SCALAR", "OBJECT", "INTERFACE", "UNION", "ENUM", "INPUT_OBJECT", "LIST", "NON_NULL"});
+		AddEnum("__DirectiveLocation", {"QUERY", "MUTATION", "SUBSCRIPTION", "FIELD", "FRAGMENT_DEFINITION",
+		                                "FRAGMENT_SPREAD", "INLINE_FRAGMENT", "VARIABLE_DEFINITION", "SCHEMA", "SCALAR",
+		                                "OBJECT", "FIELD_DEFINITION", "ARGUMENT_DEFINITION", "INTERFACE", "UNION",
+		                                "ENUM", "ENUM_VALUE", "INPUT_OBJECT", "INPUT_FIELD_DEFINITION"});
 		schema.meta_fields.push_back(ParseField("__schema: __Schema!"));
 		schema.meta_fields.push_back(ParseField("__type(name: String!): __Type"));
 		for (auto name : {"include", "skip"}) {
@@ -1140,24 +1091,6 @@ private:
 	string direction;
 };
 
-const GraphqlField *GraphqlType::FindField(const string &field) const {
-	for (auto &entry : fields) {
-		if (entry.name == field) {
-			return &entry;
-		}
-	}
-	return nullptr;
-}
-
-const GraphqlInput *GraphqlType::FindInput(const string &input) const {
-	for (auto &entry : inputs) {
-		if (entry.name == input) {
-			return &entry;
-		}
-	}
-	return nullptr;
-}
-
 const GraphqlType *GraphqlSchema::Find(const string &name) const {
 	auto found = type_index.find(name);
 	return found == type_index.end() ? nullptr : &types[found->second];
@@ -1176,24 +1109,13 @@ const GraphqlType *GraphqlSchema::Root(const string &operation) const {
 }
 
 const GraphqlField *GraphqlSchema::FindField(const GraphqlType &type, const string &name) const {
-	static const GraphqlField TYPENAME = [] {
-		GraphqlField field;
-		field.name = "__typename";
-		field.type = TypeRef::Named("String", true);
-		field.kind = GraphqlFieldKind::TYPENAME;
-		return field;
-	}();
+	static const GraphqlField TYPENAME {
+	    "__typename", TypeRef::Named("String", true), string(), {}, GraphqlFieldKind::TYPENAME};
 	if (name == TYPENAME.name) {
 		return &TYPENAME;
 	}
-	if (&type == &types[0]) {
-		for (auto &field : meta_fields) {
-			if (field.name == name) {
-				return &field;
-			}
-		}
-	}
-	return type.FindField(name);
+	auto meta_field = &type == &types[0] ? GraphqlFind(meta_fields, name) : nullptr;
+	return meta_field ? meta_field : GraphqlFind(type.fields, name);
 }
 
 static string SdlDescription(const string &description, const string &indent) {

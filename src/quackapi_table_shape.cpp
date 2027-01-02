@@ -1,7 +1,5 @@
 #include "quackapi_table_shape.hpp"
 
-#include <algorithm>
-
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -183,23 +181,8 @@ bool QuackapiIsText(const LogicalType &type) {
 }
 
 bool QuackapiHasOrder(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::DATE:
-	case LogicalTypeId::TIME:
-	case LogicalTypeId::TIME_NS:
-	case LogicalTypeId::TIME_TZ:
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_TZ:
-	case LogicalTypeId::TIMESTAMP_SEC:
-	case LogicalTypeId::TIMESTAMP_MS:
-	case LogicalTypeId::TIMESTAMP_NS:
-	case LogicalTypeId::TIMESTAMP_TZ_NS:
-	case LogicalTypeId::UUID:
-	case LogicalTypeId::BIGNUM:
-		return true;
-	default:
-		return type.IsNumeric() || QuackapiIsText(type);
-	}
+	return type.IsNumeric() || type.IsTemporal() || type.id() == LogicalTypeId::UUID ||
+	       type.id() == LogicalTypeId::BIGNUM || QuackapiIsText(type);
 }
 
 bool QuackapiIsComparable(const LogicalType &type) {
@@ -258,26 +241,24 @@ bool QuackapiReadStored(ClientContext &context, const LogicalType &type, string 
 			return false;
 		}
 	}
-	auto problem = QuackapiCheckValue(context, type, text, is_json, kind);
-	if (!problem.message.empty()) {
+	auto issue = QuackapiCheckValue(context, type, text, is_json, kind);
+	if (!issue.message.empty()) {
 		auto nested = is_json ? QuackapiNestedIssues(text, type, loc_json, false) : vector<QuackapiValidationIssue>();
 		if (!nested.empty()) {
 			issues.insert(issues.end(), nested.begin(), nested.end());
 			return false;
 		}
-		issues.push_back({loc_json, problem.message, problem.type});
+		issue.loc_json = loc_json;
+		issues.push_back(std::move(issue));
 		return false;
 	}
 	return true;
 }
 
-QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalType &type, const string &text,
-                                        bool is_json, QuackapiInputKind kind) {
-	auto problem = [](const QuackapiValidationIssue &issue) {
-		return QuackapiValueProblem {issue.message, issue.type};
-	};
+QuackapiValidationIssue QuackapiCheckValue(ClientContext &context, const LogicalType &type, const string &text,
+                                           bool is_json, QuackapiInputKind kind) {
 	if (!Value::StringIsValid(text)) {
-		return problem(QuackapiUnicodeIssue(string()));
+		return QuackapiUnicodeIssue(string());
 	}
 	bool valid;
 	try {
@@ -295,21 +276,21 @@ QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalTyp
 		// Text with the wrong number of elements for an ARRAY makes even a try cast throw.
 		valid = false;
 	}
-	return valid ? QuackapiValueProblem() : problem(QuackapiTypeIssue(string(), type, kind, text));
+	return valid ? QuackapiValidationIssue() : QuackapiTypeIssue(string(), type, kind, text);
 }
 
-QuackapiValueProblem QuackapiCheckFilter(ClientContext &context, const QuackapiTableColumn &column,
-                                         QuackapiFilterOperator op, const vector<string> &values) {
+QuackapiValidationIssue QuackapiCheckFilter(ClientContext &context, const QuackapiTableColumn &column,
+                                            QuackapiFilterOperator op, const vector<string> &values) {
 	if (op == QuackapiFilterOperator::ISNULL) {
 		// Only these two words, and not the others that DuckDB reads as a BOOLEAN.
-		return values[0] == "true" || values[0] == "false" ? QuackapiValueProblem()
+		return values[0] == "true" || values[0] == "false" ? QuackapiValidationIssue()
 		                                                   : QuackapiCheckValue(context, LogicalType::BOOLEAN, "");
 	}
 	if (values.empty()) {
 		return QuackapiCheckValue(context, column.type, "");
 	}
 	if (values.size() > MAX_IN_VALUES) {
-		return {"List should have at most " + std::to_string(MAX_IN_VALUES) + " items", "too_long"};
+		return {"", "List should have at most " + std::to_string(MAX_IN_VALUES) + " items", "too_long"};
 	}
 	for (auto &value : values) {
 		auto problem = QuackapiCheckValue(context, column.type, value);

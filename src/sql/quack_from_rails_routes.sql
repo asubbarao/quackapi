@@ -1,3 +1,4 @@
+R"sql(
 -- quack_from_rails routes — Rails routes.rb via sitting_duck
 -- Placeholder: __REPO__  (app root; C++ maps bare dirs to __REPO__/config/routes.rb)
 -- Returns: method, path, handler_name, file, start_line, evidence
@@ -139,3 +140,4 @@ expanded AS (
 SELECT method, path, handler_name, file, start_line, evidence
 FROM expanded WHERE path IS NOT NULL
 ORDER BY file, start_line, method, path
+)sql"

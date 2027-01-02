@@ -16,7 +16,7 @@ statement ok
 ATTACH '{QUACKAPI_TEST_MYSQL_DSN}' AS qc_my (TYPE mysql);
 
 statement ok
-CALL mysql_execute('qc_my', 'DROP TABLE IF EXISTS qc_items');
+CALL mysql_execute('qc_my', 'DROP TABLE IF EXISTS qc_ruled, qc_items');
 
 statement ok
 CALL mysql_execute('qc_my', 'DROP TABLE IF EXISTS qc_changing');
@@ -95,13 +95,20 @@ SELECT count(*) FROM mysql_query('qc_my', 'SELECT 1 FROM qc_items WHERE id = {i}
 
 endloop
 
-# The same id again: MySQL refuses it, whichever way the request went.
+# The same id again: a conflict, whichever way the request went and through the attached table as well.
+statement ok
+CREATE ROUTE qc_insert POST '/qc/insert' AS INSERT INTO qc_my.qc_items (id, name) VALUES ($id::INTEGER, $name::VARCHAR);
+
 loop i 0 3
 
+foreach path write insert
+
 query II
-SELECT status >= 400, contains(decode(body), 'Duplicate entry') FROM quackapi_request('POST', '/qc/write', '{"id": 100, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
+SELECT status, contains(decode(body), 'Duplicate entry') FROM quackapi_request('POST', '/qc/{path}', '{"id": 100, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
 ----
-true	true
+409	true
+
+endloop
 
 endloop
 
@@ -109,6 +116,38 @@ query I
 SELECT * FROM mysql_query('qc_my', 'SELECT name FROM qc_items WHERE id = 100');
 ----
 n
+
+# What the table's other rules refuse: the same answers as for a table of DuckDB.
+statement ok
+CALL mysql_execute('qc_my', 'CREATE TABLE qc_ruled (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL, age INT CHECK (age > 0), parent INT, FOREIGN KEY (parent) REFERENCES qc_items (id))');
+
+statement ok
+CREATE ROUTE qc_ruled POST '/qc/insert-ruled' AS INSERT INTO qc_my.qc_ruled VALUES ($id::INTEGER, nullif($name::VARCHAR, ''), $age::INTEGER, $parent::INTEGER);
+
+statement ok
+CREATE ROUTE qc_ruled_call POST '/qc/call-ruled' AS SELECT * FROM mysql_query('qc_my', 'INSERT INTO qc_ruled VALUES (?, ?, ?, ?)', params := row($id::INTEGER, nullif($name::VARCHAR, ''), $age::INTEGER, $parent::INTEGER));
+
+foreach path call insert
+
+query III
+SELECT status, decode(body)::JSON->'$.detail[0].loc', decode(body)::JSON->>'$.detail[0].type' FROM quackapi_request('POST', '/qc/{path}-ruled', '{"id": 1, "name": "", "age": 3, "parent": 1}', headers := MAP {'Content-Type': 'application/json'});
+----
+422	["body","name"]	not_null
+
+query III
+SELECT status, decode(body)::JSON->'$.detail[0].loc', decode(body)::JSON->>'$.detail[0].type' FROM quackapi_request('POST', '/qc/{path}-ruled', '{"id": 1, "name": "a", "age": 0, "parent": 1}', headers := MAP {'Content-Type': 'application/json'});
+----
+422	["body"]	value_error
+
+query II
+SELECT status, contains(decode(body), 'a foreign key constraint fails') FROM quackapi_request('POST', '/qc/{path}-ruled', '{"id": 1, "name": "a", "age": 3, "parent": 12345}', headers := MAP {'Content-Type': 'application/json'});
+----
+409	true
+
+endloop
+
+statement ok
+CALL mysql_execute('qc_my', 'DROP TABLE qc_ruled');
 
 # ---------------------------------------------------------------------------
 # A table that changes between requests: the next request reads it as it is.
@@ -203,9 +242,9 @@ SELECT * FROM quackapi_request('POST', '/qc/twice/900');
 loop i 0 3
 
 query II
-SELECT status >= 400, contains(decode(body), 'Duplicate entry') FROM quackapi_request('POST', '/qc/twice/900');
+SELECT status, contains(decode(body), 'Duplicate entry') FROM quackapi_request('POST', '/qc/twice/900');
 ----
-true	true
+409	true
 
 query I
 SELECT status FROM quackapi_request('GET', '/qc/item/900');

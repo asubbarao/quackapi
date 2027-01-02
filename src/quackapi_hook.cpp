@@ -51,69 +51,29 @@ void RunHook(DatabaseInstance &db, const QuackapiHook &hook, const string &host,
 	auto result = prepared->Execute(values);
 	while (!result->HasError() && result->Fetch()) {
 	}
-	if (result->HasError()) {
-		result->ThrowError();
-	}
+	QuackapiChecked(std::move(result));
 }
-
-//! CREATE [OR REPLACE] HOOK / DROP HOOK.
-struct HookStatement {
-	static constexpr const char *FUNCTION = "quackapi_apply_hook";
-
-	bool drop = false;
-	bool or_replace = false;
-	QuackapiHook hook;
-
-	string ToString() const {
-		return (drop ? "DROP HOOK " : "CREATE HOOK ") + hook.name;
-	}
-	string Apply(ClientContext &context) {
-		auto &state = QuackapiState::Get(*context.db);
-		if (drop) {
-			if (!state.DropHook(hook.name)) {
-				throw InvalidInputException("Hook \"%s\" does not exist", hook.name);
-			}
-			return StringUtil::Format("Dropped hook %s", hook.name);
-		}
-		// Only the syntax: an earlier hook may create the table that this one uses.
-		if (Connection(*context.db).ExtractStatements(hook.sql).size() != 1) {
-			throw InvalidInputException("A hook is one statement; create another hook for the next one");
-		}
-		auto added = hook;
-		added.from_request = QuackapiInsideRequest(context);
-		state.AddHook(added, or_replace);
-		return StringUtil::Format("Hook %s: on %s", hook.name, hook.on_stop ? "stop" : "start");
-	}
-};
 
 //! CREATE [OR REPLACE] HOOK <name> ON START|STOP AS <statement>
 //! DROP HOOK <name>
-ParserExtensionParseResult HookDdlParse(ParserExtensionInfo *, const string &query) {
-	auto rest = QuackapiTrim(query);
-	HookStatement statement;
-	auto &hook = statement.hook;
-	if (QuackapiConsumePrefix(rest, "DROP HOOK")) {
-		auto error = QuackapiConsumeLastName(rest, "DROP HOOK", hook.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		statement.drop = true;
-	} else if (QuackapiConsumeCreate(rest, "HOOK", statement.or_replace)) {
-		auto error = QuackapiConsumeName(rest, "CREATE HOOK", hook.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		const bool start = QuackapiConsumeKeyword(rest, "ON START");
-		if ((!start && !QuackapiConsumeKeyword(rest, "ON STOP")) || !QuackapiConsumeKeyword(rest, "AS") ||
-		    rest.empty()) {
-			return ParserExtensionParseResult("Expected CREATE HOOK <name> ON START|STOP AS <statement>");
-		}
-		hook.on_stop = !start;
-		hook.sql = rest;
-	} else {
-		return ParserExtensionParseResult();
+string ParseHook(string &rest, QuackapiHook &hook) {
+	const bool start = QuackapiConsumeKeyword(rest, "ON START");
+	if ((!start && !QuackapiConsumeKeyword(rest, "ON STOP")) || !QuackapiConsumeKeyword(rest, "AS") || rest.empty()) {
+		return "Expected CREATE HOOK <name> ON START|STOP AS <statement>";
 	}
-	return QuackapiStatement<HookStatement>::Parsed(std::move(statement));
+	hook.on_stop = !start;
+	hook.sql = rest;
+	return string();
+}
+
+string CreateHook(ClientContext &context, QuackapiHook &hook, bool or_replace) {
+	// Only the syntax: an earlier hook may create the table that this one uses.
+	if (Connection(*context.db).ExtractStatements(hook.sql).size() != 1) {
+		throw InvalidInputException("A hook is one statement; create another hook for the next one");
+	}
+	hook.from_request = QuackapiInsideRequest(context);
+	QuackapiState::Get(*context.db).Add(hook, or_replace);
+	return StringUtil::Format("Hook %s: on %s", hook.name, hook.on_stop ? "stop" : "start");
 }
 
 } // namespace
@@ -122,7 +82,7 @@ void QuackapiRunStartHooks(ClientContext &context, const string &host, int port)
 	if (context.registered_state->Get<HookState>(HOOK_STATE)) {
 		return;
 	}
-	for (auto &hook : QuackapiState::Get(*context.db).SnapshotHooks()) {
+	for (auto &hook : QuackapiState::Get(*context.db).Snapshot<QuackapiHook>()) {
 		if (hook.on_stop) {
 			continue;
 		}
@@ -136,7 +96,7 @@ void QuackapiRunStartHooks(ClientContext &context, const string &host, int port)
 }
 
 void QuackapiRunStopHooks(DatabaseInstance &db, const string &host, int port) {
-	auto hooks = QuackapiState::Get(db).SnapshotHooks();
+	auto hooks = QuackapiState::Get(db).Snapshot<QuackapiHook>();
 	for (auto hook = hooks.rbegin(); hook != hooks.rend(); ++hook) {
 		if (!hook->on_stop) {
 			continue;
@@ -156,14 +116,16 @@ bool QuackapiInOperatorHook(ClientContext &context) {
 }
 
 ParserExtension HookDdlParserExtension() {
-	return QuackapiStatement<HookStatement>::Extension<HookDdlParse>();
+	return QuackapiNamedStatement<QuackapiHook, ParseHook, CreateHook>::Extension();
 }
 
 TableFunction GetQuackapiHooksFunction() {
 	return QuackapiListing<QuackapiHook>::Function(
 	    "quackapi_hooks", {},
 	    {{"name", LogicalType::VARCHAR}, {"event", LogicalType::VARCHAR}, {"sql", LogicalType::VARCHAR}},
-	    [](ClientContext &context, const vector<Value> &) { return QuackapiState::Get(*context.db).SnapshotHooks(); },
+	    [](ClientContext &context, const vector<Value> &) {
+		    return QuackapiState::Get(*context.db).Snapshot<QuackapiHook>();
+	    },
 	    [](const QuackapiHook &hook) -> vector<Value> {
 		    return {Value(hook.name), Value(hook.on_stop ? "stop" : "start"), Value(hook.sql)};
 	    });

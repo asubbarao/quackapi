@@ -277,7 +277,7 @@ string QuackapiValueToJson(const Value &value) {
 		return result;
 	}
 	default:
-		return "\"" + QuackapiJsonEscape(value.ToString()) + "\"";
+		return QuackapiQuoteJson(value.ToString());
 	}
 }
 
@@ -343,14 +343,12 @@ struct QuackapiColumnWriter {
 	}
 
 	void AddChildren(const LogicalType &type) {
-		if (kind == Kind::LIST) {
+		if (kind == Kind::LIST || kind == Kind::MAP) {
+			// A map is a list of {key, value} structs.
 			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
 		} else if (kind == Kind::ARRAY) {
 			array_size = ArrayType::GetSize(type);
 			children.push_back(make_uniq<QuackapiColumnWriter>(ArrayType::GetChildType(type)));
-		} else if (kind == Kind::MAP) {
-			// A map is a list of {key, value} structs.
-			children.push_back(make_uniq<QuackapiColumnWriter>(ListType::GetChildType(type)));
 		} else if (kind == Kind::STRUCT) {
 			for (auto &child : StructType::GetChildTypes(type)) {
 				AddField(child.first.GetIdentifierName(), make_uniq<QuackapiColumnWriter>(child.second));
@@ -366,6 +364,12 @@ struct QuackapiColumnWriter {
 	bool NeedsText(const LogicalType &type) const {
 		return kind == Kind::FLOAT || kind == Kind::DOUBLE || kind == Kind::NUMBER_TEXT || kind == Kind::TIMESTAMP ||
 		       kind == Kind::TIME || (kind == Kind::STRING && type.id() != LogicalTypeId::VARCHAR);
+	}
+
+	//! Written as JSON also where other values are written as their own text.
+	bool IsNested() const {
+		return kind == Kind::LIST || kind == Kind::ARRAY || kind == Kind::MAP || kind == Kind::STRUCT ||
+		       kind == Kind::TUPLE;
 	}
 
 	//! Text() returns the value's own text, whatever its type.
@@ -688,23 +692,6 @@ struct QuackapiColumnWriter {
 	vector<string> child_prefixes;
 };
 
-namespace {
-
-bool IsCsvJsonCell(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::LIST:
-	case LogicalTypeId::ARRAY:
-	case LogicalTypeId::STRUCT:
-	case LogicalTypeId::TUPLE:
-	case LogicalTypeId::MAP:
-		return true;
-	default:
-		return false;
-	}
-}
-
-} // namespace
-
 QuackapiRowWriter::QuackapiRowWriter(QuackapiRowFormat format_p, const vector<string> &names,
                                      const vector<LogicalType> &types, const vector<idx_t> &columns_p)
     : format(format_p), columns(columns_p) {
@@ -733,7 +720,7 @@ QuackapiRowWriter::QuackapiRowWriter(QuackapiRowFormat format_p, const vector<st
 		}
 		AppendCsvField(name.data(), name.size(), csv_header);
 		writers.push_back(make_uniq<QuackapiColumnWriter>(types[column]));
-		if (format == QuackapiRowFormat::TEXT || (format == QuackapiRowFormat::CSV && !IsCsvJsonCell(types[column]))) {
+		if (format == QuackapiRowFormat::TEXT || (format == QuackapiRowFormat::CSV && !writers.back()->IsNested())) {
 			writers.back()->UsePlainText(types[column]);
 		}
 	}
@@ -758,7 +745,8 @@ void QuackapiRowWriter::SetChunk(DataChunk &chunk) {
 }
 
 void QuackapiRowWriter::AddEventField(const string &name, idx_t column, const LogicalType &type) {
-	EventField field {column, make_uniq<QuackapiColumnWriter>(type), IsCsvJsonCell(type)};
+	EventField field {column, make_uniq<QuackapiColumnWriter>(type), false};
+	field.json = field.writer->IsNested();
 	if (!field.json) {
 		field.writer->UsePlainText(type);
 	}

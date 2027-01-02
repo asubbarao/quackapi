@@ -354,31 +354,33 @@ string QuackapiParseFlag(const string &key, const string &value, bool &flag) {
 	return string();
 }
 
-bool QuackapiParseDuration(const string &raw, const QuackapiDurationRule &rule, int64_t &milliseconds, string &error) {
+string QuackapiParseNumber(const string &key, const string &value, int32_t least, int32_t most, int32_t &number) {
+	return QuackapiParseWholeNumber(value, number) && number >= least && number <= most
+	           ? string()
+	           : StringUtil::Format("%s must be between %d and %d", key, least, most);
+}
+
+string QuackapiParseDuration(const string &raw, const QuackapiDurationRule &rule, int64_t &milliseconds) {
 	const string noun = rule.noun;
 	auto text = QuackapiTrim(raw);
 	if (text.size() >= 2 && text.front() == '\'' && text.back() == '\'') {
 		text = text.substr(1, text.size() - 2);
 	}
 	if (text.empty()) {
-		error = "empty " + noun;
-		return false;
+		return "empty " + noun;
 	}
 	if (text[0] == '-') {
-		error = rule.negative_error;
-		return false;
+		return rule.negative_error;
 	}
 	if (!StringUtil::CharacterIsDigit(text[0])) {
-		error = noun + " must start with a number";
-		return false;
+		return noun + " must start with a number";
 	}
 	int64_t count = 0;
 	idx_t pos = 0;
 	for (; pos < text.size() && StringUtil::CharacterIsDigit(text[pos]); pos++) {
 		count = count * 10 + (text[pos] - '0');
 		if (count > rule.max_count) {
-			error = noun + " too large";
-			return false;
+			return noun + " too large";
 		}
 	}
 	auto unit = StringUtil::Lower(text.substr(pos));
@@ -399,11 +401,10 @@ bool QuackapiParseDuration(const string &raw, const QuackapiDurationRule &rule, 
 	} else if (rule.allow_milliseconds && is_unit({"ms", "msec", "millis", "millisecond", "milliseconds"})) {
 		milliseconds = count;
 	} else {
-		error = "unknown " + noun + " unit \"" + unit + "\" — use " + (rule.allow_milliseconds ? "ms, " : "") +
-		        "s, m, or h";
-		return false;
+		return "unknown " + noun + " unit \"" + unit + "\" — use " + (rule.allow_milliseconds ? "ms, " : "") +
+		       "s, m, or h";
 	}
-	return true;
+	return string();
 }
 
 string QuackapiCanonicalTypeName(const string &name) {

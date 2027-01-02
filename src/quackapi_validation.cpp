@@ -3,6 +3,7 @@
 #include "quackapi_param.hpp"
 #include "quackapi_type_issue.hpp"
 #include "quackapi_util.hpp"
+#include "quackapi_yyjson.hpp"
 
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/numeric_utils.hpp"
@@ -25,459 +26,111 @@ namespace duckdb {
 
 namespace {
 
-enum class JsonNodeKind : uint8_t { NIL, BOOL, NUMBER, STRING, ARRAY, OBJECT };
+using namespace duckdb_yyjson; // NOLINT
 
-struct JsonNode {
-	JsonNodeKind kind = JsonNodeKind::NIL;
-	string scalar;
-	vector<JsonNode> children;
-	vector<pair<string, JsonNode>> members;
-};
-
-//! Small, dependency-free JSON reader used only for declared structures and
-//! error locations. DuckDB still owns request parsing and type validation.
-class JsonReader {
-public:
-	explicit JsonReader(const string &input_p) : input(input_p) {
+//! The text of a request body or of a BODY TYPE, with each number as it was written. Null when it is not JSON, or
+//! nested deeper than a declared structure can be.
+QuackapiJsonDocument ReadStructure(const string &text) {
+	constexpr idx_t max_nesting = 128;
+	if (QuackapiJsonNestingExceeds(text, max_nesting)) {
+		return QuackapiJsonDocument(nullptr, yyjson_doc_free);
 	}
+	// DuckDB's reader allows a comma after the last element too.
+	return QuackapiJsonDocument(
+	    yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW | YYJSON_READ_ALLOW_TRAILING_COMMAS),
+	    yyjson_doc_free);
+}
 
-	bool ParseDocument(JsonNode &result) {
-		SkipWhitespace();
-		if (!ParseValue(result, 0)) {
-			return false;
-		}
-		SkipWhitespace();
-		return position == input.size();
-	}
+using MutableJsonDocument = std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)>;
 
-private:
-	static constexpr idx_t MAX_NESTING_DEPTH = 128;
-	const string &input;
-	idx_t position = 0;
-
-	void SkipWhitespace() {
-		while (position < input.size() && (input[position] == ' ' || input[position] == '\n' ||
-		                                   input[position] == '\r' || input[position] == '\t')) {
-			position++;
-		}
-	}
-
-	bool Consume(char expected) {
-		SkipWhitespace();
-		if (position >= input.size() || input[position] != expected) {
-			return false;
-		}
-		position++;
-		return true;
-	}
-
-	static int HexValue(char c) {
-		if (c >= '0' && c <= '9') {
-			return c - '0';
-		}
-		if (c >= 'a' && c <= 'f') {
-			return 10 + c - 'a';
-		}
-		if (c >= 'A' && c <= 'F') {
-			return 10 + c - 'A';
-		}
-		return -1;
-	}
-
-	static void AppendUtf8(string &target, uint32_t codepoint) {
-		if (codepoint <= 0x7f) {
-			target += char(codepoint);
-		} else if (codepoint <= 0x7ff) {
-			target += char(0xc0 | (codepoint >> 6));
-			target += char(0x80 | (codepoint & 0x3f));
-		} else if (codepoint <= 0xffff) {
-			target += char(0xe0 | (codepoint >> 12));
-			target += char(0x80 | ((codepoint >> 6) & 0x3f));
-			target += char(0x80 | (codepoint & 0x3f));
-		} else {
-			target += char(0xf0 | (codepoint >> 18));
-			target += char(0x80 | ((codepoint >> 12) & 0x3f));
-			target += char(0x80 | ((codepoint >> 6) & 0x3f));
-			target += char(0x80 | (codepoint & 0x3f));
-		}
-	}
-
-	bool ParseUnicodeEscape(uint32_t &codepoint) {
-		if (position + 4 > input.size()) {
-			return false;
-		}
-		codepoint = 0;
-		for (idx_t i = 0; i < 4; i++) {
-			auto hex = HexValue(input[position++]);
-			if (hex < 0) {
-				return false;
-			}
-			codepoint = (codepoint << 4) | uint32_t(hex);
-		}
-		return true;
-	}
-
-	bool ParseString(string &result) {
-		if (!Consume('"')) {
-			return false;
-		}
-		result.clear();
-		while (position < input.size()) {
-			auto c = input[position++];
-			if (c == '"') {
-				return true;
-			}
-			if (uint8_t(c) < 0x20) {
-				return false;
-			}
-			if (c != '\\') {
-				result += c;
-				continue;
-			}
-			if (position >= input.size()) {
-				return false;
-			}
-			auto escaped = input[position++];
-			switch (escaped) {
-			case '"':
-			case '\\':
-			case '/':
-				result += escaped;
-				break;
-			case 'b':
-				result += '\b';
-				break;
-			case 'f':
-				result += '\f';
-				break;
-			case 'n':
-				result += '\n';
-				break;
-			case 'r':
-				result += '\r';
-				break;
-			case 't':
-				result += '\t';
-				break;
-			case 'u': {
-				uint32_t codepoint;
-				if (!ParseUnicodeEscape(codepoint)) {
-					return false;
-				}
-				if (codepoint >= 0xd800 && codepoint <= 0xdbff && position + 6 <= input.size() &&
-				    input[position] == '\\' && input[position + 1] == 'u') {
-					position += 2;
-					uint32_t low;
-					if (!ParseUnicodeEscape(low) || low < 0xdc00 || low > 0xdfff) {
-						return false;
-					}
-					codepoint = 0x10000 + ((codepoint - 0xd800) << 10) + (low - 0xdc00);
-				}
-				AppendUtf8(result, codepoint);
-				break;
-			}
-			default:
-				return false;
-			}
-		}
-		return false;
-	}
-
-	bool ParseValue(JsonNode &result, idx_t depth) {
-		SkipWhitespace();
-		if (position >= input.size()) {
-			return false;
-		}
-		auto c = input[position];
-		if (c == '"') {
-			result.kind = JsonNodeKind::STRING;
-			return ParseString(result.scalar);
-		}
-		if (c == '{') {
-			return depth < MAX_NESTING_DEPTH && ParseObject(result, depth);
-		}
-		if (c == '[') {
-			return depth < MAX_NESTING_DEPTH && ParseArray(result, depth);
-		}
-		if (input.compare(position, 4, "true") == 0 || input.compare(position, 5, "false") == 0) {
-			result.kind = JsonNodeKind::BOOL;
-			result.scalar = input.compare(position, 4, "true") == 0 ? "true" : "false";
-			position += input.compare(position, 4, "true") == 0 ? 4 : 5;
-			return true;
-		}
-		if (input.compare(position, 4, "null") == 0) {
-			result.kind = JsonNodeKind::NIL;
-			position += 4;
-			return true;
-		}
-		if (c == '-' || (c >= '0' && c <= '9')) {
-			auto start = position++;
-			while (position < input.size()) {
-				auto number_char = input[position];
-				if (!((number_char >= '0' && number_char <= '9') || number_char == '.' || number_char == 'e' ||
-				      number_char == 'E' || number_char == '+' || number_char == '-')) {
-					break;
-				}
-				position++;
-			}
-			result.kind = JsonNodeKind::NUMBER;
-			result.scalar = input.substr(start, position - start);
-			return true;
-		}
-		return false;
-	}
-
-	bool ParseArray(JsonNode &result, idx_t depth) {
-		if (!Consume('[')) {
-			return false;
-		}
-		result.kind = JsonNodeKind::ARRAY;
-		result.children.clear();
-		SkipWhitespace();
-		if (position < input.size() && input[position] == ']') {
-			position++;
-			return true;
-		}
-		while (true) {
-			// DuckDB's reader allows a comma after the last element too.
-			SkipWhitespace();
-			if (!result.children.empty() && position < input.size() && input[position] == ']') {
-				position++;
-				return true;
-			}
-			JsonNode child;
-			if (!ParseValue(child, depth + 1)) {
-				return false;
-			}
-			result.children.push_back(std::move(child));
-			SkipWhitespace();
-			if (position >= input.size()) {
-				return false;
-			}
-			if (input[position] == ']') {
-				position++;
-				return true;
-			}
-			if (input[position++] != ',') {
-				return false;
-			}
-		}
-	}
-
-	bool ParseObject(JsonNode &result, idx_t depth) {
-		if (!Consume('{')) {
-			return false;
-		}
-		result.kind = JsonNodeKind::OBJECT;
-		result.members.clear();
-		SkipWhitespace();
-		if (position < input.size() && input[position] == '}') {
-			position++;
-			return true;
-		}
-		while (true) {
-			SkipWhitespace();
-			if (!result.members.empty() && position < input.size() && input[position] == '}') {
-				position++;
-				return true;
-			}
-			string key;
-			if (!ParseString(key) || !Consume(':')) {
-				return false;
-			}
-			JsonNode value;
-			if (!ParseValue(value, depth + 1)) {
-				return false;
-			}
-			result.members.emplace_back(std::move(key), std::move(value));
-			SkipWhitespace();
-			if (position >= input.size()) {
-				return false;
-			}
-			if (input[position] == '}') {
-				position++;
-				return true;
-			}
-			if (input[position++] != ',') {
-				return false;
-			}
-		}
-	}
-};
+MutableJsonDocument ReadStructureToChange(const string &text) {
+	auto document = ReadStructure(text);
+	return MutableJsonDocument(document ? yyjson_doc_mut_copy(document.get(), nullptr) : nullptr, yyjson_mut_doc_free);
+}
 
 bool IsCanonicalArrayIndex(const string &segment) {
-	if (segment.empty() || (segment.size() > 1 && segment[0] == '0')) {
-		return false;
-	}
-	for (auto c : segment) {
-		if (c < '0' || c > '9') {
-			return false;
-		}
-	}
-	return true;
+	return !segment.empty() && (segment.size() == 1 || segment[0] != '0') &&
+	       segment.find_first_not_of("0123456789") == string::npos;
 }
 
-string DecodeJsonPointerSegment(const string &segment) {
-	string result;
-	result.reserve(segment.size());
-	for (idx_t i = 0; i < segment.size(); i++) {
-		if (segment[i] == '~' && i + 1 < segment.size()) {
-			if (segment[i + 1] == '0') {
-				result += '~';
-				i++;
-				continue;
-			}
-			if (segment[i + 1] == '1') {
-				result += '/';
-				i++;
-				continue;
-			}
-		}
-		result += segment[i];
-	}
-	return result;
+bool IsVariant(string declared_type) {
+	StringUtil::Trim(declared_type);
+	return StringUtil::CIEquals(declared_type, "VARIANT");
 }
 
-const JsonNode *FindMember(const JsonNode &node, const string &name) {
-	for (auto &member : node.members) {
-		if (member.first == name) {
-			return &member.second;
+//! Puts JSON in place of each VARIANT. False when there was none.
+bool VariantLeavesAsJson(yyjson_mut_val *node) {
+	if (yyjson_mut_is_str(node) && IsVariant(QuackapiJsonString(node))) {
+		return yyjson_mut_set_str(node, "JSON");
+	}
+	bool found = false;
+	size_t index, count;
+	yyjson_mut_val *key, *child;
+	yyjson_mut_arr_foreach(node, index, count, child) {
+		found |= VariantLeavesAsJson(child);
+	}
+	yyjson_mut_obj_foreach(node, index, count, key, child) {
+		found |= VariantLeavesAsJson(child);
+	}
+	return found;
+}
+
+yyjson_val *FindTransformMember(yyjson_val *node, const string &name) {
+	size_t index, count;
+	yyjson_val *key, *member;
+	yyjson_obj_foreach(node, index, count, key, member) {
+		if (StringUtil::CIEquals(QuackapiJsonString(key), name)) {
+			return member;
 		}
 	}
 	return nullptr;
 }
 
-idx_t ParseIndex(const string &segment) {
-	idx_t index = 0;
-	for (auto c : segment) {
-		auto digit = idx_t(c - '0');
-		if (index > (idx_t(-1) - digit) / 10) {
-			return idx_t(-1);
-		}
-		index = index * 10 + digit;
+LogicalType RestoreVariantLeaves(const LogicalType &intermediate_type, yyjson_val *declaration) {
+	if (yyjson_is_str(declaration)) {
+		return IsVariant(QuackapiJsonString(declaration)) ? LogicalType::VARIANT() : intermediate_type;
 	}
-	return index;
-}
-
-bool TransformNodeHasVariant(const JsonNode &node) {
-	if (node.kind == JsonNodeKind::STRING) {
-		auto declared_type = node.scalar;
-		StringUtil::Trim(declared_type);
-		if (StringUtil::Upper(declared_type) == "VARIANT") {
-			return true;
-		}
-	}
-	for (const auto &child : node.children) {
-		if (TransformNodeHasVariant(child)) {
-			return true;
-		}
-	}
-	for (const auto &member : node.members) {
-		if (TransformNodeHasVariant(member.second)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-string SerializeTransformNode(const JsonNode &node, bool replace_variant) {
-	switch (node.kind) {
-	case JsonNodeKind::NIL:
-		return "null";
-	case JsonNodeKind::BOOL:
-	case JsonNodeKind::NUMBER:
-		return node.scalar;
-	case JsonNodeKind::STRING: {
-		auto value = node.scalar;
-		StringUtil::Trim(value);
-		if (replace_variant && StringUtil::Upper(value) == "VARIANT") {
-			value = "JSON";
-		} else {
-			value = node.scalar;
-		}
-		return "\"" + QuackapiJsonEscape(value) + "\"";
-	}
-	case JsonNodeKind::ARRAY: {
-		string result = "[";
-		for (idx_t i = 0; i < node.children.size(); i++) {
-			if (i > 0) {
-				result += ",";
-			}
-			result += SerializeTransformNode(node.children[i], replace_variant);
-		}
-		return result + "]";
-	}
-	case JsonNodeKind::OBJECT: {
-		string result = "{";
-		for (idx_t i = 0; i < node.members.size(); i++) {
-			if (i > 0) {
-				result += ",";
-			}
-			result += "\"" + QuackapiJsonEscape(node.members[i].first) +
-			          "\":" + SerializeTransformNode(node.members[i].second, replace_variant);
-		}
-		return result + "}";
-	}
-	}
-	return "null";
-}
-
-const JsonNode *FindTransformMember(const JsonNode &node, const string &name) {
-	for (const auto &member : node.members) {
-		if (StringUtil::CIEquals(member.first, name)) {
-			return &member.second;
-		}
-	}
-	return nullptr;
-}
-
-LogicalType RestoreVariantLeaves(const LogicalType &intermediate_type, const JsonNode &declaration) {
-	if (declaration.kind == JsonNodeKind::STRING) {
-		auto declared_type = declaration.scalar;
-		StringUtil::Trim(declared_type);
-		return StringUtil::Upper(declared_type) == "VARIANT" ? LogicalType::VARIANT() : intermediate_type;
-	}
-	if (declaration.kind == JsonNodeKind::OBJECT && intermediate_type.id() == LogicalTypeId::STRUCT) {
+	if (yyjson_is_obj(declaration) && intermediate_type.id() == LogicalTypeId::STRUCT) {
 		auto children = StructType::GetChildTypes(intermediate_type);
 		for (auto &child : children) {
 			auto declared_child = FindTransformMember(declaration, child.first.GetIdentifierName());
 			if (declared_child) {
-				child.second = RestoreVariantLeaves(child.second, *declared_child);
+				child.second = RestoreVariantLeaves(child.second, declared_child);
 			}
 		}
 		return LogicalType::STRUCT(std::move(children));
 	}
-	if (declaration.kind == JsonNodeKind::ARRAY && !declaration.children.empty()) {
+	if (auto element = yyjson_arr_get_first(declaration)) {
 		if (intermediate_type.id() == LogicalTypeId::LIST) {
-			return LogicalType::LIST(
-			    RestoreVariantLeaves(ListType::GetChildType(intermediate_type), declaration.children[0]));
+			return LogicalType::LIST(RestoreVariantLeaves(ListType::GetChildType(intermediate_type), element));
 		}
 		if (intermediate_type.id() == LogicalTypeId::ARRAY) {
-			return LogicalType::ARRAY(
-			    RestoreVariantLeaves(ArrayType::GetChildType(intermediate_type), declaration.children[0]),
-			    ArrayType::GetSize(intermediate_type));
+			return LogicalType::ARRAY(RestoreVariantLeaves(ArrayType::GetChildType(intermediate_type), element),
+			                          ArrayType::GetSize(intermediate_type));
 		}
 	}
 	return intermediate_type;
 }
 
-QuackapiInputKind InputKind(const JsonNode &node) {
-	return node.kind == JsonNodeKind::STRING   ? QuackapiInputKind::TEXT
-	       : node.kind == JsonNodeKind::NUMBER ? QuackapiInputKind::NUMBER
-	                                           : QuackapiInputKind::OTHER;
+QuackapiInputKind InputKind(yyjson_val *node) {
+	return yyjson_is_str(node)   ? QuackapiInputKind::TEXT
+	       : yyjson_is_raw(node) ? QuackapiInputKind::NUMBER
+	                             : QuackapiInputKind::OTHER;
 }
 
-void FindNestedIssues(const JsonNode &node, const LogicalType &type, const string &loc, bool fields_required,
+void FindNestedIssues(yyjson_val *node, const LogicalType &type, const string &loc, bool fields_required,
                       vector<QuackapiValidationIssue> &issues) {
-	if (node.kind == JsonNodeKind::NIL || issues.size() >= QUACKAPI_MAX_BODY_ISSUES) {
+	if (yyjson_is_null(node) || issues.size() >= QUACKAPI_MAX_BODY_ISSUES) {
 		return;
 	}
 	auto inner_loc = [&](const string &segment) {
 		return loc.substr(0, loc.size() - 1) + "," + segment + "]";
 	};
+	size_t index, count;
+	yyjson_val *key, *child_node;
 	switch (type.id()) {
 	case LogicalTypeId::STRUCT:
-		if (node.kind != JsonNodeKind::OBJECT) {
+		if (!yyjson_is_obj(node)) {
 			issues.push_back(QuackapiTypeIssue(loc, type, InputKind(node)));
 			return;
 		}
@@ -486,10 +139,10 @@ void FindNestedIssues(const JsonNode &node, const LogicalType &type, const strin
 				return;
 			}
 			auto &name = child.first.GetIdentifierName();
-			auto child_loc = inner_loc("\"" + QuackapiJsonEscape(name) + "\"");
+			auto child_loc = inner_loc(QuackapiQuoteJson(name));
 			auto member = FindTransformMember(node, name);
 			if (member) {
-				FindNestedIssues(*member, child.second, child_loc, fields_required, issues);
+				FindNestedIssues(member, child.second, child_loc, fields_required, issues);
 			} else if (fields_required) {
 				issues.push_back({child_loc, "Field required", "missing"});
 			}
@@ -497,31 +150,33 @@ void FindNestedIssues(const JsonNode &node, const LogicalType &type, const strin
 		return;
 	case LogicalTypeId::LIST:
 	case LogicalTypeId::ARRAY: {
-		if (node.kind != JsonNodeKind::ARRAY) {
+		if (!yyjson_is_arr(node)) {
 			issues.push_back(QuackapiTypeIssue(loc, type, InputKind(node)));
 			return;
 		}
 		auto &child_type =
 		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
 		const auto issues_before = issues.size();
-		for (idx_t i = 0; i < node.children.size() && issues.size() < QUACKAPI_MAX_BODY_ISSUES; i++) {
-			FindNestedIssues(node.children[i], child_type, inner_loc(std::to_string(i)), fields_required, issues);
+		yyjson_arr_foreach(node, index, count, child_node) {
+			if (issues.size() >= QUACKAPI_MAX_BODY_ISSUES) {
+				return;
+			}
+			FindNestedIssues(child_node, child_type, inner_loc(std::to_string(index)), fields_required, issues);
 		}
-		if (type.id() == LogicalTypeId::ARRAY && node.children.size() != ArrayType::GetSize(type) &&
-		    issues.size() == issues_before) {
+		if (type.id() == LogicalTypeId::ARRAY && count != ArrayType::GetSize(type) && issues.size() == issues_before) {
 			const idx_t size = ArrayType::GetSize(type);
-			issues.push_back(QuackapiItemCountIssue(loc, node.children.size() < size, size, node.children.size()));
+			issues.push_back(QuackapiItemCountIssue(loc, count < size, size, count));
 		}
 		return;
 	}
 	case LogicalTypeId::MAP:
-		if (node.kind != JsonNodeKind::OBJECT) {
+		if (!yyjson_is_obj(node)) {
 			issues.push_back(QuackapiTypeIssue(loc, type, InputKind(node)));
 			return;
 		}
-		for (auto &member : node.members) {
-			FindNestedIssues(member.second, MapType::ValueType(type),
-			                 inner_loc("\"" + QuackapiJsonEscape(member.first) + "\""), fields_required, issues);
+		yyjson_obj_foreach(node, index, count, key, child_node) {
+			FindNestedIssues(child_node, MapType::ValueType(type),
+			                 inner_loc(QuackapiQuoteJson(QuackapiJsonString(key))), fields_required, issues);
 		}
 		return;
 	case LogicalTypeId::VARCHAR:
@@ -532,20 +187,22 @@ void FindNestedIssues(const JsonNode &node, const LogicalType &type, const strin
 		break;
 	}
 	QuackapiValidationIssue issue {loc, string(), string()};
-	if (node.kind == JsonNodeKind::OBJECT || node.kind == JsonNodeKind::ARRAY) {
+	const auto text =
+	    yyjson_is_raw(node) ? string(yyjson_get_raw(node), yyjson_get_len(node)) : QuackapiJsonString(node);
+	if (yyjson_is_ctn(node)) {
 		issue = QuackapiTypeIssue(loc, type, InputKind(node));
-	} else if (node.kind == JsonNodeKind::BOOL) {
+	} else if (yyjson_is_bool(node)) {
 		// true and false become a value of every type that a number does.
 		return;
 	} else if (QuackapiIsWholeNumber(type)) {
 		// 5.0 is a whole number, as in FastAPI. 1.5 is not, and DuckDB would round it.
 		Value value;
-		if (!QuackapiIsWholeValue(node.scalar) || !QuackapiTryCast(Value(node.scalar), type, value)) {
-			issue = QuackapiTypeIssue(loc, type, InputKind(node), node.scalar);
+		if (!QuackapiIsWholeValue(text) || !QuackapiTryCast(Value(text), type, value)) {
+			issue = QuackapiTypeIssue(loc, type, InputKind(node), text);
 		}
 	} else {
 		Value value;
-		QuackapiCastText(node.scalar, type, value, issue, InputKind(node));
+		QuackapiCastText(text, type, value, issue, InputKind(node));
 	}
 	if (!issue.message.empty()) {
 		issues.push_back(std::move(issue));
@@ -596,58 +253,59 @@ bool MayChange(const string &json, const LogicalType &type) {
 }
 
 //! See QuackapiFitJson.
-void FitNode(JsonNode &node, const LogicalType &type, QuackapiJsonFields fields) {
+void FitNode(yyjson_mut_doc *document, yyjson_mut_val *node, const LogicalType &type, QuackapiJsonFields fields) {
+	size_t index, count;
+	yyjson_mut_val *key, *value;
 	switch (type.id()) {
 	case LogicalTypeId::STRUCT: {
-		if (node.kind != JsonNodeKind::OBJECT) {
+		if (!yyjson_mut_is_obj(node)) {
 			return;
 		}
-		if (fields == QuackapiJsonFields::KEEP) {
-			for (auto &member : node.members) {
-				for (auto &child : StructType::GetChildTypes(type)) {
-					if (StringUtil::CIEquals(member.first, child.first.GetIdentifierName())) {
-						FitNode(member.second, child.second, fields);
-					}
+		auto &children = StructType::GetChildTypes(type);
+		vector<yyjson_mut_val *> values(children.size(), nullptr);
+		yyjson_mut_obj_foreach(node, index, count, key, value) {
+			const auto name = QuackapiJsonString(key);
+			for (idx_t i = 0; i < children.size(); i++) {
+				if (StringUtil::CIEquals(name, children[i].first.GetIdentifierName())) {
+					FitNode(document, value, children[i].second, fields);
+					// The last one, as everywhere else when a name is repeated.
+					values[i] = value;
 				}
 			}
+		}
+		if (fields == QuackapiJsonFields::KEEP) {
 			return;
 		}
-		vector<pair<string, JsonNode>> members;
-		for (auto &child : StructType::GetChildTypes(type)) {
-			auto &name = child.first.GetIdentifierName();
-			// The last one, as everywhere else when a name is repeated.
-			auto member =
-			    std::find_if(node.members.rbegin(), node.members.rend(), [&](const pair<string, JsonNode> &entry) {
-				    return StringUtil::CIEquals(entry.first, name);
-			    });
-			if (member != node.members.rend()) {
-				FitNode(member->second, child.second, fields);
-				members.emplace_back(name, std::move(member->second));
-			} else if (fields == QuackapiJsonFields::FILL) {
-				members.emplace_back(name, JsonNode());
+		yyjson_mut_obj_clear(node);
+		for (idx_t i = 0; i < children.size(); i++) {
+			auto &name = children[i].first.GetIdentifierName();
+			if (values[i] || fields == QuackapiJsonFields::FILL) {
+				yyjson_mut_obj_add(node, yyjson_mut_strncpy(document, name.data(), name.size()),
+				                   values[i] ? values[i] : yyjson_mut_null(document));
 			}
 		}
-		node.members = std::move(members);
 		return;
 	}
 	case LogicalTypeId::LIST:
 	case LogicalTypeId::ARRAY: {
 		auto &child_type =
 		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
-		for (auto &child : node.children) {
-			FitNode(child, child_type, fields);
+		yyjson_mut_arr_foreach(node, index, count, value) {
+			FitNode(document, value, child_type, fields);
 		}
 		return;
 	}
 	case LogicalTypeId::MAP:
-		for (auto &member : node.members) {
-			FitNode(member.second, MapType::ValueType(type), fields);
+		yyjson_mut_obj_foreach(node, index, count, key, value) {
+			FitNode(document, value, MapType::ValueType(type), fields);
 		}
 		return;
 	default:
-		if (node.kind == JsonNodeKind::STRING) {
+		if (yyjson_mut_is_str(node)) {
+			auto text = QuackapiJsonString(node);
 			QuackapiValidationIssue issue;
-			QuackapiNormalizeText(type, node.scalar, issue);
+			QuackapiNormalizeText(type, text, issue);
+			QuackapiSetJsonString(document, node, text);
 		}
 	}
 }
@@ -657,21 +315,20 @@ void FitNode(JsonNode &node, const LogicalType &type, QuackapiJsonFields fields)
 vector<QuackapiValidationIssue> QuackapiNestedIssues(const string &json, const LogicalType &type,
                                                      const string &loc_json, bool fields_required) {
 	vector<QuackapiValidationIssue> issues;
-	JsonNode root;
-	if (JsonReader(json).ParseDocument(root)) {
-		FindNestedIssues(root, type, loc_json, fields_required, issues);
+	if (auto document = ReadStructure(json)) {
+		FindNestedIssues(yyjson_doc_get_root(document.get()), type, loc_json, fields_required, issues);
 	}
 	return issues;
 }
 
 bool QuackapiFitJson(string &json, const LogicalType &type, QuackapiJsonFields fields) {
-	JsonNode root;
-	if (!JsonReader(json).ParseDocument(root)) {
+	auto document = ReadStructureToChange(json);
+	if (!document) {
 		return false;
 	}
-	FitNode(root, type, fields);
-	auto fitted = SerializeTransformNode(root, false);
-	if (fitted == json) {
+	FitNode(document.get(), yyjson_mut_doc_get_root(document.get()), type, fields);
+	string fitted;
+	if (!QuackapiWriteJson(document.get(), fitted) || fitted == json) {
 		return false;
 	}
 	json = std::move(fitted);
@@ -720,21 +377,21 @@ string QuackapiValidationBodyPointerLoc(const string &pointer, const string &jso
 	if (pointer.empty()) {
 		return result + "]";
 	}
-	JsonNode root;
-	const JsonNode *current = JsonReader(json_body).ParseDocument(root) ? &root : nullptr;
+	auto document = ReadStructure(json_body);
+	auto current = document ? yyjson_doc_get_root(document.get()) : nullptr;
 	idx_t start = pointer.size() > 0 && pointer[0] == '/' ? 1 : 0;
 	while (true) {
 		auto end = pointer.find('/', start);
 		auto raw_segment = pointer.substr(start, end == string::npos ? string::npos : end - start);
-		auto segment = DecodeJsonPointerSegment(raw_segment);
+		auto segment = StringUtil::Replace(StringUtil::Replace(raw_segment, "~1", "/"), "~0", "~");
 		result += ",";
-		if (current && current->kind == JsonNodeKind::ARRAY && IsCanonicalArrayIndex(segment)) {
+		if (yyjson_is_arr(current) && IsCanonicalArrayIndex(segment)) {
 			result += segment;
-			auto index = ParseIndex(segment);
-			current = index < current->children.size() ? &current->children[index] : nullptr;
+			// More digits than any array has elements.
+			current = segment.size() > 18 ? nullptr : yyjson_arr_get(current, std::stoull(segment));
 		} else {
-			result += "\"" + QuackapiJsonEscape(segment) + "\"";
-			current = current && current->kind == JsonNodeKind::OBJECT ? FindMember(*current, segment) : nullptr;
+			result += QuackapiQuoteJson(segment);
+			current = yyjson_obj_getn(current, segment.data(), segment.size());
 		}
 		if (end == string::npos) {
 			break;
@@ -745,27 +402,20 @@ string QuackapiValidationBodyPointerLoc(const string &pointer, const string &jso
 }
 
 bool QuackapiDuckdbTransformHasVariant(const string &body_type) {
-	JsonNode structure;
-	return JsonReader(body_type).ParseDocument(structure) && TransformNodeHasVariant(structure);
+	auto structure = ReadStructureToChange(body_type);
+	return structure && VariantLeavesAsJson(yyjson_mut_doc_get_root(structure.get()));
 }
 
 bool QuackapiDuckdbTransformVariantLeavesAsJson(const string &body_type, string &normalized_body_type) {
-	JsonNode structure;
-	if (!JsonReader(body_type).ParseDocument(structure) || !TransformNodeHasVariant(structure)) {
-		return false;
-	}
-	normalized_body_type = SerializeTransformNode(structure, true);
-	return true;
+	auto structure = ReadStructureToChange(body_type);
+	return structure && VariantLeavesAsJson(yyjson_mut_doc_get_root(structure.get())) &&
+	       QuackapiWriteJson(structure.get(), normalized_body_type);
 }
 
-bool QuackapiDuckdbTransformRestoreVariantLeaves(const LogicalType &intermediate_type, const string &body_type,
-                                                 LogicalType &result_type) {
-	JsonNode structure;
-	if (!JsonReader(body_type).ParseDocument(structure) || !TransformNodeHasVariant(structure)) {
-		return false;
-	}
-	result_type = RestoreVariantLeaves(intermediate_type, structure);
-	return true;
+LogicalType QuackapiDuckdbTransformRestoreVariantLeaves(const LogicalType &intermediate_type, const string &body_type) {
+	auto structure = ReadStructure(body_type);
+	return structure ? RestoreVariantLeaves(intermediate_type, yyjson_doc_get_root(structure.get()))
+	                 : intermediate_type;
 }
 
 bool QuackapiIsValidUtf8(const string &text) {

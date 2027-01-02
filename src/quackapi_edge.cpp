@@ -4,6 +4,7 @@
 #include "duckdb/common/string_util.hpp"
 
 #include "httplib.hpp"
+#include "quackapi_answer.hpp"
 #include "quackapi_clause.hpp"
 #include "quackapi_util.hpp"
 
@@ -57,7 +58,7 @@ bool IsHttps(const quackapi_httplib::Request &req) {
 
 void Refuse(quackapi_httplib::Response &res, int status, const string &detail) {
 	res.status = status;
-	res.set_content("{\"detail\":\"" + QuackapiJsonEscape(detail) + "\"}", "application/json");
+	res.set_content(QuackapiDetailBody(detail), "application/json");
 }
 
 } // namespace

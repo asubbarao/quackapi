@@ -63,12 +63,6 @@ vector<string> SplitStatements(const string &text) {
 	return result;
 }
 
-void Check(QueryResult &result) {
-	if (result.HasError()) {
-		result.ThrowError();
-	}
-}
-
 //! A table column cannot hold a TYPE, which the answers of quackapi_get() and quackapi_selfdispatch() have inside. It
 //! is kept as the type's name; the appender casts.
 LogicalType LetColumnType(const LogicalType &type) {
@@ -89,7 +83,7 @@ void CreateLetTable(Connection &con, const string &name, const vector<string> &n
 	for (idx_t i = 0; i < names.size(); i++) {
 		columns += (i == 0 ? "" : ", ") + QuackapiQuoteIdentifier(names[i]) + " " + LetColumnType(types[i]).ToString();
 	}
-	Check(*con.Query("CREATE TEMP TABLE " + QuackapiQuoteIdentifier(name) + " (" + columns + ")"));
+	QuackapiChecked(con.Query("CREATE TEMP TABLE " + QuackapiQuoteIdentifier(name) + " (" + columns + ")"));
 }
 
 unique_ptr<PreparedStatement> PrepareStep(Connection &con, const string &sql) {

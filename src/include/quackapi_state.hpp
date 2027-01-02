@@ -24,10 +24,12 @@
 #include "quackapi_password.hpp"
 #include "quackapi_hook.hpp"
 #include "quackapi_lane.hpp"
+#include "quackapi_middleware.hpp"
 #include "quackapi_openapi.hpp"
 #include "quackapi_paginate.hpp"
 #include "quackapi_response_cache.hpp"
 #include "quackapi_recording.hpp"
+#include "quackapi_registry.hpp"
 #include "quackapi_secret.hpp"
 #include "quackapi_server.hpp"
 #include "quackapi_static.hpp"
@@ -69,6 +71,8 @@ enum class QuackapiSignatureStyle : uint8_t { STANDARD = 0, STRIPE = 1, GITHUB =
 
 //! One registered auth scheme. Secret is never exposed via table functions.
 struct QuackapiAuth {
+	static constexpr QuackapiKind KIND {"auth", "Auth", "AUTH"};
+
 	string name;
 	QuackapiAuthKind kind = QuackapiAuthKind::API_KEY;
 	//! For API_KEY: header to read (default "X-API-Key"; empty when only query_param or cookie is named).
@@ -110,6 +114,8 @@ struct QuackapiAuth {
 	bool users_login = false;
 	//! OAUTH_SERVER: an assistant that does nothing for this long has to sign in again.
 	int64_t idle_seconds = 30 * 86400;
+	//! Another number after every CREATE or REPLACE. Not part of the definition; Add() sets it.
+	idx_t version = 0;
 
 	//! Restored from a file that does not hold the secret (quackapi_saved.hpp). Every request must be
 	//! refused: anyone can sign with an empty key.
@@ -210,6 +216,8 @@ struct QuackapiReturnColumn {
 //! file). Queue options live on the DatabaseInstance (like routes) and must be
 //! re-declared after reopen — same lifecycle as CREATE ROUTE.
 struct QuackapiQueue {
+	static constexpr QuackapiKind KIND {"queue", "Queue", "QUEUE"};
+
 	string name;
 	//! Attempts before a job is moved to status='dead' (dead-letter).
 	int32_t max_attempts = 3;
@@ -233,6 +241,8 @@ class QuackapiMountTargets;
 
 //! CREATE MOUNT: a path below which another server answers what no route here does.
 struct QuackapiMount {
+	static constexpr QuackapiKind KIND {"mount", "Mount", "MOUNT"};
+
 	string name;
 	//! '/legacy', or '/' for everything.
 	string path;
@@ -252,12 +262,14 @@ struct QuackapiMount {
 	bool forward_credential = false;
 	//! The path that each target is asked for regularly, or empty.
 	string health;
-	//! What is known about the targets now. Not part of the definition; AddMount() makes it.
+	//! What is known about the targets now. Not part of the definition; Add() makes it.
 	shared_ptr<QuackapiMountTargets> targets;
 };
 
 //! CREATE ERROR HANDLER: what answers a request that failed.
 struct QuackapiErrorHandler {
+	static constexpr QuackapiKind KIND {"error handler", "Error handler for", "ERROR HANDLER"};
+
 	//! "404", "4XX", "5XX" or "ANY".
 	string name;
 	string handler_sql;
@@ -266,6 +278,8 @@ struct QuackapiErrorHandler {
 //! One registered route group (FastAPI APIRouter-style prefix + default auth).
 //! Expanded into routes at CREATE ROUTE time — runtime registry stays flat.
 struct QuackapiGroup {
+	static constexpr QuackapiKind KIND {"group", "Group", "GROUP", "API GROUP"};
+
 	string name;
 	//! Absolute URL prefix (must start with /). Joined onto route paths at CREATE.
 	string prefix;
@@ -285,6 +299,8 @@ class GraphqlSchema;
 
 //! A table, view or route that a GraphQL endpoint shows.
 struct QuackapiGraphqlTable {
+	static constexpr QuackapiKind KIND {"graphql table", "GraphQL table", "GRAPHQL FOR TABLE"};
+
 	//! As the catalog spells it.
 	string name;
 	//! The mutations it has: any of CREATE, UPDATE and REMOVE. Empty = read-only.
@@ -295,6 +311,8 @@ struct QuackapiGraphqlTable {
 
 //! CREATE GRAPHQL RELATION: how the rows of two tables belong together where no foreign key says so.
 struct QuackapiGraphqlRelation {
+	static constexpr QuackapiKind KIND {"graphql relation", "GraphQL relation", "GRAPHQL RELATION"};
+
 	//! The field on `table`, answering with the one row of `target` whose target_columns equal its columns.
 	string name;
 	string table;
@@ -308,6 +326,8 @@ struct QuackapiGraphqlRelation {
 //! Named GraphQL-over-HTTP mount (CREATE GRAPHQL ROUTE). Independent of the
 //! built-in POST /graphql global allowlist.
 struct QuackapiGraphqlRoute {
+	static constexpr QuackapiKind KIND {"graphql route", "GraphQL route", "GRAPHQL ROUTE"};
+
 	string name;
 	//! Upper-case HTTP method; only POST. GET serves queries as well.
 	string method = "POST";
@@ -330,6 +350,8 @@ struct QuackapiGraphqlRoute {
 //! One registered route. Immutable once snapshotted; the registry replaces
 //! entries wholesale on CREATE OR REPLACE ROUTE.
 struct QuackapiRoute {
+	static constexpr QuackapiKind KIND {"route", "Route", "ROUTE"};
+
 	string name;
 	string method;      // upper-case: GET / POST / PUT / DELETE / PATCH / HEAD
 	string pattern;     // e.g. /items/:id — ':name' and '{name}' segments capture path params
@@ -426,9 +448,13 @@ struct QuackapiRoute {
 	//! Why a restored route cannot answer, for example because a type it names is gone. Every request gets a 500.
 	string problem;
 };
+//! quackapi_serve registers /health and /healthz itself.
+bool QuackapiIsBuiltInRoute(const QuackapiRoute &route);
 
 //! CREATE WEBHOOK: where messages go and how they are signed. The secret is never shown.
 struct QuackapiWebhook {
+	static constexpr QuackapiKind KIND {"webhook", "Webhook", "WEBHOOK"};
+
 	string name;
 	//! Empty = every message names its own address, and each address has its own secret derived from `secret`.
 	string url;
@@ -439,6 +465,60 @@ struct QuackapiWebhook {
 	int64_t timeout_sec = 10;
 	bool allow_http = false;
 	bool allow_private = false;
+};
+
+class QuackapiLogin;
+
+//! One login, as CREATE LOGIN describes it.
+struct QuackapiLoginOptions {
+	static constexpr QuackapiKind KIND {"login", "Login", "LOGIN"};
+
+	string name;
+	string path;
+	//! OpenID Connect. Empty for an OAuth 2.0 provider, which the addresses below describe.
+	string issuer;
+	string authorize_url;
+	string token_url;
+	//! Answers a GET that carries the access token with a JSON object about the user.
+	string user_url;
+	//! GitHub's list of {email, primary, verified}. The user's own document may name an address nobody checked.
+	string emails_url;
+	//! Member of the user's document that never changes and is never given to someone else.
+	string subject;
+	//! Send the client secret in the body of the token request, not in an Authorization header.
+	bool secret_in_body = false;
+	string client_id;
+	//! Empty for a public client, which PKCE alone protects.
+	QuackapiSecret client_secret;
+	//! Restored from a file that does not hold the secret. Every sign-in must be refused: an empty secret would
+	//! make this a public client.
+	bool secret_missing = false;
+	//! The one redirect address registered with the provider, and its path on this server.
+	string callback;
+	string callback_path;
+	//! CREATE AUTH ... JWT ( SECRET, COOKIE ) scheme that the session belongs to.
+	string session;
+	string scope = "openid email profile";
+	//! Claims copied into the session, comma-separated: '<claim>' or '<claim> AS <name>'.
+	string claims = "email, email_verified, name";
+	string return_to = "/";
+	QuackapiAuthKind algorithm = QuackapiAuthKind::JWT_RS256;
+	int64_t expires_seconds = 3600;
+	//! SELECT with $claims_*: who may enter. No row, no session; its columns become claims. Empty lets everyone in.
+	string allow_sql;
+	//! What is known of the provider now. Not part of the definition; Add() makes it.
+	shared_ptr<QuackapiLogin> live;
+
+	bool IsOAuth2() const {
+		return !user_url.empty();
+	}
+	bool Secure() const {
+		return StringUtil::StartsWith(StringUtil::Lower(callback), "https://");
+	}
+	//! Holds the state of a login under way. __Host- keeps other hosts of the domain from planting one.
+	string FlowCookie() const {
+		return (Secure() ? "__Host-login-" : "login-") + name;
+	}
 };
 
 //! Wakes the background workers when there may be a job. Shared, so a worker can wait without holding the database.
@@ -468,6 +548,8 @@ struct QuackapiRunningKeys {
 //! Row-access policy: predicate over table columns + $claims_* (JWT/auth claims).
 //! CREATE ROW ACCESS POLICY name AS (col [type], ...) RETURNS BOOLEAN USING (expr)
 struct QuackapiRowAccessPolicy {
+	static constexpr QuackapiKind KIND {"row access policy", "Row access policy", "ROW ACCESS POLICY"};
+
 	string name;
 	//! Argument column names from the AS (...) signature (order preserved).
 	vector<string> arg_columns;
@@ -480,6 +562,8 @@ struct QuackapiRowAccessPolicy {
 //! Dynamic data masking policy: rewrite a column value from claims context.
 //! CREATE MASKING POLICY name ON <type> USING (expr) — `val` is the column value.
 struct QuackapiMaskingPolicy {
+	static constexpr QuackapiKind KIND {"masking policy", "Masking policy", "MASKING POLICY"};
+
 	string name;
 	string value_type; // e.g. VARCHAR, INTEGER
 	//! SQL expression returning the same type; use identifier `val` for the raw value.
@@ -488,6 +572,8 @@ struct QuackapiMaskingPolicy {
 
 //! Table binding for a row-access policy (ALTER TABLE … ADD ROW ACCESS POLICY).
 struct QuackapiRowAccessBinding {
+	static constexpr QuackapiKind KIND {"row access binding", "Row access binding", "ROW ACCESS POLICY"};
+
 	string table_name;
 	string policy_name;
 	//! Table columns mapped onto the policy signature (same arity as policy args).
@@ -496,6 +582,8 @@ struct QuackapiRowAccessBinding {
 
 //! Column binding for a masking policy (ALTER TABLE … SET MASKING POLICY).
 struct QuackapiMaskingBinding {
+	static constexpr QuackapiKind KIND {"masking binding", "Masking binding", "MASKING POLICY"};
+
 	string table_name;
 	string column_name;
 	string policy_name;
@@ -511,6 +599,8 @@ enum class QuackapiStreamTransport : uint8_t {
 //! event or one WebSocket text frame. Optional interval re-runs the SELECT for
 //! polling/tailing — no separate thread pool (blocks the httplib worker).
 struct QuackapiStream {
+	static constexpr QuackapiKind KIND {"stream", "Stream", "STREAM"};
+
 	string name;
 	string method = "GET"; // GET for SSE, WS for WebSocket
 	string pattern;        // e.g. /events
@@ -531,17 +621,25 @@ struct QuackapiStream {
 	string cors;
 };
 
-//! While one lives, this thread takes names that differ only in case for two names. Only for restoring: older versions
-//! told such names apart, so a file can hold both.
-class QuackapiExactNames {
-public:
-	QuackapiExactNames();
-	~QuackapiExactNames();
-	QuackapiExactNames(const QuackapiExactNames &) = delete;
-	QuackapiExactNames &operator=(const QuackapiExactNames &) = delete;
-};
-//! Whether two definitions have the same name. Case does not count, as in SQL.
-bool QuackapiSameName(const string &left, const string &right);
+//! The orders in which requests need them, or in which listings show them.
+inline void QuackapiArrange(vector<QuackapiStaticFolder> &folders) {
+	std::stable_sort(folders.begin(), folders.end(),
+	                 [](const auto &left, const auto &right) { return left.prefix.size() > right.prefix.size(); });
+}
+template <class T>
+void QuackapiSortByName(vector<T> &entries) {
+	std::stable_sort(entries.begin(), entries.end(),
+	                 [](const T &left, const T &right) { return left.name < right.name; });
+}
+inline void QuackapiArrange(vector<QuackapiGraphqlTable> &tables) {
+	QuackapiSortByName(tables);
+}
+inline void QuackapiArrange(vector<QuackapiGraphqlRoute> &routes) {
+	QuackapiSortByName(routes);
+}
+inline void QuackapiArrange(vector<QuackapiLoginOptions> &logins) {
+	QuackapiSortByName(logins);
+}
 
 //! The jobs that workers of this process are on. Nobody else can write the file, so their leases can't run out: when
 //! they seem to, the clock was set, or the machine slept.
@@ -584,15 +682,14 @@ public:
 	static QuackapiState &Get(DatabaseInstance &db);
 	//! Always the ones that requests read, with the servers, caches and signals.
 	static QuackapiState &Live(DatabaseInstance &db);
-	//! Takes over every definition of `from` except API keys. Requests see all of the changes to one registry at once.
+	//! Takes over every definition of `from` except API keys.
 	void CopyDefinitions(QuackapiState &from);
-	//! Says that this scheme is the same as in `from`, so that streams it opened stay open.
-	void KeepAuthVersion(const string &name, QuackapiState &from);
-	//! The mount has not changed, so what `from` knows about its targets still holds.
-	void KeepMountTargets(const string &name, QuackapiState &from);
+	//! Definitions that are not in `changed` are the same as in `from`. What `from` knows about them still holds: the
+	//! version of a scheme, which keeps its streams open, the targets of a mount and the provider of a login.
+	void KeepKnown(QuackapiState &from, const std::set<QuackapiDefinitionKey> &changed);
 	//! Tells the servers that all routes may be other ones.
 	void TellServersOfReload(const vector<string> &dropped) {
-		TellServers(dropped, SnapshotRoutes());
+		TellServers(dropped, *LiveRoutes());
 	}
 	const std::shared_ptr<QuackapiDefinitionGate> &DefinitionGate() const {
 		return definition_gate;
@@ -601,18 +698,116 @@ public:
 	bool AllowRateLimit(const string &route, const string &client, int limit, int per_sec, int &retry_after);
 	void ClearRouteRateLimit(const string &route);
 
-	//! CREATE [OR REPLACE] ROUTE. Throws on duplicate name unless or_replace.
-	void AddRoute(const QuackapiRoute &route, bool or_replace);
+	//! All definitions of one kind, as a request sees them that may have started before the last reload.
+	template <class T>
+	shared_ptr<const vector<T>> All() {
+		auto now = Registry<T>().Now();
+		// Asked after reading: a reload marks the view of the request first.
+		auto old = QuackapiRequestDefinitions::Old(*this);
+		return old ? old->Registry<T>().Now() : now;
+	}
+	template <class T>
+	vector<T> Snapshot() {
+		return *All<T>();
+	}
+	//! False when there is none of that name.
+	template <class T>
+	bool Find(const string &name, T &out) {
+		auto all = All<T>();
+		auto found = QuackapiFindNamed(*all, name);
+		if (found == all->end()) {
+			return false;
+		}
+		out = *found;
+		return true;
+	}
+	shared_ptr<const vector<QuackapiRoute>> LiveRoutes() {
+		return All<QuackapiRoute>();
+	}
+	shared_ptr<const vector<QuackapiStream>> LiveStreams() {
+		return All<QuackapiStream>();
+	}
+	bool GetAuth(const string &name, QuackapiAuth &out) {
+		return Find(name, out);
+	}
+
+	//! CREATE [OR REPLACE]. Throws when the name is taken, unless or_replace.
+	template <class T>
+	void Add(const T &definition, bool or_replace) {
+		Change<T>([&](vector<T> &all) { QuackapiPutNamed(all, definition, or_replace); });
+	}
+	void Add(const QuackapiRoute &route, bool or_replace) {
+		AddRoutes({route}, or_replace);
+	}
+	void Add(const QuackapiStream &stream, bool or_replace);
+	void Add(const QuackapiStaticFolder &folder, bool or_replace);
+	void Add(const QuackapiMount &mount, bool or_replace);
+	void Add(const QuackapiMiddleware &middleware, bool or_replace);
+	void Add(const QuackapiLoginOptions &login, bool or_replace);
+	void Add(const QuackapiAuth &auth, bool or_replace);
+	void Add(const QuackapiLane &lane, bool or_replace) {
+		Lanes().Add(lane, or_replace);
+	}
+	void Add(const QuackapiRowAccessPolicy &policy, bool or_replace);
+	void Add(const QuackapiMaskingPolicy &policy, bool or_replace);
+	//! Puts the policy on the table. Throws if the policy is missing or takes another number of columns.
+	void Add(const QuackapiRowAccessBinding &binding, bool or_replace);
+	void Add(const QuackapiMaskingBinding &binding, bool or_replace);
+	//! A table or view of schema main for the built-in POST /graphql, which shows none until then.
+	void Add(const QuackapiGraphqlTable &table, bool or_replace);
+	//! For every GraphQL endpoint that shows both tables.
+	void Add(const QuackapiGraphqlRelation &relation, bool or_replace);
+	void Add(const QuackapiGraphqlRoute &route, bool or_replace);
+
+	//! DROP, with what goes with the definition, such as the API keys of a scheme. False when there is none.
+	template <class T>
+	bool Drop(const string &name) {
+		vector<T> dropped;
+		Change<T>([&](vector<T> &all) {
+			auto existing = QuackapiFindNamed(all, name);
+			if (existing != all.end()) {
+				dropped.push_back(std::move(*existing));
+				all.erase(existing);
+			}
+		});
+		for (auto &definition : dropped) {
+			Dropped(definition);
+		}
+		return !dropped.empty();
+	}
+	//! DROP for what has no name of its own. Returns how many `matches(definition)` took out.
+	template <class T, class MATCHES>
+	idx_t DropWhere(MATCHES matches) {
+		idx_t count = 0;
+		Change<T>([&](vector<T> &all) {
+			auto kept = std::remove_if(all.begin(), all.end(), matches);
+			count = NumericCast<idx_t>(all.end() - kept);
+			all.erase(kept, all.end());
+		});
+		return count;
+	}
+
 	void AddRoutes(const vector<QuackapiRoute> &new_routes, bool or_replace);
 	//! Publish the routes of one table's API at once. Replacing an API also removes the routes the new one lacks.
 	void AddTableApi(const string &table, const vector<QuackapiRoute> &new_routes, bool or_replace);
 	//! Remove the generated routes of a table and return how many there were.
 	idx_t DropTableApi(const string &table);
-	//! DROP ROUTE. Returns false if no such route.
-	bool DropRoute(const string &name);
-	vector<QuackapiRoute> SnapshotRoutes();
-	//! Shared immutable view for the HTTP hot path (refcount only — no deep copy).
-	shared_ptr<const vector<QuackapiRoute>> LiveRoutes();
+	//! Also gives the group's prefix, sign-in, scopes, tags and CORS to the routes, streams and static folders that are
+	//! in it already. All of them change, or nothing does.
+	void AddGroup(DatabaseInstance &db, const QuackapiGroup &group, bool or_replace);
+	//! The names of the routes, streams and static folders in a group.
+	vector<string> GroupMembers(const string &group_name);
+	//! The mount with the longest path that covers this one.
+	bool FindMount(const string &path, QuackapiMount &out);
+	//! The handler for exactly this status, else for its class, else for any.
+	bool FindErrorHandler(int status, QuackapiErrorHandler &out);
+	//! Another number after every CREATE, REPLACE or DROP of this scheme. 0 when it is not registered.
+	idx_t AuthVersion(const string &name);
+	//! Another number after every change to the definitions, and to the API keys with a quota.
+	idx_t DescribedVersion();
+	//! `path` without a trailing slash.
+	bool GetGraphqlRoute(const string &path, QuackapiGraphqlRoute &out);
+
 	QuackapiUploadStore &UploadStore() {
 		return upload_store;
 	}
@@ -632,87 +827,11 @@ public:
 		return recorder;
 	}
 
-	//! CREATE [OR REPLACE] STREAM. Throws on duplicate name unless or_replace.
-	void AddStream(const QuackapiStream &stream, bool or_replace);
-	//! DROP STREAM. Returns false if no such stream.
-	bool DropStream(const string &name);
-	vector<QuackapiStream> SnapshotStreams();
-	//! Shared immutable view for the HTTP hot path (refcount only — no deep copy).
-	shared_ptr<const vector<QuackapiStream>> LiveStreams();
-
-	//! CREATE [OR REPLACE] STATIC. Throws on a duplicate name unless or_replace, and on a prefix that is taken.
-	void AddStatic(const QuackapiStaticFolder &folder, bool or_replace);
-	//! Answers 404 for everything in a restored folder that this session may not read, until it is created again.
-	void CloseStatic(const string &name);
-	bool StaticIsClosed(const string &name);
-	//! DROP STATIC. Returns false if no such folder.
-	bool DropStatic(const string &name);
-	//! Shared immutable view, the longest prefix first.
-	shared_ptr<const vector<QuackapiStaticFolder>> LiveStatics();
-
-	//! CREATE [OR REPLACE] HOOK. Throws on duplicate name unless or_replace.
-	void AddHook(const QuackapiHook &hook, bool or_replace);
-	//! DROP HOOK. Returns false if no such hook.
-	bool DropHook(const string &name);
-	//! In the order they were created.
-	vector<QuackapiHook> SnapshotHooks();
-
-	//! CREATE [OR REPLACE] GROUP. Throws on duplicate name unless or_replace.
-	void AddMount(const QuackapiMount &mount, bool or_replace);
-	bool DropMount(const string &name);
-	//! The mount with the longest path that covers this one.
-	bool FindMount(const string &path, QuackapiMount &out);
-	vector<QuackapiMount> SnapshotMounts();
-
-	void AddErrorHandler(const QuackapiErrorHandler &handler, bool or_replace);
-	bool DropErrorHandler(const string &name);
-	//! The handler for exactly this status, else for its class, else for any.
-	bool FindErrorHandler(int status, QuackapiErrorHandler &out);
-	vector<QuackapiErrorHandler> SnapshotErrorHandlers();
-
-	//! Also gives the group's prefix, sign-in, scopes, tags and CORS to the routes, streams and static folders that are
-	//! in it already. All of them change, or nothing does.
-	void AddGroup(DatabaseInstance &db, const QuackapiGroup &group, bool or_replace);
-	//! DROP GROUP. Its members stay as they are. Returns false if missing.
-	bool DropGroup(const string &name);
-	//! Lookup by name. Returns false if not registered.
-	bool GetGroup(const string &name, QuackapiGroup &out);
-	vector<QuackapiGroup> SnapshotGroups();
-	//! The names of the routes, streams and static folders in a group.
-	vector<string> GroupMembers(const string &group_name);
-
-	//! CREATE [OR REPLACE] AUTH. Throws on duplicate name unless or_replace.
-	void AddAuth(const QuackapiAuth &auth, bool or_replace);
-	//! DROP AUTH. Also removes API keys bound to that auth name. Returns false if missing.
-	bool DropAuth(const string &name);
-	//! Lookup by name. Returns false if not registered.
-	bool GetAuth(const string &name, QuackapiAuth &out);
-	//! Another number after every CREATE, REPLACE or DROP of this scheme. 0 when it is not registered.
-	idx_t AuthVersion(const string &name);
-	//! Another number after every change to what the OpenAPI document says besides routes: auth schemes, API keys with
-	//! a quota and error handlers.
-	idx_t DescribedVersion();
-	vector<QuackapiAuth> SnapshotAuths();
-
 	//! Store an issued key. Throws if its scheme is missing or not API_KEY. Fills in what the caller left out.
 	void AddApiKey(QuackapiApiKeyEntry &entry);
 	QuackapiApiKeys &ApiKeys() {
-		return api_keys;
+		return std::get<QuackapiApiKeys>(registries);
 	}
-
-	//! CREATE [OR REPLACE] QUEUE. Throws on duplicate name unless or_replace.
-	void AddQueue(const QuackapiQueue &queue, bool or_replace);
-	//! DROP QUEUE. Returns false if no such queue. Does not delete job rows.
-	bool DropQueue(const string &name);
-	//! Lookup by name. Returns false if not registered.
-	bool GetQueue(const string &name, QuackapiQueue &out);
-	vector<QuackapiQueue> SnapshotQueues();
-
-	//! CREATE [OR REPLACE] WEBHOOK. Throws on duplicate name unless or_replace.
-	void AddWebhook(const QuackapiWebhook &webhook, bool or_replace);
-	bool DropWebhook(const string &name);
-	bool GetWebhook(const string &name, QuackapiWebhook &out);
-	vector<QuackapiWebhook> SnapshotWebhooks();
 
 	const std::shared_ptr<QuackapiJobSignal> &JobSignal() const {
 		return job_signal;
@@ -728,7 +847,7 @@ public:
 		return dequeue_claim_mutex;
 	}
 	QuackapiLanes &Lanes() {
-		return lanes;
+		return std::get<QuackapiLanes>(registries);
 	}
 	QuackapiHeldJobs &HeldJobs() {
 		return *held_jobs;
@@ -768,47 +887,6 @@ public:
 	//! A port is required when more than one server is running.
 	bool FlushTelemetry(int port = 0);
 
-	// --- Row access + masking policies (JWT/claims keyed, not DB roles) ---
-	void AddRowAccessPolicy(const QuackapiRowAccessPolicy &policy, bool or_replace);
-	bool DropRowAccessPolicy(const string &name);
-	bool GetRowAccessPolicy(const string &name, QuackapiRowAccessPolicy &out);
-	vector<QuackapiRowAccessPolicy> SnapshotRowAccessPolicies();
-
-	void AddMaskingPolicy(const QuackapiMaskingPolicy &policy, bool or_replace);
-	bool DropMaskingPolicy(const string &name);
-	bool GetMaskingPolicy(const string &name, QuackapiMaskingPolicy &out);
-	vector<QuackapiMaskingPolicy> SnapshotMaskingPolicies();
-
-	//! Bind / unbind row-access policy on a table. Throws if policy missing or arity mismatch.
-	void BindRowAccessPolicy(const QuackapiRowAccessBinding &binding, bool or_replace);
-	bool UnbindRowAccessPolicy(const string &table_name, const string &policy_name);
-	vector<QuackapiRowAccessBinding> SnapshotRowAccessBindings();
-
-	void BindMaskingPolicy(const QuackapiMaskingBinding &binding, bool or_replace);
-	bool UnbindMaskingPolicy(const string &table_name, const string &column_name);
-	vector<QuackapiMaskingBinding> SnapshotMaskingBindings();
-
-	// --- Tables of the built-in POST /graphql; none are shown until registered ---
-	//! Register a main-schema table/view for GraphQL. Throws on duplicate unless or_replace.
-	void AddGraphqlTable(const QuackapiGraphqlTable &table, bool or_replace);
-	//! Returns false if not registered.
-	bool DropGraphqlTable(const string &name, bool is_route);
-	void ClearGraphqlTables();
-	//! Sorted by name.
-	vector<QuackapiGraphqlTable> SnapshotGraphqlTables();
-
-	// --- CREATE GRAPHQL RELATION, for every GraphQL endpoint that shows both tables ---
-	void AddGraphqlRelation(const QuackapiGraphqlRelation &relation, bool or_replace);
-	bool DropGraphqlRelation(const string &table, const string &name);
-	vector<QuackapiGraphqlRelation> SnapshotGraphqlRelations();
-
-	// --- Named GraphQL mounts (CREATE GRAPHQL ROUTE) ---
-	void AddGraphqlRoute(const QuackapiGraphqlRoute &route, bool or_replace);
-	bool DropGraphqlRoute(const string &name);
-	//! `path` without a trailing slash.
-	bool GetGraphqlRoute(const string &path, QuackapiGraphqlRoute &out);
-	vector<QuackapiGraphqlRoute> SnapshotGraphqlRoutes();
-
 	//! The schema last made for `key`, unless the catalogs have changed since. Null when there is none.
 	shared_ptr<const GraphqlSchema> FindGraphqlSchema(const string &key, const QuackapiCatalogStamp &stamp);
 	void KeepGraphqlSchema(const string &key, const QuackapiCatalogStamp &stamp,
@@ -818,72 +896,64 @@ public:
 	std::recursive_mutex &StatementMutex() {
 		return statement_mutex;
 	}
-	//! Calls `edit(vector<T> &)` for every registry, for ROLLBACK. It returns whether it changed the list, and requests
-	//! see all of its changes to one registry at once.
+	//! Calls `edit(vector<T> &)` for every registry except the API keys. It returns whether it changed the list.
 	template <class EDIT>
 	void EditDefinitions(EDIT edit) {
+		const auto before = Registry<QuackapiRoute>().Now();
 		{
-			std::lock_guard<std::mutex> lock(auths_mutex);
-			if (edit(auths)) {
-				auth_versions.clear();
-				for (auto &auth : auths) {
-					auth_versions[auth.name] = ++last_auth_version;
+			std::lock_guard<std::mutex> lock(change_mutex);
+			ForEachRegistry([&](auto &registry) {
+				if constexpr (!std::is_same<decltype(registry), QuackapiApiKeys &>::value) {
+					registry.Edit(edit);
 				}
-			}
-		}
-		{
-			std::lock_guard<std::mutex> lock(policies_mutex);
-			edit(row_access_policies);
-			edit(row_access_bindings);
-			edit(masking_policies);
-			edit(masking_bindings);
-		}
-		auto edit_locked = [&](std::mutex &mutex, auto &list) {
-			std::lock_guard<std::mutex> lock(mutex);
-			edit(list);
-		};
-		edit_locked(error_handlers_mutex, error_handlers);
-		edit_locked(mounts_mutex, mounts);
-		edit_locked(groups_mutex, groups);
-		edit_locked(queues_mutex, queues);
-		lanes.Edit(edit);
-		edit_locked(webhooks_mutex, webhooks);
-		edit_locked(hooks_mutex, hooks);
-		edit_locked(graphql_mutex, graphql_tables);
-		edit_locked(graphql_mutex, graphql_relations);
-		edit_locked(graphql_mutex, graphql_routes);
-		{
-			std::lock_guard<std::mutex> lock(streams_mutex);
-			edit(streams);
-			PublishStreams();
-		}
-		{
-			std::lock_guard<std::mutex> lock(statics_mutex);
-			auto folders = *live_statics;
-			edit(folders);
-			live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>(std::move(folders));
+			});
+			++described_version;
 		}
 		vector<string> dropped;
-		vector<QuackapiRoute> now;
-		{
-			std::lock_guard<std::mutex> lock(routes_mutex);
-			for (auto &route : routes) {
-				dropped.push_back(route.name);
-			}
-			edit(routes);
-			PublishRoutes();
-			now = routes;
+		for (auto &route : *before) {
+			dropped.push_back(route.name);
 		}
 		// The servers note the routes that are there now last.
-		TellServers(dropped, now);
+		TellServers(dropped, *Registry<QuackapiRoute>().Now());
+	}
+	//! All definitions, one vector for each kind.
+	auto Definitions() {
+		return std::apply(
+		    [](auto &...registry) {
+			    return std::tuple<vector<typename std::remove_reference<decltype(registry)>::type::Definition>...> {
+			        registry.Snapshot()...};
+		    },
+		    registries);
 	}
 
 private:
-	void AddRoutesInternal(vector<QuackapiRoute> proposed, const vector<QuackapiRoute> &new_routes, bool or_replace);
-	void PublishRoutes();
+	template <class T>
+	QuackapiRegistry<T> &Registry() {
+		return std::get<QuackapiRegistry<T>>(registries);
+	}
+	template <class F>
+	void ForEachRegistry(F f) {
+		std::apply([&](auto &...registry) { (f(registry), ...); }, registries);
+	}
+	//! `change` gets a copy of the definitions of one kind, which takes their place unless it throws.
+	template <class T, class CHANGE>
+	void Change(CHANGE change) {
+		std::lock_guard<std::mutex> lock(change_mutex);
+		auto changed = Registry<T>().Snapshot();
+		change(changed);
+		Registry<T>().Set(std::move(changed));
+		++described_version;
+	}
+	template <class T>
+	void Dropped(const T &) {
+	}
+	void Dropped(const QuackapiRoute &route);
+	void Dropped(const QuackapiAuth &auth);
+	void Dropped(const QuackapiRowAccessPolicy &policy);
+	void Dropped(const QuackapiMaskingPolicy &policy);
 	//! What the servers counted for dropped routes can go. Called without a lock.
 	void TellServers(const vector<string> &dropped, const vector<QuackapiRoute> &added);
-	void PublishStreams();
+	void RoutesChanged(const vector<string> &dropped, const vector<QuackapiRoute> &added);
 
 	struct RateLimitEntry {
 		int count = 0;
@@ -900,37 +970,24 @@ private:
 	std::recursive_mutex statement_mutex;
 	const std::shared_ptr<QuackapiDefinitionGate> definition_gate = std::make_shared<QuackapiDefinitionGate>(*this);
 
-	// The readers that a request can call, without regard for when it started.
-	shared_ptr<const vector<QuackapiRoute>> LiveRoutesNow();
-	shared_ptr<const vector<QuackapiStream>> LiveStreamsNow();
-	shared_ptr<const vector<QuackapiStaticFolder>> LiveStaticsNow();
-	bool StaticIsClosedNow(const string &name);
-	bool FindMountNow(const string &path, QuackapiMount &out);
-	bool FindErrorHandlerNow(int status, QuackapiErrorHandler &out);
-	bool GetGroupNow(const string &name, QuackapiGroup &out);
-	bool GetAuthNow(const string &name, QuackapiAuth &out);
-	vector<QuackapiAuth> SnapshotAuthsNow();
-	idx_t AuthVersionNow(const string &name);
-	bool GetQueueNow(const string &name, QuackapiQueue &out);
-	bool GetWebhookNow(const string &name, QuackapiWebhook &out);
-	vector<QuackapiRowAccessBinding> SnapshotRowAccessBindingsNow();
-	vector<QuackapiMaskingBinding> SnapshotMaskingBindingsNow();
-	bool GetRowAccessPolicyNow(const string &name, QuackapiRowAccessPolicy &out);
-	bool GetMaskingPolicyNow(const string &name, QuackapiMaskingPolicy &out);
-	vector<QuackapiGraphqlTable> SnapshotGraphqlTablesNow();
-	vector<QuackapiGraphqlRelation> SnapshotGraphqlRelationsNow();
-	bool GetGraphqlRouteNow(const string &path, QuackapiGraphqlRoute &out);
-	vector<QuackapiGraphqlRoute> SnapshotGraphqlRoutesNow();
-	vector<QuackapiErrorHandler> SnapshotErrorHandlersNow();
-	vector<QuackapiMount> SnapshotMountsNow();
-
 	std::mutex rate_limit_mutex;
 	unordered_map<string, RateLimitBuckets> rate_limits;
 
-	std::mutex routes_mutex;
-	vector<QuackapiRoute> routes;
-	//! Published under routes_mutex; readers take a shared_ptr copy and drop the lock.
-	shared_ptr<const vector<QuackapiRoute>> routes_live;
+	//! Every kind of definition, in the order in which a file's are restored: what protects a route comes before it.
+	std::tuple<QuackapiRegistry<QuackapiAuth>, QuackapiApiKeys, QuackapiRegistry<QuackapiRowAccessPolicy>,
+	           QuackapiRegistry<QuackapiRowAccessBinding>, QuackapiRegistry<QuackapiMaskingPolicy>,
+	           QuackapiRegistry<QuackapiMaskingBinding>, QuackapiRegistry<QuackapiMiddleware>,
+	           QuackapiRegistry<QuackapiErrorHandler>, QuackapiRegistry<QuackapiMount>, QuackapiRegistry<QuackapiGroup>,
+	           QuackapiLanes, QuackapiRegistry<QuackapiQueue>, QuackapiRegistry<QuackapiWebhook>,
+	           QuackapiRegistry<QuackapiGraphqlTable>, QuackapiRegistry<QuackapiGraphqlRelation>,
+	           QuackapiRegistry<QuackapiGraphqlRoute>, QuackapiRegistry<QuackapiLoginOptions>,
+	           QuackapiRegistry<QuackapiStream>, QuackapiRegistry<QuackapiStaticFolder>, QuackapiRegistry<QuackapiHook>,
+	           QuackapiRegistry<QuackapiRoute>>
+	    registries;
+	//! Held by whoever changes them. Reading needs none of it.
+	std::mutex change_mutex;
+	std::atomic<idx_t> described_version {0};
+	uint64_t next_middleware = 1;
 
 	QuackapiHandlerCache handler_cache;
 	QuackapiKeptDocuments documents;
@@ -938,61 +995,17 @@ private:
 	QuackapiResponseCache response_cache;
 	QuackapiRecorder recorder;
 
-	std::mutex streams_mutex;
-	vector<QuackapiStream> streams;
-	shared_ptr<const vector<QuackapiStream>> streams_live;
-
-	std::mutex statics_mutex;
-	case_insensitive_set_t closed_statics;
-	shared_ptr<const vector<QuackapiStaticFolder>> live_statics = make_shared_ptr<vector<QuackapiStaticFolder>>();
-
-	std::mutex hooks_mutex;
-	vector<QuackapiHook> hooks;
-
-	std::mutex groups_mutex;
-	vector<QuackapiGroup> groups;
-
-	std::mutex mounts_mutex;
-	vector<QuackapiMount> mounts;
-
-	std::mutex error_handlers_mutex;
-	vector<QuackapiErrorHandler> error_handlers;
-
-	std::mutex auths_mutex;
-	vector<QuackapiAuth> auths;
-	case_insensitive_map_t<idx_t> auth_versions;
-	idx_t last_auth_version = 0;
-	std::atomic<idx_t> described_version {0};
-	QuackapiApiKeys api_keys;
-
-	QuackapiLanes lanes;
-
-	std::mutex queues_mutex;
-	vector<QuackapiQueue> queues;
 	//! Serialize queue delivery transitions for this database. Function-local
 	//! statics are unsafe: static+loadable extension copies would each get an
 	//! independent mutex, allowing concurrent HTTP workers to bypass the fence.
 	std::mutex dequeue_claim_mutex;
 	const std::shared_ptr<QuackapiHeldJobs> held_jobs = std::make_shared<QuackapiHeldJobs>();
 
-	std::mutex webhooks_mutex;
-	vector<QuackapiWebhook> webhooks;
 	QuackapiUploadStore upload_store;
 	const std::shared_ptr<QuackapiJobSignal> job_signal = std::make_shared<QuackapiJobSignal>();
 	QuackapiRunningKeys running_keys;
 
-	std::mutex policies_mutex;
-	vector<QuackapiRowAccessPolicy> row_access_policies;
-	vector<QuackapiMaskingPolicy> masking_policies;
-	vector<QuackapiRowAccessBinding> row_access_bindings;
-	vector<QuackapiMaskingBinding> masking_bindings;
-
-	//! Guards the three GraphQL registries and the schemas made from them.
 	std::mutex graphql_mutex;
-	vector<QuackapiGraphqlTable> graphql_tables;
-	vector<QuackapiGraphqlRelation> graphql_relations;
-	//! Named GraphQL path mounts (independent of graphql_tables).
-	vector<QuackapiGraphqlRoute> graphql_routes;
 	unordered_map<string, std::pair<QuackapiCatalogStamp, shared_ptr<const GraphqlSchema>>> graphql_schemas;
 
 	std::mutex servers_mutex;

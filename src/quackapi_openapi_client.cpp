@@ -609,7 +609,7 @@ private:
 				if (type == "apiKey" && place == "header") {
 					headers.push_back(Literal(name) + ": " + value);
 				} else if (type == "apiKey" && place == "query") {
-					query.push_back(Literal(Encoded(name) + "=") + " || url_encode(" + value + ")");
+					query.push_back(Literal(StringUtil::URLEncode(name) + "=") + " || url_encode(" + value + ")");
 				} else if (type == "apiKey" && place == "cookie") {
 					headers.push_back("'Cookie': " + Literal(name + "=") + " || " + value);
 				} else if (type == "http" && http_scheme == "basic") {
@@ -623,10 +623,6 @@ private:
 			}
 		}
 		return false;
-	}
-
-	static string Encoded(const string &text) {
-		return StringUtil::URLEncode(text);
 	}
 
 	//! The value as text for a header, or percent-encoded.
@@ -646,7 +642,7 @@ private:
 
 	//! name=value for a query or a form. NULL, which leaves it out, when the argument is.
 	static string Pair(const Argument &argument) {
-		const auto name = Literal(Encoded(argument.wire_name) + "=");
+		const auto name = Literal(StringUtil::URLEncode(argument.wire_name) + "=");
 		if (argument.list && !argument.json && argument.separator.empty()) {
 			return "array_to_string(list_transform(" + argument.column + "::VARCHAR[], lambda value_: " + name +
 			       " || url_encode(value_)), '&')";
@@ -689,7 +685,7 @@ private:
 			    for (auto c : text) {
 				    const bool allowed = StringUtil::CharacterIsAlphaNumeric(c) ||
 				                         (c != '\0' && string("-._~!$&'()*+,;=:@/%").find(c) != string::npos);
-				    escaped += allowed ? string(1, c) : Encoded(string(1, c));
+				    escaped += allowed ? string(1, c) : StringUtil::URLEncode(string(1, c));
 			    }
 			    parts.push_back(Literal(escaped));
 		    },

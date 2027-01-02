@@ -53,8 +53,8 @@ bool ReadPage(QueryResult &result, int64_t max_response_bytes, QuackapiErrorPage
 	const auto names = QuackapiNames(result.GetNames());
 	QuackapiControlColumns control(names);
 	auto &columns = control.DataColumns();
-	const auto only = columns.size() == 1 ? StringUtil::Lower(names[columns[0]]) : string();
-	const bool text = only == "html" || only == "text";
+	const auto mode = ResponseModeFor(names, columns);
+	const bool text = mode != ResponseMode::JSON;
 	QuackapiRowWriter writer(text ? QuackapiRowFormat::TEXT : QuackapiRowFormat::JSON_OBJECT, names, result.GetTypes(),
 	                         columns);
 	page.body.clear();
@@ -84,9 +84,7 @@ bool ReadPage(QueryResult &result, int64_t max_response_bytes, QuackapiErrorPage
 	}
 	page.status = control.Status(page.status);
 	page.headers = control.Headers();
-	page.content_type = only == "html"   ? "text/html; charset=utf-8"
-	                    : only == "text" ? "text/plain; charset=utf-8"
-	                                     : "application/json";
+	page.content_type = ResponseModeContentType(mode);
 	return any;
 }
 
@@ -150,7 +148,7 @@ ParserExtensionParseResult ErrorHandlerParse(ParserExtensionInfo *, const string
 string ErrorHandlerStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
 	if (drop) {
-		if (!state.DropErrorHandler(handler.name)) {
+		if (!state.Drop<QuackapiErrorHandler>(handler.name)) {
 			throw InvalidInputException("There is no error handler for %s", handler.name);
 		}
 		return "Dropped error handler for " + handler.name;
@@ -171,7 +169,7 @@ string ErrorHandlerStatement::Apply(ClientContext &context) {
 			                            parameter.first.GetIdentifierName());
 		}
 	}
-	state.AddErrorHandler(handler, or_replace);
+	state.Add(handler, or_replace);
 	return "Error handler for " + handler.name;
 }
 
@@ -245,7 +243,7 @@ void RegisterQuackapiErrorHandlerFunctions(ExtensionLoader &loader) {
 	                             "quackapi_error_handlers", {},
 	                             {{"status", LogicalType::VARCHAR}, {"handler", LogicalType::VARCHAR}},
 	                             [](ClientContext &context, const vector<Value> &) {
-		                             return QuackapiState::Get(*context.db).SnapshotErrorHandlers();
+		                             return QuackapiState::Get(*context.db).Snapshot<QuackapiErrorHandler>();
 	                             },
 	                             [](const QuackapiErrorHandler &handler) -> vector<Value> {
 		                             return {Value(handler.name), Value(handler.handler_sql)};

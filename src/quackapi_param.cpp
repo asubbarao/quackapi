@@ -130,16 +130,10 @@ string QuackapiTakeParamType(string &rest) {
 }
 
 static LogicalType UploadType(bool on_disk) {
-	if (on_disk) {
-		return LogicalType::STRUCT({{"filename", LogicalType::VARCHAR},
-		                            {"content_type", LogicalType::VARCHAR},
-		                            {"size", LogicalType::BIGINT},
-		                            {"path", LogicalType::VARCHAR}});
-	}
 	return LogicalType::STRUCT({{"filename", LogicalType::VARCHAR},
 	                            {"content_type", LogicalType::VARCHAR},
 	                            {"size", LogicalType::BIGINT},
-	                            {"content", LogicalType::BLOB}});
+	                            {on_disk ? "path" : "content", on_disk ? LogicalType::VARCHAR : LogicalType::BLOB}});
 }
 
 bool QuackapiIsUpload(const QuackapiParamSpec &spec) {

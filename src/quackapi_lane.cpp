@@ -61,20 +61,16 @@ void QuackapiLaneGate::Change(const QuackapiLane &new_lane) {
 	changed.notify_all();
 }
 
-void QuackapiLaneGate::Forget(quackapi_time_t now) {
+quackapi_time_t QuackapiLaneGate::NextStart(quackapi_time_t now) {
 	const auto window = std::chrono::milliseconds(lane.window_ms);
 	while (!recent.empty() && (lane.starts == 0 || recent.front() + window <= now)) {
 		recent.pop_front();
 	}
-}
-
-quackapi_time_t QuackapiLaneGate::NextStart(quackapi_time_t now) {
-	Forget(now);
 	auto next = std::max(now, paused_until);
 	if (lane.starts > 0 && recent.size() >= static_cast<size_t>(lane.starts)) {
 		// After a change to a lower rate, more starts than it allows can be recent.
 		const auto last = recent[recent.size() - static_cast<size_t>(lane.starts)];
-		next = std::max(next, last + std::chrono::milliseconds(lane.window_ms));
+		next = std::max(next, last + window);
 	}
 	return next;
 }
@@ -110,6 +106,18 @@ QuackapiLaneStatus QuackapiLaneGate::Status() const {
 	return status;
 }
 
+bool QuackapiLaneGate::CountStart(quackapi_time_t now, quackapi_time_t &look_again) {
+	look_again = NextStart(now);
+	if (look_again > now) {
+		return false;
+	}
+	if (lane.starts > 0) {
+		recent.push_back(now);
+	}
+	started++;
+	return true;
+}
+
 bool QuackapiLaneGate::TryStart(quackapi_time_t &look_again) {
 	std::lock_guard<std::mutex> guard(mutex);
 	const auto now = std::chrono::steady_clock::now();
@@ -117,30 +125,16 @@ bool QuackapiLaneGate::TryStart(quackapi_time_t &look_again) {
 		look_again = now + LONGEST_WAIT;
 		return false;
 	}
-	look_again = NextStart(now);
-	if (look_again > now) {
+	if (!CountStart(now, look_again)) {
 		return false;
 	}
-	if (lane.starts > 0) {
-		recent.push_back(now);
-	}
 	running++;
-	started++;
 	return true;
 }
 
 bool QuackapiLaneGate::TryStartAgain(quackapi_time_t &look_again) {
 	std::lock_guard<std::mutex> guard(mutex);
-	const auto now = std::chrono::steady_clock::now();
-	look_again = NextStart(now);
-	if (look_again > now) {
-		return false;
-	}
-	if (lane.starts > 0) {
-		recent.push_back(now);
-	}
-	started++;
-	return true;
+	return CountStart(std::chrono::steady_clock::now(), look_again);
 }
 
 void QuackapiLaneGate::End() {
@@ -399,41 +393,6 @@ QuackapiLaneUse QuackapiUseLane(ClientContext &context, const Value &name) {
 
 namespace {
 
-struct LaneStatement {
-	static constexpr const char *FUNCTION = "quackapi_apply_lane";
-
-	bool drop = false;
-	bool or_replace = false;
-	QuackapiLane lane;
-
-	string ToString() const {
-		return (drop ? "DROP LANE " : "CREATE LANE ") + lane.name;
-	}
-	string Apply(ClientContext &context) {
-		auto &state = QuackapiState::Get(*context.db);
-		auto &lanes = state.Lanes();
-		if (!QuackapiGetTenant(context).empty()) {
-			throw InvalidInputException("Lanes belong to every tenant, so a tenant's SQL cannot change them");
-		}
-		if (drop) {
-			for (auto &queue : state.SnapshotQueues()) {
-				if (StringUtil::CIEquals(queue.lane, lane.name)) {
-					throw InvalidInputException("Queue \"%s\" runs in lane \"%s\": drop or replace the queue first",
-					                            queue.name, lane.name);
-				}
-			}
-			if (!lanes.Drop(lane.name)) {
-				throw InvalidInputException("Lane \"%s\" does not exist", lane.name);
-			}
-			return "Dropped lane " + lane.name;
-		}
-		lanes.Add(lane, or_replace);
-		return StringUtil::Format("Lane %s: rate=%s at_once=%s", lane.name,
-		                          lane.starts ? lane.RateText() : string("none"),
-		                          lane.at_once ? std::to_string(lane.at_once) : string("no limit"));
-	}
-};
-
 //! '10/1s', '10/s', '5000/1h' or '1/100ms'.
 string ParseRate(const string &value, QuackapiLane &lane) {
 	static const char *const FORM = "rate must be a number of starts and a time, such as '10/1s' or '5000/1h'";
@@ -453,8 +412,8 @@ string ParseRate(const string &value, QuackapiLane &lane) {
 		time = "1" + time;
 	}
 	static const QuackapiDurationRule RULE {"time", "the time of a rate must be positive", true, 86400LL * 365};
-	string error;
-	if (!QuackapiParseDuration(time, RULE, lane.window_ms, error)) {
+	auto error = QuackapiParseDuration(time, RULE, lane.window_ms);
+	if (!error.empty()) {
 		return "rate: " + error;
 	}
 	if (lane.window_ms < 1 || lane.window_ms > 86400LL * 1000 * 31) {
@@ -465,69 +424,65 @@ string ParseRate(const string &value, QuackapiLane &lane) {
 }
 
 string ApplyLaneOption(QuackapiLane &lane, const string &key, const string &value) {
-	auto number = [&](int64_t &target, int32_t least, int32_t most) {
-		int32_t parsed = 0;
-		if (!QuackapiParseWholeNumber(value, parsed) || parsed < least || parsed > most) {
-			return StringUtil::Format("%s must be between %d and %d", key, least, most);
-		}
-		target = parsed;
-		return string();
-	};
 	if (key == "rate") {
 		return ParseRate(value, lane);
 	}
 	if (key == "at_once") {
-		return number(lane.at_once, 1, 10000);
+		return QuackapiParseNumber(key, value, 1, 10000, lane.at_once);
 	}
 	if (key == "retry_refused") {
-		return number(lane.retry_refused, 0, 100);
+		return QuackapiParseNumber(key, value, 0, 100, lane.retry_refused);
 	}
 	return "Unknown LANE option \"" + key + "\" — expected rate, at_once, retry_refused";
 }
 
-ParserExtensionParseResult LaneDdlParse(ParserExtensionInfo *, const string &query) {
-	auto rest = QuackapiTrim(query);
-	LaneStatement statement;
-	auto &lane = statement.lane;
-	if (QuackapiConsumePrefix(rest, "DROP LANE")) {
-		auto error = QuackapiConsumeLastName(rest, "DROP LANE", lane.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		statement.drop = true;
-		return QuackapiStatement<LaneStatement>::Parsed(std::move(statement));
-	}
-	if (!QuackapiConsumeCreate(rest, "LANE", statement.or_replace)) {
-		return ParserExtensionParseResult();
-	}
-	auto error = QuackapiConsumeName(rest, "CREATE LANE", lane.name);
-	if (!error.empty()) {
-		return ParserExtensionParseResult(error);
-	}
-	if (lane.name.empty()) {
-		return ParserExtensionParseResult("CREATE LANE needs a name");
-	}
+string ParseLane(string &rest, QuackapiLane &lane) {
 	if (!QuackapiConsumeKeyword(rest, "WITH")) {
-		return ParserExtensionParseResult("Expected WITH (rate = '10/1s', at_once = 4) after the lane's name");
+		return "Expected WITH (rate = '10/1s', at_once = 4) after the lane's name";
 	}
-	error = QuackapiConsumeOptions(
+	auto error = QuackapiConsumeOptions(
 	    rest, [&](const string &key, const string &value) { return ApplyLaneOption(lane, key, value); });
 	if (!error.empty()) {
-		return ParserExtensionParseResult(error);
+		return error;
 	}
 	if (!rest.empty()) {
-		return ParserExtensionParseResult("Unexpected tokens after WITH options");
+		return "Unexpected tokens after WITH options";
 	}
-	if (lane.starts == 0 && lane.at_once == 0) {
-		return ParserExtensionParseResult("A lane needs a limit: rate, at_once or both");
+	return lane.starts == 0 && lane.at_once == 0 ? "A lane needs a limit: rate, at_once or both" : string();
+}
+
+void RefuseTenant(ClientContext &context) {
+	if (!QuackapiGetTenant(context).empty()) {
+		throw InvalidInputException("Lanes belong to every tenant, so a tenant's SQL cannot change them");
 	}
-	return QuackapiStatement<LaneStatement>::Parsed(std::move(statement));
+}
+
+string CreateLane(ClientContext &context, QuackapiLane &lane, bool or_replace) {
+	RefuseTenant(context);
+	QuackapiState::Get(*context.db).Lanes().Add(lane, or_replace);
+	return StringUtil::Format("Lane %s: rate=%s at_once=%s", lane.name, lane.starts ? lane.RateText() : string("none"),
+	                          lane.at_once ? std::to_string(lane.at_once) : string("no limit"));
+}
+
+string DropLane(ClientContext &context, const string &name) {
+	RefuseTenant(context);
+	auto &state = QuackapiState::Get(*context.db);
+	for (auto &queue : state.Snapshot<QuackapiQueue>()) {
+		if (StringUtil::CIEquals(queue.lane, name)) {
+			throw InvalidInputException("Queue \"%s\" runs in lane \"%s\": drop or replace the queue first", queue.name,
+			                            name);
+		}
+	}
+	if (!state.Lanes().Drop(name)) {
+		throw InvalidInputException("Lane \"%s\" does not exist", name);
+	}
+	return "Dropped lane " + name;
 }
 
 } // namespace
 
 ParserExtension LaneDdlParserExtension() {
-	return QuackapiStatement<LaneStatement>::Extension<LaneDdlParse>();
+	return QuackapiNamedStatement<QuackapiLane, ParseLane, CreateLane, DropLane>::Extension();
 }
 
 void RegisterQuackapiLaneFunctions(ExtensionLoader &loader) {

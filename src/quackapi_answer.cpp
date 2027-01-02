@@ -11,6 +11,8 @@
 #include "quackapi_row_writer.hpp"
 #include "quackapi_util.hpp"
 
+#include <cstring>
+
 namespace duckdb {
 
 namespace {
@@ -34,14 +36,10 @@ void AddHeader(const string &name, const Value &value, vector<std::pair<string, 
 	if (value.IsNull()) {
 		return;
 	}
-	if (value.type().id() == LogicalTypeId::LIST) {
-		for (auto &element : ListValue::GetChildren(value)) {
-			AddHeader(name, element, headers);
-		}
-		return;
-	}
-	if (value.type().id() == LogicalTypeId::ARRAY) {
-		for (auto &element : ArrayValue::GetChildren(value)) {
+	const auto type = value.type().id();
+	if (type == LogicalTypeId::LIST || type == LogicalTypeId::ARRAY) {
+		for (auto &element :
+		     type == LogicalTypeId::LIST ? ListValue::GetChildren(value) : ArrayValue::GetChildren(value)) {
 			AddHeader(name, element, headers);
 		}
 		return;
@@ -98,10 +96,6 @@ void QuackapiErrorFunction(DataChunk &args, ExpressionState &, Vector &) {
 	throw InvalidInputException(extra, "HTTP " + status.ToString() + ": " + detail.ToString());
 }
 
-string DetailBody(const string &message) {
-	return "{\"detail\":\"" + QuackapiJsonEscape(message) + "\"}";
-}
-
 string FieldBody(const string &column, const string &message, const string &type) {
 	string loc = "\"body\"";
 	if (!column.empty()) {
@@ -113,11 +107,47 @@ string FieldBody(const string &column, const string &message, const string &type
 
 } // namespace
 
+string QuackapiDetailBody(const string &detail) {
+	return "{\"detail\":\"" + QuackapiJsonEscape(detail) + "\"}";
+}
+
 void QuackapiThrowAnswer(int status, const string &detail) {
 	unordered_map<string, string> extra;
 	extra[STATUS_KEY] = std::to_string(status);
-	extra[BODY_KEY] = DetailBody(detail);
+	extra[BODY_KEY] = QuackapiDetailBody(detail);
 	throw InvalidInputException(extra, "HTTP " + std::to_string(status) + ": " + detail);
+}
+
+//! Whether the message says that a column may not be NULL, and which one.
+static bool IsMissingValue(const string &message, const string &lower, bool constraint, string &column) {
+	if (StringUtil::StartsWith(lower, "not null constraint failed: ") ||
+	    (constraint && StringUtil::Contains(lower, "not null constraint failed"))) {
+		// DuckDB and SQLite: "NOT NULL constraint failed: table.column", where a name that is also a keyword has
+		// quotes.
+		if (message.back() == '"') {
+			auto start = message.rfind(".\"");
+			column = start == string::npos ? string() : message.substr(start + 2, message.size() - start - 3);
+			column = StringUtil::Replace(column, "\"\"", "\"");
+		} else {
+			auto dot = message.rfind('.');
+			column = dot == string::npos ? string() : message.substr(dot + 1);
+		}
+		return true;
+	}
+	// Postgres, then the two of MySQL.
+	static constexpr const char *AROUND_NAME[][2] = {{"null value in column \"", "\" of relation \""},
+	                                                 {": column '", "' cannot be null"},
+	                                                 {": field '", "' doesn't have a default value"}};
+	for (auto &around : AROUND_NAME) {
+		const auto before = lower.find(around[0]);
+		const auto start = before + strlen(around[0]);
+		const auto end = before == string::npos ? string::npos : lower.find(around[1], start);
+		if (end != string::npos) {
+			column = message.substr(start, end - start);
+			return true;
+		}
+	}
+	return false;
 }
 
 bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer, bool hide_message) {
@@ -137,46 +167,42 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer,
 		return true;
 	}
 
-	// DuckDB raises a constraint error; Postgres' comes back as text from its extension.
+	// DuckDB raises a constraint error; those of Postgres, MySQL and SQLite come back as text from their extensions.
 	const auto message = QuackapiWithoutSql(error.RawMessage());
 	auto lower = StringUtil::Lower(message);
 	const bool constraint = error.Type() == ExceptionType::CONSTRAINT;
 	if ((constraint && (StringUtil::Contains(lower, "duplicate key") || StringUtil::Contains(lower, "foreign key"))) ||
 	    StringUtil::Contains(lower, "violates unique constraint") ||
 	    StringUtil::Contains(lower, "violates foreign key constraint") ||
-	    StringUtil::Contains(lower, "violates exclusion constraint")) {
+	    StringUtil::Contains(lower, "violates exclusion constraint") ||
+	    (StringUtil::Contains(lower, ": duplicate entry '") && StringUtil::Contains(lower, "' for key '")) ||
+	    StringUtil::Contains(lower, " row: a foreign key constraint fails (") ||
+	    StringUtil::StartsWith(lower, "unique constraint failed: ")) {
 		answer.status = 409;
 		// DuckDB's last sentence sends the reader to its own documentation.
 		const auto hint = message.find(" If this is an unexpected constraint violation");
 		if (hide_message) {
-			answer.body = DetailBody("This conflicts with data that is already there");
+			answer.body = QuackapiDetailBody("This conflicts with data that is already there");
 		} else if (hint == string::npos || !StringUtil::Contains(lower, "still referenced")) {
-			answer.body = DetailBody(message);
+			answer.body = QuackapiDetailBody(message);
 		} else {
-			answer.body = DetailBody(message.substr(0, hint) +
-			                         " DuckDB refuses UPDATE ... RETURNING on such a row too: leave out RETURNING and "
-			                         "SELECT the row in the next statement");
+			answer.body =
+			    QuackapiDetailBody(message.substr(0, hint) +
+			                       " DuckDB refuses UPDATE ... RETURNING on such a row too: leave out RETURNING and "
+			                       "SELECT the row in the next statement");
 		}
 		return true;
 	}
-	if (constraint && StringUtil::Contains(lower, "not null constraint failed")) {
-		// "NOT NULL constraint failed: table.column", where a name that is also a keyword has quotes.
-		string column;
-		if (!message.empty() && message.back() == '"') {
-			auto start = message.rfind(".\"");
-			column = start == string::npos ? string() : message.substr(start + 2, message.size() - start - 3);
-			column = StringUtil::Replace(column, "\"\"", "\"");
-		} else {
-			auto dot = message.rfind('.');
-			column = dot == string::npos ? string() : message.substr(dot + 1);
-		}
+	string column;
+	if (IsMissingValue(message, lower, constraint, column)) {
 		answer.status = 422;
 		answer.body = FieldBody(column, hide_message ? "Input should not be null" : message, "not_null");
 		return true;
 	}
 	if ((constraint && StringUtil::Contains(lower, "check constraint failed")) ||
 	    StringUtil::Contains(lower, "violates check constraint") ||
-	    StringUtil::Contains(lower, "violates not-null constraint")) {
+	    (StringUtil::Contains(lower, ": check constraint '") && StringUtil::Contains(lower, "' is violated")) ||
+	    StringUtil::StartsWith(lower, "check constraint failed: ")) {
 		answer.status = 422;
 		answer.body = FieldBody(string(), hide_message ? "A value is not allowed" : message, "value_error");
 		return true;
@@ -202,6 +228,10 @@ ResponseMode ResponseModeFor(const vector<string> &names) {
 		return ResponseMode::TEXT;
 	}
 	return ResponseMode::JSON;
+}
+
+ResponseMode ResponseModeFor(const vector<string> &names, const vector<idx_t> &data_columns) {
+	return data_columns.size() == 1 ? ResponseModeFor({names[data_columns[0]]}) : ResponseMode::JSON;
 }
 
 const char *ResponseModeContentType(ResponseMode mode) {

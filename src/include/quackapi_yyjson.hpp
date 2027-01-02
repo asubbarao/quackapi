@@ -16,8 +16,15 @@ QuackapiJsonDocument QuackapiReadJson(const string &text);
 //! `value` as JSON text; "null" for no value.
 string QuackapiWriteJson(duckdb_yyjson::yyjson_val *value);
 
+//! A document that is being changed as JSON text. False when it cannot be written.
+bool QuackapiWriteJson(duckdb_yyjson::yyjson_mut_doc *document, string &result);
+
 //! The text of a JSON string; empty for anything else.
 string QuackapiJsonString(duckdb_yyjson::yyjson_val *value);
+string QuackapiJsonString(duckdb_yyjson::yyjson_mut_val *value);
+//! Makes `value` a JSON string with a copy of `text`.
+void QuackapiSetJsonString(duckdb_yyjson::yyjson_mut_doc *document, duckdb_yyjson::yyjson_mut_val *value,
+                           const string &text);
 
 //! The schemas of a JSON Schema document that `schema` refers to or combines, so that they describe the same value.
 vector<duckdb_yyjson::yyjson_val *> QuackapiSchemasInPlace(duckdb_yyjson::yyjson_doc *document,

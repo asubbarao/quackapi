@@ -1,7 +1,9 @@
 #include "quackapi_from_x.hpp"
 
+#include <algorithm>
+#include <iterator>
+
 #include "quackapi_function_docs.hpp"
-#include "quackapi_from_x_sql.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -39,258 +41,158 @@ void EnsureSittingDuck(Connection &con) {
 }
 
 //===--------------------------------------------------------------------===//
-// Path expansion: bare directory → framework-specific globs for __REPO__
+// Importers
 //===--------------------------------------------------------------------===//
 
-bool LooksLikeGlob(const string &path) {
-	return path.find('*') != string::npos || path.find('?') != string::npos;
-}
+// Each file is one raw string literal. It reads the files that its __REPO__ stands for.
+constexpr const char *FASTAPI_ROUTES =
+#include "sql/quack_from_fastapi_routes.sql"
+    ;
+constexpr const char *FASTAPI_MODELS =
+#include "sql/quack_from_fastapi_models.sql"
+    ;
+constexpr const char *RAILS_ROUTES =
+#include "sql/quack_from_rails_routes.sql"
+    ;
+constexpr const char *RAILS_MODELS =
+#include "sql/quack_from_rails_models.sql"
+    ;
+constexpr const char *EXPRESS_ROUTES =
+#include "sql/quack_from_express_routes.sql"
+    ;
+constexpr const char *EXPRESS_MODELS =
+#include "sql/quack_from_express_models.sql"
+    ;
+constexpr const char *GIN_ROUTES =
+#include "sql/quack_from_gin_routes.sql"
+    ;
+constexpr const char *GIN_MODELS =
+#include "sql/quack_from_gin_models.sql"
+    ;
 
-string RtrimSlashes(string p) {
-	while (p.size() > 1 && (p.back() == '/' || p.back() == '\\')) {
-		p.pop_back();
-	}
-	return p;
-}
+struct Importer {
+	const char *framework;
+	const char *routes_sql;
+	const char *models_sql;
+	//! The files to read below a bare directory. Empty where the SQL itself says which.
+	const char *routes_files;
+	const char *models_files;
+};
 
-//! Escape a path for embedding inside a single-quoted SQL string literal.
-string EscapeSqlString(const string &s) {
-	string out;
-	out.reserve(s.size() + 8);
-	for (char c : s) {
-		if (c == '\'') {
-			out += "''";
-		} else {
-			out += c;
-		}
-	}
-	return out;
-}
+const Importer IMPORTERS[] = {{"fastapi", FASTAPI_ROUTES, FASTAPI_MODELS, "/**/*.py", "/**/*.py"},
+                              {"rails", RAILS_ROUTES, RAILS_MODELS, "/config/routes.rb", ""},
+                              {"express", EXPRESS_ROUTES, EXPRESS_MODELS, "", ""},
+                              {"gin", GIN_ROUTES, GIN_MODELS, "/**/*.go", "/**/*.go"}};
 
-//! Expand a user path argument into the value substituted for __REPO__.
-//! framework/kind control default globs when the user passes a bare directory.
-string ExpandRepoPath(const string &raw_path, const string &framework, const string &kind) {
-	if (raw_path.empty()) {
-		throw InvalidInputException("quack_from_x: path must be non-empty");
+//! What __REPO__ stands for: a glob or a source file as it was given, and the framework's own files of a directory.
+string FilesToRead(string path, const string &files_of_directory) {
+	while (path.size() > 1 && (path.back() == '/' || path.back() == '\\')) {
+		path.pop_back();
 	}
-	string path = RtrimSlashes(raw_path);
-
-	// Caller already supplied a glob or a specific source file — use as-is.
-	if (LooksLikeGlob(path)) {
-		return path;
+	const auto lower = StringUtil::Lower(path);
+	bool as_given = path.find_first_of("*?") != string::npos;
+	for (auto extension : {".py", ".rb", ".ts", ".js", ".go"}) {
+		as_given = as_given || StringUtil::EndsWith(lower, extension);
 	}
-	// Specific source file extensions: use as-is.
-	auto lower = StringUtil::Lower(path);
-	if (StringUtil::EndsWith(lower, ".py") || StringUtil::EndsWith(lower, ".rb") ||
-	    StringUtil::EndsWith(lower, ".ts") || StringUtil::EndsWith(lower, ".js") ||
-	    StringUtil::EndsWith(lower, ".go")) {
-		return path;
-	}
-
-	// Bare directory defaults.
-	if (framework == "fastapi") {
-		return path + "/**/*.py";
-	}
-	if (framework == "rails") {
-		if (kind == "routes") {
-			return path + "/config/routes.rb";
-		}
-		// models SQL embeds '__REPO__/app/models/**/*.rb' itself — pass bare root.
-		return path;
-	}
-	if (framework == "express") {
-		// express SQL embeds '__REPO__/**/*.{ts,js}' itself — pass bare root.
-		return path;
-	}
-	if (framework == "gin") {
-		return path + "/**/*.go";
-	}
-	return path;
-}
-
-string SubstituteRepo(const string &sql_template, const string &repo_path) {
-	// SQL files use the literal token __REPO__ inside string literals.
-	return StringUtil::Replace(sql_template, "__REPO__", EscapeSqlString(repo_path));
+	return as_given ? path : path + files_of_directory;
 }
 
 //===--------------------------------------------------------------------===//
-// Materialized extraction runner
+// quack_from_routes(framework, path) and quack_from_models(framework, path)
 //===--------------------------------------------------------------------===//
 
 struct FromXFunctionInfo : public TableFunctionInfo {
-	string kind; // "routes" | "models"
-	FromXFunctionInfo(string kind_p) : kind(std::move(kind_p)) {
+	explicit FromXFunctionInfo(bool is_routes_p) : is_routes(is_routes_p) {
 	}
+	const bool is_routes;
 };
 
 struct FromXBindData : public TableFunctionData {
-	string framework;
-	string kind; // "routes" | "models"
-	string path;
-	bool is_routes = true;
+	//! The call, for messages.
+	string call;
+	string sql;
 };
 
 struct FromXGlobalState : public GlobalTableFunctionState {
-	vector<vector<Value>> rows;
-	idx_t offset = 0;
-
-	idx_t MaxThreads() const override {
-		return 1;
+	explicit FromXGlobalState(DatabaseInstance &db) : con(db) {
 	}
+	Connection con;
+	unique_ptr<QueryResult> result;
 };
-
-void SetRouteReturnTypes(vector<LogicalType> &return_types, vector<Identifier> &names) {
-	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR,  LogicalType::VARCHAR,
-	                LogicalType::VARCHAR, LogicalType::UINTEGER, LogicalType::VARCHAR};
-	names = {"method", "path", "handler_name", "file", "start_line", "evidence"};
-}
-
-void SetModelReturnTypes(vector<LogicalType> &return_types, vector<Identifier> &names) {
-	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
-	                LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN,
-	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::UINTEGER};
-	names = {"model_name",  "field_name",   "field_type", "is_required", "is_optional",
-	         "has_default", "default_expr", "file",       "field_line"};
-}
 
 unique_ptr<FunctionData> FromXBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
                                    vector<Identifier> &names) {
-	auto &info = input.info->Cast<FromXFunctionInfo>();
-	auto data = make_uniq<FromXBindData>();
-	if (input.inputs.size() != 2 || input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
-		throw InvalidInputException("quack_from_%s(framework, path): framework and path must not be NULL", info.kind);
+	const bool is_routes = input.info->Cast<FromXFunctionInfo>().is_routes;
+	const string kind = is_routes ? "routes" : "models";
+	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+		throw InvalidInputException("quack_from_%s(framework, path): framework and path must not be NULL", kind);
 	}
-	data->framework = StringUtil::Lower(input.inputs[0].GetValue<string>());
-	data->kind = info.kind;
-	data->is_routes = (info.kind == "routes");
-	if (data->framework != "fastapi" && data->framework != "rails" && data->framework != "express" &&
-	    data->framework != "gin") {
+	const auto framework = StringUtil::Lower(input.inputs[0].GetValue<string>());
+	const auto importer = std::find_if(std::begin(IMPORTERS), std::end(IMPORTERS),
+	                                   [&](const Importer &entry) { return framework == entry.framework; });
+	if (importer == std::end(IMPORTERS)) {
 		throw InvalidInputException("quack_from_%s: unknown framework '%s' (expected fastapi, rails, express, or gin)",
-		                            info.kind, data->framework);
+		                            kind, framework);
 	}
-	data->path = input.inputs[1].GetValue<string>();
-	if (data->path.empty()) {
-		throw InvalidInputException("quack_from_%s: path must be non-empty", info.kind);
+	const auto path = input.inputs[1].GetValue<string>();
+	if (path.empty()) {
+		throw InvalidInputException("quack_from_%s: path must be non-empty", kind);
 	}
-	if (data->is_routes) {
-		SetRouteReturnTypes(return_types, names);
+	if (is_routes) {
+		return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR,  LogicalType::VARCHAR,
+		                LogicalType::VARCHAR, LogicalType::UINTEGER, LogicalType::VARCHAR};
+		names = {"method", "path", "handler_name", "file", "start_line", "evidence"};
 	} else {
-		SetModelReturnTypes(return_types, names);
+		return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+		                LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::BOOLEAN,
+		                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::UINTEGER};
+		names = {"model_name",  "field_name",   "field_type", "is_required", "is_optional",
+		         "has_default", "default_expr", "file",       "field_line"};
 	}
+	const auto files = FilesToRead(path, is_routes ? importer->routes_files : importer->models_files);
+	auto data = make_uniq<FromXBindData>();
+	data->call = "quack_from_" + framework + (is_routes ? "" : "_models") + "(" + path + ")";
+	data->sql = StringUtil::Replace(is_routes ? importer->routes_sql : importer->models_sql, "__REPO__",
+	                                StringUtil::Replace(files, "'", "''"));
 	return std::move(data);
-}
-
-Value CoerceColumn(const Value &v, const LogicalType &want) {
-	if (v.IsNull()) {
-		return Value(want);
-	}
-	if (v.type() == want) {
-		return v;
-	}
-	// Best-effort: cast via string/int paths we control.
-	try {
-		if (want.id() == LogicalTypeId::VARCHAR) {
-			return Value(v.ToString());
-		}
-		if (want.id() == LogicalTypeId::BOOLEAN) {
-			if (v.type().id() == LogicalTypeId::BOOLEAN) {
-				return v;
-			}
-			return Value::BOOLEAN(v.GetValue<bool>());
-		}
-		if (want.id() == LogicalTypeId::UINTEGER) {
-			if (v.type().IsIntegral()) {
-				return Value::UINTEGER(static_cast<uint32_t>(v.GetValue<int64_t>()));
-			}
-			return Value::UINTEGER(static_cast<uint32_t>(std::stoul(v.ToString())));
-		}
-	} catch (...) {
-		return Value(want);
-	}
-	return Value(want);
 }
 
 unique_ptr<GlobalTableFunctionState> FromXInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<FromXBindData>();
-	auto state = make_uniq<FromXGlobalState>();
-
-	const char *sql_tmpl = quackapi_from_x_sql::Lookup(bind.framework.c_str(), bind.kind.c_str());
-	if (!sql_tmpl) {
-		throw InternalException("quack_from_x: missing embedded SQL for %s/%s", bind.framework, bind.kind);
-	}
-
-	string repo = ExpandRepoPath(bind.path, bind.framework, bind.kind);
-	string sql = SubstituteRepo(sql_tmpl, repo);
-
-	Connection con(*context.db);
-	EnsureSittingDuck(con);
-
-	auto result = con.Query(sql);
-	if (result->HasError()) {
-		throw InvalidInputException("quack_from_%s%s(%s): extraction failed: %s", bind.framework,
-		                            bind.is_routes ? "" : "_models", bind.path, result->GetError().c_str());
-	}
-
-	// Expected column counts for coercion.
-	const idx_t ncol = bind.is_routes ? 6 : 9;
-	vector<LogicalType> want_types;
-	vector<Identifier> want_names;
-	if (bind.is_routes) {
-		SetRouteReturnTypes(want_types, want_names);
-	} else {
-		SetModelReturnTypes(want_types, want_names);
-	}
-
-	while (true) {
-		auto chunk = result->Fetch();
-		if (!chunk || chunk->size() == 0) {
-			break;
-		}
-		for (idx_t r = 0; r < chunk->size(); r++) {
-			vector<Value> row;
-			row.reserve(ncol);
-			for (idx_t c = 0; c < ncol; c++) {
-				if (c < chunk->ColumnCount()) {
-					row.push_back(CoerceColumn(chunk->GetValue(c, r), want_types[c]));
-				} else {
-					row.push_back(Value(want_types[c]));
-				}
-			}
-			state->rows.push_back(std::move(row));
-		}
+	auto state = make_uniq<FromXGlobalState>(*context.db);
+	EnsureSittingDuck(state->con);
+	state->result = state->con.Query(bind.sql);
+	if (state->result->HasError()) {
+		throw InvalidInputException("%s: extraction failed: %s", bind.call, state->result->GetError());
 	}
 	return std::move(state);
 }
 
-void FromXExec(ClientContext &, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<FromXGlobalState>();
-	if (state.offset >= state.rows.size()) {
+void FromXExec(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+	auto chunk = input.global_state->Cast<FromXGlobalState>().result->Fetch();
+	if (!chunk) {
 		return;
 	}
-	idx_t count = 0;
-	const idx_t ncol = output.ColumnCount();
-	while (state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
-		const auto &row = state.rows[state.offset];
-		for (idx_t c = 0; c < ncol && c < row.size(); c++) {
-			output.SetValue(c, count, row[c]);
+	for (idx_t row = 0; row < chunk->size(); row++) {
+		for (idx_t col = 0; col < output.ColumnCount(); col++) {
+			output.SetValue(col, row, chunk->GetValue(col, row));
 		}
-		state.offset++;
-		count++;
 	}
-	output.SetChildCardinality(count);
+	output.SetChildCardinality(chunk->size());
 }
 
-TableFunction MakeFromXFunction(const string &name, const string &kind) {
-	TableFunction tf(Identifier(name), {LogicalType::VARCHAR, LogicalType::VARCHAR}, FromXExec, FromXBind, FromXInit);
-	tf.function_info = make_shared_ptr<FromXFunctionInfo>(kind);
-	return tf;
+TableFunction MakeFromXFunction(const string &name, bool is_routes) {
+	TableFunction function(Identifier(name), {LogicalType::VARCHAR, LogicalType::VARCHAR}, FromXExec, FromXBind,
+	                       FromXInit);
+	function.function_info = make_shared_ptr<FromXFunctionInfo>(is_routes);
+	return function;
 }
 
 } // namespace
 
 void RegisterQuackapiFromXFunctions(ExtensionLoader &loader) {
-	QuackapiRegister(loader, MakeFromXFunction("quack_from_routes", "routes"));
-	QuackapiRegister(loader, MakeFromXFunction("quack_from_models", "models"));
+	QuackapiRegister(loader, MakeFromXFunction("quack_from_routes", true));
+	QuackapiRegister(loader, MakeFromXFunction("quack_from_models", false));
 }
 
 } // namespace duckdb

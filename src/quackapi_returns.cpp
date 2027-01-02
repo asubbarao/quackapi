@@ -24,16 +24,6 @@ bool TypeKnown(const LogicalType &type) {
 	       type.id() != LogicalTypeId::SQLNULL && type.id() != LogicalTypeId::INVALID;
 }
 
-vector<string> DataNames(const vector<string> &names) {
-	vector<string> result;
-	for (auto &name : names) {
-		if (!QuackapiControlColumns::IsControl(name)) {
-			result.push_back(name);
-		}
-	}
-	return result;
-}
-
 string Names(const vector<string> &names) {
 	return names.empty() ? "none" : StringUtil::Join(names, ", ");
 }
@@ -139,40 +129,43 @@ void QuackapiCheckReturns(QuackapiRoute &route, const QuackapiAnswerColumns &col
 		declared.push_back(column.name);
 		column.open = true;
 	}
+	const QuackapiControlColumns control(columns.names);
+	auto &answered = control.DataColumns();
 	if (!QuackapiAnswersReturns(route.returns, columns)) {
-		throw InvalidInputException("Route \"%s\" declares RETURNS (%s), but its handler answers: %s", route.name,
-		                            Names(declared), Names(DataNames(columns.names)));
-	}
-	idx_t next = 0;
-	for (idx_t i = 0; i < columns.names.size(); i++) {
-		if (QuackapiControlColumns::IsControl(columns.names[i])) {
-			continue;
+		vector<string> names;
+		for (auto index : answered) {
+			names.push_back(columns.names[index]);
 		}
-		auto &column = route.returns[next++];
-		column.open = !TypeKnown(columns.types[i]);
-		if (!column.open && columns.types[i] != column.type) {
+		throw InvalidInputException("Route \"%s\" declares RETURNS (%s), but its handler answers: %s", route.name,
+		                            Names(declared), Names(names));
+	}
+	for (idx_t i = 0; i < answered.size(); i++) {
+		auto &column = route.returns[i];
+		auto &type = columns.types[answered[i]];
+		column.open = !TypeKnown(type);
+		if (!column.open && type != column.type) {
 			throw InvalidInputException(
 			    "Route \"%s\" declares column %s as %s, but its handler answers %s. Change one of them, or cast the "
 			    "column: %s::%s",
-			    route.name, column.name, column.type.ToString(), columns.types[i].ToString(), column.name,
-			    column.type.ToString());
+			    route.name, column.name, column.type.ToString(), type.ToString(), column.name, column.type.ToString());
 		}
 	}
 }
 
 bool QuackapiAnswersReturns(const vector<QuackapiReturnColumn> &returns, const QuackapiAnswerColumns &columns) {
-	idx_t next = 0;
-	for (idx_t i = 0; i < columns.names.size(); i++) {
-		if (QuackapiControlColumns::IsControl(columns.names[i])) {
-			continue;
-		}
-		if (next >= returns.size() || !StringUtil::CIEquals(returns[next].name, columns.names[i]) ||
-		    (!returns[next].open && TypeKnown(columns.types[i]) && columns.types[i] != returns[next].type)) {
+	const QuackapiControlColumns control(columns.names);
+	auto &answered = control.DataColumns();
+	if (answered.size() != returns.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < returns.size(); i++) {
+		auto &type = columns.types[answered[i]];
+		if (!StringUtil::CIEquals(returns[i].name, columns.names[answered[i]]) ||
+		    (!returns[i].open && TypeKnown(type) && type != returns[i].type)) {
 			return false;
 		}
-		next++;
 	}
-	return next == returns.size();
+	return true;
 }
 
 void QuackapiCheckNotNull(const vector<QuackapiReturnColumn> &returns, const vector<idx_t> &columns, DataChunk &chunk) {

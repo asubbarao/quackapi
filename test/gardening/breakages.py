@@ -10,7 +10,7 @@ TEST is a .test file, or a Python test that needs nothing but the two programs. 
 each `if`, each simple statement and each `return true/false` in a switch read from $QMUT, so nothing is compiled again.
 
 What goes unnoticed is often fine (limits, clean-up, messages). Look for a test that claims something and passes while
-just that is broken. Every run has its own loopback, so ports never clash; that needs Linux and root.
+just that is broken. Every run has its own loopback, so ports never clash, and ends with its children; that needs Linux and root.
 """
 
 import fcntl
@@ -175,7 +175,17 @@ def run(test, number=0, coverage=None, limit=300):
         env["QMUT_COV"] = coverage
     hold = slot()
     with tempfile.TemporaryDirectory(prefix="breakages", ignore_cleanup_errors=True) as home:
-        inside = ["unshare", "-n", "bash", "-c", 'ip link set lo up; exec "$@"', "x", *command]
+        inside = [
+            "unshare",
+            "-npf",
+            "--kill-child",
+            "--mount-proc",
+            "bash",
+            "-c",
+            'ip link set lo up; exec "$@"',
+            "x",
+            *command,
+        ]
         try:
             done = subprocess.run(
                 inside, cwd=ROOT, env=env | {"HOME": home, "TMPDIR": home}, capture_output=True, timeout=limit

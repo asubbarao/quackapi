@@ -219,18 +219,31 @@ SELECT * FROM quackapi_serve({FEW_FILES_PORT}, host := '127.0.0.1', access_log :
         process.wait()
 
 
+def admitted():
+    """A connection that the server answers. Connections of earlier tests count until the server has seen them close."""
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            client = Client()
+            check(client.get("/hello")[0] == 200, "connection within the limit")
+            return client
+        except (EOFError, ConnectionError):
+            check(time.monotonic() < deadline, "no connection within the limit was admitted")
+            time.sleep(0.05)
+
+
 def test_admission_limit():
-    clients = [Client() for _ in range(2 + 20)]
-    for client in clients:
-        check(client.get("/hello")[0] == 200, "connection within the limit")
+    clients = [admitted() for _ in range(2 + 20)]
     check(Client().closed(), "connection past worker_threads + max_pending_requests")
+    for client in clients:
+        client.socket.close()
 
 
 def test_stop_answers_running_requests(process):
-    client = Client()
+    client = admitted()
     client.send("/sleep")
     time.sleep(0.3)
-    idle = Client()
+    idle = admitted()
     answers = []
     reader = threading.Thread(target=lambda: answers.append(client.read()))
     reader.start()
@@ -281,7 +294,6 @@ SELECT * FROM quackapi_serve({DEFAULTS_PORT}, host := '127.0.0.1', access_log :=
         wait_for_server(process, PORT)
         wait_for_server(process, DEFAULTS_PORT)
         for test in (
-            test_admission_limit,  # first, because it counts every open connection
             test_idle_connections_do_not_hold_workers,
             test_pipelined_requests,
             test_errors_keep_the_connection,
@@ -296,6 +308,8 @@ SELECT * FROM quackapi_serve({DEFAULTS_PORT}, host := '127.0.0.1', access_log :=
             print("ok", test.__name__, flush=True)
         test_connections_leave_files_for_the_database(sys.argv[1], extension)
         print("ok test_connections_leave_files_for_the_database", flush=True)
+        test_admission_limit()
+        print("ok test_admission_limit", flush=True)
         test_stop_answers_running_requests(process)
         print("ok test_stop_answers_running_requests", flush=True)
     finally:
