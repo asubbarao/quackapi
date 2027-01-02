@@ -1,0 +1,35 @@
+#
+# Puts bench/site, the benchmark results page, on https://asubbarao.github.io/quackapi/.
+# Runs when a change to bench/site reaches main. A merge commit with [skip ci] doesn't start it:
+# then use Actions > Results page > Run workflow.
+#
+name: Results page
+on:
+  push:
+    branches: [main]
+    paths: ['bench/site/**', '.github/workflows/Pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: bench/site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: bench/site
+      - id: publish
+        uses: actions/deploy-pages@v5

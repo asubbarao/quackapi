@@ -9,7 +9,7 @@ git clone https://github.com/asubbarao/bench-runner ../bench-runner
 ../bench-runner/bench-runner run bench --tests "test = 'json'" --servers "backend = 'duckdb' AND kind = 'compare'"
 ```
 
-The latest full comparison is in [RESULTS.md](RESULTS.md).
+The latest full comparison is in [RESULTS.md](RESULTS.md). The same run as a page with charts: [asubbarao.github.io/quackapi](https://asubbarao.github.io/quackapi/), kept in [site/](site/index.html) and published when a change to it reaches main.
 
 ## What may be published
 
@@ -49,6 +49,17 @@ LOAD_CANDIDATE="'/tmp/new/quackapi.duckdb_extension'" CANDIDATE_LABEL='my change
 ```
 
 To put the change on the results page, add a row to `project_fixes` in `pages.sql` with the name of that run.
+
+## Check that a change costs no speed
+
+`check_speed.sh` runs an old and a new build side by side on seven tests of DuckDB routes, and ends with exit code 3 if one is clearly more than 3% slower.
+It takes about ten minutes. CI runs it on every pull request, against the newest build of main. The label `skip speed check` turns it off for a pull request that is meant to cost speed.
+
+```bash
+OHA_BIN=oha bench/check_speed.sh DUCKDB OLD_EXTENSION NEW_EXTENSION ../bench-runner/bench-runner
+```
+
+Small slowdowns get past it, so a full run still decides what is published.
 
 ## Check the answers
 
