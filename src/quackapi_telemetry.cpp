@@ -453,40 +453,21 @@ private:
 // A DuckDB table
 //===--------------------------------------------------------------------===//
 
-vector<string> SplitTableName(const string &table) {
-	vector<string> parts = StringUtil::Split(table, '.');
-	for (auto &part : parts) {
-		StringUtil::Trim(part);
-	}
+QualifiedName ParseTableName(const string &table) {
+	auto parts = StringUtil::Split(table, '.');
 	if (parts.empty() || parts.size() > 3) {
 		throw InvalidInputException("access_log table must be a table, schema.table, or database.schema.table");
 	}
 	for (auto &part : parts) {
+		StringUtil::Trim(part);
 		if (part.empty()) {
 			throw InvalidInputException("access_log table name contains an empty identifier");
 		}
 	}
-	return parts;
-}
-
-unique_ptr<TableDescription> TableInfo(Connection &con, const vector<string> &parts) {
-	if (parts.size() == 1) {
-		return con.TableInfo(Identifier(parts[0]));
-	}
-	if (parts.size() == 2) {
-		return con.TableInfo(Identifier(parts[0]), Identifier(parts[1]));
-	}
-	return con.TableInfo(Identifier(parts[0]), Identifier(parts[1]), Identifier(parts[2]));
-}
-
-unique_ptr<Appender> TableAppender(Connection &con, const vector<string> &parts) {
-	if (parts.size() == 1) {
-		return make_uniq<Appender>(con, Identifier(parts[0]));
-	}
-	if (parts.size() == 2) {
-		return make_uniq<Appender>(con, Identifier(parts[0]), Identifier(parts[1]));
-	}
-	return make_uniq<Appender>(con, Identifier(parts[0]), Identifier(parts[1]), Identifier(parts[2]));
+	const auto count = parts.size();
+	return QualifiedName(count > 2 ? Identifier(parts[0]) : Identifier::InvalidCatalog(),
+	                     count > 1 ? Identifier(parts[count - 2]) : Identifier::DefaultSchema(),
+	                     Identifier(parts[count - 1]));
 }
 
 class TableTarget final : public BatchTarget {
@@ -511,26 +492,26 @@ public:
 
 	void Export(const vector<QuackapiRequestRecord> &batch) override {
 		static std::mutex write_mutex;
-		const auto parts = SplitTableName(table);
+		const auto name = ParseTableName(table);
 		std::lock_guard<std::mutex> write_lock(write_mutex);
 		auto db = db_ptr.lock();
 		if (!db) {
 			throw InvalidInputException("database is shutting down");
 		}
 		Connection con(*db);
-		auto info = TableInfo(con, parts);
+		auto info = con.TableInfo(name.Catalog(), name.Schema(), name.Name());
 		if (!info) {
 			throw CatalogException("access_log table \"%s\" does not exist", table);
 		}
 		// Log rows must not make every cached answer from the same database stale.
 		QuackapiState::Get(*db).ResponseCache().WatchOneTable(con, info->qualified_name);
-		auto appender = TableAppender(con, parts);
-		appender->ClearColumns();
+		Appender appender(con, name.Catalog(), name.Schema(), name.Name());
+		appender.ClearColumns();
 		vector<reference<const QuackapiRequestColumn>> selected;
 		for (auto &candidate : QuackapiRequestColumns()) {
 			for (auto &column : info->columns) {
 				if (!column.Generated() && StringUtil::CIEquals(column.Name().GetIdentifierName(), candidate.name)) {
-					appender->AddColumn(column.Name());
+					appender.AddColumn(column.Name());
 					selected.push_back(candidate);
 					break;
 				}
@@ -540,13 +521,13 @@ public:
 			throw InvalidInputException("access_log table has no recognized request columns");
 		}
 		for (auto &entry : batch) {
-			appender->BeginRow();
+			appender.BeginRow();
 			for (auto &column : selected) {
-				appender->Append(column.get().value(entry));
+				appender.Append(column.get().value(entry));
 			}
-			appender->EndRow();
+			appender.EndRow();
 		}
-		appender->Flush();
+		appender.Flush();
 	}
 
 private:
