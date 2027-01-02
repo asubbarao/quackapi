@@ -125,6 +125,9 @@ SELECT status, headers['Location'] FROM quackapi_request('GET', '/a/b/?r=x%20y')
 # middleware or the request log.
 # ---------------------------------------------------------------------------
 statement ok
+CREATE ROUTE hostile_list POST '/hostile/list' BODY TYPE '["INTEGER"]' AS SELECT array_length($body) AS n;
+
+statement ok
 CREATE MIDDLEWARE hostile_seen BEFORE AS
   SELECT true AS allow WHERE $path IS NOT NULL AND $headers_json IS NOT NULL AND $query_json IS NOT NULL;
 

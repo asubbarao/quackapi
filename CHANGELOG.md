@@ -8,12 +8,8 @@ What changed for people who use quackapi, newest first. Numbers in brackets are 
 
 - `quackapi_selfdispatch` over the rows of a query often ran one statement less at once than DuckDB has threads: one after
   another with two threads.
-- What the rules of a MySQL or SQLite table refuse answered 500. A duplicate key and, in MySQL, a foreign key answer 409
-  now, `NOT NULL` and `CHECK` 422, as for a table of DuckDB. `NOT NULL` in PostgreSQL names the column.
 - A body that is the file of a `PARAM ... FILE` answered 500 when its `Content-Type` held bytes that are not UTF-8 after
   the media type. The file arrives, and its `content_type` is NULL.
-- The fields of a route in GraphQL were `Int` for numbers that do not fit it, such as the `sum()` of whole numbers. They
-  are `BigInt`, and have the format `bigint` or `uint64` in the OpenAPI document.
 
 ## 0.4.1 (2026-12-31)
 

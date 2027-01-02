@@ -56,7 +56,13 @@ static Value HeadersValue(const QuackapiRequestRecord &record) {
 	if (!record.headers_logged) {
 		return Value();
 	}
-	return QuackapiTextMap({record.headers.begin(), record.headers.end()});
+	vector<Value> keys;
+	vector<Value> values;
+	for (auto &header : record.headers) {
+		keys.emplace_back(header.first);
+		values.emplace_back(header.second);
+	}
+	return Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values));
 }
 
 static Value PathValue(const QuackapiRequestRecord &record) {
@@ -453,21 +459,40 @@ private:
 // A DuckDB table
 //===--------------------------------------------------------------------===//
 
-QualifiedName ParseTableName(const string &table) {
-	auto parts = StringUtil::Split(table, '.');
+vector<string> SplitTableName(const string &table) {
+	vector<string> parts = StringUtil::Split(table, '.');
+	for (auto &part : parts) {
+		StringUtil::Trim(part);
+	}
 	if (parts.empty() || parts.size() > 3) {
 		throw InvalidInputException("access_log table must be a table, schema.table, or database.schema.table");
 	}
 	for (auto &part : parts) {
-		StringUtil::Trim(part);
 		if (part.empty()) {
 			throw InvalidInputException("access_log table name contains an empty identifier");
 		}
 	}
-	const auto count = parts.size();
-	return QualifiedName(count > 2 ? Identifier(parts[0]) : Identifier::InvalidCatalog(),
-	                     count > 1 ? Identifier(parts[count - 2]) : Identifier::DefaultSchema(),
-	                     Identifier(parts[count - 1]));
+	return parts;
+}
+
+unique_ptr<TableDescription> TableInfo(Connection &con, const vector<string> &parts) {
+	if (parts.size() == 1) {
+		return con.TableInfo(Identifier(parts[0]));
+	}
+	if (parts.size() == 2) {
+		return con.TableInfo(Identifier(parts[0]), Identifier(parts[1]));
+	}
+	return con.TableInfo(Identifier(parts[0]), Identifier(parts[1]), Identifier(parts[2]));
+}
+
+unique_ptr<Appender> TableAppender(Connection &con, const vector<string> &parts) {
+	if (parts.size() == 1) {
+		return make_uniq<Appender>(con, Identifier(parts[0]));
+	}
+	if (parts.size() == 2) {
+		return make_uniq<Appender>(con, Identifier(parts[0]), Identifier(parts[1]));
+	}
+	return make_uniq<Appender>(con, Identifier(parts[0]), Identifier(parts[1]), Identifier(parts[2]));
 }
 
 class TableTarget final : public BatchTarget {
@@ -492,26 +517,26 @@ public:
 
 	void Export(const vector<QuackapiRequestRecord> &batch) override {
 		static std::mutex write_mutex;
-		const auto name = ParseTableName(table);
+		const auto parts = SplitTableName(table);
 		std::lock_guard<std::mutex> write_lock(write_mutex);
 		auto db = db_ptr.lock();
 		if (!db) {
 			throw InvalidInputException("database is shutting down");
 		}
 		Connection con(*db);
-		auto info = con.TableInfo(name.Catalog(), name.Schema(), name.Name());
+		auto info = TableInfo(con, parts);
 		if (!info) {
 			throw CatalogException("access_log table \"%s\" does not exist", table);
 		}
 		// Log rows must not make every cached answer from the same database stale.
 		QuackapiState::Get(*db).ResponseCache().WatchOneTable(con, info->qualified_name);
-		Appender appender(con, name.Catalog(), name.Schema(), name.Name());
-		appender.ClearColumns();
+		auto appender = TableAppender(con, parts);
+		appender->ClearColumns();
 		vector<reference<const QuackapiRequestColumn>> selected;
 		for (auto &candidate : QuackapiRequestColumns()) {
 			for (auto &column : info->columns) {
 				if (!column.Generated() && StringUtil::CIEquals(column.Name().GetIdentifierName(), candidate.name)) {
-					appender.AddColumn(column.Name());
+					appender->AddColumn(column.Name());
 					selected.push_back(candidate);
 					break;
 				}
@@ -521,13 +546,13 @@ public:
 			throw InvalidInputException("access_log table has no recognized request columns");
 		}
 		for (auto &entry : batch) {
-			appender.BeginRow();
+			appender->BeginRow();
 			for (auto &column : selected) {
-				appender.Append(column.get().value(entry));
+				appender->Append(column.get().value(entry));
 			}
-			appender.EndRow();
+			appender->EndRow();
 		}
-		appender.Flush();
+		appender->Flush();
 	}
 
 private:
@@ -567,11 +592,11 @@ public:
 
 	void Export(const vector<QuackapiRequestRecord> &batch) override {
 		const auto body = QuackapiTracesJson(batch, service_name, service_version);
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(EXPORT_TIMEOUT_SECONDS);
-		auto result = Post(body, deadline);
+		QuackapiSetCurrentDeadline(std::chrono::steady_clock::now() + std::chrono::seconds(EXPORT_TIMEOUT_SECONDS));
+		auto result = Post(body);
 		if (!result.request_error.empty()) {
 			// A kept-alive connection that the collector closed meanwhile costs one more try.
-			result = Post(body, deadline);
+			result = Post(body);
 		}
 		if (!result.request_error.empty()) {
 			throw IOException(result.request_error);
@@ -586,7 +611,7 @@ private:
 	//! Also how long stopping a server can wait for a collector that does not answer.
 	static constexpr int64_t EXPORT_TIMEOUT_SECONDS = 5;
 
-	QuackapiHttpFetchResult Post(const string &body, std::chrono::steady_clock::time_point deadline) const {
+	QuackapiHttpFetchResult Post(const string &body) const {
 		QuackapiHttpRequest request;
 		request.method = "POST";
 		request.url = url;
@@ -594,13 +619,13 @@ private:
 		request.content_type = "application/json";
 		request.headers = headers;
 		if (StringUtil::StartsWith(url, "http://")) {
-			return QuackapiHttpFetch::SendPlain(request, deadline);
+			return QuackapiHttpFetch::SendPlain(request);
 		}
 		auto db = db_ptr.lock();
 		if (!db) {
 			throw InvalidInputException("database is shutting down");
 		}
-		return QuackapiHttpFetch::Send(*db, request, deadline);
+		return QuackapiHttpFetch::Send(*db, request);
 	}
 
 	const weak_ptr<DatabaseInstance> db_ptr;

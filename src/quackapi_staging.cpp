@@ -6,12 +6,24 @@
 #include "duckdb/main/database.hpp"
 
 #include "quackapi_auth.hpp"
+#include "quackapi_login.hpp"
+#include "quackapi_middleware.hpp"
 #include "quackapi_state.hpp"
 
 namespace duckdb {
 
 static thread_local QuackapiRequestDefinitions *current_request = nullptr;
 static thread_local QuackapiStaging *current_staging = nullptr;
+
+QuackapiDefinitionCopy::QuackapiDefinitionCopy(DatabaseInstance &db)
+    : state(make_uniq<QuackapiState>()), middlewares(make_uniq<QuackapiMiddlewareRegistry>()),
+      logins(QuackapiCopyLogins(db)) {
+	state->CopyDefinitions(QuackapiState::Get(db));
+	middlewares->CopyDefinitions(QuackapiMiddlewareRegistry::Get(db));
+}
+
+QuackapiDefinitionCopy::~QuackapiDefinitionCopy() {
+}
 
 void QuackapiDefinitionGate::Close() {
 	std::lock_guard<std::mutex> lock(mutex);
@@ -32,7 +44,7 @@ void QuackapiDefinitionGate::Open() {
 	changed.notify_all();
 }
 
-void QuackapiDefinitionGate::Retire(std::shared_ptr<QuackapiState> old) {
+void QuackapiDefinitionGate::Retire(std::unique_ptr<QuackapiDefinitionCopy> old) {
 	std::lock_guard<std::mutex> lock(mutex);
 	current->old = std::move(old);
 	current->is_retired = true;
@@ -107,7 +119,15 @@ QuackapiState *QuackapiRequestDefinitions::Old(const QuackapiState &state) {
 	if (!current_request || !current_request->view->is_retired || &current_request->gate->live != &state) {
 		return nullptr;
 	}
-	return current_request->view->old.get();
+	return current_request->view->old->state.get();
+}
+
+QuackapiMiddlewareRegistry *QuackapiRequestDefinitions::Old(const QuackapiMiddlewareRegistry &registry) {
+	if (!current_request || !current_request->view->is_retired) {
+		return nullptr;
+	}
+	auto old = current_request->view->old->middlewares.get();
+	return old == &registry ? nullptr : old;
 }
 
 QuackapiRequestDefinitions *QuackapiRequestDefinitions::Current() {
@@ -118,7 +138,7 @@ void QuackapiRequestDefinitions::Continue(QuackapiRequestDefinitions *request) {
 	current_request = request;
 }
 
-QuackapiStaging::QuackapiStaging(DatabaseInstance &db_p, Connection &connection_p, QuackapiState &copy_p)
+QuackapiStaging::QuackapiStaging(DatabaseInstance &db_p, Connection &connection_p, QuackapiDefinitionCopy &copy_p)
     : db(db_p), connection(connection_p), copy(copy_p) {
 	current_staging = this;
 }

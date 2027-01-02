@@ -15,7 +15,7 @@ statement ok
 CREATE ROUTE gone GET '/gone' FORMAT PARQUET EMPTY STATUS 404 AS SELECT 1 AS a WHERE false;
 
 statement ok
-CREATE ROUTE big GET '/big' AS SELECT i, repeat('x', 1000) AS s, 'a=1' AS set_cookie FROM range(100) t(i);
+CREATE ROUTE big GET '/big' AS SELECT i, repeat('x', 1000) AS s FROM range(100) t(i);
 
 statement ok
 CREATE ROUTE slow GET '/slow' AS SELECT sum(a.range * b.range) AS s FROM range(1000000) a, range(1000000) b;
@@ -23,39 +23,83 @@ CREATE ROUTE slow GET '/slow' AS SELECT sum(a.range * b.range) AS s FROM range(1
 statement ok
 CREATE ROUTE run POST '/run' PARAM sql VARCHAR AS $sql;
 
-# No rows. Arrow and Parquet still name their columns: quackapi_post_typed_rows.test.
+# No rows
 
 query III
-SELECT status, content_type, rtrim(decode(body), chr(10)) FROM quackapi_request('GET', '/none', headers := MAP{'Accept': 'text/csv'});
+SELECT status, content_type, octet_length(body) > 0 FROM quackapi_request('GET', '/none', headers := MAP{'Accept': 'application/vnd.apache.parquet'});
 ----
-200	text/csv; charset=utf-8	a
+200	application/vnd.apache.parquet	true
 
 query III
-SELECT status, content_type, decode(body) FROM quackapi_request('GET', '/none', headers := MAP{'Accept': 'application/json'});
+SELECT status, content_type, octet_length(body) > 0 FROM quackapi_request('GET', '/none', headers := MAP{'Accept': 'application/vnd.apache.arrow.stream'});
 ----
-200	application/json	[]
+200	application/vnd.apache.arrow.stream	true
+
+query III
+SELECT status, content_type, octet_length(body) > 0 FROM quackapi_request('GET', '/none', headers := MAP{'Accept': 'text/csv'});
+----
+200	text/csv; charset=utf-8	true
+
+query III
+SELECT status, content_type, octet_length(body) > 0 FROM quackapi_request('GET', '/none', headers := MAP{'Accept': 'application/json'});
+----
+200	application/json	true
 
 query III
 SELECT status, content_type, decode(body) FROM quackapi_request('GET', '/gone');
 ----
 404	application/json	{"detail":"Not Found"}
 
-# Over the limit and past the deadline. The cookie of the rows goes with them.
-foreach accept application/vnd.apache.parquet application/vnd.apache.arrow.stream application/x-ndjson text/csv application/json
-
-query III
-SELECT status, decode(body), headers['Set-Cookie'] FROM quackapi_request('GET', '/big', max_response_bytes := 1000, headers := MAP{'Accept': '{accept}'});
-----
-507	{"detail":"Response exceeds configured byte limit"}	NULL
+# Over the limit
 
 query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/slow', query_timeout_ms := 200, headers := MAP{'Accept': '{accept}'});
+SELECT status, decode(body) FROM quackapi_request('GET', '/big', max_response_bytes := 1000, headers := MAP{'Accept': 'application/vnd.apache.parquet'});
+----
+507	{"detail":"Response exceeds configured byte limit"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/big', max_response_bytes := 1000, headers := MAP{'Accept': 'application/vnd.apache.arrow.stream'});
+----
+507	{"detail":"Response exceeds configured byte limit"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/big', max_response_bytes := 1000, headers := MAP{'Accept': 'text/csv'});
+----
+507	{"detail":"Response exceeds configured byte limit"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/big', max_response_bytes := 1000, headers := MAP{'Accept': 'application/json'});
+----
+507	{"detail":"Response exceeds configured byte limit"}
+
+# Past the deadline
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/slow', query_timeout_ms := 200, headers := MAP{'Accept': 'application/vnd.apache.parquet'});
 ----
 504	{"detail":"Query execution deadline exceeded"}
 
-endloop
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/slow', query_timeout_ms := 200, headers := MAP{'Accept': 'application/vnd.apache.arrow.stream'});
+----
+504	{"detail":"Query execution deadline exceeded"}
 
-# A route that runs its callers' SQL: none, an empty one, and a statement without rows
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/slow', query_timeout_ms := 200, headers := MAP{'Accept': 'application/json'});
+----
+504	{"detail":"Query execution deadline exceeded"}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":"SELECT sum(a.range * b.range) AS s FROM range(1000000) a, range(1000000) b"}', query_timeout_ms := 200);
+----
+504	{"detail":"Query execution deadline exceeded"}
+
+# SQL that is missing, empty or of a statement without rows
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{}');
+----
+422	{"detail":[{"loc":["body","sql"],"msg":"Field required","type":"missing"}]}
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":null}');
@@ -68,6 +112,16 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":""}');
 422	{"detail":[{"loc":["body","sql"],"msg":"No statement to execute","type":"value_error"}]}
 
 query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":";"}');
+----
+422	{"detail":[{"loc":["body","sql"],"msg":"No statement to execute","type":"value_error"}]}
+
+query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":"BEGIN"}');
 ----
 200	[]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/run', '{"sql":"SELECT 1 AS a; SELECT 2 AS b"}');
+----
+200	[{"b":2}]

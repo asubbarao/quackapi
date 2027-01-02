@@ -31,17 +31,6 @@ struct GraphqlError {
 	string ToJson() const;
 };
 
-//! The item with this name, or null.
-template <class T>
-const T *GraphqlFind(const vector<T> &items, const string &name) {
-	for (auto &item : items) {
-		if (item.name == name) {
-			return &item;
-		}
-	}
-	return nullptr;
-}
-
 //! Ends the request with these errors.
 class GraphqlException : public std::runtime_error {
 public:
@@ -105,13 +94,11 @@ struct GraphqlValue {
 	bool IsNull() const {
 		return kind == GraphqlValueKind::NULL_VALUE;
 	}
+	const GraphqlValue *Find(const string &field) const;
 	//! As GraphQL text, for messages and to compare two values.
 	string ToString() const;
 	string ToJson() const;
 };
-
-//! The value under this name, or null.
-const GraphqlValue *GraphqlFindValue(const vector<std::pair<string, GraphqlValue>> &values, const string &name);
 
 struct GraphqlArgument {
 	string name;
@@ -170,6 +157,8 @@ struct GraphqlDefinition {
 struct GraphqlDocument {
 	vector<GraphqlDefinition> operations;
 	vector<GraphqlDefinition> fragments;
+
+	const GraphqlDefinition *FindFragment(const string &name) const;
 };
 
 //! Throws GraphqlException for text that is not a GraphQL document.
@@ -179,5 +168,8 @@ GraphqlTypeRef GraphqlParseType(const string &text);
 
 //! /[_A-Za-z][_0-9A-Za-z]*/
 bool GraphqlIsName(const string &text);
+
+//! `text` as a JSON string.
+string GraphqlQuoteJson(const string &text);
 
 } // namespace duckdb

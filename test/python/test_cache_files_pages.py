@@ -1,5 +1,5 @@
 """Check over real sockets what quackapi_request cannot show: cached answers under concurrent writes, static files with
-ranges, JSON arrays sent while the query runs, compressed streams, and what happens when a server stops.
+ranges, JSON arrays sent while the query runs, compressed streams, pages, and what happens when a server stops.
 
 Usage: python test/python/test_cache_files_pages.py DUCKDB_BINARY QUACKAPI_EXTENSION
 """
@@ -54,7 +54,9 @@ CREATE ROUTE brief GET '/brief' CACHE TTL '1s' AS SELECT sum(sin(a.range * b.ran
 CREATE ROUTE sleepy GET '/sleepy' AS SELECT count(*) AS n FROM range(200000000000);
 CREATE ROUTE big GET '/big' WITH (stream := true) AS SELECT i, 'name ' || i AS name FROM range($n::BIGINT) t(i);
 CREATE ROUTE page GET '/page' WITH (stream := true) AS SELECT '<p>' || i || '</p>' AS html FROM range(3) t(i);
+CREATE ROUTE paged GET '/paged' PAGINATE BY id LIMIT 7 AS SELECT i AS id FROM range(50) t(i) WHERE i % 2 = $odd::INTEGER;
 CREATE STATIC files '/files' FROM '{folder}';
+CREATE STATIC nested '/files/nested' FROM '{folder}' REQUIRE keys;
 CREATE ROUTE clear POST '/clear' AS SELECT cleared FROM quackapi_clear_cache();
 CREATE GROUP closed WITH (prefix = '/closed');
 CREATE MIDDLEWARE refuse AFTER GROUP closed AS SELECT false AS allow, 403 AS status, '{{"detail":"no"}}' AS body;
@@ -107,6 +109,10 @@ def check_cache():
         thread.join()
     check(len(answers) == 8 and len(set(answers)) == 1, answers)
 
+    etag = get("/slow?k=1").getheader("ETag")
+    response = get("/slow?k=1", {"If-None-Match": etag})
+    check((response.status, response.read()) == (304, b""), response.status)
+
     # An answer that was under way when somebody cleared the cache is not kept.
     running = threading.Thread(target=lambda: get("/slow?k=2").read())
     running.start()
@@ -134,7 +140,7 @@ def check_files(folder):
         os.symlink(outside, Path(folder, "link.txt"))
         os.symlink("/etc", Path(folder, "etc"))
         os.mkfifo(Path(folder, "pipe"))
-        for path in ("link.txt", "etc/passwd", "pipe"):
+        for path in ("link.txt", "etc/passwd", "pipe", "../" + outside.name, "%2e%2e/" + outside.name):
             check(get("/files/" + path).status == 404, path)
     finally:
         outside.unlink()
@@ -177,11 +183,21 @@ def check_files(folder):
     ):
         response = get("/counter", {"Accept": text})
         check(response.status == 200 and response.read().startswith(b'[{"n":'), (text, response.status))
+    response = get("/files/data.bin", {"If-None-Match": etag})
+    check((response.status, response.read()) == (304, b""), "304")
     response = get("/files/data.bin", method="HEAD")
     check((response.getheader("Content-Length"), response.read()) == ("5000000", b""), response.getheaders())
     check(get("/private/data.bin", {"Range": "bytes=0-9"}).status == 401, "a range needs the sign-in too")
     check(get("/private/data.bin", {"Range": "bytes=0-9", **KEY}).read() == data[:10], "signed in")
 
+    check(get("/files/nested/data.bin").status == 401, "a folder inside a public one")
+    for path in (
+        "/files//nested/data.bin",
+        "//files/nested/data.bin",
+        "/files/nested//data.bin",
+        "/files/%2Fnested/data.bin",
+    ):
+        check(get(path).status in (401, 404), path)
     response = get("/closed/f/data.bin")
     check((response.status, response.read()) == (403, b'{"detail":"no"}'), "refused after a large file was found")
 
@@ -238,6 +254,18 @@ def check_streams(pid):
         print("no zstd program, so the zstd stream was not decoded")
 
 
+def check_pages():
+    ids, query = [], "?odd=1"
+    for _ in range(10):
+        response = get("/paged" + query)
+        ids += [row["id"] for row in json.loads(response.read())]
+        link = response.getheader("Link")
+        if not link:
+            break
+        query = re.fullmatch(r'<(\?[^>]*)>; rel="next"', link)[1]
+    check(ids == list(range(1, 50, 2)), ids)
+
+
 def main():
     binary, extension = sys.argv[1:3]
     with tempfile.TemporaryDirectory() as folder:
@@ -261,6 +289,7 @@ def main():
             check_cache()
             check_files(folder)
             check_streams(server.pid)
+            check_pages()
 
             # A stop waits for running requests, but not longer than drain_timeout_sec, and then runs the hooks.
             answer = []
@@ -286,7 +315,7 @@ def main():
         finally:
             server.kill()
             server.wait()
-    print("Cache, files, streams and stopping: ok")
+    print("Cache, files, streams, pages and stopping: ok")
 
 
 if __name__ == "__main__":

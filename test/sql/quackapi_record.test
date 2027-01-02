@@ -309,7 +309,7 @@ statement ok
 FROM quackapi_record_stop();
 
 # Places that a secret can also be in: an API key's own query parameter, text, a redirect, a declared header, a number
-# under the name token, JSON inside a query, and a body or header that repeats what the query or the path called a token.
+# under the name token, JSON inside a query, and a body that repeats what the query called a token.
 statement ok
 CREATE AUTH members AS API_KEY (QUERY 'member');
 
@@ -371,12 +371,6 @@ CREATE ROUTE find_copy POST '/find-copy' AS SELECT $note AS note;
 statement ok
 FROM quackapi_request('POST', '/find-copy?token=leak-10', '{"note": "leak-10"}');
 
-statement ok
-CREATE ROUTE redeem POST '/redeem/:gift_token' PARAM seen HEADER AS SELECT $note AS note, $seen AS seen;
-
-statement ok
-FROM quackapi_request('POST', '/redeem/leak-11', '{"note": "leak-11"}', headers := MAP {'Seen': 'leak-11'});
-
 query I
 SELECT route FROM quackapi_recorded() AS r WHERE regexp_matches(r::VARCHAR, 'leak|48392017') ORDER BY route;
 ----
@@ -393,4 +387,3 @@ relay	NULL	NULL	[{"n":1}]	NULL
 verify	NULL	{"token":"[left out]"}	[{"login_token":"[left out]","token_count":7}]	NULL
 find	q=%7B%22password%22:%22%5Bleft+out%5D%22,%22size%22:1%7D	NULL	[{"q":"{\"password\":\"[left out]\",\"size\":1}"}]	NULL
 find_copy	token=%5Bleft+out%5D	{"note":"[left out]"}	[{"note":"[left out]"}]	NULL
-redeem	NULL	{"note":"[left out]"}	[{"note":"[left out]","seen":"[left out]"}]	NULL

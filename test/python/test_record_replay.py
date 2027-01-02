@@ -16,6 +16,7 @@ import urllib.request
 PORT = 29383
 CLIENTS = 8
 MAX_BYTES = 200_000
+SECRET = "hunter2-hunter2"
 
 
 def check(condition, message):
@@ -50,7 +51,11 @@ def send(path, body=None):
     request = urllib.request.Request(
         f"http://127.0.0.1:{PORT}{path}",
         data=None if body is None else json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "Accept-Encoding": "gzip"},
+        headers={
+            "Content-Type": "application/json",
+            "Accept-Encoding": "gzip",
+            "Authorization": f"Bearer {SECRET}",
+        },
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         return response.status
@@ -72,7 +77,7 @@ class Writers:
         number = self.first + client
         try:
             while not self.stopped.is_set():
-                check(send("/numbers", {"n": number}) == 201, "The insert failed")
+                check(send("/numbers", {"n": number, "password": SECRET}) == 201, "The insert failed")
                 self.written.append(number)
                 if self.count_too:
                     check(send("/count") == 200, "The count failed")
@@ -114,6 +119,8 @@ def main():
     recorded = shell.query("SELECT count(*) AS n, count(DISTINCT id) AS ids FROM quackapi_recorded()")[0]
     check(recorded["n"] == recorded["ids"] == status["requests"], f"{recorded} is not {status}")
     check(status["requests"] + status["dropped"] == 2 * len(writers.written), f"Requests are missing: {status}")
+    leaks = shell.query(f"SELECT count(*) AS n FROM quackapi_recorded() r WHERE contains(r::VARCHAR, '{SECRET}')")
+    check(leaks == [{"n": 0}], "A secret was recorded")
 
     # Replays that write, while others write to the real database.
     shell.query("FROM quackapi_record(routes := ['count'])")

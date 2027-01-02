@@ -47,8 +47,9 @@ struct QuackapiDelivery {
 	int32_t attempt = 0;
 	//! The job's own, which can differ from the queue's.
 	int32_t max_attempts = 0;
+	int32_t priority = 0;
 	//! While this exists, the job is not taken for one whose worker is gone, whatever the clock says
-	//! (QuackapiHeldJobs). Empty for a worker outside this process, which has the job until its lease ends.
+	//! (QuackapiHeldJobs).
 	std::shared_ptr<void> held;
 };
 
@@ -66,18 +67,21 @@ int64_t QuackapiInsertJob(Connection &con, const QuackapiQueue &queue, const str
 //! Makes a job dead that has not ended, whoever holds it, and runs `also` in the same transaction. False when it had
 //! ended.
 bool QuackapiCancelJob(DatabaseInstance &db, int64_t job_id, const string &error, const quackapi_delivery_step_t &also);
-//! Claims at most `count` jobs that are due and meet `condition`, SQL over the columns of quackapi_jobs: those of the
-//! highest priority, and of those the oldest.
+//! Claims the job of the highest priority, and of those the oldest, that is due and meets `condition`, SQL over the
+//! columns of quackapi_jobs.
+bool QuackapiClaimJob(DatabaseInstance &db, const QuackapiQueue &queue, const string &condition,
+                      QuackapiDelivery &delivery);
+//! The same for at most `count` jobs.
 vector<QuackapiDelivery> QuackapiClaimJobs(DatabaseInstance &db, const QuackapiQueue &queue, const string &condition,
                                            int32_t count);
 //! Marks the job done. False when the delivery is void; `also` did not run then.
 bool QuackapiFinishJob(DatabaseInstance &db, const QuackapiDelivery &delivery, const quackapi_delivery_step_t &also);
-//! Puts the job back after the queue's backoff, or makes it dead when `retry` is false or its attempts are used up.
-//! Returns 'pending', 'dead', or 'stale' when the delivery is void.
+//! Puts the job back after `delay_sec` (negative: the queue's backoff), or makes it dead when `retry` is false or its
+//! attempts are used up. Returns 'pending', 'dead', or 'stale' when the delivery is void.
 string QuackapiFailJob(DatabaseInstance &db, const QuackapiDelivery &delivery, bool retry, const string &error,
-                       const quackapi_delivery_step_t &when_dead = nullptr);
+                       int32_t delay_sec = -1, const quackapi_delivery_step_t &when_dead = nullptr);
 //! Puts back a job that was interrupted through no fault of its own. The attempt does not count.
-void QuackapiReturnJob(DatabaseInstance &db, const QuackapiDelivery &delivery);
+string QuackapiReturnJob(DatabaseInstance &db, const QuackapiDelivery &delivery);
 //! Deletes at most `limit` ended jobs of this queue that ended `keep_sec` ago or earlier, and tells how many.
 idx_t QuackapiPurgeQueue(Connection &con, const string &queue, int64_t keep_sec, idx_t limit,
                          const string &condition = "true");

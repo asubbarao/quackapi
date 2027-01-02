@@ -1,4 +1,3 @@
-R"sql(
 -- quack_from_gin_models — Go struct fields with tags via sitting_duck
 -- Placeholder: __REPO__  (app root; C++ expands bare dirs to __REPO__/**/*.go)
 -- Returns: model_name, field_name, field_type, is_required, is_optional, has_default,
@@ -64,4 +63,3 @@ SELECT model_name, field_name, field_type,
   file_path AS file, field_line
 FROM binding_options
 ORDER BY model_name, field_line, field_name
-)sql"

@@ -91,6 +91,7 @@ bool QuackapiDuckdbTransformHasVariant(const string &body_type);
 bool QuackapiDuckdbTransformVariantLeavesAsJson(const string &body_type, string &normalized_body_type);
 
 //! Restore only declaration-marked VARIANT leaves in an intermediate type.
-LogicalType QuackapiDuckdbTransformRestoreVariantLeaves(const LogicalType &intermediate_type, const string &body_type);
+bool QuackapiDuckdbTransformRestoreVariantLeaves(const LogicalType &intermediate_type, const string &body_type,
+                                                 LogicalType &result_type);
 
 } // namespace duckdb

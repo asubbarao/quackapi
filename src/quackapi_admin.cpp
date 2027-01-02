@@ -1,6 +1,5 @@
 //! The admin page's answers: the page itself, the numbers it shows, and cancelling a request.
 
-#include "quackapi_answer.hpp"
 #include "quackapi_admin.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -97,7 +96,7 @@ static void Answer(quackapi_httplib::Response &res, int status, const string &bo
 }
 
 static void AnswerDetail(quackapi_httplib::Response &res, int status, const string &detail) {
-	Answer(res, status, QuackapiDetailBody(detail));
+	Answer(res, status, "{\"detail\":\"" + QuackapiJsonEscape(detail) + "\"}");
 }
 
 //! The name and value of "claim=value"; false when either is missing.
@@ -154,7 +153,10 @@ static string QueryText(DatabaseInstance &db, const string &sql, vector<Value> v
 	if (prepared->HasError()) {
 		prepared->GetErrorObject().Throw();
 	}
-	auto result = QuackapiChecked(prepared->Execute(values));
+	auto result = prepared->Execute(values);
+	if (result->HasError()) {
+		result->ThrowError();
+	}
 	auto chunk = result->Fetch();
 	if (!chunk || chunk->size() == 0 || chunk->GetValue(0, 0).IsNull()) {
 		return string();

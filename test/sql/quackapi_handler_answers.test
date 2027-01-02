@@ -263,11 +263,16 @@ CREATE ROUTE steps POST '/steps' ENVELOPE object AS $$ LET a AS INSERT INTO writ
 statement ok
 CREATE ROUTE changing DELETE '/changing' ENVELOPE object AS DELETE FROM pets RETURNING age, 700 AS response_status;
 
+foreach path two-rows undone-status undone-header not-blob steps
+
 # Twice: once planned for the first time, once from the handler cache.
-foreach path two-rows two-rows undone-status undone-status undone-header undone-header not-blob not-blob steps steps
+query I
+SELECT status FROM quackapi_request('POST', '/${path}');
+----
+500
 
 query I
-SELECT status FROM quackapi_request('POST', '/{path}');
+SELECT status FROM quackapi_request('POST', '/${path}');
 ----
 500
 

@@ -29,6 +29,7 @@ using GraphqlRouteRunner =
 //! is decided by quackapi_graphql_execute.hpp; this is the part that speaks HTTP.
 struct GraphqlHttpRequest {
 	string method;
+	string content_type;
 	string accept;
 	string body;
 	//! Of the URL: query, variables, operationName.

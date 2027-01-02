@@ -1,4 +1,3 @@
-R"sql(
 -- quack_from_fastapi routes — sitting_duck AST extraction
 -- Placeholder: __REPO__  (directory or glob; C++ expands bare dirs to __REPO__/**/*.py)
 -- Returns: method, path, handler_name, file, start_line, evidence
@@ -64,4 +63,3 @@ JOIN source_ast fn
  AND fn.type = 'function_definition' AND fn.semantic_type = 'DEFINITION_FUNCTION'
 WHERE p.path IS NOT NULL AND p.path <> '' AND fn.name IS NOT NULL
 ORDER BY file, start_line, method, path
-)sql"

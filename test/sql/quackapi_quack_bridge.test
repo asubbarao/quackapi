@@ -1,10 +1,36 @@
 # name: test/sql/quackapi_quack_bridge.test
-# description: Serving an API and its CREATE AUTH leave the sign-in of DuckDB's own Quack protocol as it was set
+# description: REST auth stays independent of core Quack RPC callbacks
 # group: [sql]
 
 require quackapi
 
+require json
+
 require quack
+
+# require json: CheckAuth rebinds claims_json from quackapi_verify_auth via json_*.
+
+# ---------------------------------------------------------------------------
+# User-configured core Quack callbacks remain in place when quackapi is served.
+# REST CREATE AUTH must not silently change RPC authentication/authorization.
+# ---------------------------------------------------------------------------
+query II
+SELECT current_setting('quack_authentication_function'), current_setting('quack_authorization_function');
+----
+quack_check_token	quack_nop_authorization
+
+query I
+SELECT * FROM quackapi_serve(29504, host := '127.0.0.1', access_log := false, http_client := 'httplib');
+----
+http://127.0.0.1:29504
+
+query II
+SELECT current_setting('quack_authentication_function'), current_setting('quack_authorization_function');
+----
+quack_check_token	quack_nop_authorization
+
+statement ok
+SELECT * FROM quackapi_stop(29504);
 
 statement ok
 CREATE MACRO custom_quack_auth(sid, client_token, server_token) AS client_token = server_token;
@@ -12,30 +38,99 @@ CREATE MACRO custom_quack_auth(sid, client_token, server_token) AS client_token 
 statement ok
 CREATE MACRO custom_quack_authorize(sid, query) AS query;
 
-# As it comes, and as somebody set it.
-foreach settings quack_check_token,quack_nop_authorization custom_quack_auth,custom_quack_authorize
+statement ok
+SET GLOBAL quack_authentication_function = 'custom_quack_auth';
 
 statement ok
-SET GLOBAL quack_authentication_function = split_part('{settings}', ',', 1);
+SET GLOBAL quack_authorization_function = 'custom_quack_authorize';
 
-statement ok
-SET GLOBAL quack_authorization_function = split_part('{settings}', ',', 2);
-
-statement ok
-CREATE OR REPLACE AUTH bridge_keys AS API_KEY;
-
-statement ok
-CREATE OR REPLACE ROUTE bridge_me GET '/bridge/me' REQUIRE bridge_keys AS SELECT 1 AS n;
-
-statement ok
-SELECT * FROM quackapi_serve(29504, host := '127.0.0.1', access_log := false, http_client := 'httplib');
+query II
+SELECT current_setting('quack_authentication_function'), current_setting('quack_authorization_function');
+----
+custom_quack_auth	custom_quack_authorize
 
 query I
-SELECT current_setting('quack_authentication_function') || ',' || current_setting('quack_authorization_function') = '{settings}';
+SELECT * FROM quackapi_serve(29504, host := '127.0.0.1', access_log := false, http_client := 'httplib');
 ----
-true
+http://127.0.0.1:29504
+
+query II
+SELECT current_setting('quack_authentication_function'), current_setting('quack_authorization_function');
+----
+custom_quack_auth	custom_quack_authorize
+
+# ---------------------------------------------------------------------------
+# Setup — API_KEY scheme + REQUIRE route (CheckAuth → quackapi_verify_auth)
+# ---------------------------------------------------------------------------
+query I
+CREATE AUTH bridge_keys AS API_KEY;
+----
+Auth bridge_keys: API_KEY
+
+query I
+SELECT * FROM quackapi_add_api_key('bridge_keys', 'bridge-secret', 'carol');
+----
+carol
+
+query I
+CREATE ROUTE bridge_me GET '/bridge/me' REQUIRE bridge_keys AS
+  SELECT $claims_sub AS user, 'bridged' AS via;
+----
+Route bridge_me: GET /bridge/me
+
+# ---------------------------------------------------------------------------
+# quackapi_verify_auth at request time — reject invalid, accept valid
+# ---------------------------------------------------------------------------
+query II
+SELECT status, decode(body)
+FROM quackapi_request(
+  'GET', '/bridge/me',
+  headers := MAP {'X-API-Key': 'wrong'}
+);
+----
+401	{"detail":"Invalid authentication credentials"}
+
+query I
+SELECT status
+FROM quackapi_request(
+  'GET', '/bridge/me',
+  headers := MAP {'X-API-Key': 'bridge-secret'}
+);
+----
+200
+
+# ---------------------------------------------------------------------------
+# REST route — expected body
+# ---------------------------------------------------------------------------
+query II
+SELECT status, decode(body)
+FROM quackapi_request(
+  'GET', '/bridge/me',
+  headers := MAP {'X-API-Key': 'bridge-secret'}
+);
+----
+200	[{"user":"carol","via":"bridged"}]
+
+# ---------------------------------------------------------------------------
+# Cleanup
+# ---------------------------------------------------------------------------
+query I
+DROP ROUTE bridge_me;
+----
+Dropped route bridge_me
+
+query I
+DROP AUTH bridge_keys;
+----
+Dropped auth bridge_keys
+
+query I
+SELECT * FROM quackapi_stop(29504);
+----
+Stopped quackapi server on port 29504
 
 statement ok
-SELECT * FROM quackapi_stop(29504);
+RESET GLOBAL quack_authentication_function;
 
-endloop
+statement ok
+RESET GLOBAL quack_authorization_function;

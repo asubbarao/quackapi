@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -151,8 +152,10 @@ def test_async(app):
     assert result.headers["Content-Type"] == "application/json" and result.headers["Cache-Control"] == "no-store"
     assert app.request("HEAD", path, headers=ANN).status == 200
 
-    # Nothing is queued for a stranger.
+    # Wrong input is answered at once, and nothing is queued for it.
     before = app.sql("SELECT count(*) AS n FROM quackapi_jobs;")
+    assert app.request("POST", "/reports", {"n": 0}, ANN).status == 422
+    assert app.request("POST", "/reports", {"n": "x"}, ANN).status == 422
     assert app.request("POST", "/reports", {"n": 1}).status == 401
     assert app.sql("SELECT count(*) AS n FROM quackapi_jobs;") == before
 
@@ -164,10 +167,12 @@ def test_async(app):
         refused = app.request("GET", address, headers=BOB)
         missing = app.request("GET", "/jobs/job_" + "0" * 32, headers=BOB)
         assert (refused.status, refused.body) == (missing.status, missing.body) == (404, b'{"detail":"Not Found"}')
-    # Nobody else cancels it either.
+    # Nobody else cancels it either, and what has ended cannot be cancelled.
     assert app.request("DELETE", path).status == 401
     assert app.request("DELETE", path, headers=BOB).status == 404
+    assert app.request("DELETE", path, headers=ANN).status == 409
     assert app.request("DELETE", path + "/result", headers=ANN).status == 404
+    assert app.request("GET", path + "/other", headers=ANN).status == 404
 
     # The handler's own status, headers and body, in the format that the client asked for.
     path = app.request("POST", "/custom").headers["Location"]

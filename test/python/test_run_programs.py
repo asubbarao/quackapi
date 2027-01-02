@@ -241,7 +241,9 @@ def check_stopped():
         open_and_leave(path, text)
         check_gone(f"{path} after the client left")
     # The one turn of a lane comes back, and nobody waits for it longer than the request may take.
-    open_and_leave("/in-lane", b'"a"')
+    holder = threading.Thread(target=open_and_leave, args=("/in-lane", b'"a"'))
+    holder.start()
+    holder.join()
     check_gone("/in-lane after the client left")
     check(json.loads(call("/lanes")[1]) == [{"running": 0, "waiting": 0}], "the turn did not come back")
     together = [threading.Thread(target=call, args=(path,)) for path in ("/hangs", "/hangs-too") * 25]

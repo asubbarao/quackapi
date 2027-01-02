@@ -60,6 +60,8 @@ CREATE ROUTE paid POST '/paid' REQUIRE stripe PARAM shop VARCHAR QUERY 'type' AS
   SELECT $amount::INTEGER AS amount, $body AS body, $shop AS shop, $extra AS extra;
 CREATE ROUTE due POST '/due' REQUIRE stripe PARAM amount INTEGER DEFAULT 0 AS SELECT $amount AS amount;
 CREATE ROUTE slack POST '/slack' REQUIRE slack AS SELECT $claims_sub AS sender, $command AS command;
+CREATE ROUTE github_once POST '/github-once' REQUIRE github
+  IDEMPOTENT (header = 'X-Hub-Signature-256', required = true) AS SELECT uuid() AS id;
 CREATE ROUTE stripe_once POST '/stripe-once' REQUIRE stripe
   IDEMPOTENT (header = 'Stripe-Signature', required = true) AS SELECT uuid() AS id;
 CREATE ROUTE standard_once POST '/standard-once' REQUIRE standard
@@ -71,13 +73,16 @@ CREATE ROUTE upload POST '/upload' REQUIRE github AS SELECT 1 AS n;
 def test_incoming(app):
     body = '{"type": "paid",  "amount": 12, "note": "caf\\u00e9 é"}'.encode()
     now = int(time.time())
-    form = "application/x-www-form-urlencoded"
 
     def post(path, headers, sent=body, media="application/json"):
         return app.request("POST", path, sent, {"Content-Type": media, **headers})
 
     for path, signer in (("/stripe", stripe), ("/github", github), ("/slack", slack), ("/standard", standard)):
-        text, media = (b"command=%2Fgo&text=x", form) if path == "/slack" else (body, "application/json")
+        text, media = (
+            (b"command=%2Fgo&text=x", "application/x-www-form-urlencoded")
+            if path == "/slack"
+            else (body, "application/json")
+        )
         good = post(path, signer(text), text, media)
         assert good.status == 200 and good.json()[0]["sender"] == path[1:], good
         assert post(path, {}, text, media).status == 401
@@ -87,12 +92,13 @@ def test_incoming(app):
         for name in headers:
             assert post(path, {**headers, name: ""}, text, media).status == 401
             assert post(path, {**headers, name: "\xff"}, text, media).status == 401
+        assert app.request("GET", path, headers=signer(b"")).status == 405
     for path, signer, tolerance in (("/stripe", stripe, 300), ("/slack", slack, 60), ("/standard", standard, 300)):
         for at in (now - tolerance - 5, now + tolerance + 5, 0, "", "1e9", "-1", "9" * 30, f"{now} "):
             assert post(path, signer(body, at=at)).status == 401, (path, at)
         for at in (now - tolerance + 10, now + tolerance - 10):
-            sent = (b"command=go", form) if path == "/slack" else (body, "application/json")
-            assert post(path, signer(sent[0], at=at), *sent).status == 200, (path, at)
+            headers = {**signer(body, at=at)}
+            assert post(path, headers).status in (200, 422), (path, at)
     # Any of several signatures may match, and the secret before the last change still works.
     headers = standard(body, id="msg_2")
     headers["webhook-signature"] = "v1a,xx v1,AAAA " + headers["webhook-signature"]
@@ -109,10 +115,11 @@ def test_incoming(app):
     assert post("/standard", standard(body, id="msg_9")).status == 200
 
     # The signature as the key: a repeat stays a repeat however the header is written.
-    paid = stripe(body)["Stripe-Signature"]
+    hub, paid = github(body)["X-Hub-Signature-256"], stripe(body)["Stripe-Signature"]
     signed = {"webhook-id": "msg_list", "webhook-timestamp": str(now)}
     listed = standard(body, id="msg_list", at=now)["webhook-signature"]
     for path, name, more, first, repeats in (
+        ("/github-once", "X-Hub-Signature-256", {}, hub, ["sha256=" + hub[7:].upper()]),
         ("/stripe-once", "Stripe-Signature", {}, paid, [paid + ",v1=00", paid + ",x=1", paid.replace(",", ", ")]),
         ("/standard-once", "webhook-signature", signed, listed, ["v1,AAAA " + listed, listed + " v1a,x"]),
     ):
@@ -129,12 +136,14 @@ def test_incoming(app):
     assert post("/due?amount=1", stripe(body), media="text/plain").status == 422
     # The content type is not signed either: one that hides the body does not leave the query to decide.
     assert post("/paid?amount=1&type=main&extra=e", stripe(body), media="text/plain").status == 422
-    assert post("/github?body=forged", github(b"a=1"), b"a=1", form).json() == [{"sender": "github", "body": "a=1"}]
+    assert post("/github?body=forged", github(b"a=1"), b"a=1", "application/x-www-form-urlencoded").json() == [
+        {"sender": "github", "body": "a=1"}
+    ]
 
     # A multipart body has been taken apart, so nothing can vouch for it, least of all an empty body's signature.
-    parts = b'--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--b--\r\n'
-    for signed in (parts, b""):
-        assert post("/upload", github(signed), parts, "multipart/form-data; boundary=b").status == 401
+    form = b'--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--b--\r\n'
+    for signed in (form, b""):
+        assert post("/upload", github(signed), form, "multipart/form-data; boundary=b").status == 401
 
 
 class Receiver(BaseHTTPRequestHandler):

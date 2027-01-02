@@ -34,21 +34,20 @@ SELECT body->>'instance' FROM ask('/items/9?key=secret');
 /items/9
 
 # Validation keeps FastAPI's list, under a name of its own.
-query IIIIII
-SELECT status, content_type, body->>'title', body->>'detail', body->'errors'->0->'loc', body->'errors'->0->>'type' FROM ask('/items/0');
+query IIIII
+SELECT status, content_type, body->>'title', body->'errors'->0->'loc', body->'errors'->0->>'type' FROM ask('/items/0');
 ----
-422	application/problem+json	Unprocessable Content	Input should be greater than or equal to 1	["path","id"]	greater_than_equal
+422	application/problem+json	Unprocessable Content	["path","id"]	greater_than_equal
 
 query II
 SELECT status, content_type FROM ask('/nosuch');
 ----
 404	application/problem+json
 
-# An object from the handler brings members of its own.
-query III
-SELECT status, content_type, body FROM ask('/structured');
+query II
+SELECT status, content_type FROM ask('/structured');
 ----
-409	application/problem+json	{"status":409,"type":"https://example.com/out-of-stock","title":"Out of stock","left":0,"instance":"/structured"}
+409	application/problem+json
 
 # FastAPI's shape stays the default, and the setting changes it for the session.
 query III

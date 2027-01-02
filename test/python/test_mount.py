@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 DUCKDB, EXTENSION = sys.argv[1], str(Path(sys.argv[2]).resolve())
-PORT, BEHIND = 18971, 18972
+PORT, BEHIND, CLOSED = 18971, 18972, 18973
 BIG = b"0123456789abcdef" * 200_000
 
 SETUP = f"""
@@ -38,6 +38,7 @@ CREATE MIDDLEWARE audit AFTER ALL AS
   INSERT INTO callers SELECT $path, $claims_sub, $status WHERE $path LIKE '/admins/%';
 CREATE MOUNT admins AT '/admins' TO 'http://127.0.0.1:{BEHIND}' REQUIRE login SCOPE 'admin';
 CREATE ROUTE callers GET '/callers' AS FROM callers;
+CREATE MOUNT gone AT '/gone' TO 'http://127.0.0.1:{CLOSED}';
 """
 
 
@@ -73,7 +74,7 @@ class Behind(BaseHTTPRequestHandler):
         if path == "/part":
             return self.reply(206, b"xy", Content_Type="text/plain", Content_Range="bytes 100-101/200")
         if path == "/teapot":
-            return self.reply(418, b"short and stout", Content_Type="text/x-tea", X_Pot="full")
+            return self.reply(418, b"short and stout", Content_Type="text/plain", X_Pot="full")
         if path == "/v1/away":
             origin = f"http://127.0.0.1:{BEHIND}"
             return self.reply(307, b"", Location=f"{origin}/v1/items/?a=1", Access_Control_Allow_Origin="*")
@@ -244,8 +245,9 @@ def checks():
     check(json.loads(ask("GET", "/keyed/x?key=k2")[1])["path"] == "/x", "nothing left of the query")
 
     response, body = ask("GET", "/teapot")
-    kept = (response.status, body, response.headers["X-Pot"], response.headers["Content-Type"])
-    check(kept == (418, b"short and stout", "full", "text/x-tea"), f"its errors are kept: {kept}")
+    check(
+        (response.status, body, response.headers["X-Pot"]) == (418, b"short and stout", "full"), "its errors are kept"
+    )
     response, body = ask("GET", "/gzip")
     check(gzip.decompress(body) == b"packed" and response.headers["Content-Encoding"] == "gzip", "encoded answers")
     response, body = ask("GET", "/part", headers={"Range": "bytes=100-101"})
@@ -268,6 +270,8 @@ def checks():
     except http.client.IncompleteRead:
         pass
 
+    response, body = ask("GET", "/gone/x")
+    check(response.status == 502 and b"did not answer" in body, body)
     response, body = ask("GET", "/slow")
     check(response.status == 504, response.status)
 

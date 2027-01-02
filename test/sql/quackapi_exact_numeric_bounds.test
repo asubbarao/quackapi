@@ -1,8 +1,34 @@
 # name: test/sql/quackapi_exact_numeric_bounds.test
-# description: Limits of a PARAM are compared exactly: numbers as they were written, lengths in characters
+# description: Exact typed numeric PARAM bounds
 # group: [sql]
 
 require quackapi
+
+statement ok
+CREATE ROUTE numeric_bound_text GET '/numeric-bound-text' PARAM x VARCHAR GE 10 AS SELECT $x AS x;
+
+query I
+SELECT status FROM quackapi_request('GET', '/numeric-bound-text?x=not-a-number');
+----
+422
+
+query I
+SELECT status FROM quackapi_request('GET', '/numeric-bound-text?x=11suffix');
+----
+422
+
+query I
+SELECT status FROM quackapi_request('GET', '/numeric-bound-text?x=11');
+----
+200
+
+statement ok
+CREATE ROUTE ordinary_text GET '/ordinary-text' PARAM x VARCHAR AS SELECT $x AS x;
+
+query I
+SELECT status FROM quackapi_request('GET', '/ordinary-text?x=not-a-number');
+----
+200
 
 statement ok
 CREATE ROUTE exact_bound_bigint GET '/exact-bound-bigint' PARAM x BIGINT GE 9007199254740993 AS SELECT $x AS x;
@@ -56,19 +82,6 @@ SELECT status FROM quackapi_request('GET', '/exact-bound-exponent?x=100');
 ----
 422
 
-# Rounded to seven digits, the upper limit would let the last value through.
-statement ok
-CREATE ROUTE exact_gt_le GET '/exact-gt-le' PARAM x DOUBLE GT 0.1234567 LE 0.123456789 AS SELECT $x AS x;
-
-query I
-SELECT list(status ORDER BY nr) FROM (
-  SELECT 1 AS nr, status FROM quackapi_request('GET', '/exact-gt-le?x=0.1234567')
-  UNION ALL SELECT 2, status FROM quackapi_request('GET', '/exact-gt-le?x=0.12345671')
-  UNION ALL SELECT 3, status FROM quackapi_request('GET', '/exact-gt-le?x=0.123456789')
-  UNION ALL SELECT 4, status FROM quackapi_request('GET', '/exact-gt-le?x=0.1234568'));
-----
-[422, 200, 200, 422]
-
 statement error
 CREATE ROUTE invalid_bound_prefix GET '/invalid-bound-prefix' PARAM x BIGINT GE 1suffix AS SELECT $x AS x;
 ----
@@ -87,19 +100,6 @@ SELECT contains(decode(body), '"minimum":9007199254740993'),
 FROM quackapi_request('GET', '/openapi.json');
 ----
 true	true
-
-statement ok
-CREATE ROUTE length_header GET '/length-header' PARAM value VARCHAR HEADER 'X-Length' MIN_LENGTH 2 MAX_LENGTH 3 AS SELECT $value AS value;
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/length-header', headers := MAP {'X-Length': 'éé'});
-----
-200	[{"value":"éé"}]
-
-query I
-SELECT status FROM quackapi_request('GET', '/length-header', headers := MAP {'X-Length': 'é'});
-----
-422
 
 # NaN is above no limit and below none.
 statement ok

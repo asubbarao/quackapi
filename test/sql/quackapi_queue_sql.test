@@ -157,12 +157,12 @@ WITH runs AS (
     SELECT queue, job_id, epoch_us(started_at) AS began, epoch_us(started_at) + (elapsed_ms * 1000)::BIGINT AS ended
     FROM quackapi_queue_runs() WHERE key = '5' OR queue = 'inlane'
 )
-SELECT queue, count(began), count(*) FILTER (began < earlier - 1000)
+SELECT queue, count(*), bool_and(coalesce(began >= earlier - 1000, true))
 FROM (SELECT *, lag(ended) OVER (PARTITION BY queue ORDER BY job_id) AS earlier FROM runs)
 GROUP BY queue ORDER BY queue;
 ----
-gun	3	0
-inlane	3	0
+gun	3	true
+inlane	3	true
 
 query II
 SELECT status, count(*) FROM quackapi_jobs WHERE queue IN ('gun', 'inlane') GROUP BY ALL ORDER BY ALL;

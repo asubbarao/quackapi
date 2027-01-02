@@ -20,8 +20,6 @@
 #include <memory>
 #include <mutex>
 
-#include "quackapi_registry.hpp"
-
 namespace duckdb {
 
 class ClientContext;
@@ -32,16 +30,14 @@ using quackapi_time_t = std::chrono::steady_clock::time_point;
 
 //! What CREATE LANE says.
 struct QuackapiLane {
-	static constexpr QuackapiKind KIND {"lane", "Lane", "LANE"};
-
 	string name;
 	//! At most this many starts in any `window_ms`. 0: as many as you like.
 	int64_t starts = 0;
 	int64_t window_ms = 0;
 	//! At most this many running. 0: as many as you like.
-	int32_t at_once = 0;
+	int64_t at_once = 0;
 	//! How often a call that the other server refused (429, or 503 with Retry-After) is sent again.
-	int32_t retry_refused = 3;
+	int64_t retry_refused = 3;
 
 	//! '10/1s', or an empty string.
 	string RateText() const;
@@ -84,10 +80,9 @@ public:
 	void CountWaiting(int64_t change);
 
 private:
-	//! When the rate allows the next start. Expects the lock.
+	//! Expects the lock.
 	quackapi_time_t NextStart(quackapi_time_t now);
-	//! Counts a start when the rate allows one now. Expects the lock.
-	bool CountStart(quackapi_time_t now, quackapi_time_t &look_again);
+	void Forget(quackapi_time_t now);
 
 	mutable std::mutex mutex;
 	std::condition_variable changed;
@@ -145,8 +140,6 @@ private:
 //! The lanes of one database.
 class QuackapiLanes {
 public:
-	using Definition = QuackapiLane;
-
 	void Add(const QuackapiLane &lane, bool or_replace);
 	bool Drop(const string &name);
 	vector<QuackapiLane> Snapshot();

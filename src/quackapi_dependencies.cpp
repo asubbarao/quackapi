@@ -103,8 +103,12 @@ void AddWrite(QuackapiHandlerPlan &plan, TableCatalogEntry &table, const vector<
 
 //! Table functions that turn their arguments into rows and depend on nothing that can change.
 bool ReadsOnlyItsArguments(const string &function) {
-	static const unordered_set<string> NAMES = {"unnest", "range", "generate_series", "json_each", "json_tree"};
-	return NAMES.count(function) > 0;
+	for (auto name : {"unnest", "range", "generate_series", "json_each", "json_tree"}) {
+		if (function == name) {
+			return true;
+		}
+	}
+	return false;
 }
 
 void CollectReads(QuackapiHandlerPlan &plan, LogicalGet &get) {
@@ -187,55 +191,60 @@ bool ChangesSomething(const string &function) {
 //! Quackapi's own functions that compute an answer or list what is there. The others send requests, change what is
 //! registered, or use queues and logins.
 bool IsHarmlessOfOurs(const string &function) {
-	static const unordered_set<string> NAMES = {"quackapi_error",
-	                                            "quackapi_body",
-	                                            "quackapi_hash_password",
-	                                            "quackapi_verify_password",
-	                                            "quackapi_verify_auth",
-	                                            "quackapi_sign_token",
-	                                            "quackapi_routes",
-	                                            "quackapi_streams",
-	                                            "quackapi_middlewares",
-	                                            "quackapi_groups",
-	                                            "quackapi_auths",
-	                                            "quackapi_logins",
-	                                            "quackapi_oauth_clients",
-	                                            "quackapi_oauth_grants",
-	                                            "quackapi_queues",
-	                                            "quackapi_lanes",
-	                                            "quackapi_policies",
-	                                            "quackapi_mounts",
-	                                            "quackapi_mount_targets",
-	                                            "quackapi_error_handlers",
-	                                            "quackapi_statics",
-	                                            "quackapi_hooks",
-	                                            "quackapi_servers",
-	                                            "quackapi_saved",
-	                                            "quackapi_graphql_relations",
-	                                            "quackapi_graphql_routes",
-	                                            "quackapi_graphql_tables",
-	                                            "quackapi_requests",
-	                                            "quackapi_active_requests",
-	                                            "quackapi_route_stats",
-	                                            "quackapi_http_pool",
-	                                            "quackapi_telemetry_status",
-	                                            "quackapi_route_dependencies",
-	                                            "quackapi_check",
-	                                            "quackapi_reloads",
-	                                            "quackapi_record_status",
-	                                            "quackapi_recorded",
-	                                            "quackapi_api_keys",
-	                                            "quackapi_api_key_usage",
-	                                            "quackapi_metrics",
-	                                            "quackapi_metrics_text"};
-	return NAMES.count(function) > 0;
+	for (auto name : {"quackapi_error",
+	                  "quackapi_body",
+	                  "quackapi_hash_password",
+	                  "quackapi_verify_password",
+	                  "quackapi_verify_auth",
+	                  "quackapi_sign_token",
+	                  "quackapi_routes",
+	                  "quackapi_streams",
+	                  "quackapi_middlewares",
+	                  "quackapi_groups",
+	                  "quackapi_auths",
+	                  "quackapi_logins",
+	                  "quackapi_oauth_clients",
+	                  "quackapi_oauth_grants",
+	                  "quackapi_queues",
+	                  "quackapi_lanes",
+	                  "quackapi_policies",
+	                  "quackapi_mounts",
+	                  "quackapi_mount_targets",
+	                  "quackapi_error_handlers",
+	                  "quackapi_statics",
+	                  "quackapi_hooks",
+	                  "quackapi_servers",
+	                  "quackapi_saved",
+	                  "quackapi_graphql_relations",
+	                  "quackapi_graphql_routes",
+	                  "quackapi_graphql_tables",
+	                  "quackapi_requests",
+	                  "quackapi_active_requests",
+	                  "quackapi_route_stats",
+	                  "quackapi_http_pool",
+	                  "quackapi_telemetry_status",
+	                  "quackapi_route_dependencies",
+	                  "quackapi_check",
+	                  "quackapi_reloads",
+	                  "quackapi_record_status",
+	                  "quackapi_recorded",
+	                  "quackapi_api_keys",
+	                  "quackapi_api_key_usage",
+	                  "quackapi_metrics",
+	                  "quackapi_metrics_text"}) {
+		if (function == name) {
+			return true;
+		}
+	}
+	return false;
 }
 
 //! Whether the function only computes, or reads what the SQL names. These extensions ship with DuckDB.
 bool IsKnownToOnlyRead(const string &extension, const string &function) {
-	static const unordered_set<string> SHIPPED = {"", "core_functions", "json", "icu", "parquet"};
-	if (SHIPPED.count(extension) > 0) {
-		return !ChangesSomething(function);
+	for (auto name : {"", "core_functions", "json", "icu", "parquet"}) {
+		if (extension == name) {
+			return !ChangesSomething(function);
+		}
 	}
 	return extension == "quackapi" && IsHarmlessOfOurs(function);
 }
@@ -323,11 +332,6 @@ LogicalType ParameterType(ClientContext &context, const QuackapiHandler &handler
 	return LogicalType::VARCHAR;
 }
 
-void SortByName(vector<QuackapiColumnShape> &columns) {
-	std::sort(columns.begin(), columns.end(),
-	          [](const QuackapiColumnShape &left, const QuackapiColumnShape &right) { return left.name < right.name; });
-}
-
 //! False when the type of a parameter decides what the statement means and it is not known without a value.
 bool BindHandler(ClientContext &context, const SQLStatement &statement, const QuackapiHandler &handler,
                  bool typed_parameters, QuackapiHandlerPlan &plan) {
@@ -353,7 +357,8 @@ bool BindHandler(ClientContext &context, const SQLStatement &statement, const Qu
 	for (auto &parameter : planner.value_map) {
 		plan.parameters.push_back({parameter.first.GetIdentifierName(), parameter.second->return_type});
 	}
-	SortByName(plan.parameters);
+	std::sort(plan.parameters.begin(), plan.parameters.end(),
+	          [](const QuackapiColumnShape &left, const QuackapiColumnShape &right) { return left.name < right.name; });
 	for (auto &database : planner.properties.modified_databases) {
 		plan.modified_databases.push_back(database.first.GetIdentifierName());
 	}
@@ -460,7 +465,8 @@ static QuackapiHandlerPlan PlanScript(ClientContext &context, const QuackapiHand
 		}
 		AddStep(plan, std::move(planned));
 	}
-	SortByName(plan.parameters);
+	std::sort(plan.parameters.begin(), plan.parameters.end(),
+	          [](const QuackapiColumnShape &left, const QuackapiColumnShape &right) { return left.name < right.name; });
 	return plan;
 }
 
@@ -629,46 +635,61 @@ bool QuackapiRouteOnlyReads(Connection &con, const QuackapiRoute &route) {
 vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 	vector<QuackapiHandler> handlers;
 	auto &state = QuackapiState::Get(db);
-	auto add = [&](const char *kind, const string &name, const string &sql) -> QuackapiHandler & {
-		QuackapiHandler handler;
-		handler.kind = kind;
-		handler.name = name;
-		handler.sql = sql;
-		handlers.push_back(std::move(handler));
-		return handlers.back();
+	auto set_auth = [&](QuackapiHandler &handler, const string &require_auth) {
+		SetAuth(db, handler, require_auth);
 	};
-	for (auto &route : state.Snapshot<QuackapiRoute>()) {
+	for (auto &route : state.SnapshotRoutes()) {
 		handlers.push_back(HandlerOf(db, route));
 	}
-	for (auto &stream : state.Snapshot<QuackapiStream>()) {
-		auto &handler = add("stream", stream.name, stream.handler_sql);
+	for (auto &stream : state.SnapshotStreams()) {
+		QuackapiHandler handler;
+		handler.kind = "stream";
+		handler.name = stream.name;
 		handler.method = stream.method;
 		handler.path = stream.pattern;
-		SetAuth(db, handler, stream.require_auth);
+		handler.sql = stream.handler_sql;
+		set_auth(handler, stream.require_auth);
 		handler.group_name = stream.group_name;
+		handlers.push_back(std::move(handler));
 	}
-	for (auto &middleware : state.Snapshot<QuackapiMiddleware>()) {
-		auto &handler = add("middleware", middleware.name, middleware.handler_sql);
+	for (auto &middleware : QuackapiMiddlewareRegistry::Get(db).SnapshotAll()) {
+		QuackapiHandler handler;
+		handler.kind = "middleware";
+		handler.name = middleware.name;
 		handler.group_name = middleware.group_name;
+		handler.sql = middleware.handler_sql;
 		handler.authenticated = true;
+		handlers.push_back(std::move(handler));
 	}
-	for (auto &error_handler : state.Snapshot<QuackapiErrorHandler>()) {
-		add("error handler", error_handler.name, error_handler.handler_sql);
+	for (auto &error_handler : state.SnapshotErrorHandlers()) {
+		QuackapiHandler handler;
+		handler.kind = "error handler";
+		handler.name = error_handler.name;
+		handler.sql = error_handler.handler_sql;
+		handlers.push_back(std::move(handler));
 	}
-	for (auto &auth : state.Snapshot<QuackapiAuth>()) {
+	for (auto &auth : state.SnapshotAuths()) {
 		if (!auth.users_sql.empty()) {
-			add("auth", auth.name, auth.users_sql);
+			QuackapiHandler handler;
+			handler.kind = "auth";
+			handler.name = auth.name;
+			handler.sql = auth.users_sql;
+			handlers.push_back(std::move(handler));
 		}
 	}
-	for (auto &login : state.Snapshot<QuackapiLoginOptions>()) {
+	for (auto &login : QuackapiSnapshotLogins(db)) {
 		if (!login.allow_sql.empty()) {
-			add("login", login.name, login.allow_sql);
+			QuackapiHandler handler;
+			handler.kind = "login";
+			handler.name = login.name;
+			handler.sql = login.allow_sql;
+			handlers.push_back(std::move(handler));
 		}
 	}
-	auto mounts = state.Snapshot<QuackapiGraphqlRoute>();
+	auto mounts = state.SnapshotGraphqlRoutes();
 	// The tables of /graphql have no mount of their own. Each is checked alone, under its name, to tell which one
 	// broke.
-	for (auto &table : state.Snapshot<QuackapiGraphqlTable>()) {
+	for (auto &table : state.SnapshotGraphqlTables()) {
 		QuackapiGraphqlRoute mount;
 		mount.name = table.name;
 		mount.method = "POST";
@@ -677,6 +698,12 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 		mounts.push_back(std::move(mount));
 	}
 	for (auto &mount : mounts) {
+		QuackapiHandler handler;
+		handler.kind = "graphql";
+		handler.name = mount.name;
+		handler.method = mount.method;
+		handler.path = mount.path;
+		set_auth(handler, mount.require_auth);
 		// A query picks its columns, so the mount depends on all of them: one STRUCT per table.
 		vector<string> tables;
 		for (auto &table : mount.tables) {
@@ -689,17 +716,15 @@ vector<QuackapiHandler> QuackapiRegisteredHandlers(DatabaseInstance &db) {
 			continue;
 		}
 		auto list = StringUtil::Join(tables, ", ");
-		auto &handler = add("graphql", mount.name, "SELECT " + list + " FROM " + list);
-		handler.method = mount.method;
-		handler.path = mount.path;
-		SetAuth(db, handler, mount.require_auth);
+		handler.sql = "SELECT " + list + " FROM " + list;
+		handlers.push_back(std::move(handler));
 	}
 	return handlers;
 }
 
 namespace {
 
-using Row = QuackapiRow;
+using Row = vector<Value>;
 
 vector<Row> DependencyRows(ClientContext &context, const vector<Value> &) {
 	vector<Row> rows;
@@ -797,6 +822,10 @@ vector<Row> CheckRows(ClientContext &context, const vector<Value> &) {
 	return rows;
 }
 
+Row SameRow(const Row &row) {
+	return row;
+}
+
 } // namespace
 
 void RegisterQuackapiDependencyFunctions(ExtensionLoader &loader) {
@@ -811,7 +840,7 @@ void RegisterQuackapiDependencyFunctions(ExtensionLoader &loader) {
 	                                                         {"object_name", LogicalType::VARCHAR},
 	                                                         {"column_name", LogicalType::VARCHAR},
 	                                                         {"access", LogicalType::VARCHAR}},
-	                                                        DependencyRows, QuackapiSameRow));
+	                                                        DependencyRows, SameRow));
 	QuackapiRegister(loader, QuackapiListing<Row>::Function("quackapi_check", {},
 	                                                        {{"name", LogicalType::VARCHAR},
 	                                                         {"kind", LogicalType::VARCHAR},
@@ -820,7 +849,7 @@ void RegisterQuackapiDependencyFunctions(ExtensionLoader &loader) {
 	                                                         {"status", LogicalType::VARCHAR},
 	                                                         {"detail", LogicalType::VARCHAR},
 	                                                         {"answer", AnswerType()}},
-	                                                        CheckRows, QuackapiSameRow));
+	                                                        CheckRows, SameRow));
 }
 
 } // namespace duckdb

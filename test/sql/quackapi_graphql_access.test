@@ -39,13 +39,25 @@ SELECT quackapi_add_api_key FROM quackapi_add_api_key('keys', 'bea-key', 'bea');
 statement ok
 CREATE GRAPHQL FOR TABLE teams, people, open_notes, everyone;
 
-statement ok
+query I
 CREATE GRAPHQL ROUTE inside POST '/inside' FROM teams WRITABLE, people WRITABLE, open_notes, everyone REQUIRE keys LIMIT 50 WITH (max_depth = 5, max_rows = 3000);
+----
+GraphQL route inside: POST /inside FROM teams WRITABLE, people WRITABLE, open_notes, everyone REQUIRE keys LIMIT 50
 
 query IIIIIIII
 SELECT name, tables, require_auth, "limit", writable_tables, max_depth, max_rows, introspection FROM quackapi_graphql_routes();
 ----
 inside	[teams, people, open_notes, everyone]	keys	50	[teams, people]	5	3000	NULL
+
+statement error
+CREATE GRAPHQL ROUTE other POST '/other' FROM teams WITH (depth = 5);
+----
+unknown option
+
+statement error
+CREATE GRAPHQL ROUTE other POST '/other' FROM teams WITH (max_rows = 0);
+----
+max_rows must be between
 
 statement ok
 CREATE MACRO ask(k, q) AS TABLE

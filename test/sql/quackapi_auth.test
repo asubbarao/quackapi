@@ -1,75 +1,214 @@
 # name: test/sql/quackapi_auth.test
-# description: CREATE AUTH, REQUIRE and DROP AUTH: who gets in, and what is not accepted as a scheme
+# description: CREATE AUTH / DROP AUTH, API keys, REQUIRE enforcement via quackapi_request
 # group: [sql]
 
 require quackapi
 
 require json
 
-statement ok
+# ---------------------------------------------------------------------------
+# Registry starts empty
+# ---------------------------------------------------------------------------
+query I
+SELECT count(*) FROM quackapi_auths();
+----
+0
+
+# ---------------------------------------------------------------------------
+# CREATE AUTH AS API_KEY (default header X-API-Key)
+# ---------------------------------------------------------------------------
+query I
 CREATE AUTH site AS API_KEY;
+----
+Auth site: API_KEY
+
+query III
+SELECT name, kind, header FROM quackapi_auths() WHERE name = 'site';
+----
+site	API_KEY	X-API-Key
+
+# ---------------------------------------------------------------------------
+# CREATE AUTH AS API_KEY with custom HEADER
+# ---------------------------------------------------------------------------
+query I
+CREATE AUTH custom AS API_KEY ( HEADER 'X-Custom-Key' );
+----
+Auth custom: API_KEY
 
 query I
-FROM quackapi_add_api_key('site', 'super-secret-key', 'alice');
+SELECT header FROM quackapi_auths() WHERE name = 'custom';
+----
+X-Custom-Key
+
+# ---------------------------------------------------------------------------
+# CREATE AUTH AS JWT (SECRET required; ALGORITHM HS256 optional)
+# ---------------------------------------------------------------------------
+query I
+CREATE AUTH jwt_auth AS JWT ( SECRET 'test-secret-do-not-leak' );
+----
+Auth jwt_auth: JWT_HS256
+
+query III
+SELECT name, kind, header FROM quackapi_auths() WHERE name = 'jwt_auth';
+----
+jwt_auth	JWT_HS256	Authorization
+
+# Explicit ALGORITHM HS256 is accepted
+query I
+CREATE AUTH jwt2 AS JWT ( SECRET 's2', ALGORITHM HS256 );
+----
+Auth jwt2: JWT_HS256
+
+# JWT secret must NOT appear in quackapi_auths output
+query I
+SELECT count(*) FROM quackapi_auths() WHERE name = 'jwt_auth' AND (name = 'test-secret-do-not-leak' OR kind = 'test-secret-do-not-leak' OR header = 'test-secret-do-not-leak');
+----
+0
+
+# ---------------------------------------------------------------------------
+# quackapi_add_api_key stores a hashed key and returns subject
+# ---------------------------------------------------------------------------
+query I
+SELECT * FROM quackapi_add_api_key('site', 'super-secret-key', 'alice');
 ----
 alice
 
-# STATUS is the answer to those who get in.
-statement ok
-CREATE ROUTE me GET '/me' STATUS 201 REQUIRE site AS SELECT $claims_sub AS user;
+# Adding a key for a missing auth errors
+statement error
+SELECT * FROM quackapi_add_api_key('nope', 'k', 'bob');
+----
+does not exist
 
+# Adding a key for a JWT scheme errors
+statement error
+SELECT * FROM quackapi_add_api_key('jwt_auth', 'k', 'bob');
+----
+not an API_KEY
+
+# ---------------------------------------------------------------------------
+# REQUIRE enforcement via quackapi_request (reject / accept)
+# ---------------------------------------------------------------------------
+query I
+CREATE ROUTE me GET '/me' REQUIRE site AS SELECT $claims_sub AS user;
+----
+Route me: GET /me
+
+# No credentials → 401
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/me');
 ----
 401	{"detail":"Not authenticated"}
 
+# Wrong key → 401
 query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': 'wrong-key'});
+SELECT status, decode(body)
+FROM quackapi_request(
+  'GET', '/me',
+  headers := MAP {'X-API-Key': 'wrong-key'}
+);
 ----
 401	{"detail":"Invalid authentication credentials"}
 
+# Valid key → 200 + subject claim
 query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': 'super-secret-key'});
+SELECT status, decode(body)
+FROM quackapi_request(
+  'GET', '/me',
+  headers := MAP {'X-API-Key': 'super-secret-key'}
+);
 ----
-201	[{"user":"alice"}]
+200	[{"user":"alice"}]
 
+# Public route still open without credentials
+query I
+CREATE ROUTE hello GET '/hello' AS SELECT 'world' AS msg;
+----
+Route hello: GET /hello
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/hello');
+----
+200	[{"msg":"world"}]
+
+# REQUIRE + STATUS both allowed; STATUS applies only on auth success
+query I
+CREATE ROUTE me2 GET '/me2' STATUS 201 REQUIRE site AS SELECT $claims_sub AS user;
+----
+Route me2: GET /me2
+
+query I
+SELECT status FROM quackapi_request('GET', '/me2');
+----
+401
+
+query I
+SELECT status
+FROM quackapi_request(
+  'GET', '/me2',
+  headers := MAP {'X-API-Key': 'super-secret-key'}
+);
+----
+201
+
+# ---------------------------------------------------------------------------
+# CREATE OR REPLACE AUTH updates in place
+# ---------------------------------------------------------------------------
+query I
+CREATE OR REPLACE AUTH site AS API_KEY ( HEADER 'X-Site-Key' );
+----
+Auth site: API_KEY
+
+query I
+SELECT header FROM quackapi_auths() WHERE name = 'site';
+----
+X-Site-Key
+
+# Duplicate without OR REPLACE errors
 statement error
 CREATE AUTH site AS API_KEY;
 ----
 already exists
 
-# A scheme that is replaced has the new header and no longer the old one.
-statement ok
-CREATE OR REPLACE AUTH site AS API_KEY (HEADER 'X-Site-Key');
+# ---------------------------------------------------------------------------
+# DROP AUTH
+# ---------------------------------------------------------------------------
+query I
+DROP AUTH custom;
+----
+Dropped auth custom
 
 query I
-SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': 'super-secret-key'});
+SELECT count(*) FROM quackapi_auths() WHERE name = 'custom';
 ----
-401
-
-query I
-SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-Site-Key': 'super-secret-key'});
-----
-201
-
-# A route whose scheme is gone stays shut.
-statement ok
-DROP AUTH site;
-
-query I
-SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-Site-Key': 'super-secret-key'});
-----
-401
+0
 
 statement error
-DROP AUTH site;
+DROP AUTH custom;
 ----
 does not exist
 
+# ---------------------------------------------------------------------------
+# Bad grammar
+# ---------------------------------------------------------------------------
 statement error
 CREATE AUTH bad AS OAUTH;
 ----
 Unknown AUTH kind
+
+statement error
+CREATE AUTH bad AS JWT;
+----
+JWT requires
+
+statement error
+CREATE AUTH bad AS JWT ( ALGORITHM HS256 );
+----
+JWT requires SECRET
+
+statement error
+CREATE AUTH bad AS JWT ( SECRET 's', ALGORITHM RS256 );
+----
+Only ALGORITHM HS256
 
 # An API key names its tenant by its subject, the only claim that is the caller's own.
 statement error
@@ -77,24 +216,62 @@ CREATE AUTH tenant_keys AS API_KEY (TENANT_CLAIM 'org');
 ----
 TENANT_CLAIM of API_KEY must be 'sub'
 
-statement ok
+query I
 CREATE AUTH tenant_keys AS API_KEY (TENANT_CLAIM 'sub');
+----
+Auth tenant_keys: API_KEY
+
+query II
+SELECT header, tenant_claim FROM quackapi_auths() WHERE name = 'tenant_keys';
+----
+X-API-Key	sub
+
+statement ok
+DROP AUTH tenant_keys;
+
+# ---------------------------------------------------------------------------
+# Cleanup
+# ---------------------------------------------------------------------------
+query I
+DROP ROUTE me;
+----
+Dropped route me
+
+query I
+DROP ROUTE me2;
+----
+Dropped route me2
+
+query I
+DROP ROUTE hello;
+----
+Dropped route hello
+
+query I
+DROP AUTH site;
+----
+Dropped auth site
+
+query I
+DROP AUTH jwt_auth;
+----
+Dropped auth jwt_auth
+
+query I
+DROP AUTH jwt2;
+----
+Dropped auth jwt2
+
+query I
+SELECT count(*) FROM quackapi_auths();
+----
+0
 
 # An HMAC scheme reads the header it was given, or the one of its style.
 statement ok
-CREATE AUTH signed AS HMAC (STYLE github, SECRET 'test-secret-do-not-leak', HEADER 'X-S');
-
-statement ok
-CREATE AUTH session AS JWT (SECRET 'test-secret-do-not-leak');
-
-query IIII
-SELECT name, kind, header, tenant_claim FROM quackapi_auths() ORDER BY name;
-----
-session	JWT_HS256	Authorization	NULL
-signed	HMAC	X-S	NULL
-tenant_keys	API_KEY	X-API-Key	sub
+CREATE AUTH signed AS HMAC (STYLE github, SECRET 's', HEADER 'X-S');
 
 query I
-SELECT count(*) FROM quackapi_auths() a WHERE a::VARCHAR LIKE '%do-not-leak%';
+SELECT header FROM quackapi_auths() WHERE name = 'signed';
 ----
-0
+X-S

@@ -624,9 +624,6 @@ vector<QuackapiValidationIssue> QuackapiFileBody::BadCsvRows(Connection &connect
 		StopWhenInterrupted(read->GetErrorObject());
 	}
 	const auto first_line = readable ? 0 : NumberAfter(read->GetError(), "CSV Error on Line: ");
-	const auto unreadable = first_line == 0
-	                            ? Whole("The CSV data could not be read", "csv_invalid")
-	                            : QuackapiValidationIssue {At(first_line), "The line could not be read", "csv_invalid"};
 	// All as text. DuckDB reads values that it never wrote when it has to skip lines and convert their values too.
 	auto texts = columns;
 	for (auto &column : texts) {
@@ -649,7 +646,9 @@ vector<QuackapiValidationIssue> QuackapiFileBody::BadCsvRows(Connection &connect
 	                               ") WHERE bad IS NOT NULL ORDER BY position LIMIT " + std::to_string(MAX_ISSUES));
 	if (values->HasError()) {
 		StopWhenInterrupted(values->GetErrorObject());
-		return {unreadable};
+		return {first_line == 0
+		            ? Whole("The CSV data could not be read", "csv_invalid")
+		            : QuackapiValidationIssue {At(first_line), "The line could not be read", "csv_invalid"}};
 	}
 	auto rejects = connection.Query("SELECT line::BIGINT, any_value(error_type::VARCHAR ORDER BY column_idx) FROM "
 	                                "reject_errors GROUP BY line ORDER BY line");
@@ -707,7 +706,9 @@ vector<QuackapiValidationIssue> QuackapiFileBody::BadCsvRows(Connection &connect
 		}
 	}
 	if (issues.empty() && !readable) {
-		issues.push_back(unreadable);
+		issues.push_back(first_line == 0
+		                     ? Whole("The CSV data could not be read", "csv_invalid")
+		                     : QuackapiValidationIssue {At(first_line), "The line could not be read", "csv_invalid"});
 	}
 	return issues;
 }

@@ -57,24 +57,61 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/note', '{"other":"x\
 ----
 200	[{"characters":3,"digest":"900150983cd24fb0d6963f7d28e17f72"}]
 
-# Number-like text that is not an integer is refused before a cast could round it. \u0020 is a space.
-foreach text 1.5 \u0020\u00201.5\u0020 .5 1e2 +7.0 abc abc1.5 0x10 1_000.5
+# Number-like text that is not an integer is refused before a cast could round it.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"12"}');
+----
+200	[{"v":12}]
 
 query II
-SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"{text}"}');
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"1.5"}');
 ----
 422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
-endloop
-
-foreach number 12 -3
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"  1.5 "}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 query II
-SELECT status, decode(body) = '[{"v":{number}}]' FROM quackapi_request('POST', '/loose', '{"v":"{number}"}');
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":".5"}');
 ----
-200	true
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
-endloop
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"1e2"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"+7.0"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"-3"}');
+----
+200	[{"v":-3}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"abc"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"abc1.5"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"0x10"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/loose', '{"v":"1_000.5"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
 
 # Long plain text is not number-like, whatever it holds further in.
 query II
@@ -83,19 +120,45 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/text', '{"v":"' || r
 200	[{"n":120000,"head":"lorem ipsum "}]
 
 query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/text', '{"v":"1.5"}');
+----
+422	{"detail":[{"loc":["body","v"],"msg":"Input should be a valid integer, unable to parse string as an integer","type":"int_parsing"}]}
+
+query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/text', '{"v":"1.5 apples"}');
 ----
 200	[{"n":10,"head":"1.5 apples"}]
 
 # A VARIANT parameter gets the JSON text of a string, quotes included.
-foreach value "héllo" "123" "" 123 "a\"b" {"a":"b"}
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":"héllo"}');
+----
+200	[{"value":"héllo","t":"VARIANT"}]
 
 query II
-SELECT status, decode(body) = '[{"value":{value},"t":"VARIANT"}]' FROM quackapi_request('POST', '/variant', '{"value":{value}}');
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":"123"}');
 ----
-200	true
+200	[{"value":"123","t":"VARIANT"}]
 
-endloop
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":""}');
+----
+200	[{"value":"","t":"VARIANT"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":123}');
+----
+200	[{"value":123,"t":"VARIANT"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":"a\"b"}');
+----
+200	[{"value":"a\"b","t":"VARIANT"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant', '{"value":{"a":"b"}}');
+----
+200	[{"value":{"a":"b"},"t":"VARIANT"}]
 
 # Length limits count characters, not bytes.
 query II

@@ -173,6 +173,8 @@ class Other(BaseHTTPRequestHandler):
             self.send(200, query.encode())
         elif path == "/hangs":
             time.sleep(20)
+        elif path == "/moved":
+            self.send(302, b"", Location="/echo")
         else:
             self.send(404, b'{"error": "no such model"}')
 
@@ -320,6 +322,10 @@ def check_calls(shell):
     check([row["error"] for row in rows] == ["a line exceeds quackapi_max_response_bytes"], rows)
     rows = shell.rows(f"FROM quackapi_fetch_events('GET', '{url}/hangs', timeout_ms := 300);")
     check(len(rows) == 1 and rows[0]["error"], rows)
+    check(
+        "reads http:// addresses only" in shell.problem("FROM quackapi_fetch_lines('GET', 'https://a.example/');"),
+        "https",
+    )
 
     # The other side is let go as soon as the query has enough.
     rows = shell.rows(f"FROM quackapi_fetch_events('GET', '{url}/chat?1000') LIMIT 2;")
@@ -364,7 +370,7 @@ def check_calls(shell):
         check("can do the work twice" in shell.problem(f"FROM {call}'{url}/busy', '1', retries := 5);"), call)
     check(not Other.hits, "a refused call was sent")
 
-    # Nothing inside for an address that comes from a user.
+    # Nothing inside for an address that comes from a user, also not by a redirect.
     for name in ("127.0.0.1", "localhost", "[::1]", "2130706433", "[::ffff:127.0.0.1]"):
         for function in ("quackapi_fetch", "quackapi_fetch_lines"):
             rows = shell.rows(
@@ -447,7 +453,7 @@ def check_lanes(shell):
         check((seen["body"], seen["authorization"]) == ("x", "y"), seen)
         Other.hits.clear()
         check("Give the others by name" in shell.problem(sql + "'x', MAP {'a': 'b'}, 'c');"), source)
-    check("each once" in shell.problem(sql + "body := 'x', body := 'y');"), "an option given twice")
+        check("each once" in shell.problem(sql + "body := 'x', body := 'y');") or source != "t.url", source)
     check("Give the others by name" in shell.problem(f"FROM quackapi_fetch_lines('GET', '{url}', '', MAP {{}}, 1);"), 5)
     check("headers must be a MAP" in shell.problem(f"FROM quackapi_fetch_lines('GET', '{url}', '', 'a');"), "headers")
 

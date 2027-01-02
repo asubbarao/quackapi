@@ -63,7 +63,8 @@ and [http_client](https://duckdb.org/community_extensions/extensions/http_client
 
 The eight framework-specific importer names are replaced by
 `quack_from_routes(framework, path)` and `quack_from_models(framework, path)`.
-The SQL text/path inspection helpers are no longer registered.
+The SQL text/path inspection helpers are no longer registered; their drift
+checks run in `test/test_from_x_sql_embed.py`.
 
 `quackapi_parallel_fetch` is removed, and `quackapi_fetch(url)` is now `quackapi_fetch(method, url)`.
 Use native readers for files.

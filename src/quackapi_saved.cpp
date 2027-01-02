@@ -32,9 +32,7 @@
 #include "quackapi_api_keys.hpp"
 #include "quackapi_arrow.hpp"
 #include "quackapi_auth.hpp"
-#include "quackapi_clause.hpp"
 #include "quackapi_jobs.hpp"
-#include "quackapi_listing.hpp"
 #include "quackapi_login.hpp"
 #include "quackapi_middleware.hpp"
 #include "quackapi_param.hpp"
@@ -86,8 +84,7 @@ template <class V>
 void Fields(V &v, QuackapiAuth &auth) {
 	auto &[name, kind, header, secret, jwks_url, issuer, audience, audience_claim, cookie, tenant_claim, leeway_seconds,
 	       refresh_seconds, scope, previous_secret, signature_style, tolerance_sec, query_param, token_url, users_sql,
-	       users_from, users_login, idle_seconds, version] = auth;
-	(void)version;
+	       users_from, users_login, idle_seconds] = auth;
 	v.Field("name", name);
 	v.Field("kind", kind);
 	v.Field("header", header);
@@ -116,8 +113,7 @@ template <class V>
 void Fields(V &v, QuackapiLoginOptions &login) {
 	auto &[name, path, issuer, authorize_url, token_url, user_url, emails_url, subject, secret_in_body, client_id,
 	       client_secret, secret_missing, callback, callback_path, session, scope, claims, return_to, algorithm,
-	       expires_seconds, allow_sql, live] = login;
-	(void)live;
+	       expires_seconds, allow_sql] = login;
 	v.Field("name", name);
 	v.Field("path", path);
 	v.Field("issuer", issuer);
@@ -431,9 +427,8 @@ void Fields(V &v, QuackapiStream &stream) {
 
 template <class V>
 void Fields(V &v, QuackapiStaticFolder &folder) {
-	auto &[name, prefix, directory, require_auth, require_scope, group_name, own, fallback, download, max_age_sec, cors,
-	       closed] = folder;
-	(void)closed;
+	auto &[name, prefix, directory, require_auth, require_scope, group_name, own, fallback, download, max_age_sec,
+	       cors] = folder;
 	v.Field("name", name);
 	v.Field("prefix", prefix);
 	v.Field("directory", directory);
@@ -597,12 +592,12 @@ public:
 		fields.emplace_back(name + "_variable", Json(secret.variable));
 	}
 	void Hash(const char *name, string &raw) {
-		fields.emplace_back(name, mode == SecretMode::LISTING ? Json(string()) : Json(Hex(raw)));
+		fields.emplace_back(name, mode == SecretMode::LISTING ? Json(string()) : Json(StringUtil::Lower(Hex(raw))));
 	}
 
 private:
 	static string Hex(const string &raw) {
-		static const char *digits = "0123456789abcdef";
+		static const char *digits = "0123456789ABCDEF";
 		string result;
 		for (unsigned char c : raw) {
 			result += digits[c >> 4];
@@ -611,7 +606,7 @@ private:
 		return result;
 	}
 	static string Json(const string &value) {
-		return QuackapiQuoteJson(value);
+		return "\"" + QuackapiJsonEscape(value) + "\"";
 	}
 	static string Json(const Value &value) {
 		if (value.IsNull()) {
@@ -628,20 +623,32 @@ private:
 		}
 		return result + "]";
 	}
+	string Json(const QuackapiParamSpec &param) {
+		return Write(param, mode);
+	}
+	string Json(const QuackapiReturnColumn &column) {
+		return Write(column, mode);
+	}
+	string Json(const QuackapiGraphqlTable &table) {
+		return Write(table, mode);
+	}
+	string Json(const QuackapiPageKey &key) {
+		return Write(key, mode);
+	}
 	string Json(const shared_ptr<const QuackapiTableApi> &table_api) {
 		return table_api ? Write(*table_api, mode) : "null";
 	}
-	template <class T>
-	string Json(const T &value) {
+	template <class T, typename std::enable_if<std::is_arithmetic<T>::value, int>::type = 0>
+	static string Json(T value) {
 		if constexpr (std::is_same<T, bool>::value) {
 			return value ? "true" : "false";
-		} else if constexpr (std::is_enum<T>::value) {
-			return Json(EnumNames(value)[static_cast<idx_t>(value)]);
-		} else if constexpr (std::is_arithmetic<T>::value) {
-			return std::to_string(value);
 		} else {
-			return Write(value, mode);
+			return std::to_string(value);
 		}
+	}
+	template <class T, typename std::enable_if<std::is_enum<T>::value, int>::type = 0>
+	static string Json(T value) {
+		return Json(EnumNames(value)[static_cast<idx_t>(value)]);
 	}
 
 	SecretMode mode;
@@ -765,11 +772,23 @@ private:
 		}
 		return QuackapiTryCast(Value(text), ParseType(type), value);
 	}
+	static bool Parse(yyjson_val *json, QuackapiParamSpec &param) {
+		ReadObject(json, param);
+		return true;
+	}
+	static bool Parse(yyjson_val *json, QuackapiReturnColumn &column) {
+		ReadObject(json, column);
+		return true;
+	}
 	static bool Parse(yyjson_val *json, QuackapiGraphqlTable &table) {
 		// Files saved before tables could be writable hold the bare name.
 		if (!Parse(json, table.name)) {
 			ReadObject(json, table);
 		}
+		return true;
+	}
+	static bool Parse(yyjson_val *json, QuackapiPageKey &key) {
+		ReadObject(json, key);
 		return true;
 	}
 	static bool Parse(yyjson_val *json, shared_ptr<const QuackapiTableApi> &value) {
@@ -795,21 +814,20 @@ private:
 		}
 		return true;
 	}
-	template <class T>
+	template <class T, typename std::enable_if<std::is_enum<T>::value, int>::type = 0>
 	static bool Parse(yyjson_val *json, T &value) {
-		if constexpr (std::is_enum<T>::value) {
-			string name;
-			if (!Parse(json, name)) {
-				return false;
-			}
-			auto &names = EnumNames(value);
-			auto known = std::find(names.begin(), names.end(), name);
-			value = static_cast<T>(known - names.begin());
-			return known != names.end();
-		} else {
-			ReadObject(json, value);
-			return true;
+		string name;
+		if (!Parse(json, name)) {
+			return false;
 		}
+		auto &names = EnumNames(value);
+		for (idx_t i = 0; i < names.size(); i++) {
+			if (names[i] == name) {
+				value = static_cast<T>(i);
+				return true;
+			}
+		}
+		return false;
 	}
 
 	yyjson_val *object;
@@ -820,20 +838,59 @@ private:
 // All definitions of one database
 //===--------------------------------------------------------------------===//
 
-//! A vector for each kind, in the order in which they are restored.
-using Definitions = decltype(std::declval<QuackapiState &>().Definitions());
+struct Definitions {
+	vector<QuackapiAuth> auths;
+	vector<QuackapiApiKeyEntry> api_keys;
+	vector<QuackapiRowAccessPolicy> row_access_policies;
+	vector<QuackapiRowAccessBinding> row_access_bindings;
+	vector<QuackapiMaskingPolicy> masking_policies;
+	vector<QuackapiMaskingBinding> masking_bindings;
+	vector<QuackapiMiddleware> middlewares;
+	vector<QuackapiErrorHandler> error_handlers;
+	vector<QuackapiMount> mounts;
+	vector<QuackapiGroup> groups;
+	vector<QuackapiLane> lanes;
+	vector<QuackapiQueue> queues;
+	vector<QuackapiWebhook> webhooks;
+	vector<QuackapiGraphqlTable> graphql_tables;
+	vector<QuackapiGraphqlRelation> graphql_relations;
+	vector<QuackapiGraphqlRoute> graphql_routes;
+	vector<QuackapiLoginOptions> logins;
+	vector<QuackapiStream> streams;
+	vector<QuackapiStaticFolder> statics;
+	vector<QuackapiHook> hooks;
+	vector<QuackapiRoute> routes;
+};
 
-template <class T>
-vector<T> &Of(Definitions &definitions) {
-	return std::get<vector<T>>(definitions);
-}
-
-//! Calls f(kind, list) for each list.
+//! Calls f(kind, list) for each list. Restoring follows this order: what protects a route is
+//! registered before the route is.
 template <class F>
 void ForEachKind(Definitions &definitions, F f) {
-	std::apply(
-	    [&](auto &...list) { (f(std::remove_reference<decltype(list)>::type::value_type::KIND.name, list), ...); },
-	    definitions);
+	// In the order of the struct, which nothing checks: two names the wrong way round swap two kinds.
+	auto &[auths, api_keys, row_access_policies, row_access_bindings, masking_policies, masking_bindings, middlewares,
+	       error_handlers, mounts, groups, lanes, queues, webhooks, graphql_tables, graphql_relations, graphql_routes,
+	       logins, streams, statics, hooks, routes] = definitions;
+	f("auth", auths);
+	f("api key", api_keys);
+	f("row access policy", row_access_policies);
+	f("row access binding", row_access_bindings);
+	f("masking policy", masking_policies);
+	f("masking binding", masking_bindings);
+	f("middleware", middlewares);
+	f("error handler", error_handlers);
+	f("mount", mounts);
+	f("group", groups);
+	f("lane", lanes);
+	f("queue", queues);
+	f("webhook", webhooks);
+	f("graphql table", graphql_tables);
+	f("graphql relation", graphql_relations);
+	f("graphql route", graphql_routes);
+	f("login", logins);
+	f("stream", streams);
+	f("static folder", statics);
+	f("hook", hooks);
+	f("route", routes);
 }
 
 idx_t CountDefinitions(Definitions &definitions) {
@@ -843,22 +900,91 @@ idx_t CountDefinitions(Definitions &definitions) {
 }
 
 Definitions SnapshotDefinitions(DatabaseInstance &db) {
-	auto result = QuackapiState::Get(db).Definitions();
-	auto &routes = Of<QuackapiRoute>(result);
-	routes.erase(std::remove_if(routes.begin(), routes.end(), QuackapiIsBuiltInRoute), routes.end());
+	auto &state = QuackapiState::Get(db);
+	Definitions result;
+	result.auths = state.SnapshotAuths();
+	result.api_keys = state.ApiKeys().Snapshot();
+	result.row_access_policies = state.SnapshotRowAccessPolicies();
+	result.row_access_bindings = state.SnapshotRowAccessBindings();
+	result.masking_policies = state.SnapshotMaskingPolicies();
+	result.masking_bindings = state.SnapshotMaskingBindings();
+	result.middlewares = QuackapiMiddlewareRegistry::Get(db).SnapshotAll();
+	result.error_handlers = state.SnapshotErrorHandlers();
+	result.mounts = state.SnapshotMounts();
+	result.groups = state.SnapshotGroups();
+	result.lanes = state.Lanes().Snapshot();
+	result.queues = state.SnapshotQueues();
+	result.webhooks = state.SnapshotWebhooks();
+	result.graphql_tables = state.SnapshotGraphqlTables();
+	result.graphql_relations = state.SnapshotGraphqlRelations();
+	result.graphql_routes = state.SnapshotGraphqlRoutes();
+	result.logins = QuackapiSnapshotLogins(db);
+	result.streams = state.SnapshotStreams();
+	result.statics = *state.LiveStatics();
+	result.hooks = state.SnapshotHooks();
+	for (auto &route : state.SnapshotRoutes()) {
+		// quackapi_serve registers /health and /healthz itself.
+		if (!StringUtil::StartsWith(route.name, "__quackapi_")) {
+			result.routes.push_back(route);
+		}
+	}
 	return result;
 }
 
-template <class T>
-void Register(DatabaseInstance &db, const T &definition) {
-	QuackapiState::Get(db).Add(definition, false);
+void Register(DatabaseInstance &db, const QuackapiAuth &auth) {
+	QuackapiState::Get(db).AddAuth(auth, false);
 }
 void Register(DatabaseInstance &db, const QuackapiApiKeyEntry &key) {
 	auto entry = key;
 	QuackapiState::Get(db).AddApiKey(entry);
 }
+void Register(DatabaseInstance &db, const QuackapiRowAccessPolicy &policy) {
+	QuackapiState::Get(db).AddRowAccessPolicy(policy, false);
+}
+void Register(DatabaseInstance &db, const QuackapiRowAccessBinding &binding) {
+	QuackapiState::Get(db).BindRowAccessPolicy(binding, false);
+}
+void Register(DatabaseInstance &db, const QuackapiMaskingPolicy &policy) {
+	QuackapiState::Get(db).AddMaskingPolicy(policy, false);
+}
+void Register(DatabaseInstance &db, const QuackapiMaskingBinding &binding) {
+	QuackapiState::Get(db).BindMaskingPolicy(binding, false);
+}
+void Register(DatabaseInstance &db, const QuackapiMiddleware &middleware) {
+	QuackapiMiddlewareRegistry::Get(db).Add(middleware, false);
+}
+void Register(DatabaseInstance &db, const QuackapiMount &mount) {
+	QuackapiState::Get(db).AddMount(mount, false);
+}
+void Register(DatabaseInstance &db, const QuackapiErrorHandler &handler) {
+	QuackapiState::Get(db).AddErrorHandler(handler, false);
+}
 void Register(DatabaseInstance &db, const QuackapiGroup &group) {
 	QuackapiState::Get(db).AddGroup(db, group, false);
+}
+void Register(DatabaseInstance &db, const QuackapiLane &lane) {
+	QuackapiState::Get(db).Lanes().Add(lane, false);
+}
+void Register(DatabaseInstance &db, const QuackapiQueue &queue) {
+	QuackapiState::Get(db).AddQueue(queue, false);
+}
+void Register(DatabaseInstance &db, const QuackapiGraphqlTable &table) {
+	QuackapiState::Get(db).AddGraphqlTable(table, false);
+}
+void Register(DatabaseInstance &db, const QuackapiGraphqlRelation &relation) {
+	QuackapiState::Get(db).AddGraphqlRelation(relation, false);
+}
+void Register(DatabaseInstance &db, const QuackapiWebhook &webhook) {
+	QuackapiState::Get(db).AddWebhook(webhook, false);
+}
+void Register(DatabaseInstance &db, const QuackapiGraphqlRoute &route) {
+	QuackapiState::Get(db).AddGraphqlRoute(route, false);
+}
+void Register(DatabaseInstance &db, const QuackapiLoginOptions &login) {
+	QuackapiRestoreLogin(db, login);
+}
+void Register(DatabaseInstance &db, const QuackapiStream &stream) {
+	QuackapiState::Get(db).AddStream(stream, false);
 }
 //! Why this session's own SQL may not read a directory, such as enable_external_access = false. Empty: it may.
 string MayRead(Connection &con, const string &directory) {
@@ -871,11 +997,17 @@ string MayRead(Connection &con, const string &directory) {
 	return string();
 }
 
-void Register(DatabaseInstance &db, QuackapiStaticFolder folder) {
+void Register(DatabaseInstance &db, const QuackapiStaticFolder &folder) {
+	auto &state = QuackapiState::Get(db);
+	state.AddStatic(folder, false);
 	Connection con(db);
-	// It stays among the definitions, so that saving again does not lose it.
-	folder.closed = !MayRead(con, folder.directory).empty();
-	QuackapiState::Get(db).Add(folder, false);
+	if (!MayRead(con, folder.directory).empty()) {
+		// It stays among the definitions, so that saving again does not lose it.
+		state.CloseStatic(folder.name);
+	}
+}
+void Register(DatabaseInstance &db, const QuackapiHook &hook) {
+	QuackapiState::Get(db).AddHook(hook, false);
 }
 void Register(DatabaseInstance &db, QuackapiRoute route) {
 	Connection con(db);
@@ -891,7 +1023,7 @@ void Register(DatabaseInstance &db, QuackapiRoute route) {
 	if (route.cache) {
 		QuackapiState::Get(db).ResponseCache().WatchChanges(db);
 	}
-	QuackapiState::Get(db).Add(route, false);
+	QuackapiState::Get(db).AddRoute(route, false);
 }
 
 //! A policy names a table outside the main schema in full. Follow the database to its new name, or the policy would
@@ -908,19 +1040,60 @@ void FollowRename(string &table_name, const string &old_database, const string &
 //! Undo a restore that failed part way. The registries were empty before it.
 void Unregister(DatabaseInstance &db) {
 	auto &state = QuackapiState::Get(db);
-	for (auto &auth : state.Snapshot<QuackapiAuth>()) {
-		state.ApiKeys().RemoveScheme(auth.name);
+	auto registered = SnapshotDefinitions(db);
+	for (auto &route : registered.routes) {
+		state.DropRoute(route.name);
 	}
-	state.EditDefinitions([](auto &list) {
-		if constexpr (std::is_same<decltype(list), vector<QuackapiRoute> &>::value) {
-			list.erase(std::remove_if(list.begin(), list.end(),
-			                          [](const QuackapiRoute &route) { return !QuackapiIsBuiltInRoute(route); }),
-			           list.end());
-		} else {
-			list.clear();
-		}
-		return true;
-	});
+	for (auto &stream : registered.streams) {
+		state.DropStream(stream.name);
+	}
+	for (auto &folder : registered.statics) {
+		state.DropStatic(folder.name);
+	}
+	for (auto &hook : registered.hooks) {
+		state.DropHook(hook.name);
+	}
+	for (auto &login : registered.logins) {
+		QuackapiForgetLogin(db, login.name);
+	}
+	for (auto &route : registered.graphql_routes) {
+		state.DropGraphqlRoute(route.name);
+	}
+	state.ClearGraphqlTables();
+	for (auto &relation : registered.graphql_relations) {
+		state.DropGraphqlRelation(relation.table, relation.name);
+	}
+	for (auto &webhook : registered.webhooks) {
+		state.DropWebhook(webhook.name);
+	}
+	for (auto &queue : registered.queues) {
+		state.DropQueue(queue.name);
+	}
+	for (auto &lane : registered.lanes) {
+		state.Lanes().Drop(lane.name);
+	}
+	for (auto &mount : registered.mounts) {
+		state.DropMount(mount.name);
+	}
+	for (auto &handler : registered.error_handlers) {
+		state.DropErrorHandler(handler.name);
+	}
+	for (auto &group : registered.groups) {
+		state.DropGroup(group.name);
+	}
+	for (auto &middleware : registered.middlewares) {
+		QuackapiMiddlewareRegistry::Get(db).Drop(middleware.name);
+	}
+	// Dropping a policy or a scheme drops its bindings or its keys.
+	for (auto &policy : registered.masking_policies) {
+		state.DropMaskingPolicy(policy.name);
+	}
+	for (auto &policy : registered.row_access_policies) {
+		state.DropRowAccessPolicy(policy.name);
+	}
+	for (auto &auth : registered.auths) {
+		state.DropAuth(auth.name);
+	}
 }
 
 //===--------------------------------------------------------------------===//
@@ -945,11 +1118,11 @@ vector<SavedRow> EncodeRows(Definitions &definitions, bool include_secrets, cons
 	format.include_secrets = include_secrets;
 	format.database = database;
 	auto mode = include_secrets ? SecretMode::INCLUDE : SecretMode::LEAVE_OUT;
-	for (auto &login : Of<QuackapiLoginOptions>(definitions)) {
+	for (auto &login : definitions.logins) {
 		login.secret_missing = login.client_secret.variable.empty() &&
 		                       (login.secret_missing || (!include_secrets && !login.client_secret.Empty()));
 	}
-	for (auto &mount : Of<QuackapiMount>(definitions)) {
+	for (auto &mount : definitions.mounts) {
 		mount.headers_missing = mount.headers_missing || (!include_secrets && !mount.headers.empty());
 	}
 	vector<SavedRow> rows;
@@ -1014,9 +1187,9 @@ public:
 		database = name.GetIdentifierName();
 		read_only = attached->IsReadOnly();
 		in_memory = attached->GetCatalog().InMemory();
-		schema_sql = QuackapiQuoteIdentifier(database) + "." + QuackapiQuoteIdentifier(SAVED_SCHEMA);
-		table_sql = schema_sql + "." + QuackapiQuoteIdentifier(SAVED_TABLE);
-		usage_sql = schema_sql + "." + QuackapiQuoteIdentifier(USAGE_TABLE);
+		schema_sql = Quote(database) + "." + Quote(SAVED_SCHEMA);
+		table_sql = schema_sql + "." + Quote(SAVED_TABLE);
+		usage_sql = schema_sql + "." + Quote(USAGE_TABLE);
 	}
 
 	bool Exists() {
@@ -1038,8 +1211,14 @@ public:
 			return rows;
 		}
 		auto result = Run("SELECT kind, name, definition FROM " + table_sql + " ORDER BY position");
-		for (auto &row : *result) {
-			rows.push_back({row.GetValue<string>(0), row.GetValue<string>(1), row.GetValue<string>(2)});
+		while (auto chunk = result->Fetch()) {
+			if (chunk->size() == 0) {
+				break;
+			}
+			for (idx_t i = 0; i < chunk->size(); i++) {
+				rows.push_back({chunk->GetValue(0, i).ToString(), chunk->GetValue(1, i).ToString(),
+				                chunk->GetValue(2, i).ToString()});
+			}
 		}
 		return rows;
 	}
@@ -1047,7 +1226,9 @@ public:
 	//! Make the table hold exactly these rows, writing only the positions that differ.
 	void Write(const vector<SavedRow> &rows) {
 		RequireWritable("save");
-		InTransaction([&]() {
+		Run("BEGIN TRANSACTION");
+		try {
+			Run("CREATE SCHEMA IF NOT EXISTS " + schema_sql);
 			Run("CREATE TABLE IF NOT EXISTS " + table_sql +
 			    " (position BIGINT NOT NULL, kind VARCHAR NOT NULL, name VARCHAR NOT NULL, "
 			    "definition VARCHAR NOT NULL)");
@@ -1065,7 +1246,11 @@ public:
 					    Value(rows[i].name), Value(rows[i].definition));
 				}
 			}
-		});
+			Run("COMMIT");
+		} catch (...) {
+			con.Query("ROLLBACK");
+			throw;
+		}
 	}
 
 	vector<QuackapiApiKeyUsage> ReadUsage() {
@@ -1074,15 +1259,20 @@ public:
 			return rows;
 		}
 		auto result = Run("SELECT key_id, route, day, requests, refused, epoch_us(last_used_at) FROM " + usage_sql);
-		for (auto &row : *result) {
-			QuackapiApiKeyUsage usage;
-			usage.key_id = row.GetValue<string>(0);
-			usage.route = row.GetValue<string>(1);
-			usage.day = row.GetValue<date_t>(2);
-			usage.requests = row.GetValue<int64_t>(3);
-			usage.refused = row.GetValue<int64_t>(4);
-			usage.last_used_at = row.GetValue<int64_t>(5);
-			rows.push_back(std::move(usage));
+		while (auto chunk = result->Fetch()) {
+			if (chunk->size() == 0) {
+				break;
+			}
+			for (idx_t i = 0; i < chunk->size(); i++) {
+				QuackapiApiKeyUsage row;
+				row.key_id = chunk->GetValue(0, i).ToString();
+				row.route = chunk->GetValue(1, i).ToString();
+				row.day = chunk->GetValue(2, i).GetValue<date_t>();
+				row.requests = chunk->GetValue(3, i).GetValue<int64_t>();
+				row.refused = chunk->GetValue(4, i).GetValue<int64_t>();
+				row.last_used_at = chunk->GetValue(5, i).GetValue<int64_t>();
+				rows.push_back(std::move(row));
+			}
 		}
 		return rows;
 	}
@@ -1105,14 +1295,20 @@ public:
 			// Written every few seconds, which must not make cached answers from the same file stale.
 			QuackapiState::Get(*con.context->db).ResponseCache().WatchOneTable(con, info->qualified_name);
 		}
-		InTransaction([&]() {
+		Run("BEGIN TRANSACTION");
+		try {
+			Run("CREATE SCHEMA IF NOT EXISTS " + schema_sql);
 			Run("CREATE TABLE IF NOT EXISTS " + usage_sql +
 			    " (key_id VARCHAR, route VARCHAR, day DATE, requests BIGINT NOT NULL, refused BIGINT NOT NULL, "
 			    "last_used_at TIMESTAMP NOT NULL, PRIMARY KEY (key_id, route, day))");
 			Run("INSERT OR REPLACE INTO " + usage_sql + " SELECT unnest($1, max_depth := 2)",
 			    Value::LIST(row_type, std::move(rows)));
 			Run("DELETE FROM " + usage_sql + " WHERE day < $1", Value::DATE(oldest));
-		});
+			Run("COMMIT");
+		} catch (...) {
+			con.Query("ROLLBACK");
+			throw;
+		}
 	}
 
 	bool Drop() {
@@ -1140,18 +1336,8 @@ public:
 	}
 
 private:
-	//! Makes the schema, which both tables are in, and runs `write`.
-	template <class WRITE>
-	void InTransaction(WRITE write) {
-		Run("BEGIN TRANSACTION");
-		try {
-			Run("CREATE SCHEMA IF NOT EXISTS " + schema_sql);
-			write();
-			Run("COMMIT");
-		} catch (...) {
-			con.Query("ROLLBACK");
-			throw;
-		}
+	static string Quote(const string &identifier) {
+		return "\"" + StringUtil::Replace(identifier, "\"", "\"\"") + "\"";
 	}
 	void RequireWritable(const char *action) {
 		if (in_memory) {
@@ -1165,7 +1351,11 @@ private:
 	}
 	template <class... ARGS>
 	unique_ptr<QueryResult> Run(const string &sql, ARGS... args) {
-		return QuackapiChecked(con.Query(sql, args...));
+		unique_ptr<QueryResult> result = con.Query(sql, args...);
+		if (result->HasError()) {
+			result->ThrowError();
+		}
+		return result;
 	}
 
 	Connection con;
@@ -1280,10 +1470,16 @@ public:
 	static constexpr const char *STATE = "quackapi.definition_undo";
 
 	void Remember(DatabaseInstance &db, Definitions &before, vector<QuackapiApiKeyUsage> usage_before) {
-		auto after = QuackapiState::Get(db).Definitions();
-		ForEachKind(before, [&](const char *, auto &old_list) {
-			using LIST = typename std::remove_reference<decltype(old_list)>::type;
-			RememberList(old_list, std::get<LIST>(after));
+		auto after = SnapshotDefinitions(db);
+		after.routes = QuackapiState::Get(db).SnapshotRoutes();
+		ForEachKind(before, [&](const char *kind, auto &old_list) {
+			ForEachKind(after, [&](const char *other_kind, auto &new_list) {
+				if constexpr (std::is_same<decltype(old_list), decltype(new_list)>::value) {
+					if (string(kind) == other_kind) {
+						RememberList(old_list, new_list);
+					}
+				}
+			});
 		});
 		for (auto &usage : usage_before) {
 			if (std::any_of(changes.begin(), changes.end(), [&](const DefinitionChange &change) {
@@ -1369,15 +1565,39 @@ private:
 	void Undo(DatabaseInstance &db) {
 		auto &state = QuackapiState::Get(db);
 		std::lock_guard<std::recursive_mutex> statements(state.StatementMutex());
-		state.EditDefinitions([&](auto &list) { return UndoList(list); });
+		auto edit = [&](auto &list) {
+			return UndoList(list);
+		};
+		QuackapiMiddlewareRegistry::Get(db).EditDefinitions(edit);
+		state.EditDefinitions(edit);
+		UndoLogins(db);
 		UndoApiKeys(state.ApiKeys());
+		Connection con(db);
 		for (auto &change : changes) {
 			if (change.type == typeid(QuackapiRoute)) {
 				state.ResponseCache().Clear(change.id);
+			} else if (change.type == typeid(QuackapiStaticFolder) && change.before) {
+				auto &folder = *static_cast<const QuackapiStaticFolder *>(change.before.get());
+				if (!MayRead(con, folder.directory).empty()) {
+					state.CloseStatic(folder.name);
+				}
 			}
 		}
 		// Jobs may have been waiting for a route that is back.
 		state.JobSignal()->Notify();
+	}
+
+	void UndoLogins(DatabaseInstance &db) {
+		auto logins = QuackapiSnapshotLogins(db);
+		if (!UndoList(logins)) {
+			return;
+		}
+		for (auto &login : QuackapiSnapshotLogins(db)) {
+			QuackapiForgetLogin(db, login.name);
+		}
+		for (auto &login : logins) {
+			QuackapiRestoreLogin(db, login);
+		}
 	}
 
 	//! A statement drops keys with their scheme, or gives the scheme another case.
@@ -1480,7 +1700,7 @@ string Problem(DatabaseInstance &db, Connection &con, const QuackapiAuth &auth) 
 	if (auth.kind == QuackapiAuthKind::OAUTH_SERVER) {
 		QuackapiAuth users;
 		QuackapiLoginOptions login;
-		const bool found = auth.users_login ? QuackapiState::Get(db).Find(auth.users_from, login)
+		const bool found = auth.users_login ? QuackapiGetLogin(db, auth.users_from, login)
 		                                    : QuackapiState::Get(db).GetAuth(auth.users_from, users);
 		return found ? string() : "its USERS \"" + auth.users_from + "\" does not exist, so nobody can sign in";
 	}
@@ -1559,7 +1779,7 @@ string Problem(DatabaseInstance &, Connection &con, const QuackapiErrorHandler &
 string Problem(DatabaseInstance &db, Connection &con, const QuackapiMiddleware &middleware) {
 	QuackapiGroup group;
 	auto &state = QuackapiState::Get(db);
-	if (!middleware.group_name.empty() && !state.Find(middleware.group_name, group) &&
+	if (!middleware.group_name.empty() && !state.GetGroup(middleware.group_name, group) &&
 	    state.GroupMembers(middleware.group_name).empty()) {
 		return "group \"" + middleware.group_name + "\" does not exist, so it never runs";
 	}
@@ -1599,28 +1819,57 @@ vector<QuackapiRestoredDefinition> DescribeDefinitions(DatabaseInstance &db, Con
 	return result;
 }
 
-//! Makes the table hold what is registered now, which it returns.
-Definitions WriteDefinitions(DatabaseInstance &db, SavedTable &table, bool include_secrets) {
-	auto definitions = SnapshotDefinitions(db);
-	table.Write(EncodeRows(definitions, include_secrets, table.Database()));
-	return definitions;
-}
-
 //===--------------------------------------------------------------------===//
 // Table functions
 //===--------------------------------------------------------------------===//
 
-struct SaveOptions {
+struct SaveBindData : public TableFunctionData {
 	bool include_secrets_given = false;
 	bool include_secrets = false;
 	bool replace = false;
 };
 
-SaveOptions ReadSaveOptions(const named_argument_map_t &named) {
-	SaveOptions options;
+struct RowsState : public GlobalTableFunctionState {
+	bool initialized = false;
+	vector<vector<Value>> rows;
+	idx_t offset = 0;
+};
+
+unique_ptr<GlobalTableFunctionState> RowsInit(ClientContext &, TableFunctionInitInput &) {
+	return make_uniq<RowsState>();
+}
+
+//! Runs FILL on the first call (never while binding or explaining) and emits the rows it returns.
+template <vector<vector<Value>> (*FILL)(ClientContext &, const FunctionData &)>
+void RowsExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &state = data_p.global_state->Cast<RowsState>();
+	if (!state.initialized) {
+		state.rows = FILL(context, *data_p.bind_data);
+		state.initialized = true;
+	}
+	idx_t count = 0;
+	for (; state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE; state.offset++, count++) {
+		auto &row = state.rows[state.offset];
+		for (idx_t col = 0; col < row.size(); col++) {
+			output.SetValue(col, count, row[col]);
+		}
+	}
+	output.SetChildCardinality(count);
+}
+
+void VarcharColumns(vector<LogicalType> &return_types, vector<Identifier> &names, const vector<string> &columns) {
+	for (auto &column : columns) {
+		return_types.emplace_back(LogicalType::VARCHAR);
+		names.emplace_back(column);
+	}
+}
+
+unique_ptr<FunctionData> SaveBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                                  vector<Identifier> &names) {
+	auto bind_data = make_uniq<SaveBindData>();
 	auto read = [&](const char *name, bool &value) {
-		auto entry = named.find(Identifier(name));
-		if (entry == named.end()) {
+		auto entry = input.named_parameters.find(Identifier(name));
+		if (entry == input.named_parameters.end()) {
 			return false;
 		}
 		if (entry->second.IsNull()) {
@@ -1629,14 +1878,14 @@ SaveOptions ReadSaveOptions(const named_argument_map_t &named) {
 		value = entry->second.GetValue<bool>();
 		return true;
 	};
-	options.include_secrets_given = read("include_secrets", options.include_secrets);
-	read("replace", options.replace);
-	return options;
+	bind_data->include_secrets_given = read("include_secrets", bind_data->include_secrets);
+	read("replace", bind_data->replace);
+	VarcharColumns(return_types, names, {"status"});
+	return std::move(bind_data);
 }
 
-//! Runs when the scan starts, never while binding or explaining.
-vector<QuackapiRow> Save(ClientContext &context, const QuackapiListingCall &call) {
-	const auto options = ReadSaveOptions(call.named);
+vector<vector<Value>> Save(ClientContext &context, const FunctionData &data) {
+	auto &options = data.Cast<SaveBindData>();
 	auto &db = *context.db;
 	auto &state = SavedState::Get(db);
 	std::lock_guard<std::mutex> lock(state.mutex);
@@ -1652,8 +1901,9 @@ vector<QuackapiRow> Save(ClientContext &context, const QuackapiListingCall &call
 		                            "quackapi_save(replace := true)");
 	}
 	// Without the option, a file keeps the choice that was made for it in this session or restored with it.
-	const bool include_secrets = options.include_secrets_given ? options.include_secrets : state.include_secrets;
-	auto definitions = WriteDefinitions(db, table, include_secrets);
+	auto include_secrets = options.include_secrets_given ? options.include_secrets : state.include_secrets;
+	auto definitions = SnapshotDefinitions(db);
+	table.Write(EncodeRows(definitions, include_secrets, table.Database()));
 	state.in_use = true;
 	state.read_only = false;
 	state.include_secrets = include_secrets;
@@ -1666,68 +1916,81 @@ vector<QuackapiRow> Save(ClientContext &context, const QuackapiListingCall &call
 	auto count = CountDefinitions(definitions);
 	auto status = StringUtil::Format("Saved %llu definition%s in %s. Later CREATE and DROP statements update them",
 	                                 (unsigned long long)count, count == 1 ? "" : "s", table.Database());
-	vector<string> left_out;
-	for (auto &auth : Of<QuackapiAuth>(definitions)) {
+	string left_out;
+	for (auto &auth : definitions.auths) {
 		if (!include_secrets && (auth.secret.Written() || auth.previous_secret.Written())) {
-			left_out.push_back(auth.name);
+			left_out += (left_out.empty() ? "" : ", ") + auth.name;
 		}
 	}
-	for (auto &webhook : Of<QuackapiWebhook>(definitions)) {
+	for (auto &webhook : definitions.webhooks) {
 		if (!include_secrets && webhook.secret.variable.empty()) {
-			left_out.push_back(webhook.name);
+			left_out += (left_out.empty() ? "" : ", ") + webhook.name;
 		}
 	}
-	for (auto &login : Of<QuackapiLoginOptions>(definitions)) {
+	for (auto &login : definitions.logins) {
 		if (login.secret_missing) {
-			left_out.push_back(login.name);
+			left_out += (left_out.empty() ? "" : ", ") + login.name;
 		}
 	}
-	for (auto &mount : Of<QuackapiMount>(definitions)) {
+	for (auto &mount : definitions.mounts) {
 		if (mount.headers_missing) {
-			left_out.push_back(mount.name);
+			left_out += (left_out.empty() ? "" : ", ") + mount.name;
 		}
 	}
 	if (!left_out.empty()) {
-		status += ". Not saved: the secret of " + QuackapiJoinNames(left_out);
+		status += ". Not saved: the secret of " + left_out;
 	}
 	return {{Value(status)}};
 }
 
-struct RestoreOptions {
+struct RestoreBindData : public TableFunctionData {
 	//! Set by api_keys := [...]: restore the API keys of these schemes and nothing else.
 	bool only_keys = false;
 	case_insensitive_set_t schemes;
 };
 
-RestoreOptions ReadRestoreOptions(const named_argument_map_t &named) {
-	RestoreOptions options;
-	auto entry = named.find(Identifier("api_keys"));
-	if (entry != named.end()) {
-		options.only_keys = true;
+unique_ptr<FunctionData> RestoreBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                                     vector<Identifier> &names) {
+	auto bind_data = make_uniq<RestoreBindData>();
+	auto entry = input.named_parameters.find("api_keys");
+	if (entry != input.named_parameters.end()) {
+		bind_data->only_keys = true;
 		if (!entry->second.IsNull()) {
 			for (auto &scheme : ListValue::GetChildren(entry->second)) {
-				options.schemes.insert(scheme.ToString());
+				bind_data->schemes.insert(scheme.ToString());
 			}
 		}
-		if (options.schemes.empty()) {
+		if (bind_data->schemes.empty()) {
 			throw InvalidInputException("quackapi_restore: api_keys must be a list of auth schemes, such as ['site']");
 		}
 	}
-	return options;
+	VarcharColumns(return_types, names, {"kind", "name", "problem"});
+	return std::move(bind_data);
 }
 
-vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, const RestoreOptions &options);
+vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, const RestoreBindData &options);
 
-vector<QuackapiRestoredDefinition> Restore(ClientContext &context, const QuackapiListingCall &call) {
-	return RestoreDefinitions(*context.db, ReadRestoreOptions(call.named));
+vector<vector<Value>> Restore(ClientContext &context, const FunctionData &data) {
+	vector<vector<Value>> rows;
+	for (auto &restored : RestoreDefinitions(*context.db, data.Cast<RestoreBindData>())) {
+		rows.push_back({Value(restored.kind), Value(restored.name),
+		                restored.problem.empty() ? Value(LogicalType::VARCHAR) : Value(restored.problem)});
+	}
+	return rows;
+}
+
+unique_ptr<FunctionData> SavedBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+                                   vector<Identifier> &names) {
+	VarcharColumns(return_types, names, {"kind", "name", "definition"});
+	return make_uniq<TableFunctionData>();
 }
 
 //! Reads the file only: nothing is registered and no saved SQL is prepared.
-vector<QuackapiRow> Saved(ClientContext &context, const vector<Value> &) {
+vector<vector<Value>> Saved(ClientContext &context, const FunctionData &) {
 	auto &db = *context.db;
 	std::lock_guard<std::mutex> lock(SavedState::Get(db).mutex);
 	auto saved = SavedTable(db).Read();
-	vector<QuackapiRow> rows;
+	vector<vector<Value>> rows;
 	if (saved.empty()) {
 		return rows;
 	}
@@ -1745,7 +2008,13 @@ vector<QuackapiRow> Saved(ClientContext &context, const vector<Value> &) {
 	return rows;
 }
 
-vector<QuackapiRow> Forget(ClientContext &context, const vector<Value> &) {
+unique_ptr<FunctionData> ForgetBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+                                    vector<Identifier> &names) {
+	VarcharColumns(return_types, names, {"status"});
+	return make_uniq<TableFunctionData>();
+}
+
+vector<vector<Value>> Forget(ClientContext &context, const FunctionData &) {
 	auto &db = *context.db;
 	auto &state = SavedState::Get(db);
 	std::lock_guard<std::mutex> lock(state.mutex);
@@ -1758,7 +2027,7 @@ vector<QuackapiRow> Forget(ClientContext &context, const vector<Value> &) {
 	                       : "Nothing was saved in " + table.Database())}};
 }
 
-vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, const RestoreOptions &options) {
+vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, const RestoreBindData &options) {
 	auto &state = SavedState::Get(db);
 	std::lock_guard<std::mutex> lock(state.mutex);
 	SavedTable table(db);
@@ -1782,7 +2051,7 @@ vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, cons
 	if (options.only_keys) {
 		Definitions kept;
 		map<string, idx_t> others;
-		for (auto &key : Of<QuackapiApiKeyEntry>(definitions)) {
+		for (auto &key : definitions.api_keys) {
 			if (!options.schemes.count(key.auth_name)) {
 				others[key.auth_name]++;
 			}
@@ -1793,22 +2062,22 @@ vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, cons
 			                        std::to_string(other.second) + " saved API key" + (other.second == 1 ? "" : "s") +
 			                        " from the file"});
 		}
-		for (auto &auth : Of<QuackapiAuth>(definitions)) {
+		for (auto &auth : definitions.auths) {
 			if (auth.kind == QuackapiAuthKind::API_KEY && options.schemes.count(auth.name)) {
-				Of<QuackapiAuth>(kept).push_back(auth);
+				kept.auths.push_back(auth);
 			}
 		}
-		for (auto &key : Of<QuackapiApiKeyEntry>(definitions)) {
+		for (auto &key : definitions.api_keys) {
 			if (options.schemes.count(key.auth_name)) {
-				Of<QuackapiApiKeyEntry>(kept).push_back(key);
+				kept.api_keys.push_back(key);
 			}
 		}
 		definitions = std::move(kept);
 	}
-	for (auto &binding : Of<QuackapiRowAccessBinding>(definitions)) {
+	for (auto &binding : definitions.row_access_bindings) {
 		FollowRename(binding.table_name, format.database, table.Database());
 	}
-	for (auto &binding : Of<QuackapiMaskingBinding>(definitions)) {
+	for (auto &binding : definitions.masking_bindings) {
 		FollowRename(binding.table_name, format.database, table.Database());
 	}
 	auto present = SnapshotDefinitions(db);
@@ -1816,13 +2085,13 @@ vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, cons
 		throw InvalidInputException("This session already has definitions of its own. Restore the saved ones before "
 		                            "creating any, or replace them with quackapi_save(replace := true)");
 	}
-	for (auto &auth : Of<QuackapiAuth>(definitions)) {
+	for (auto &auth : definitions.auths) {
 		auth.TryReadSecrets(db);
 	}
-	for (auto &webhook : Of<QuackapiWebhook>(definitions)) {
+	for (auto &webhook : definitions.webhooks) {
 		webhook.secret.TryRead(db);
 	}
-	for (auto &login : Of<QuackapiLoginOptions>(definitions)) {
+	for (auto &login : definitions.logins) {
 		login.client_secret.TryRead(db);
 		login.secret_missing =
 		    login.secret_missing || (login.client_secret.Empty() && !login.client_secret.variable.empty());
@@ -1854,7 +2123,7 @@ vector<QuackapiRestoredDefinition> RestoreDefinitions(DatabaseInstance &db, cons
 } // namespace
 
 vector<QuackapiRestoredDefinition> QuackapiRestoreSaved(DatabaseInstance &db) {
-	return RestoreDefinitions(db, RestoreOptions());
+	return RestoreDefinitions(db, RestoreBindData());
 }
 
 std::unique_lock<std::recursive_mutex> QuackapiLockStatements(ClientContext &context) {
@@ -1910,14 +2179,21 @@ QuackapiDefinitionPlaces::QuackapiDefinitionPlaces(QuackapiStaging &staging_p,
 		list = std::move(kept);
 		return true;
 	};
-	staging.copy.EditDefinitions(remove);
+	staging.copy.state->EditDefinitions(remove);
+	staging.copy.middlewares->EditDefinitions(remove);
+	for (auto &login : QuackapiSnapshotLogins(staging.db)) {
+		if (keys.count({typeid(QuackapiLoginOptions), StringUtil::Lower(login.name)}) > 0) {
+			QuackapiForgetLogin(staging.db, login.name);
+		}
+	}
 }
 
 void QuackapiDefinitionPlaces::Restore() {
 	auto place = [&](auto &list) {
 		using T = typename std::remove_reference<decltype(list)>::type::value_type;
 		auto entry = first.find(typeid(T));
-		if (entry != first.end()) {
+		// Static folders have an order of their own.
+		if (entry != first.end() && !std::is_same<T, QuackapiStaticFolder>::value) {
 			auto made = std::stable_partition(list.begin(), list.end(), [&](const T &definition) {
 				return staging.made.count({typeid(T), StringUtil::Lower(DefinitionId(definition))}) == 0;
 			});
@@ -1930,9 +2206,10 @@ void QuackapiDefinitionPlaces::Restore() {
 				list[i].registration_order = i + 1;
 			}
 		}
-		return true;
+		return false;
 	};
-	staging.copy.EditDefinitions(place);
+	staging.copy.state->EditDefinitions(place);
+	staging.copy.middlewares->EditDefinitions(place);
 }
 
 string QuackapiApplyStatement(ClientContext &context, const std::function<string()> &apply) {
@@ -1957,7 +2234,8 @@ string QuackapiApplyStatement(ClientContext &context, const std::function<string
 	} else {
 		auto undo = context.registered_state->GetOrCreate<DefinitionUndo>(DefinitionUndo::STATE);
 		try {
-			auto before = state.Definitions();
+			auto before = SnapshotDefinitions(db);
+			before.routes = state.SnapshotRoutes();
 			auto usage = state.ApiKeys().SnapshotUsage();
 			message = apply();
 			undo->Remember(db, before, std::move(usage));
@@ -1989,8 +2267,9 @@ void QuackapiKeepSaved(ClientContext &context) {
 		return;
 	}
 	try {
+		auto definitions = SnapshotDefinitions(db);
 		SavedTable table(db);
-		WriteDefinitions(db, table, state.include_secrets);
+		table.Write(EncodeRows(definitions, state.include_secrets, table.Database()));
 		state.unsaved = false;
 	} catch (std::exception &ex) {
 		state.unsaved = true;
@@ -2018,8 +2297,9 @@ struct QuackapiUsageSaver::Shared {
 			auto &state = SavedState::Get(*live);
 			std::lock_guard<std::mutex> lock(state.mutex);
 			if (state.unsaved && state.in_use && !state.read_only && !state.Changing()) {
+				auto definitions = SnapshotDefinitions(*live);
 				SavedTable table(*live);
-				WriteDefinitions(*live, table, state.include_secrets);
+				table.Write(EncodeRows(definitions, state.include_secrets, table.Database()));
 				state.unsaved = false;
 			}
 			SaveUsage(*live, state);
@@ -2068,26 +2348,15 @@ bool QuackapiHasUnusedSaved(DatabaseInstance &db) {
 }
 
 void RegisterQuackapiSavedFunctions(ExtensionLoader &loader) {
-	const auto text = LogicalType::VARCHAR;
-	using Call = QuackapiListing<QuackapiRow, QuackapiListingCall>;
-	auto save = Call::Function("quackapi_save", {}, {{"status", text}}, Save, QuackapiSameRow,
-	                           [](const named_argument_map_t &named) { ReadSaveOptions(named); });
+	TableFunction save("quackapi_save", {}, RowsExec<Save>, SaveBind, RowsInit);
 	AddNamedParameter(save, "include_secrets", LogicalType::BOOLEAN);
 	AddNamedParameter(save, "replace", LogicalType::BOOLEAN);
 	QuackapiRegister(loader, save);
-	auto restore = QuackapiListing<QuackapiRestoredDefinition, QuackapiListingCall>::Function(
-	    "quackapi_restore", {}, {{"kind", text}, {"name", text}, {"problem", text}}, Restore,
-	    [](const QuackapiRestoredDefinition &restored) -> vector<Value> {
-		    return {Value(restored.kind), Value(restored.name), QuackapiTextOrNull(restored.problem)};
-	    },
-	    [](const named_argument_map_t &named) { ReadRestoreOptions(named); });
+	TableFunction restore("quackapi_restore", {}, RowsExec<Restore>, RestoreBind, RowsInit);
 	AddNamedParameter(restore, "api_keys", LogicalType::LIST(LogicalType::VARCHAR));
 	QuackapiRegister(loader, restore);
-	QuackapiRegister(loader, QuackapiListing<QuackapiRow>::Function(
-	                             "quackapi_saved", {}, {{"kind", text}, {"name", text}, {"definition", text}}, Saved,
-	                             QuackapiSameRow));
-	QuackapiRegister(loader, QuackapiListing<QuackapiRow>::Function("quackapi_forget", {}, {{"status", text}}, Forget,
-	                                                                QuackapiSameRow));
+	QuackapiRegister(loader, TableFunction("quackapi_saved", {}, RowsExec<Saved>, SavedBind, RowsInit));
+	QuackapiRegister(loader, TableFunction("quackapi_forget", {}, RowsExec<Forget>, ForgetBind, RowsInit));
 }
 
 } // namespace duckdb

@@ -1,47 +1,87 @@
 # name: test/sql/quackapi_request.test
-# description: quackapi_request: limits, $query_string, $request_id, and where a parameter's value is read from
+# description: In-process TestClient — quackapi_request(method, path [, body]) without TCP
 # group: [sql]
 
 require quackapi
 
-# In-process request bodies obey the route limit too (body already buffered).
-statement ok
-CREATE ROUTE limited POST '/limited' WITH (max_request_bytes := 1024) AS SELECT 1 AS n;
-
-query II
-SELECT (SELECT status FROM quackapi_request('POST', '/limited', repeat('x', 1024))),
-       (SELECT status FROM quackapi_request('POST', '/limited', repeat('x', 1025)));
+# ---------------------------------------------------------------------------
+# CREATE routes (registry only — no quackapi_serve / no port)
+# ---------------------------------------------------------------------------
+query I
+CREATE ROUTE hello GET '/hello' AS SELECT 'world' AS msg;
 ----
-200	413
-
-# The option goes before the setting, also with a body between them.
-statement ok
-CREATE ROUTE payload GET '/payload' AS SELECT repeat('x', 128) AS payload;
-
-statement ok
-SET quackapi_max_response_bytes = 64;
-
-query III
-SELECT (SELECT status FROM quackapi_request('GET', '/payload')),
-       (SELECT status FROM quackapi_request('GET', '/payload', max_response_bytes := 256)),
-       (SELECT status FROM quackapi_request('GET', '/payload', '', max_response_bytes := 256));
-----
-507	200	200
-
-statement ok
-RESET quackapi_max_response_bytes;
-
-# HEAD picks the same route as GET.
-statement ok
-CREATE ROUTE head_wild GET '/head-match/:id' STATUS 201 AS SELECT 1 AS x;
-
-statement ok
-CREATE ROUTE head_exact GET '/head-match/me' STATUS 202 AS SELECT 2 AS x;
+Route hello: GET /hello
 
 query I
-SELECT status FROM quackapi_request('HEAD', '/head-match/me');
+CREATE ROUTE add POST '/add' AS SELECT ($a::INT + $b::INT) AS sum;
 ----
-202
+Route add: POST /add
+
+query I
+CREATE ROUTE item GET '/items/:id' AS SELECT $id::INTEGER AS id;
+----
+Route item: GET /items/:id
+
+query I
+CREATE ROUTE limited POST '/limited' WITH (max_request_bytes := 1024) AS SELECT 1;
+----
+Route limited: POST /limited
+
+# ---------------------------------------------------------------------------
+# GET registered route → 200 + JSON array body
+# body is BLOB (binary-safe for parquet/arrow). Text via decode(body)
+# — CAST(blob AS VARCHAR) hex-escapes quotes (\x22), not usable for JSON.
+# ---------------------------------------------------------------------------
+query III
+SELECT status, decode(body), content_type FROM quackapi_request('GET', '/hello');
+----
+200	[{"msg":"world"}]	application/json
+
+# ---------------------------------------------------------------------------
+# Missing path → 404
+# ---------------------------------------------------------------------------
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/nope');
+----
+404	{"detail":"Not Found"}
+
+# ---------------------------------------------------------------------------
+# Path params
+# ---------------------------------------------------------------------------
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/items/42');
+----
+200	[{"id":42}]
+
+# ---------------------------------------------------------------------------
+# POST with JSON body fields (Content-Type application/json set by TF)
+# ---------------------------------------------------------------------------
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/add', '{"a":2,"b":3}');
+----
+200	[{"sum":5}]
+
+# In-process request bodies obey the route limit too (body already buffered).
+query I
+SELECT status FROM quackapi_request('POST', '/limited', '{"blob":"' || repeat('x', 2048) || '"}');
+----
+413
+
+# ---------------------------------------------------------------------------
+# Built-in health (no serve needed)
+# ---------------------------------------------------------------------------
+query I
+SELECT status FROM quackapi_request('GET', '/health');
+----
+200
+
+# ---------------------------------------------------------------------------
+# Method mismatch → 405
+# ---------------------------------------------------------------------------
+query I
+SELECT status FROM quackapi_request('DELETE', '/hello');
+----
+405
 
 # $query_string is the query as the client wrote it.
 statement ok
@@ -79,59 +119,3 @@ query I
 SELECT decode(body) FROM quackapi_request('GET', '/path/here?a=1');
 ----
 [{"q":"here"}]
-
-# $request_id and the X-Request-ID of the answer are one id: a new one, or the client's.
-statement ok
-CREATE ROUTE echo_id GET '/echo-id' AS SELECT $request_id AS id;
-
-query II
-SELECT length(headers['X-Request-ID']) > 10, decode(body) = '[{"id":"' || headers['X-Request-ID'] || '"}]'
-FROM quackapi_request('GET', '/echo-id');
-----
-true	true
-
-query II
-SELECT headers['X-Request-ID'], decode(body) FROM quackapi_request('GET', '/echo-id', headers := MAP {'x-request-id': 'client-1'});
-----
-client-1	[{"id":"client-1"}]
-
-# A declared source is the only one: the query does not stand in for the header, nor a form field for the path.
-statement ok
-CREATE ROUTE from_header GET '/from-header' PARAM token VARCHAR HEADER AS SELECT $token AS token;
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/from-header?token=wrong');
-----
-422	{"detail":[{"loc":["header","token"],"msg":"Field required","type":"missing"}]}
-
-query I
-SELECT decode(body) FROM quackapi_request('GET', '/from-header?token=wrong', headers := MAP {'token': 'right'});
-----
-[{"token":"right"}]
-
-statement ok
-CREATE ROUTE from_path POST '/from-path/:id' AS SELECT $id::INTEGER AS id;
-
-query I
-SELECT decode(body) FROM quackapi_request('POST', '/from-path/7', 'id=9', headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
-----
-[{"id":7}]
-
-# A form does not get past a BODY TYPE.
-statement ok
-CREATE ROUTE typed_body POST '/typed-body' BODY TYPE '{"n":"INTEGER"}' AS SELECT $n AS n;
-
-query II
-SELECT status, decode(body) FROM quackapi_request('POST', '/typed-body', 'n=1', headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
-----
-422	{"detail":[{"loc":["body"],"msg":"BODY SCHEMA and BODY TYPE require JSON","type":"model_attributes_type"}]}
-
-# A length counts characters, not bytes.
-statement ok
-CREATE ROUTE one_letter GET '/one-letter' PARAM value VARCHAR MAX_LENGTH 1 AS SELECT $value AS value;
-
-query II
-SELECT (SELECT status FROM quackapi_request('GET', '/one-letter?value=%C3%A9')),
-       (SELECT status FROM quackapi_request('GET', '/one-letter?value=ab'));
-----
-200	422

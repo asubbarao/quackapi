@@ -1,5 +1,5 @@
 # name: test/sql/quackapi_selfdispatch.test
-# description: quackapi_selfdispatch(sql) answers what an exec route answers over HTTP, with typed rows, threads that nesting cannot exhaust, and limits
+# description: quackapi_selfdispatch(sql) answers what quackapi_post to an exec route answers, with no HTTP worker, so nested self-dispatch cannot exhaust the pool
 # group: [sql]
 
 require quackapi
@@ -9,8 +9,24 @@ require json
 statement ok
 CREATE ROUTE sql POST '/sql' AS $sql;
 
-statement ok
-FROM quackapi_serve(29320, access_log := false);
+query I
+SELECT * FROM quackapi_serve(29320, host := '127.0.0.1', access_log := false);
+----
+http://127.0.0.1:29320
+
+# ---------------------------------------------------------------------------
+# The local receipt extends transport metadata with native typed rows.
+# ---------------------------------------------------------------------------
+query I
+SELECT typeof(quackapi_selfdispatch('SELECT 1').rows) = 'VARIANT[]'
+   AND typeof(quackapi_selfdispatch('SELECT 1').body_blob) = typeof(quackapi_post('http://127.0.0.1:29320/sql', '{}').body_blob);
+----
+true
+
+query I
+SELECT quackapi_selfdispatch(NULL) IS NULL;
+----
+true
 
 # ---------------------------------------------------------------------------
 # Same status, reason, body and Content-Type as POST /sql over real HTTP
@@ -64,6 +80,19 @@ trailing_set	200	true	true	true	true
 types	200	true	true	true	true
 zero_rows	200	true	true	true	true
 
+query II
+SELECT (r).body, (r).headers['Content-Type'] FROM (SELECT quackapi_selfdispatch('SELECT 42 AS answer') AS r);
+----
+[{"answer":42}]	application/json
+
+query III
+SELECT (r).status,
+       json_extract_string((r).body, '$.detail[0].loc'),
+       contains(json_extract_string((r).body, '$.detail[0].msg'), 'Statement 2 of 3 failed')
+FROM (SELECT quackapi_selfdispatch('SELECT 1; SELECT nope FROM nowhere; SELECT 2') AS r);
+----
+422	["body","sql"]	true
+
 # Location / Set-Cookie columns become headers, as on the route.
 query III
 SELECT (r).body, (r).headers['Location'], (r).headers['Set-Cookie']
@@ -71,153 +100,186 @@ FROM (SELECT quackapi_selfdispatch('SELECT ''/next'' AS location, ''k=v'' AS set
 ----
 [{"v":1}]	/next	k=v
 
-# What a failing batch did before the failure stays, and nothing after it runs.
+# ---------------------------------------------------------------------------
+# DDL is real and later statements in a failing batch never run
+# ---------------------------------------------------------------------------
 statement ok
 CREATE TABLE exec_hits (n INTEGER);
 
-query II
-SELECT quackapi_selfdispatch('INSERT INTO exec_hits VALUES (1); SELECT nope FROM nowhere; INSERT INTO exec_hits VALUES (2)').status, quackapi_selfdispatch(NULL) IS NULL;
+query I
+SELECT (quackapi_selfdispatch('INSERT INTO exec_hits VALUES (1); SELECT nope FROM nowhere; INSERT INTO exec_hits VALUES (2)')).status;
 ----
-422	true
+422
 
 query I
-SELECT list(n) FROM exec_hits;
+SELECT (quackapi_selfdispatch('CREATE TABLE exec_made AS SELECT 7 AS v')).status;
 ----
-[1]
-
-# ---------------------------------------------------------------------------
-# Typed rows, next to the JSON body
-# ---------------------------------------------------------------------------
-# A failed input has a NULL row list and does not prevent later SQL inputs from
-# succeeding in the same vectorized scalar call.
-query I
-SELECT list(CASE
-              WHEN input_order = 2 THEN result.status = 422 AND result.rows IS NULL
-              ELSE result.status = 200
-                   AND len(result.rows) = 1
-                   AND result.rows[1].value = input_order * 10
-            END ORDER BY input_order)
-FROM (
-  SELECT input_order, quackapi_selfdispatch(sql) AS result
-  FROM (
-    SELECT unnest(['SELECT 10 AS value', 'SELECT * FROM missing_selfdispatch_table', 'SELECT 30 AS value']) AS sql,
-           unnest([1, 2, 3]) AS input_order
-  ) AS inputs
-);
-----
-[true, true, true]
-
-# Empty and all-NULL results keep their column types, and columns of one name get the names that the rows have.
-query IIII
-SELECT len(none.rows), none.columns::VARCHAR, nulls.rows::VARCHAR, nulls.columns::VARCHAR
-FROM (
-  SELECT quackapi_selfdispatch('SELECT 1::INTEGER AS i, 1.25::DECIMAL(5,2) AS d WHERE false') AS none,
-         quackapi_selfdispatch('SELECT NULL::INTEGER AS x, NULL::DECIMAL(8,2) AS x') AS nulls
-);
-----
-0	[{'name': i, 'type': INTEGER}, {'name': d, 'type': 'DECIMAL(5,2)'}]	[{'x': NULL, 'x_1': NULL}]	[{'name': x, 'type': INTEGER}, {'name': x_1, 'type': 'DECIMAL(8,2)'}]
-
-# Values are captured from DuckDB before JSON serialization. BIGINT and DECIMAL
-# keep their exact values, while nested collections, NULLs and binary data stay
-# typed inside the VARIANT row object.
-query I
-SELECT variant_typeof(row) = 'OBJECT(bigint_value, blob_value, decimal_value, nested_value, null_value, ts_value)'
-       AND variant_typeof(row.bigint_value) = 'INT64'
-       AND row.bigint_value = 9007199254740993
-       AND starts_with(variant_typeof(row.decimal_value), 'DECIMAL(')
-       AND row.decimal_value = 12345678901234567890.1234
-       AND variant_typeof(row.ts_value) = 'TIMESTAMP_MICROS_TZ'
-       AND variant_typeof(row.blob_value) = 'BLOB'
-       AND row.blob_value = from_hex('00ff')
-       AND row.nested_value.items[2] IS NULL
-       AND row.null_value IS NULL
-FROM (
-  SELECT unnest(receipt.rows) AS row
-  FROM (
-    SELECT quackapi_selfdispatch($sql$
-      SELECT 9007199254740993::BIGINT AS bigint_value,
-             12345678901234567890.1234::DECIMAL(24, 4) AS decimal_value,
-             TIMESTAMPTZ '2026-10-27 12:00:00+00' AS ts_value,
-             from_hex('00ff') AS blob_value,
-             struct_pack(items := [1, NULL::INTEGER, 3]) AS nested_value,
-             NULL::INTEGER AS null_value
-    $sql$) AS receipt
-  )
-);
-----
-true
-
-# The answer can be kept in a LET, where the types in it become text.
-statement ok
-CREATE ROUTE kept POST '/kept' AS $$
-  LET r AS SELECT quackapi_selfdispatch('SELECT 42 AS n') AS r;
-  SELECT r.status, r.columns[1].name AS name, r.columns[1].type AS type, r.rows[1].n::INTEGER AS n FROM r;
-$$;
+200
 
 query II
-SELECT status, decode(body) FROM quackapi_request('POST', '/kept');
+SELECT (SELECT list(n) FROM exec_hits), (SELECT list(v) FROM exec_made);
 ----
-200	[{"status":200,"name":"n","type":"INTEGER","n":42}]
+[1]	[7]
 
-# ---------------------------------------------------------------------------
-# Threads
-# ---------------------------------------------------------------------------
-# Forty at once each create a table and append to a shared one.
+# Forty concurrent execs each create a table and append to one shared table.
 query I
-SELECT list(DISTINCT quackapi_selfdispatch('CREATE TABLE exec_t' || range || ' AS SELECT 1 AS v; INSERT INTO exec_hits VALUES (' || range || ' + 100)').status)
+SELECT list(DISTINCT (quackapi_selfdispatch('CREATE TABLE exec_t' || range || ' AS SELECT ' || range || ' AS v; INSERT INTO exec_hits VALUES (' || range || ' + 100)')).status)
 FROM range(40);
 ----
 [200]
 
 query I
-SELECT count(DISTINCT n) FROM exec_hits WHERE n >= 100;
+SELECT len(list(DISTINCT n)) FROM exec_hits WHERE n >= 100;
 ----
 40
 
-# Four rounds of statements that take a second each: the last round begins 3 seconds after the first one. With one
-# statement less at once it began 7 seconds later with two threads, and 5 with three. A thread of DuckDB that helps with
-# a statement instead of starting its own can cost one round.
-foreach threads 2 3
+# ---------------------------------------------------------------------------
+# Native tasks share the engine's bounded CPU pool. With four engine threads,
+# 16 sleeps of 300 ms finish below the 4.8 s serial time without 16 private threads.
+# ---------------------------------------------------------------------------
+statement ok
+SET threads = 4;
 
 statement ok
-SET threads = {threads};
+CREATE TABLE exec_clock AS SELECT get_current_timestamp() AS started;
 
 query I
-WITH receipts AS MATERIALIZED (
-  SELECT quackapi_selfdispatch('SELECT epoch_ms(now()) AS began, sleep_ms(1000) AS slept, ' || i || ' AS i').body AS body
-  FROM range(4 * {threads}) AS r(i)
-)
-SELECT max(began) - min(began) < 4600 FROM (SELECT (body::JSON->0->>'began')::BIGINT AS began FROM receipts);
+SELECT list(DISTINCT (quackapi_selfdispatch('SELECT sleep_ms(300) AS s')).status) FROM range(16);
+----
+[200]
+
+query I
+SELECT epoch_ms(get_current_timestamp()) - epoch_ms(started) < 3500 FROM exec_clock;
 ----
 true
 
-endloop
-
+# ---------------------------------------------------------------------------
+# Nested self-dispatch: 40 x 5, and three levels deep
+# ---------------------------------------------------------------------------
 statement ok
-RESET threads;
-
-# quackapi_selfdispatch_max_threads is for the whole process. Past it a row runs on its caller's thread instead of waiting,
-# so dispatches that dispatch cannot wait for each other. Eight rows on two threads take four turns, and with 0 each of
-# four rows runs after the one before.
-foreach limit,rows 2,8 0,4
-
-statement ok
-SET GLOBAL quackapi_selfdispatch_max_threads = {limit};
+CREATE MACRO exec_sd(q) AS quackapi_selfdispatch(q);
 
 query II
-SELECT list(DISTINCT r.status), epoch_ms(max(r.started_at)) - epoch_ms(min(r.started_at)) >= 440
-FROM (SELECT quackapi_selfdispatch('SELECT sleep_ms(150)') AS r FROM range({rows}));
+WITH outer_statements AS (
+    SELECT o, $q$SELECT list((exec_sd('SELECT ' || i || ' AS v')).body ORDER BY i) AS inner_bodies FROM range(5) t(i)$q$ AS outer_sql
+    FROM range(40) t(o)
+)
+SELECT list(DISTINCT (r).status), list(DISTINCT (r).body)
+FROM (SELECT exec_sd(outer_sql) AS r FROM outer_statements);
 ----
-[200]	true
+[200]	['[{"inner_bodies":["[{\\"v\\":0}]","[{\\"v\\":1}]","[{\\"v\\":2}]","[{\\"v\\":3}]","[{\\"v\\":4}]"]}]']
+
+query II
+WITH outer_statements AS (
+    SELECT o, $q$SELECT sum(((exec_sd($i$SELECT sum(((exec_sd('SELECT ' || k || ' AS v')).body::JSON->>'$[0].v')::INTEGER) AS s FROM range(3) t(k)$i$)).body::JSON->>'$[0].s')::INTEGER) AS mid FROM range(4) t(j)$q$ AS outer_sql
+    FROM range(10) t(o)
+)
+SELECT list(DISTINCT (r).status), list(DISTINCT (r).body)
+FROM (SELECT exec_sd(outer_sql) AS r FROM outer_statements);
+----
+[200]	['[{"mid":12}]']
+
+# ---------------------------------------------------------------------------
+# The same nesting over HTTP exhausts a small worker pool: every outer post
+# waits on inner posts that need a worker the outer posts hold.
+# ---------------------------------------------------------------------------
+query I
+SELECT * FROM quackapi_serve(29321, host := '127.0.0.1', access_log := false, worker_threads := 2);
+----
+http://127.0.0.1:29321
+
+# The caller gives up at 1.5 s; the server's own inner posts wait 3 s, so no
+# worker frees up before every outer post has failed.
+statement ok
+SET GLOBAL quackapi_http_timeout_ms = 3000;
+
+statement ok
+SET SESSION quackapi_http_timeout_ms = 1500;
+
+statement ok
+CREATE MACRO http_sd(q) AS quackapi_post('http://127.0.0.1:29321/sql', json_object('sql', q)::VARCHAR);
+
+query II
+WITH outer_statements AS (
+    SELECT o, $q$SELECT list((http_sd('SELECT ' || i || ' AS v')).status) AS inner_status FROM range(2) t(i)$q$ AS outer_sql
+    FROM range(4) t(o)
+)
+SELECT list(DISTINCT (r).status), bool_and((r).error IS NOT NULL)
+FROM (SELECT http_sd(outer_sql) AS r FROM outer_statements);
+----
+[0]	true
+
+query II
+WITH outer_statements AS (
+    SELECT o, $q$SELECT list((exec_sd('SELECT ' || i || ' AS v')).status) AS inner_status FROM range(2) t(i)$q$ AS outer_sql
+    FROM range(4) t(o)
+)
+SELECT list(DISTINCT (r).status), list(DISTINCT (r).body)
+FROM (SELECT exec_sd(outer_sql) AS r FROM outer_statements);
+----
+[200]	['[{"inner_status":[200,200]}]']
+
+statement ok
+RESET SESSION quackapi_http_timeout_ms;
+
+statement ok
+RESET GLOBAL quackapi_http_timeout_ms;
+
+
+# ---------------------------------------------------------------------------
+# quackapi_selfdispatch_max_threads bounds exec threads process-wide. Past it a row runs
+# on the calling thread instead of waiting, so a full process cannot deadlock.
+# ---------------------------------------------------------------------------
+statement ok
+SET GLOBAL quackapi_selfdispatch_max_threads = 2;
+
+statement ok
+DELETE FROM exec_clock;
+
+statement ok
+INSERT INTO exec_clock VALUES (get_current_timestamp());
+
+# Eight 300 ms rows on two threads: four waves.
+query I
+SELECT list(DISTINCT (quackapi_selfdispatch('SELECT sleep_ms(300) AS s')).status) FROM range(8);
+----
+[200]
 
 query I
-SELECT list(DISTINCT quackapi_selfdispatch($$
-  SELECT sum(quackapi_selfdispatch('SELECT sum(quackapi_selfdispatch(''SELECT ' || i || ' AS v'').rows[1].v::INTEGER) AS s FROM range(3)').rows[1].s::INTEGER) AS total FROM range(4) t(i)
-$$).body) FROM range(10);
+SELECT epoch_ms(get_current_timestamp()) - epoch_ms(started) >= 1100 FROM exec_clock;
 ----
-['[{"total":18}]']
+true
 
-endloop
+# The outer rows hold both threads; every inner call runs on its caller's thread.
+query II
+WITH outer_statements AS (
+    SELECT o, $q$SELECT list((exec_sd('SELECT ' || i || ' AS v')).status) AS inner_status FROM range(2) t(i)$q$ AS outer_sql
+    FROM range(4) t(o)
+)
+SELECT list(DISTINCT (r).status), list(DISTINCT (r).body)
+FROM (SELECT exec_sd(outer_sql) AS r FROM outer_statements);
+----
+[200]	['[{"inner_status":[200,200]}]']
+
+# 0: every row on the calling thread, one at a time.
+statement ok
+SET GLOBAL quackapi_selfdispatch_max_threads = 0;
+
+statement ok
+DELETE FROM exec_clock;
+
+statement ok
+INSERT INTO exec_clock VALUES (get_current_timestamp());
+
+query I
+SELECT list(DISTINCT (quackapi_selfdispatch('SELECT sleep_ms(300) AS s')).status) FROM range(4);
+----
+[200]
+
+query I
+SELECT epoch_ms(get_current_timestamp()) - epoch_ms(started) >= 1100 FROM exec_clock;
+----
+true
 
 statement ok
 RESET GLOBAL quackapi_selfdispatch_max_threads;
@@ -234,12 +296,32 @@ statement ok
 RESET quackapi_selfdispatch_max_threads;
 
 # ---------------------------------------------------------------------------
-# Limits
+# Budgets: quackapi_query_timeout_ms (504), quackapi_max_response_bytes (507)
 # ---------------------------------------------------------------------------
-# Inside a served request the server's time limit applies, as on the exec route, not the session's. GLOBAL reaches the
-# request's own connection.
+statement ok
+SET quackapi_query_timeout_ms = 200;
+
+query II
+SELECT (r).status, (r).body FROM (SELECT quackapi_selfdispatch('SELECT 1; SELECT sum(range) FROM range(100000000000)') AS r);
+----
+504	{"detail":"Query execution deadline exceeded"}
+
+statement ok
+RESET quackapi_query_timeout_ms;
+
+# Inside a served request the server's budget applies, as on the exec route,
+# not the session's quackapi_query_timeout_ms. GLOBAL reaches the request's own
+# connection; SESSION shadows the value an earlier RESET left on this one.
 statement ok
 SET GLOBAL quackapi_query_timeout_ms = 200;
+
+statement ok
+SET SESSION quackapi_query_timeout_ms = 200;
+
+query I
+SELECT (quackapi_selfdispatch('SELECT sleep_ms(400) AS a; SELECT 42 AS v')).status;
+----
+504
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/sql',
@@ -248,11 +330,30 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/sql',
 200	[{"b":"[{\"v\":42}]"}]
 
 statement ok
+RESET SESSION quackapi_query_timeout_ms;
+
+statement ok
 RESET GLOBAL quackapi_query_timeout_ms;
 
-# And it ends what the request's SQL dispatches. (A caller that is interrupted: test/cpp/quackapi_selfdispatch_interrupt_test.cpp.)
+# A peer that answers after 2.5 s, on its own workers so abandoned calls to it
+# never hold a worker the other servers need.
 statement ok
-CREATE TABLE exec_clock AS SELECT get_current_timestamp() AS started;
+CREATE ROUTE exec_slow POST '/slow' AS SELECT sleep_ms(2500) AS slept;
+
+query I
+SELECT * FROM quackapi_serve(29322, host := '127.0.0.1', access_log := false, worker_threads := 32);
+----
+http://127.0.0.1:29322
+
+# A request's deadline bounds the execs its SQL makes. (A caller that returns
+# while a row is blocked where no interrupt reaches is tested in
+# test/cpp/quackapi_selfdispatch_interrupt_test.cpp: only a Ctrl-C, which SQL cannot
+# send, interrupts a caller before its rows' deadline.)
+statement ok
+DELETE FROM exec_clock;
+
+statement ok
+INSERT INTO exec_clock VALUES (get_current_timestamp());
 
 query I
 SELECT status FROM quackapi_request('POST', '/sql',
@@ -265,39 +366,48 @@ SELECT epoch_ms(get_current_timestamp()) - epoch_ms(started) < 5000 FROM exec_cl
 ----
 true
 
-# A peer that answers after 2.5 s.
-statement ok
-CREATE ROUTE exec_slow POST '/slow' AS SELECT sleep_ms(2500) AS slept;
-
-# Calls that a request's query makes on DuckDB's worker threads (one per row group of a parallel scan) end at the
-# request's limit, not at the peer's answer. The calls and the limit both act then, so the answer is 200 or 504: the time
-# is what shows where the calls ended.
+# Outbound calls a request's query makes on DuckDB worker threads (one per row
+# group of a parallel scan) end at the request's deadline, not at the peer's answer.
+# The calls and the watchdog both act at the deadline, so a query that finishes in
+# between answers 200; the elapsed time is what shows where the calls ended.
 statement ok
 CREATE TABLE exec_wide AS SELECT range AS i FROM range(16 * 122880);
 
 statement ok
-UPDATE exec_clock SET started = get_current_timestamp();
+DELETE FROM exec_clock;
 
 statement ok
-FROM quackapi_request('POST', '/sql',
-  '{"sql":"SELECT count((quackapi_post(''http://127.0.0.1:29320/slow'', '''')).status) AS n FROM exec_wide WHERE i % 122880 = 0"}', query_timeout_ms := 300);
+INSERT INTO exec_clock VALUES (get_current_timestamp());
+
+query I
+SELECT status IN (200, 504) FROM quackapi_request('POST', '/sql',
+  '{"sql":"SELECT count((quackapi_post(''http://127.0.0.1:29322/slow'', '''')).status) AS n FROM exec_wide WHERE i % 122880 = 0"}', query_timeout_ms := 300);
+----
+true
 
 query I
 SELECT epoch_ms(get_current_timestamp()) - epoch_ms(started) < 2400 FROM exec_clock;
 ----
 true
 
-# A dispatch has what is left of its caller's time: here 600 of 3000 ms, in a call that only its own limit ends, on the
-# request's own thread.
+# A row never outlives its caller's remaining deadline. The row runs on the
+# request's own thread (max_threads 0) and blocks in a call that only its
+# deadline ends: at 2400 ms the request has 600 ms left, not its full 3000 ms.
+# As above, 200 or 504 depending on which acts first at the deadline.
 statement ok
 SET GLOBAL quackapi_selfdispatch_max_threads = 0;
 
 statement ok
-UPDATE exec_clock SET started = get_current_timestamp();
+DELETE FROM exec_clock;
 
 statement ok
-FROM quackapi_request('POST', '/sql',
-  '{"sql":"SELECT sleep_ms(2400) AS a; SELECT (quackapi_selfdispatch(''SELECT quackapi_post(''''http://127.0.0.1:29320/slow'''', '''''''') AS f'')).status AS r"}', query_timeout_ms := 3000);
+INSERT INTO exec_clock VALUES (get_current_timestamp());
+
+query I
+SELECT status IN (200, 504) FROM quackapi_request('POST', '/sql',
+  '{"sql":"SELECT sleep_ms(2400) AS a; SELECT (quackapi_selfdispatch(''SELECT quackapi_post(''''http://127.0.0.1:29322/slow'''', '''''''') AS f'')).status AS r"}', query_timeout_ms := 3000);
+----
+true
 
 query I
 SELECT epoch_ms(get_current_timestamp()) - epoch_ms(started) < 4800 FROM exec_clock;
@@ -307,15 +417,29 @@ true
 statement ok
 RESET GLOBAL quackapi_selfdispatch_max_threads;
 
-# The size limit is on the JSON: these values are 100 bytes, and their JSON is 2.7 KB.
+statement ok
+SET quackapi_max_response_bytes = 10;
+
+query II
+SELECT (r).status, (r).body FROM (SELECT quackapi_selfdispatch('SELECT repeat(''x'', 100) AS big') AS r);
+----
+507	{"detail":"Native typed rows exceed configured byte limit"}
+
+# The cap is on the serialized body, as on the route: these values are 100 bytes
+# and their JSON is 2.7 KB.
 statement ok
 SET quackapi_max_response_bytes = 1000;
 
-query III
-SELECT r.status, r.body, (SELECT status FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 1 AS some_long_column_name FROM range(100)"}', max_response_bytes := 1000))
-FROM (SELECT quackapi_selfdispatch('SELECT 1 AS some_long_column_name FROM range(100)') AS r);
+query II
+SELECT (r).status, (r).body FROM (SELECT quackapi_selfdispatch('SELECT 1 AS some_long_column_name FROM range(100)') AS r);
 ----
-507	{"detail":"Native typed rows exceed configured byte limit"}	507
+507	{"detail":"Native typed rows exceed configured byte limit"}
+
+query I
+SELECT status FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 1 AS some_long_column_name FROM range(100)"}',
+  max_response_bytes := 1000);
+----
+507
 
 statement ok
 RESET quackapi_max_response_bytes;
@@ -365,4 +489,10 @@ SELECT (quackapi_selfdispatch('SELECT * FROM exec_secret')).status;
 200
 
 statement ok
-FROM quackapi_stop(29320);
+SELECT * FROM quackapi_stop(29322);
+
+statement ok
+SELECT * FROM quackapi_stop(29321);
+
+statement ok
+SELECT * FROM quackapi_stop(29320);

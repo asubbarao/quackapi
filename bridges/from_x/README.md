@@ -40,8 +40,11 @@ src/sql/quack_from_gin_routes.sql
 src/sql/quack_from_gin_models.sql
 ```
 
-Each file is one C++ raw string literal, which `src/quackapi_from_x.cpp`
-includes, so the SQL is in the repository once.
+These are embedded into the binary as raw-string constants
+(`src/include/quackapi_from_x_sql.hpp`, regenerated via
+`python3 scripts/embed_from_x_sql.py`). Run
+`python3 test/test_from_x_sql_embed.py` to verify all eight embedded queries
+match their source files byte for byte.
 
 ## Layout
 

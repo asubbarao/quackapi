@@ -29,6 +29,7 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/main/profiler/gathered_metrics.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include <chrono>
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/logging/log_type.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -306,12 +307,34 @@ private:
 //===--------------------------------------------------------------------===//
 
 struct ServeBindData : public TableFunctionData {
-	QuackapiServeOptions options;
+	QuackapiServeOptions limits;
 	string host = "127.0.0.1";
 	int32_t port = 8000;
+	string static_dir;
+	//! Empty (default) = CORS off. Pass '*' or a comma-separated origin list.
+	string cors_origins;
+	//! Empty = not provided by operator. Named param wins over SET quackapi_memory_limit.
+	string memory_limit;
+	//! Batteries defaults — all correct-by-default for servers; overridable.
 	string log_level = "info";
-	//! auto|gzip|zstd|off.
+	string access_log = "true";
+	bool enable_logging = false;
+	bool health_routes = true;
+	string threads;
+	bool preserve_insertion_order = false;
+	bool preserve_insertion_order_explicit = false;
+	bool enable_http_metadata_cache = true;
+	int32_t worker_threads = 0;
+	int32_t keep_alive_max_count = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_MAX);
+	int32_t keep_alive_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_KEEP_ALIVE_TIMEOUT_SEC);
+	int32_t read_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
+	int32_t write_timeout_sec = static_cast<int32_t>(QUACKAPI_DEFAULT_IO_TIMEOUT_SEC);
+	//! Response compression policy (auto|gzip|zstd|off). Default auto.
 	string compression = "auto";
+	//! Min body size in bytes before compression. Default 1024.
+	idx_t compression_min_bytes = 1024;
+	//! Outbound HTTP client preference: auto|curl|httplib (default auto).
+	string http_client = "auto";
 	//! When true, hold the query open after listen_url until stop / SIGINT / SIGTERM.
 	//! Default false — serve still returns immediately (backward compatible).
 	bool block = false;
@@ -320,39 +343,33 @@ struct ServeBindData : public TableFunctionData {
 	//! With block=true in an explicit transaction: the second Exec waits.
 	shared_ptr<QuackapiServerWait> wait;
 	bool finished = false;
+	int64_t request_ring = 10000;
 };
 
-//! access_log := true, false, or a table name. Without it the options stay as they are.
-static void ReadAccessLog(const TableFunctionBindInput &input, QuackapiServeOptions &options) {
-	auto entry = input.named_parameters.find("access_log");
-	if (entry == input.named_parameters.end()) {
-		return;
-	}
-	if (entry->second.IsNull()) {
-		throw InvalidInputException("quackapi_serve: access_log must not be NULL");
-	}
-	const auto raw = entry->second.ToString();
-	const auto value = StringUtil::Lower(raw);
-	if (value.empty()) {
+static void ParseAccessLogString(const string &raw, bool &enabled, string &table) {
+	auto value = StringUtil::Lower(raw);
+	if (value == "true") {
+		enabled = true;
+		table.clear();
+	} else if (value == "false") {
+		enabled = false;
+		table.clear();
+	} else if (!raw.empty()) {
+		enabled = true;
+		table = raw;
+	} else {
 		throw InvalidInputException("quackapi_serve: access_log must be true, false, or a table name");
 	}
-	options.access_log = value != "false";
-	options.access_log_table = value == "true" || value == "false" ? string() : raw;
 }
 
-//! The option and the setting stay recognizable, so that a call that still has one never changes its backend silently.
-static void RefusePgDsn(ClientContext &context, const TableFunctionBindInput &input) {
-	Value dsn;
-	auto entry = input.named_parameters.find("pg_dsn");
-	if (entry != input.named_parameters.end() && !entry->second.IsNull()) {
-		dsn = entry->second;
-	} else {
-		context.TryGetCurrentSetting("quackapi_pg_dsn", dsn);
+static string AccessLogValueString(const Value &value) {
+	if (value.IsNull()) {
+		throw InvalidInputException("quackapi_serve: access_log must not be NULL");
 	}
-	if (!dsn.IsNull() && !dsn.ToString().empty()) {
-		throw InvalidInputException(
-		    "pg_dsn was removed; use DuckDB ATTACH ... (TYPE postgres) and reference the attached catalog");
+	if (value.type().id() == LogicalTypeId::VARCHAR) {
+		return value.GetValue<string>();
 	}
+	return value.ToString();
 }
 
 //! Resolve a named option before its matching setting, keeping the option's native type.
@@ -556,45 +573,57 @@ static void BindTraceOptions(TableFunctionBindInput &input, QuackapiTraceOptions
 static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionBindInput &input,
                                           vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto bind_data = make_uniq<ServeBindData>();
-	auto &options = bind_data->options;
-	BindResourceLimits(context, input, options);
-	BindAccessLogPrivacy(context, input, options);
+	BindResourceLimits(context, input, bind_data->limits);
+	BindAccessLogPrivacy(context, input, bind_data->limits);
 	if (!input.inputs.empty()) {
 		bind_data->port = ReadPort(input, "quackapi_serve");
 	}
 	ReadNamed(input, "host", bind_data->host);
-	ReadNamed(input, "static_dir", options.static_dir);
-	options.cors_origins = BindOptionValue<string>(context, input, "cors_origins", "quackapi_cors_origins", "");
-	BindEdgeOptions(input, options.cors_origins, options.edge);
-	options.memory_limit = BindOptionValue<string>(context, input, "memory_limit", "quackapi_memory_limit", "");
+	ReadNamed(input, "static_dir", bind_data->static_dir);
+	bind_data->cors_origins = BindOptionValue<string>(context, input, "cors_origins", "quackapi_cors_origins", "");
+	BindEdgeOptions(input, bind_data->cors_origins, bind_data->limits.edge);
+	// memory_limit named param wins; else fall back to SET quackapi_memory_limit.
+	// Empty means "not provided" — ApplyQuackapiServerDefaults leaves memory_limit alone.
+	bind_data->memory_limit = BindOptionValue<string>(context, input, "memory_limit", "quackapi_memory_limit", "");
+	// log_level named param wins; else SET quackapi_log_level.
 	bind_data->log_level = BindOptionValue<string>(context, input, "log_level", "quackapi_log_level", "info", true);
-	options.request_ring = BindOptionValue<int64_t>(context, input, "request_ring", "quackapi_request_ring", 10000);
+	// request_ring named param wins; else SET quackapi_request_ring.
+	bind_data->request_ring = BindOptionValue<int64_t>(context, input, "request_ring", "quackapi_request_ring", 10000);
 	// The ring is allocated up front at serve time, so bound it to keep a typo from exhausting memory.
-	if (options.request_ring < 0 || options.request_ring > 1000000) {
+	if (bind_data->request_ring < 0 || bind_data->request_ring > 1000000) {
 		throw InvalidInputException("quackapi_serve: request_ring must be between 0 and 1000000");
 	}
-	BindTraceOptions(input, options.trace);
-	ReadNamed(input, "server_timing", options.server_timing);
-	ReadAccessLog(input, options);
-	options.enable_logging_explicit = ReadNamed(input, "enable_logging", options.enable_logging);
-	ReadNamed(input, "health_routes", options.health_routes);
+	BindTraceOptions(input, bind_data->limits.trace);
+	ReadNamed(input, "server_timing", bind_data->limits.server_timing);
+	auto access_entry = input.named_parameters.find("access_log");
+	if (access_entry != input.named_parameters.end()) {
+		bind_data->access_log = AccessLogValueString(access_entry->second);
+		bool enabled;
+		string table;
+		ParseAccessLogString(bind_data->access_log, enabled, table);
+	}
+	bind_data->limits.enable_logging_explicit = ReadNamed(input, "enable_logging", bind_data->enable_logging);
+	ReadNamed(input, "health_routes", bind_data->health_routes);
 	auto threads_entry = input.named_parameters.find("threads");
 	if (threads_entry != input.named_parameters.end()) {
-		options.threads = threads_entry->second.ToString();
+		// Accept INTEGER or VARCHAR.
+		bind_data->threads = threads_entry->second.type().id() == LogicalTypeId::VARCHAR
+		                         ? threads_entry->second.GetValue<string>()
+		                         : threads_entry->second.ToString();
 	}
-	options.preserve_insertion_order_explicit =
-	    ReadNamed(input, "preserve_insertion_order", options.preserve_insertion_order);
-	ReadNamed(input, "enable_http_metadata_cache", options.enable_http_metadata_cache);
-	ReadNamed(input, "worker_threads", options.worker_threads);
-	ReadNamed(input, "keep_alive_max_count", options.keep_alive_max_count);
-	ReadNamed(input, "keep_alive_timeout_sec", options.keep_alive_timeout_sec);
-	ReadNamed(input, "read_timeout_sec", options.read_timeout_sec);
-	ReadNamed(input, "write_timeout_sec", options.write_timeout_sec);
-	for (auto &setting : {std::make_pair("worker_threads", options.worker_threads),
-	                      std::make_pair("keep_alive_max_count", options.keep_alive_max_count),
-	                      std::make_pair("keep_alive_timeout_sec", options.keep_alive_timeout_sec),
-	                      std::make_pair("read_timeout_sec", options.read_timeout_sec),
-	                      std::make_pair("write_timeout_sec", options.write_timeout_sec)}) {
+	bind_data->preserve_insertion_order_explicit =
+	    ReadNamed(input, "preserve_insertion_order", bind_data->preserve_insertion_order);
+	ReadNamed(input, "enable_http_metadata_cache", bind_data->enable_http_metadata_cache);
+	ReadNamed(input, "worker_threads", bind_data->worker_threads);
+	ReadNamed(input, "keep_alive_max_count", bind_data->keep_alive_max_count);
+	ReadNamed(input, "keep_alive_timeout_sec", bind_data->keep_alive_timeout_sec);
+	ReadNamed(input, "read_timeout_sec", bind_data->read_timeout_sec);
+	ReadNamed(input, "write_timeout_sec", bind_data->write_timeout_sec);
+	for (auto &setting : {std::make_pair("worker_threads", bind_data->worker_threads),
+	                      std::make_pair("keep_alive_max_count", bind_data->keep_alive_max_count),
+	                      std::make_pair("keep_alive_timeout_sec", bind_data->keep_alive_timeout_sec),
+	                      std::make_pair("read_timeout_sec", bind_data->read_timeout_sec),
+	                      std::make_pair("write_timeout_sec", bind_data->write_timeout_sec)}) {
 		if (setting.second < 0) {
 			throw InvalidInputException("quackapi_serve: %s must not be negative", setting.first);
 		}
@@ -607,29 +636,42 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	} else {
 		bind_data->compression = BindOptionValue<string>(context, input, "compression", "quackapi_compression", "auto");
 	}
-	RefusePgDsn(context, input);
+	// Keep legacy options recognizable, but never silently change their backend.
+	string legacy_pg_dsn;
+	auto pg_dsn_entry = input.named_parameters.find("pg_dsn");
+	if (pg_dsn_entry != input.named_parameters.end() && !pg_dsn_entry->second.IsNull()) {
+		legacy_pg_dsn = pg_dsn_entry->second.GetValue<string>();
+	} else {
+		Value setting;
+		if (context.TryGetCurrentSetting("quackapi_pg_dsn", setting) && !setting.IsNull())
+			legacy_pg_dsn = setting.GetValue<string>();
+	}
+	if (!legacy_pg_dsn.empty())
+		throw InvalidInputException(
+		    "pg_dsn was removed; use DuckDB ATTACH ... (TYPE postgres) and reference the attached catalog");
 	auto min_bytes =
 	    BindOptionValue<int64_t>(context, input, "compression_min_bytes", "quackapi_compression_min_bytes", 1024);
 	if (min_bytes < 0) {
 		throw InvalidInputException("quackapi_serve: compression_min_bytes must be >= 0");
 	}
-	options.compression_min_bytes = static_cast<idx_t>(min_bytes);
-	options.http_client = BindOptionValue<string>(context, input, "http_client", "quackapi_http_client", "auto", true);
-	ReadNamed(input, "cancel_on_disconnect", options.cancel_on_disconnect);
-	ReadNamed(input, "reuse_port", options.reuse_port);
+	bind_data->compression_min_bytes = static_cast<idx_t>(min_bytes);
+	bind_data->http_client =
+	    BindOptionValue<string>(context, input, "http_client", "quackapi_http_client", "auto", true);
+	ReadNamed(input, "cancel_on_disconnect", bind_data->limits.cancel_on_disconnect);
+	ReadNamed(input, "reuse_port", bind_data->limits.reuse_port);
 	auto proxies_entry = input.named_parameters.find("trusted_proxies");
 	if (proxies_entry != input.named_parameters.end()) {
-		options.trusted_proxies = ParseQuackapiTrustedProxies(proxies_entry->second);
+		bind_data->limits.trusted_proxies = ParseQuackapiTrustedProxies(proxies_entry->second);
 	}
 	auto drain_entry = input.named_parameters.find("drain_timeout_sec");
 	if (drain_entry != input.named_parameters.end()) {
 		if (drain_entry->second.IsNull() || drain_entry->second.GetValue<int32_t>() < 0) {
 			throw InvalidInputException("quackapi_serve: drain_timeout_sec must be >= 0");
 		}
-		options.drain_timeout_sec = drain_entry->second.GetValue<int32_t>();
+		bind_data->limits.drain_timeout_sec = drain_entry->second.GetValue<int32_t>();
 	}
-	const std::pair<const char *, string *> admin_options[] = {{"admin_auth", &options.admin.auth},
-	                                                           {"admin_claim", &options.admin.claim}};
+	const std::pair<const char *, string *> admin_options[] = {{"admin_auth", &bind_data->limits.admin.auth},
+	                                                           {"admin_claim", &bind_data->limits.admin.claim}};
 	for (auto &option : admin_options) {
 		auto entry = input.named_parameters.find(option.first);
 		if (entry == input.named_parameters.end()) {
@@ -641,13 +683,13 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 			                            option.first);
 		}
 	}
-	BindDocsOptions(input, options);
-	ReadNamed(input, "handler_cache", options.handler_cache);
+	BindDocsOptions(input, bind_data->limits);
+	ReadNamed(input, "handler_cache", bind_data->limits.handler_cache);
 	ReadNamed(input, "block", bind_data->block);
 	ReadNamed(input, "restore", bind_data->restore);
 	auto reload = input.named_parameters.find("reload");
 	if (reload != input.named_parameters.end()) {
-		options.reload.files = QuackapiReadFileNames("quackapi_serve: reload", reload->second);
+		bind_data->limits.reload.files = QuackapiReadFileNames("quackapi_serve: reload", reload->second);
 		if (bind_data->restore) {
 			throw InvalidInputException("quackapi_serve: the definitions come from the file with reload, and from the "
 			                            "database with restore. Choose one");
@@ -655,30 +697,12 @@ static unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionB
 	}
 	// Last, so that a call refused above changes nothing. ServeExec would be too late: it runs on a worker this
 	// resizes.
-	if (!options.threads.empty()) {
-		ApplyQuackapiServeThreads(context, options.threads);
+	if (!bind_data->threads.empty()) {
+		ApplyQuackapiServeThreads(context, bind_data->threads);
 	}
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("listen_url");
 	return std::move(bind_data);
-}
-
-static QuackapiCompressionMode ParseCompression(const string &text) {
-	auto mode = StringUtil::Lower(text);
-	StringUtil::Trim(mode);
-	if (mode == "off" || mode == "false") {
-		return QuackapiCompressionMode::OFF;
-	}
-	if (mode == "gzip") {
-		return QuackapiCompressionMode::GZIP;
-	}
-	if (mode == "zstd") {
-		return QuackapiCompressionMode::ZSTD;
-	}
-	if (mode == "auto" || mode == "true") {
-		return QuackapiCompressionMode::AUTO;
-	}
-	throw InvalidInputException("quackapi_serve: compression must be one of off, gzip, zstd, auto");
 }
 
 static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
@@ -707,19 +731,58 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 		fprintf(stderr, "quackapi: this database file has saved definitions that are not in use. List them with "
 		                "FROM quackapi_saved(), and serve them with quackapi_serve(restore := true)\n");
 	}
-	QuackapiServeOptions opts = bind_data.options;
+	// Batteries-included serve options (all ON / server-optimal by default).
+	QuackapiServeOptions opts = bind_data.limits;
 	if (!opts.reload.files.empty()) {
 		opts.reload.loaded = QuackapiLoadForServer(context, opts.reload.files);
 	}
 	CheckQuackapiAdminOptions(*context.db, opts.admin);
+	opts.static_dir = bind_data.static_dir;
+	opts.cors_origins = bind_data.cors_origins;
+	opts.memory_limit = bind_data.memory_limit;
 	opts.log_level = ParseQuackapiLogLevel(bind_data.log_level);
+	opts.request_ring = bind_data.request_ring;
+	ParseAccessLogString(bind_data.access_log, opts.access_log, opts.access_log_table);
+	opts.enable_logging = bind_data.enable_logging;
+	opts.health_routes = bind_data.health_routes;
+	opts.threads = bind_data.threads;
+	opts.preserve_insertion_order = bind_data.preserve_insertion_order;
+	opts.preserve_insertion_order_explicit = bind_data.preserve_insertion_order_explicit;
+	opts.enable_http_metadata_cache = bind_data.enable_http_metadata_cache;
+	opts.worker_threads = bind_data.worker_threads;
+	opts.keep_alive_max_count = bind_data.keep_alive_max_count;
+	opts.keep_alive_timeout_sec = bind_data.keep_alive_timeout_sec;
+	opts.read_timeout_sec = bind_data.read_timeout_sec;
+	opts.write_timeout_sec = bind_data.write_timeout_sec;
+	opts.http_client = bind_data.http_client;
+
 	// Apply DuckDB SETs / logging / resource guards (overridable, never unsafe).
 	// Outbound client: auto prefers curl_httpfs (loud fallback); curl requires it.
 	ApplyQuackapiServerDefaults(context, opts);
+	// Compose request_id source: community tsid if LOADable, else core uuidv7.
+	ProbeQuackapiRequestIdSource(*context.db, opts);
 	// Auto-register /health + /healthz into the route registry (listed by routes()).
 	RegisterQuackapiHealthRoutes(*context.db, opts);
 
-	opts.compression = ParseCompression(bind_data.compression);
+	// REST listener — justified by absence of a quack path-registration hook
+	// (see /tmp/quackapi_onquack/ARCHITECTURE.md). Lifecycle mirrors
+	// HttpQuackServer / QuackStorageExtensionInfo::CreateServer.
+	{
+		auto compression = StringUtil::Lower(bind_data.compression);
+		StringUtil::Trim(compression);
+		if (compression == "off" || compression == "false") {
+			opts.compression = QuackapiCompressionMode::OFF;
+		} else if (compression == "gzip") {
+			opts.compression = QuackapiCompressionMode::GZIP;
+		} else if (compression == "zstd") {
+			opts.compression = QuackapiCompressionMode::ZSTD;
+		} else if (compression == "auto" || compression == "true") {
+			opts.compression = QuackapiCompressionMode::AUTO;
+		} else {
+			throw InvalidInputException("quackapi_serve: compression must be one of off, gzip, zstd, auto");
+		}
+	}
+	opts.compression_min_bytes = bind_data.compression_min_bytes;
 	auto &state = QuackapiState::Get(*context.db);
 	// Before the hooks, whose stop half would otherwise undo what the running server needs.
 	string serving_host;
@@ -824,7 +887,7 @@ static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 			throw InvalidInputException("Blocking shutdown must run outside HTTP and self-dispatch");
 		}
 		// The caller may close the database next, and the stop hooks need it. A request cannot wait for its own server.
-		auto hooks = QuackapiState::Get(*context.db).Snapshot<QuackapiHook>();
+		auto hooks = QuackapiState::Get(*context.db).SnapshotHooks();
 		bind_data.wait_for_hooks =
 		    !inside_request &&
 		    std::any_of(hooks.begin(), hooks.end(), [](const QuackapiHook &hook) { return hook.on_stop; });
@@ -928,11 +991,13 @@ static void WaitExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 //===--------------------------------------------------------------------===//
 
 struct RequestBindData : public TableFunctionData {
-	QuackapiServeOptions options;
+	QuackapiServeOptions limits;
 	string method;
 	string path;
 	string body;
 	unordered_map<string, string> req_headers;
+	//! Empty (default) keeps in-process requests quiet. Otherwise true, false, or a table name.
+	string access_log;
 	string log_level = "info";
 	bool finished = false;
 };
@@ -945,14 +1010,14 @@ static unique_ptr<FunctionData> RequestBind(ClientContext &context, TableFunctio
 		    "positional args");
 	}
 	auto bind_data = make_uniq<RequestBindData>();
-	BindResourceLimits(context, input, bind_data->options);
-	BindAccessLogPrivacy(context, input, bind_data->options);
+	BindResourceLimits(context, input, bind_data->limits);
+	BindAccessLogPrivacy(context, input, bind_data->limits);
 	auto cors = input.named_parameters.find("cors_origins");
 	if (cors != input.named_parameters.end() && !cors->second.IsNull()) {
-		bind_data->options.cors_origins = cors->second.GetValue<string>();
+		bind_data->limits.cors_origins = cors->second.GetValue<string>();
 	}
-	BindEdgeOptions(input, bind_data->options.cors_origins, bind_data->options.edge);
-	BindDocsOptions(input, bind_data->options);
+	BindEdgeOptions(input, bind_data->limits.cors_origins, bind_data->limits.edge);
+	BindDocsOptions(input, bind_data->limits);
 	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
 		throw InvalidInputException("quackapi_request: method and path must be non-NULL");
 	}
@@ -972,10 +1037,25 @@ static unique_ptr<FunctionData> RequestBind(ClientContext &context, TableFunctio
 			}
 		}
 	}
-	RefusePgDsn(context, input);
-	// Quiet unless the call asks for it.
-	bind_data->options.access_log = false;
-	ReadAccessLog(input, bind_data->options);
+	string legacy_pg_dsn;
+	auto pg_dsn_it = input.named_parameters.find("pg_dsn");
+	if (pg_dsn_it != input.named_parameters.end() && !pg_dsn_it->second.IsNull()) {
+		legacy_pg_dsn = pg_dsn_it->second.GetValue<string>();
+	} else {
+		Value setting;
+		if (context.TryGetCurrentSetting("quackapi_pg_dsn", setting) && !setting.IsNull())
+			legacy_pg_dsn = setting.GetValue<string>();
+	}
+	if (!legacy_pg_dsn.empty())
+		throw InvalidInputException(
+		    "pg_dsn was removed; use DuckDB ATTACH ... (TYPE postgres) and reference the attached catalog");
+	auto access_entry = input.named_parameters.find("access_log");
+	if (access_entry != input.named_parameters.end()) {
+		bind_data->access_log = AccessLogValueString(access_entry->second);
+		bool enabled;
+		string table;
+		ParseAccessLogString(bind_data->access_log, enabled, table);
+	}
 	bind_data->log_level = BindOptionValue<string>(context, input, "log_level", "quackapi_log_level", "info", true);
 	// body is BLOB so parquet/arrow (and any non-UTF8) round-trip without
 	// "Invalid unicode" on Value(string). JSON/text clients: decode(body).
@@ -1000,9 +1080,13 @@ static void RequestExec(ClientContext &context, TableFunctionInput &data_p, Data
 	string content_type;
 	unordered_map<string, string> resp_headers;
 	const auto nesting = QuackapiGetNesting(context);
-	QuackapiServeOptions opts = bind_data.options;
+	QuackapiServeOptions opts = bind_data.limits;
 	opts.nesting = nesting.Inner();
 	opts.log_level = ParseQuackapiLogLevel(bind_data.log_level);
+	opts.access_log = false;
+	if (!bind_data.access_log.empty()) {
+		ParseAccessLogString(bind_data.access_log, opts.access_log, opts.access_log_table);
+	}
 	if (nesting.AtLimit()) {
 		status = 508;
 		content_type = "application/json";
@@ -1015,7 +1099,15 @@ static void RequestExec(ClientContext &context, TableFunctionInput &data_p, Data
 	output.SetValue(0, 0, Value::INTEGER(status));
 	output.SetValue(1, 0, Value::BLOB(const_data_ptr_cast(body.data()), body.size()));
 	output.SetValue(2, 0, Value(content_type));
-	output.SetValue(3, 0, QuackapiTextMap({resp_headers.begin(), resp_headers.end()}));
+	vector<Value> hk;
+	vector<Value> hv;
+	hk.reserve(resp_headers.size());
+	hv.reserve(resp_headers.size());
+	for (auto &kv : resp_headers) {
+		hk.emplace_back(kv.first);
+		hv.emplace_back(kv.second);
+	}
+	output.SetValue(3, 0, Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, hk, hv));
 	output.SetChildCardinality(1);
 	bind_data.finished = true;
 }
@@ -1034,7 +1126,7 @@ static vector<ListedRoute> ListRoutes(ClientContext &context, const QuackapiList
 	constexpr idx_t EXECUTION_PATH = 16;
 	const bool describe = call.Reads(EXECUTION_PATH) || call.Reads(EXECUTION_PATH + 1);
 	vector<ListedRoute> result;
-	for (auto &route : QuackapiState::Get(*context.db).Snapshot<QuackapiRoute>()) {
+	for (auto &route : QuackapiState::Get(*context.db).SnapshotRoutes()) {
 		QuackapiHandlerPath handler;
 		if (describe) {
 			handler = QuackapiDescribeHandler(*context.db, route);
@@ -1132,23 +1224,30 @@ public:
 		auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 		MetricTiming timing;
 		timing.Add(0, started_at, Timestamp::GetCurrentTimestamp());
-		auto log = [&](const char *metric, const Value &value, optional_ptr<const MetricTiming> at = nullptr) {
+		logger->WriteLog(MetricsLogType::NAME, MetricsLogType::LEVEL,
+		                 MetricsLogType::ConstructLogMessage("statement.total_time", Value::DOUBLE(elapsed), &timing));
+		logger->WriteLog(MetricsLogType::NAME, MetricsLogType::LEVEL,
+		                 MetricsLogType::ConstructLogMessage("statement.sql", Value(sql)));
+		logger->WriteLog(MetricsLogType::NAME, MetricsLogType::LEVEL,
+		                 MetricsLogType::ConstructLogMessage("statement.success", Value::BOOLEAN(!error)));
+		if (error)
 			logger->WriteLog(MetricsLogType::NAME, MetricsLogType::LEVEL,
-			                 MetricsLogType::ConstructLogMessage(metric, value, at));
-		};
-		log("statement.total_time", Value::DOUBLE(elapsed), &timing);
-		log("statement.sql", Value(sql));
-		log("statement.success", Value::BOOLEAN(!error));
-		if (error) {
-			log("statement.error", Value(error->Message()));
-		}
+			                 MetricsLogType::ConstructLogMessage(
+			                     "statement.error", error ? Value(error->Message()) : Value(LogicalType::VARCHAR)));
 		if (submission_id != DConstants::INVALID_INDEX) {
-			log("statement.submission_id", Value::UBIGINT(submission_id));
-			log("statement.origin", Value(origin));
+			logger->WriteLog(
+			    MetricsLogType::NAME, MetricsLogType::LEVEL,
+			    MetricsLogType::ConstructLogMessage("statement.submission_id", Value::UBIGINT(submission_id)));
+			logger->WriteLog(MetricsLogType::NAME, MetricsLogType::LEVEL,
+			                 MetricsLogType::ConstructLogMessage("statement.origin", Value(origin)));
 		}
 		if (parent_query_id != DConstants::INVALID_INDEX) {
-			log("statement.parent_query_id", Value::UBIGINT(parent_query_id));
-			log("statement.parent_connection_id", Value::UBIGINT(parent_connection_id));
+			logger->WriteLog(
+			    MetricsLogType::NAME, MetricsLogType::LEVEL,
+			    MetricsLogType::ConstructLogMessage("statement.parent_query_id", Value::UBIGINT(parent_query_id)));
+			logger->WriteLog(MetricsLogType::NAME, MetricsLogType::LEVEL,
+			                 MetricsLogType::ConstructLogMessage("statement.parent_connection_id",
+			                                                     Value::UBIGINT(parent_connection_id)));
 		}
 		logger->Flush();
 		logger.reset();
@@ -1185,6 +1284,8 @@ public:
 };
 
 static void LoadInternal(ExtensionLoader &loader) {
+	// SET quackapi_cors_origins = '*' | 'https://app.example,https://admin.example'
+	// Default empty = CORS off. Serve-time cors_origins := '…' overrides this SET.
 	auto &db = loader.GetDatabaseInstance();
 	ExtensionCallbackManager::Get(db).Register(make_shared_ptr<QuackapiQueryMetrics>());
 	for (auto &context : ConnectionManager::Get(db).GetConnectionList()) {
@@ -1195,11 +1296,15 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "CORS allowed origins for quackapi_serve (* or comma-separated list). "
 	                          "Empty (default) disables CORS. Overridden by cors_origins named parameter.",
 	                          LogicalType::VARCHAR, Value(""));
+	// SET quackapi_memory_limit = '4GB' | '512MB' | …
+	// Empty (default) = leave DuckDB memory_limit alone. Serve-time memory_limit := '…' wins.
 	config.AddExtensionOption("quackapi_memory_limit",
 	                          "Memory limit applied by quackapi_serve (e.g. '4GB', '512MB'). "
 	                          "Empty (default): leave DuckDB memory_limit alone. "
 	                          "Overridden by memory_limit named parameter.",
 	                          LogicalType::VARCHAR, Value(""));
+	// SET quackapi_log_level = 'info' | 'debug' | 'warn' | 'error' | 'silent'
+	// Default info — informative access + DuckDB logs, not silent.
 	config.AddExtensionOption("quackapi_log_level",
 	                          "Log verbosity for quackapi_serve: silent|error|warn|info|debug. "
 	                          "Default info. Overridden by log_level named parameter.",
@@ -1221,15 +1326,23 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Preserve a redacted raw query string in access logs; default false. Overridden by "
 	                          "log_query named parameter.",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	// SET quackapi_compression = 'auto'|'gzip'|'zstd'|'off'.
+	// Default auto. Legacy true/false values map to auto/off.
 	config.AddExtensionOption("quackapi_compression",
 	                          "Response compression mode on quackapi_serve: auto, gzip, zstd or off. "
 	                          "Default auto (zstd preferred, then gzip). Overridden by "
 	                          "compression named parameter.",
 	                          LogicalType::VARCHAR, Value("auto"));
+	// SET quackapi_compression_min_bytes = N — skip compression under this size.
 	config.AddExtensionOption("quackapi_compression_min_bytes",
 	                          "Minimum response body size (bytes) before compression. "
 	                          "Default 1024. Overridden by compression_min_bytes named parameter.",
 	                          LogicalType::BIGINT, Value::BIGINT(1024));
+	// SET quackapi_http_client = 'auto' | 'curl' | 'httplib'
+	// Default auto: INSTALL+LOAD curl_httpfs; fall back to httplib with loud reason.
+	// curl: REQUIRE curl_httpfs — fail serve if INSTALL/LOAD fails (no silent fallback).
+	// httplib: force stock client. Serve-time http_client := '…' wins.
+	// Inbound server remains httplib regardless.
 	config.AddExtensionOption("quackapi_http_client",
 	                          "Outbound HTTP client for httpfs/route fetches: auto|curl|httplib. "
 	                          "Default auto prefers curl_httpfs (pool, HTTP/2, async) and falls back "
@@ -1280,6 +1393,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "How many quackapi_selfdispatch and quackapi_request calls may nest inside one another; "
 	                          "a deeper dispatch returns a 422 receipt and a deeper request a 508 response",
 	                          LogicalType::BIGINT, Value::BIGINT(32));
+	// quackapi_serve() / quackapi_serve(port) with batteries-included options.
+	// All logging / health / server SETs ON by default; every knob overridable.
+	// Also carries compression + compression_min_bytes + http_client.
 	TableFunctionSet serve_set("quackapi_serve");
 	TableFunction serve("quackapi_serve", {LogicalType::INTEGER}, ServeExec, ServeBind, QuackapiBackgroundWait::Init);
 	AddNamedParameter(serve, "host", LogicalType::VARCHAR);
@@ -1335,6 +1451,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	serve_set.AddFunction(WithoutPositionalArguments(serve));
 	QuackapiRegister(loader, serve_set);
 
+	// quackapi_stop() / quackapi_stop(port)
 	TableFunctionSet stop_set("quackapi_stop");
 	TableFunction stop("quackapi_stop", {LogicalType::INTEGER}, StopExec, StopBind, QuackapiBackgroundWait::Init);
 	AddNamedParameter(stop, "wait", LogicalType::BOOLEAN);
@@ -1439,14 +1556,27 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Listings and settings of CREATE GRAPHQL ….
 	RegisterQuackapiGraphql(loader);
 
-	for (auto parser :
-	     {RouteDdlParserExtension, GroupDdlParserExtension, ErrorHandlerDdlParserExtension, MountDdlParserExtension,
-	      StaticDdlParserExtension, HookDdlParserExtension, AuthDdlParserExtension, LoginDdlParserExtension,
-	      TableApiDdlParserExtension, QueueDdlParserExtension, LaneDdlParserExtension, WebhookDdlParserExtension,
-	      MiddlewareDdlParserExtension, PolicyDdlParserExtension, StreamDdlParserExtension,
-	      GraphqlDdlParserExtension}) {
-		ExtensionCallbackManager::Get(db).Register(parser());
-	}
+	// CREATE ROUTE / GROUP / AUTH / QUEUE / POLICY / STREAM / API FOR TABLE /
+	// GRAPHQL FOR TABLE / GRAPHQL ROUTE — all first-class nouns registered.
+	ExtensionCallbackManager::Get(db).Register(RouteDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(GroupDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(ErrorHandlerDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(MountDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(StaticDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(HookDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(AuthDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(LoginDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(TableApiDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(QueueDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(LaneDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(WebhookDdlParserExtension());
+	ExtensionCallbackManager::Get(db).Register(MiddlewareDdlParserExtension());
+	// CREATE ROW ACCESS / MASKING POLICY + ALTER TABLE policy bind
+	ExtensionCallbackManager::Get(db).Register(PolicyDdlParserExtension());
+	// CREATE STREAM (SSE)
+	ExtensionCallbackManager::Get(db).Register(StreamDdlParserExtension());
+	// CREATE / DROP GRAPHQL FOR TABLE (+ DROP GRAPHQL ALL), GRAPHQL ROUTE, GRAPHQL RELATION
+	ExtensionCallbackManager::Get(db).Register(GraphqlDdlParserExtension());
 }
 
 void QuackapiExtension::Load(ExtensionLoader &loader) {

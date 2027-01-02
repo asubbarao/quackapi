@@ -25,8 +25,12 @@ namespace duckdb {
 
 namespace {
 
-//! A JSON value as a path or query string carries it: strings bare, everything else as JSON text.
 //! Numbers stay as the text the client sent, so a DECIMAL or a 64-bit ID reaches the route unchanged.
+string Quote(const string &text) {
+	return "\"" + QuackapiJsonEscape(text) + "\"";
+}
+
+//! A JSON value as a path or query string carries it: strings bare, everything else as JSON text.
 string WireText(yyjson_val *value) {
 	return yyjson_is_str(value) ? QuackapiJsonString(value) : QuackapiWriteJson(value);
 }
@@ -77,8 +81,8 @@ bool BuildRequest(const QuackapiRouteCall &tool, yyjson_val *arguments, quackapi
 				}
 				break;
 			case QuackapiArgumentPlace::BODY_FIELD:
-				body_fields += (body_fields.empty() ? "" : ",") + QuackapiQuoteJson(argument->wire_name) + ":" +
-				               QuackapiWriteJson(value);
+				body_fields +=
+				    (body_fields.empty() ? "" : ",") + Quote(argument->wire_name) + ":" + QuackapiWriteJson(value);
 				break;
 			case QuackapiArgumentPlace::WHOLE_BODY:
 				call.body = QuackapiWriteJson(value);
@@ -96,7 +100,11 @@ bool BuildRequest(const QuackapiRouteCall &tool, yyjson_val *arguments, quackapi
 	call.method = tool.route.method;
 	call.path.clear();
 	call.target.clear();
-	for (auto &segment : QuackapiSplitPath(tool.route.pattern)) {
+	auto segments = StringUtil::Split(tool.route.pattern, '/');
+	for (auto &segment : segments) {
+		if (segment.empty()) {
+			continue;
+		}
 		string text = segment, name;
 		bool rest_of_path = false;
 		if (QuackapiPathCapture(segment, name, rest_of_path)) {

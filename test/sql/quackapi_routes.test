@@ -1,143 +1,321 @@
 # name: test/sql/quackapi_routes.test
-# description: CREATE ROUTE and DROP ROUTE: what is refused, what a failed statement leaves, SCHEDULE and BODY SCHEMA
+# description: CREATE ROUTE / DROP ROUTE DDL, registry, BODY SCHEMA rejection via quackapi_request
 # group: [sql]
 
 require quackapi
 
 require json
 
-statement error
-CREATE ROUTE bad TELEPORT '/x' AS SELECT 1;
-----
-Unknown HTTP method
-
-statement error
-CREATE ROUTE bad GET 'x' AS SELECT 1;
-----
-must start with '/'
-
-statement error
-CREATE ROUTE bad GET '/x' FORMAT protobuf AS SELECT 1;
-----
-FORMAT must be json, ndjson, csv, sse, parquet, arrow, or binary
-
-statement error
-DROP ROUTE nope;
-----
-does not exist
-
-# The handler is checked when the statement runs, and a statement that fails changes nothing.
-statement ok
-CREATE ROUTE keepme GET '/keep' AS
-SELECT
-	1 AS ok;
-
-statement error
-CREATE ROUTE bad GET '/x' AS SELECT * FROM no_such_table;
-----
-Invalid handler SQL
-
-statement error
-CREATE OR REPLACE ROUTE keepme GET '/x' AS SELECT * FROM no_such_table;
-----
-Invalid handler SQL
-
-# The handler is rebuilt from the statement's tokens, one space between them.
-query III
-SELECT name, pattern, handler FROM quackapi_routes();
-----
-keepme	/keep	SELECT 1 AS ok
-
-# A scheme that does not exist yet may be named. Until it does, the route is closed.
-statement ok
-CREATE OR REPLACE ROUTE keepme GET '/closed' REQUIRE later AS SELECT 1 AS n;
-
-query II
-SELECT (SELECT status FROM quackapi_request('GET', '/keep')), (SELECT status FROM quackapi_request('GET', '/closed'));
-----
-404	401
-
-# SCHEDULE stores a six-field cron expression, seconds first.
-statement error
-CREATE ROUTE bad GET '/bad' SCHEDULE '*/5 * * * *' AS SELECT 1;
-----
-6 whitespace-separated cron fields
-
-statement error
-CREATE ROUTE bad GET '/bad/:id' SCHEDULE '*/5 * * * * *' AS SELECT $id::INTEGER AS id;
-----
-cannot have path parameters
-
-statement ok
-CREATE ROUTE scheduled GET '/scheduled' SCHEDULE '*/5 * * * * *' AS SELECT 'ok' AS msg;
-
-query I
-SELECT schedule FROM quackapi_routes() WHERE name = 'scheduled';
-----
-*/5 * * * * *
-
-statement ok
-CREATE OR REPLACE ROUTE scheduled GET '/scheduled' AS SELECT 'ok' AS msg;
-
-query I
-SELECT schedule FROM quackapi_routes() WHERE name = 'scheduled';
-----
-NULL
-
-# quackapi_routes() lists more routes than fit in one of DuckDB's vectors.
-loop i 0 2100
-
-statement ok
-CREATE ROUTE r{i} GET '/r{i}' AS SELECT 1;
-
-endloop
-
-query II
-SELECT count(*), count(DISTINCT name) FROM quackapi_routes();
-----
-2102	2102
-
-# ---------------------------------------------------------------------------
-# BODY SCHEMA, which installs DuckDB's json_schema extension
-# ---------------------------------------------------------------------------
 require httpfs
 
 statement ok
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm WITH PREFIX 'https://duckdb-extensions.query.farm';
 
-statement error
-CREATE ROUTE bad POST '/x' BODY SCHEMA '{"type":"object"' AS SELECT 1;
+# Registry starts empty
+query I
+SELECT count(*) FROM quackapi_routes();
 ----
-Invalid BODY SCHEMA JSON
+0
 
-# maximum is the schema's alone: as an INTEGER the handler would take 100.
-statement ok
+# CREATE ROUTE registers a route
+query I
+CREATE ROUTE hello GET '/hello' AS SELECT 'world' AS msg;
+----
+Route hello: GET /hello
+
+query IIII
+SELECT name, method, pattern, status FROM quackapi_routes();
+----
+hello	GET	/hello	200
+
+# Duplicate name without OR REPLACE errors
+statement error
+CREATE ROUTE hello GET '/other' AS SELECT 1;
+----
+already exists
+
+# CREATE OR REPLACE overwrites
+query I
+CREATE OR REPLACE ROUTE hello GET '/hello2' AS SELECT 'world2' AS msg;
+----
+Route hello: GET /hello2
+
+query I
+SELECT pattern FROM quackapi_routes() WHERE name = 'hello';
+----
+/hello2
+
+# SCHEDULE stores a six-field cron expression (seconds first); absent is NULL
+query I
+CREATE ROUTE scheduled GET '/scheduled' SCHEDULE '*/5 * * * * *' AS SELECT 'ok' AS msg;
+----
+Route scheduled: GET /scheduled
+
+query III
+SELECT name, schedule, schedule IS NULL FROM quackapi_routes() WHERE name IN ('hello', 'scheduled') ORDER BY name;
+----
+hello	NULL	true
+scheduled	*/5 * * * * *	false
+
+# SCHEDULE requires exactly six fields
+statement error
+CREATE ROUTE bad_schedule GET '/bad-schedule' SCHEDULE '*/5 * * * *' AS SELECT 1;
+----
+6 whitespace-separated cron fields
+
+# Scheduled routes cannot require a path parameter
+statement error
+CREATE ROUTE scheduled_param GET '/scheduled/:id' SCHEDULE '*/5 * * * * *' AS SELECT $id::INTEGER AS id;
+----
+cannot have path parameters
+
+# OR REPLACE changes and then removes the schedule
+query I
+CREATE OR REPLACE ROUTE scheduled GET '/scheduled' SCHEDULE '0 0 1 * * *' AS SELECT 'changed' AS msg;
+----
+Route scheduled: GET /scheduled
+
+query I
+SELECT schedule FROM quackapi_routes() WHERE name = 'scheduled';
+----
+0 0 1 * * *
+
+query I
+CREATE OR REPLACE ROUTE scheduled GET '/scheduled' AS SELECT 'unscheduled' AS msg;
+----
+Route scheduled: GET /scheduled
+
+query I
+SELECT schedule IS NULL FROM quackapi_routes() WHERE name = 'scheduled';
+----
+true
+
+query I
+DROP ROUTE scheduled;
+----
+Dropped route scheduled
+
+# Path params and STATUS clause parse
+query I
+CREATE ROUTE item GET '/items/:id' STATUS 201 AS SELECT $id::INT AS id;
+----
+Route item: GET /items/:id
+
+query II
+SELECT pattern, status FROM quackapi_routes() WHERE name = 'item';
+----
+/items/:id	201
+
+# Method must be a known HTTP verb
+statement error
+CREATE ROUTE bad TELEPORT '/x' AS SELECT 1;
+----
+Unknown HTTP method
+
+# Pattern must start with /
+statement error
+CREATE ROUTE bad GET 'x' AS SELECT 1;
+----
+must start with '/'
+
+# DROP ROUTE removes it
+query I
+DROP ROUTE item;
+----
+Dropped route item
+
+query I
+SELECT count(*) FROM quackapi_routes();
+----
+1
+
+# DROP of a missing route errors
+statement error
+DROP ROUTE nope;
+----
+does not exist
+
+query I
+DROP ROUTE hello;
+----
+Dropped route hello
+
+# Multi-line handler body: any whitespace (newline/tab) after AS is accepted
+query I
+CREATE ROUTE multiline GET '/multi' AS
+SELECT
+  'ok' AS msg;
+----
+Route multiline: GET /multi
+
+# The handler is rebuilt from the statement's tokens, one space between them.
+query I
+SELECT handler FROM quackapi_routes() WHERE name = 'multiline';
+----
+SELECT 'ok' AS msg
+
+query I
+DROP ROUTE multiline;
+----
+Dropped route multiline
+
+# STATUS + REQUIRE also tolerate newlines before AS
+query I
+CREATE ROUTE spaced GET '/spaced' STATUS 201
+REQUIRE
+site_placeholder AS SELECT 1 AS n;
+----
+Route spaced: GET /spaced
+
+# REQUIRE with a non-existent scheme is allowed at CREATE (fail closed at request)
+query II
+SELECT require_auth, status FROM quackapi_routes() WHERE name = 'spaced';
+----
+site_placeholder	201
+
+query I
+DROP ROUTE spaced;
+----
+Dropped route spaced
+
+# Invalid FORMAT rejected at CREATE
+statement error
+CREATE ROUTE bad_fmt GET '/x' FORMAT protobuf AS SELECT 1;
+----
+FORMAT must be json, ndjson, csv, sse, parquet, arrow, or binary
+
+# Handler SQL is validated at CREATE time (not deferred to first request)
+statement error
+CREATE ROUTE bad GET '/x' AS SELECT * FROM no_such_table;
+----
+Invalid handler SQL
+
+# Failed CREATE must not leave a route behind
+query I
+SELECT count(*) FROM quackapi_routes() WHERE name = 'bad';
+----
+0
+
+# CREATE OR REPLACE must not mutate the registry when validation fails
+query I
+CREATE ROUTE keepme GET '/keep' AS SELECT 1 AS ok;
+----
+Route keepme: GET /keep
+
+statement error
+CREATE OR REPLACE ROUTE keepme GET '/keep' AS SELECT * FROM no_such_table_either;
+----
+Invalid handler SQL
+
+query I
+SELECT handler FROM quackapi_routes() WHERE name = 'keepme';
+----
+SELECT 1 AS ok
+
+query I
+DROP ROUTE keepme;
+----
+Dropped route keepme
+
+# ---------------------------------------------------------------------------
+# BODY SCHEMA enforcement via quackapi_request (reject bad body, accept good)
+# maximum:10 is schema-only — SQL INTEGER bind would accept 100 without it.
+# ---------------------------------------------------------------------------
+query I
 CREATE ROUTE with_schema POST '/with-schema'
   BODY SCHEMA '{"type":"object","required":["n"],"properties":{"n":{"type":"integer","maximum":10}}}'
   AS SELECT $n::INTEGER AS n;
+----
+Route with_schema: POST /with-schema
 
+# Schema maximum violated (would bind fine as INTEGER) → 422
 query II
 SELECT status, CASE WHEN contains(decode(body), '"loc":["body","n"]') THEN true ELSE error(decode(body)) END
 FROM quackapi_request('POST', '/with-schema', '{"n":100}');
 ----
 422	true
 
-# The schema's fields come from the body alone, under the name the schema gives them.
-foreach url /with-schema /with-schema?n=100
-
-query II
-SELECT status, decode(body) FROM quackapi_request('POST', '{url}', '{"n":1,"N":100}');
-----
-200	[{"n":1}]
-
-endloop
-
-# Of two fields with the same name, the schema would be checked against one and the handler could get the other.
-foreach body "n":100,"n":1 "n":1,"n":100
-
+# Wrong type → 422
 query I
-SELECT status FROM quackapi_request('POST', '/with-schema', '{{body}}');
+SELECT status FROM quackapi_request('POST', '/with-schema', '{"n":"not-int"}');
 ----
 422
 
+# Valid body → 200
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/with-schema', '{"n":1}');
+----
+200	[{"n":1}]
+
+# The schema's fields come from the body alone, under the name the schema gives them.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/with-schema?n=100', '{"n":1}');
+----
+200	[{"n":1}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/with-schema', '{"n":1,"N":100}');
+----
+200	[{"n":1}]
+
+# Of two fields with the same name, the schema would be checked against one and the handler could get the other.
+query I
+SELECT status FROM quackapi_request('POST', '/with-schema', '{"n":100,"n":1}');
+----
+422
+
+query I
+SELECT status FROM quackapi_request('POST', '/with-schema', '{"n":1,"n":100}');
+----
+422
+
+# A field described inside allOf, or by $ref, is described too.
+statement ok
+CREATE ROUTE with_parts POST '/with-parts'
+  BODY SCHEMA '{"type":"object","allOf":[{"$ref":"#/$defs/limits"}],"$defs":{"limits":{"properties":{"n":{"type":"integer","maximum":10}}}}}'
+  AS SELECT $n::INTEGER AS n;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/with-parts?n=100', '{"n":1}');
+----
+200	[{"n":1}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/with-parts?n=100', '{}');
+----
+422
+
+statement ok
+DROP ROUTE with_parts;
+
+query I
+DROP ROUTE with_schema;
+----
+Dropped route with_schema
+
+# Invalid BODY SCHEMA JSON is rejected at CREATE time
+statement error
+CREATE ROUTE invalid_schema POST '/invalid-schema'
+  BODY SCHEMA '{"type":"object"'
+  AS SELECT 1;
+----
+Invalid BODY SCHEMA JSON
+
+# Unterminated BODY SCHEMA errors
+statement error
+CREATE ROUTE bad_schema POST '/x' BODY SCHEMA '{"type":"object" AS SELECT 1;
+----
+unterminated string literal
+
+# Multi-chunk emission: > STANDARD_VECTOR_SIZE (2048) routes must not corrupt
+loop i 0 2100
+
+statement ok
+CREATE ROUTE r${i} GET '/r${i}' AS SELECT 1;
+
 endloop
+
+query I
+SELECT count(*) FROM quackapi_routes();
+----
+2100

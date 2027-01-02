@@ -83,6 +83,7 @@ public:
 
 private:
 	struct Target {
+		string address;
 		//! 'http://host:port', and the path without a slash at the end.
 		string origin, path;
 		QuackapiMountTargetState state;

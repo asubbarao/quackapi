@@ -18,6 +18,7 @@
 
 namespace duckdb {
 
+class Connection;
 class QuackapiJobLease;
 struct QuackapiDelivery;
 
@@ -63,7 +64,9 @@ QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobL
 //! Adds a row to quackapi_webhook_attempts.
 void QuackapiLogWebhookAttempt(DatabaseInstance &db, const QuackapiDelivery &delivery,
                                const QuackapiWebhookOutcome &outcome);
-//! How long messages are kept after they ended, in a queue that does not say.
+//! Deletes at most `limit` attempts of messages that are gone, and tells how many.
+idx_t QuackapiPurgeWebhookAttempts(Connection &con, idx_t limit);
+//! Deletes the messages of these webhooks' queues that ended a week ago.
 static constexpr int64_t QUACKAPI_KEEP_MESSAGES_SEC = 7 * 86400;
 
 } // namespace duckdb

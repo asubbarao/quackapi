@@ -31,7 +31,6 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "quackapi_util.hpp"
 
-#include <chrono>
 #include <functional>
 
 namespace duckdb {
@@ -75,13 +74,6 @@ struct QuackapiHttpFetchResult {
 	double elapsed_ms = 0;
 	int32_t attempts = 0;
 
-	//! Why there is no answer with status 200; empty when there is one.
-	string Problem() const {
-		return !request_error.empty() || status == HTTPStatusCode::OK_200
-		           ? request_error
-		           : "HTTP status " + std::to_string(static_cast<int>(status));
-	}
-
 	void SetTiming(timestamp_t started_at_p, double elapsed_ms_p, int32_t attempts_p = 1) {
 		was_started = true;
 		started_at = started_at_p;
@@ -99,20 +91,17 @@ struct QuackapiHttpPoolStats {
 };
 
 struct QuackapiHttpFetch {
-	//! Sends the request once. http:// needs nothing loaded; https:// requires httpfs / curl_httpfs. `context` is the
-	//! query that the answer is for: it can be interrupted, and says how large an answer may be.
-	static QuackapiHttpFetchResult Send(DatabaseInstance &db, const QuackapiHttpRequest &request,
-	                                    std::chrono::steady_clock::time_point deadline,
-	                                    optional_ptr<ClientContext> context = nullptr);
+	//! Sends the request once. http:// needs nothing loaded; https:// requires httpfs / curl_httpfs.
+	static QuackapiHttpFetchResult Send(DatabaseInstance &db, const QuackapiHttpRequest &request);
 
 	//! Send() for an http:// url. Needs no database, so a background thread can call it without keeping one open.
-	static QuackapiHttpFetchResult SendPlain(const QuackapiHttpRequest &request,
-	                                         std::chrono::steady_clock::time_point deadline,
-	                                         optional_ptr<ClientContext> context = nullptr);
+	static QuackapiHttpFetchResult SendPlain(const QuackapiHttpRequest &request);
 
-	//! For a request that depends on whom it reaches: the certificate is always checked, redirects are not followed,
-	//! and the whole call and the body have a limit. Uses no pooled connection, and never tries twice.
-	static QuackapiHttpFetchResult Trusted(DatabaseInstance &db, const QuackapiHttpRequest &request, int64_t timeout_ms,
+	//! Call an address whose answer decides who gets in: the certificate is always checked, redirects are not
+	//! followed, and the whole call and the body have a limit. Uses no pooled connection. GET, or POST of `form`
+	//! (already urlencoded) when it is given.
+	static QuackapiHttpFetchResult Trusted(DatabaseInstance &db, const string &url, const string *form,
+	                                       const unordered_map<string, string> &extra_headers, int64_t timeout_ms,
 	                                       idx_t max_bytes);
 
 	//! Per-host pool counters, for tests and quackapi_http_pool().
@@ -127,6 +116,11 @@ Value QuackapiReceiptValue(const QuackapiHttpFetchResult &result);
 int64_t QuackapiPositiveSetting(ClientContext &context, const string &name, int64_t fallback);
 int64_t QuackapiNonNegativeSetting(ClientContext &context, const string &name, int64_t fallback);
 
+//! For one https:// request that depends on whom it reaches: the certificate is checked, whatever httpfs is set to,
+//! redirects are not followed, and nothing is tried twice.
+unique_ptr<HTTPParams> QuackapiCheckedHttpParams(DatabaseInstance &db, HTTPUtil &http_util, const string &url,
+                                                 int64_t timeout_ms);
+
 //! An http:// request whose answer is read while it arrives.
 struct QuackapiPlainExchange {
 	//! Called once, before the body. An answer without a body may leave it out.
@@ -138,10 +132,8 @@ struct QuackapiPlainExchange {
 	//! For the whole exchange (0: no limit), and for each wait.
 	int64_t total_ms = 0;
 	int64_t idle_ms = 0;
-	//! On a connection of its own, which is closed after it, and without following redirects.
-	bool alone = false;
 };
-//! Over the same pooled connections as Send(), unless `alone`. The result has no body.
+//! Over the same pooled connections as Send(). The result has no body.
 QuackapiHttpFetchResult QuackapiExchangePlain(const QuackapiHttpRequest &request,
                                               const QuackapiPlainExchange &exchange);
 

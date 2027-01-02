@@ -10,23 +10,29 @@
 #include "quackapi_queue.hpp"
 #include "quackapi_staging.hpp"
 #include "quackapi_tenant.hpp"
-#include "quackapi_util.hpp"
 
 namespace duckdb {
 
 namespace {
 
+unique_ptr<QueryResult> Checked(unique_ptr<QueryResult> result) {
+	if (result->HasError()) {
+		result->ThrowError();
+	}
+	return result;
+}
+
 //! A NULL status marks a commit in another database that has started.
 void Keep(Connection &con, const string &key, const string &fingerprint, optional_ptr<const QuackapiKeptAnswer> answer,
           int64_t keep_sec) {
 	const QuackapiKeptAnswer none;
-	QuackapiChecked(con.Query("INSERT OR REPLACE INTO " + QuackapiSharedPrefix(con) +
-	                              "quackapi_idempotency_keys "
-	                              "VALUES (?, ?, ?, ?, ?, " QUACKAPI_UTC_NOW ", " QUACKAPI_UTC_NOW " + to_seconds(?))",
-	                          Value(key), Value(fingerprint),
-	                          answer ? Value::INTEGER(answer->status) : Value(LogicalType::INTEGER),
-	                          answer ? answer->HeadersValue() : none.HeadersValue(),
-	                          Value::BLOB_RAW(answer ? answer->body : none.body), Value::BIGINT(keep_sec)));
+	Checked(con.Query("INSERT OR REPLACE INTO " + QuackapiSharedPrefix(con) +
+	                      "quackapi_idempotency_keys "
+	                      "VALUES (?, ?, ?, ?, ?, " QUACKAPI_UTC_NOW ", " QUACKAPI_UTC_NOW " + to_seconds(?))",
+	                  Value(key), Value(fingerprint),
+	                  answer ? Value::INTEGER(answer->status) : Value(LogicalType::INTEGER),
+	                  answer ? answer->HeadersValue() : none.HeadersValue(),
+	                  Value::BLOB_RAW(answer ? answer->body : none.body), Value::BIGINT(keep_sec)));
 }
 
 //! The database that the transaction of `con` has written to, when that is not the one with the keys.
@@ -47,23 +53,22 @@ bool CommitDidNothing(const ErrorData &error) {
 
 void QuackapiPrepareIdempotentRoute(DatabaseInstance &db) {
 	QuackapiCheckConnection check(db);
-	QuackapiChecked((*check).Query("CREATE TABLE IF NOT EXISTS quackapi_idempotency_keys ("
-	                               // A hash of the route, the caller and the key. The key itself is not kept.
-	                               "key_hash VARCHAR PRIMARY KEY, "
-	                               "request_hash VARCHAR NOT NULL, "
-	                               "status INTEGER, "
-	                               "headers STRUCT(\"name\" VARCHAR, \"value\" VARCHAR)[], "
-	                               "body BLOB, "
-	                               "created_at TIMESTAMP NOT NULL, "
-	                               "expires_at TIMESTAMP NOT NULL)"));
+	Checked((*check).Query("CREATE TABLE IF NOT EXISTS quackapi_idempotency_keys ("
+	                       // A hash of the route, the caller and the key. The key itself is not kept.
+	                       "key_hash VARCHAR PRIMARY KEY, "
+	                       "request_hash VARCHAR NOT NULL, "
+	                       "status INTEGER, "
+	                       "headers STRUCT(\"name\" VARCHAR, \"value\" VARCHAR)[], "
+	                       "body BLOB, "
+	                       "created_at TIMESTAMP NOT NULL, "
+	                       "expires_at TIMESTAMP NOT NULL)"));
 }
 
 idx_t QuackapiPurgeIdempotencyKeys(Connection &con, idx_t limit) {
-	return QuackapiChecked(
-	           con.Query("DELETE FROM quackapi_idempotency_keys WHERE key_hash IN ("
-	                     "SELECT key_hash FROM quackapi_idempotency_keys WHERE expires_at <= " QUACKAPI_UTC_NOW
-	                     " LIMIT " +
-	                     std::to_string(limit) + ") RETURNING 1"))
+	return Checked(con.Query("DELETE FROM quackapi_idempotency_keys WHERE key_hash IN ("
+	                         "SELECT key_hash FROM quackapi_idempotency_keys WHERE expires_at <= " QUACKAPI_UTC_NOW
+	                         " LIMIT " +
+	                         std::to_string(limit) + ") RETURNING 1"))
 	    ->RowCount();
 }
 
@@ -91,24 +96,24 @@ QuackapiKeyStatus QuackapiIdempotentRequest::Begin(Connection &con, QuackapiKept
 		running = true;
 	}
 	// Only now: an answer is stored before its key stops running, so none can appear after this read.
-	const auto kept = QuackapiRows(
-	    *QuackapiChecked(con.Query("SELECT request_hash, status, headers, body FROM " + QuackapiSharedPrefix(con) +
-	                                   "quackapi_idempotency_keys "
-	                                   "WHERE key_hash = ? AND expires_at > " QUACKAPI_UTC_NOW,
-	                               Value(key))));
-	if (kept.empty()) {
+	auto kept = Checked(con.Query("SELECT request_hash, status, headers, body FROM " + QuackapiSharedPrefix(con) +
+	                                  "quackapi_idempotency_keys "
+	                                  "WHERE key_hash = ? AND expires_at > " QUACKAPI_UTC_NOW,
+	                              Value(key)));
+	if (kept->RowCount() == 0) {
 		return QuackapiKeyStatus::NEW;
 	}
-	auto &row = kept[0];
-	if (row[0].GetValue<string>() != fingerprint) {
+	auto &rows = kept->Collection();
+	if (rows.GetValue(0, 0).GetValue<string>() != fingerprint) {
 		return QuackapiKeyStatus::OTHER_REQUEST;
 	}
-	if (row[1].IsNull()) {
+	auto status = rows.GetValue(1, 0);
+	if (status.IsNull()) {
 		return QuackapiKeyStatus::UNKNOWN_OUTCOME;
 	}
-	answer.status = row[1].GetValue<int32_t>();
-	answer.ReadHeaders(row[2]);
-	answer.body = StringValue::Get(row[3]);
+	answer.status = status.GetValue<int32_t>();
+	answer.ReadHeaders(rows.GetValue(2, 0));
+	answer.body = StringValue::Get(rows.GetValue(3, 0));
 	return QuackapiKeyStatus::ANSWERED;
 }
 
@@ -129,7 +134,7 @@ void QuackapiIdempotentRequest::Commit(Connection &con, DatabaseInstance &db, co
 		con.Commit();
 	} catch (std::exception &ex) {
 		if (other->GetCatalog().IsDuckCatalog() && CommitDidNothing(ErrorData(ex))) {
-			QuackapiChecked(
+			Checked(
 			    keys.Query("DELETE FROM " + QuackapiSharedPrefix(keys) + "quackapi_idempotency_keys WHERE key_hash = ?",
 			               Value(key)));
 			may_have_committed = false;

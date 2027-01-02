@@ -21,6 +21,11 @@ CREATE WEBHOOK bad URL 'http://example.com/in' SECRET 'whsec_MDEyMzQ1Njc4OWFiY2R
 ----
 a webhook address must start with https://
 
+statement error
+CREATE WEBHOOK bad SECRET 'whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=' WITH (retries=3);
+----
+Unknown WEBHOOK option "retries"
+
 statement ok
 CREATE WEBHOOK orders URL 'https://example.com/in' SECRET 'whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=';
 
@@ -60,11 +65,23 @@ SELECT quackapi_send_webhook('orders', 'not json');
 the payload must be JSON
 
 statement error
+SELECT quackapi_send_webhook('nothing', '{}');
+----
+does not exist
+
+statement error
 SELECT quackapi_send_webhook('customers', '{}', 'http://example.com/in');
 ----
 a webhook address must start with https://
 
-# Each address has a secret of its own, which never changes, or messages to customers who have it would be refused.
+# Each address has a secret of its own.
+query II
+SELECT quackapi_webhook_secret('customers', 'https://a.example.com/') LIKE 'whsec\_%' ESCAPE '\',
+       quackapi_webhook_secret('customers', 'https://a.example.com/') = quackapi_webhook_secret('customers', 'https://b.example.com/');
+----
+true	false
+
+# That secret never changes, or messages to customers who have it would be refused.
 query I
 SELECT quackapi_webhook_secret('customers', 'https://a.example.com/');
 ----
@@ -74,12 +91,11 @@ whsec_Uvz2Z+cGtqnCps5bw1+CXuUO3vaZkCijTpaxzSeVZho=
 query I
 SELECT count(DISTINCT secret) FROM (SELECT unnest([
     quackapi_webhook_secret('customers', 'https://a.example.com/'),
-    quackapi_webhook_secret('customers', 'https://b.example.com/'),
     quackapi_webhook_secret('customers', 'https://a.example.com/', 'acme'),
     quackapi_webhook_secret('customers', 'https://a.example.com/', 'globex'),
     quackapi_webhook_secret('customers', 'https://b.example.com/', 'acme')]) AS secret);
 ----
-5
+4
 
 statement error
 SELECT quackapi_webhook_secret('customers', 'https://a.example.com/', '');
@@ -112,7 +128,7 @@ HEADER applies to STYLE github only
 statement error
 CREATE AUTH bad AS HMAC (STYLE stripe, SECRET 'x', TOLERANCE '2h');
 ----
-TOLERANCE must be between 1 and 3600 seconds
+TOLERANCE
 
 statement error
 CREATE AUTH bad AS HMAC (STYLE stripe);

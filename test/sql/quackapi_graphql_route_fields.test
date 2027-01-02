@@ -19,7 +19,7 @@ statement ok
 SELECT quackapi_add_api_key FROM quackapi_add_api_key('keys', 'ann-key', 'ann');
 
 statement ok
-CREATE ROUTE report GET '/reports/:owner' SUMMARY 'Totals of one owner' PARAM least DEFAULT 0 AS SELECT owner, sum(total) AS total, max(placed) AS "last order", first(extra) AS extra, sum(id) AS ids FROM orders WHERE owner = $owner AND total >= $least::INTEGER GROUP BY owner;
+CREATE ROUTE report GET '/reports/:owner' SUMMARY 'Totals of one owner' PARAM least DEFAULT 0 AS SELECT owner, sum(total) AS total, max(placed) AS "last order", first(extra) AS extra FROM orders WHERE owner = $owner AND total >= $least::INTEGER GROUP BY owner;
 
 statement ok
 CREATE ROUTE one GET '/orders/:id' ENVELOPE object EMPTY STATUS 404 AS SELECT id, total FROM orders WHERE id = $id::INTEGER;
@@ -54,16 +54,20 @@ CREATE GRAPHQL FOR ROUTE load_arrow;
 ----
 BODY ARROW takes Arrow data
 
-statement ok
+query I
 CREATE GRAPHQL FOR ROUTE report, one, mine, hello, raise;
+----
+GraphQL registered: ROUTE report, ROUTE one, ROUTE mine, ROUTE hello, ROUTE raise (allowlist mode on POST /graphql)
 
 statement error
 CREATE GRAPHQL FOR ROUTE one;
 ----
 already registered
 
-statement ok
+query I
 CREATE GRAPHQL FOR TABLE orders WRITABLE;
+----
+GraphQL registered: orders WRITABLE (allowlist mode on POST /graphql)
 
 query IIII
 FROM quackapi_graphql_tables() ORDER BY ALL;
@@ -76,10 +80,9 @@ allowlist	NULL	NULL	raise
 allowlist	NULL	NULL	report
 
 query I
-SELECT line FROM (SELECT unnest(string_split(decode(body), chr(10))) AS line FROM quackapi_request('GET', '/graphql/schema.graphql')) WHERE line SIMILAR TO '  (report|one|mine|hello|raise|last_order|ids)[(:].*' ORDER BY line;
+SELECT line FROM (SELECT unnest(string_split(decode(body), chr(10))) AS line FROM quackapi_request('GET', '/graphql/schema.graphql')) WHERE line SIMILAR TO '  (report|one|mine|hello|raise|last_order)[(:].*' ORDER BY line;
 ----
   hello: String
-  ids: BigInt
   last_order: Date
   mine: [mine_row!]
   one(id: Int!): one_row
@@ -167,8 +170,10 @@ FROM ask('{ hello { number } }');
 ----
 200	{"errors":[{"message":"Cannot query field \"hello\" on type \"Query\".","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
-statement ok
+query I
 DROP GRAPHQL FOR ROUTE hello, one;
+----
+GraphQL unregistered: hello, one
 
 statement error
 DROP GRAPHQL FOR ROUTE hello;
@@ -179,8 +184,10 @@ no matching registered routes
 statement ok
 CREATE TABLE route (id INTEGER);
 
-statement ok
+query I
 CREATE GRAPHQL ROUTE api POST '/api' FROM route, ROUTE report LIMIT 5;
+----
+GraphQL route api: POST /api FROM route, ROUTE report LIMIT 5
 
 query II
 SELECT tables, routes FROM quackapi_graphql_routes();

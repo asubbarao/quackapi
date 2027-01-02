@@ -367,11 +367,15 @@ const vector<pair<const char *, LogicalType>> &StreamOptions() {
 struct StreamBindData : public TableFunctionData {
 	bool events = false;
 	//! Not with arguments that come from other tables, which are read row by row.
-	shared_ptr<const StreamRequest> request;
+	unique_ptr<StreamRequest> request;
 	//! Which argument each column is, for those.
 	vector<string> columns;
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<StreamBindData>(*this);
+		auto copy = make_uniq<StreamBindData>();
+		copy->events = events;
+		copy->request = request ? make_uniq<StreamRequest>(*request) : nullptr;
+		copy->columns = columns;
+		return std::move(copy);
 	}
 };
 
@@ -452,7 +456,7 @@ unique_ptr<FunctionData> StreamBind(ClientContext &context, TableFunctionBindInp
 			auto entry = input.named_parameters.find(name);
 			return entry == input.named_parameters.end() ? Value() : entry->second;
 		};
-		bind->request = make_shared_ptr<const StreamRequest>(ReadRequest(EVENTS, argument));
+		bind->request = make_uniq<StreamRequest>(ReadRequest(EVENTS, argument));
 		QuackapiHttpTimeoutMs(context, bind->request->timeout_ms); // checks it
 	}
 	auto add = [&](const char *name, const LogicalType &type) {

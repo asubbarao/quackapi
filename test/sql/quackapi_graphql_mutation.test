@@ -46,14 +46,26 @@ CREATE GRAPHQL FOR TABLE a_view WRITABLE;
 ----
 cannot be WRITABLE
 
+statement error
+CREATE GRAPHQL FOR TABLE users WRITABLE (REPLACE);
+----
+any of (CREATE, UPDATE, DELETE)
+
+statement error
+CREATE GRAPHQL FOR TABLE users WRITABLE (TRUNCATE);
+----
+any of (CREATE, UPDATE, DELETE)
+
 # Nothing of a statement that failed is registered.
 query I
 SELECT mode FROM quackapi_graphql_tables();
 ----
 disabled
 
-statement ok
+query I
 CREATE GRAPHQL FOR TABLE users WRITABLE, posts WRITABLE (CREATE, DELETE), two_keys;
+----
+GraphQL registered: users WRITABLE, posts WRITABLE, two_keys (allowlist mode on POST /graphql)
 
 query IIII
 FROM quackapi_graphql_tables() ORDER BY table_name;

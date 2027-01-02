@@ -9,7 +9,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <functional>
 #include <mutex>
 
 namespace duckdb {
@@ -115,10 +114,6 @@ public:
 	                                                                                  const vector<string> &));
 
 private:
-	//! What `known` has for `key`, or else what `make` makes.
-	template <class T>
-	shared_ptr<const T> Remember(unordered_map<string, shared_ptr<const T>> &known, const string &key,
-	                             const std::function<T()> &make);
 	void Insert(const string &key, shared_ptr<const QuackapiHandlerSignature> signature);
 
 	std::mutex mutex;

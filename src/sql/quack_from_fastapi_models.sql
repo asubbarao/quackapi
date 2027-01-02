@@ -1,4 +1,3 @@
-R"sql(
 -- quack_from_fastapi_models — Pydantic BaseModel/SQLModel fields via sitting_duck
 -- Placeholder: __REPO__  (directory or glob; C++ expands bare dirs to __REPO__/**/*.py)
 -- Returns: model_name, field_name, field_type, is_required, is_optional, has_default,
@@ -119,4 +118,3 @@ LEFT JOIN field_types ft ON ft.field_id = f.field_id AND ft.file = f.file
 LEFT JOIN field_defaults fd ON fd.field_id = f.field_id AND fd.file = f.file
 WHERE ft.field_type IS NOT NULL OR fd.has_default
 ORDER BY model_name, field_line, field_name
-)sql"

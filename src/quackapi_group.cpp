@@ -30,7 +30,7 @@ string MemberScope(const QuackapiGroup &group, const string &require_auth, const
 template <class MEMBER>
 void Join(QuackapiState &state, MEMBER &member) {
 	QuackapiGroup group;
-	if (!state.Find(member.group_name, group)) {
+	if (!state.GetGroup(member.group_name, group)) {
 		throw InvalidInputException("Group \"%s\" does not exist", member.group_name);
 	}
 	member.group_name = group.name;
@@ -84,6 +84,20 @@ void QuackapiJoinGroup(QuackapiState &state, QuackapiStaticFolder &folder) {
 }
 
 namespace {
+
+//! CREATE [OR REPLACE] GROUP / DROP GROUP.
+struct GroupStatement {
+	static constexpr const char *FUNCTION = "quackapi_apply_group";
+
+	bool drop = false;
+	bool or_replace = false;
+	QuackapiGroup group;
+
+	string ToString() const {
+		return (drop ? "DROP GROUP " : "CREATE GROUP ") + group.name;
+	}
+	string Apply(ClientContext &context);
+};
 
 //! WITH (prefix='/abs', auth=<name>, tags='csv')
 string ParseGroupOptions(string &rest, QuackapiGroup &group) {
@@ -172,29 +186,56 @@ string ParseGroupKeywords(string &rest, QuackapiGroup &group) {
 //!
 //! Also accepts positional-ish keywords without WITH for SPEC compatibility:
 //!   CREATE API GROUP <name> PREFIX '/p' [TAGS 't'] [REQUIRE <auth>] [SCOPE '<scopes>'] [CORS '<origins>']
-string ParseGroup(string &rest, QuackapiGroup &group) {
+ParserExtensionParseResult GroupDdlParse(ParserExtensionInfo *, const string &query) {
+	auto rest = QuackapiTrim(query);
+	GroupStatement statement;
+	auto &group = statement.group;
+	if (QuackapiConsumePrefix(rest, "DROP API GROUP") || QuackapiConsumePrefix(rest, "DROP GROUP")) {
+		auto error = QuackapiConsumeLastName(rest, "DROP GROUP", group.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
+		}
+		statement.drop = true;
+		return QuackapiStatement<GroupStatement>::Parsed(std::move(statement));
+	}
+	if (!QuackapiConsumeCreate(rest, "API GROUP", statement.or_replace) &&
+	    !QuackapiConsumeCreate(rest, "GROUP", statement.or_replace)) {
+		return ParserExtensionParseResult();
+	}
+
+	auto error = QuackapiConsumeName(rest, "CREATE GROUP", group.name);
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
+	}
 	if (QuackapiConsumeKeyword(rest, "WITH")) {
-		return ParseGroupOptions(rest, group);
+		error = ParseGroupOptions(rest, group);
+	} else if (QuackapiConsumeKeyword(rest, "PREFIX")) {
+		error = ParseGroupKeywords(rest, group);
+	} else {
+		error = "CREATE GROUP requires WITH (prefix='...') or PREFIX '...'";
 	}
-	if (QuackapiConsumeKeyword(rest, "PREFIX")) {
-		return ParseGroupKeywords(rest, group);
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
 	}
-	return "CREATE GROUP requires WITH (prefix='...') or PREFIX '...'";
+	return QuackapiStatement<GroupStatement>::Parsed(std::move(statement));
 }
 
-string DropGroup(ClientContext &context, const string &name) {
-	auto members = QuackapiState::Get(*context.db).GroupMembers(name);
-	return QuackapiDropDefinition<QuackapiGroup>(context, name) +
-	       (members.empty() ? "" : ". What was in it keeps its path and sign-in: " + QuackapiJoinNames(members));
-}
-
-string CreateGroup(ClientContext &context, QuackapiGroup &group, bool or_replace) {
+string GroupStatement::Apply(ClientContext &context) {
+	auto &state = QuackapiState::Get(*context.db);
+	if (drop) {
+		auto members = state.GroupMembers(group.name);
+		if (!state.DropGroup(group.name)) {
+			throw InvalidInputException("Group \"%s\" does not exist", group.name);
+		}
+		return StringUtil::Format("Dropped group %s", group.name) +
+		       (members.empty() ? "" : ". What was in it keeps its path and sign-in: " + QuackapiJoinNames(members));
+	}
 	if (group.require_auth.empty() && !group.require_scope.empty()) {
 		throw InvalidInputException("Group \"%s\": a scope needs an auth scheme too", group.name);
 	}
 	// With a segment after it, because that is how routes use it.
 	QuackapiCheckPath(group.prefix + "/...");
-	QuackapiState::Get(*context.db).AddGroup(*context.db, group, or_replace);
+	state.AddGroup(*context.db, group, or_replace);
 	return StringUtil::Format("Group %s: %s", group.name, group.prefix);
 }
 
@@ -207,8 +248,8 @@ struct GroupEntry {
 
 vector<GroupEntry> SnapshotGroupEntries(ClientContext &context, const vector<Value> &) {
 	auto &state = QuackapiState::Get(*context.db);
-	auto groups = state.Snapshot<QuackapiGroup>();
-	auto routes = state.Snapshot<QuackapiRoute>();
+	auto groups = state.SnapshotGroups();
+	auto routes = state.SnapshotRoutes();
 	vector<GroupEntry> entries;
 	for (auto &group : groups) {
 		vector<string> members;
@@ -225,7 +266,7 @@ vector<GroupEntry> SnapshotGroupEntries(ClientContext &context, const vector<Val
 } // namespace
 
 ParserExtension GroupDdlParserExtension() {
-	return QuackapiNamedStatement<QuackapiGroup, ParseGroup, CreateGroup, DropGroup>::Extension();
+	return QuackapiStatement<GroupStatement>::Extension<GroupDdlParse>();
 }
 
 TableFunction GetQuackapiGroupsFunction() {

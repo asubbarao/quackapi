@@ -15,6 +15,7 @@ import html
 import http.client
 import json
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -313,14 +314,18 @@ def check_official_client(site):
 
 
 def check_metadata(site):
-    metadata = site.rows("/.well-known/oauth-authorization-server")
+    status, headers, text = site.request("GET", "/.well-known/oauth-authorization-server")
+    metadata = json.loads(text)
+    check(status == 200 and metadata["issuer"] == site.base, "server metadata")
     check(metadata["code_challenge_methods_supported"] == ["S256"], "PKCE is announced, S256 only")
+    check(metadata["scopes_supported"] == ["orders:read", "orders:write"], "with the scopes of the tools")
     check(metadata["authorization_response_iss_parameter_supported"] is True, "and iss in the answer")
     resource = json.loads(site.request("GET", "/.well-known/oauth-protected-resource/mcp")[2])
     check(
         resource["resource"] == site.base + "/mcp" and resource["authorization_servers"] == [site.base],
         "the resource names this server as its own authorization server",
     )
+    check(site.request("PUT", "/oauth/token", "x")[0] == 405, "other methods are refused")
     preflight = site.request(
         "OPTIONS",
         "/oauth/token",

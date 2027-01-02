@@ -24,6 +24,9 @@ CREATE MACRO describes(path, method, code) AS
 statement ok
 CREATE AUTH keys AS API_KEY;
 
+statement ok
+FROM quackapi_add_api_key('keys', 'plain-key', 'ann');
+
 # A route without input, sign-in or limits has one answer.
 statement ok
 CREATE ROUTE plain GET '/plain' AS SELECT 1 AS x;
@@ -48,6 +51,23 @@ query III
 SELECT describes('/scoped', 'get', 401), describes('/scoped', 'get', 403), describes('/scoped', 'get', 429);
 ----
 Not signed in, or the credential is refused	Needs the scope orders:read	More than 2 requests in 60 seconds
+
+# And that is what the server answers.
+query III
+SELECT status, decode(body), map_extract_value(headers, 'WWW-Authenticate') FROM quackapi_request('GET', '/scoped');
+----
+401	{"detail":"Not authenticated"}	ApiKey
+
+query III
+SELECT status, decode(body), map_extract_value(headers, 'WWW-Authenticate')
+FROM quackapi_request('GET', '/scoped', headers := MAP {'X-API-Key': 'plain-key'});
+----
+403	{"detail":"Not enough permissions"}	Bearer scope="orders:read"
+
+query III
+SELECT status, decode(body), map_extract_value(headers, 'Retry-After')::INTEGER > 0 FROM quackapi_request('GET', '/scoped');
+----
+429	{"detail":"Rate limit exceeded"}	true
 
 # A quota belongs to a key, so it is described once a key of the scheme has one.
 statement ok

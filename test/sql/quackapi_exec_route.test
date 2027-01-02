@@ -7,8 +7,15 @@ require quackapi
 require json
 
 # The handler is exactly one parameter: no CREATE-time prepare, nothing to validate.
-statement ok
-CREATE ROUTE sql POST '/sql' AS $sql;
+query I
+CREATE OR REPLACE ROUTE sql POST '/sql' AS $sql;
+----
+Route sql: POST /sql
+
+query II
+SELECT name, handler FROM quackapi_routes() WHERE name = 'sql';
+----
+sql	$sql
 
 # Anything other than one bare parameter is still an ordinary, validated handler.
 statement error
@@ -23,15 +30,43 @@ CREATE OR REPLACE ROUTE claims_exec POST '/claims_exec' AS $claims_sub;
 Invalid handler SQL
 
 # ---------------------------------------------------------------------------
-# Several statements: all run, in order; the last one answers
+# Single SELECT
 # ---------------------------------------------------------------------------
+query III
+SELECT status, content_type, decode(body)
+FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 42 AS answer"}');
+----
+200	application/json	[{"answer":42}]
+
+# A zero-row SELECT is an empty array.
+query II
+SELECT status, decode(body)
+FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 1 AS x WHERE false"}');
+----
+200	[]
+
+# ---------------------------------------------------------------------------
+# Several statements: all run, in order; the LAST statement answers
+# ---------------------------------------------------------------------------
+query II
+SELECT status, decode(body)
+FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 1 AS first; SELECT 2 AS second; SELECT 3 AS third"}');
+----
+200	[{"third":3}]
+
 # DDL, then DML, then SELECT on the same request connection.
 query II
 SELECT status, decode(body)
 FROM quackapi_request('POST', '/sql',
-  '{"sql":"SELECT 0 AS x; CREATE TABLE exec_t (id INTEGER, name VARCHAR); INSERT INTO exec_t VALUES (1, ''a''), (2, ''b''); SELECT id, name FROM exec_t ORDER BY id"}');
+  '{"sql":"CREATE TABLE exec_t (id INTEGER, name VARCHAR); INSERT INTO exec_t VALUES (1, ''a''), (2, ''b''); SELECT id, name FROM exec_t ORDER BY id"}');
 ----
 200	[{"id":1,"name":"a"},{"id":2,"name":"b"}]
+
+# The DDL is real: it is visible to the database after the request.
+query I
+SELECT list(id ORDER BY id) FROM exec_t;
+----
+[1, 2]
 
 # Connection-local state (a TEMP table) is shared by the statements of one request.
 query II
@@ -45,7 +80,7 @@ FROM quackapi_request('POST', '/sql',
 statement error
 SELECT v FROM exec_tmp;
 ----
-exec_tmp does not exist
+exec_tmp
 
 # A trailing SET (no result columns) answers with an empty array, not an empty body.
 query II
@@ -140,31 +175,32 @@ FROM quackapi_request('POST', '/sql', '{"other":"SELECT 1"}');
 422	missing
 
 # ---------------------------------------------------------------------------
-# The format of the last result: as Accept asks, or as its columns say
+# Response format negotiation on the last result: JSON default, CSV / NDJSON via Accept
+# (Arrow needs the community nanoarrow extension; covered over real HTTP in
+# test/conformance)
 # ---------------------------------------------------------------------------
 query II
-SELECT content_type, replace(replace(decode(body), E'\r', ''), E'\n', '|')
+SELECT status, starts_with(content_type, 'text/csv')
 FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 0 AS z; SELECT 1 AS a, ''x'' AS b UNION ALL SELECT 2, ''y'' ORDER BY a"}',
   headers := MAP {'Accept': 'text/csv'});
 ----
-text/csv; charset=utf-8	a,b|1,x|2,y|
-
-query II
-SELECT content_type, decode(body) = E'{"a":1}\n' FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 1 AS a"}', headers := MAP {'Accept': 'application/x-ndjson'});
-----
-application/x-ndjson	true
-
-statement ok
-CREATE ROUTE read_arrow POST '/read_arrow' BODY ARROW AS SELECT * FROM quackapi_body();
-
-statement ok
-SET VARIABLE arrow = (SELECT body FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 7 AS n"}', headers := MAP {'Accept': 'application/vnd.apache.arrow.stream'}));
+200	true
 
 query I
-SELECT decode(body) FROM quackapi_request('POST', '/read_arrow', getvariable('arrow'), headers := MAP {'Content-Type': 'application/vnd.apache.arrow.stream'});
+SELECT replace(replace(decode(body), E'\r', ''), E'\n', '|')
+FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 0 AS z; SELECT 1 AS a, ''x'' AS b UNION ALL SELECT 2, ''y'' ORDER BY a"}',
+  headers := MAP {'Accept': 'text/csv'});
 ----
-[{"n":7}]
+a,b|1,x|2,y|
 
+query II
+SELECT status, starts_with(content_type, 'application/x-ndjson')
+FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 1 AS a"}',
+  headers := MAP {'Accept': 'application/x-ndjson'});
+----
+200	true
+
+# html / text column modes still apply to the last result.
 query III
 SELECT status, content_type, decode(body)
 FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 1; SELECT ''<b>hi</b>'' AS html"}');
@@ -174,8 +210,10 @@ FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 1; SELECT ''<b>hi</b>'' AS
 # ---------------------------------------------------------------------------
 # PARAM validation still applies to the SQL parameter
 # ---------------------------------------------------------------------------
-statement ok
-CREATE ROUTE sql_min POST '/sql_min' PARAM sql VARCHAR MIN_LENGTH 10 AS $sql;
+query I
+CREATE OR REPLACE ROUTE sql_min POST '/sql_min' PARAM sql VARCHAR MIN_LENGTH 10 AS $sql;
+----
+Route sql_min: POST /sql_min
 
 query II
 SELECT status, json_extract_string(decode(body), '$.detail[0].type')
@@ -183,9 +221,17 @@ FROM quackapi_request('POST', '/sql_min', '{"sql":"SELECT 1"}');
 ----
 422	string_too_short
 
+query II
+SELECT status, decode(body)
+FROM quackapi_request('POST', '/sql_min', '{"sql":"SELECT 1 AS long_enough"}');
+----
+200	[{"long_enough":1}]
+
 # A query-string parameter works too (GET).
-statement ok
-CREATE ROUTE sql_get GET '/sql_get' AS $q;
+query I
+CREATE OR REPLACE ROUTE sql_get GET '/sql_get' AS $q;
+----
+Route sql_get: GET /sql_get
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/sql_get?q=SELECT%2042%20AS%20n');
@@ -207,8 +253,10 @@ CREATE AUTH exec_key AS API_KEY;
 statement ok
 SELECT * FROM quackapi_add_api_key('exec_key', 'exec-secret', 'alice');
 
-statement ok
-CREATE ROUTE sql_auth POST '/sql_auth' REQUIRE exec_key AS $sql;
+query I
+CREATE OR REPLACE ROUTE sql_auth POST '/sql_auth' REQUIRE exec_key AS $sql;
+----
+Route sql_auth: POST /sql_auth
 
 query II
 SELECT status, decode(body)
@@ -267,3 +315,25 @@ FROM quackapi_request('POST', '/sql', '{"sql":"SELECT 1; SELECT sum(a.range) FRO
 
 statement ok
 RESET quackapi_query_timeout_ms;
+
+# ---------------------------------------------------------------------------
+# OpenAPI documents the exec parameter
+# ---------------------------------------------------------------------------
+query I
+SELECT json_extract_string(decode(body), '$.paths./sql_min.post.parameters') IS NOT NULL
+    OR json_extract_string(decode(body), '$.paths./sql_min.post.requestBody') IS NOT NULL
+FROM quackapi_request('GET', '/openapi.json');
+----
+true
+
+statement ok
+DROP ROUTE sql;
+
+statement ok
+DROP ROUTE sql_min;
+
+statement ok
+DROP ROUTE sql_get;
+
+statement ok
+DROP ROUTE sql_auth;

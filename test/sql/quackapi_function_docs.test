@@ -12,10 +12,15 @@ WHERE starts_with(function_name, 'quack')
        OR len(list_filter(parameters, lambda p: regexp_full_match(p, 'col[0-9]+'))) > 0);
 ----
 
-query II
-SELECT parameters, categories FROM duckdb_functions() WHERE function_name = 'quackapi_ack';
+query I
+SELECT count(DISTINCT function_name) > 60 FROM duckdb_functions() WHERE starts_with(function_name, 'quack');
 ----
-[queue, job_id, delivery_generation]	[queue]
+true
+
+query III
+SELECT parameters, description, categories FROM duckdb_functions() WHERE function_name = 'quackapi_ack';
+----
+[queue, job_id, delivery_generation]	Marks a job from quackapi_dequeue as done. Returns false when its lease has passed to another worker	[queue]
 
 # An overload with fewer parameters has the first names.
 query I

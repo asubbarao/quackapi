@@ -36,14 +36,12 @@ string QuackapiBase64UrlEncode(const string &data);
 string QuackapiBase64Encode(const string &data);
 bool QuackapiBase64UrlDecode(const string &input, string &out);
 
-//! The seconds since 1970 that tokens and signatures count in.
-int64_t QuackapiNowSeconds();
+//! 256 bits from the operating system's generator, as 43 base64url characters.
+string QuackapiRandomToken();
+//! Percent-encodes everything but letters, digits and -._~, for a query or a form.
+string QuackapiUrlEncode(const string &text);
 //! The value of one cookie, matched by exact name; the first wins, which browsers make the most specific path.
 string QuackapiCookieValue(const string &cookie_header, const string &name);
-//! A Set-Cookie header for a cookie that scripts cannot read, and that other sites' pages send only with a link.
-string QuackapiSetCookie(const string &name, const string &value, int64_t max_age, bool secure);
-//! Claims as a JSON object of strings.
-string QuackapiClaimsJson(const unordered_map<string, string> &claims);
 
 //===--------------------------------------------------------------------===//
 // Auth enforcement (called from HandleRequest BEFORE prepare/execute)
@@ -108,11 +106,6 @@ QuackapiAuthResult CheckAuth(DatabaseInstance &db, const string &require_auth,
                              const case_insensitive_map_t<string> &headers, const QuackapiQueryLookup &query,
                              bool optional = false, const string *body = nullptr);
 
-//! The only row that a query of the app finds, as names and values, or nothing. `parameter` gives the value of each of
-//! its parameters. Throws when the query fails, and with the message `several` when it finds more rows.
-vector<std::pair<string, Value>> QuackapiFindRow(Connection &con, const string &sql,
-                                                 const std::function<Value(const string &name)> &parameter,
-                                                 const string &several);
 //! Asks a BASIC scheme's query for a user: the password hash ("" when it is NULL) and the claims, `sub` included. False
 //! when there is no such user; throws when the query fails.
 bool QuackapiFindUser(DatabaseInstance &db, const QuackapiAuth &auth, const string &username, string &hash,

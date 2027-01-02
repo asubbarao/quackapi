@@ -171,9 +171,9 @@ def check_answers(server, document, error_format):
 
 
 def example_sql(path):
-    # What needs another extension fails, and the rest of the file still makes a server: .bail would end the shell.
+    # What needs another extension fails, and the rest of the file still makes a server.
     sql = re.sub(r"(?ms)^(SELECT \* )?FROM quackapi_serve\(.*?;$", "", path.read_text())
-    return re.sub(r"(?m)^(LOAD quackapi;|\.bail on)$", "", sql)
+    return re.sub(r"(?m)^LOAD quackapi;$", "", sql)
 
 
 def main():

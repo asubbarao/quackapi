@@ -281,8 +281,25 @@ SELECT starts_with(answer(body), 'HTTP 429 Retry-After: ') FROM quackapi_request
 true
 
 # ---------------------------------------------------------------------------
-# Transport. Which web pages may call a tool is in test/python/test_mcp_tools.py.
+# Browsers and transport
 # ---------------------------------------------------------------------------
+
+# Any Origin is refused unless listed, also one that equals Host (DNS rebinding) and an empty one
+query I
+SELECT status FROM quackapi_request('POST', '/mcp', call_tool('page', '{"slug":"x"}'), headers := MAP {'Origin': 'https://evil.example'});
+----
+403
+
+query I
+SELECT status FROM quackapi_request('POST', '/mcp', call_tool('page', '{"slug":"x"}'),
+  headers := MAP {'Origin': 'http://evil.example:8000', 'Host': 'evil.example:8000'});
+----
+403
+
+query I
+SELECT status FROM quackapi_request('POST', '/mcp', call_tool('page', '{"slug":"x"}'), headers := MAP {'Origin': 'null'});
+----
+403
 
 # The types a form can post without a preflight
 query I
@@ -324,6 +341,7 @@ SELECT status, octet_length(body) FROM quackapi_request('POST', '/mcp', '{"jsonr
 ----
 202	0
 
+# A call without an id is a notification, so it runs nothing
 # A tool without parameters, called without arguments.
 statement ok
 CREATE ROUTE hello GET '/hello' MCP TOOL 'Says hello' AS SELECT 'hello' AS answer;
@@ -336,7 +354,6 @@ SELECT answer(body) FROM quackapi_request('POST', '/mcp', rpc('tools/call', '{"n
 statement ok
 DROP ROUTE hello;
 
-# A call without an id is a notification, so it runs nothing
 query I
 SELECT status FROM quackapi_request('POST', '/mcp',
   '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"order_add","arguments":{"id":555,"tenant":"t","total":1}}}');

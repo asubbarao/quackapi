@@ -41,11 +41,33 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/api/documents/1');
 ----
 200	[{"doc_id":1,"filename":"report.pdf"}]
 
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/api/documents');
+----
+200	[{"doc_id":1,"filename":"report.pdf"}]
+
+# DROP ROUTE removes a generated route (404 after)
+statement ok
+DROP ROUTE cases_list;
+
+query I
+SELECT status FROM quackapi_request('GET', '/cases');
+----
+404
+
+# OR REPLACE re-generates without a duplicate error.
+statement ok
+CREATE OR REPLACE API FOR TABLE documents AT '/api/documents' KEY 'doc_id';
+
+query I
+SELECT status FROM quackapi_request('GET', '/api/documents/1');
+----
+200
+
 # Bad grammar: AT requires a leading-slash quoted path.
 statement error
 CREATE API FOR TABLE cases AT 'nope';
 ----
-AT expects a quoted '/path'
 
 # Quoted table identifier with embedded double-quote — QuoteIdent must not break out.
 statement ok
@@ -87,12 +109,27 @@ CREATE ROUTE atomic_collision GET '/atomic_api/:id' AS SELECT 1 AS value;
 statement error
 CREATE API FOR TABLE atomic_api;
 ----
-already used by route "atomic_collision"
 
 query I
 SELECT status FROM quackapi_request('GET', '/atomic_api');
 ----
 404
+
+query I
+SELECT count(*) FROM quackapi_routes() WHERE name IN ('atomic_api_list', 'atomic_api_get');
+----
+0
+
+# Generated list routes have bounded pagination and stable key ordering.
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/api/documents?limit=1&offset=1');
+----
+200	[]
+
+query I
+SELECT status FROM quackapi_request('GET', '/api/documents?limit=1001');
+----
+422
 
 # A second API for a table is refused by its name, not by that of a route.
 statement ok

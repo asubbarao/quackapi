@@ -1,4 +1,3 @@
-R"sql(
 -- quack_from_gin routes — Gin HTTP routes via sitting_duck
 -- Placeholder: __REPO__  (app root; C++ expands bare dirs to __REPO__/**/*.go)
 -- Returns: method, path, handler_name, file, start_line, evidence
@@ -169,4 +168,3 @@ LEFT JOIN LATERAL (
   LIMIT 1
 ) pref ON TRUE
 ORDER BY file, start_line, method, path
-)sql"
