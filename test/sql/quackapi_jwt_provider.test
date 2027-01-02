@@ -95,7 +95,7 @@ foreach address http://login.example/keys http://localhost.evil.example/keys htt
 statement error
 CREATE AUTH bad AS JWT (JWKS '${address}', ALGORITHM RS256, ISSUER 'i', AUDIENCE 'a');
 ----
-JWKS
+<REGEX>:.*JWKS (must use https|expects an address).*
 
 endloop
 

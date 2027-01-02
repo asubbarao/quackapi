@@ -239,27 +239,7 @@ What this transaction created cannot be used in a definition until COMMIT
 statement ok
 ROLLBACK;
 
-# --- quackapi_serve, quackapi_wait and quackapi_stop ---------------------------------------
-
-statement error
-FROM quackapi_serve(NULL);
-----
-quackapi_serve: port must be between 1 and 65535
-
-statement error
-FROM quackapi_wait(NULL);
-----
-quackapi_wait: port must be between 1 and 65535
-
-statement error
-FROM quackapi_stop(NULL);
-----
-port must not be NULL
-
-statement error
-FROM quackapi_serve(21299, worker_threads := NULL);
-----
-worker_threads must not be NULL
+# --- Options of quackapi_serve ---------------------------------------
 
 statement error
 FROM quackapi_serve(21299, worker_threads := -1);

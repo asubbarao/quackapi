@@ -1,29 +1,17 @@
 # name: test/sql/quackapi_stream.test
-# description: CREATE STREAM SSE emission over real serve + http_request
+# description: CREATE STREAM sends its rows as server-sent events, and says what it is
 # group: [sql]
 
 require quackapi
 
-require http_request
-
 statement ok
-SET http_request_cache = false;
-
-# Test-local adapter: keep body assertions textual while using the standard HTTP extension.
-statement ok
-CREATE MACRO test_http_get(u, h := MAP{}) AS (SELECT {'status': r.status, 'body': decode(r.body), 'headers': r.headers} FROM (SELECT http_get(u, h) AS r));
-
-statement ok
-CREATE MACRO test_http_get_table(u, h := MAP{}) AS TABLE SELECT r.* FROM (SELECT test_http_get(u, h) AS r);
-
-
-# Finite one-shot stream (interval=0 closes after rows)
-query I
 CREATE STREAM ticks GET '/ticks' AS SELECT i AS id, 'tick' AS msg FROM range(3) t(i);
-----
-Stream ticks: GET /ticks SSE
 
-# WebSocket streams register like SSE ones (frames are tested in test/cpp/quackapi_websocket_test.cpp)
+# The first $x has no type of its own.
+statement ok
+CREATE STREAM untyped GET '/untyped' AS SELECT {'q': $x} AS meta, upper($x) AS b;
+
+# The messages of a WebSocket are tested in test/python/test_streams.py and test_web_edge.py.
 query I
 CREATE STREAM chat WS '/ws' AS SELECT upper($message) AS reply;
 ----
@@ -40,8 +28,9 @@ SELECT name, method, transport, interval_ms FROM quackapi_streams() ORDER BY nam
 chat	WS	ws	0
 feed	WS	ws	250
 ticks	GET	sse	0
+untyped	GET	sse	0
 
-# wss:// is the client's TLS, not a different stream
+# wss:// is the client's TLS, not a different stream.
 statement error
 CREATE STREAM secure WSS '/secure' AS SELECT 1;
 ----
@@ -52,74 +41,38 @@ CREATE STREAM bad POST '/bad' AS SELECT 1;
 ----
 GET (Server-Sent Events) or WS (WebSocket)
 
-# A plain HTTP request to a WS path asks for the upgrade
-query II
-SELECT status, headers['Upgrade'] FROM quackapi_request('GET', '/ws');
-----
-426	websocket
-
-# Path must start with /
 statement error
 CREATE STREAM bad GET 'nope' AS SELECT 1;
 ----
 must start with '/'
 
-# In-process path sets SSE content-type (chunked body drained by TCP clients)
+# A plain HTTP request to a WebSocket is told to upgrade.
 query II
-SELECT status, content_type FROM quackapi_request('GET', '/ticks');
+SELECT status, headers['Upgrade'] FROM quackapi_request('GET', '/ws');
 ----
-200	text/event-stream
+426	websocket
 
-query I
-SELECT headers['X-Request-ID'] IS NOT NULL FROM quackapi_request('GET', '/ticks');
-----
-true
-
-# Real serve: body is Server-Sent Events (id + data lines)
-query I
+statement ok
 SELECT * FROM quackapi_serve(29260, host := '127.0.0.1', access_log := false);
-----
-http://127.0.0.1:29260
 
+# Without an interval the stream ends after its rows.
 query III
-SELECT r.status,
-       r.headers['Content-Type'],
-       starts_with(r.body, 'id: 0')
-         AND contains(r.body, 'data: {"id":0,"msg":"tick"}')
-         AND contains(r.body, 'data: {"id":1,"msg":"tick"}')
-         AND contains(r.body, 'data: {"id":2,"msg":"tick"}')
-FROM (SELECT test_http_get('http://127.0.0.1:29260/ticks') AS r);
+SELECT status, headers['Content-Type'], replace(body, chr(10), '|') FROM quackapi_get('http://127.0.0.1:29260/ticks');
 ----
-200	text/event-stream	true
-
-# The first $x has no type of its own.
-statement ok
-CREATE STREAM untyped GET '/untyped' AS SELECT {'q': $x} AS meta, upper($x) AS b;
+200	text/event-stream	id: 0|data: {"id":0,"msg":"tick"}||id: 1|data: {"id":1,"msg":"tick"}||id: 2|data: {"id":2,"msg":"tick"}||
 
 query I
-SELECT contains(r.body, 'data: {"meta":{"q":"a"},"b":"A"}') FROM (SELECT test_http_get('http://127.0.0.1:29260/untyped?x=a') AS r);
+SELECT data FROM quackapi_fetch_events('GET', 'http://127.0.0.1:29260/untyped?x=a');
 ----
-true
+{"meta":{"q":"a"},"b":"A"}
 
 statement ok
-DROP STREAM untyped;
-
-query I
 SELECT * FROM quackapi_stop(29260);
-----
-Stopped quackapi server on port 29260
 
-query I
-DROP STREAM ticks;
-----
-Dropped stream ticks
-
-query I
+statement ok
 DROP STREAM chat;
-----
-Dropped stream chat
 
 query I
-DROP STREAM feed;
+SELECT status FROM quackapi_request('GET', '/ws');
 ----
-Dropped stream feed
+404

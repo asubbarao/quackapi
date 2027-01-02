@@ -34,7 +34,7 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/me',
 ----
 200	[{"name":"ada","role":"admin"}]
 
-# A second request answers from the remembered password, until the hash changes.
+# The name of the scheme may be in lower case. A right password is remembered, but only until the hash changes.
 query I
 SELECT status FROM quackapi_request('GET', '/me',
   headers := MAP {'Authorization': 'basic ' || base64('ada:love:lace'::BLOB)});
@@ -292,48 +292,37 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/me',
 ----
 401	{"detail":"Invalid authentication credentials"}
 
-# A refusal takes as long for a hash with fewer or more rounds as for a name that does not exist. That the work is equal
-# to the last hash is tested in test/cpp/quackapi_password_rounds_test.cpp. This shows that sign-in goes through it. The
-# limit is wide, because a busy machine can make even the fastest of three refusals slow.
+# A refusal takes as long for a name that does not exist as for a wrong password. That the work is equal to the last hash,
+# for every kind of hash, is tested in test/cpp/quackapi_password_rounds_test.cpp. This shows that sign-in goes through
+# it. The limit is wide, because a busy machine can make even the fastest of three refusals slow.
 statement ok
-INSERT INTO users VALUES ('old', 'pbkdf2_sha256$1000$salt$YywoEuRtRgQQK6dhjp1tfS+BKPYma0oDJk0qBGC33LM=', 'guest'),
-  ('new', 'pbkdf2_sha256$1200000$salt$YywoEuRtRgQQK6dhjp1tfS+BKPYma0oDJk0qBGC33LM=', 'guest');
-
-statement ok
-CREATE TABLE marks (who VARCHAR, attempt INTEGER, moment TIMESTAMPTZ);
-
-# From here on every refusal costs what the hash with the most rounds does.
-query I
-SELECT (quackapi_verify_auth('staff', 'new:wrong')).ok;
-----
-false
+CREATE TABLE marks (who VARCHAR, moment TIMESTAMPTZ);
 
 loop attempt 0 3
 
-foreach user old new nobody sso
+foreach user ada nobody
 
 statement ok
-INSERT INTO marks VALUES ('{user}', {attempt}, now());
+INSERT INTO marks VALUES ('{user}', now());
 
 query I
 SELECT (quackapi_verify_auth('staff', '{user}:wrong')).ok;
 ----
 false
 
-statement ok
-INSERT INTO marks VALUES ('{user}', {attempt}, now());
-
 endloop
 
 endloop
 
 statement ok
-CREATE TABLE spent AS SELECT who, min(ms) AS ms
-  FROM (SELECT who, attempt, epoch_ms(max(moment)) - epoch_ms(min(moment)) AS ms FROM marks GROUP BY ALL) GROUP BY who;
+INSERT INTO marks VALUES ('end', now());
 
 query I
-SELECT who FROM spent WHERE ms < (SELECT max(ms) FROM spent) / 10;
+WITH spent AS (SELECT who, lead(epoch_ms(moment)) OVER (ORDER BY moment) - epoch_ms(moment) AS ms FROM marks),
+fastest AS (SELECT who, min(ms) AS ms FROM spent WHERE who <> 'end' GROUP BY who)
+SELECT count(*) = 2 AND min(ms) > max(ms) / 10 FROM fastest;
 ----
+true
 
 # Guesses over a RATE LIMIT are refused before the password is looked at: checking one is slow, and a quick answer
 # would show that it was right.

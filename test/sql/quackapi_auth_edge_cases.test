@@ -1,5 +1,5 @@
 # name: test/sql/quackapi_auth_edge_cases.test
-# description: Per-row auth decisions, strict Bearer parsing, literal JWT keys and null NumericDates
+# description: How a credential is read from a request, and which tokens signed with the right secret are still refused
 # group: [sql]
 
 require quackapi
@@ -15,7 +15,7 @@ SELECT * FROM quackapi_add_api_key('edge_key', 'edge-valid-key', 'alice');
 statement ok
 CREATE ROUTE edge_me GET '/edge-me' REQUIRE edge_key AS SELECT $claims_sub AS sub;
 
-# A valid token still needs the separator after its authentication scheme.
+# A valid key still needs the separator after its authentication scheme.
 query I
 SELECT status FROM quackapi_request('GET', '/edge-me', headers := MAP {'Authorization': 'Beareredge-valid-key'});
 ----
@@ -36,35 +36,50 @@ FROM range(4) t(i) ORDER BY i;
 2	true
 3	false
 
+# The tokens were made outside quackapi, with this test secret. Each one that is refused has a right signature, except
+# the one that says it needs none.
 statement ok
 CREATE AUTH edge_jwt AS JWT (SECRET 'jwt-edge-secret');
 
-# Signed fixtures use only a test secret. Explicit null exp/nbf is malformed,
-# whereas an absent time constraint remains supported.
-query I
-SELECT (quackapi_verify_auth('edge_jwt', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6bnVsbH0.DHxtJIeuGR9PQws8qqQoS0xrl0_jRHOwt4kh42VVMY8')).status;
-----
-401
+statement ok
+CREATE TABLE tokens (what VARCHAR, token VARCHAR);
 
-query I
-SELECT (quackapi_verify_auth('edge_jwt', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsIm5iZiI6bnVsbH0.8aSTBRIQtJZIro94Q2eCladgJjVkoIWEvGfI0S3uQPY')).status;
-----
-401
+statement ok
+INSERT INTO tokens VALUES
+('exp is null', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6bnVsbH0.DHxtJIeuGR9PQws8qqQoS0xrl0_jRHOwt4kh42VVMY8'),
+('nbf is null', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsIm5iZiI6bnVsbH0.8aSTBRIQtJZIro94Q2eCladgJjVkoIWEvGfI0S3uQPY'),
+('sub twice', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsInN1YiI6ImJvYiJ9.8oy17CFYxkp8k6KXR7rvGjyDWFfRjCw2B9OMQ8EWT3Q'),
+('exp is over', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MTAwMH0.6hHSES2jqkOLH9T2znDwCCWD7QQ9FxEiLtaQljnxkm8'),
+('nbf is not yet', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsIm5iZiI6NDEwMjQ0NDgwMH0.tb8MYbmeNXl4LCTc5FtNmzdkIBtFwfh4vdguXzT06NI'),
+('alg none', 'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMH0.'),
+('alg none, signed', 'eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMH0.ZcLU1ui3__-_ZJ5QJS_iHU0FjczNnR4Vwc4cjodTicg');
 
-# Dots/brackets in top-level claim names are literal keys, not JSONPath.
+query III
+SELECT what, v.status, v.reason FROM (SELECT what, quackapi_verify_auth('edge_jwt', token) AS v FROM tokens) ORDER BY what;
+----
+alg none	401	the token is not header.payload.signature
+alg none, signed	401	the token's algorithm is not HS256
+exp is null	401	exp or nbf is not a whole number of seconds
+exp is over	401	the token has expired
+nbf is not yet	401	the token is not valid yet (nbf)
+nbf is null	401	exp or nbf is not a whole number of seconds
+sub twice	401	the token's claims are not a JSON object with unique names
+
+# A claim is a parameter of the handler, and one that the token does not have is NULL. Dots and brackets in a claim's
+# name are part of the name, not a path.
+statement ok
+CREATE ROUTE edge_claims GET '/edge-claims' REQUIRE edge_jwt AS SELECT $claims_sub AS sub, $claims_role AS role;
+
+statement ok
+SET VARIABLE token = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMCwidGVuYW50LmlkIjoibGl0ZXJhbCIsInRlbmFudCI6eyJpZCI6Im5lc3RlZCJ9LCJyb2xlWzBdIjoiYWRtaW4ifQ.Of4-rDJfK5puEqNmGD9oCIYZeOs8MijW24d97sxR_Ys';
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/edge-claims', headers := MAP {'Authorization': 'Bearer ' || getvariable('token')});
+----
+200	[{"sub":"alice","role":null}]
+
 query TT
-WITH verified AS (
- SELECT (quackapi_verify_auth('edge_jwt', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6NDEwMjQ0NDgwMCwidGVuYW50LmlkIjoibGl0ZXJhbCIsInRlbmFudCI6eyJpZCI6Im5lc3RlZCJ9LCJyb2xlWzBdIjoiYWRtaW4ifQ.Of4-rDJfK5puEqNmGD9oCIYZeOs8MijW24d97sxR_Ys')).claims_json AS claims
-)
-SELECT json_extract_string(claims, '$."tenant.id"'), json_extract_string(claims, '$."role[0]"') FROM verified;
+SELECT json_extract_string(claims, '$."tenant.id"'), json_extract_string(claims, '$."role[0]"')
+FROM (SELECT (quackapi_verify_auth('edge_jwt', getvariable('token'))).claims_json AS claims);
 ----
 literal	admin
-
-statement ok
-DROP ROUTE edge_me;
-
-statement ok
-DROP AUTH edge_key;
-
-statement ok
-DROP AUTH edge_jwt;

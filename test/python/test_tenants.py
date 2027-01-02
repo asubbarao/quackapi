@@ -417,12 +417,9 @@ def check_jobs():
                 status = bearer(path, token)[0]
                 check(status == (200 if other == name else 404), f"{name} reads the job of {other}: {status}")
     status, _, body = bearer("/x/report?name=tenant_globex.orders", ACME)
-    if status == 202:
-        status, job = finished(json.loads(body)["status_url"], ACME)
-        check(status == 200 and job["status"] == "failed", f"a job that names globex fails ({job})")
-        check("globex-" not in json.dumps(job), f"and shows nothing of globex ({job})")
-    else:
-        check(status >= 400 and "globex-" not in body, f"a job that names globex is refused ({status} {body})")
+    status, job = finished(json.loads(body)["status_url"], ACME)
+    check(status == 200 and job["status"] == "failed", f"a job that names globex fails ({job})")
+    check("globex-" not in json.dumps(job), f"and shows nothing of globex ({job})")
 
 
 def check_names_of_shared_data():
@@ -466,9 +463,8 @@ def check_idempotency():
         check(f"{name}-1" in first[2] and second[2] == first[2], f"{name}: a kept answer is its own ({second[2]})")
         first, second = send("/once-later", token, {"label": "red"}), send("/once-later", token, {"label": "red"})
         check(first[0] == 202 and second[2] == first[2], f"{name}: one job for one key ({first[2]} {second[2]})")
-        if first[0] == 202:
-            status, job = finished(json.loads(first[2])["status_url"], token)
-            check(job.get("status") == "done", f"{name}: that job runs ({job})")
+        _, job = finished(json.loads(first[2])["status_url"], token)
+        check(job.get("status") == "done", f"{name}: that job runs ({job})")
         got = items("/count-rooms", token)
         check(got == ["blue", "red"], f"{name}: each write happened once ({got})")
 

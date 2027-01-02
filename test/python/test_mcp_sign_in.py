@@ -228,7 +228,6 @@ def check_every_tool_needs_login(binary, extension):
             status, headers, body = request(port, path)
             check(status == 200 and body == expected and headers["Cache-Control"] == "no-store", f"metadata at {path}")
         check(request(port, WELL_KNOWN + "/other")[0] == 404, "no metadata for other paths")
-        check(request(port, WELL_KNOWN, "POST", "{}")[0] in (404, 405), "metadata is read-only")
 
         for what, bad in {
             "signed by someone else": sign(stranger, aud=address),

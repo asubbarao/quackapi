@@ -89,10 +89,16 @@ FROM quackapi_request('GET', '/site/digits.txt', headers := MAP {'If-None-Match'
 ----
 304	0	no-cache	nosniff
 
-query I
-SELECT status FROM ask('/site/digits.txt', h := MAP {'If-Modified-Since': 'Thu, 01 Jan 1970 00:00:00 GMT'});
+statement ok
+SET VARIABLE modified = (SELECT headers['Last-Modified'] FROM ask('/site/digits.txt'));
+
+# The ETag counts if both are sent.
+query III
+SELECT (SELECT status FROM ask('/site/digits.txt', h := MAP {'If-Modified-Since': getvariable('modified')})),
+       (SELECT status FROM ask('/site/digits.txt', h := MAP {'If-Modified-Since': 'Thu, 01 Jan 1970 00:00:00 GMT'})),
+       (SELECT status FROM ask('/site/digits.txt', h := MAP {'If-Modified-Since': getvariable('modified'), 'If-None-Match': '"old"'}));
 ----
-200
+304	200	200
 
 # Routes come first.
 statement ok
@@ -105,6 +111,24 @@ route
 
 statement ok
 DROP ROUTE digits;
+
+# Also before the folder that quackapi_serve is given.
+statement ok
+CREATE ROUTE collision GET '/collision.txt' AS SELECT 'route' AS text;
+
+statement ok
+SELECT * FROM quackapi_serve(29347, host := '127.0.0.1', static_dir := 'test/fixtures/static_precedence', access_log := false);
+
+query II
+SELECT quackapi_get('http://127.0.0.1:29347/collision.txt').body, rtrim(quackapi_get('http://127.0.0.1:29347/fallback.txt').body, chr(10));
+----
+route	fallback file
+
+statement ok
+SELECT * FROM quackapi_stop(29347);
+
+statement ok
+DROP ROUTE collision;
 
 # Of two folders the longer prefix wins, whichever was made first.
 statement ok
@@ -321,3 +345,4 @@ SET enable_external_access = false;
 statement error
 CREATE STATIC late '/late' FROM 'test/fixtures/static_site';
 ----
+disabled by configuration

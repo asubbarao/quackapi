@@ -95,7 +95,7 @@ SELECT decode(body) FROM quackapi_request('GET', '/hc/item/7');
 [{"name":"back"}]
 
 # ---------------------------------------------------------------------------
-# A handler that reads a file fails the same way when the file goes away.
+# A handler that reads a file answers with the columns that the file has now.
 # ---------------------------------------------------------------------------
 statement ok
 COPY (SELECT 1 AS x) TO '{TEST_DIR}/hc_a.csv' (HEADER);

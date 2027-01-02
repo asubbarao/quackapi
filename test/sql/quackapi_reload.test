@@ -276,6 +276,18 @@ the auth "keys" is gone, and it has API keys
 statement ok
 DROP AUTH keys;
 
+# Nor does a scheme that a route from elsewhere requires.
+statement ok
+CREATE ROUTE uses GET '/uses' REQUIRE site AS SELECT 1 AS x;
+
+statement error
+FROM quackapi_load('{TEST_DIR}/reload.sql');
+----
+the auth "site" is gone
+
+statement ok
+DROP ROUTE uses;
+
 statement ok
 FROM quackapi_load('{TEST_DIR}/reload.sql');
 

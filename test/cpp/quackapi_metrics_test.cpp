@@ -12,7 +12,7 @@ static unique_ptr<QueryResult> Run(Connection &con, const string &sql) {
 }
 int main(int argc, char **argv) {
 	try {
-		if (argc < 2)
+		if (argc != 2)
 			throw std::runtime_error("expected explicit candidate path");
 		DBConfig config;
 		config.SetOptionByName("allow_unsigned_extensions", Value::BOOLEAN(true));
@@ -96,20 +96,6 @@ SELECT CASE WHEN count(stale.query_id)<>0 THEN error('inactive submission leaked
 FROM events statement JOIN events stale ON statement.query_id=stale.query_id AND statement.connection_id=stale.connection_id
 WHERE statement.event.metric='statement.sql' AND statement.event.value='SELECT 43128 AS inactive_submission_probe'
 AND stale.event.metric IN ('statement.parent_query_id','statement.parent_connection_id','statement.origin','statement.submission_id'))SQL");
-		Run(control, R"SQL(SELECT quackapi_selfdispatch($program$-- duckstack:tag_probe
-SELECT 43129 AS tagged_probe$program$).status)SQL");
-		if (argc == 3) {
-			string target;
-			for (char ch : string(argv[2])) {
-				target += ch;
-				if (ch == '\'')
-					target += ch;
-			}
-			Run(control, "COPY (SELECT "
-			             "context_id,scope,connection_id,transaction_id,query_id,thread_id,timestamp,type,log_level,"
-			             "message FROM duckdb_logs) TO '" +
-			                 target + "' (DELIMITER '\\t', HEADER false)");
-		}
 		std::cout << "PASS: existing/new connections, self-dispatch, binder errors, stable query IDs" << std::endl;
 		return 0;
 	} catch (const std::exception &e) {

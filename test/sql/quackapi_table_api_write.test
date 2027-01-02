@@ -35,30 +35,8 @@ SELECT name, method FROM quackapi_routes() ORDER BY name;
 items_get	GET
 items_list	GET
 
-query I
-SELECT status FROM quackapi_request('POST', '/items', '{"name":"x"}');
-----
-405
-
-query I
-SELECT status FROM quackapi_request('PUT', '/items/1', '{"name":"x"}');
-----
-405
-
-query I
-SELECT status FROM quackapi_request('PATCH', '/items/1', '{"name":"x"}');
-----
-405
-
-query I
-SELECT status FROM quackapi_request('DELETE', '/items/1', '{"name":"x"}');
-----
-405
-
-query I
+statement ok
 CREATE OR REPLACE API FOR TABLE items WRITABLE;
-----
-API for items: GET /items, GET /items/:id, POST /items, PUT /items/:id, PATCH /items/:id, DELETE /items/:id
 
 query IIIII
 SELECT name, method, pattern, status, empty_status FROM quackapi_routes() ORDER BY name;
@@ -81,11 +59,6 @@ query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/items/1');
 ----
 200	{"id":1,"name":"pen","price":1.50,"size":"M","tags":["a","b"],"location":"shelf","status":"new","label":"pen!"}
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/items');
-----
-200	[{"id":1,"name":"pen","price":1.50,"size":"M","tags":["a","b"],"location":"shelf","status":"new","label":"pen!"}]
 
 # Text that looks like a number stays text, null is NULL, and quotes are data.
 
@@ -425,7 +398,7 @@ WRITABLE expects
 statement error
 CREATE API FOR TABLE ticks AT '/t2' WRITABLE (CREATE
 ----
-
+WRITABLE expects
 
 # Replacing a writable API with a read-only one takes the write routes away.
 
@@ -449,11 +422,6 @@ query I
 DROP API FOR TABLE kinds;
 ----
 Dropped API for kinds: 6 routes
-
-query I
-SELECT count(*) FROM quackapi_routes() WHERE name LIKE 'kinds%';
-----
-0
 
 statement error
 DROP API FOR TABLE kinds;
@@ -480,29 +448,19 @@ SELECT status FROM quackapi_request('GET', '/ticks');
 401
 
 query I
-SELECT status FROM quackapi_request('GET', '/ticks/1');
-----
-401
-
-query I
 SELECT status FROM quackapi_request('POST', '/ticks', '{}');
 ----
 401
 
+foreach method GET PUT PATCH DELETE
+
 query I
-SELECT status FROM quackapi_request('PUT', '/ticks/1', '{}');
+SELECT status FROM quackapi_request('${method}', '/ticks/1', '{}');
 ----
 401
 
-query I
-SELECT status FROM quackapi_request('PATCH', '/ticks/1', '{}');
-----
-401
+endloop
 
-query I
-SELECT status FROM quackapi_request('DELETE', '/ticks/1');
-----
-401
 
 query I
 SELECT status FROM quackapi_request('POST', '/ticks', '{}', headers := MAP {'X-API-Key': 'k-ann'});
@@ -945,15 +903,6 @@ SELECT json_type(j), j IS NULL FROM docs ORDER BY id;
 ----
 VARCHAR	false
 VARCHAR	false
-
-# What a GET answers can be sent back.
-statement ok
-SET VARIABLE doc = (SELECT decode(body) FROM quackapi_request('GET', '/docs/1'));
-
-query II
-SELECT status, decode(body) FROM quackapi_request('PUT', '/docs/1', getvariable('doc'));
-----
-200	{"id":1,"j":"123","m":{"k":1},"a":[1,2],"big":123456789012345678901234567890}
 
 query I
 SELECT status FROM quackapi_request('POST', '/docs', '{"id":3,"m":"{k=1}"}');

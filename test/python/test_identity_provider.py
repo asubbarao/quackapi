@@ -4,27 +4,23 @@ The provider is a local key server with keys made for this run. Wrong, expired a
 tried on ordinary routes, server-sent events and WebSockets.
 
 Usage: uv run --with cryptography python test/python/test_identity_provider.py DUCKDB_BINARY QUACKAPI_EXTENSION
-           [--https]
---https also checks a key server with TLS, which needs httpfs: a certificate nobody signed must be refused.
+
+Key servers with TLS are in test_https_provider.py.
 """
 
 import base64
-import datetime
 import hashlib
 import hmac
 import http.client
 import json
 import socket
-import ssl
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
 
@@ -145,7 +141,8 @@ def rows(path, **headers):
 
 
 def reason(scheme, value):
-    return rows(f"/reason?scheme={scheme}&token={value}")[0]["reason"]
+    sent = json.dumps({"scheme": scheme, "token": value})
+    return json.loads(request("/reason", "POST", sent, Content_Type="application/json")[2])[0]["reason"]
 
 
 class WebSocket:
@@ -186,37 +183,10 @@ def websocket_status(path, **headers):
     return client.status
 
 
-def start_provider(tls_context=None):
+def start_provider():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
-    if tls_context:
-        server.socket = tls_context.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server.server_address[1]
-
-
-def self_signed_context(directory):
-    key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, "localhost")])
-    now = datetime.datetime.now(datetime.timezone.utc)
-    certificate = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(1)
-        .not_valid_before(now - datetime.timedelta(days=1))
-        .not_valid_after(now + datetime.timedelta(days=1))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
-        .sign(key, hashes.SHA256())
-    )
-    path = Path(directory) / "server.pem"
-    path.write_bytes(
-        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-        + certificate.public_bytes(serialization.Encoding.PEM)
-    )
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(path)
-    return context
 
 
 def check_tokens(scheme, key, stranger):
@@ -276,18 +246,13 @@ def check_tokens(scheme, key, stranger):
         "too long": (f"{header}.{payload}.{'A' * 20000}", "too long"),
     }
     for name, (value, expected) in wrong.items():
-        if len(value) < 7000:
+        if name != "too long":  # no header holds it
             status, _, body = bearer(path, value)
             check(
                 (status, body) == (401, '{"detail":"Invalid authentication credentials"}'),
                 f"{scheme}: {name} is refused without saying why ({status} {body[:80]})",
             )
-            why = reason(scheme, value)
-        else:
-            sent = json.dumps({"token": value})
-            answer = request(f"/reason-post?scheme={scheme}", "POST", sent, Content_Type="application/json")
-            why = json.loads(answer[2])
-            why = why[0]["reason"]
+        why = reason(scheme, value)
         check(expected in (why or ""), f"{scheme}: the operator is told about: {name} ({why})")
     check(request(path)[0] == 401, f"{scheme}: no token")
     check(request(path)[1].get("www-authenticate") == "Bearer", f"{scheme}: asks for a bearer token")
@@ -364,10 +329,6 @@ def check_session(key):
     session = cookie.split(";")[0]
     value = session[4:]
     payload = json.loads(base64.urlsafe_b64decode(value.split(".")[1] + "=="))
-    check(
-        payload["sub"] == "alice" and payload["exp"] - payload["iat"] == 3600 and payload["iss"] == "orders",
-        f"signed claims {payload}",
-    )
     expected = hmac.new(SECRET.encode(), value.rsplit(".", 1)[0].encode(), hashlib.sha256).digest()
     check(b64(expected) == value.rsplit(".", 1)[1], "another JWT library's check of the signature")
 
@@ -389,7 +350,7 @@ def check_session(key):
             request("/write", method, Cookie=session, Origin="null")[0] == 403, f"{method} from a page with no origin"
         )
         check(request("/write", method, Cookie=session)[0] == 403, f"{method} without an Origin")
-    check(bearer("/write", value, Origin=evil)[0] in (200, 405), "bearer token needs no Origin")
+    check(bearer("/write", value, method="POST", Origin=evil)[0] == 200, "a bearer token may come from any page")
     check(request("/write", "POST", Authorization=f"Bearer {value}")[0] == 200, "bearer write without an Origin")
     check(request("/gql", "POST", '{"query":"{ items { id } }"}', Cookie=session, Origin=evil)[0] == 403, "GraphQL too")
     check(websocket_status("/ws/session", Cookie=session, Origin=same) == 101, "WebSocket with a cookie from our page")
@@ -458,12 +419,6 @@ def check_streams(key, stranger):
     check(not [row for row in log if row[1] == "events" and row[2] is None], "middleware runs only after auth")
 
 
-def check_https(key, trusted_port):
-    status = bearer("/me/tls", token(key))[0]
-    error = [row["keys_error"] for row in rows("/auths") if row["name"] == "tls"][0]
-    check(status == 503 and Provider.hits.get("/tls") is None, f"unsigned certificate is refused ({status} {error})")
-
-
 POLICY = """
 DROP MIDDLEWARE log_after;
 DROP MIDDLEWARE log_before;
@@ -487,9 +442,6 @@ def check_policy(key, process):
 
 
 def main():
-    if len(sys.argv) not in (3, 4):
-        raise SystemExit(__doc__)
-    with_https = "--https" in sys.argv
     extension = str(Path(sys.argv[2]).resolve()).replace("'", "''")
     rs, rs_other, rs_stranger, weak = (
         Key(*args) for args in (("rs-1", "RS256"), ("rs-2", "RS256"), ("x", "RS256"), ("w", "RS256", 1024))
@@ -510,11 +462,10 @@ def main():
     Provider.publish("/encryption", encryption)
     Provider.publish("/huge", rs.jwk(), rs.jwk(pad="x" * 600000))
     Provider.publish("/slow", rs.jwk(), delay=8)
-    Provider.publish("/tls", rs.jwk())
 
     def scheme(name, path, algorithm="RS256", options="", audience=AUDIENCE):
         return (
-            f"CREATE AUTH {name} AS JWT (JWKS '{path if '://' in path else base + path}', ALGORITHM {algorithm}, "
+            f"CREATE AUTH {name} AS JWT (JWKS '{base}{path}', ALGORITHM {algorithm}, "
             f"ISSUER '{ISSUER}', AUDIENCE '{audience}'{options});\n"
             f"CREATE ROUTE me_{name} GET '/me/{name}' REQUIRE {name} AS SELECT $claims_sub AS sub;\n"
         )
@@ -524,16 +475,9 @@ def main():
     sql += scheme("client", "/keys", options=", AUDIENCE_CLAIM 'client_id'", audience="app-1")
     for name in ("down", "missing", "redirect", "html", "empty", "weak", "encryption", "huge", "slow"):
         sql += scheme(name, f"/{name}")
-    temporary = tempfile.TemporaryDirectory()
-    if with_https:
-        tls_port = start_provider(self_signed_context(temporary.name))
-        # The setting httpfs checks certificates by; keys must not depend on it.
-        sql += "INSTALL httpfs; LOAD httpfs; SET GLOBAL enable_server_cert_verification = false;\n"
-        sql += scheme("tls", f"https://localhost:{tls_port}/tls")
     sql += f"""
 CREATE ROUTE auths GET '/auths' AS SELECT * FROM quackapi_auths();
-CREATE ROUTE reason GET '/reason' AS SELECT (quackapi_verify_auth($scheme, $token)).reason AS reason;
-CREATE ROUTE reason_post POST '/reason-post' AS SELECT (quackapi_verify_auth($scheme, $token)).reason AS reason;
+CREATE ROUTE reason POST '/reason' AS SELECT (quackapi_verify_auth($scheme, $token)).reason AS reason;
 
 CREATE AUTH session AS JWT (SECRET '{SECRET}', ISSUER 'orders', COOKIE 'sid');
 CREATE ROUTE login POST '/login' REQUIRE rs AS
@@ -600,8 +544,6 @@ SELECT * FROM quackapi_serve({PORT}, host := '127.0.0.1', access_log := false, h
         check_options(rs)
         check_session(rs)
         check_streams(rs, rs_stranger)
-        if with_https:
-            check_https(rs, port)
         check_rotation(rs, rs_other)
         check_key_server(rs, es)
         check_policy(rs, process)
@@ -611,7 +553,6 @@ SELECT * FROM quackapi_serve({PORT}, host := '127.0.0.1', access_log := false, h
     finally:
         if process.poll() is None:
             process.kill()
-        temporary.cleanup()
     if failures:
         raise SystemExit("\n".join(["", f"{len(failures)} failed:"] + failures))
     print("identity provider checks passed")

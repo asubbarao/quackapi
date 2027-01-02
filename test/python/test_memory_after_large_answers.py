@@ -68,7 +68,7 @@ def check_busy(shell, request, small):
     after = resident_megabytes(shell)
     settled = after
     deadline = time.monotonic() + 80
-    while time.monotonic() < deadline:
+    while settled - before >= (after - before) / 2 and time.monotonic() < deadline:
         fetch(request)
         for _ in range(5):
             fetch(small)

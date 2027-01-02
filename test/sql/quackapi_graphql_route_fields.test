@@ -54,20 +54,16 @@ CREATE GRAPHQL FOR ROUTE load_arrow;
 ----
 BODY ARROW takes Arrow data
 
-query I
+statement ok
 CREATE GRAPHQL FOR ROUTE report, one, mine, hello, raise;
-----
-GraphQL registered: ROUTE report, ROUTE one, ROUTE mine, ROUTE hello, ROUTE raise (allowlist mode on POST /graphql)
 
 statement error
 CREATE GRAPHQL FOR ROUTE one;
 ----
 already registered
 
-query I
+statement ok
 CREATE GRAPHQL FOR TABLE orders WRITABLE;
-----
-GraphQL registered: orders WRITABLE (allowlist mode on POST /graphql)
 
 query IIII
 FROM quackapi_graphql_tables() ORDER BY ALL;
@@ -170,10 +166,8 @@ FROM ask('{ hello { number } }');
 ----
 200	{"errors":[{"message":"Cannot query field \"hello\" on type \"Query\".","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
-query I
+statement ok
 DROP GRAPHQL FOR ROUTE hello, one;
-----
-GraphQL unregistered: hello, one
 
 statement error
 DROP GRAPHQL FOR ROUTE hello;
@@ -184,10 +178,8 @@ no matching registered routes
 statement ok
 CREATE TABLE route (id INTEGER);
 
-query I
+statement ok
 CREATE GRAPHQL ROUTE api POST '/api' FROM route, ROUTE report LIMIT 5;
-----
-GraphQL route api: POST /api FROM route, ROUTE report LIMIT 5
 
 query II
 SELECT tables, routes FROM quackapi_graphql_routes();

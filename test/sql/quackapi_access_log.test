@@ -1,117 +1,143 @@
 # name: test/sql/quackapi_access_log.test
-# description: Table-backed access logging for serve and the in-process TestClient
+# description: The access log in a table: its columns, trace ids, levels, what it leaves out, and a table that is away
 # group: [sql]
 
 require quackapi
 
-require http_request
+require json
+
+# Columns are filled by name. The log's own columns may be fewer, and the operator may add others.
+statement ok
+CREATE TABLE log (
+  method VARCHAR, path VARCHAR, route_name VARCHAR, route_path VARCHAR, status INTEGER, rows_out BIGINT, bytes_in BIGINT,
+  bytes_out BIGINT, error_type VARCHAR, error_message VARCHAR, trace_id VARCHAR, span_id VARCHAR, parent_span_id VARCHAR,
+  headers MAP(VARCHAR, VARCHAR), query VARCHAR, operator_note VARCHAR DEFAULT 'kept');
 
 statement ok
-SET http_request_cache = false;
-
-# Test-local adapter: keep body assertions textual while using the standard HTTP extension.
-statement ok
-CREATE MACRO test_http_get(u, h := MAP{}) AS (SELECT {'status': r.status, 'body': decode(r.body), 'headers': r.headers} FROM (SELECT http_get(u, h) AS r));
+CREATE ROUTE item POST '/items/{id}' AS SELECT $id::INTEGER AS id, $trace_id::VARCHAR AS trace, $span_id::VARCHAR AS span;
 
 statement ok
-CREATE MACRO test_http_get_table(u, h := MAP{}) AS TABLE SELECT r.* FROM (SELECT test_http_get(u, h) AS r);
-
-
-statement ok
-CREATE TABLE access_log (
-  request_id VARCHAR,
-  received_at TIMESTAMP,
-  method VARCHAR,
-  path VARCHAR,
-  route_name VARCHAR,
-  status INTEGER,
-  duration_ms DOUBLE,
-  bytes_out BIGINT,
-  client_ip VARCHAR,
-  user_agent VARCHAR,
-  operator_note VARCHAR DEFAULT 'kept'
-);
+CREATE ROUTE fail POST '/fail' AS SELECT * FROM query($sql);
 
 statement ok
-CREATE ROUTE access_log_route GET '/access-log' AS SELECT 'ok' AS result;
+CREATE ROUTE ok GET '/ok' AS SELECT 'ok' AS result;
 
-query I
-SELECT status
-FROM quackapi_request('GET', '/access-log', access_log := 'access_log');
+statement ok
+CREATE TABLE answer AS SELECT decode(body) AS body FROM quackapi_request('POST', '/items/7', '{"a": 1}',
+  headers := MAP {'traceparent': '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'}, access_log := 'log');
+
+query IIIIIIIIIII
+SELECT * EXCLUDE (span_id, trace_id, parent_span_id, error_type, error_message, bytes_out), bytes_out = (SELECT length(body) FROM answer) FROM log;
 ----
-200
+POST	/items/7	item	/items/{id}	200	1	8	NULL	NULL	kept	true
 
-query I
-SELECT count(*) FROM access_log;
+# The caller's trace goes on, with a span of our own, which the handler knows.
+query II
+SELECT parent_span_id, body = '[{"id":7,"trace":"4bf92f3577b34da6a3ce929d0e0e4736","span":"' || span_id || '"}]' AND trace_id = '4bf92f3577b34da6a3ce929d0e0e4736' FROM log, answer;
 ----
-1
+00f067aa0ba902b7	true
+
+statement ok
+DELETE FROM log;
+
+foreach parent not-a-traceparent 00-00000000000000000000000000000000-0000000000000000-01
+
+statement ok
+FROM quackapi_request('GET', '/nowhere', headers := MAP {'traceparent': '{parent}'}, access_log := 'log');
+
+endloop
+
+query IIIII
+SELECT status, route_name, parent_span_id, regexp_full_match(trace_id, '[0-9a-f]{32}') AND trace_id <> repeat('0', 32), count(*) OVER () FROM log;
+----
+404	NULL	NULL	true	2
+404	NULL	NULL	true	2
+
+# The client is not told what went wrong, and the log is.
+statement ok
+FROM quackapi_request('POST', '/fail', '{"sql":"SELECT nope FROM nowhere"}', access_log := 'log');
 
 query III
-SELECT route_name, status, operator_note
-FROM access_log
-WHERE path = '/access-log';
+SELECT status, error_type, contains(error_message, 'nowhere') FROM log WHERE path = '/fail';
 ----
-access_log_route	200	kept
+500	internal_error	true
 
-query I
-SELECT status
-FROM quackapi_request('GET', '/missing', access_log := 'access_log');
-----
-404
+# Left out of what is kept: credentials in headers and in the query, under every name that a recording knows, the header
+# or query parameter that an API key arrives in, whatever it is called, and a secret in the path, by its parameter's name or its looks.
+statement ok
+CREATE AUTH partner AS API_KEY (HEADER 'X-Partner');
+
+statement ok
+CREATE AUTH member AS API_KEY (QUERY 'card');
+
+statement ok
+CREATE ROUTE reset GET '/reset/:token/step/{step}' AS SELECT 1 AS ok;
+
+statement ok
+CREATE ROUTE folder GET '/folder/{rest:path}' AS SELECT 1 AS ok;
+
+statement ok
+DELETE FROM log;
+
+statement ok
+FROM quackapi_request('GET', '/ok?token=abc&pwd=def&session=ghi&jwt=jkl&card=mno&page=2', headers := MAP {'Authorization': 'Bearer do-not-store', 'X-Partner': 'partner-key', 'X-Tenant-ID': 'tenant-42', 'X-Not-Logged': 'x'},
+  access_log := 'log', log_headers := ' authorization, X-TENANT-ID, x-partner ', log_query := true);
 
 query II
-SELECT route_name IS NULL, status
-FROM access_log
-WHERE path = '/missing';
+SELECT query, list_sort([e.key || '=' || e.value FOR e IN map_entries(headers)]) FROM log;
 ----
-true	404
+token=[REDACTED]&pwd=[REDACTED]&session=[REDACTED]&jwt=[REDACTED]&card=[REDACTED]&page=2	['authorization=[REDACTED]', 'x-partner=[REDACTED]', 'x-tenant-id=tenant-42']
 
-query I
-SELECT count(*) FROM access_log;
-----
-2
-
-# A transiently unavailable table falls back to stderr, then resumes table
-# logging after the capped retry backoff when the table is recreated.
 statement ok
-CREATE TABLE access_log_retry (
-  request_id VARCHAR,
-  received_at TIMESTAMP,
-  method VARCHAR,
-  path VARCHAR,
-  route_name VARCHAR,
-  status INTEGER,
-  duration_ms DOUBLE,
-  bytes_out BIGINT,
-  client_ip VARCHAR,
-  user_agent VARCHAR
-);
+DELETE FROM log;
 
-query I
-SELECT * FROM quackapi_serve(29461, host := '127.0.0.1', access_log := 'access_log_retry');
+foreach path /reset/t0p-one/step/2 //reset//t0p-two/step/2 /folder/a/eyJhbGciOi.eyJzdWIi.c2ln /folder/a/b
+
+statement ok
+FROM quackapi_request('GET', '{path}', access_log := 'log');
+
+endloop
+
+query II
+SELECT path, status FROM log ORDER BY ALL;
 ----
-http://127.0.0.1:29461
+/folder/[left out]	200
+/folder/a/b	200
+/reset/[left out]/step/2	200
+/reset/[left out]/step/2	200
+
+# A request is answered without its log too.
+query I
+SELECT status FROM quackapi_request('GET', '/ok', access_log := 'missing_log');
+----
+200
+
+# A server writes in the background. While the table is away the requests go on, logged to stderr, and once it is back they
+# are in the table again.
+statement ok
+CREATE TABLE served (path VARCHAR, status INTEGER);
+
+statement ok
+FROM quackapi_serve(29461, access_log := 'served');
 
 query I
-SELECT (test_http_get('http://127.0.0.1:29461/access-log')).status;
+SELECT quackapi_get('http://127.0.0.1:29461/ok').status;
 ----
 200
 
 statement ok
 FROM quackapi_telemetry_flush(29461);
 
-query I
-SELECT count(*) FROM access_log_retry;
+query II
+FROM served;
 ----
-1
+/ok	200
 
 statement ok
-DROP TABLE access_log_retry;
+DROP TABLE served;
 
-# The request still succeeds while the writer is backing off and the missing
-# table means its access row cannot be appended.
 query I
-SELECT (test_http_get('http://127.0.0.1:29461/access-log')).status;
+SELECT quackapi_get('http://127.0.0.1:29461/ok').status;
 ----
 200
 
@@ -119,71 +145,76 @@ statement ok
 FROM quackapi_telemetry_flush(29461);
 
 statement ok
-CREATE TABLE access_log_retry (
-  request_id VARCHAR,
-  received_at TIMESTAMP,
-  method VARCHAR,
-  path VARCHAR,
-  route_name VARCHAR,
-  status INTEGER,
-  duration_ms DOUBLE,
-  bytes_out BIGINT,
-  client_ip VARCHAR,
-  user_agent VARCHAR
-);
+CREATE TABLE served (path VARCHAR, status INTEGER);
 
+# It tries again after a second.
 statement ok
 SELECT sleep_ms(1200);
 
 query I
-SELECT (test_http_get('http://127.0.0.1:29461/access-log')).status;
+SELECT quackapi_get('http://127.0.0.1:29461/health').status;
 ----
 200
 
 statement ok
 FROM quackapi_telemetry_flush(29461);
 
-query I
-SELECT count(*) FROM access_log_retry;
+query II
+FROM served;
 ----
-1
+/health	200
+
+query IIII
+SELECT sink, exported_total, dropped_total, contains(last_error, 'served') FROM quackapi_telemetry_status(29461);
+----
+table	2	0	true
+
+query II
+SELECT body->>'$.access_log_overflow_count', body->'$.telemetry' FROM quackapi_get('http://127.0.0.1:29461/healthz');
+----
+0	[{"sink":"table","queued":0,"exported_total":2,"dropped_total":0,"last_error":"access_log table \"served\" does not exist"}]
+
+statement ok
+FROM quackapi_stop(29461);
+
+# A level keeps what is less than it out of the log.
+statement ok
+CREATE TABLE warned (path VARCHAR, status INTEGER);
+
+statement ok
+FROM quackapi_serve(29462, access_log := 'warned', log_level := 'warn', slow_request_ms := 60000);
 
 query I
-SELECT * FROM quackapi_stop(29461);
+SELECT [quackapi_get('http://127.0.0.1:29462/' || path).status FOR path IN ['ok', 'nowhere']];
 ----
-Stopped quackapi server on port 29461
+[200, 404]
 
-# The existing readiness surface reports table-writer overflow state.
-query I
-SELECT * FROM quackapi_serve(29231, host := '127.0.0.1', access_log := 'access_log');
+statement ok
+FROM quackapi_telemetry_flush(29462);
+
+query II
+FROM warned;
 ----
-http://127.0.0.1:29231
+/nowhere	404
+
+statement ok
+FROM quackapi_stop(29462);
+
+# DuckDB's own log stays as the operator has it, unless the call says otherwise.
+foreach before,option,after true,health_routes:=true,true false,health_routes:=true,false true,enable_logging:=false,false
+
+statement ok
+SET enable_logging = {before};
+
+statement ok
+FROM quackapi_serve(29463, access_log := false, {option});
 
 query I
-SELECT contains(body, '"access_log_overflow_count":0')
-FROM test_http_get_table('http://127.0.0.1:29231/healthz');
+SELECT current_setting('enable_logging') = {after};
 ----
 true
 
-query I
-SELECT * FROM quackapi_stop(29231);
-----
-Stopped quackapi server on port 29231
+statement ok
+FROM quackapi_stop(29463);
 
-# A missing operator table must not fail the in-process request.
-query I
-SELECT status
-FROM quackapi_request('GET', '/access-log', access_log := 'missing_access_log');
-----
-200
-
-query I
-SELECT status
-FROM quackapi_request('GET', '/access-log', access_log := false);
-----
-200
-
-query I
-SELECT count(*) FROM access_log;
-----
-2
+endloop

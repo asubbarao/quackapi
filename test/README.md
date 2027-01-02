@@ -1,55 +1,24 @@
-# quackapi tests (community extension style)
+# Tests
 
-SQLLogic tests cover handler behavior through DuckDB `unittest`. Separate socket
-tests cover behavior that requires a real connection, including disconnects,
-write backpressure, payload limits, WebSockets, and database lifetime.
+| Where | What belongs there | Needs |
+|---|---|---|
+| `sql/` | Everything that `quackapi_request()` can show. It answers a request inside the process, on the same path as a real one | `make release` |
+| `python/` | What only a socket, a second process, a browser or another program shows | The header of each file names its command |
+| `cpp/` | What only C++ reaches: Ctrl-C, closing a database, and answers compared with DuckDB's byte by byte | The compile commands in the workflow |
+| `side_by_side/` | The same shop in FastAPI and in quackapi, asked the same questions ([results](../docs/fastapi-parity.md)) | `uv` |
+| `soak/` | Minutes or hours of mixed load: no lost write, no wrong answer, also when the process is killed | `python3` |
+| `fuzz/` | Requests that nobody thought to write, and builds with sanitizers ([how](fuzz/README.md)) | clang 18 |
+
+`.github/workflows/MainDistributionPipeline.yml` runs all of them except `fuzz/`, which `Sanitizers.yml` runs, and it is
+the place to look up a command. `make test_release` also runs `metrics`, `shutdown` and `serve_threads` of `cpp/`.
+What each area guards, and what was deleted and why, is in [GARDENING.md](GARDENING.md).
 
 ```bash
-# build (local extension)
-CMAKE_BUILD_PARALLEL_LEVEL=4 MAKEFLAGS=-j4 make release
-
-# run all quackapi SQLLogic tests (same path extension CI uses)
+make release
 make test_release T='"test/sql/quackapi*"'
+python3 test/python/test_web_edge.py build/release/duckdb build/release/extension/quackapi/quackapi.duckdb_extension
 ```
 
-## How it works
-
-| Piece | Role |
-|-------|------|
-| `test/sql/*.test` | SQLLogic files (`require quackapi`, query/----) |
-| `quackapi_request(method, path [, body] [, headers := MAP])` | In-process TestClient — **same** handler path as TCP serve, **no** listen |
-
-Returns: `status`, `body` (BLOB), `content_type`, `headers` (MAP).  
-Text bodies: `decode(body)`. Binary: slice BLOB / `octet_length`.
-
-## Layout
-
-```
-test/sql/quackapi_*.test   ← the product tests
-```
-
-Use `quackapi_request` for behavior that can be asserted in process. Use the
-existing `test/cpp/` and `test/python/` socket tests when the behavior depends on
-connection lifetime or transport I/O. The distribution workflow builds and runs
-these tests in addition to SQLLogic.
-
-The complete SQL run needs `http_request`, `sitting_duck`, and native `quack`
-available through `DUCKDB_TEST_ON_INIT`. Set `QUACKAPI_NETWORK_TESTS=1` for the
-cronjob integration and `QUACKAPI_TEST_PG_DSN` to a disposable PostgreSQL database
-for the PostgreSQL integration. Without these settings, those two suites skip.
-
-Sanitizer builds, the load test and the HTTP fuzzer are described in
-[`test/fuzz/README.md`](fuzz/README.md).
-
-## Examples
-
-```sql
-CREATE ROUTE hello GET '/hello' AS SELECT 'world' AS msg;
-SELECT status, decode(body) FROM quackapi_request('GET', '/hello');
--- 200  [{"msg":"world"}]
-
-SELECT status FROM quackapi_request(
-  'GET', '/echo-rid',
-  headers := MAP {'X-Request-ID': 'client-1'}
-);
-```
+A SQL test whose extension or database is missing is skipped without failing. To run those too, load `httpfs`,
+`icu`, `nanoarrow`, `sitting_duck` and `quack` in `DUCKDB_TEST_ON_INIT`, set `QUACKAPI_TEST_PG_DSN` and
+`QUACKAPI_TEST_MYSQL_DSN` to databases that may be emptied, and set `QUACKAPI_NETWORK_TESTS=1`.

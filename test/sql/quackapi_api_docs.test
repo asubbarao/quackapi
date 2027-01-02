@@ -77,6 +77,58 @@ CREATE ROUTE bad_summary GET '/bad-summary' SUMMARY oops AS SELECT 1 AS x;
 ----
 SUMMARY expects a quoted string
 
+# A default of any type leaves the document valid JSON.
+statement ok
+CREATE TYPE openapi_mood AS ENUM ('ok', 'it''s "fine"');
+
+statement ok
+CREATE ROUTE openapi_enum GET '/openapi-enum' PARAM mood DEFAULT 'it''s "fine"' AS SELECT $mood::openapi_mood AS mood;
+
+query I
+SELECT json_extract_string(decode(body), '$.paths."/openapi-enum".get.parameters[0].schema.default') FROM quackapi_request('GET', '/openapi.json');
+----
+it's "fine"
+
+statement ok
+CREATE ROUTE openapi_defaults GET '/openapi-defaults'
+PARAM d DEFAULT '2026-01-02'
+PARAM ts DEFAULT '2026-01-02 03:04:05'
+PARAM u DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+PARAM iv DEFAULT '1 day'
+PARAM words DEFAULT '[a, b]'
+PARAM nums DEFAULT '[1, 2]'
+PARAM flag DEFAULT 'true'
+PARAM price DEFAULT '1.50'
+PARAM ratio DEFAULT 'nan'
+AS SELECT $d::DATE AS d, $ts::TIMESTAMP AS ts, $u::UUID AS u, $iv::INTERVAL AS iv, $words::VARCHAR[] AS words, $nums::INTEGER[] AS nums, $flag::BOOLEAN AS flag, $price::DECIMAL(5, 2) AS price, $ratio::DOUBLE AS ratio;
+
+query II
+SELECT p ->> 'name' AS name, p -> 'schema' -> 'default' AS default_json
+FROM (SELECT unnest(json_extract(decode(body), '$.paths."/openapi-defaults".get.parameters[*]')) AS p FROM quackapi_request('GET', '/openapi.json'))
+ORDER BY name;
+----
+d	"2026-01-02"
+flag	true
+iv	"1 day"
+nums	[1,2]
+price	1.5
+ratio	NULL
+ts	"2026-01-02T03:04:05"
+u	"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+words	["a","b"]
+
+# Paths are case-sensitive, so two that differ only in case are two paths of the document.
+statement ok
+CREATE ROUTE case_upper GET '/Case' AS SELECT 1 AS n;
+
+statement ok
+CREATE ROUTE case_lower GET '/case' AS SELECT 2 AS n;
+
+query I
+SELECT list_sort(list_filter(json_keys(decode(body), '$.paths'), lambda path: lower(path) = '/case')) FROM quackapi_request('GET', '/openapi.json');
+----
+[/Case, /case]
+
 # What a server says about its API, and a server that says nothing.
 statement ok
 SELECT * FROM quackapi_serve(29376, access_log := false, api_title := 'Shop', api_version := '2.1', api_description := 'Books');
@@ -99,11 +151,6 @@ SELECT list(quackapi_get('http://127.0.0.1:29376' || path).status) FROM (VALUES 
 
 statement ok
 SELECT * FROM quackapi_stop(29376);
-
-statement error
-SELECT * FROM quackapi_serve(29376, max_streams := 0);
-----
-max_streams must be between 1 and
 
 # The document is kept between requests, but never past a change of what it describes.
 statement ok

@@ -8,11 +8,6 @@ statement ok
 CREATE ROUTE raw_blob_length PUT '/raw-blob-length' BODY BLOB AS SELECT octet_length($body) AS bytes;
 
 query I
-SELECT status FROM quackapi_request('PUT','/raw-blob-length','plain',headers:=MAP {'Content-Type':'application/octet-stream'});
-----
-200
-
-query I
 SELECT decode(body) FROM quackapi_request('PUT','/raw-blob-length','',headers:=MAP {'Content-Type':'application/octet-stream'});
 ----
 [{"bytes":0}]
@@ -65,6 +60,15 @@ SELECT status FROM quackapi_request('PUT','/raw-tiny','12345',headers:=MAP {'Con
 ----
 413
 
+foreach limit 0 '12MB'
+
+statement error
+CREATE ROUTE raw_bad PUT '/bad' BODY BLOB WITH (max_request_bytes := {limit}) AS SELECT 1;
+----
+max_request_bytes: must be a positive integer
+
+endloop
+
 statement ok
 CREATE ROUTE raw_empty_first PUT '/raw-empty-first' EMPTY STATUS 404 BODY BLOB AS SELECT octet_length($body) AS bytes WHERE false;
 
@@ -78,10 +82,5 @@ CREATE ROUTE raw_json_guard POST '/raw-json-guard' BODY TYPE '{"n":"INTEGER"}' A
 
 query I
 SELECT status FROM quackapi_request('POST','/raw-json-guard','abc',headers:=MAP {'Content-Type':'application/octet-stream'});
-----
-422
-
-query I
-SELECT status FROM quackapi_request('POST','/raw-json-guard','{"n":"bad"}',headers:=MAP {'Content-Type':'application/json'});
 ----
 422

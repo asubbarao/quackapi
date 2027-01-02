@@ -108,25 +108,20 @@ CREATE ERROR HANDLER FOR 404 AS SELECT 'nothing here' AS text;
 statement ok
 FROM quackapi_save();
 
-query II
-SELECT kind, name FROM quackapi_saved() ORDER BY ALL;
+# An option that is missing here would come back as its default, and the comparison below would not see it.
+query III
+SELECT kind, name, regexp_replace(definition, '"directory":"[^"]*",', '') FROM quackapi_saved() WHERE name <> 'paged' ORDER BY ALL;
 ----
-auth	site
-error handler	404
-hook	down
-hook	up
-mount	app
-route	bulk
-route	cached
-route	fresh
-route	paged
-route	several
-static folder	site
-
-query I
-SELECT definition FROM quackapi_saved() WHERE name = 'cached';
-----
-{"name":"cached","method":"GET","pattern":"/cached","handler_sql":"SELECT count (*) AS n FROM items","cache":true,"cache_ttl_ms":90000}
+auth	site	{"name":"site"}
+error handler	404	{"name":"404","handler_sql":"SELECT 'nothing here' AS text"}
+hook	down	{"name":"down","on_stop":true,"sql":"SELECT 1"}
+hook	up	{"name":"up","sql":"INSERT INTO items VALUES (100)"}
+mount	app	{"name":"app","path":"/app","target":"http://127.0.0.1:9, http://127.0.0.1:7","require_auth":"site","require_scope":"app:read","cors":"https://app.example.com","health":"/ok"}
+route	bulk	{"name":"bulk","method":"POST","pattern":"/bulk","handler_sql":"$$\n  INSERT INTO items FROM quackapi_body();\n  SELECT count(*) AS n FROM items;\n$$","body_arrow":true,"body_columns":"id INTEGER"}
+route	cached	{"name":"cached","method":"GET","pattern":"/cached","handler_sql":"SELECT count (*) AS n FROM items","cache":true,"cache_ttl_ms":90000}
+route	fresh	{"name":"fresh","method":"GET","pattern":"/fresh","handler_sql":"SELECT count (*) AS n FROM items","cache":true}
+route	several	{"name":"several","method":"POST","pattern":"/several","handler_sql":"$$\n  LET added AS INSERT INTO items VALUES ($id) RETURNING id;\n  SELECT id + 1 AS next FROM added;\n$$","params":[{"name":"id","type_name":"INTEGER"}]}
+static folder	site	{"name":"site","prefix":"/site","fallback":true,"download":true,"max_age_sec":60}
 
 statement ok
 CREATE TABLE before_restart AS SELECT kind, name, definition FROM quackapi_saved();

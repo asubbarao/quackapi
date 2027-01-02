@@ -339,10 +339,25 @@ CREATE MIDDLEWARE log_it AFTER AS INSERT INTO audit (what) VALUES ($path);
 statement ok
 CREATE GRAPHQL ROUTE shop POST '/shop/graphql' FROM stock, ROUTE item_stock;
 
+# The tables of /graphql, each under its own name.
+statement ok
+CREATE VIEW levels AS SELECT qty FROM stock;
+
+statement ok
+CREATE GRAPHQL FOR TABLE levels;
+
+query IIII
+SELECT name, method, path, status FROM quackapi_check() WHERE kind = 'graphql' ORDER BY name;
+----
+levels	POST	/graphql	ok
+shop	POST	/shop/graphql	ok
+
 query IIIII
 SELECT DISTINCT kind, name, object_name, column_name, access FROM quackapi_route_dependencies()
 WHERE kind <> 'route' ORDER BY ALL;
 ----
+graphql	levels	levels	NULL	read
+graphql	levels	stock	qty	read
 graphql	shop	stock	item_id	read
 graphql	shop	stock	qty	read
 middleware	log_it	audit	what	write
@@ -360,6 +375,7 @@ ALTER TABLE audit RENAME COLUMN what TO path;
 query II
 SELECT kind, name FROM quackapi_check() WHERE status = 'broken' ORDER BY ALL;
 ----
+graphql	levels
 graphql	shop
 middleware	log_it
 route	item_stock

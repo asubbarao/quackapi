@@ -203,8 +203,8 @@ Adding one is a table, a route on both servers and a row in `data_tests`.
 ## HTTP coverage
 
 The rig's 13 speed tests are GET and POST, JSON, keep-alive. Its 10 answer tests check status codes for auth and
-validation. `test/conformance/` (93 cases) and `test/ultra/` (50) check quackapi's answers more widely but do not
-all compare with a live FastAPI. S2 is complete when the rig has, on both servers:
+validation. `test/side_by_side/` and the SQL tests check quackapi's answers more widely.
+S2 is complete when the rig has, on both servers:
 
 - Methods: PUT, PATCH, DELETE, HEAD, OPTIONS, and a CORS preflight.
 - Failures: 404, 405, 413 for a body over the limit, 415, 503 when overloaded, and a handler that times out.
@@ -260,7 +260,7 @@ Where FastAPI has no equivalent, record that as a row. Do not drop the test.
 | Self-dispatch nesting is bounded | 76 |
 | Profiling mode for the rig: flame graphs and CPU per request by layer | 85 |
 | Invalid OpenAPI defaults, silent port sharing, 500s on write conflicts | 78 |
-| HTTP conformance suite, 93 cases against real sockets, in CI | earlier |
+| HTTP conformance suite, 93 cases against real sockets, in CI (since removed: the SQL tests and `test/side_by_side/` check the same) | earlier |
 | One combined speed change: each kind of request takes a path that does only its own work | 87 |
 | An interrupted self-dispatch no longer aborts the process at close | 86 |
 | D1 to D3, E1: README rewritten, unreproducible claims and stale docs removed, an example app, a changelog | 91 |

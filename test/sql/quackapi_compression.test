@@ -1,32 +1,73 @@
 # name: test/sql/quackapi_compression.test
-# description: response compression mode and threshold configuration
+# description: compression and compression_min_bytes decide which answers are sent compressed, and Accept-Encoding how
 # group: [sql]
 
 require quackapi
 
-query I
-SELECT current_setting('quackapi_compression')
-----
-auto
+statement ok
+CREATE ROUTE large GET '/large' AS SELECT repeat('x', 2000) AS text;
 
-query I
-SELECT current_setting('quackapi_compression_min_bytes')
-----
-1024
+statement ok
+CREATE ROUTE small GET '/small' AS SELECT 1 AS n;
 
-# The new serve-level API rejects unknown compression modes during binding.
-statement error
-SELECT * FROM quackapi_serve(29480, host := '127.0.0.1', compression := 'brotli');
-----
-compression must be one of off, gzip, zstd, auto
+statement ok
+CREATE ROUTE image GET '/image' FORMAT binary AS SELECT repeat('x', 2000)::BLOB AS body, 'image/png' AS content_type;
 
-# Legacy booleans remain accepted as aliases for auto/off.
-query I
-SELECT * FROM quackapi_serve(29480, host := '127.0.0.1', access_log := false, compression := false);
-----
-http://127.0.0.1:29480
+# HEAD, because quackapi's own client does not read compressed bodies.
+statement ok
+CREATE MACRO headers_of(path, accept) AS
+  quackapi_fetch('HEAD', 'http://127.0.0.1:29480' || path, headers := MAP {'Accept-Encoding': accept}).headers;
 
-query I
+statement ok
+SELECT * FROM quackapi_serve(29480, host := '127.0.0.1', access_log := false, http_client := 'httplib');
+
+# The encoding that the client prefers, zstd if it has no preference, and none that it does not read.
+query III
+SELECT accept, h['Content-Encoding'], h['Vary'] FROM (SELECT accept, headers_of('/large', accept) AS h
+  FROM (VALUES ('gzip'), ('gzip, zstd'), ('zstd;q=0.5, gzip'), ('*'), ('br'), ('gzip;q=0')) t(accept)) ORDER BY accept;
+----
+*	zstd	Accept-Encoding
+br	NULL	Accept-Encoding
+gzip	gzip	Accept-Encoding
+gzip, zstd	zstd	Accept-Encoding
+gzip;q=0	NULL	Accept-Encoding
+zstd;q=0.5, gzip	gzip	Accept-Encoding
+
+# Neither a short answer nor a picture.
+query II
+SELECT headers_of('/small', 'gzip')['Content-Encoding'], headers_of('/image', 'gzip')['Content-Encoding'];
+----
+NULL	NULL
+
+statement ok
 SELECT * FROM quackapi_stop(29480);
+
+foreach mode gzip zstd
+
+statement ok
+SELECT * FROM quackapi_serve(29480, host := '127.0.0.1', access_log := false, http_client := 'httplib', compression := '{mode}');
+
+query I
+SELECT DISTINCT headers_of('/large', accept)['Content-Encoding'] = '{mode}' FROM (VALUES ('gzip, zstd'), ('gzip, zstd;q=0.5')) t(accept);
 ----
-Stopped quackapi server on port 29480
+true
+
+statement ok
+SELECT * FROM quackapi_stop(29480);
+
+endloop
+
+foreach option compression:='off' compression:=false compression_min_bytes:=2001
+
+statement ok
+SELECT * FROM quackapi_serve(29480, host := '127.0.0.1', access_log := false, http_client := 'httplib', {option});
+
+query I
+SELECT headers_of('/large', 'gzip, zstd')['Content-Encoding'];
+----
+NULL
+
+statement ok
+SELECT * FROM quackapi_stop(29480);
+
+endloop

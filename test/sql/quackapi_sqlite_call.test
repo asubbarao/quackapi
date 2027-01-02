@@ -154,10 +154,10 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/qc/columns-all/3');
 ----
 200	[{"price":"2.25","name":"42","id":"3"}]
 
-query I
-SELECT status >= 400 FROM quackapi_request('GET', '/qc/columns-none/1');
+query II
+SELECT status, contains(decode(body), 'No matching columns found') FROM quackapi_request('GET', '/qc/columns-none/1');
 ----
-true
+500	true
 
 endloop
 
@@ -217,10 +217,10 @@ statement ok
 CREATE TABLE qc_lite.changing AS SELECT 3 AS id;
 
 # The column is gone: an error, as from a planned handler, and not a crash or stale rows.
-query I
-SELECT status >= 400 FROM quackapi_request('GET', '/qc/changing');
+query II
+SELECT status, contains(decode(body), 'Referenced column \"name\" not found') FROM quackapi_request('GET', '/qc/changing');
 ----
-true
+500	true
 
 statement ok
 DETACH qc_lite;

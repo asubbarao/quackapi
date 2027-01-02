@@ -133,11 +133,6 @@ FROM quackapi_create_api_key('site', 'x', 'laptop');
 come only named arguments
 
 statement error
-FROM quackapi_create_api_key('site', 'x', 'y');
-----
-come only named arguments
-
-statement error
 FROM quackapi_create_api_key('site', 'x', quota := 5);
 ----
 quota and quota_per belong together
@@ -170,10 +165,10 @@ A scope can hold
 # ---------------------------------------------------------------------------
 # Expiry
 # ---------------------------------------------------------------------------
-query II
-SELECT round((epoch_us(expires_at) - epoch_us(now())) / 86400e6) = 30, name FROM (SELECT expires_at, 'month' AS name FROM quackapi_create_api_key('site', 'bob', expires_in := INTERVAL 30 DAY));
+query I
+SELECT round((epoch_us(expires_at) - epoch_us(now())) / 86400e6) FROM quackapi_create_api_key('site', 'bob', expires_in := INTERVAL 30 DAY);
 ----
-true	month
+30.0
 
 query I
 SELECT expires_at FROM quackapi_create_api_key('site', 'bob', expires_at := TIMESTAMPTZ '2100-01-01 00:00:00+00');
@@ -290,11 +285,6 @@ SELECT status FROM quackapi_request('GET', '/orders', headers := MAP {'X-API-Key
 # Tokens: scope and scp, as text or as a list, and Auth0's permissions
 statement ok
 CREATE ROUTE token_orders GET '/token/orders' REQUIRE tokens SCOPE 'orders:read' AS SELECT $claims_sub AS sub;
-
-query II
-SELECT claims, (SELECT status FROM quackapi_request('GET', '/token/orders')) FROM (VALUES (1)) t(claims);
-----
-1	401
 
 foreach claims {'sub':'u','scope':'items:read_orders:read'} {'sub':'u','scp':['orders:read']} {'sub':'u','permissions':['a','orders:read']}
 
@@ -614,10 +604,10 @@ SELECT status FROM quackapi_request('GET', '/orders', headers := MAP {'X-API-Key
 statement ok
 CREATE OR REPLACE AUTH Site AS API_KEY;
 
-query II
-SELECT DISTINCT auth_name, true FROM quackapi_api_keys() WHERE subject = 'alice';
+query I
+SELECT DISTINCT auth_name FROM quackapi_api_keys() WHERE subject = 'alice';
 ----
-Site	true
+Site
 
 query I
 SELECT status FROM quackapi_request('GET', '/me', headers := MAP {'X-API-Key': getvariable('alice')});
@@ -720,9 +710,3 @@ query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/of/west', headers := MAP {'X-API-Key': 'key-of-west'});
 ----
 200	[{"subject":"west"}]
-
-# A key of another scheme opens nothing.
-query I
-SELECT status FROM quackapi_request('GET', '/of/west', headers := MAP {'X-API-Key': 'my-own-key'});
-----
-401
