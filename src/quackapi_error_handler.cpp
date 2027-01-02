@@ -53,8 +53,8 @@ bool ReadPage(QueryResult &result, int64_t max_response_bytes, QuackapiErrorPage
 	const auto names = QuackapiNames(result.GetNames());
 	QuackapiControlColumns control(names);
 	auto &columns = control.DataColumns();
-	const auto only = columns.size() == 1 ? StringUtil::Lower(names[columns[0]]) : string();
-	const bool text = only == "html" || only == "text";
+	const auto mode = ResponseModeFor(names, columns);
+	const bool text = mode != ResponseMode::JSON;
 	QuackapiRowWriter writer(text ? QuackapiRowFormat::TEXT : QuackapiRowFormat::JSON_OBJECT, names, result.GetTypes(),
 	                         columns);
 	page.body.clear();
@@ -84,9 +84,7 @@ bool ReadPage(QueryResult &result, int64_t max_response_bytes, QuackapiErrorPage
 	}
 	page.status = control.Status(page.status);
 	page.headers = control.Headers();
-	page.content_type = only == "html"   ? "text/html; charset=utf-8"
-	                    : only == "text" ? "text/plain; charset=utf-8"
-	                                     : "application/json";
+	page.content_type = ResponseModeContentType(mode);
 	return any;
 }
 

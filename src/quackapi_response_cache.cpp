@@ -1,5 +1,7 @@
 #include "quackapi_response_cache.hpp"
 
+#include "quackapi_write_conflict.hpp"
+
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
@@ -97,11 +99,6 @@ struct WatchNewConnections : public ExtensionCallback {
 	shared_ptr<ChangeWatcher> watcher;
 };
 
-//! Table functions that only compute on their arguments, although DuckDB does not mark them as repeatable.
-bool IsPureTableFunction(const string &name) {
-	return name == "unnest" || name == "json_each" || name == "json_tree";
-}
-
 template <class SET>
 void CheckFunctions(const SET &functions, const string &name, QuackapiReadSet &reads) {
 	// Raising an error is no answer to keep.
@@ -156,10 +153,8 @@ void CheckOperator(LogicalOperator &op, QuackapiReadSet &reads) {
 		reads.untracked = "it takes a random sample";
 	} else if (op.type == LogicalOperatorType::LOGICAL_GET) {
 		auto &get = op.Cast<LogicalGet>();
-		auto name = StringUtil::Lower(get.function.GetName().GetIdentifierName());
-		if (!get.GetTable() && !IsPureTableFunction(name) &&
-		    (!get.function.is_repeatable || !get.function.is_repeatable(get.bind_data.get()))) {
-			reads.untracked = "it reads " + name + "()";
+		if (!QuackapiScanIsRepeatable(get)) {
+			reads.untracked = "it reads " + StringUtil::Lower(get.function.GetName().GetIdentifierName()) + "()";
 		}
 	}
 	for (auto &child : op.children) {

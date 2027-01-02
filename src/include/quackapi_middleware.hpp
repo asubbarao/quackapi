@@ -74,9 +74,12 @@ struct QuackapiMiddlewareContext {
 	//! inherits a tighter active deadline when one is already installed.
 	int64_t timeout_ms = 30000;
 	int64_t elapsed_ms = 0;
-	//! Set only for a malformed or failing hook. Its error never reaches HTTP.
-	bool middleware_failed = false;
 };
+
+//! Whether a handler's parameter is a claim, as in $claims_sub, and which.
+bool QuackapiIsClaimsParameter(const string &name, string &claim_key);
+//! What it is bound to. Only ever from the verified credential; NULL without the claim.
+Value QuackapiClaimValue(const unordered_map<string, string> &claims, const string &claim_key);
 
 //! False for a header that could split the response or that only the server may set.
 bool QuackapiIsSafeResponseHeader(const string &name, const string &value);
@@ -130,8 +133,7 @@ TableFunction GetQuackapiMiddlewaresFunction();
 //!
 //! Returns true when all hooks allow the next lifecycle stage. Returns false
 //! when a hook blocks the request or when execution/output validation fails;
-//! `context.status`/`response_body` then contain a safe response and
-//! `context.middleware_failed` distinguishes a 500 from a declared block.
+//! `context.status`/`response_body` then contain a safe response.
 bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, QuackapiMiddlewarePhase phase,
                                const string &group_name, QuackapiMiddlewareContext &context, bool authenticated,
                                const unordered_map<string, string> &claims);

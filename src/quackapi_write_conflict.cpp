@@ -58,12 +58,6 @@ bool OnlyGeneratesValues(const string &function_name) {
 	return NAMES.count(function_name) > 0;
 }
 
-//! Table functions that only turn their arguments into rows, and do not say so with is_repeatable.
-bool OnlyReadsArguments(const string &function_name) {
-	static const case_insensitive_set_t NAMES {"unnest", "json_each", "json_tree"};
-	return NAMES.count(function_name) > 0;
-}
-
 bool ExpressionCanRunAgain(const Expression &expression) {
 	switch (expression.GetExpressionClass()) {
 	case ExpressionClass::BOUND_FUNCTION: {
@@ -143,9 +137,7 @@ bool PlanCanRunAgain(LogicalOperator &op) {
 		break;
 	case LogicalOperatorType::LOGICAL_GET: {
 		auto &get = op.Cast<LogicalGet>();
-		if (!get.GetTable() && (!get.function.is_repeatable || !get.function.is_repeatable(get.bind_data.get())) &&
-		    !(get.bind_data && QuackapiScansRequestBody(*get.bind_data)) &&
-		    !OnlyReadsArguments(get.function.GetName().GetIdentifierName())) {
+		if (!QuackapiScanIsRepeatable(get) && !(get.bind_data && QuackapiScansRequestBody(*get.bind_data))) {
 			return false;
 		}
 		break;
@@ -255,6 +247,13 @@ bool HandlerCanRunAgain(Connection &con, const string &sql, const identifier_map
 }
 
 } // namespace
+
+bool QuackapiScanIsRepeatable(const LogicalGet &get) {
+	// These only turn their arguments into rows, and do not say so with is_repeatable.
+	static const case_insensitive_set_t PURE {"unnest", "json_each", "json_tree"};
+	return get.GetTable() || (get.function.is_repeatable && get.function.is_repeatable(get.bind_data.get())) ||
+	       PURE.count(get.function.GetName().GetIdentifierName());
+}
 
 bool QuackapiIsWriteConflict(const ErrorData &error_data) {
 	if (!error_data.HasError()) {
