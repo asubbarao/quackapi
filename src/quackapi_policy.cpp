@@ -159,75 +159,33 @@ string BuildSecureSubqueryQuoted(const string &physical_relation, const string &
 //! Replace a policy signature argument without touching SQL string literals.
 string ReplacePolicyIdentifiers(const string &expr, const vector<string> &from, const vector<string> &to) {
 	string out;
-	bool in_str = false;
 	for (idx_t i = 0; i < expr.size();) {
-		if (in_str) {
-			out += expr[i];
-			if (expr[i] == '\'') {
-				if (i + 1 < expr.size() && expr[i + 1] == '\'') {
-					out += expr[i + 1];
-					i += 2;
-					continue;
-				}
-				in_str = false;
-			}
-			i++;
-			continue;
-		}
-		if (expr[i] == '\'') {
-			in_str = true;
-			out += expr[i++];
-			continue;
-		}
-		if (expr[i] == '"') {
-			idx_t begin = i++;
-			string token;
-			while (i < expr.size()) {
-				if (expr[i] == '"') {
-					if (i + 1 < expr.size() && expr[i + 1] == '"') {
-						token += '"';
-						i += 2;
-						continue;
-					}
-					i++;
+		const char first = expr[i];
+		idx_t end = i + 1;
+		string name;
+		if (first == '\'' || first == '"') {
+			for (; end < expr.size(); end++) {
+				// Two quotes stand for one.
+				if (expr[end] == first && (++end == expr.size() || expr[end] != first)) {
 					break;
 				}
-				token += expr[i++];
+				name += expr[end];
 			}
-			bool replaced = false;
-			for (idx_t j = 0; j < from.size() && j < to.size(); j++) {
-				if (StringUtil::CIEquals(token, from[j])) {
-					out += QuackapiQuoteIdentifier(to[j]);
-					replaced = true;
-					break;
-				}
-			}
-			if (!replaced) {
-				out += expr.substr(begin, i - begin);
-			}
-			continue;
-		}
-		if (IsIdentStart(expr[i])) {
-			idx_t end = i + 1;
+		} else if (IsIdentStart(first)) {
 			while (end < expr.size() && IsIdentChar(expr[end])) {
 				end++;
 			}
-			auto token = expr.substr(i, end - i);
-			bool replaced = false;
-			for (idx_t j = 0; j < from.size() && j < to.size(); j++) {
-				if (StringUtil::CIEquals(token, from[j])) {
-					out += QuackapiQuoteIdentifier(to[j]);
-					replaced = true;
-					break;
-				}
-			}
-			if (!replaced) {
-				out += token;
-			}
-			i = end;
-			continue;
+			name = expr.substr(i, end - i);
 		}
-		out += expr[i++];
+		auto text = expr.substr(i, end - i);
+		for (idx_t j = 0; j < from.size() && j < to.size() && first != '\''; j++) {
+			if (!name.empty() && StringUtil::CIEquals(name, from[j])) {
+				text = QuackapiQuoteIdentifier(to[j]);
+				break;
+			}
+		}
+		out += text;
+		i = end;
 	}
 	return out;
 }
@@ -707,6 +665,11 @@ struct PolicyEntry {
 vector<PolicyEntry> SnapshotPolicyEntries(ClientContext &context, const vector<Value> &) {
 	auto &state = QuackapiState::Get(*context.db);
 	vector<PolicyEntry> entries;
+	auto add_bound = [&](PolicyEntry &entry, const string &table, const string &columns) {
+		entry.bound_table = table;
+		entry.bound_columns = columns;
+		entries.push_back(entry);
+	};
 	auto row_bindings = state.SnapshotRowAccessBindings();
 	for (auto &policy : state.SnapshotRowAccessPolicies()) {
 		vector<string> arguments;
@@ -716,30 +679,24 @@ vector<PolicyEntry> SnapshotPolicyEntries(ClientContext &context, const vector<V
 		}
 		PolicyEntry entry {policy.name,       "ROW_ACCESS", "(" + QuackapiJoinNames(arguments) + ") RETURNS BOOLEAN",
 		                   policy.expression, "",           ""};
-		auto unbound = entries.size();
 		for (auto &binding : row_bindings) {
 			if (binding.policy_name == policy.name) {
-				entry.bound_table = binding.table_name;
-				entry.bound_columns = QuackapiJoinNames(binding.columns);
-				entries.push_back(entry);
+				add_bound(entry, binding.table_name, QuackapiJoinNames(binding.columns));
 			}
 		}
-		if (entries.size() == unbound) {
+		if (entry.bound_table.empty()) {
 			entries.push_back(entry);
 		}
 	}
 	auto mask_bindings = state.SnapshotMaskingBindings();
 	for (auto &policy : state.SnapshotMaskingPolicies()) {
 		PolicyEntry entry {policy.name, "MASKING", "ON " + policy.value_type, policy.expression, "", ""};
-		auto unbound = entries.size();
 		for (auto &binding : mask_bindings) {
 			if (binding.policy_name == policy.name) {
-				entry.bound_table = binding.table_name;
-				entry.bound_columns = binding.column_name;
-				entries.push_back(entry);
+				add_bound(entry, binding.table_name, binding.column_name);
 			}
 		}
-		if (entries.size() == unbound) {
+		if (entry.bound_table.empty()) {
 			entries.push_back(entry);
 		}
 	}
@@ -756,10 +713,6 @@ vector<PolicyEntry> SnapshotPolicyEntries(ClientContext &context, const vector<V
 //! handler or a policy spelled the name.
 using PolicyTableIdentity = QualifiedName;
 
-bool SameCatalogIdentifier(const string &left, const string &right) {
-	return StringUtil::Lower(left) == StringUtil::Lower(right);
-}
-
 string QuotePolicyTableIdentity(const PolicyTableIdentity &identity) {
 	string result;
 	for (auto &part : identity.Path()) {
@@ -768,13 +721,30 @@ string QuotePolicyTableIdentity(const PolicyTableIdentity &identity) {
 	return result;
 }
 
+//! What every policy is bound to, as of now.
+struct PolicyBindings {
+	explicit PolicyBindings(DatabaseInstance &db)
+	    : rows(QuackapiState::Get(db).SnapshotRowAccessBindings()),
+	      masks(QuackapiState::Get(db).SnapshotMaskingBindings()) {
+		for (auto &binding : rows) {
+			tables.push_back(binding.table_name);
+		}
+		for (auto &binding : masks) {
+			tables.push_back(binding.table_name);
+		}
+	}
+	vector<QuackapiRowAccessBinding> rows;
+	vector<QuackapiMaskingBinding> masks;
+	//! The table of each of them, as the binding names it.
+	vector<string> tables;
+};
+
 struct PolicyRewriteContext {
 	DatabaseInstance &db;
 	//! Of its own, except while a file is loaded: then it sees the tables and macros of that file.
 	unique_ptr<Connection> own_connection;
 	Connection &con;
-	const vector<QuackapiRowAccessBinding> &rap_bindings;
-	const vector<QuackapiMaskingBinding> &mask_bindings;
+	const PolicyBindings &bindings;
 	bool authenticated;
 	bool deny_unauthenticated = false;
 	//! A protected table was replaced, so the handler's own text must not run
@@ -836,15 +806,13 @@ struct PolicyRewriteContext {
 		return entry.ParentSchema().GetQualifiedName(entry.name);
 	}
 
-	PolicyRewriteContext(DatabaseInstance &db_p, const vector<QuackapiRowAccessBinding> &rap_bindings_p,
-	                     const vector<QuackapiMaskingBinding> &mask_bindings_p, bool authenticated_p,
+	PolicyRewriteContext(DatabaseInstance &db_p, const PolicyBindings &bindings_p, bool authenticated_p,
 	                     const string &tenant_database_p)
 	    : db(db_p),
 	      own_connection(QuackapiStaging::Current(db_p) && tenant_database_p.empty() ? nullptr
 	                                                                                 : make_uniq<Connection>(db_p)),
-	      con(own_connection ? *own_connection : QuackapiStaging::Current(db_p)->connection),
-	      rap_bindings(rap_bindings_p), mask_bindings(mask_bindings_p), authenticated(authenticated_p),
-	      tenant_database(tenant_database_p) {
+	      con(own_connection ? *own_connection : QuackapiStaging::Current(db_p)->connection), bindings(bindings_p),
+	      authenticated(authenticated_p), tenant_database(tenant_database_p) {
 		QuackapiEnterTenant(con, tenant_database);
 	}
 
@@ -931,6 +899,17 @@ bool RewritePolicyExpression(ParsedExpression &expression, PolicyRewriteContext 
 	}
 }
 
+//! One that can be left out.
+bool RewritePolicyExpression(const unique_ptr<ParsedExpression> &expression, PolicyRewriteContext &ctx) {
+	return !expression || RewritePolicyExpression(*expression, ctx);
+}
+
+bool RewritePolicyExpressions(const vector<unique_ptr<ParsedExpression>> &expressions, PolicyRewriteContext &ctx) {
+	return std::all_of(expressions.begin(), expressions.end(), [&](const unique_ptr<ParsedExpression> &expression) {
+		return RewritePolicyExpression(expression, ctx);
+	});
+}
+
 bool RewritePolicyModifiers(QueryNode &node, PolicyRewriteContext &ctx) {
 	bool rewritten = true;
 	try {
@@ -968,12 +947,12 @@ bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &ident
 	// Several bindings can protect one table: with a database per tenant, each tenant's table may carry its own.
 	vector<reference<const QuackapiRowAccessBinding>> filters;
 	vector<reference<const QuackapiMaskingBinding>> masks;
-	for (auto &binding : ctx.rap_bindings) {
+	for (auto &binding : ctx.bindings.rows) {
 		if (ctx.Protects(binding.table_name, identity)) {
 			filters.push_back(binding);
 		}
 	}
-	for (auto &binding : ctx.mask_bindings) {
+	for (auto &binding : ctx.bindings.masks) {
 		if (ctx.Protects(binding.table_name, identity)) {
 			masks.push_back(binding);
 		}
@@ -1106,10 +1085,7 @@ bool ProtectsOnlyDuckDBTables(PolicyRewriteContext &ctx) {
 		auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_ENTRY, name);
 		return entry && entry->ParentCatalog().IsDuckCatalog();
 	};
-	return std::all_of(ctx.rap_bindings.begin(), ctx.rap_bindings.end(),
-	                   [&](const QuackapiRowAccessBinding &binding) { return in_duckdb(binding.table_name); }) &&
-	       std::all_of(ctx.mask_bindings.begin(), ctx.mask_bindings.end(),
-	                   [&](const QuackapiMaskingBinding &binding) { return in_duckdb(binding.table_name); });
+	return std::all_of(ctx.bindings.tables.begin(), ctx.bindings.tables.end(), in_duckdb);
 }
 
 //! Whether a table function in FROM cannot reach a protected table. Any that is not known to be harmless may run SQL
@@ -1172,7 +1148,7 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 		const auto &name = base.GetQualifiedName();
 		if (name.Schema().empty() && name.Catalog().empty()) {
 			for (auto it = ctx.cte_names.rbegin(); it != ctx.cte_names.rend(); ++it) {
-				if (SameCatalogIdentifier(*it, name.Name().GetIdentifierName())) {
+				if (StringUtil::CIEquals(*it, name.Name().GetIdentifierName())) {
 					return true;
 				}
 			}
@@ -1230,30 +1206,26 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 		if (!RewritePolicyTableRef(join.left, ctx) || !RewritePolicyTableRef(join.right, ctx)) {
 			return false;
 		}
-		return !join.condition || RewritePolicyExpression(*join.condition, ctx);
+		return RewritePolicyExpression(join.condition, ctx);
 	}
 	case TableReferenceType::PIVOT: {
 		auto &pivot = ref->Cast<PivotRef>();
 		if (!RewritePolicyTableRef(pivot.source, ctx)) {
 			return false;
 		}
-		for (auto &aggregate : pivot.aggregates) {
-			if (aggregate && !RewritePolicyExpression(*aggregate, ctx)) {
-				return false;
-			}
+		if (!RewritePolicyExpressions(pivot.aggregates, ctx)) {
+			return false;
 		}
 		for (auto &column : pivot.pivots) {
 			if (column.subquery) {
 				ctx.Reject("policy enforcement rejects a PIVOT over the values of a subquery");
 				return false;
 			}
-			for (auto &expression : column.pivot_expressions) {
-				if (expression && !RewritePolicyExpression(*expression, ctx)) {
-					return false;
-				}
+			if (!RewritePolicyExpressions(column.pivot_expressions, ctx)) {
+				return false;
 			}
 			for (auto &value : column.entries) {
-				if (value.expr && !RewritePolicyExpression(*value.expr, ctx)) {
+				if (!RewritePolicyExpression(value.expr, ctx)) {
 					return false;
 				}
 			}
@@ -1275,14 +1247,9 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 		return true;
 	case TableReferenceType::EXPRESSION_LIST: {
 		auto &values = ref->Cast<ExpressionListRef>();
-		for (auto &row : values.values) {
-			for (auto &expression : row) {
-				if (expression && !RewritePolicyExpression(*expression, ctx)) {
-					return false;
-				}
-			}
-		}
-		return true;
+		return std::all_of(
+		    values.values.begin(), values.values.end(),
+		    [&](const vector<unique_ptr<ParsedExpression>> &row) { return RewritePolicyExpressions(row, ctx); });
 	}
 	default:
 		ctx.Reject("policy enforcement rejects an unsupported relation source");
@@ -1291,13 +1258,8 @@ bool RewritePolicyTableRef(unique_ptr<TableRef> &ref, PolicyRewriteContext &ctx)
 }
 
 bool IsProtected(const PolicyTableIdentity &identity, PolicyRewriteContext &ctx) {
-	auto is_bound = [&](const string &table_name) {
-		return ctx.Protects(table_name, identity);
-	};
-	return std::any_of(ctx.rap_bindings.begin(), ctx.rap_bindings.end(),
-	                   [&](const QuackapiRowAccessBinding &binding) { return is_bound(binding.table_name); }) ||
-	       std::any_of(ctx.mask_bindings.begin(), ctx.mask_bindings.end(),
-	                   [&](const QuackapiMaskingBinding &binding) { return is_bound(binding.table_name); });
+	return std::any_of(ctx.bindings.tables.begin(), ctx.bindings.tables.end(),
+	                   [&](const string &table_name) { return ctx.Protects(table_name, identity); });
 }
 
 //! A trigger runs with the write that fires it, and its body cannot be rewritten from here, so a body that reaches a
@@ -1362,15 +1324,9 @@ bool CheckWriteTarget(const unique_ptr<TableRef> &target, const vector<TriggerEv
 	return CheckWriteTarget(target->Cast<BaseTableRef>().GetQualifiedName(), events, ctx);
 }
 
-bool RewritePolicyExpressions(vector<unique_ptr<ParsedExpression>> &expressions, PolicyRewriteContext &ctx) {
-	return std::all_of(expressions.begin(), expressions.end(), [&](unique_ptr<ParsedExpression> &expression) {
-		return !expression || RewritePolicyExpression(*expression, ctx);
-	});
-}
-
 bool RewritePolicySet(const unique_ptr<UpdateSetInfo> &set_info, PolicyRewriteContext &ctx) {
-	return !set_info || (RewritePolicyExpressions(set_info->expressions, ctx) &&
-	                     (!set_info->condition || RewritePolicyExpression(*set_info->condition, ctx)));
+	return !set_info ||
+	       (RewritePolicyExpressions(set_info->expressions, ctx) && RewritePolicyExpression(set_info->condition, ctx));
 }
 
 bool RewritePolicyInsert(InsertQueryNode &insert, PolicyRewriteContext &ctx) {
@@ -1384,8 +1340,7 @@ bool RewritePolicyInsert(InsertQueryNode &insert, PolicyRewriteContext &ctx) {
 	}
 	if (insert.on_conflict_info) {
 		auto &conflict = *insert.on_conflict_info;
-		if (!RewritePolicySet(conflict.set_info, ctx) ||
-		    (conflict.condition && !RewritePolicyExpression(*conflict.condition, ctx))) {
+		if (!RewritePolicySet(conflict.set_info, ctx) || !RewritePolicyExpression(conflict.condition, ctx)) {
 			return false;
 		}
 	}
@@ -1407,22 +1362,20 @@ bool RewritePolicyDelete(DeleteQueryNode &del, PolicyRewriteContext &ctx) {
 			return false;
 		}
 	}
-	return (!del.condition || RewritePolicyExpression(*del.condition, ctx)) &&
-	       RewritePolicyExpressions(del.returning_list, ctx);
+	return RewritePolicyExpression(del.condition, ctx) && RewritePolicyExpressions(del.returning_list, ctx);
 }
 
 bool RewritePolicyMerge(MergeQueryNode &merge, PolicyRewriteContext &ctx) {
 	if (!CheckWriteTarget(
 	        merge.target,
 	        {TriggerEventType::INSERT_EVENT, TriggerEventType::UPDATE_EVENT, TriggerEventType::DELETE_EVENT}, ctx) ||
-	    !RewritePolicyTableRef(merge.source, ctx) ||
-	    (merge.join_condition && !RewritePolicyExpression(*merge.join_condition, ctx))) {
+	    !RewritePolicyTableRef(merge.source, ctx) || !RewritePolicyExpression(merge.join_condition, ctx)) {
 		return false;
 	}
 	for (auto &entry : merge.actions) {
 		for (auto &action : entry.second) {
-			if ((action->condition && !RewritePolicyExpression(*action->condition, ctx)) ||
-			    !RewritePolicySet(action->update_info, ctx) || !RewritePolicyExpressions(action->expressions, ctx)) {
+			if (!RewritePolicyExpression(action->condition, ctx) || !RewritePolicySet(action->update_info, ctx) ||
+			    !RewritePolicyExpressions(action->expressions, ctx)) {
 				return false;
 			}
 		}
@@ -1444,11 +1397,11 @@ bool RewritePolicyCopy(CopyInfo &copy, PolicyRewriteContext &ctx) {
 		}
 	}
 	for (auto &option : copy.parsed_options) {
-		if (option.second && !RewritePolicyExpression(*option.second, ctx)) {
+		if (!RewritePolicyExpression(option.second, ctx)) {
 			return false;
 		}
 	}
-	return !copy.file_path_expression || RewritePolicyExpression(*copy.file_path_expression, ctx);
+	return RewritePolicyExpression(copy.file_path_expression, ctx);
 }
 
 bool RewritePolicyStatement(SQLStatement &statement, PolicyRewriteContext &ctx) {
@@ -1512,22 +1465,10 @@ bool RewritePolicyQueryNode(QueryNode &node, PolicyRewriteContext &ctx) {
 		if (select.from_table && !RewritePolicyTableRef(select.from_table, ctx)) {
 			return false;
 		}
-		for (auto &expression : select.select_list) {
-			if (expression && !RewritePolicyExpression(*expression, ctx)) {
-				return false;
-			}
-		}
-		for (auto &expression : select.groups.group_expressions) {
-			if (expression && !RewritePolicyExpression(*expression, ctx)) {
-				return false;
-			}
-		}
-		if ((select.where_clause && !RewritePolicyExpression(*select.where_clause, ctx)) ||
-		    (select.having && !RewritePolicyExpression(*select.having, ctx)) ||
-		    (select.qualify && !RewritePolicyExpression(*select.qualify, ctx))) {
-			return false;
-		}
-		return RewritePolicyModifiers(node, ctx);
+		return RewritePolicyExpressions(select.select_list, ctx) &&
+		       RewritePolicyExpressions(select.groups.group_expressions, ctx) &&
+		       RewritePolicyExpression(select.where_clause, ctx) && RewritePolicyExpression(select.having, ctx) &&
+		       RewritePolicyExpression(select.qualify, ctx) && RewritePolicyModifiers(node, ctx);
 	}
 	case QueryNodeType::SET_OPERATION_NODE: {
 		auto &setop = node.Cast<SetOperationNode>();
@@ -1588,19 +1529,17 @@ string RewritePolicySql(const string &sql, PolicyRewriteContext &ctx) {
 
 //! Parse a handler and put policies into every protected table it reads. A handler that touches none keeps its own
 //! text. Callers receive an explicit error when a statement cannot be inspected or writes to a protected table.
-bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_sql, bool authenticated,
-                                   bool &deny_unauthenticated, string &policy_error, const string &tenant_database,
-                                   bool log_refusal, string &rewritten_sql) {
+string RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_sql, bool authenticated,
+                                     bool &deny_unauthenticated, string &policy_error, const string &tenant_database,
+                                     bool log_refusal) {
 	deny_unauthenticated = false;
 	policy_error.clear();
-	auto &state = QuackapiState::Get(db);
-	auto rap_bindings = state.SnapshotRowAccessBindings();
-	auto mask_bindings = state.SnapshotMaskingBindings();
-	if (rap_bindings.empty() && mask_bindings.empty()) {
-		rewritten_sql = handler_sql;
-		return true;
+	const PolicyBindings bindings(db);
+	if (bindings.tables.empty()) {
+		return handler_sql;
 	}
-	PolicyRewriteContext ctx(db, rap_bindings, mask_bindings, authenticated, tenant_database);
+	string rewritten_sql;
+	PolicyRewriteContext ctx(db, bindings, authenticated, tenant_database);
 	try {
 		if (!QuackapiScript::Is(handler_sql)) {
 			rewritten_sql = RewritePolicySql(handler_sql, ctx);
@@ -1627,26 +1566,23 @@ bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_s
 		deny_unauthenticated = true;
 	}
 	if (policy_error.empty() && !deny_unauthenticated) {
-		return true;
+		return rewritten_sql;
 	}
 	// The client only learns that a policy refused the request; the reason is for whoever wrote the handler.
 	if (log_refusal) {
 		fprintf(stderr, "quackapi: policy refused a handler: %s: %s\n",
 		        policy_error.empty() ? "a protected table needs a login" : policy_error.c_str(), handler_sql.c_str());
 	}
-	rewritten_sql = handler_sql;
-	return true;
+	return handler_sql;
 }
 
 bool QuackapiGetTableReadPolicy(DatabaseInstance &db, const string &table_name, bool authenticated,
                                 const string &tenant_database, QuackapiTablePolicy &policy) {
-	auto &state = QuackapiState::Get(db);
-	auto rap_bindings = state.SnapshotRowAccessBindings();
-	auto mask_bindings = state.SnapshotMaskingBindings();
-	if (rap_bindings.empty() && mask_bindings.empty()) {
+	const PolicyBindings bindings(db);
+	if (bindings.tables.empty()) {
 		return true;
 	}
-	PolicyRewriteContext ctx(db, rap_bindings, mask_bindings, authenticated, tenant_database);
+	PolicyRewriteContext ctx(db, bindings, authenticated, tenant_database);
 	auto parser = Parser::GetBuiltinParser();
 	parser.ParseQuery("SELECT * FROM " + QuackapiQuoteIdentifier(table_name));
 	bool allowed = false;
@@ -1662,13 +1598,11 @@ bool QuackapiGetTableReadPolicy(DatabaseInstance &db, const string &table_name, 
 
 bool QuackapiGetTableWritePolicy(DatabaseInstance &db, const string &table_name, TriggerEventType event,
                                  bool authenticated, const string &tenant_database, QuackapiTablePolicy &policy) {
-	auto &state = QuackapiState::Get(db);
-	auto rap_bindings = state.SnapshotRowAccessBindings();
-	auto mask_bindings = state.SnapshotMaskingBindings();
-	if (rap_bindings.empty() && mask_bindings.empty()) {
+	const PolicyBindings bindings(db);
+	if (bindings.tables.empty()) {
 		return true;
 	}
-	PolicyRewriteContext ctx(db, rap_bindings, mask_bindings, authenticated, tenant_database);
+	PolicyRewriteContext ctx(db, bindings, authenticated, tenant_database);
 	bool allowed = false;
 	ctx.con.context->RunFunctionInTransaction([&]() {
 		auto entry = LookupAsBinder(*ctx.con.context, CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table_name)));
@@ -1695,20 +1629,18 @@ string QuackapiPolicyDenied(bool authenticated) {
 string RewriteHandlerWithPolicies(DatabaseInstance &db, const string &handler_sql, bool authenticated,
                                   bool &deny_unauthenticated, string &policy_error, const string &tenant_database,
                                   bool log_refusal) {
-	string parsed_rewrite;
-	RewriteHandlerWithPoliciesAst(db, handler_sql, authenticated, deny_unauthenticated, policy_error, tenant_database,
-	                              log_refusal, parsed_rewrite);
+	auto rewritten = RewriteHandlerWithPoliciesAst(db, handler_sql, authenticated, deny_unauthenticated, policy_error,
+	                                               tenant_database, log_refusal);
 	if (!deny_unauthenticated && policy_error.empty() && QuackapiRequestDefinitions::CatalogMoved()) {
 		// A request keeps the policies it started with, but not the views, and one may read a protected table by now.
 		const QuackapiLiveDefinitions live;
-		string now;
-		RewriteHandlerWithPoliciesAst(db, handler_sql, authenticated, deny_unauthenticated, policy_error,
-		                              tenant_database, log_refusal, now);
-		if (policy_error.empty() && now != parsed_rewrite) {
+		auto now = RewriteHandlerWithPoliciesAst(db, handler_sql, authenticated, deny_unauthenticated, policy_error,
+		                                         tenant_database, log_refusal);
+		if (policy_error.empty() && now != rewritten) {
 			policy_error = "a policy or a view has changed since the request began";
 		}
 	}
-	return parsed_rewrite;
+	return rewritten;
 }
 
 namespace {
@@ -1733,15 +1665,13 @@ void CheckRename(PlannerExtensionInput &input, BoundStatement &statement) {
 		return;
 	}
 	auto &db = *input.context.db;
-	auto &state = QuackapiState::Get(db);
-	const auto rap_bindings = state.SnapshotRowAccessBindings();
-	const auto mask_bindings = state.SnapshotMaskingBindings();
-	if (rap_bindings.empty() && mask_bindings.empty()) {
+	const PolicyBindings bindings(db);
+	if (bindings.tables.empty()) {
 		return;
 	}
 	if (alter.type == AlterType::ALTER_DATABASE) {
 		const auto &name = alter.GetQualifiedName().Catalog();
-		auto check = [&](const string &table_name) {
+		for (auto &table_name : bindings.tables) {
 			QualifiedName table;
 			string error;
 			if (QualifiedName::TryParse(table_name, table, error) && table.Path().size() == 3 &&
@@ -1751,18 +1681,12 @@ void CheckRename(PlannerExtensionInput &input, BoundStatement &statement) {
 				                            "the table first, and bind it again after the rename",
 				                            name.GetIdentifierName(), table_name);
 			}
-		};
-		for (auto &binding : rap_bindings) {
-			check(binding.table_name);
-		}
-		for (auto &binding : mask_bindings) {
-			check(binding.table_name);
 		}
 		return;
 	}
 	const auto &table = alter.GetQualifiedName();
 	const auto database = table.Catalog().GetIdentifierName();
-	PolicyRewriteContext ctx(db, rap_bindings, mask_bindings, true, QuackapiIsTenantDatabase(database) ? database : "");
+	PolicyRewriteContext ctx(db, bindings, true, QuackapiIsTenantDatabase(database) ? database : "");
 	// By name as well: a table of this very transaction is not visible to the connection of `ctx`.
 	const auto spelled = PolicyTableName(input.context, table.ToString());
 	auto is_bound = [&](const string &table_name) {
@@ -1770,17 +1694,16 @@ void CheckRename(PlannerExtensionInput &input, BoundStatement &statement) {
 	};
 	string policy;
 	ctx.con.context->RunFunctionInTransaction([&]() {
-		for (auto &binding : rap_bindings) {
+		for (auto &binding : bindings.rows) {
 			if (is_bound(binding.table_name) &&
 			    (column.empty() || std::any_of(binding.columns.begin(), binding.columns.end(), [&](const string &name) {
-				     return SameCatalogIdentifier(name, column);
+				     return StringUtil::CIEquals(name, column);
 			     }))) {
 				policy = "row access policy " + QuackapiQuoteIdentifier(binding.policy_name);
 			}
 		}
-		for (auto &binding : mask_bindings) {
-			if (is_bound(binding.table_name) &&
-			    (column.empty() || SameCatalogIdentifier(binding.column_name, column))) {
+		for (auto &binding : bindings.masks) {
+			if (is_bound(binding.table_name) && (column.empty() || StringUtil::CIEquals(binding.column_name, column))) {
 				policy = "masking policy " + QuackapiQuoteIdentifier(binding.policy_name);
 			}
 		}
