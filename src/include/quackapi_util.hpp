@@ -15,6 +15,9 @@
 
 namespace duckdb {
 
+struct ExpressionState;
+class DatabaseInstance;
+
 //! Shared helpers — one definition (not six byte-identical Trims / two JsonEscapes).
 
 //! Trim whitespace and trailing ';'.
@@ -119,6 +122,12 @@ inline void AddNamedParameter(TableFunction &fn, const char *name, const Logical
 	}
 }
 
+//! The value of a named parameter; NULL when the call left it out.
+inline Value NamedArgument(const TableFunctionBindInput &input, const char *name) {
+	auto entry = input.named_parameters.find(name);
+	return entry == input.named_parameters.end() ? Value() : entry->second;
+}
+
 //! Reuse an overload's implementation and typed keyword schema with different positional parameters.
 inline TableFunction WithPositionalArguments(TableFunction fn, vector<LogicalType> arguments) {
 	FunctionSignature signature(std::move(arguments), fn.GetSignature().GetReturnType());
@@ -133,6 +142,16 @@ inline TableFunction WithPositionalArguments(TableFunction fn, vector<LogicalTyp
 inline TableFunction WithoutPositionalArguments(TableFunction fn) {
 	return WithPositionalArguments(std::move(fn), {});
 }
+
+//! Throws the result's error, if it has one.
+unique_ptr<QueryResult> QuackapiChecked(unique_ptr<QueryResult> result);
+//! The values of each row of a result that has been collected.
+vector<vector<Value>> QuackapiRows(QueryResult &result);
+
+//! For a scalar function with effects: one call per row. A NULL among the first `required` arguments gives NULL
+//! without a call.
+void QuackapiCallPerRow(DataChunk &args, ExpressionState &state, Vector &result, idx_t required,
+                        Value (*call)(DatabaseInstance &db, const vector<Value> &arguments));
 
 //! The parts of a path between its slashes, without empty ones.
 vector<string> QuackapiSplitPath(const string &path);

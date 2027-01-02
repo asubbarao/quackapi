@@ -61,20 +61,16 @@ void QuackapiLaneGate::Change(const QuackapiLane &new_lane) {
 	changed.notify_all();
 }
 
-void QuackapiLaneGate::Forget(quackapi_time_t now) {
+quackapi_time_t QuackapiLaneGate::NextStart(quackapi_time_t now) {
 	const auto window = std::chrono::milliseconds(lane.window_ms);
 	while (!recent.empty() && (lane.starts == 0 || recent.front() + window <= now)) {
 		recent.pop_front();
 	}
-}
-
-quackapi_time_t QuackapiLaneGate::NextStart(quackapi_time_t now) {
-	Forget(now);
 	auto next = std::max(now, paused_until);
 	if (lane.starts > 0 && recent.size() >= static_cast<size_t>(lane.starts)) {
 		// After a change to a lower rate, more starts than it allows can be recent.
 		const auto last = recent[recent.size() - static_cast<size_t>(lane.starts)];
-		next = std::max(next, last + std::chrono::milliseconds(lane.window_ms));
+		next = std::max(next, last + window);
 	}
 	return next;
 }
@@ -110,6 +106,18 @@ QuackapiLaneStatus QuackapiLaneGate::Status() const {
 	return status;
 }
 
+bool QuackapiLaneGate::CountStart(quackapi_time_t now, quackapi_time_t &look_again) {
+	look_again = NextStart(now);
+	if (look_again > now) {
+		return false;
+	}
+	if (lane.starts > 0) {
+		recent.push_back(now);
+	}
+	started++;
+	return true;
+}
+
 bool QuackapiLaneGate::TryStart(quackapi_time_t &look_again) {
 	std::lock_guard<std::mutex> guard(mutex);
 	const auto now = std::chrono::steady_clock::now();
@@ -117,30 +125,16 @@ bool QuackapiLaneGate::TryStart(quackapi_time_t &look_again) {
 		look_again = now + LONGEST_WAIT;
 		return false;
 	}
-	look_again = NextStart(now);
-	if (look_again > now) {
+	if (!CountStart(now, look_again)) {
 		return false;
 	}
-	if (lane.starts > 0) {
-		recent.push_back(now);
-	}
 	running++;
-	started++;
 	return true;
 }
 
 bool QuackapiLaneGate::TryStartAgain(quackapi_time_t &look_again) {
 	std::lock_guard<std::mutex> guard(mutex);
-	const auto now = std::chrono::steady_clock::now();
-	look_again = NextStart(now);
-	if (look_again > now) {
-		return false;
-	}
-	if (lane.starts > 0) {
-		recent.push_back(now);
-	}
-	started++;
-	return true;
+	return CountStart(std::chrono::steady_clock::now(), look_again);
 }
 
 void QuackapiLaneGate::End() {
@@ -430,22 +424,14 @@ string ParseRate(const string &value, QuackapiLane &lane) {
 }
 
 string ApplyLaneOption(QuackapiLane &lane, const string &key, const string &value) {
-	auto number = [&](int64_t &target, int32_t least, int32_t most) {
-		int32_t parsed = 0;
-		if (!QuackapiParseWholeNumber(value, parsed) || parsed < least || parsed > most) {
-			return StringUtil::Format("%s must be between %d and %d", key, least, most);
-		}
-		target = parsed;
-		return string();
-	};
 	if (key == "rate") {
 		return ParseRate(value, lane);
 	}
 	if (key == "at_once") {
-		return number(lane.at_once, 1, 10000);
+		return QuackapiParseNumber(key, value, 1, 10000, lane.at_once);
 	}
 	if (key == "retry_refused") {
-		return number(lane.retry_refused, 0, 100);
+		return QuackapiParseNumber(key, value, 0, 100, lane.retry_refused);
 	}
 	return "Unknown LANE option \"" + key + "\" — expected rate, at_once, retry_refused";
 }

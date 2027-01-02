@@ -339,12 +339,12 @@ string ParseWebhook(string &rest, QuackapiWebhook &webhook) {
 	if (!QuackapiConsumeKeyword(rest, "SECRET")) {
 		return "CREATE WEBHOOK <name> [URL '<address>'] SECRET 'whsec_...' [WITH (...)]";
 	}
-	auto secret_error = QuackapiConsumeSecret(rest, "SECRET", webhook.secret);
-	if (!secret_error.empty()) {
-		return secret_error;
+	auto error = QuackapiConsumeSecret(rest, "SECRET", webhook.secret);
+	if (!error.empty()) {
+		return error;
 	}
 	if (QuackapiConsumeKeyword(rest, "WITH")) {
-		auto error = QuackapiConsumeOptions(
+		error = QuackapiConsumeOptions(
 		    rest, [&](const string &key, const string &value) { return ApplyWebhookOption(webhook, key, value); });
 		if (!error.empty()) {
 			return error;
@@ -354,7 +354,7 @@ string ParseWebhook(string &rest, QuackapiWebhook &webhook) {
 		return "Expected WITH (...) after the secret, or end of statement";
 	}
 	if (!webhook.url.empty()) {
-		auto error = CheckAddress(webhook, webhook.url);
+		error = CheckAddress(webhook, webhook.url);
 		if (!error.empty()) {
 			return error;
 		}
@@ -363,13 +363,10 @@ string ParseWebhook(string &rest, QuackapiWebhook &webhook) {
 }
 
 void CreateAttemptsTable(Connection &con) {
-	auto created = con.Query("CREATE TABLE IF NOT EXISTS quackapi_webhook_attempts ("
-	                         "job_id BIGINT NOT NULL, attempt INTEGER NOT NULL, webhook VARCHAR, url VARCHAR, "
-	                         "sent_at TIMESTAMP NOT NULL, status INTEGER, duration_ms DOUBLE, error VARCHAR, "
-	                         "answer VARCHAR)");
-	if (created->HasError()) {
-		created->ThrowError();
-	}
+	QuackapiChecked(con.Query("CREATE TABLE IF NOT EXISTS quackapi_webhook_attempts ("
+	                          "job_id BIGINT NOT NULL, attempt INTEGER NOT NULL, webhook VARCHAR, url VARCHAR, "
+	                          "sent_at TIMESTAMP NOT NULL, status INTEGER, duration_ms DOUBLE, error VARCHAR, "
+	                          "answer VARCHAR)"));
 }
 
 string CreateWebhook(ClientContext &context, QuackapiWebhook &webhook, bool or_replace) {
@@ -418,12 +415,6 @@ string SigningKey(const QuackapiWebhook &webhook, const string &url, const strin
 	                                   : "quackapi webhook endpoint\n" + QuackapiHashParts({url, endpoint}));
 }
 
-using JsonDocument = std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)>;
-
-bool IsJson(const string &text) {
-	return JsonDocument(yyjson_read(text.data(), text.size(), 0), yyjson_doc_free) != nullptr;
-}
-
 int64_t EnqueueMessage(DatabaseInstance &db, const string &name, const string &payload, const string &url,
                        const string &endpoint) {
 	auto webhook = RequireWebhook(db, name);
@@ -438,7 +429,7 @@ int64_t EnqueueMessage(DatabaseInstance &db, const string &name, const string &p
 			throw InvalidInputException("%s", error);
 		}
 	}
-	if (!IsJson(payload)) {
+	if (!QuackapiIsJson(payload)) {
 		throw InvalidInputException("quackapi_send_webhook: the payload must be JSON");
 	}
 	auto &state = QuackapiState::Get(db);
@@ -461,8 +452,13 @@ int64_t EnqueueMessage(DatabaseInstance &db, const string &name, const string &p
 	return job_id;
 }
 
-//! An empty ID would silently give the secret that everybody with the same address has.
-string EndpointArgument(const string &endpoint) {
+//! The endpoint ID at this place, or nothing when the call leaves it out. An empty one would silently give the secret
+//! that everybody with the same address has.
+string EndpointArgument(const vector<Value> &arguments, idx_t place) {
+	if (place >= arguments.size()) {
+		return string();
+	}
+	auto endpoint = StringValue::Get(arguments[place]);
 	if (endpoint.empty()) {
 		throw InvalidInputException("The endpoint ID must not be empty");
 	}
@@ -471,60 +467,28 @@ string EndpointArgument(const string &endpoint) {
 
 //! send_webhook(webhook, payload [, url [, endpoint]])
 void SendWebhookScalar(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &db = *state.GetContext().db;
-	result.SetVectorType(VectorType::FLAT_VECTOR);
-	for (idx_t row = 0; row < args.size(); row++) {
-		state.GetContext().InterruptCheck();
-		vector<string> values;
-		for (idx_t column = 0; column < args.ColumnCount(); column++) {
-			auto value = args.data[column].GetValue(row);
-			if (value.IsNull()) {
-				break;
-			}
-			values.push_back(StringValue::Get(value));
-		}
-		// Like quackapi_enqueue: NULL in, nothing done, NULL out.
-		result.SetValue(
-		    row, values.size() < args.ColumnCount()
-		             ? Value(LogicalType::BIGINT)
-		             : Value::BIGINT(EnqueueMessage(db, values[0], values[1], values.size() > 2 ? values[2] : string(),
-		                                            values.size() > 3 ? EndpointArgument(values[3]) : string())));
-	}
+	QuackapiCallPerRow(args, state, result, args.ColumnCount(), [](DatabaseInstance &db, const vector<Value> &a) {
+		return Value::BIGINT(EnqueueMessage(db, StringValue::Get(a[0]), StringValue::Get(a[1]),
+		                                    a.size() > 2 ? StringValue::Get(a[2]) : string(), EndpointArgument(a, 3)));
+	});
 }
 
 //! webhook_secret(webhook, url [, endpoint])
 void WebhookSecretScalar(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &db = *state.GetContext().db;
-	result.SetVectorType(VectorType::FLAT_VECTOR);
-	for (idx_t row = 0; row < args.size(); row++) {
-		auto name = args.data[0].GetValue(row);
-		auto url = args.data[1].GetValue(row);
-		auto endpoint = args.ColumnCount() > 2 ? args.data[2].GetValue(row) : Value("");
-		if (name.IsNull() || url.IsNull() || endpoint.IsNull()) {
-			result.SetValue(row, Value(LogicalType::VARCHAR));
-			continue;
-		}
-		auto webhook = RequireWebhook(db, StringValue::Get(name));
+	QuackapiCallPerRow(args, state, result, args.ColumnCount(), [](DatabaseInstance &db, const vector<Value> &a) {
+		auto webhook = RequireWebhook(db, StringValue::Get(a[0]));
 		if (!webhook.url.empty()) {
 			throw InvalidInputException("Webhook \"%s\" has a URL, so its secret is the one it was created with",
 			                            webhook.name);
 		}
-		const auto key = SigningKey(webhook, StringValue::Get(url),
-		                            args.ColumnCount() > 2 ? EndpointArgument(StringValue::Get(endpoint)) : string());
-		result.SetValue(row, Value(SECRET_PREFIX + QuackapiBase64Encode(key)));
-	}
+		const auto key = SigningKey(webhook, StringValue::Get(a[1]), EndpointArgument(a, 2));
+		return Value(SECRET_PREFIX + QuackapiBase64Encode(key));
+	});
 }
 
-struct SendResult {
-	int status = 0;
-	//! The first bytes of the answer.
-	string answer;
-	string error;
-};
-
 //! Connects to `ip`, the address that was checked, so a second lookup cannot lead somewhere else.
-SendResult SendPlain(const QuackapiAddress &address, const string &ip, const quackapi_httplib::Headers &headers,
-                     const string &body, int64_t timeout_ms, QuackapiJobLease &lease) {
+void SendPlain(const QuackapiAddress &address, const string &ip, const quackapi_httplib::Headers &headers,
+               const string &body, int64_t timeout_ms, QuackapiJobLease &lease, QuackapiWebhookOutcome &outcome) {
 	quackapi_httplib::Client client(address.host, address.port);
 	client.set_hostname_addr_map({{address.host, ip}});
 	client.set_follow_location(false);
@@ -533,7 +497,6 @@ SendResult SendPlain(const QuackapiAddress &address, const string &ip, const qua
 	client.set_max_timeout(static_cast<time_t>(timeout_ms));
 	// A stop has to wait while the client connects.
 	client.set_connection_timeout(static_cast<time_t>(MinValue<int64_t>(timeout_ms / 1000, MAX_CONNECT_SEC)), 0);
-	SendResult result;
 	idx_t received = 0;
 	quackapi_httplib::Request request;
 	request.method = "POST";
@@ -542,13 +505,13 @@ SendResult SendPlain(const QuackapiAddress &address, const string &ip, const qua
 	request.body = body;
 	request.start_time_ = std::chrono::steady_clock::now();
 	request.response_handler = [&](const quackapi_httplib::Response &response) {
-		result.status = response.status;
+		outcome.status = response.status;
 		return true;
 	};
 	// Only the status matters. Read a short answer, so that the receiver sees a clean end, and give up on a long one.
 	request.content_receiver = [&](const char *data, size_t size, size_t, size_t) {
 		received += size;
-		result.answer.append(data, MinValue<idx_t>(size, KEPT_ANSWER_BYTES - result.answer.size()));
+		outcome.answer.append(data, MinValue<idx_t>(size, KEPT_ANSWER_BYTES - outcome.answer.size()));
 		return received <= MAX_ANSWER_BYTES;
 	};
 	lease.OnStop([&client]() { client.stop(); });
@@ -556,23 +519,21 @@ SendResult SendPlain(const QuackapiAddress &address, const string &ip, const qua
 	lease.OnStop(nullptr);
 	if (response) {
 		// The handler above is not called for an answer without a body.
-		result.status = response->status;
+		outcome.status = response->status;
 	}
-	if (result.status == 0) {
-		result.error = "no answer: " + quackapi_httplib::to_string(response.error());
+	if (outcome.status == 0) {
+		outcome.error = "no answer: " + quackapi_httplib::to_string(response.error());
 	}
-	return result;
 }
 
 //! The HTTP extension looks the host up again. An internal service that a changed answer points to still cannot get
 //! the message: it would have to present a valid certificate for the public host first.
-SendResult SendTls(DatabaseInstance &db, const string &url, const quackapi_httplib::Headers &headers,
-                   const string &body, int64_t timeout_ms) {
-	SendResult result;
+void SendTls(DatabaseInstance &db, const string &url, const quackapi_httplib::Headers &headers, const string &body,
+             int64_t timeout_ms, QuackapiWebhookOutcome &outcome) {
 	auto &http_util = HTTPUtil::Get(db);
 	if (http_util.GetName() == "Built-In") {
-		result.error = "https needs an HTTP client with TLS: LOAD httpfs or curl_httpfs";
-		return result;
+		outcome.error = "https needs an HTTP client with TLS: LOAD httpfs or curl_httpfs";
+		return;
 	}
 	auto params = QuackapiCheckedHttpParams(db, http_util, url, timeout_ms);
 	HTTPHeaders http_headers(db);
@@ -584,12 +545,11 @@ SendResult SendTls(DatabaseInstance &db, const string &url, const quackapi_httpl
 	request.try_request = true;
 	auto response = http_util.Request(request, client);
 	if (!response || response->HasRequestError()) {
-		result.error = "no answer: " + (response ? response->GetRequestError() : string("unknown error"));
-		return result;
+		outcome.error = "no answer: " + (response ? response->GetRequestError() : string("unknown error"));
+		return;
 	}
-	result.status = static_cast<int>(response->status);
-	result.answer = response->body.substr(0, KEPT_ANSWER_BYTES);
-	return result;
+	outcome.status = static_cast<int>(response->status);
+	outcome.answer = response->body.substr(0, KEPT_ANSWER_BYTES);
 }
 
 } // namespace
@@ -601,9 +561,8 @@ QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobL
 		outcome.error = error;
 		return outcome;
 	};
-	auto &text = lease.delivery.payload;
 	// Numbers stay the text they are: a double would lose digits of a large or exact one.
-	JsonDocument document(yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free);
+	auto document = QuackapiReadJson(lease.delivery.payload);
 	auto root = document ? yyjson_doc_get_root(document.get()) : nullptr;
 	auto name = yyjson_obj_get(root, "webhook");
 	auto message_url = yyjson_obj_get(root, "url");
@@ -640,9 +599,7 @@ QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobL
 		return outcome;
 	}
 
-	size_t body_size = 0;
-	std::unique_ptr<char, decltype(&free)> written(yyjson_val_write(payload, 0, &body_size), free);
-	const string body(written.get(), body_size);
+	const auto body = QuackapiWriteJson(payload);
 
 	// The same id for every attempt lets the receiver drop repeats; the creation time keeps it unique when a new
 	// database file starts its job numbers again.
@@ -671,16 +628,17 @@ QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobL
 	}
 	const auto timeout_ms = webhook.timeout_sec * 1000;
 	const auto started = std::chrono::steady_clock::now();
-	auto result = address.https ? SendTls(db, url, headers, body, timeout_ms)
-	                            : SendPlain(address, ip, headers, body, timeout_ms, lease);
+	if (address.https) {
+		SendTls(db, url, headers, body, timeout_ms, outcome);
+	} else {
+		SendPlain(address, ip, headers, body, timeout_ms, lease, outcome);
+	}
 	outcome.duration_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-	outcome.status = result.status;
-	outcome.answer = std::move(result.answer);
-	outcome.delivered = result.status >= 200 && result.status < 300;
-	if (!outcome.delivered) {
-		outcome.error = result.status == 0 ? result.error : "the receiver answered " + std::to_string(result.status);
+	outcome.delivered = outcome.status >= 200 && outcome.status < 300;
+	if (!outcome.delivered && outcome.status != 0) {
+		outcome.error = "the receiver answered " + std::to_string(outcome.status);
 		// 410 Gone is how a receiver says that it wants no more messages.
-		outcome.retry = result.status != 410;
+		outcome.retry = outcome.status != 410;
 	}
 	return outcome;
 }
@@ -693,27 +651,14 @@ void QuackapiLogWebhookAttempt(DatabaseInstance &db, const QuackapiDelivery &del
 		CreateAttemptsTable(con);
 	}
 	const auto text = [](const string &value) {
-		return value.empty() ? Value(LogicalType::VARCHAR) : Value(QuackapiValidUtf8(value));
+		return QuackapiTextOrNull(QuackapiValidUtf8(value));
 	};
-	auto stored = con.Query("INSERT INTO quackapi_webhook_attempts VALUES (?, ?, ?, ?, " QUACKAPI_UTC_NOW
-	                        " - to_microseconds(?), ?, ?, ?, ?)",
-	                        Value::BIGINT(delivery.job_id), Value::INTEGER(delivery.attempt), text(outcome.webhook),
-	                        text(outcome.url), Value::BIGINT(static_cast<int64_t>(outcome.duration_ms * 1000)),
-	                        outcome.status == 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(outcome.status),
-	                        Value::DOUBLE(outcome.duration_ms), text(outcome.error), text(outcome.answer));
-	if (stored->HasError()) {
-		stored->ThrowError();
-	}
-}
-
-idx_t QuackapiPurgeWebhookAttempts(Connection &con, idx_t limit) {
-	auto purged = con.Query("DELETE FROM quackapi_webhook_attempts WHERE rowid IN (SELECT a.rowid FROM "
-	                        "quackapi_webhook_attempts a ANTI JOIN quackapi_jobs j ON j.id = a.job_id LIMIT " +
-	                        std::to_string(limit) + ") RETURNING 1");
-	if (purged->HasError()) {
-		purged->ThrowError();
-	}
-	return purged->RowCount();
+	QuackapiChecked(con.Query("INSERT INTO quackapi_webhook_attempts VALUES (?, ?, ?, ?, " QUACKAPI_UTC_NOW
+	                          " - to_microseconds(?), ?, ?, ?, ?)",
+	                          Value::BIGINT(delivery.job_id), Value::INTEGER(delivery.attempt), text(outcome.webhook),
+	                          text(outcome.url), Value::BIGINT(static_cast<int64_t>(outcome.duration_ms * 1000)),
+	                          outcome.status == 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(outcome.status),
+	                          Value::DOUBLE(outcome.duration_ms), text(outcome.error), text(outcome.answer)));
 }
 
 ParserExtension WebhookDdlParserExtension() {

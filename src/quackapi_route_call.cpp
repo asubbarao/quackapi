@@ -100,11 +100,7 @@ bool BuildRequest(const QuackapiRouteCall &tool, yyjson_val *arguments, quackapi
 	call.method = tool.route.method;
 	call.path.clear();
 	call.target.clear();
-	auto segments = StringUtil::Split(tool.route.pattern, '/');
-	for (auto &segment : segments) {
-		if (segment.empty()) {
-			continue;
-		}
+	for (auto &segment : QuackapiSplitPath(tool.route.pattern)) {
 		string text = segment, name;
 		bool rest_of_path = false;
 		if (QuackapiPathCapture(segment, name, rest_of_path)) {

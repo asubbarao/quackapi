@@ -25,6 +25,7 @@
 
 #include "quackapi_lane.hpp"
 #include "quackapi_hook.hpp"
+#include "quackapi_http_fetch.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_process.hpp"
 #include "quackapi_query_log.hpp"
@@ -191,6 +192,15 @@ bool LoadsCode(const string &variable) {
 	return false;
 }
 
+struct RunArguments {
+	Value args;
+	Value input;
+	Value timeout;
+	Value directory;
+	Value environment;
+	Value lane;
+};
+
 struct RunCall {
 	QuackapiProgram program;
 	//! Why it cannot be started, for values that may come from a client.
@@ -200,10 +210,9 @@ struct RunCall {
 	//! Where it takes a turn before it starts, if anywhere.
 	std::shared_ptr<QuackapiLaneGate> lane;
 
-	void Read(ClientContext &context, const Value &args, const Value &input, const Value &timeout,
-	          const Value &directory, const Value &environment, const Value &lane_name) {
-		lane = QuackapiUseLane(context, lane_name).turn;
-		auto &children = ListValue::GetChildren(args);
+	void Read(ClientContext &context, const RunArguments &given) {
+		lane = QuackapiUseLane(context, given.lane).turn;
+		auto &children = ListValue::GetChildren(given.args);
 		if (children.empty() || children[0].IsNull()) {
 			throw InvalidInputException("quackapi_run needs the name of a program as its first argument");
 		}
@@ -220,26 +229,26 @@ struct RunCall {
 				return;
 			}
 		}
-		if (!input.IsNull()) {
-			if (input.type().id() != LogicalTypeId::VARCHAR && input.type().id() != LogicalTypeId::BLOB) {
-				throw InvalidInputException("stdin must be VARCHAR or BLOB, not %s", input.type().ToString());
+		if (!given.input.IsNull()) {
+			if (given.input.type().id() != LogicalTypeId::VARCHAR && given.input.type().id() != LogicalTypeId::BLOB) {
+				throw InvalidInputException("stdin must be VARCHAR or BLOB, not %s", given.input.type().ToString());
 			}
-			program.input = StringValue::Get(input);
+			program.input = StringValue::Get(given.input);
 		}
-		if (!timeout.IsNull()) {
-			timeout_ms = timeout.GetValue<int64_t>();
+		if (!given.timeout.IsNull()) {
+			timeout_ms = given.timeout.GetValue<int64_t>();
 			if (timeout_ms <= 0) {
 				throw InvalidInputException("timeout_ms must be > 0");
 			}
 		}
-		if (!directory.IsNull()) {
-			program.directory = StringValue::Get(directory);
+		if (!given.directory.IsNull()) {
+			program.directory = StringValue::Get(given.directory);
 			if (program.directory.empty() || program.directory.find('\0') != string::npos) {
 				problem = "could not start: cwd is empty or has a NUL byte";
 				return;
 			}
 		}
-		ReadEnvironment(environment);
+		ReadEnvironment(given.environment);
 	}
 
 private:
@@ -282,25 +291,11 @@ private:
 	}
 };
 
-idx_t MaxOutputBytes(ClientContext &context) {
-	int64_t timeout_ms = 0;
-	int64_t max_bytes = 0;
-	Value setting;
-	if (!QuackapiGetServingBudget(context, timeout_ms, max_bytes)) {
-		context.TryGetCurrentSetting("quackapi_max_response_bytes", setting);
-		max_bytes = setting.GetValue<int64_t>();
-	}
-	if (max_bytes <= 0) {
-		throw InvalidInputException("quackapi_max_response_bytes must be > 0");
-	}
-	return NumericCast<idx_t>(max_bytes);
-}
-
 //! Why a program was ended before it was done.
 enum class RunEnd : uint8_t { NONE, TIMEOUT, OUTPUT_TOO_LARGE, QUERY_ENDED };
 
 //! Runs one call to its end. `output` returns false for more than it may hold. Throws nothing for what the program
-//! does.
+//! does, and InterruptException when the query ended first.
 struct RunOutcome {
 	RunEnd end = RunEnd::NONE;
 	int exit_code = -1;
@@ -321,8 +316,7 @@ RunOutcome RunProgram(ClientContext &context, const RunCall &call, Clock::time_p
 	};
 	QuackapiLaneTurn turn;
 	if (call.lane && !QuackapiWaitForTurn(call.lane, query_deadline, query_ended, turn)) {
-		outcome.end = RunEnd::QUERY_ENDED;
-		return outcome;
+		throw InterruptException();
 	}
 	const auto started = Clock::now();
 	auto deadline = Clock::time_point::max();
@@ -352,6 +346,9 @@ RunOutcome RunProgram(ClientContext &context, const RunCall &call, Clock::time_p
 	};
 	watch.has_room = has_room;
 	process.Run(call.program.input, watch);
+	if (outcome.end == RunEnd::QUERY_ENDED) {
+		throw InterruptException();
+	}
 	if (outcome.end == RunEnd::NONE) {
 		outcome.exit_code = process.ExitCode();
 		if (outcome.exit_code < 0) {
@@ -388,9 +385,6 @@ vector<Value> RunToReceipt(ClientContext &context, const RunCall &call, Clock::t
 		    return true;
 	    },
 	    []() { return true; });
-	if (outcome.end == RunEnd::QUERY_ENDED) {
-		throw InterruptException();
-	}
 	if (outcome.end == RunEnd::OUTPUT_TOO_LARGE) {
 		outcome.error = "output is larger than quackapi_max_response_bytes";
 	}
@@ -407,7 +401,7 @@ vector<Value> RunToReceipt(ClientContext &context, const RunCall &call, Clock::t
 //! One program after another. A handler has one row, and more at once would let one query start thousands.
 void RunScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
-	const auto max_bytes = MaxOutputBytes(context);
+	const auto max_bytes = QuackapiMaxResponseBytes(context);
 	const auto deadline = QuackapiContextDeadline(context);
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	for (idx_t i = 0; i < args.size(); i++) {
@@ -418,8 +412,8 @@ void RunScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 			continue;
 		}
 		RunCall call;
-		call.Read(context, arguments, args.data[1].GetValue(i), args.data[2].GetValue(i), args.data[3].GetValue(i),
-		          args.data[4].GetValue(i), args.data[5].GetValue(i));
+		call.Read(context, {arguments, args.data[1].GetValue(i), args.data[2].GetValue(i), args.data[3].GetValue(i),
+		                    args.data[4].GetValue(i), args.data[5].GetValue(i)});
 		result.SetValue(i, Value::STRUCT(ReceiptType(), RunToReceipt(context, call, deadline, nullptr, max_bytes)));
 	}
 }
@@ -429,45 +423,31 @@ void RunScalar(DataChunk &args, ExpressionState &state, Vector &result) {
 //===--------------------------------------------------------------------===//
 
 struct RunBindData : public TableFunctionData {
-	Value args;
-	Value input;
-	Value timeout;
-	Value directory;
-	Value environment;
-	Value lane;
+	RunArguments arguments;
 
 	unique_ptr<FunctionData> Copy() const override {
 		return make_uniq<RunBindData>(*this);
 	}
-	RunCall Call(ClientContext &context) const {
-		RunCall call;
-		call.Read(context, args, input, timeout, directory, environment, lane);
-		return call;
-	}
 };
 
 unique_ptr<RunBindData> ReadCall(TableFunctionBindInput &input) {
-	auto bind = make_uniq<RunBindData>();
-	bind->args = input.inputs[0];
-	if (bind->args.IsNull()) {
+	if (input.inputs[0].IsNull()) {
 		throw InvalidInputException("the arguments of quackapi_run must not be NULL");
 	}
-	auto option = [&](const char *name) {
-		auto entry = input.named_parameters.find(name);
-		return entry == input.named_parameters.end() ? Value() : entry->second;
-	};
-	bind->input = option("stdin");
-	bind->timeout = option("timeout_ms");
-	bind->directory = option("cwd");
-	bind->environment = option("env");
-	bind->lane = option("lane");
+	auto bind = make_uniq<RunBindData>();
+	bind->arguments = {input.inputs[0],
+	                   NamedArgument(input, "stdin"),
+	                   NamedArgument(input, "timeout_ms"),
+	                   NamedArgument(input, "cwd"),
+	                   NamedArgument(input, "env"),
+	                   NamedArgument(input, "lane")};
 	return bind;
 }
 
 class ReceiptRun : public QuackapiBackgroundScan {
 public:
 	ReceiptRun(ClientContext &context, RunCall call_p) : call(std::move(call_p)) {
-		const auto max_bytes = MaxOutputBytes(context);
+		const auto max_bytes = QuackapiMaxResponseBytes(context);
 		const auto deadline = QuackapiContextDeadline(context);
 		Start([this, &context, max_bytes, deadline]() {
 			receipt = RunToReceipt(context, call, deadline, &abandoned, max_bytes);
@@ -492,7 +472,7 @@ struct OutputLine {
 class LinesRun : public QuackapiBackgroundScan {
 public:
 	LinesRun(ClientContext &context, RunCall call_p) : call(std::move(call_p)) {
-		const auto max_bytes = MaxOutputBytes(context);
+		const auto max_bytes = QuackapiMaxResponseBytes(context);
 		// Not QuackapiContextDeadline(): a streamed answer has one for each piece, which interrupts the query.
 		const auto deadline = QueryDeadline(context);
 		Start([this, &context, max_bytes, deadline]() { Produce(context, max_bytes, deadline); });
@@ -586,9 +566,6 @@ private:
 			    std::lock_guard<std::mutex> guard(mutex);
 			    return waiting_bytes < MAX_WAITING_BYTES;
 		    });
-		if (outcome.end == RunEnd::QUERY_ENDED) {
-			throw InterruptException();
-		}
 		if (outcome.end == RunEnd::OUTPUT_TOO_LARGE) {
 			outcome.error = "a line is longer than quackapi_max_response_bytes";
 		}
@@ -611,7 +588,9 @@ private:
 
 template <class RUN>
 unique_ptr<GlobalTableFunctionState> StartRun(ClientContext &context, TableFunctionInitInput &input) {
-	return make_uniq<RUN>(context, input.bind_data->Cast<RunBindData>().Call(context));
+	RunCall call;
+	call.Read(context, input.bind_data->Cast<RunBindData>().arguments);
+	return make_uniq<RUN>(context, std::move(call));
 }
 
 void AddOptions(TableFunction &function) {

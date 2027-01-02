@@ -354,6 +354,12 @@ string QuackapiParseFlag(const string &key, const string &value, bool &flag) {
 	return string();
 }
 
+string QuackapiParseNumber(const string &key, const string &value, int32_t least, int32_t most, int32_t &number) {
+	return QuackapiParseWholeNumber(value, number) && number >= least && number <= most
+	           ? string()
+	           : StringUtil::Format("%s must be between %d and %d", key, least, most);
+}
+
 string QuackapiParseDuration(const string &raw, const QuackapiDurationRule &rule, int64_t &milliseconds) {
 	const string noun = rule.noun;
 	auto text = QuackapiTrim(raw);
