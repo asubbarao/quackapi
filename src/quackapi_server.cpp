@@ -2204,13 +2204,6 @@ bool HasTrailingSlash(const string &path) {
 	return path.size() > 1 && path.back() == '/';
 }
 
-string StripTrailingSlash(const string &path) {
-	if (HasTrailingSlash(path)) {
-		return path.substr(0, path.size() - 1);
-	}
-	return path;
-}
-
 //! A decoded request path as the path of a Location header. One slash between segments: a path
 //! that starts with two is another host to a browser. Bytes with a meaning in a URL are encoded.
 string EncodeLocationPath(const string &path) {
@@ -2310,6 +2303,11 @@ bool IsMoreSpecific(const string &left, const string &right) {
 		return result;
 	};
 	return kinds(left) < kinds(right);
+}
+
+//! Of a route and a stream that both answer a request, a route on the same path wins.
+bool StreamWins(const QuackapiRoute *route, const QuackapiStream *stream) {
+	return stream && (!route || IsMoreSpecific(stream->pattern, route->pattern));
 }
 
 //! The route or stream that answers this method and path. Null when there is none.
@@ -2791,15 +2789,6 @@ case_insensitive_map_t<string> StreamProvidedParams(const quackapi_httplib::Requ
 	provided["trace_id"] = trace.trace_id;
 	provided["span_id"] = trace.span_id;
 	return provided;
-}
-
-bool MethodListContains(const vector<string> &list, const string &method) {
-	for (auto &s : list) {
-		if (s == method) {
-			return true;
-		}
-	}
-	return false;
 }
 
 } // namespace
@@ -3439,7 +3428,7 @@ QuackapiRouteCaller QuackapiHttpServer::RouteCaller(DatabaseInstance &db, bool k
 		auto route = FindMostSpecific(*routes, method, path, captures);
 		// A WebSocket stream has a method of its own.
 		auto stream = FindMostSpecific(*streams, method, path, captures);
-		if (stream && (!route || IsMoreSpecific(stream->pattern, route->pattern))) {
+		if (StreamWins(route, stream)) {
 			return false;
 		}
 		return (route ? route->name : string()) == route_name;
@@ -3601,9 +3590,7 @@ void QuackapiInProcessRequest(DatabaseInstance &db, const string &method, const 
 		headers_out->clear();
 		for (auto &h : res.headers) {
 			// First value wins for MAP (SQLLogic asserts one value).
-			if (headers_out->find(h.first) == headers_out->end()) {
-				(*headers_out)[h.first] = h.second;
-			}
+			headers_out->emplace(h.first, h.second);
 		}
 	}
 }
@@ -5622,51 +5609,47 @@ bool QuackapiHttpServer::ServeBuiltInRoute(QuackapiRequestRun &run) {
 			}
 			return run.Finish();
 		}
-		if (req.path == "/healthz") {
-			route_name = "healthz";
-			route_path = "/healthz";
-			// Readiness: verify the DB handle can run a trivial query.
-			string version = "unknown";
-			bool ready = false;
-			try {
-				Connection con(*db);
-				auto resq = con.Query("SELECT version()");
-				if (!resq->HasError()) {
-					auto chunk = resq->Fetch();
-					if (chunk && chunk->size() > 0 && !chunk->GetValue(0, 0).IsNull()) {
-						version = chunk->GetValue(0, 0).ToString();
-						ready = true;
-					}
+		route_name = "healthz";
+		route_path = "/healthz";
+		// Readiness: verify the DB handle can run a trivial query.
+		string version = "unknown";
+		bool ready = false;
+		try {
+			Connection con(*db);
+			auto resq = con.Query("SELECT version()");
+			if (!resq->HasError()) {
+				const auto value = OnlyValue(*resq);
+				if (!value.IsNull()) {
+					version = value.ToString();
+					ready = true;
 				}
-			} catch (...) {
-				ready = false;
 			}
-			auto uptime_sec =
-			    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started_at).count();
-			auto telemetry_status = SnapshotTelemetryStatus();
-			auto access_log_overflow_count = AccessLogOverflowCount();
-			if (ready) {
-				// Surface active outbound HTTP client + reason so operators /
-				// readiness probes can confirm batteries applied. auto fallback
-				// is never silent: reason=curl_httpfs_unavailable when httplib.
-				const string http_client =
-				    options.http_client_active.empty() ? string("httplib") : options.http_client_active;
-				SetJson(
-				    res, 200,
-				    StringUtil::Format(
-				        "{\"status\":\"ok\",\"version\":\"%s\",\"uptime_sec\":%lld,"
-				        "\"request_id_source\":\"%s\",\"http_client\":\"%s\","
-				        "\"http_client_reason\":\"%s\",\"access_log_overflow_count\":%llu,"
-				        "\"telemetry\":%s}",
-				        QuackapiJsonEscape(version), (long long)uptime_sec,
-				        QuackapiJsonEscape(options.request_id_source.empty() ? "uuidv7" : options.request_id_source),
-				        QuackapiJsonEscape(http_client), QuackapiJsonEscape(options.http_client_reason),
-				        (unsigned long long)access_log_overflow_count, TelemetryHealthJson(telemetry_status)));
-			} else {
-				SetJson(res, 503, "{\"status\":\"not_ready\",\"detail\":\"database handle check failed\"}");
-			}
-			return run.Finish();
+		} catch (...) {
+			ready = false;
 		}
+		auto uptime_sec =
+		    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started_at).count();
+		auto telemetry_status = SnapshotTelemetryStatus();
+		auto access_log_overflow_count = AccessLogOverflowCount();
+		if (ready) {
+			// Surface active outbound HTTP client + reason so operators /
+			// readiness probes can confirm batteries applied. auto fallback
+			// is never silent: reason=curl_httpfs_unavailable when httplib.
+			const string http_client =
+			    options.http_client_active.empty() ? string("httplib") : options.http_client_active;
+			SetJson(res, 200,
+			        StringUtil::Format("{\"status\":\"ok\",\"version\":\"%s\",\"uptime_sec\":%lld,"
+			                           "\"request_id_source\":\"uuidv7\",\"http_client\":\"%s\","
+			                           "\"http_client_reason\":\"%s\",\"access_log_overflow_count\":%llu,"
+			                           "\"telemetry\":%s}",
+			                           QuackapiJsonEscape(version), (long long)uptime_sec,
+			                           QuackapiJsonEscape(http_client), QuackapiJsonEscape(options.http_client_reason),
+			                           (unsigned long long)access_log_overflow_count,
+			                           TelemetryHealthJson(telemetry_status)));
+		} else {
+			SetJson(res, 503, "{\"status\":\"not_ready\",\"detail\":\"database handle check failed\"}");
+		}
+		return run.Finish();
 	}
 
 	if (ServeGraphql(run)) {
@@ -5739,7 +5722,7 @@ static string PreflightCors(const vector<QuackapiRoute> &routes, const vector<Qu
 		route = FindMostSpecific(routes, "GET", req.path, captures);
 		stream = FindMostSpecific(streams, "GET", req.path, captures);
 	}
-	if (stream && (!route || IsMoreSpecific(stream->pattern, route->pattern))) {
+	if (StreamWins(route, stream)) {
 		return stream->cors;
 	}
 	return route ? route->cors : string();
@@ -5758,8 +5741,21 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 	// when both register the same path+method.
 	auto &match = run.match;
 	auto &stream_match = run.stream_match;
-	bool path_matched_other_method = false;
 	vector<string> methods_for_path;
+	auto has_method = [&](const string &method) {
+		return std::find(methods_for_path.begin(), methods_for_path.end(), method) != methods_for_path.end();
+	};
+	auto add_method = [&](const string &method) {
+		if (!has_method(method)) {
+			methods_for_path.push_back(method);
+		}
+	};
+	// For Allow. HEAD is answered wherever GET is.
+	auto add_head = [&]() {
+		if (has_method("GET")) {
+			add_method("HEAD");
+		}
+	};
 	auto &qa_state = QuackapiState::Get(*db);
 	// Live shared views — no per-request deep copy of the full registry.
 	auto routes = qa_state.LiveRoutes();
@@ -5771,13 +5767,8 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 	for (auto &route : *routes) {
 		vector<std::pair<string, string>> captures;
 		if (MatchPattern(route.pattern, req.path, captures)) {
-			if (!MethodListContains(methods_for_path, route.method)) {
-				// Collect unique methods (order: first seen).
-				methods_for_path.push_back(route.method);
-			}
-			if (route.method != req.method) {
-				path_matched_other_method = true;
-			} else if (!best || !IsMoreSpecific(best->pattern, route.pattern)) {
+			add_method(route.method);
+			if (route.method == req.method && (!best || !IsMoreSpecific(best->pattern, route.pattern))) {
 				best = &route;
 				match.path_params = std::move(captures);
 			}
@@ -5792,13 +5783,9 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 			continue;
 		}
 		if (MatchPattern(stream.pattern, req.path, captures)) {
-			if (!MethodListContains(methods_for_path, stream.method)) {
-				methods_for_path.push_back(stream.method);
-			}
-			if (stream.method != req.method) {
-				path_matched_other_method = true;
-			} else if ((!best || IsMoreSpecific(stream.pattern, best->pattern)) &&
-			           (!stream_match.matched || IsMoreSpecific(stream.pattern, stream_match.stream.pattern))) {
+			add_method(stream.method);
+			if (stream.method == req.method && (!best || IsMoreSpecific(stream.pattern, best->pattern)) &&
+			    (!stream_match.matched || IsMoreSpecific(stream.pattern, stream_match.stream.pattern))) {
 				// An ordinary route on the same path wins.
 				stream_match.matched = true;
 				stream_match.stream = stream;
@@ -5810,12 +5797,11 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 		match.matched = true;
 		match.route = best;
 	}
-	path_matched_other_method = path_matched_other_method && !match.matched && !stream_match.matched;
 	// Auto-HEAD: if HEAD and no explicit HEAD route, reuse what answers GET.
 	if (!match.matched && !stream_match.matched && req.method == "HEAD") {
 		auto route = FindMostSpecific(*routes, "GET", req.path, match.path_params);
 		auto stream = FindMostSpecific(*streams, "GET", req.path, stream_match.path_params);
-		if (stream && (!route || IsMoreSpecific(stream->pattern, route->pattern))) {
+		if (StreamWins(route, stream)) {
 			stream_match.matched = true;
 			stream_match.stream = *stream;
 		} else if (route) {
@@ -5823,7 +5809,8 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 			match.route = route;
 		}
 	}
-	if (!match.matched && !stream_match.matched && !websocket_path) {
+	const bool found = match.matched || stream_match.matched;
+	if (!found && !websocket_path) {
 		run.statics = qa_state.LiveStatics();
 		for (auto &folder : *run.statics) {
 			if (folder.Covers(req.path)) {
@@ -5838,8 +5825,8 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 	QuackapiMount mount;
 	// A path with routes for other methods goes there too, so that they can move over one by one. The preflight of
 	// such a path is answered here.
-	bool mounted = !match.matched && !stream_match.matched && (req.method != "OPTIONS" || methods_for_path.empty()) &&
-	               qa_state.FindMount(req.path, mount);
+	bool mounted =
+	    !found && (req.method != "OPTIONS" || methods_for_path.empty()) && qa_state.FindMount(req.path, mount);
 	if (mounted && run.static_folder) {
 		// The longer path wins. On the same one, a folder has the files that exist and the mount the rest.
 		const auto &folder = *run.static_folder;
@@ -5860,7 +5847,7 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 	} else if (req.method == "OPTIONS") {
 		run.route_cors = PreflightCors(*routes, *streams, req);
 	}
-	if (!mounted && !match.matched && !stream_match.matched && run.static_folder && run.route_cors.empty()) {
+	if (!mounted && !found && run.static_folder && run.route_cors.empty()) {
 		run.route_cors = run.static_folder->cors;
 	}
 	// Synthetic quackapi_request calls arrive with an already-buffered body, so
@@ -5886,21 +5873,16 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 		if (folder_path && methods_for_path.empty()) {
 			methods_for_path.push_back("GET");
 		}
-		if (!methods_for_path.empty() || path_matched_other_method) {
-			if (MethodListContains(methods_for_path, "GET") && !MethodListContains(methods_for_path, "HEAD")) {
-				methods_for_path.push_back("HEAD");
-			}
+		if (!methods_for_path.empty()) {
+			add_head();
 			if (!AnswersCors(run.route_cors)) {
 				// Match Starlette/FastAPI default: OPTIONS is not allowed.
 				res.set_header("Allow", StringUtil::Join(methods_for_path, ", "));
 				return run.Refuse(405, "Method Not Allowed");
 			}
-			if (!MethodListContains(methods_for_path, "OPTIONS")) {
-				methods_for_path.push_back("OPTIONS");
-			}
-			string allow = StringUtil::Join(methods_for_path, ", ");
+			add_method("OPTIONS");
 			res.status = 204;
-			res.set_header("Allow", allow);
+			res.set_header("Allow", StringUtil::Join(methods_for_path, ", "));
 			res.body.clear();
 			return run.Finish();
 		}
@@ -5908,46 +5890,32 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 		return run.Refuse(404, "Not Found");
 	}
 
-	if (!match.matched && !stream_match.matched && websocket_path) {
+	if (!found && websocket_path) {
 		res.set_header("Upgrade", "websocket");
 		// For a client that did ask, but for another version (RFC 6455, 4.4).
 		res.set_header("Sec-WebSocket-Version", "13");
 		return run.Refuse(426, "Upgrade Required: this path is a WebSocket stream, and takes version 13");
 	}
 
-	if (!match.matched && !stream_match.matched) {
+	if (!found) {
 		// Starlette redirect_slashes: if the alternate trailing-slash form would
 		// match a registered route or stream, 307 to that path (preserve query).
 		// Built-in docs paths already accept both forms above.
-		if (!path_matched_other_method && methods_for_path.empty() && req.path != "/") {
-			string alt_path;
-			if (HasTrailingSlash(req.path)) {
-				alt_path = StripTrailingSlash(req.path);
-			} else {
-				alt_path = req.path + "/";
-			}
-			bool alt_matches = false;
+		if (methods_for_path.empty() && req.path != "/") {
+			const auto alt_path = HasTrailingSlash(req.path) ? req.path.substr(0, req.path.size() - 1) : req.path + "/";
+			vector<std::pair<string, string>> captures;
 			// Between a folder /contact/ and a route POST /contact, a redirect would go back and forth.
 			const bool may_be_file = run.static_folder && (req.method == "GET" || req.method == "HEAD");
-			for (auto &route : *routes) {
-				vector<std::pair<string, string>> captures;
-				if ((may_be_file && route.method != "GET" && route.method != "HEAD") ||
-				    !MatchPattern(route.pattern, alt_path, captures)) {
-					continue;
-				}
-				// Any method registration is enough to redirect (Starlette).
-				alt_matches = true;
-				break;
-			}
-			if (!alt_matches) {
-				for (auto &stream : *streams) {
-					vector<std::pair<string, string>> captures;
-					if (MatchPattern(stream.pattern, alt_path, captures)) {
-						alt_matches = true;
-						break;
-					}
-				}
-			}
+			// Any method registration is enough to redirect (Starlette).
+			const bool alt_matches =
+			    std::any_of(routes->begin(), routes->end(),
+			                [&](const QuackapiRoute &route) {
+				                return (!may_be_file || route.method == "GET" || route.method == "HEAD") &&
+				                       MatchPattern(route.pattern, alt_path, captures);
+			                }) ||
+			    std::any_of(streams->begin(), streams->end(), [&](const QuackapiStream &stream) {
+				    return MatchPattern(stream.pattern, alt_path, captures);
+			    });
 			if (alt_matches) {
 				string location = EncodeLocationPath(alt_path);
 				string qs = quackapi_httplib::detail::params_to_query_str(req.params);
@@ -5978,14 +5946,11 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 		if (folder_path && methods_for_path.empty()) {
 			methods_for_path.push_back("GET");
 		}
-		if (path_matched_other_method || !methods_for_path.empty()) {
-			// Ensure HEAD is advertised when GET is registered.
-			if (MethodListContains(methods_for_path, "GET") && !MethodListContains(methods_for_path, "HEAD")) {
-				methods_for_path.push_back("HEAD");
-			}
+		if (!methods_for_path.empty()) {
+			add_head();
 			// Only advertise OPTIONS when CORS is on (preflight is accepted).
-			if (!options.cors_origins.empty() && !MethodListContains(methods_for_path, "OPTIONS")) {
-				methods_for_path.push_back("OPTIONS");
+			if (!options.cors_origins.empty()) {
+				add_method("OPTIONS");
 			}
 			res.set_header("Allow", StringUtil::Join(methods_for_path, ", "));
 			SetDetail(res, 405, "Method Not Allowed");
@@ -6005,278 +5970,249 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 	auto &db = run.db;
 	auto &route_name = run.route_name;
 	auto &route_path = run.route_path;
-	auto &match = run.match;
-	auto &stream_match = run.stream_match;
-
-	// ---- CREATE STREAM (SSE) path ----
-	if (!match.matched && stream_match.matched) {
-		route_name = stream_match.stream.name;
-		route_path = stream_match.stream.pattern;
-		run.live_request.Matched(route_name, route_path);
-		auto access = std::make_shared<QuackapiStreamAccess>();
-		run.auth_result = &access->auth;
-		try {
-			auto headers = CollectHeaders(req);
-			// Before the credentials are checked: a scheme that changes meanwhile ends the stream.
-			access->auth_version = QuackapiState::Get(*db).AuthVersion(stream_match.stream.require_auth);
-			access->auth = Authenticate(*db, stream_match.stream.require_auth, req, headers, stream_match.stream.cors,
-			                            stream_match.stream.auth_optional);
-			if (!QuackapiAuthorize(access->auth, stream_match.stream.require_scope, route_name)) {
-				SetAuthError(res, access->auth);
-				return run.Finish();
-			}
-			access->authenticated = !access->auth.anonymous;
-			if (!OpenStream(*db, stream_match.stream, req, stream_match.path_params, run.request_id, *access, res,
-			                run.own_answer)) {
-				return run.Finish();
-			}
-			run.let_in = true;
-			// Until the stream is installed, FinishRequest() ends it; afterwards its last event does.
-			run.after_middleware = [this, db, access, &res]() {
-				CloseStream(*db, *access, res.status);
-				return true;
-			};
-			bool policy_denied = false;
-			string stream_policy_error;
-			const auto stream_sql =
-			    RewriteHandlerWithPolicies(*db, stream_match.stream.handler_sql, access->authenticated, policy_denied,
-			                               stream_policy_error, access->auth.tenant_database);
-			if (policy_denied || !stream_policy_error.empty()) {
-				return run.Refuse(403, QuackapiPolicyDenied(access->authenticated));
-			}
-			// HEAD: headers only — do not install a long-lived provider.
-			if (req.method == "HEAD") {
-				res.status = 200;
-				res.set_header("Content-Type", "text/event-stream");
-				res.set_header("Cache-Control", "no-cache");
-				res.set_header("X-Accel-Buffering", "no");
-				res.body.clear();
-				return run.Finish();
-			}
-
-			access->stream = stream_match.stream;
-			access->sql = stream_sql;
-
-			// Bind path + query (+ Last-Event-ID → $last_id) before installing provider.
-			auto con = make_shared_ptr<Connection>(*db);
-			con->context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
-			QuackapiQueryDeadline initial_deadline(*con, options.query_timeout_ms);
-			run.live_request.Querying(initial_deadline);
-			QuackapiSetServingBudget(*con, options.query_timeout_ms, options.max_response_bytes);
-			QuackapiSetNesting(*con, options.nesting);
-			QuackapiEnterTenant(*con, access->auth.tenant_database);
-			auto prepared = con->Prepare(stream_sql);
-			if (prepared->HasError()) {
-				SetInternalError(options, res, prepared->GetError());
-				return run.Finish();
-			}
-
-			auto provided = StreamProvidedParams(req, stream_match.path_params, run.request_id, run.trace);
-			// A browser that reconnects asks for the same address as before, so the header is the newer of the two.
-			string last_event_id;
-			if (FindHeaderValue(headers, "Last-Event-ID", last_event_id) && !last_event_id.empty()) {
-				provided["last_id"] = last_event_id;
-			}
-
-			// Optional last_id: missing → SQL NULL so WHERE id > $last_id works with COALESCE.
-			identifier_map_t<BoundParameterData> named_values;
-			string err_json;
-			if (!BindStreamParams(*prepared, stream_match.stream.pattern, provided, {"last_id"}, access->auth.claims,
-			                      named_values, err_json)) {
-				return run.FinishWith(422, err_json);
-			}
-
-			// Prove the first execute works before committing to chunked transfer.
-			auto first_result = prepared->Execute(named_values);
-			if (first_result->HasError()) {
-				first_result->GetErrorObject().Throw();
-			}
-
-			struct SseProviderState {
-				shared_ptr<Connection> con;
-				string handler_sql;
-				identifier_map_t<BoundParameterData> named_values;
-				int64_t interval_ms = 0;
-				std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
-				//! The id of the last event sent.
-				Value last_id;
-				unique_ptr<PreparedStatement> prepared;
-				unique_ptr<QueryResult> result;
-				bool need_execute = false;
-				bool closed = false;
-				int64_t query_timeout_ms = 30000;
-				idx_t max_bytes = 0;
-				idx_t sent_bytes = 0;
-				int64_t rows_sent = 0;
-				//! Held until the stream ends.
-				shared_ptr<void> place;
-			};
-			auto state = make_shared_ptr<SseProviderState>();
-			if (server) {
-				state->place = TakeStreamPlace();
-				if (!state->place) {
-					return run.Refuse(503, "Too many open streams");
-				}
-			}
-			state->con = con;
-			state->handler_sql = stream_sql;
-			state->query_timeout_ms = options.query_timeout_ms;
-			state->max_bytes = options.max_response_bytes;
-			state->named_values = std::move(named_values);
-			state->interval_ms = stream_match.stream.interval_ms;
-			// Carry the first execution into the provider; never execute side effects twice.
-			state->prepared = std::move(prepared);
-			state->result = std::move(first_result);
-
-			res.status = 200;
-			res.set_header("Cache-Control", "no-cache");
-			res.set_header("X-Accel-Buffering", "no");
-			// CORS before provider install — headers already on res when provider runs.
-			ApplyCorsHeaders(req, res, stream_match.stream.cors);
-
-			res.set_header("X-Request-ID", run.request_id);
-			run.after_middleware = nullptr;
-			StartStreaming(run.live_request);
-			res.set_chunked_content_provider(
-			    "text/event-stream",
-			    [this, state, access](size_t /*offset*/, quackapi_httplib::DataSink &sink) -> bool {
-				    if (state->closed || access->Expired() || (server && !is_running.load()) ||
-				        QuackapiServingScope::Cancelled()) {
-					    sink.done();
-					    return true;
-				    }
-				    try {
-					    QuackapiQueryDeadline deadline(*state->con, state->query_timeout_ms);
-					    QuackapiServingScope::Querying(deadline);
-					    if (state->need_execute) {
-						    // Each run is a request of its own: a reload that changes a view and the policy behind it
-						    // must not come between the look at one and the use of the other.
-						    const QuackapiRequestDefinitions definitions(definition_gate, options.nesting.depth > 0);
-						    if (access->Changed(*state->con->context->db)) {
-							    sink.done();
-							    return true;
-						    }
-						    BindLastId(state->named_values, state->last_id);
-						    state->result = state->prepared->Execute(state->named_values);
-						    if (state->result->HasError()) {
-							    fprintf(stderr, "quackapi stream execute error: %s\n",
-							            state->result->GetError().c_str());
-							    state->closed = true;
-							    return false;
-						    }
-						    state->need_execute = false;
-					    }
-
-					    auto chunk = state->result->Fetch();
-					    if (!chunk || chunk->size() == 0) {
-						    state->result.reset();
-						    if (state->interval_ms <= 0) {
-							    state->closed = true;
-							    sink.done();
-							    return true;
-						    }
-						    // Something now and then, although there is no event: proxies close a connection that is
-						    // silent, and only sending shows that a client is gone when it could not say so.
-						    auto break_silence = [&]() {
-							    const auto now = std::chrono::steady_clock::now();
-							    if (now - state->last_write < QUACKAPI_SSE_SILENCE) {
-								    return true;
-							    }
-							    state->last_write = now;
-							    return sink.write(":\n\n", 3);
-						    };
-						    if (!break_silence()) {
-							    state->closed = true;
-							    return false;
-						    }
-						    // Polling interval: sleep then re-run SELECT (compose cron-style).
-						    // Split sleep so disconnect can surface via write fail next loop.
-						    auto remaining = state->interval_ms;
-						    while (remaining > 0) {
-							    auto step = remaining > 100 ? 100 : remaining;
-							    std::this_thread::sleep_for(std::chrono::milliseconds(step));
-							    remaining -= step;
-							    if (QuackapiServingScope::Cancelled()) {
-								    return true; // the next call ends the stream
-							    }
-							    if ((server && !is_running.load()) || !sink.is_writable() || !break_silence()) {
-								    state->closed = true;
-								    return false;
-							    }
-							    if (access->Expired()) {
-								    return true; // the next call ends the stream
-							    }
-						    }
-						    state->need_execute = true;
-						    return true;
-					    }
-
-					    vector<idx_t> columns(chunk->ColumnCount());
-					    std::iota(columns.begin(), columns.end(), idx_t(0));
-					    const auto names = QuackapiNames(state->result->GetNames());
-					    const auto id_column = EventIdColumn(names);
-					    QuackapiRowWriter writer(QuackapiRowFormat::EVENT, names, state->result->GetTypes(), columns);
-					    writer.SetChunk(*chunk);
-					    string buf;
-					    for (idx_t row = 0; row < chunk->size(); row++) {
-						    writer.AppendRow(row, buf);
-						    buf += '\n';
-						    if (id_column != names.size()) {
-							    auto id = chunk->GetValue(id_column, row);
-							    state->last_id = id.IsNull() ? state->last_id : id;
-						    }
-						    if (state->sent_bytes + buf.size() > state->max_bytes) {
-							    state->closed = true;
-							    return false;
-						    }
-					    }
-					    state->sent_bytes += buf.size();
-					    state->last_write = std::chrono::steady_clock::now();
-					    state->rows_sent += static_cast<int64_t>(chunk->size());
-					    if (!buf.empty() && !sink.write(buf.data(), buf.size())) {
-						    state->closed = true;
-						    return false;
-					    }
-					    return true;
-				    } catch (std::exception &ex) {
-					    fprintf(stderr, "quackapi stream provider exception: %s\n", ErrorData(ex).Message().c_str());
-					    state->closed = true;
-					    return false;
-				    } catch (...) {
-					    fprintf(stderr, "quackapi stream provider: unknown exception\n");
-					    state->closed = true;
-					    return false;
-				    }
-			    },
-			    [this, state, access, req, entry = QuackapiRequestEntry(run)](bool /*success*/) mutable {
-				    try {
-					    if (state->con) {
-						    state->con->Interrupt();
-					    }
-				    } catch (...) {
-				    }
-				    state->result.reset();
-				    state->prepared.reset();
-				    state->closed = true;
-				    CloseStream(*state->con->context->db, *access, 200);
-				    quackapi_httplib::Response completed;
-				    completed.status = 200;
-				    completed.set_header("Content-Length", std::to_string(state->sent_bytes));
-				    entry.rows_out = state->rows_sent;
-				    EmitAccessLog(MakeRequestRecord(req, completed, entry, options));
-			    });
-			// Not finished here — CORS already applied; provider owns body.
-			return true;
-		} catch (std::exception &ex) {
-			SetFailure(options, res, ex);
-			return run.Finish();
-		} catch (...) {
-			SetInternalError(options, res, "unknown exception");
+	auto &path_params = run.stream_match.path_params;
+	auto &stream = run.stream_match.stream;
+	if (run.match.matched || !run.stream_match.matched) {
+		return false;
+	}
+	route_name = stream.name;
+	route_path = stream.pattern;
+	run.live_request.Matched(route_name, route_path);
+	auto access = std::make_shared<QuackapiStreamAccess>();
+	run.auth_result = &access->auth;
+	try {
+		auto headers = CollectHeaders(req);
+		// Before the credentials are checked: a scheme that changes meanwhile ends the stream.
+		access->auth_version = QuackapiState::Get(*db).AuthVersion(stream.require_auth);
+		access->auth = Authenticate(*db, stream.require_auth, req, headers, stream.cors, stream.auth_optional);
+		if (!QuackapiAuthorize(access->auth, stream.require_scope, route_name)) {
+			SetAuthError(res, access->auth);
 			return run.Finish();
 		}
-	}
+		access->authenticated = !access->auth.anonymous;
+		if (!OpenStream(*db, stream, req, path_params, run.request_id, *access, res, run.own_answer)) {
+			return run.Finish();
+		}
+		run.let_in = true;
+		// Until the stream is installed, FinishRequest() ends it; afterwards its last event does.
+		run.after_middleware = [this, db, access, &res]() {
+			CloseStream(*db, *access, res.status);
+			return true;
+		};
+		bool policy_denied = false;
+		string stream_policy_error;
+		access->sql = RewriteHandlerWithPolicies(*db, stream.handler_sql, access->authenticated, policy_denied,
+		                                         stream_policy_error, access->auth.tenant_database);
+		if (policy_denied || !stream_policy_error.empty()) {
+			return run.Refuse(403, QuackapiPolicyDenied(access->authenticated));
+		}
+		// HEAD: headers only — do not install a long-lived provider.
+		if (req.method == "HEAD") {
+			res.status = 200;
+			res.set_header("Content-Type", "text/event-stream");
+			res.set_header("Cache-Control", "no-cache");
+			res.set_header("X-Accel-Buffering", "no");
+			res.body.clear();
+			return run.Finish();
+		}
 
-	return false;
+		access->stream = stream;
+
+		// Bind path + query (+ Last-Event-ID → $last_id) before installing provider.
+		auto con = make_shared_ptr<Connection>(*db);
+		con->context->registered_state->GetOrCreate<QuackapiHttpRequestState>("quackapi.http_request");
+		QuackapiQueryDeadline initial_deadline(*con, options.query_timeout_ms);
+		run.live_request.Querying(initial_deadline);
+		QuackapiSetServingBudget(*con, options.query_timeout_ms, options.max_response_bytes);
+		QuackapiSetNesting(*con, options.nesting);
+		QuackapiEnterTenant(*con, access->auth.tenant_database);
+		auto prepared = con->Prepare(access->sql);
+		if (prepared->HasError()) {
+			SetInternalError(options, res, prepared->GetError());
+			return run.Finish();
+		}
+
+		auto provided = StreamProvidedParams(req, path_params, run.request_id, run.trace);
+		// A browser that reconnects asks for the same address as before, so the header is the newer of the two.
+		string last_event_id;
+		if (FindHeaderValue(headers, "Last-Event-ID", last_event_id) && !last_event_id.empty()) {
+			provided["last_id"] = last_event_id;
+		}
+
+		// Optional last_id: missing → SQL NULL so WHERE id > $last_id works with COALESCE.
+		identifier_map_t<BoundParameterData> named_values;
+		string err_json;
+		if (!BindStreamParams(*prepared, stream.pattern, provided, {"last_id"}, access->auth.claims, named_values,
+		                      err_json)) {
+			return run.FinishWith(422, err_json);
+		}
+
+		// Prove the first execute works before committing to chunked transfer.
+		auto first_result = prepared->Execute(named_values);
+		if (first_result->HasError()) {
+			first_result->GetErrorObject().Throw();
+		}
+
+		struct SseProviderState {
+			shared_ptr<Connection> con;
+			identifier_map_t<BoundParameterData> named_values;
+			std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
+			//! The id of the last event sent.
+			Value last_id;
+			unique_ptr<PreparedStatement> prepared;
+			unique_ptr<QueryResult> result;
+			bool need_execute = false;
+			idx_t sent_bytes = 0;
+			int64_t rows_sent = 0;
+			//! Held until the stream ends.
+			shared_ptr<void> place;
+		};
+		auto state = make_shared_ptr<SseProviderState>();
+		if (server) {
+			state->place = TakeStreamPlace();
+			if (!state->place) {
+				return run.Refuse(503, "Too many open streams");
+			}
+		}
+		state->con = con;
+		state->named_values = std::move(named_values);
+		// Carry the first execution into the provider; never execute side effects twice.
+		state->prepared = std::move(prepared);
+		state->result = std::move(first_result);
+
+		res.status = 200;
+		res.set_header("Cache-Control", "no-cache");
+		res.set_header("X-Accel-Buffering", "no");
+		// CORS before provider install — headers already on res when provider runs.
+		ApplyCorsHeaders(req, res, stream.cors);
+
+		res.set_header("X-Request-ID", run.request_id);
+		run.after_middleware = nullptr;
+		StartStreaming(run.live_request);
+		res.set_chunked_content_provider(
+		    "text/event-stream",
+		    [this, state, access](size_t /*offset*/, quackapi_httplib::DataSink &sink) -> bool {
+			    if (access->Expired() || !is_running.load() || QuackapiServingScope::Cancelled()) {
+				    sink.done();
+				    return true;
+			    }
+			    try {
+				    QuackapiQueryDeadline deadline(*state->con, options.query_timeout_ms);
+				    QuackapiServingScope::Querying(deadline);
+				    if (state->need_execute) {
+					    // Each run is a request of its own: a reload that changes a view and the policy behind it
+					    // must not come between the look at one and the use of the other.
+					    const QuackapiRequestDefinitions definitions(definition_gate, options.nesting.depth > 0);
+					    if (access->Changed(*state->con->context->db)) {
+						    sink.done();
+						    return true;
+					    }
+					    BindLastId(state->named_values, state->last_id);
+					    state->result = state->prepared->Execute(state->named_values);
+					    if (state->result->HasError()) {
+						    fprintf(stderr, "quackapi stream execute error: %s\n", state->result->GetError().c_str());
+						    return false;
+					    }
+					    state->need_execute = false;
+				    }
+
+				    auto chunk = state->result->Fetch();
+				    if (!chunk || chunk->size() == 0) {
+					    state->result.reset();
+					    if (access->stream.interval_ms <= 0) {
+						    sink.done();
+						    return true;
+					    }
+					    // Something now and then, although there is no event: proxies close a connection that is
+					    // silent, and only sending shows that a client is gone when it could not say so.
+					    auto break_silence = [&]() {
+						    const auto now = std::chrono::steady_clock::now();
+						    if (now - state->last_write < QUACKAPI_SSE_SILENCE) {
+							    return true;
+						    }
+						    state->last_write = now;
+						    return sink.write(":\n\n", 3);
+					    };
+					    if (!break_silence()) {
+						    return false;
+					    }
+					    // Polling interval: sleep then re-run SELECT (compose cron-style).
+					    // Split sleep so disconnect can surface via write fail next loop.
+					    auto remaining = access->stream.interval_ms;
+					    while (remaining > 0) {
+						    auto step = remaining > 100 ? 100 : remaining;
+						    std::this_thread::sleep_for(std::chrono::milliseconds(step));
+						    remaining -= step;
+						    if (QuackapiServingScope::Cancelled()) {
+							    return true; // the next call ends the stream
+						    }
+						    if (!is_running.load() || !sink.is_writable() || !break_silence()) {
+							    return false;
+						    }
+						    if (access->Expired()) {
+							    return true; // the next call ends the stream
+						    }
+					    }
+					    state->need_execute = true;
+					    return true;
+				    }
+
+				    vector<idx_t> columns(chunk->ColumnCount());
+				    std::iota(columns.begin(), columns.end(), idx_t(0));
+				    const auto names = QuackapiNames(state->result->GetNames());
+				    const auto id_column = EventIdColumn(names);
+				    QuackapiRowWriter writer(QuackapiRowFormat::EVENT, names, state->result->GetTypes(), columns);
+				    writer.SetChunk(*chunk);
+				    string buf;
+				    for (idx_t row = 0; row < chunk->size(); row++) {
+					    writer.AppendRow(row, buf);
+					    buf += '\n';
+					    if (id_column != names.size()) {
+						    auto id = chunk->GetValue(id_column, row);
+						    state->last_id = id.IsNull() ? state->last_id : id;
+					    }
+					    if (state->sent_bytes + buf.size() > static_cast<idx_t>(options.max_response_bytes)) {
+						    return false;
+					    }
+				    }
+				    state->sent_bytes += buf.size();
+				    state->last_write = std::chrono::steady_clock::now();
+				    state->rows_sent += static_cast<int64_t>(chunk->size());
+				    if (!buf.empty() && !sink.write(buf.data(), buf.size())) {
+					    return false;
+				    }
+				    return true;
+			    } catch (std::exception &ex) {
+				    fprintf(stderr, "quackapi stream provider exception: %s\n", ErrorData(ex).Message().c_str());
+				    return false;
+			    } catch (...) {
+				    fprintf(stderr, "quackapi stream provider: unknown exception\n");
+				    return false;
+			    }
+		    },
+		    [this, state, access, req, entry = QuackapiRequestEntry(run)](bool /*success*/) mutable {
+			    try {
+				    state->con->Interrupt();
+			    } catch (...) {
+			    }
+			    state->result.reset();
+			    state->prepared.reset();
+			    CloseStream(*state->con->context->db, *access, 200);
+			    quackapi_httplib::Response completed;
+			    completed.status = 200;
+			    completed.set_header("Content-Length", std::to_string(state->sent_bytes));
+			    entry.rows_out = state->rows_sent;
+			    EmitAccessLog(MakeRequestRecord(req, completed, entry, options));
+		    });
+		// Not finished here — CORS already applied; provider owns body.
+		return true;
+	} catch (std::exception &ex) {
+		SetFailure(options, res, ex);
+		return run.Finish();
+	} catch (...) {
+		SetInternalError(options, res, "unknown exception");
+		return run.Finish();
+	}
 }
 
 //! All workers hang, and so do earlier requests of this route. A database that accepts connections and never answers

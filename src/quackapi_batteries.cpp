@@ -527,14 +527,6 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 	return summary;
 }
 
-void ProbeQuackapiRequestIdSource(DatabaseInstance &db, QuackapiServeOptions &opts) {
-	// Request IDs are always core uuidv7 generated in C++ (see NextRequestId).
-	// Never INSTALL/LOAD/SELECT tsid at serve or per request — that path added
-	// a full SQL round-trip to every HTTP handler for no correctness gain.
-	(void)db;
-	opts.request_id_source = "uuidv7";
-}
-
 void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptions &opts) {
 	auto &state = QuackapiState::Get(db);
 	// Not while a file is being loaded, which would lose them.

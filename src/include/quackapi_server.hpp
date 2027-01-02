@@ -230,11 +230,6 @@ struct QuackapiServeOptions {
 	//! "curl_httpfs_unavailable" when auto fell back (never silent).
 	string http_client_reason;
 
-	//! Request-id source for X-Request-ID. Always **uuidv7** (C++ core, no SQL)
-	//! so the hot path never pays a SELECT per request. Probe may still record
-	//! "tsid" only if an operator forces a future path; default is uuidv7.
-	string request_id_source;
-
 	// --- Compression (auto by default) ---
 	//! AUTO honors Accept-Encoding; GZIP/ZSTD restrict the negotiated coding.
 	QuackapiCompressionMode compression = QuackapiCompressionMode::AUTO;
@@ -652,10 +647,6 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 //! reserved names). When opts.health_routes is false, drops those reserved
 //! routes so a prior serve(true) → stop → serve(false) does not leave them.
 void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptions &opts);
-
-//! Probe community tsid extension once; set opts.request_id_source to "tsid" or
-//! "uuidv7". Compose-only (LOAD); never fails serve.
-void ProbeQuackapiRequestIdSource(DatabaseInstance &db, QuackapiServeOptions &opts);
 
 //! TCP connect probe: true when host:port accepts a connection (any HTTP
 //! response, including 404). Used by quackapi_wait for readiness.

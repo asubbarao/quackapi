@@ -759,8 +759,6 @@ static void ServeExec(ClientContext &context, TableFunctionInput &data_p, DataCh
 	// Apply DuckDB SETs / logging / resource guards (overridable, never unsafe).
 	// Outbound client: auto prefers curl_httpfs (loud fallback); curl requires it.
 	ApplyQuackapiServerDefaults(context, opts);
-	// Compose request_id source: community tsid if LOADable, else core uuidv7.
-	ProbeQuackapiRequestIdSource(*context.db, opts);
 	// Auto-register /health + /healthz into the route registry (listed by routes()).
 	RegisterQuackapiHealthRoutes(*context.db, opts);
 
