@@ -41,10 +41,6 @@ struct GraphqlParameters {
 	throw GraphqlException(message, GraphqlLocation(), GRAPHQL_BAD_USER_INPUT);
 }
 
-string Text(yyjson_val *value) {
-	return string(yyjson_get_str(value), yyjson_get_len(value));
-}
-
 GraphqlValue FromJson(yyjson_val *json) {
 	GraphqlValue value;
 	value.from_json = true;
@@ -52,7 +48,7 @@ GraphqlValue FromJson(yyjson_val *json) {
 	yyjson_val *name, *item;
 	if (yyjson_is_str(json)) {
 		value.kind = GraphqlValueKind::STRING;
-		value.text = Text(json);
+		value.text = QuackapiJsonString(json);
 	} else if (yyjson_is_raw(json)) {
 		// The number as written, so that a DECIMAL keeps every digit.
 		value.text = string(yyjson_get_raw(json), yyjson_get_len(json));
@@ -68,7 +64,7 @@ GraphqlValue FromJson(yyjson_val *json) {
 	} else if (yyjson_is_obj(json)) {
 		value.kind = GraphqlValueKind::OBJECT;
 		yyjson_obj_foreach(json, index, count, name, item) {
-			value.fields.emplace_back(Text(name), FromJson(item));
+			value.fields.emplace_back(QuackapiJsonString(name), FromJson(item));
 		}
 	}
 	return value;
@@ -117,16 +113,12 @@ GraphqlParameters ReadParameters(const GraphqlHttpRequest &request) {
 		if (!yyjson_is_obj(root)) {
 			BadRequest("The request body must be a JSON object with a \"query\". Batches are not supported.");
 		}
-		auto query = yyjson_obj_get(root, "query");
-		if (yyjson_is_str(query)) {
-			result.query = Text(query);
-		}
+		result.query = QuackapiJsonString(yyjson_obj_get(root, "query"));
 		auto name = yyjson_obj_get(root, "operationName");
-		if (yyjson_is_str(name)) {
-			result.operation_name = Text(name);
-		} else if (name && !yyjson_is_null(name)) {
+		if (name && !yyjson_is_null(name) && !yyjson_is_str(name)) {
 			BadRequest("\"operationName\" must be a string.");
 		}
+		result.operation_name = QuackapiJsonString(name);
 		read_variables(yyjson_obj_get(root, "variables"));
 	}
 	if (result.query.empty()) {
@@ -245,7 +237,7 @@ string SchemaJson(const GraphqlSchema &schema, const string &mode, const string 
 	}
 	json += ",\"tables\":{";
 	for (idx_t i = 0; i < schema.tables.size(); i++) {
-		json += (i ? "," : "") + GraphqlQuoteJson(schema.tables[i].name) + ":[";
+		json += (i ? "," : "") + GraphqlQuoteJson(schema.tables[i].shape.name) + ":[";
 		auto &columns = schema.tables[i].shape.columns;
 		for (idx_t c = 0; c < columns.size(); c++) {
 			json += (c ? "," : "") + GraphqlQuoteJson(columns[c].name);
@@ -333,16 +325,11 @@ vector<string> GraphqlAllTables(ClientContext &context) {
 	              "SELECT view_name FROM duckdb_views() WHERE database_name = current_database() AND "
 	              "schema_name = 'main' AND NOT internal AND NOT temporary ORDER BY 1");
 	if (result->HasError()) {
-		result->GetErrorObject().Throw();
+		result->ThrowError();
 	}
 	vector<string> names;
-	while (auto chunk = result->Fetch()) {
-		if (chunk->size() == 0) {
-			break;
-		}
-		for (idx_t row = 0; row < chunk->size(); row++) {
-			names.push_back(chunk->GetValue(0, row).ToString());
-		}
+	for (auto &row : *result) {
+		names.push_back(row.GetValue<string>(0));
 	}
 	return names;
 }

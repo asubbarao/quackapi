@@ -657,9 +657,9 @@ string GraphqlTypeRef::ToString() const {
 	return (IsList() ? "[" + item[0].ToString() + "]" : name) + (non_null ? "!" : "");
 }
 
-const GraphqlValue *GraphqlValue::Find(const string &field) const {
-	for (auto &entry : fields) {
-		if (entry.first == field) {
+const GraphqlValue *GraphqlFindValue(const vector<std::pair<string, GraphqlValue>> &values, const string &name) {
+	for (auto &entry : values) {
+		if (entry.first == name) {
 			return &entry.second;
 		}
 	}
@@ -709,15 +709,6 @@ string GraphqlValue::ToJson() const {
 	default:
 		return ToString();
 	}
-}
-
-const GraphqlDefinition *GraphqlDocument::FindFragment(const string &name) const {
-	for (auto &fragment : fragments) {
-		if (fragment.name == name) {
-			return &fragment;
-		}
-	}
-	return nullptr;
 }
 
 GraphqlDocument GraphqlParse(const string &text) {

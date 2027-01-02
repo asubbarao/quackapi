@@ -174,13 +174,12 @@ string ParseTableList(string &rest, Listed listed, bool allow_writes, vector<Qua
 }
 
 bool ParseNumber(const string &text, idx_t maximum, idx_t &number) {
-	Value value;
-	if (text.empty() || text.find_first_not_of("0123456789") != string::npos ||
-	    !QuackapiTryCast(Value(text), LogicalType::UBIGINT, value)) {
+	int32_t whole = 0;
+	if (!QuackapiParseWholeNumber(text, whole) || whole <= 0) {
 		return false;
 	}
-	number = value.GetValue<uint64_t>();
-	return number > 0 && number <= maximum;
+	number = static_cast<idx_t>(whole);
+	return number <= maximum;
 }
 
 string ApplyRouteOption(QuackapiGraphqlRoute &route, const string &key, const string &value) {
@@ -225,22 +224,19 @@ string ParseGraphqlRoute(string &rest, QuackapiGraphqlRoute &route) {
 		return "CREATE GRAPHQL ROUTE: expected at least one table name";
 	}
 	error = ParseTableList(rest, Listed::BOTH, true, route.tables);
+	if (!error.empty()) {
+		return "CREATE GRAPHQL ROUTE: " + error;
+	}
 	QuackapiClausesSeen seen;
-	while (error.empty() && !rest.empty()) {
+	while (!rest.empty()) {
 		error = seen.Repeats(rest);
 		if (!error.empty()) {
 			return error;
 		}
 		if (QuackapiConsumeKeyword(rest, "REQUIRE")) {
 			error = QuackapiConsumeName(rest, "REQUIRE", route.require_auth);
-			if (!error.empty()) {
-				return error;
-			}
 		} else if (QuackapiConsumeKeyword(rest, "SCOPE")) {
 			error = QuackapiConsumeScopes(rest, route.require_scope);
-			if (!error.empty()) {
-				return error;
-			}
 		} else if (QuackapiConsumeKeyword(rest, "LIMIT")) {
 			if (!ParseNumber(QuackapiConsumeToken(rest), MAX_LIMIT, route.limit)) {
 				return "LIMIT must be between 1 and " + std::to_string(MAX_LIMIT);
@@ -248,11 +244,15 @@ string ParseGraphqlRoute(string &rest, QuackapiGraphqlRoute &route) {
 		} else if (QuackapiConsumeKeyword(rest, "WITH")) {
 			error = QuackapiConsumeOptions(
 			    rest, [&](const string &key, const string &value) { return ApplyRouteOption(route, key, value); });
+			error = error.empty() ? error : "CREATE GRAPHQL ROUTE: " + error;
 		} else {
 			return "Unexpected trailing content after GRAPHQL ROUTE: " + rest;
 		}
+		if (!error.empty()) {
+			return error;
+		}
 	}
-	return error.empty() ? error : "CREATE GRAPHQL ROUTE: " + error;
+	return string();
 }
 
 //! <table> (<column> [, ...])

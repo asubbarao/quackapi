@@ -35,7 +35,6 @@ constexpr idx_t MAX_MUTATIONS = 100;
 constexpr idx_t MAX_ROUTE_CALLS = 20;
 
 using Shape = QuackapiJsonShape;
-//! Numbers stay as written, so that a DECIMAL keeps every digit.
 //! A SQL expression and how its value is written.
 struct Part {
 	string sql;
@@ -194,7 +193,7 @@ private:
 		auto &type = schema.Get(type_name);
 		vector<string> conditions;
 		for (auto &field : filter.fields) {
-			auto &input = *type.FindInput(field.first);
+			auto &input = *GraphqlFind(type.inputs, field.first);
 			if (field.second.IsNull()) {
 				continue;
 			}
@@ -234,10 +233,13 @@ private:
 	                         vector<string> &conditions) {
 		auto &column = Table(table).shape.columns[column_index];
 		for (auto &entry : filter.fields) {
-			auto &input = *type.FindInput(entry.first);
+			auto &input = *GraphqlFind(type.inputs, entry.first);
 			CountCondition(entry.second.location);
+			if (entry.second.IsNull()) {
+				Fail(GraphqlQuoteJson(column.name) + " cannot be compared with null. Use isnull instead.",
+				     entry.second.location);
+			}
 			vector<string> values;
-			bool has_null = entry.second.IsNull();
 			if (entry.second.kind == GraphqlValueKind::LIST) {
 				for (auto &item : entry.second.items) {
 					values.push_back(item.text);
@@ -248,10 +250,6 @@ private:
 				}
 			} else {
 				values.push_back(entry.second.text);
-			}
-			if (has_null) {
-				Fail(GraphqlQuoteJson(column.name) + " cannot be compared with null. Use isnull instead.",
-				     entry.second.location);
 			}
 			auto problem = QuackapiCheckFilter(context, column, input.filter, values);
 			if (!problem.message.empty()) {
@@ -271,12 +269,7 @@ private:
 		if (!filter || filter->IsNull()) {
 			return "true";
 		}
-		for (auto &argument : selected.field->arguments) {
-			if (argument.name == "where") {
-				return Condition(*filter, argument.type.name, table, 0);
-			}
-		}
-		return "true";
+		return Condition(*filter, ArgumentType(selected, "where"), table, 0);
 	}
 
 	string EqualsKey(idx_t table, idx_t column_index, const GraphqlValue &value) {
@@ -313,7 +306,7 @@ private:
 			auto &type = schema.Get(ArgumentType(selected, "order_by"));
 			for (auto &item : sent->items) {
 				for (auto &entry : item.fields) {
-					auto column = type.FindInput(entry.first)->column;
+					auto column = GraphqlFind(type.inputs, entry.first)->column;
 					if (entry.second.IsNull() || !ordered.insert(column).second) {
 						continue;
 					}
@@ -347,14 +340,9 @@ private:
 		return result;
 	}
 
+	//! The type of an argument that was sent.
 	static const string &ArgumentType(const GraphqlSelected &selected, const char *name) {
-		static const string NONE;
-		for (auto &argument : selected.field->arguments) {
-			if (argument.name == name) {
-				return argument.type.BaseName();
-			}
-		}
-		return NONE;
+		return GraphqlFind(selected.field->arguments, name)->type.BaseName();
 	}
 
 	idx_t PagingNumber(const GraphqlSelected &selected, const char *name, idx_t otherwise, idx_t maximum) {
@@ -673,10 +661,10 @@ private:
 						add("count(*)", Direction(entry.second));
 						continue;
 					}
-					auto &columns = schema.Get(type.FindInput(entry.first)->type.name);
-					auto &function = group.FindField(entry.first)->function;
+					auto &columns = schema.Get(GraphqlFind(type.inputs, entry.first)->type.name);
+					auto &function = GraphqlFind(group.fields, entry.first)->function;
 					for (auto &direction : entry.second.fields) {
-						auto column = columns.FindInput(direction.first)->column;
+						auto column = GraphqlFind(columns.inputs, direction.first)->column;
 						if (direction.second.IsNull()) {
 							continue;
 						}
@@ -855,11 +843,6 @@ public:
 						return error;
 					}
 				}
-			} catch (...) {
-				con.Rollback();
-				throw;
-			}
-			try {
 				// Before the commit, because an answer that is too large has to undo the writes.
 				data = Object(fields, answers);
 			} catch (...) {
@@ -992,7 +975,7 @@ private:
 		auto json = QuackapiReadJson(answer.body);
 		auto detail = yyjson_obj_get(yyjson_doc_get_root(json.get()), "detail");
 		if (yyjson_is_str(detail)) {
-			return string(yyjson_get_str(detail), yyjson_get_len(detail));
+			return QuackapiJsonString(detail);
 		}
 		string message;
 		size_t index, count;
@@ -1153,7 +1136,7 @@ private:
 	                              vector<QuackapiRanStatement> &ran) {
 		QuackapiRoute route;
 		auto api = make_shared_ptr<QuackapiTableApi>();
-		api->table = table.name;
+		api->table = table.shape.name;
 		api->key = key_column.name;
 		api->key_parameter = KEY_PARAMETER;
 		api->operation = field.field->kind == GraphqlFieldKind::CREATE   ? QuackapiTableOperation::CREATE
@@ -1209,7 +1192,7 @@ private:
 			}
 			auto &type = schema.Get(argument.type.name);
 			for (auto &entry : field.Argument(argument.name)->fields) {
-				auto &column = table.shape.columns[type.FindInput(entry.first)->column];
+				auto &column = table.shape.columns[GraphqlFind(type.inputs, entry.first)->column];
 				body += (body.size() > 1 ? "," : "") + GraphqlQuoteJson(column.name) + ":" + entry.second.ToJson();
 			}
 		}

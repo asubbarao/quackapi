@@ -1,6 +1,5 @@
 #include "quackapi_table_routes.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 
@@ -17,7 +16,6 @@
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
-#include "yyjson.hpp"
 
 #include "quackapi_answer.hpp"
 #include "quackapi_clause.hpp"
@@ -29,6 +27,7 @@
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 #include "quackapi_write_conflict.hpp"
+#include "quackapi_yyjson.hpp"
 
 namespace duckdb {
 
@@ -111,10 +110,8 @@ string KeyOrder(ClientContext &context, const QuackapiTableShape &shape, const Q
 
 string KeyCondition(ClientContext &context, const QuackapiTableShape &shape, const QuackapiTableApi &api) {
 	auto &parameter = api.key_parameter.empty() ? api.key : api.key_parameter;
-	const bool plain = std::all_of(parameter.begin(), parameter.end(),
-	                               [](char c) { return StringUtil::CharacterIsAlphaNumeric(c) || c == '_'; }) &&
-	                   !StringUtil::CharacterIsDigit(parameter[0]);
-	return KeyColumn(context, shape, api) + " = $" + (plain ? parameter : QuackapiQuoteIdentifier(parameter));
+	return KeyColumn(context, shape, api) + " = $" +
+	       (QuackapiIsParameterName(parameter) ? parameter : QuackapiQuoteIdentifier(parameter));
 }
 
 //! Whether "the rows after this key" names each of the others once. Nothing says it of a view.
@@ -134,8 +131,9 @@ void PlanList(ClientContext &context, const QuackapiTableApi &api, const Quackap
 	vector<string> order;
 	bool sorted_by_key = false;
 	bool key_descending = false;
-	auto add_issue = [&](const string &name, const QuackapiValueProblem &problem) {
-		issues.push_back({Location("query", name), problem.message, problem.type});
+	auto add_issue = [&](const string &name, QuackapiValidationIssue issue) {
+		issue.loc_json = Location("query", name);
+		issues.push_back(std::move(issue));
 	};
 
 	for (auto &entry : request.query) {
@@ -147,7 +145,7 @@ void PlanList(ClientContext &context, const QuackapiTableApi &api, const Quackap
 			auto name = descending ? item.substr(1) : item;
 			auto column = shape.Find(name);
 			if (!column || !QuackapiIsComparable(column->type)) {
-				add_issue("sort", {"Cannot sort by \"" + name + "\"", "value_error"});
+				add_issue("sort", {"", "Cannot sort by \"" + name + "\"", "value_error"});
 				continue;
 			}
 			if (column == key && !sorted_by_key) {
@@ -173,11 +171,12 @@ void PlanList(ClientContext &context, const QuackapiTableApi &api, const Quackap
 		if (name == "after" && key && QuackapiHasOrder(key->type)) {
 			auto problem = QuackapiCheckValue(context, key->type, text);
 			if (!CanPageByKey(shape, key)) {
-				problem = {"after needs a key without duplicates, and \"" + key->name +
+				problem = {"",
+				           "after needs a key without duplicates, and \"" + key->name +
 				               "\" is not a primary key or unique; page with offset",
 				           "value_error"};
 			} else if (!key_order) {
-				problem = {"after pages by the key; sort by the key alone, or page with offset", "value_error"};
+				problem = {"", "after pages by the key; sort by the key alone, or page with offset", "value_error"};
 			}
 			if (!problem.message.empty()) {
 				add_issue(name, problem);
@@ -202,7 +201,7 @@ void PlanList(ClientContext &context, const QuackapiTableApi &api, const Quackap
 		QuackapiFilterOperator op;
 		auto column = name == "after" ? nullptr : ParseFilter(shape, name, op);
 		if (!column) {
-			add_issue(name, {"Unknown query parameter", "extra_forbidden"});
+			add_issue(name, {"", "Unknown query parameter", "extra_forbidden"});
 			continue;
 		}
 		auto values = op == QuackapiFilterOperator::IN ? StringUtil::Split(text, ',') : vector<string> {text};
@@ -228,16 +227,6 @@ struct BodyField {
 	QuackapiInputKind kind = QuackapiInputKind::OTHER;
 };
 
-string WriteJson(yyjson_val *value) {
-	size_t size = 0;
-	std::unique_ptr<char, decltype(&free)> text(
-	    yyjson_val_write_opts(value, YYJSON_WRITE_NOFLAG, nullptr, &size, nullptr), free);
-	if (!text) {
-		throw InvalidInputException("Could not read a JSON value");
-	}
-	return string(text.get(), size);
-}
-
 BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 	BodyField field;
 	field.kind = yyjson_is_str(value)   ? QuackapiInputKind::TEXT
@@ -249,7 +238,7 @@ BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 	}
 	if (QuackapiIsJsonShaped(type)) {
 		field.is_json = true;
-		field.text = WriteJson(value);
+		field.text = QuackapiWriteJson(value);
 		if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY ||
 		    type.id() == LogicalTypeId::TUPLE) {
 			field.kind_matches = yyjson_is_arr(value);
@@ -259,7 +248,7 @@ BodyField ReadBodyField(yyjson_val *value, const LogicalType &type) {
 		return field;
 	}
 	if (yyjson_is_str(value)) {
-		field.text = string(yyjson_get_str(value), yyjson_get_len(value));
+		field.text = QuackapiJsonString(value);
 		field.kind_matches = type.id() != LogicalTypeId::BOOLEAN;
 	} else if (yyjson_is_raw(value)) {
 		// The number as the client wrote it, so a DECIMAL or HUGEINT keeps every digit.
@@ -283,14 +272,12 @@ Assignments ReadBody(ClientContext &context, const QuackapiTableApi &api, const 
                      const vector<std::pair<string, string>> &path_params, const QuackapiTableRequest &request,
                      QuackapiTableParameters &parameters, vector<QuackapiValidationIssue> &issues) {
 	Assignments assignments;
-	std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> document(
-	    request.json_body ? yyjson_read(request.body.data(), request.body.size(), YYJSON_READ_NUMBER_AS_RAW) : nullptr,
-	    yyjson_doc_free);
+	auto document = QuackapiReadJson(request.json_body ? request.body : string());
 	if (request.json_body && !document) {
 		issues.push_back({"[\"body\"]", "JSON decode error", "json_invalid"});
 		return assignments;
 	}
-	auto root = document ? yyjson_doc_get_root(document.get()) : nullptr;
+	auto root = yyjson_doc_get_root(document.get());
 	if (!yyjson_is_obj(root)) {
 		issues.push_back({"[\"body\"]", "Input should be a valid dictionary or object to extract fields from",
 		                  "model_attributes_type"});
@@ -819,30 +806,22 @@ QuackapiTableDescription QuackapiDescribeTableRoute(Connection &con, const Quack
 			if (!QuackapiAllowsFilter(column.type, filter.op)) {
 				continue;
 			}
-			QuackapiTableField parameter;
-			parameter.name = column.name;
+			auto name = column.name;
 			if (filter.op != QuackapiFilterOperator::EQ || IsPagingName(column.name)) {
-				parameter.name += "__" + string(filter.suffix);
+				name += "__" + string(filter.suffix);
 			}
-			parameter.type = filter.op == QuackapiFilterOperator::ISNULL ? LogicalType::BOOLEAN
-			                 : filter.op == QuackapiFilterOperator::IN   ? LogicalType::VARCHAR
-			                                                             : column.type;
-			parameter.description = "Rows with " + column.name + " " + filter.description;
-			description.query.push_back(std::move(parameter));
+			auto type = filter.op == QuackapiFilterOperator::ISNULL ? LogicalType::BOOLEAN
+			            : filter.op == QuackapiFilterOperator::IN   ? LogicalType::VARCHAR
+			                                                        : column.type;
+			description.query.push_back({name, type, "Rows with " + column.name + " " + filter.description});
 		}
 	}
 	if (api.operation == QuackapiTableOperation::LIST) {
-		QuackapiTableField sort;
-		sort.name = "sort";
-		sort.type = LogicalType::VARCHAR;
-		sort.description = "Comma-separated columns; - before a name sorts it descending";
-		description.query.push_back(std::move(sort));
+		description.query.push_back(
+		    {"sort", LogicalType::VARCHAR, "Comma-separated columns; - before a name sorts it descending"});
 		if (CanPageByKey(shape, key)) {
-			QuackapiTableField after;
-			after.name = "after";
-			after.type = key->type;
-			after.description = "Rows after the one with this " + key->name + ", to page without offset";
-			description.query.push_back(std::move(after));
+			description.query.push_back(
+			    {"after", key->type, "Rows after the one with this " + key->name + ", to page without offset"});
 		}
 	}
 	return description;
