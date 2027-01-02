@@ -158,6 +158,14 @@ QuackapiTypedResult QuackapiTypedRowCollector::Finish() {
 }
 
 string QuackapiTrim(const string &input) {
+string QuackapiMediaType(const string &content_type) {
+	return StringUtil::Lower(QuackapiTrim(content_type.substr(0, content_type.find(';'))));
+}
+
+bool QuackapiIsJsonMediaType(const string &media) {
+	return media == "application/json" || StringUtil::EndsWith(media, "+json");
+}
+
 	idx_t begin = 0;
 	idx_t end = input.size();
 	while (begin < end && StringUtil::CharacterIsSpace(input[begin])) {

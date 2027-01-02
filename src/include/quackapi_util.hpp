@@ -19,6 +19,9 @@ namespace duckdb {
 
 //! Trim whitespace and trailing ';'.
 string QuackapiTrim(const string &input);
+//! The media type of a Content-Type header: in lower case and without parameters.
+string QuackapiMediaType(const string &content_type);
+bool QuackapiIsJsonMediaType(const string &media);
 
 //! JSON string escape including control bytes as \u00XX (auth + OpenAPI + responses).
 string QuackapiJsonEscape(const string &input);

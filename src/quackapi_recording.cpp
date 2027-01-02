@@ -137,16 +137,6 @@ bool LooksSecret(const string &value) {
 	       HoldsSecret(value);
 }
 
-string Media(const string &content_type) {
-	auto media = StringUtil::Lower(content_type.substr(0, content_type.find(';')));
-	StringUtil::Trim(media);
-	return media;
-}
-
-bool IsJsonMedia(const string &media) {
-	return media == "application/json" || StringUtil::EndsWith(media, "+json");
-}
-
 bool IsJsonLines(const string &media) {
 	return media == "application/x-ndjson" || media == "application/ndjson" || media == "application/jsonl";
 }
@@ -331,8 +321,8 @@ string QuackapiRedactor::Pairs(const string &text, const string &where, const st
 }
 
 bool QuackapiRedactAnswer(QuackapiRedactor &redactor, const string &answer_type, const string &answer, string &result) {
-	const auto media = Media(answer_type);
-	if (IsJsonMedia(media)) {
+	const auto media = QuackapiMediaType(answer_type);
+	if (QuackapiIsJsonMediaType(media)) {
 		if (redactor.Json(answer, "answer", result)) {
 			return true;
 		}
@@ -535,8 +525,8 @@ bool RedactBody(QuackapiRedactor &redactor, const QuackapiExchange &exchange, st
 		return true;
 	}
 	auto content_type = exchange.headers.find("content-type");
-	const auto media = content_type == exchange.headers.end() ? string() : Media(content_type->second);
-	if (IsJsonMedia(media) || media.empty()) {
+	const auto media = content_type == exchange.headers.end() ? string() : QuackapiMediaType(content_type->second);
+	if (QuackapiIsJsonMediaType(media) || media.empty()) {
 		return redactor.Json(exchange.body, "body", body);
 	}
 	if (media == "application/x-www-form-urlencoded") {

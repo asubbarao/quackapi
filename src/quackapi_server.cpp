@@ -774,20 +774,7 @@ struct JsonBodyField {
 //! Media type from Content-Type (strip parameters; lowercased).
 string ContentTypeMedia(const case_insensitive_map_t<string> &headers) {
 	auto it = headers.find("Content-Type");
-	if (it == headers.end()) {
-		return string();
-	}
-	string ct = it->second;
-	auto sc = ct.find(';');
-	if (sc != string::npos) {
-		ct = ct.substr(0, sc);
-	}
-	StringUtil::Trim(ct);
-	return StringUtil::Lower(ct);
-}
-
-bool IsJsonMediaType(const string &media) {
-	return media == "application/json" || StringUtil::EndsWith(media, "+json");
+	return it == headers.end() ? string() : QuackapiMediaType(it->second);
 }
 
 // Text a route can take whole as $body: SDP for WebRTC (WHIP, RFC 9725), XML, YAML, CSV and other text/ types.
@@ -5939,7 +5926,7 @@ bool QuackapiHttpServer::ServeGraphql(QuackapiRequestRun &run) {
 		request.tenant_database = std::move(auth_result.tenant_database);
 	}
 	const auto media = ContentTypeMedia(headers);
-	if (req.method == "POST" && (media.empty() ? req.has_header("Origin") : !IsJsonMediaType(media))) {
+	if (req.method == "POST" && (media.empty() ? req.has_header("Origin") : !QuackapiIsJsonMediaType(media))) {
 		// Also what keeps a page on another site from sending a mutation: a browser asks first before it sends JSON,
 		// but not before it sends a body without a type. It always says where that comes from.
 		SetJson(res, 415, "{\"detail\":\"Send GraphQL requests as application/json\"}");
@@ -6935,7 +6922,7 @@ void QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 		}
 	}
 	const bool json_body = !match.route->body_blob && !match.route->body_rows && !to_disk &&
-	                       (IsJsonMediaType(body_media) ||
+	                       (QuackapiIsJsonMediaType(body_media) ||
 	                        (body_media.empty() && !req.body.empty() && (req.body[0] == '{' || req.body[0] == '[')));
 	if (json_body && !QuackapiIsValidUtf8(req.body)) {
 		SetJson(res, 422, ValidationErrorJsonBody("JSON must be UTF-8 text", "json_invalid"));
@@ -7192,9 +7179,10 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 				}
 			}
 			const auto body_media = ContentTypeMedia(*route.headers);
-			auto plan = QuackapiPlanTableRequest(con, *match.route, match.path_params,
-			                                     {query, req.body, body_media.empty() || IsJsonMediaType(body_media),
-			                                      authenticated, auth_result.claims});
+			auto plan =
+			    QuackapiPlanTableRequest(con, *match.route, match.path_params,
+			                             {query, req.body, body_media.empty() || QuackapiIsJsonMediaType(body_media),
+			                              authenticated, auth_result.claims});
 			if (plan.status != 0) {
 				SetJson(res, plan.status, std::move(plan.error_body));
 				finish();
@@ -7914,8 +7902,8 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 				return true;
 			}
 		} else if (body_method) {
-			if (IsJsonMediaType(media) || (!options.edge.strict_content_type && media.empty() && !req.body.empty() &&
-			                               (req.body[0] == '{' || req.body[0] == '['))) {
+			if (QuackapiIsJsonMediaType(media) || (!options.edge.strict_content_type && media.empty() &&
+			                                       !req.body.empty() && (req.body[0] == '{' || req.body[0] == '['))) {
 				if (req.body.empty() && !needs_body_fields && match.route->body_schema.empty() &&
 				    match.route->body_type.empty()) {
 					// Empty JSON body with fully-bound query/path params — ignore.
@@ -8521,8 +8509,9 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 				loc_kind = "header";
 			} else if (spec && spec->source == QuackapiParamSource::COOKIE) {
 				loc_kind = "cookie";
-			} else if (body_method && (IsJsonMediaType(media) || (media.empty() && !req.body.empty() &&
-			                                                      (req.body[0] == '{' || req.body[0] == '[')))) {
+			} else if (body_method &&
+			           (QuackapiIsJsonMediaType(media) ||
+			            (media.empty() && !req.body.empty() && (req.body[0] == '{' || req.body[0] == '[')))) {
 				// An undeclared handler parameter is body-bound for JSON requests;
 				// preserve that source for missing/type errors rather than reporting
 				// an invented query location.

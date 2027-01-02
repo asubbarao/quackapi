@@ -863,7 +863,7 @@ string QueryText(const Request &req) {
 }
 
 bool IsMedia(const string &header, const string &wanted) {
-	return StringUtil::Lower(QuackapiTrim(header.substr(0, header.find(';')))) == wanted;
+	return QuackapiMediaType(header) == wanted;
 }
 
 //===--------------------------------------------------------------------===//
@@ -1041,11 +1041,11 @@ private:
 		registry.fetching--;
 		const auto media =
 		    answer.headers.HasHeader("Content-Type") ? answer.headers.GetHeaderValue("Content-Type") : "";
-		const auto type = StringUtil::Lower(QuackapiTrim(media.substr(0, media.find(';'))));
-		auto document = answer.request_error.empty() && answer.status == HTTPStatusCode::OK_200 &&
-		                        (type == "application/json" || StringUtil::EndsWith(type, "+json"))
-		                    ? QuackapiReadJson(answer.body)
-		                    : QuackapiReadJson("");
+		const auto type = QuackapiMediaType(media);
+		auto document =
+		    answer.request_error.empty() && answer.status == HTTPStatusCode::OK_200 && QuackapiIsJsonMediaType(type)
+		        ? QuackapiReadJson(answer.body)
+		        : QuackapiReadJson("");
 		auto root = document ? yyjson_doc_get_root(document.get()) : nullptr;
 		if (!yyjson_is_obj(root) || QuackapiJsonString(yyjson_obj_get(root, "client_id")) != url) {
 			return "The description of the assistant at its client ID could not be read.";
