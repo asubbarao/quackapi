@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <random>
+#include <utility>
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -411,51 +412,31 @@ void QuackapiApiKeys::CountRefused(QuackapiApiKeyMeter &meter, const string &rou
 	counter.unsaved = true;
 }
 
-static void AppendUsage(vector<QuackapiApiKeyUsage> &rows, const string &key_id, date_t day, const string &route,
-                        int64_t requests, int64_t refused, int64_t last_used_at) {
-	QuackapiApiKeyUsage row;
-	row.key_id = key_id;
-	row.route = route;
-	row.day = day;
-	row.requests = requests;
-	row.refused = refused;
-	row.last_used_at = last_used_at;
-	rows.push_back(std::move(row));
-}
-
-vector<QuackapiApiKeyUsage> QuackapiApiKeys::SnapshotUsage() {
+vector<QuackapiApiKeyUsage>
+QuackapiApiKeys::CollectUsage(const std::function<bool(QuackapiApiKeyMeter::Counter &)> &wanted) {
 	std::lock_guard<std::mutex> guard(mutex);
 	vector<QuackapiApiKeyUsage> rows;
 	for (auto &key : keys) {
 		std::lock_guard<std::mutex> meter_guard(key->meter->mutex);
 		for (auto &day : key->meter->usage) {
-			for (auto &counter : day.second) {
-				auto &count = counter.second;
-				AppendUsage(rows, key->entry.id, day.first, counter.first, count.requests, count.refused,
-				            count.last_used_at);
-			}
-		}
-	}
-	return rows;
-}
-
-vector<QuackapiApiKeyUsage> QuackapiApiKeys::TakeUnsavedUsage() {
-	std::lock_guard<std::mutex> guard(mutex);
-	vector<QuackapiApiKeyUsage> rows;
-	for (auto &key : keys) {
-		std::lock_guard<std::mutex> meter_guard(key->meter->mutex);
-		for (auto &day : key->meter->usage) {
-			for (auto &counter : day.second) {
-				auto &count = counter.second;
-				if (count.unsaved) {
-					count.unsaved = false;
-					AppendUsage(rows, key->entry.id, day.first, counter.first, count.requests, count.refused,
-					            count.last_used_at);
+			for (auto &route : day.second) {
+				auto &count = route.second;
+				if (wanted(count)) {
+					rows.push_back(
+					    {key->entry.id, route.first, day.first, count.requests, count.refused, count.last_used_at});
 				}
 			}
 		}
 	}
 	return rows;
+}
+
+vector<QuackapiApiKeyUsage> QuackapiApiKeys::SnapshotUsage() {
+	return CollectUsage([](QuackapiApiKeyMeter::Counter &) { return true; });
+}
+
+vector<QuackapiApiKeyUsage> QuackapiApiKeys::TakeUnsavedUsage() {
+	return CollectUsage([](QuackapiApiKeyMeter::Counter &count) { return std::exchange(count.unsaved, false); });
 }
 
 void QuackapiApiKeys::MarkUnsaved(const vector<QuackapiApiKeyUsage> &usage) {

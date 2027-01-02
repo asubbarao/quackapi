@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -148,6 +149,7 @@ public:
 	void RestoreUsage(const vector<QuackapiApiKeyUsage> &usage, int64_t now);
 
 private:
+	vector<QuackapiApiKeyUsage> CollectUsage(const std::function<bool(QuackapiApiKeyMeter::Counter &)> &wanted);
 	struct Key {
 		QuackapiApiKeyEntry entry;
 		shared_ptr<QuackapiApiKeyMeter> meter;
