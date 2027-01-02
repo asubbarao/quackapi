@@ -639,50 +639,56 @@ string PolicyStatement::Apply(ClientContext &context) {
 	case Action::CREATE_ROW: {
 		CheckNewPolicy(context, "Row access policy \"" + name + "\"", expression, arg_columns, arg_types, false);
 		const QuackapiRowAccessPolicy policy {name, arg_columns, arg_types, expression};
-		state.AddRowAccessPolicy(policy, or_replace);
+		state.Add(policy, or_replace);
 		return StringUtil::Format("Row access policy %s", name);
 	}
 	case Action::CREATE_MASK:
 		CheckNewPolicy(context, "Masking policy \"" + name + "\"", expression, {"val"}, {value_type}, true);
-		state.AddMaskingPolicy({name, value_type, expression}, or_replace);
+		state.Add(QuackapiMaskingPolicy {name, value_type, expression}, or_replace);
 		return StringUtil::Format("Masking policy %s ON %s", name, value_type);
 	case Action::DROP_ROW:
-		if (!state.DropRowAccessPolicy(name)) {
+		if (!state.Drop<QuackapiRowAccessPolicy>(name)) {
 			throw InvalidInputException("Row access policy \"%s\" does not exist", name);
 		}
 		return StringUtil::Format("Dropped row access policy %s", name);
 	case Action::DROP_MASK:
-		if (!state.DropMaskingPolicy(name)) {
+		if (!state.Drop<QuackapiMaskingPolicy>(name)) {
 			throw InvalidInputException("Masking policy \"%s\" does not exist", name);
 		}
 		return StringUtil::Format("Dropped masking policy %s", name);
 	case Action::BIND_ROW: {
 		QuackapiRowAccessPolicy policy;
-		if (state.GetRowAccessPolicy(name, policy)) {
+		if (state.Find(name, policy)) {
 			CheckRowBinding(context, policy, table_name, arg_columns);
 		}
 		return BindAndDescribe(context, StringUtil::Format("Bound row access policy %s on %s", name, table_name),
 		                       [&]() {
-			                       state.BindRowAccessPolicy({table_name, name, arg_columns}, or_replace);
+			                       state.Add(QuackapiRowAccessBinding {table_name, name, arg_columns}, or_replace);
 		                       });
 	}
 	case Action::UNBIND_ROW:
-		if (!state.UnbindRowAccessPolicy(table_name, name)) {
+		if (state.DropWhere<QuackapiRowAccessBinding>([&](const QuackapiRowAccessBinding &binding) {
+			    return StringUtil::CIEquals(binding.table_name, table_name) &&
+			           (name.empty() || QuackapiSameName(binding.policy_name, name));
+		    }) == 0) {
 			throw InvalidInputException("Table \"%s\" has no row access policy \"%s\"", table_name, name);
 		}
 		return StringUtil::Format("Dropped row access policy %s from %s", name, table_name);
 	case Action::BIND_MASK: {
 		QuackapiMaskingPolicy policy;
-		if (state.GetMaskingPolicy(name, policy)) {
+		if (state.Find(name, policy)) {
 			CheckMaskBinding(context, policy, table_name, column_name);
 		}
 		return BindAndDescribe(
 		    context, StringUtil::Format("Set masking policy %s on %s.%s", name, table_name, column_name), [&]() {
-			    state.BindMaskingPolicy({table_name, column_name, name}, or_replace);
+			    state.Add(QuackapiMaskingBinding {table_name, column_name, name}, or_replace);
 		    });
 	}
 	case Action::UNBIND_MASK:
-		if (!state.UnbindMaskingPolicy(table_name, column_name)) {
+		if (state.DropWhere<QuackapiMaskingBinding>([&](const QuackapiMaskingBinding &binding) {
+			    return StringUtil::CIEquals(binding.table_name, table_name) &&
+			           StringUtil::CIEquals(binding.column_name, column_name);
+		    }) == 0) {
 			throw InvalidInputException("Column \"%s\".\"%s\" has no masking policy", table_name, column_name);
 		}
 		return StringUtil::Format("Unset masking policy on %s.%s", table_name, column_name);
@@ -707,8 +713,8 @@ struct PolicyEntry {
 vector<PolicyEntry> SnapshotPolicyEntries(ClientContext &context, const vector<Value> &) {
 	auto &state = QuackapiState::Get(*context.db);
 	vector<PolicyEntry> entries;
-	auto row_bindings = state.SnapshotRowAccessBindings();
-	for (auto &policy : state.SnapshotRowAccessPolicies()) {
+	auto row_bindings = state.Snapshot<QuackapiRowAccessBinding>();
+	for (auto &policy : state.Snapshot<QuackapiRowAccessPolicy>()) {
 		vector<string> arguments;
 		for (idx_t i = 0; i < policy.arg_columns.size(); i++) {
 			auto &type = policy.arg_types[i];
@@ -728,8 +734,8 @@ vector<PolicyEntry> SnapshotPolicyEntries(ClientContext &context, const vector<V
 			entries.push_back(entry);
 		}
 	}
-	auto mask_bindings = state.SnapshotMaskingBindings();
-	for (auto &policy : state.SnapshotMaskingPolicies()) {
+	auto mask_bindings = state.Snapshot<QuackapiMaskingBinding>();
+	for (auto &policy : state.Snapshot<QuackapiMaskingPolicy>()) {
 		PolicyEntry entry {policy.name, "MASKING", "ON " + policy.value_type, policy.expression, "", ""};
 		auto unbound = entries.size();
 		for (auto &binding : mask_bindings) {
@@ -993,7 +999,7 @@ bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &ident
 	for (auto &entry : filters) {
 		auto &binding = entry.get();
 		QuackapiRowAccessPolicy rap;
-		if (!state.GetRowAccessPolicy(binding.policy_name, rap)) {
+		if (!state.Find(binding.policy_name, rap)) {
 			ctx.Reject("row-access policy binding references a missing policy");
 			return false;
 		}
@@ -1006,7 +1012,7 @@ bool FindTablePolicy(PolicyRewriteContext &ctx, const PolicyTableIdentity &ident
 	for (auto &entry : masks) {
 		auto &binding = entry.get();
 		QuackapiMaskingPolicy mask;
-		if (!state.GetMaskingPolicy(binding.policy_name, mask)) {
+		if (!state.Find(binding.policy_name, mask)) {
 			ctx.Reject("masking policy binding references a missing policy");
 			return false;
 		}
@@ -1594,8 +1600,8 @@ bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_s
 	deny_unauthenticated = false;
 	policy_error.clear();
 	auto &state = QuackapiState::Get(db);
-	auto rap_bindings = state.SnapshotRowAccessBindings();
-	auto mask_bindings = state.SnapshotMaskingBindings();
+	auto rap_bindings = state.Snapshot<QuackapiRowAccessBinding>();
+	auto mask_bindings = state.Snapshot<QuackapiMaskingBinding>();
 	if (rap_bindings.empty() && mask_bindings.empty()) {
 		rewritten_sql = handler_sql;
 		return true;
@@ -1641,8 +1647,8 @@ bool RewriteHandlerWithPoliciesAst(DatabaseInstance &db, const string &handler_s
 bool QuackapiGetTableReadPolicy(DatabaseInstance &db, const string &table_name, bool authenticated,
                                 const string &tenant_database, QuackapiTablePolicy &policy) {
 	auto &state = QuackapiState::Get(db);
-	auto rap_bindings = state.SnapshotRowAccessBindings();
-	auto mask_bindings = state.SnapshotMaskingBindings();
+	auto rap_bindings = state.Snapshot<QuackapiRowAccessBinding>();
+	auto mask_bindings = state.Snapshot<QuackapiMaskingBinding>();
 	if (rap_bindings.empty() && mask_bindings.empty()) {
 		return true;
 	}
@@ -1663,8 +1669,8 @@ bool QuackapiGetTableReadPolicy(DatabaseInstance &db, const string &table_name, 
 bool QuackapiGetTableWritePolicy(DatabaseInstance &db, const string &table_name, TriggerEventType event,
                                  bool authenticated, const string &tenant_database, QuackapiTablePolicy &policy) {
 	auto &state = QuackapiState::Get(db);
-	auto rap_bindings = state.SnapshotRowAccessBindings();
-	auto mask_bindings = state.SnapshotMaskingBindings();
+	auto rap_bindings = state.Snapshot<QuackapiRowAccessBinding>();
+	auto mask_bindings = state.Snapshot<QuackapiMaskingBinding>();
 	if (rap_bindings.empty() && mask_bindings.empty()) {
 		return true;
 	}
@@ -1734,8 +1740,8 @@ void CheckRename(PlannerExtensionInput &input, BoundStatement &statement) {
 	}
 	auto &db = *input.context.db;
 	auto &state = QuackapiState::Get(db);
-	const auto rap_bindings = state.SnapshotRowAccessBindings();
-	const auto mask_bindings = state.SnapshotMaskingBindings();
+	const auto rap_bindings = state.Snapshot<QuackapiRowAccessBinding>();
+	const auto mask_bindings = state.Snapshot<QuackapiMaskingBinding>();
 	if (rap_bindings.empty() && mask_bindings.empty()) {
 		return;
 	}

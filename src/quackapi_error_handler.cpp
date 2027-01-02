@@ -150,7 +150,7 @@ ParserExtensionParseResult ErrorHandlerParse(ParserExtensionInfo *, const string
 string ErrorHandlerStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
 	if (drop) {
-		if (!state.DropErrorHandler(handler.name)) {
+		if (!state.Drop<QuackapiErrorHandler>(handler.name)) {
 			throw InvalidInputException("There is no error handler for %s", handler.name);
 		}
 		return "Dropped error handler for " + handler.name;
@@ -171,7 +171,7 @@ string ErrorHandlerStatement::Apply(ClientContext &context) {
 			                            parameter.first.GetIdentifierName());
 		}
 	}
-	state.AddErrorHandler(handler, or_replace);
+	state.Add(handler, or_replace);
 	return "Error handler for " + handler.name;
 }
 
@@ -245,7 +245,7 @@ void RegisterQuackapiErrorHandlerFunctions(ExtensionLoader &loader) {
 	                             "quackapi_error_handlers", {},
 	                             {{"status", LogicalType::VARCHAR}, {"handler", LogicalType::VARCHAR}},
 	                             [](ClientContext &context, const vector<Value> &) {
-		                             return QuackapiState::Get(*context.db).SnapshotErrorHandlers();
+		                             return QuackapiState::Get(*context.db).Snapshot<QuackapiErrorHandler>();
 	                             },
 	                             [](const QuackapiErrorHandler &handler) -> vector<Value> {
 		                             return {Value(handler.name), Value(handler.handler_sql)};

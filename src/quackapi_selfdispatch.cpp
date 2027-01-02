@@ -804,7 +804,8 @@ void AnswerAll(ExecRow &row, const std::function<QuackapiExecResponse(const Exec
 bool Refuse(ClientContext &context, ExecCall &call) {
 	// An exec route answers 403 while any policy is bound: its SQL cannot be rewritten.
 	auto &state = QuackapiState::Get(*context.db);
-	const bool denied = !state.SnapshotRowAccessBindings().empty() || !state.SnapshotMaskingBindings().empty();
+	const bool denied =
+	    !state.Snapshot<QuackapiRowAccessBinding>().empty() || !state.Snapshot<QuackapiMaskingBinding>().empty();
 	if (!denied && !call.nesting.AtLimit()) {
 		return false;
 	}

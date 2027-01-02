@@ -12,6 +12,8 @@
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/vector.hpp"
 
+#include "quackapi_registry.hpp"
+
 namespace duckdb {
 
 class ExtensionLoader;
@@ -22,6 +24,8 @@ enum class QuackapiQuotaPeriod : uint8_t { NONE = 0, DAY = 1, MONTH = 2 };
 //! One API key as it was issued. The key itself is never kept, only its SHA-256 hash.
 //! Times are microseconds since 1970 in UTC; 0 = not set.
 struct QuackapiApiKeyEntry {
+	static constexpr QuackapiKind KIND {"api key", "API key", "API KEY"};
+
 	string auth_name;
 	string key_hash; // 32 raw SHA-256 bytes
 	string subject;
@@ -111,6 +115,8 @@ struct QuackapiApiKeyListing {
 //! The API keys of one database. A request finds its key by hash, whatever the number of keys.
 class QuackapiApiKeys {
 public:
+	using Definition = QuackapiApiKeyEntry;
+
 	//! Usage older than this many days is dropped.
 	static constexpr int32_t USAGE_DAYS = 92;
 

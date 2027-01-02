@@ -35,23 +35,26 @@ public:
 	using snapshot_t = vector<ENTRY> (*)(ClientContext &context, const CALL &call);
 	//! One value per column.
 	using row_t = vector<Value> (*)(const ENTRY &entry);
+	//! Refuses wrong named arguments when the call is bound, where an error can point at it.
+	using check_t = void (*)(const named_argument_map_t &named);
 
 	static TableFunction Function(const char *name, vector<LogicalType> arguments, vector<QuackapiColumn> columns,
-	                              snapshot_t snapshot, row_t row) {
+	                              snapshot_t snapshot, row_t row, check_t check = nullptr) {
 		TableFunction function(name, std::move(arguments), Exec, Bind, Init);
 		function.projection_pushdown = true;
-		function.function_info = make_shared_ptr<Info>(std::move(columns), snapshot, row);
+		function.function_info = make_shared_ptr<Info>(std::move(columns), snapshot, row, check);
 		return function;
 	}
 
 private:
 	struct Info : public TableFunctionInfo {
-		Info(vector<QuackapiColumn> columns_p, snapshot_t snapshot_p, row_t row_p)
-		    : columns(std::move(columns_p)), snapshot(snapshot_p), row(row_p) {
+		Info(vector<QuackapiColumn> columns_p, snapshot_t snapshot_p, row_t row_p, check_t check_p)
+		    : columns(std::move(columns_p)), snapshot(snapshot_p), row(row_p), check(check_p) {
 		}
 		vector<QuackapiColumn> columns;
 		snapshot_t snapshot;
 		row_t row;
+		check_t check;
 	};
 
 	struct BindData : public TableFunctionData {
@@ -70,6 +73,9 @@ private:
 	static unique_ptr<FunctionData> Bind(ClientContext &, TableFunctionBindInput &input,
 	                                     vector<LogicalType> &return_types, vector<Identifier> &names) {
 		auto &info = input.info->Cast<Info>();
+		if (info.check) {
+			info.check(input.named_parameters);
+		}
 		for (auto &column : info.columns) {
 			names.emplace_back(column.name);
 			return_types.push_back(column.type);
@@ -111,5 +117,11 @@ private:
 		output.SetChildCardinality(count);
 	}
 };
+
+//! The entry of a listing that makes its rows itself.
+using QuackapiRow = vector<Value>;
+inline QuackapiRow QuackapiSameRow(const QuackapiRow &row) {
+	return row;
+}
 
 } // namespace duckdb

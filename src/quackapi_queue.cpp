@@ -101,25 +101,12 @@ namespace {
 //! For a queue WITH (run = 'sql') and without `keep`: it adds a row for every run, by itself.
 constexpr int64_t KEEP_SQL_JOBS_SEC = 86400LL * 7;
 
-struct QueueStatement {
-	static constexpr const char *FUNCTION = "quackapi_apply_queue";
-
-	bool drop = false;
-	bool or_replace = false;
-	QuackapiQueue queue;
-
-	string ToString() const {
-		return (drop ? "DROP QUEUE " : "CREATE QUEUE ") + queue.name;
-	}
-	string Apply(ClientContext &context);
-};
-
 //! visibility_timeout: 30 | '30' | '30s' | '5m' | '1h'
 string ParseVisibilityTimeout(const string &value, int32_t &seconds) {
 	static const QuackapiDurationRule RULE {"duration", "duration must be non-negative", false, 86400LL * 365};
 	int64_t milliseconds = 0;
-	string error;
-	if (!QuackapiParseDuration(value, RULE, milliseconds, error)) {
+	auto error = QuackapiParseDuration(value, RULE, milliseconds);
+	if (!error.empty()) {
 		return "visibility_timeout: " + error;
 	}
 	if (milliseconds > 86400LL * 7 * 1000) {
@@ -150,8 +137,8 @@ string ApplyQueueOption(QuackapiQueue &queue, const string &key, const string &v
 	if (key == "keep") {
 		static const QuackapiDurationRule RULE {"duration", "keep must be at least 1 second", false, 86400LL * 365};
 		int64_t milliseconds = 0;
-		string error;
-		if (!QuackapiParseDuration(value, RULE, milliseconds, error)) {
+		auto error = QuackapiParseDuration(value, RULE, milliseconds);
+		if (!error.empty()) {
 			return "keep: " + error;
 		}
 		queue.keep_sec = milliseconds / 1000;
@@ -171,8 +158,8 @@ string ApplyQueueOption(QuackapiQueue &queue, const string &key, const string &v
 	}
 	if (key == "timeout") {
 		static const QuackapiDurationRule RULE {"duration", "timeout must be positive", true, 86400LL * 31};
-		string error;
-		return QuackapiParseDuration(value, RULE, queue.timeout_ms, error) ? string() : "timeout: " + error;
+		auto error = QuackapiParseDuration(value, RULE, queue.timeout_ms);
+		return error.empty() ? error : "timeout: " + error;
 	}
 	return "Unknown QUEUE option \"" + key +
 	       "\" — expected max_attempts, visibility_timeout, backoff_base_seconds, keep, run, at_once, lane, timeout";
@@ -183,27 +170,9 @@ string ApplyQueueOption(QuackapiQueue &queue, const string &key, const string &v
 //!     [WITH ( max_attempts=<n> , visibility_timeout='30s'|30 , backoff_base_seconds=<n> ,
 //!            keep='168h' , run='sql' , at_once=<n> , lane=<name> , timeout='1h' )]
 //!   DROP QUEUE <name>
-ParserExtensionParseResult QueueDdlParse(ParserExtensionInfo *, const string &query) {
-	auto rest = QuackapiTrim(query);
-	QueueStatement statement;
-	auto &queue = statement.queue;
-	if (QuackapiConsumePrefix(rest, "DROP QUEUE")) {
-		auto error = QuackapiConsumeLastName(rest, "DROP QUEUE", queue.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		statement.drop = true;
-		return QuackapiStatement<QueueStatement>::Parsed(std::move(statement));
-	}
-	if (!QuackapiConsumeCreate(rest, "QUEUE", statement.or_replace)) {
-		return ParserExtensionParseResult();
-	}
-	auto name_error = QuackapiConsumeName(rest, "CREATE QUEUE", queue.name);
-	if (!name_error.empty()) {
-		return ParserExtensionParseResult(name_error);
-	}
+string ParseQueue(string &rest, QuackapiQueue &queue) {
 	if (!QuackapiIsDashedName(queue.name)) {
-		return ParserExtensionParseResult("Queue name must be an identifier ([A-Za-z0-9_-]+)");
+		return "Queue name must be an identifier ([A-Za-z0-9_-]+)";
 	}
 	if (QuackapiConsumeKeyword(rest, "WITH")) {
 		string only_with_run;
@@ -214,37 +183,39 @@ ParserExtensionParseResult QueueDdlParse(ParserExtensionInfo *, const string &qu
 			return ApplyQueueOption(queue, key, value);
 		});
 		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
+			return error;
 		}
 		if (!only_with_run.empty() && !queue.runs_sql) {
-			return ParserExtensionParseResult(only_with_run +
-			                                  " needs run = 'sql': other queues are worked by who calls "
-			                                  "quackapi_dequeue");
+			return only_with_run + " needs run = 'sql': other queues are worked by who calls "
+			                       "quackapi_dequeue";
 		}
 		if (queue.runs_sql && queue.keep_sec == 0) {
 			queue.keep_sec = KEEP_SQL_JOBS_SEC;
 		}
 		if (!rest.empty()) {
-			return ParserExtensionParseResult("Unexpected tokens after WITH options");
+			return "Unexpected tokens after WITH options";
 		}
 	}
 	if (!rest.empty()) {
-		return ParserExtensionParseResult("Expected WITH (...) after queue name, or end of statement");
+		return "Expected WITH (...) after queue name, or end of statement";
 	}
-	return QuackapiStatement<QueueStatement>::Parsed(std::move(statement));
+	return string();
 }
 
-string QueueStatement::Apply(ClientContext &context) {
-	auto &state = QuackapiState::Get(*context.db);
+void RefuseTenant(ClientContext &context) {
 	if (!QuackapiGetTenant(context).empty()) {
 		throw InvalidInputException("Queues belong to every tenant, so a tenant's SQL cannot change them");
 	}
-	if (drop) {
-		if (!state.DropQueue(queue.name)) {
-			throw InvalidInputException("Queue \"%s\" does not exist", queue.name);
-		}
-		return StringUtil::Format("Dropped queue %s", queue.name);
-	}
+}
+
+string DropQueue(ClientContext &context, const string &name) {
+	RefuseTenant(context);
+	return QuackapiDropDefinition<QuackapiQueue>(context, name);
+}
+
+string CreateQueue(ClientContext &context, QuackapiQueue &queue, bool or_replace) {
+	auto &state = QuackapiState::Get(*context.db);
+	RefuseTenant(context);
 	// Durable jobs table lives in the user's catalog / .db file.
 	EnsureQuackapiJobsTable(*context.db);
 	if (queue.runs_sql) {
@@ -253,7 +224,7 @@ string QueueStatement::Apply(ClientContext &context) {
 			state.Lanes().Get(queue.lane);
 		}
 	}
-	state.AddQueue(queue, or_replace);
+	state.Add(queue, or_replace);
 	auto message = StringUtil::Format("Queue %s: max_attempts=%d visibility_timeout=%ds", queue.name,
 	                                  queue.max_attempts, queue.visibility_timeout_sec);
 	if (queue.runs_sql) {
@@ -270,7 +241,7 @@ string QueueStatement::Apply(ClientContext &context) {
 //! Its name is the one it was created with, which is how its jobs are stored.
 QuackapiQueue RequireQueue(DatabaseInstance &db, const string &name) {
 	QuackapiQueue q;
-	if (!QuackapiState::Get(db).GetQueue(name, q)) {
+	if (!QuackapiState::Get(db).Find(name, q)) {
 		throw InvalidInputException("Queue \"%s\" does not exist — CREATE QUEUE first", name);
 	}
 	return q;
@@ -696,7 +667,7 @@ struct QueueEntry {
 
 vector<QueueEntry> SnapshotQueueEntries(ClientContext &context, const vector<Value> &) {
 	vector<QueueEntry> entries;
-	for (auto &queue : QuackapiState::Get(*context.db).SnapshotQueues()) {
+	for (auto &queue : QuackapiState::Get(*context.db).Snapshot<QuackapiQueue>()) {
 		QueueEntry entry;
 		entry.queue = queue;
 		entries.push_back(std::move(entry));
@@ -774,8 +745,8 @@ void QuackapiEnsureQueue(DatabaseInstance &db, const QuackapiQueue &defaults) {
 	EnsureQuackapiJobsTable(db);
 	auto &state = QuackapiState::Get(db);
 	QuackapiQueue existing;
-	if (!state.GetQueue(defaults.name, existing)) {
-		state.AddQueue(defaults, true);
+	if (!state.Find(defaults.name, existing)) {
+		state.Add(defaults, true);
 	}
 }
 
@@ -900,7 +871,7 @@ void QuackapiWritesElsewhere(ClientContext &, FunctionModifiedDatabasesInput &in
 }
 
 ParserExtension QueueDdlParserExtension() {
-	return QuackapiStatement<QueueStatement>::Extension<QueueDdlParse>();
+	return QuackapiNamedStatement<QuackapiQueue, ParseQueue, CreateQueue, DropQueue>::Extension();
 }
 
 // Mutations must run at execution time, never during planning or constant folding.

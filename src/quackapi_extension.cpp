@@ -824,7 +824,7 @@ static void StopExec(ClientContext &context, TableFunctionInput &data_p, DataChu
 			throw InvalidInputException("Blocking shutdown must run outside HTTP and self-dispatch");
 		}
 		// The caller may close the database next, and the stop hooks need it. A request cannot wait for its own server.
-		auto hooks = QuackapiState::Get(*context.db).SnapshotHooks();
+		auto hooks = QuackapiState::Get(*context.db).Snapshot<QuackapiHook>();
 		bind_data.wait_for_hooks =
 		    !inside_request &&
 		    std::any_of(hooks.begin(), hooks.end(), [](const QuackapiHook &hook) { return hook.on_stop; });
@@ -1042,7 +1042,7 @@ static vector<ListedRoute> ListRoutes(ClientContext &context, const QuackapiList
 	constexpr idx_t EXECUTION_PATH = 16;
 	const bool describe = call.Reads(EXECUTION_PATH) || call.Reads(EXECUTION_PATH + 1);
 	vector<ListedRoute> result;
-	for (auto &route : QuackapiState::Get(*context.db).SnapshotRoutes()) {
+	for (auto &route : QuackapiState::Get(*context.db).Snapshot<QuackapiRoute>()) {
 		QuackapiHandlerPath handler;
 		if (describe) {
 			handler = QuackapiDescribeHandler(*context.db, route);

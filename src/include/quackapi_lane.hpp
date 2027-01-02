@@ -20,6 +20,8 @@
 #include <memory>
 #include <mutex>
 
+#include "quackapi_registry.hpp"
+
 namespace duckdb {
 
 class ClientContext;
@@ -30,6 +32,8 @@ using quackapi_time_t = std::chrono::steady_clock::time_point;
 
 //! What CREATE LANE says.
 struct QuackapiLane {
+	static constexpr QuackapiKind KIND {"lane", "Lane", "LANE"};
+
 	string name;
 	//! At most this many starts in any `window_ms`. 0: as many as you like.
 	int64_t starts = 0;
@@ -140,6 +144,8 @@ private:
 //! The lanes of one database.
 class QuackapiLanes {
 public:
+	using Definition = QuackapiLane;
+
 	void Add(const QuackapiLane &lane, bool or_replace);
 	bool Drop(const string &name);
 	vector<QuackapiLane> Snapshot();

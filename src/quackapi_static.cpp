@@ -373,27 +373,10 @@ bool QuackapiServeStaticFile(const QuackapiStaticFolder &folder, const quackapi_
 
 namespace {
 
-struct StaticStatement {
-	static constexpr const char *FUNCTION = "quackapi_apply_static";
-
-	bool drop = false;
-	bool or_replace = false;
-	QuackapiStaticFolder folder;
-
-	string ToString() const {
-		return (drop ? "DROP STATIC " : "CREATE STATIC ") + folder.name;
-	}
-	string Apply(ClientContext &context);
-};
-
-//! <name> '<prefix>' FROM '<directory>' [REQUIRE <auth>] [SCOPE '<scopes>'] [GROUP <name>]
+//! '<prefix>' FROM '<directory>' [REQUIRE <auth>] [SCOPE '<scopes>'] [GROUP <name>]
 //! [WITH (fallback = true, download = true, max_age = '1h')]
 string ParseStatic(string &rest, QuackapiStaticFolder &folder) {
 	const string expected = "CREATE STATIC <name> '/prefix' FROM '<directory>'";
-	auto name_error = QuackapiConsumeName(rest, "CREATE STATIC", folder.name);
-	if (!name_error.empty()) {
-		return name_error;
-	}
 	if (!QuackapiConsumeQuoted(rest, folder.prefix)) {
 		return "Expected " + expected;
 	}
@@ -442,12 +425,9 @@ string ParseStatic(string &rest, QuackapiStaticFolder &folder) {
 					static const QuackapiDurationRule RULE {"max_age", "max_age must not be negative", false,
 					                                        366 * 86400};
 					int64_t milliseconds = 0;
-					string reason;
-					if (!QuackapiParseDuration(value, RULE, milliseconds, reason)) {
-						return reason;
-					}
+					auto reason = QuackapiParseDuration(value, RULE, milliseconds);
 					folder.max_age_sec = milliseconds / 1000;
-					return string();
+					return reason;
 				}
 				return "Unknown STATIC option \"" + key + "\" — expected fallback, download or max_age";
 			});
@@ -461,34 +441,8 @@ string ParseStatic(string &rest, QuackapiStaticFolder &folder) {
 	return string();
 }
 
-ParserExtensionParseResult StaticDdlParse(ParserExtensionInfo *, const string &query) {
-	auto rest = QuackapiTrim(query);
-	StaticStatement statement;
-	if (QuackapiConsumePrefix(rest, "DROP STATIC")) {
-		auto error = QuackapiConsumeLastName(rest, "DROP STATIC", statement.folder.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		statement.drop = true;
-	} else if (QuackapiConsumeCreate(rest, "STATIC", statement.or_replace)) {
-		auto error = ParseStatic(rest, statement.folder);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-	} else {
-		return ParserExtensionParseResult();
-	}
-	return QuackapiStatement<StaticStatement>::Parsed(std::move(statement));
-}
-
-string StaticStatement::Apply(ClientContext &context) {
+string CreateStatic(ClientContext &context, QuackapiStaticFolder &folder, bool or_replace) {
 	auto &state = QuackapiState::Get(*context.db);
-	if (drop) {
-		if (!state.DropStatic(folder.name)) {
-			throw InvalidInputException("Static folder \"%s\" does not exist", folder.name);
-		}
-		return StringUtil::Format("Dropped static folder %s", folder.name);
-	}
 	// Refuses what the session's own SQL may not read: enable_external_access, allowed_directories,
 	// disabled_filesystems.
 	if (!FileSystem::GetFileSystem(context).DirectoryExists(folder.directory)) {
@@ -498,14 +452,14 @@ string StaticStatement::Apply(ClientContext &context) {
 	if (!folder.group_name.empty()) {
 		QuackapiJoinGroup(state, folder);
 	}
-	state.AddStatic(folder, or_replace);
+	state.Add(folder, or_replace);
 	return StringUtil::Format("Static folder %s: %s from %s", folder.name, folder.prefix, folder.directory);
 }
 
 } // namespace
 
 ParserExtension StaticDdlParserExtension() {
-	return QuackapiStatement<StaticStatement>::Extension<StaticDdlParse>();
+	return QuackapiNamedStatement<QuackapiStaticFolder, ParseStatic, CreateStatic>::Extension();
 }
 
 TableFunction GetQuackapiStaticsFunction() {
@@ -520,7 +474,9 @@ TableFunction GetQuackapiStaticsFunction() {
 	     {"download", LogicalType::BOOLEAN},
 	     {"max_age_sec", LogicalType::BIGINT},
 	     {"require_scope", LogicalType::VARCHAR}},
-	    [](ClientContext &context, const vector<Value> &) { return *QuackapiState::Get(*context.db).LiveStatics(); },
+	    [](ClientContext &context, const vector<Value> &) {
+		    return *QuackapiState::Get(*context.db).All<QuackapiStaticFolder>();
+	    },
 	    [](const QuackapiStaticFolder &folder) -> vector<Value> {
 		    return {Value(folder.name),
 		            Value(folder.prefix),

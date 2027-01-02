@@ -85,8 +85,9 @@ struct QuackapiDurationRule {
 	//! Largest accepted count before its unit is applied; guards the multiplication.
 	int64_t max_count;
 };
-//! `30`, `'30s'`, `'5m'`, `'1h'` or, where allowed, `'500ms'`. A bare number is seconds.
-bool QuackapiParseDuration(const string &raw, const QuackapiDurationRule &rule, int64_t &milliseconds, string &error);
+//! `30`, `'30s'`, `'5m'`, `'1h'` or, where allowed, `'500ms'`. A bare number is seconds. Returns an error message, or
+//! an empty string.
+string QuackapiParseDuration(const string &raw, const QuackapiDurationRule &rule, int64_t &milliseconds);
 
 //! The canonical name of a type alias: INT, BOOL, TEXT, STRING and REAL. `name` is in upper case.
 string QuackapiCanonicalTypeName(const string &name);

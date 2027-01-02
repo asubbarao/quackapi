@@ -1,5 +1,6 @@
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
@@ -35,20 +36,6 @@ namespace duckdb {
 
 namespace {
 
-//! CREATE [OR REPLACE] ROUTE / DROP ROUTE.
-struct RouteStatement {
-	static constexpr const char *FUNCTION = "quackapi_apply_route";
-
-	bool drop = false;
-	bool or_replace = false;
-	QuackapiRoute route;
-
-	string ToString() const {
-		return (drop ? "DROP ROUTE " : "CREATE ROUTE ") + route.name;
-	}
-	string Apply(ClientContext &context);
-};
-
 bool IsHttpMethod(const string &method) {
 	return method == "GET" || method == "POST" || method == "PUT" || method == "DELETE" || method == "PATCH" ||
 	       method == "HEAD";
@@ -60,15 +47,6 @@ bool IsParamTypeName(const string &tok) {
 	       u == "UBIGINT" || u == "UINTEGER" || u == "USMALLINT" || u == "UTINYINT" || u == "DOUBLE" || u == "FLOAT" ||
 	       u == "REAL" || u == "DECIMAL" || u == "NUMERIC" || u == "VARCHAR" || u == "TEXT" || u == "STRING" ||
 	       u == "BOOLEAN" || u == "BOOL" || u == "VARIANT";
-}
-
-//! The words that end a PARAM. DESCRIPTION, DEPRECATED and HIDDEN are missing: after a PARAM they are its own.
-bool IsRouteClause(const string &word) {
-	static const case_insensitive_set_t CLAUSES = {
-	    "PARAM", "BODY",     "AS",       "WITH",    "TIMEOUT", "SCHEDULE",   "STATUS", "RATE",    "REQUIRE",
-	    "SCOPE", "FORMAT",   "ENVELOPE", "EMPTY",   "GROUP",   "IN",         "ASYNC",  "SUMMARY", "TAGS",
-	    "CACHE", "PAGINATE", "MCP",      "RETURNS", "CORS",    "IDEMPOTENT", "OPENAPI"};
-	return CLAUSES.find(word) != CLAUSES.end();
 }
 
 Value ParseNumericParamBound(const string &literal_text) {
@@ -151,59 +129,41 @@ bool ValidateRouteSchedule(const string &schedule, string &error) {
 }
 
 //! TIMEOUT and WITH (timeout_sec): 30 | '30' | '30s' | '5m' | '1h'. Max 24h.
-bool ParseRouteTimeoutSec(const string &raw, int32_t &seconds, string &error) {
+string ParseRouteTimeout(const string &raw, int32_t &seconds) {
 	static const QuackapiDurationRule RULE {"timeout", "timeout must be positive", false, 86400};
 	int64_t milliseconds = 0;
-	if (!QuackapiParseDuration(raw, RULE, milliseconds, error)) {
-		return false;
+	auto error = QuackapiParseDuration(raw, RULE, milliseconds);
+	if (!error.empty()) {
+		return error;
 	}
 	if (milliseconds <= 0) {
-		error = "timeout must be a positive number of seconds";
-		return false;
+		return "timeout must be a positive number of seconds";
 	}
 	if (milliseconds > 86400LL * 1000) {
-		error = "timeout max is 24 hours";
-		return false;
+		return "timeout max is 24 hours";
 	}
 	seconds = static_cast<int32_t>(milliseconds / 1000);
-	return true;
+	return string();
 }
 
-bool ParseRouteRequestBytes(const string &raw, int64_t &out_bytes, string &err) {
-	if (raw.empty()) {
-		err = "must be a positive integer byte count";
-		return false;
+string ParseRouteRequestBytes(const string &raw, int64_t &bytes) {
+	const string expected = "must be a positive integer byte count";
+	if (!QuackapiIsWholeNumber(raw) || raw[0] == '-') {
+		return expected;
 	}
-	for (auto c : raw) {
-		if (c < '0' || c > '9') {
-			err = "must be a positive integer byte count";
-			return false;
-		}
+	if (!TryCast::Operation<string_t, int64_t>(string_t(raw), bytes)) {
+		return expected + " no larger than 9223372036854775807";
 	}
-	try {
-		size_t consumed = 0;
-		const auto parsed = std::stoll(raw, &consumed);
-		if (consumed != raw.size() || parsed <= 0) {
-			err = "must be a positive integer byte count";
-			return false;
-		}
-		out_bytes = parsed;
-		return true;
-	} catch (...) {
-		err = "must be a positive integer byte count no larger than 9223372036854775807";
-		return false;
-	}
+	return bytes > 0 ? string() : expected;
 }
 
 //! Reads the clauses of CREATE ROUTE from `rest` into `route`. Every clause method starts after its keyword and
 //! returns an error message, or an empty string.
 struct RouteClauses {
-	explicit RouteClauses(string rest_p) : rest(std::move(rest_p)) {
-	}
-	string rest;
-	QuackapiRoute route;
+	string &rest;
+	QuackapiRoute &route;
 
-	//! The whole statement after CREATE ROUTE.
+	//! The whole statement after CREATE ROUTE <name>.
 	string Parse();
 
 private:
@@ -240,22 +200,15 @@ private:
 	string CheckRawBody() const;
 	bool Clause(string &error);
 
-	//! Runs `clause` when `rest` starts with `keyword`.
-	bool Consume(const char *keyword, string (RouteClauses::*clause)(), string &error) {
-		if (!QuackapiConsumeKeyword(rest, keyword)) {
-			return false;
-		}
-		error = (this->*clause)();
-		return true;
-	}
+	struct Keyword {
+		const char *text;
+		string (RouteClauses::*read)();
+	};
+	static const vector<Keyword> &Keywords();
 };
 
-//! <name> <METHOD> '<pattern>'
+//! <METHOD> '<pattern>'
 string RouteClauses::Target() {
-	auto error = QuackapiConsumeName(rest, "CREATE ROUTE", route.name);
-	if (!error.empty()) {
-		return error;
-	}
 	if (rest.empty()) {
 		return "CREATE ROUTE <name> <METHOD> '<pattern>' AS <select>";
 	}
@@ -411,8 +364,8 @@ string RouteClauses::Timeout() {
 		value = QuackapiConsumeToken(rest);
 	}
 	int32_t seconds = 0;
-	string error;
-	if (!ParseRouteTimeoutSec(value, seconds, error)) {
+	auto error = ParseRouteTimeout(value, seconds);
+	if (!error.empty()) {
 		return "TIMEOUT: " + error;
 	}
 	if (route.timeout_sec > 0) {
@@ -524,14 +477,11 @@ string RouteClauses::Cache() {
 		value = QuackapiConsumeToken(rest);
 	}
 	static const QuackapiDurationRule RULE {"CACHE TTL", "CACHE TTL must be positive", true, 366 * 86400};
-	string error;
-	if (QuackapiParseDuration(value, RULE, route.cache_ttl_ms, error) && route.cache_ttl_ms <= 0) {
-		error = "CACHE TTL must be positive";
+	auto error = QuackapiParseDuration(value, RULE, route.cache_ttl_ms);
+	if (error.empty() && route.cache_ttl_ms <= 0) {
+		return "CACHE TTL must be positive";
 	}
-	if (route.cache_ttl_ms > 366LL * 86400 * 1000) {
-		error = "CACHE TTL can be a year at most";
-	}
-	return error;
+	return route.cache_ttl_ms > 366LL * 86400 * 1000 ? "CACHE TTL can be a year at most" : error;
 }
 
 string RouteClauses::Paginate() {
@@ -628,9 +578,6 @@ string RouteClauses::Param() {
 			return CommaBetweenParams(spec);
 		}
 		auto key = StringUtil::Upper(rest.substr(0, QuackapiTokenLength(rest)));
-		if (IsRouteClause(key)) {
-			break;
-		}
 		if (key == "-") {
 			return "PARAM " + spec.name + ": a name with a dash needs quotes, as in HEADER 'X-Name'";
 		}
@@ -660,6 +607,10 @@ string RouteClauses::Param() {
 		           key == "MAX_LENGTH" || key == "MULTIPLE_OF" || key == "MIN_ITEMS" || key == "MAX_ITEMS") {
 			QuackapiConsumeToken(rest);
 			error = ParamBound(key, spec);
+		} else if (key == "AS" || key == "IN" ||
+		           std::any_of(Keywords().begin(), Keywords().end(),
+		                       [&](const Keyword &clause) { return key == clause.text; })) {
+			break;
 		} else {
 			error = "Unknown PARAM option \"" + key +
 			        "\" — expected HEADER, COOKIE, DEFAULT, GE, GT, LE, LT, MIN_LENGTH, MAX_LENGTH, "
@@ -752,38 +703,42 @@ string RouteClauses::ParamBound(const string &key, QuackapiParamSpec &spec) {
 	if (number == "-" || number == "+") {
 		number += " " + QuackapiConsumeToken(rest);
 	}
-	if (key == "GE") {
-		spec.has_ge = true;
-		spec.ge = ParseNumericParamBound(number);
-	} else if (key == "GT") {
-		spec.has_gt = true;
-		spec.gt = ParseNumericParamBound(number);
-	} else if (key == "LE") {
-		spec.has_le = true;
-		spec.le = ParseNumericParamBound(number);
-	} else if (key == "LT") {
-		spec.has_lt = true;
-		spec.lt = ParseNumericParamBound(number);
-	} else if (key == "MULTIPLE_OF") {
-		spec.has_multiple_of = true;
-		spec.multiple_of = ParseNumericParamBound(number);
-		if (!(spec.multiple_of > Value::INTEGER(0))) {
-			return "PARAM MULTIPLE_OF expects a number above 0";
+	struct Number {
+		const char *key;
+		bool QuackapiParamSpec::*given;
+		Value QuackapiParamSpec::*value;
+	};
+	static const Number NUMBERS[] = {
+	    {"GE", &QuackapiParamSpec::has_ge, &QuackapiParamSpec::ge},
+	    {"GT", &QuackapiParamSpec::has_gt, &QuackapiParamSpec::gt},
+	    {"LE", &QuackapiParamSpec::has_le, &QuackapiParamSpec::le},
+	    {"LT", &QuackapiParamSpec::has_lt, &QuackapiParamSpec::lt},
+	    {"MULTIPLE_OF", &QuackapiParamSpec::has_multiple_of, &QuackapiParamSpec::multiple_of}};
+	struct Length {
+		const char *key;
+		bool QuackapiParamSpec::*given;
+		idx_t QuackapiParamSpec::*value;
+	};
+	static const Length LENGTHS[] = {
+	    {"MIN_ITEMS", &QuackapiParamSpec::has_min_items, &QuackapiParamSpec::min_items},
+	    {"MAX_ITEMS", &QuackapiParamSpec::has_max_items, &QuackapiParamSpec::max_items},
+	    {"MIN_LENGTH", &QuackapiParamSpec::has_min_length, &QuackapiParamSpec::min_length},
+	    {"MAX_LENGTH", &QuackapiParamSpec::has_max_length, &QuackapiParamSpec::max_length}};
+	for (auto &bound : NUMBERS) {
+		if (key == bound.key) {
+			spec.*bound.given = true;
+			spec.*bound.value = ParseNumericParamBound(number);
 		}
-	} else if (key == "MIN_ITEMS") {
-		spec.has_min_items = true;
-		spec.min_items = ParseLengthParamBound(number);
-	} else if (key == "MAX_ITEMS") {
-		spec.has_max_items = true;
-		spec.max_items = ParseLengthParamBound(number);
-	} else if (key == "MIN_LENGTH") {
-		spec.has_min_length = true;
-		spec.min_length = ParseLengthParamBound(number);
-	} else {
-		spec.has_max_length = true;
-		spec.max_length = ParseLengthParamBound(number);
 	}
-	return string();
+	for (auto &bound : LENGTHS) {
+		if (key == bound.key) {
+			spec.*bound.given = true;
+			spec.*bound.value = ParseLengthParamBound(number);
+		}
+	}
+	return key == "MULTIPLE_OF" && !(spec.multiple_of > Value::INTEGER(0))
+	           ? "PARAM MULTIPLE_OF expects a number above 0"
+	           : string();
 }
 
 //! WITH (timeout_sec [=|:=] <n>|'30s', max_request_bytes [=|:=] <bytes>, stream [=|:=] true|false)
@@ -791,10 +746,10 @@ string RouteClauses::With() {
 	bool any = false;
 	auto error = QuackapiConsumeOptions(rest, [&](const string &key, const string &value) -> string {
 		any = true;
-		string reason;
 		if (key == "timeout_sec" || key == "timeout") {
 			int32_t seconds = 0;
-			if (!ParseRouteTimeoutSec(value, seconds, reason)) {
+			auto reason = ParseRouteTimeout(value, seconds);
+			if (!reason.empty()) {
 				return "timeout_sec: " + reason;
 			}
 			if (route.timeout_sec > 0) {
@@ -803,7 +758,8 @@ string RouteClauses::With() {
 			route.timeout_sec = seconds;
 		} else if (key == "max_request_bytes") {
 			int64_t bytes = 0;
-			if (!ParseRouteRequestBytes(value, bytes, reason)) {
+			auto reason = ParseRouteRequestBytes(value, bytes);
+			if (!reason.empty()) {
 				return "max_request_bytes: " + reason;
 			}
 			if (route.max_request_bytes > 0) {
@@ -811,11 +767,7 @@ string RouteClauses::With() {
 			}
 			route.max_request_bytes = bytes;
 		} else if (key == "stream") {
-			auto flag = StringUtil::Lower(value);
-			if (flag != "true" && flag != "false") {
-				return "stream must be true or false";
-			}
-			route.stream = flag == "true";
+			return QuackapiParseFlag(key, value, route.stream);
 		} else if (key == "extra") {
 			auto extra = StringUtil::Lower(value);
 			if (extra != "forbid" && extra != "ignore") {
@@ -837,19 +789,14 @@ string RouteClauses::With() {
 string ParseOptionSeconds(const string &key, const string &value, int64_t max_sec, int64_t &seconds) {
 	static const QuackapiDurationRule RULE {"duration", "duration must be positive", false, 366 * 86400};
 	int64_t milliseconds = 0;
-	string error;
-	if (!QuackapiParseDuration(value, RULE, milliseconds, error)) {
+	auto error = QuackapiParseDuration(value, RULE, milliseconds);
+	if (!error.empty()) {
 		return key + ": " + error;
 	}
 	seconds = milliseconds / 1000;
 	return seconds < 1 || seconds > max_sec
 	           ? key + " must be between 1 second and " + std::to_string(max_sec / 3600) + " hours"
 	           : string();
-}
-
-string ParseOptionFlag(const string &key, const string &value, bool &flag) {
-	flag = StringUtil::CIEquals(value, "true");
-	return flag || StringUtil::CIEquals(value, "false") ? string() : key + " must be true or false";
 }
 
 constexpr int64_t MAX_KEEP_SEC = 366 * 86400;
@@ -900,10 +847,10 @@ string RouteClauses::Idempotent() {
 			return QuackapiIsDashedName(value) ? string() : "header must be the name of a request header";
 		}
 		if (key == "required") {
-			return ParseOptionFlag(key, value, route.idempotency_required);
+			return QuackapiParseFlag(key, value, route.idempotency_required);
 		}
 		if (key == "shared_keys") {
-			return ParseOptionFlag(key, value, route.idempotency_shared);
+			return QuackapiParseFlag(key, value, route.idempotency_shared);
 		}
 		if (key == "keep") {
 			return ParseOptionSeconds(key, value, MAX_KEEP_SEC, route.idempotency_keep_sec);
@@ -928,8 +875,7 @@ string RouteClauses::CheckRawBody() const {
 		}
 		if (QuackapiIsFile(param) != QuackapiRouteReceivesFiles(route)) {
 			return "PARAM UPLOAD and PARAM FILE cannot be used together: the files of a request are all in memory or "
-			       "all "
-			       "on disk";
+			       "all on disk";
 		}
 		if (param.source == QuackapiParamSource::HEADER || param.source == QuackapiParamSource::COOKIE ||
 		    (param.has_default && !param.default_is_null)) {
@@ -972,23 +918,46 @@ string RouteClauses::CheckRawBody() const {
 	return string();
 }
 
+const vector<RouteClauses::Keyword> &RouteClauses::Keywords() {
+	static const vector<Keyword> KEYWORDS = {{"STATUS", &RouteClauses::Status},
+	                                         {"RATE", &RouteClauses::RateLimit},
+	                                         {"REQUIRE", &RouteClauses::Require},
+	                                         {"SCOPE", &RouteClauses::Scope},
+	                                         {"FORMAT", &RouteClauses::Format},
+	                                         {"ENVELOPE", &RouteClauses::Envelope},
+	                                         {"EMPTY", &RouteClauses::Empty},
+	                                         {"TIMEOUT", &RouteClauses::Timeout},
+	                                         {"GROUP", &RouteClauses::Group},
+	                                         {"IN GROUP", &RouteClauses::Group},
+	                                         {"SCHEDULE", &RouteClauses::Schedule},
+	                                         {"ASYNC", &RouteClauses::Async},
+	                                         {"IDEMPOTENT", &RouteClauses::Idempotent},
+	                                         {"SUMMARY", &RouteClauses::Summary},
+	                                         {"DESCRIPTION", &RouteClauses::Description},
+	                                         {"TAGS", &RouteClauses::Tags},
+	                                         {"DEPRECATED", &RouteClauses::Deprecated},
+	                                         {"CACHE", &RouteClauses::Cache},
+	                                         {"PAGINATE", &RouteClauses::Paginate},
+	                                         {"MCP", &RouteClauses::McpTool},
+	                                         {"RETURNS", &RouteClauses::Returns},
+	                                         {"CORS", &RouteClauses::Cors},
+	                                         {"HIDDEN", &RouteClauses::Hidden},
+	                                         {"OPENAPI", &RouteClauses::OpenApi},
+	                                         {"BODY", &RouteClauses::Body},
+	                                         {"PARAM", &RouteClauses::Param},
+	                                         {"WITH", &RouteClauses::With}};
+	return KEYWORDS;
+}
+
 //! Reads the clause that `rest` starts with. False when there is none, which leaves AS.
 bool RouteClauses::Clause(string &error) {
-	return Consume("STATUS", &RouteClauses::Status, error) || Consume("RATE", &RouteClauses::RateLimit, error) ||
-	       Consume("REQUIRE", &RouteClauses::Require, error) || Consume("SCOPE", &RouteClauses::Scope, error) ||
-	       Consume("FORMAT", &RouteClauses::Format, error) || Consume("ENVELOPE", &RouteClauses::Envelope, error) ||
-	       Consume("EMPTY", &RouteClauses::Empty, error) || Consume("TIMEOUT", &RouteClauses::Timeout, error) ||
-	       Consume("GROUP", &RouteClauses::Group, error) || Consume("IN GROUP", &RouteClauses::Group, error) ||
-	       Consume("SCHEDULE", &RouteClauses::Schedule, error) || Consume("ASYNC", &RouteClauses::Async, error) ||
-	       Consume("IDEMPOTENT", &RouteClauses::Idempotent, error) ||
-	       Consume("SUMMARY", &RouteClauses::Summary, error) ||
-	       Consume("DESCRIPTION", &RouteClauses::Description, error) || Consume("TAGS", &RouteClauses::Tags, error) ||
-	       Consume("DEPRECATED", &RouteClauses::Deprecated, error) || Consume("CACHE", &RouteClauses::Cache, error) ||
-	       Consume("PAGINATE", &RouteClauses::Paginate, error) || Consume("MCP", &RouteClauses::McpTool, error) ||
-	       Consume("RETURNS", &RouteClauses::Returns, error) || Consume("CORS", &RouteClauses::Cors, error) ||
-	       Consume("HIDDEN", &RouteClauses::Hidden, error) || Consume("OPENAPI", &RouteClauses::OpenApi, error) ||
-	       Consume("BODY", &RouteClauses::Body, error) || Consume("PARAM", &RouteClauses::Param, error) ||
-	       Consume("WITH", &RouteClauses::With, error);
+	for (auto &clause : Keywords()) {
+		if (QuackapiConsumeKeyword(rest, clause.text)) {
+			error = (this->*clause.read)();
+			return true;
+		}
+	}
+	return false;
 }
 
 string RouteClauses::Parse() {
@@ -1048,7 +1017,6 @@ string RouteClauses::Parse() {
 //!     [TIMEOUT <n>|'30s'|'5m'] [SCHEDULE '<6-field cron, seconds first>']
 //!     [GROUP <name> | IN GROUP <name>] [CACHE [TTL '30s'|'5m']]
 //!     [PAGINATE BY <column> [ASC|DESC] [, ...] [LIMIT <n> [MAX <n>]]]
-//!     [GROUP <name> | IN GROUP <name>]
 //!     [ASYNC [(queue = <name>, timeout = '1h', keep = '24h')]]
 //!     [IDEMPOTENT [(header = '<name>', required = true, keep = '24h', shared_keys = true)]]
 //!     [SUMMARY '<text>'] [DESCRIPTION '<text>'] [TAGS ('<tag>', ...)] [DEPRECATED] [MCP TOOL '<description>']
@@ -1071,27 +1039,8 @@ string RouteClauses::Parse() {
 //! GROUP expands prefix+auth at CREATE (APIRouter-style); pattern may be relative.
 //! TIMEOUT / WITH (timeout_sec) extends httplib read/write socket deadlines for
 //! that request only; 0 (omit) keeps quackapi_serve defaults (30s).
-ParserExtensionParseResult RouteDdlParse(ParserExtensionInfo *, const string &query) {
-	auto rest = QuackapiTrim(query);
-	RouteStatement statement;
-	if (QuackapiConsumePrefix(rest, "DROP ROUTE")) {
-		auto error = QuackapiConsumeLastName(rest, "DROP ROUTE", statement.route.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		statement.drop = true;
-	} else if (QuackapiConsumeCreate(rest, "ROUTE", statement.or_replace)) {
-		RouteClauses clauses(rest);
-		auto error = clauses.Parse();
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		statement.route = std::move(clauses.route);
-	} else {
-		// Not ours — let the core parser produce its own error.
-		return ParserExtensionParseResult();
-	}
-	return QuackapiStatement<RouteStatement>::Parsed(std::move(statement));
+string ParseRoute(string &rest, QuackapiRoute &route) {
+	return RouteClauses {rest, route}.Parse();
 }
 
 //! Refuses body columns of a type that does not exist, and an EMPTY STATUS body that is not JSON.
@@ -1183,23 +1132,11 @@ void ValidateHandler(Connection &con, QuackapiRoute &route) {
 	// $claims_* is server-bound (verified auth claims), never request SQL:
 	// reject a bare one explicitly instead of relying on Prepare to fail
 	// on the unbound named parameter, which is a DuckDB-version detail.
-	{
-		string bare = QuackapiTrim(route.handler_sql);
-		if (bare.size() > 8 && bare[0] == '$' &&
-		    StringUtil::StartsWith(StringUtil::Lower(bare.substr(1, 7)), "claims_")) {
-			bool ident = true;
-			for (idx_t i = 1; i < bare.size(); i++) {
-				char c = bare[i];
-				if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (c >= '0' && c <= '9'))) {
-					ident = false;
-					break;
-				}
-			}
-			if (ident) {
-				throw InvalidInputException(
-				    "Invalid handler SQL for route \"%s\": $claims_* is server-bound, never request SQL", route.name);
-			}
-		}
+	const auto bare = QuackapiTrim(route.handler_sql);
+	if (bare.size() > 8 && bare[0] == '$' && StringUtil::StartsWith(StringUtil::Lower(bare), "$claims_") &&
+	    QuackapiIsParameterName(bare.substr(1))) {
+		throw InvalidInputException(
+		    "Invalid handler SQL for route \"%s\": $claims_* is server-bound, never request SQL", route.name);
 	}
 	string exec_param;
 	// Checking a handler takes a connection from the pool, which has none left if it has a hard limit by now and the
@@ -1379,14 +1316,8 @@ void QuackapiCheckRouteAccess(DatabaseInstance &db, const QuackapiRoute &route) 
 
 namespace {
 
-string RouteStatement::Apply(ClientContext &context) {
+string CreateRoute(ClientContext &context, QuackapiRoute &route, bool or_replace) {
 	auto &state = QuackapiState::Get(*context.db);
-	if (drop) {
-		if (!state.DropRoute(route.name)) {
-			throw InvalidInputException("Route \"%s\" does not exist", route.name);
-		}
-		return StringUtil::Format("Dropped route %s", route.name);
-	}
 	if (!route.group_name.empty()) {
 		QuackapiJoinGroup(state, route);
 	}
@@ -1427,7 +1358,7 @@ string RouteStatement::Apply(ClientContext &context) {
 	if (!route.idempotency_header.empty()) {
 		QuackapiPrepareIdempotentRoute(*context.db);
 	}
-	state.AddRoute(route, or_replace);
+	state.Add(route, or_replace);
 	// Jobs may have been waiting for this route.
 	QuackapiState::Live(*context.db).JobSignal()->Notify();
 	return StringUtil::Format("Route %s: %s %s", route.name, route.method, route.pattern);
@@ -1436,7 +1367,7 @@ string RouteStatement::Apply(ClientContext &context) {
 } // namespace
 
 ParserExtension RouteDdlParserExtension() {
-	return QuackapiStatement<RouteStatement>::Extension<RouteDdlParse>();
+	return QuackapiNamedStatement<QuackapiRoute, ParseRoute, CreateRoute>::Extension();
 }
 
 } // namespace duckdb

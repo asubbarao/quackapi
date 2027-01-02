@@ -1232,7 +1232,7 @@ private:
 		User user;
 		if (auth.users_login) {
 			QuackapiLoginOptions login;
-			if (!QuackapiGetLogin(db, auth.users_from, login)) {
+			if (!QuackapiState::Get(db).Find(auth.users_from, login)) {
 				return Stop(res, 503, "Nobody can sign in at the moment.");
 			}
 			string error;
@@ -1564,7 +1564,7 @@ private:
 			return ReadPasswordUser(users, user.id, user) && user.password_check == check;
 		}
 		QuackapiLoginOptions login;
-		if (!QuackapiGetLogin(db, auth.users_from, login)) {
+		if (!QuackapiState::Get(db).Find(auth.users_from, login)) {
 			throw InvalidInputException("login \"%s\" does not exist", auth.users_from);
 		}
 		return MayEnter(login, user);
@@ -1644,7 +1644,7 @@ QuackapiJwtResult Invalid(const string &reason) {
 }
 
 bool FindServer(QuackapiState &state, QuackapiAuth &server) {
-	for (auto &auth : state.SnapshotAuths()) {
+	for (auto &auth : state.Snapshot<QuackapiAuth>()) {
 		if (auth.kind == QuackapiAuthKind::OAUTH_SERVER) {
 			server = auth;
 			return true;
@@ -1795,7 +1795,7 @@ string QuackapiParseOAuthServer(string &rest, QuackapiAuth &auth) {
 
 void QuackapiCheckOAuthServer(DatabaseInstance &db, QuackapiAuth &auth) {
 	auto &state = QuackapiState::Get(db);
-	for (auto &other : state.SnapshotAuths()) {
+	for (auto &other : state.Snapshot<QuackapiAuth>()) {
 		if (other.kind == QuackapiAuthKind::OAUTH_SERVER && !StringUtil::CIEquals(other.name, auth.name)) {
 			throw InvalidInputException("Auth \"%s\" is an OAUTH SERVER already, and there can be one", other.name);
 		}
@@ -1810,7 +1810,7 @@ void QuackapiCheckOAuthServer(DatabaseInstance &db, QuackapiAuth &auth) {
 	QuackapiAuth users;
 	QuackapiLoginOptions login;
 	const bool has_auth = state.GetAuth(auth.users_from, users);
-	auth.users_login = QuackapiGetLogin(db, auth.users_from, login);
+	auth.users_login = QuackapiState::Get(db).Find(auth.users_from, login);
 	if (has_auth && auth.users_login) {
 		throw InvalidInputException("USERS: \"%s\" is both an auth and a login; rename one of them", auth.users_from);
 	}

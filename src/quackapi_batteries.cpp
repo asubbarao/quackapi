@@ -515,8 +515,8 @@ void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptio
 	if (!opts.health_routes) {
 		// Re-serve with health_routes:=false must drop prior auto-routes; a no-op
 		// left __quackapi_health* in the registry (and still HTTP-reachable).
-		state.DropRoute("__quackapi_health");
-		state.DropRoute("__quackapi_healthz");
+		state.Drop<QuackapiRoute>("__quackapi_health");
+		state.Drop<QuackapiRoute>("__quackapi_healthz");
 		return;
 	}
 
@@ -528,7 +528,7 @@ void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptio
 	// Handler is also answered in C++ (object body); SQL is the registry source of truth.
 	health.handler_sql = "SELECT 'ok' AS status";
 	health.status = 200;
-	state.AddRoute(health, true);
+	state.Add(health, true);
 
 	// Readiness: DB handle usable + version + uptime (C++ enriches the body).
 	QuackapiRoute healthz;
@@ -537,7 +537,7 @@ void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptio
 	healthz.pattern = "/healthz";
 	healthz.handler_sql = "SELECT 'ok' AS status, version() AS version";
 	healthz.status = 200;
-	state.AddRoute(healthz, true);
+	state.Add(healthz, true);
 }
 
 } // namespace duckdb

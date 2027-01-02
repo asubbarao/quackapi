@@ -3638,7 +3638,7 @@ QuackapiHttpServer::QuackapiHttpServer(DatabaseInstance &db, const string &host_
 	    db, static_cast<idx_t>(MaxValue<int64_t>(0, options.job_workers)),
 	    [this](const shared_ptr<DatabaseInstance> &job_db, const QuackapiRoute &route, const QuackapiAsyncJob &job,
 	           QuackapiJobLease &lease) { return RunAsyncJob(job_db, route, job, lease); });
-	const auto mounts = QuackapiState::Get(db).SnapshotMounts();
+	const auto mounts = QuackapiState::Get(db).Snapshot<QuackapiMount>();
 	if (std::any_of(mounts.begin(), mounts.end(), [](const QuackapiMount &mount) { return !mount.health.empty(); })) {
 		WatchMountHealth();
 	}
@@ -4194,7 +4194,7 @@ void QuackapiHttpServer::EmitAccessLog(QuackapiRequestRecord entry) {
 	auto db = entry.query.empty() && entry.headers.empty() ? nullptr : db_ptr.lock();
 	if (db) {
 		vector<string> credentials;
-		for (auto &auth : QuackapiState::Get(*db).SnapshotAuths()) {
+		for (auto &auth : QuackapiState::Get(*db).Snapshot<QuackapiAuth>()) {
 			credentials.push_back(auth.query_param);
 			auto key = entry.headers.find(StringUtil::Lower(auth.header));
 			if (key != entry.headers.end()) {
@@ -4545,7 +4545,7 @@ void QuackapiHttpServer::RecordRefusal(DatabaseInstance &db, QuackapiMiddlewareC
                                        const QuackapiAuthResult *auth,
                                        std::chrono::steady_clock::time_point started) const {
 	if (options.replay ||
-	    !QuackapiMiddlewareRegistry::Get(db).Has(QuackapiMiddlewarePhase::AFTER_ALL, context.group_name)) {
+	    !QuackapiHasMiddleware(QuackapiState::Get(db), QuackapiMiddlewarePhase::AFTER_ALL, context.group_name)) {
 		return;
 	}
 	static const unordered_map<string, string> NOBODY;
@@ -4583,9 +4583,9 @@ bool QuackapiHttpServer::OpenStream(DatabaseInstance &db, const QuackapiStream &
                                     const vector<std::pair<string, string>> &path_params, const string &request_id,
                                     QuackapiStreamAccess &access, quackapi_httplib::Response &res,
                                     bool &own_answer) const {
-	auto &registry = QuackapiMiddlewareRegistry::Get(db);
-	if (!registry.Has(QuackapiMiddlewarePhase::BEFORE, stream.group_name) &&
-	    !registry.Has(QuackapiMiddlewarePhase::AFTER, stream.group_name)) {
+	auto &state = QuackapiState::Get(db);
+	if (!QuackapiHasMiddleware(state, QuackapiMiddlewarePhase::BEFORE, stream.group_name) &&
+	    !QuackapiHasMiddleware(state, QuackapiMiddlewarePhase::AFTER, stream.group_name)) {
 		return true;
 	}
 	std::unique_ptr<QuackapiMiddlewareContext> context(new QuackapiMiddlewareContext());
@@ -6275,7 +6275,7 @@ bool QuackapiHttpServer::MatchRoute(QuackapiRequestRun &run) {
 		}
 	}
 	if (!match.matched && !stream_match.matched && !websocket_path) {
-		run.statics = qa_state.LiveStatics();
+		run.statics = qa_state.All<QuackapiStaticFolder>();
 		for (auto &folder : *run.statics) {
 			if (folder.Covers(req.path)) {
 				run.static_folder = &folder;
@@ -7130,9 +7130,8 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 		if (run.received) {
 			QuackapiSetReceivedBody(con, run.received);
 		}
-		auto &middleware_registry = QuackapiMiddlewareRegistry::Get(*db);
-		if (middleware_registry.Has(QuackapiMiddlewarePhase::BEFORE, match.route->group_name) ||
-		    middleware_registry.Has(QuackapiMiddlewarePhase::AFTER, match.route->group_name)) {
+		if (QuackapiHasMiddleware(*run.state, QuackapiMiddlewarePhase::BEFORE, match.route->group_name) ||
+		    QuackapiHasMiddleware(*run.state, QuackapiMiddlewarePhase::AFTER, match.route->group_name)) {
 			auto context = std::make_shared<QuackapiMiddlewareContext>();
 			DescribeRequest(*context, req, match.path_params, auth_result.claims);
 			context->route_name = match.route->name;
@@ -7218,7 +7217,7 @@ void QuackapiHttpServer::ServeStaticFolder(QuackapiRequestRun &run) {
 	// A download this large may take a slow client minutes, so it gets a thread besides the workers, if one is left.
 	static constexpr size_t LONG_DOWNLOAD = 1024 * 1024;
 	auto &res = run.res;
-	if (run.state->StaticIsClosed(run.static_folder->name)) {
+	if (run.static_folder->closed) {
 		SetJson(res, 404, "{\"detail\":\"Not Found\"}");
 		run.finish_step(run.finish_argument);
 		return;
@@ -7226,7 +7225,7 @@ void QuackapiHttpServer::ServeStaticFolder(QuackapiRequestRun &run) {
 	// A proxy may only share a file that nothing guards.
 	const bool everyone =
 	    run.static_folder->require_auth.empty() &&
-	    !QuackapiMiddlewareRegistry::Get(*run.db).Has(QuackapiMiddlewarePhase::BEFORE, run.static_folder->group_name);
+	    !QuackapiHasMiddleware(*run.state, QuackapiMiddlewarePhase::BEFORE, run.static_folder->group_name);
 	QuackapiServeStaticFile(*run.static_folder, run.req, res, NumericCast<idx_t>(options.max_response_bytes), !server,
 	                        everyone);
 	if (res.content_provider_ && res.content_length_ > LONG_DOWNLOAD && run.req.method != "HEAD") {
@@ -7417,7 +7416,7 @@ bool QuackapiHttpServer::SubmitJob(QuackapiRequestRun &run, QuackapiRouteRun &ro
 	auto &con = *route.con;
 	route.transaction->Rollback();
 	QuackapiQueue queue;
-	if (!run.state->GetQueue(definition.async_queue, queue)) {
+	if (!run.state->Find(definition.async_queue, queue)) {
 		throw InvalidInputException("Queue \"%s\" of route \"%s\" does not exist", definition.async_queue,
 		                            definition.name);
 	}
@@ -8946,7 +8945,7 @@ static string AnswerCacheKey(const string &tenant, const QuackapiRoute &route, c
 //! Whether the BEFORE middleware may have left something on the request's connection that changes what the handler
 //! returns, such as a variable, a setting or a temporary table.
 static bool MiddlewareMayChangeSession(Connection &con, DatabaseInstance &db, const string &group) {
-	for (auto &middleware : QuackapiMiddlewareRegistry::Get(db).Snapshot(QuackapiMiddlewarePhase::BEFORE, group)) {
+	for (auto &middleware : QuackapiMiddlewaresFor(QuackapiState::Get(db), QuackapiMiddlewarePhase::BEFORE, group)) {
 		for (auto &statement : con.ExtractStatements(middleware.handler_sql)) {
 			switch (statement->type) {
 			case StatementType::SELECT_STATEMENT:

@@ -4,6 +4,8 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 
+#include "quackapi_registry.hpp"
+
 namespace quackapi_httplib {
 struct Request;
 struct Response;
@@ -24,6 +26,8 @@ struct QuackapiMemberAccess {
 
 //! One folder registered via CREATE STATIC, or the static_dir of a server.
 struct QuackapiStaticFolder {
+	static constexpr QuackapiKind KIND {"static folder", "Static folder", "STATIC"};
+
 	string name;
 	//! Absolute URL prefix without a slash at the end; "/" for the root.
 	string prefix;
@@ -44,6 +48,9 @@ struct QuackapiStaticFolder {
 	int64_t max_age_sec = 0;
 	//! The group's list of sites. Empty = the server's.
 	string cors;
+	//! Restored by a session that may not read it, so everything in it answers 404 until it is created again. Not part
+	//! of the definition.
+	bool closed = false;
 
 	//! Whether `path` is this folder's to answer.
 	bool Covers(const string &path) const;

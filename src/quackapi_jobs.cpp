@@ -593,10 +593,10 @@ bool JobsAreDue(DatabaseInstance &db) {
 			queues.push_back(QuackapiQuoteLiteral(route.async_queue));
 		}
 	}
-	for (auto &webhook : state.SnapshotWebhooks()) {
+	for (auto &webhook : state.Snapshot<QuackapiWebhook>()) {
 		queues.push_back(QuackapiQuoteLiteral(webhook.queue));
 	}
-	for (auto &queue : state.SnapshotQueues()) {
+	for (auto &queue : state.Snapshot<QuackapiQueue>()) {
 		if (queue.runs_sql) {
 			queues.push_back(QuackapiQuoteLiteral(queue.name));
 		}
@@ -637,9 +637,9 @@ void QuackapiJobRunner::DeleteOld() {
 			purge("quackapi_idempotency_keys",
 			      [](Connection &con) { return QuackapiPurgeIdempotencyKeys(con, PURGE_ROWS); });
 			auto &state = QuackapiState::Get(*db);
-			for (auto &webhook : state.SnapshotWebhooks()) {
+			for (auto &webhook : state.Snapshot<QuackapiWebhook>()) {
 				QuackapiQueue queue;
-				const auto keep_sec = state.GetQueue(webhook.queue, queue) && queue.keep_sec > 0
+				const auto keep_sec = state.Find(webhook.queue, queue) && queue.keep_sec > 0
 				                          ? queue.keep_sec
 				                          : QUACKAPI_KEEP_MESSAGES_SEC;
 				purge("quackapi_jobs", [&](Connection &con) {
@@ -648,7 +648,7 @@ void QuackapiJobRunner::DeleteOld() {
 			}
 			purge("quackapi_webhook_attempts",
 			      [](Connection &con) { return QuackapiPurgeWebhookAttempts(con, PURGE_ROWS); });
-			for (auto &queue : state.SnapshotQueues()) {
+			for (auto &queue : state.Snapshot<QuackapiQueue>()) {
 				if (queue.keep_sec > 0) {
 					purge("quackapi_jobs", [&](Connection &con) {
 						// ASYNC jobs have a time of their own, and rows in another table.
@@ -831,7 +831,7 @@ bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 	for (auto &list : route_lists) {
 		QuackapiQueue queue;
 		QuackapiDelivery delivery;
-		if (!state.GetQueue(list.first, queue) ||
+		if (!state.Find(list.first, queue) ||
 		    // A job also waits while the database of its tenant is not attached.
 		    !QuackapiClaimJob(*db, queue,
 		                      "id IN (SELECT job_id FROM quackapi_async_jobs WHERE route IN (" + list.second +
@@ -924,7 +924,7 @@ bool QuackapiJobRunner::RunAsyncJob(const shared_ptr<DatabaseInstance> &db) {
 bool QuackapiJobRunner::SendWebhook(const shared_ptr<DatabaseInstance> &db) {
 	auto &state = QuackapiState::Get(*db);
 	vector<string> queues;
-	for (auto &webhook : state.SnapshotWebhooks()) {
+	for (auto &webhook : state.Snapshot<QuackapiWebhook>()) {
 		if (std::find(queues.begin(), queues.end(), webhook.queue) == queues.end()) {
 			queues.push_back(webhook.queue);
 		}
@@ -932,7 +932,7 @@ bool QuackapiJobRunner::SendWebhook(const shared_ptr<DatabaseInstance> &db) {
 	for (auto &name : queues) {
 		QuackapiQueue queue;
 		QuackapiDelivery delivery;
-		if (!state.GetQueue(name, queue) || !QuackapiClaimJob(*db, queue, QUACKAPI_IS_WEBHOOK_MESSAGE, delivery)) {
+		if (!state.Find(name, queue) || !QuackapiClaimJob(*db, queue, QUACKAPI_IS_WEBHOOK_MESSAGE, delivery)) {
 			continue;
 		}
 		auto lease = Hold(std::move(delivery));
