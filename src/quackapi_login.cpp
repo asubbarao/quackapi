@@ -15,6 +15,7 @@
 #include "quackapi_jwt.hpp"
 #include "quackapi_limits.hpp"
 #include "quackapi_listing.hpp"
+#include "quackapi_provider_document.hpp"
 #include "quackapi_staging.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_statement.hpp"
@@ -36,14 +37,11 @@ namespace duckdb {
 
 namespace {
 
-using steady = std::chrono::steady_clock;
-
 constexpr int64_t PROVIDER_TIMEOUT_MS = 5000;
 constexpr idx_t MAX_PROVIDER_BYTES = 512 * 1024;
 //! How long a person may take on the provider's pages.
 constexpr int64_t FLOW_SECONDS = 600;
 constexpr int64_t DISCOVERY_REFRESH_SECONDS = 3600;
-constexpr int64_t DISCOVERY_RETRY_SECONDS = 5;
 //! The provider issued the token a moment ago, by its own clock.
 constexpr int64_t ID_TOKEN_LEEWAY_SECONDS = 60;
 constexpr idx_t MAX_RETURN_TO_BYTES = 1024;
@@ -57,12 +55,7 @@ struct ProviderEndpoints {
 	string jwks;
 	bool secret_in_body = false;
 	bool sends_issuer = false;
-	steady::time_point fetched_at;
 };
-
-int64_t SecondsSince(steady::time_point then) {
-	return std::chrono::duration_cast<std::chrono::seconds>(steady::now() - then).count();
-}
 
 } // namespace
 
@@ -83,34 +76,10 @@ public:
 			known->secret_in_body = options.secret_in_body;
 			return known;
 		}
-		std::unique_lock<std::mutex> fetching(fetch_lock, std::try_to_lock);
-		std::unique_lock<std::mutex> guard(state_lock);
-		if (!fetching.owns_lock()) {
-			if (attempted) {
-				// Another request asks the provider. Waiting for it too would take one more worker.
-				error = discovery_error;
-				return endpoints;
-			}
-			guard.unlock();
-			fetching.lock();
-			guard.lock();
-		}
-		const bool due = !endpoints || SecondsSince(endpoints->fetched_at) >= DISCOVERY_REFRESH_SECONDS;
-		if (due && (!attempted || SecondsSince(attempted_at) >= DISCOVERY_RETRY_SECONDS)) {
-			auto fetched = make_shared_ptr<ProviderEndpoints>();
-			guard.unlock();
-			auto problem = Discover(db, *fetched);
-			guard.lock();
-			discovery_error = std::move(problem);
-			attempted = true;
-			attempted_at = steady::now();
-			if (discovery_error.empty()) {
-				fetched->fetched_at = attempted_at;
-				endpoints = std::move(fetched);
-			}
-		}
-		error = discovery_error;
-		return endpoints;
+		auto known = discovered.Current(DISCOVERY_REFRESH_SECONDS, NumericLimits<int64_t>::Maximum(),
+		                                [&](ProviderEndpoints &out) { return Discover(db, out); });
+		error = discovered.Error();
+		return known;
 	}
 
 	void Fail(string reason) {
@@ -139,12 +108,9 @@ private:
 			base.pop_back();
 		}
 		const auto url = base + "/.well-known/openid-configuration";
-		auto response = QuackapiHttpFetch::Trusted(db, url, nullptr, {}, PROVIDER_TIMEOUT_MS, MAX_PROVIDER_BYTES);
-		if (!response.request_error.empty()) {
-			return url + ": " + response.request_error;
-		}
-		if (response.status != HTTPStatusCode::OK_200) {
-			return url + ": HTTP status " + std::to_string(static_cast<int>(response.status));
+		auto response = QuackapiHttpFetch::Trusted(db, {"GET", url}, PROVIDER_TIMEOUT_MS, MAX_PROVIDER_BYTES);
+		if (!response.Problem().empty()) {
+			return url + ": " + response.Problem();
 		}
 		unordered_map<string, string> document;
 		if (!QuackapiReadJsonObject(response.body, document)) {
@@ -180,14 +146,7 @@ private:
 		return "";
 	}
 
-	//! Held during a fetch, and taken before state_lock.
-	std::mutex fetch_lock;
-	//! Guards what follows.
-	std::mutex state_lock;
-	shared_ptr<ProviderEndpoints> endpoints;
-	string discovery_error;
-	bool attempted = false;
-	steady::time_point attempted_at;
+	QuackapiProviderDocument<ProviderEndpoints> discovered;
 
 	std::mutex error_lock;
 	string last_error;
@@ -206,18 +165,9 @@ namespace {
 string FormEncode(const vector<std::pair<string, string>> &fields) {
 	string out;
 	for (auto &field : fields) {
-		out += (out.empty() ? "" : "&") + field.first + "=" + QuackapiUrlEncode(field.second);
+		out += (out.empty() ? "" : "&") + field.first + "=" + StringUtil::URLEncode(field.second);
 	}
 	return out;
-}
-
-string JsonOfStrings(const vector<std::pair<string, string>> &members) {
-	string out;
-	for (auto &member : members) {
-		out += string(out.empty() ? "{" : ",") + "\"" + QuackapiJsonEscape(member.first) + "\":\"" +
-		       QuackapiJsonEscape(member.second) + "\"";
-	}
-	return out + "}";
 }
 
 //! The names that the session sets itself.
@@ -288,9 +238,7 @@ QuackapiAuth FlowSigner(const QuackapiLoginOptions &options, const QuackapiAuth 
 }
 
 string CookieHeader(const QuackapiLoginOptions &options, const string &name, const string &value, int64_t max_age) {
-	const bool secure = options.Secure() || StringUtil::StartsWith(name, "__");
-	return name + "=" + value + "; Path=/; Max-Age=" + std::to_string(max_age) + "; HttpOnly; SameSite=Lax" +
-	       (secure ? "; Secure" : "");
+	return QuackapiSetCookie(name, value, max_age, options.Secure() || StringUtil::StartsWith(name, "__"));
 }
 
 struct LoginStep {
@@ -326,47 +274,28 @@ bool RunAllow(DatabaseInstance &db, const QuackapiLoginOptions &options, ClientC
 	const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(PROVIDER_TIMEOUT_MS);
 	Connection con(db);
 	QuackapiQueryDeadline deadline(con, parent ? MinValue(limit, QuackapiContextDeadline(*parent)) : limit, parent);
-	auto prepared = con.Prepare(options.allow_sql);
-	if (prepared->HasError()) {
-		prepared->GetErrorObject().Throw();
-	}
-	identifier_map_t<BoundParameterData> values;
-	for (auto &parameter : prepared->GetNamedParameterMap()) {
-		auto claim = claims.find(parameter.first.GetIdentifierName().substr(strlen("claims_")));
-		values.emplace(parameter.first,
-		               BoundParameterData(claim == claims.end() ? Value(LogicalType::VARCHAR) : Value(claim->second)));
-	}
-	auto answer = prepared->Execute(values);
-	if (answer->HasError()) {
-		answer->GetErrorObject().Throw();
-	}
-	auto user = answer->Fetch();
-	if (!user || user->size() == 0) {
-		if (answer->HasError()) {
-			answer->GetErrorObject().Throw();
-		}
-		return false;
-	}
-	auto next = answer->Fetch();
-	if (user->size() > 1 || (next && next->size() > 0)) {
-		throw InvalidInputException("ALLOW returned several rows for one user");
-	}
-	for (idx_t column = 0; column < user->ColumnCount(); column++) {
-		const auto name = answer->GetNames()[column].GetIdentifierName();
+	const auto user = QuackapiFindRow(
+	    con, options.allow_sql,
+	    [&](const string &name) {
+		    auto claim = claims.find(name.substr(strlen("claims_")));
+		    return claim == claims.end() ? Value(LogicalType::VARCHAR) : Value(claim->second);
+	    },
+	    "ALLOW returned several rows for one user");
+	for (auto &column : user) {
+		auto &name = column.first;
 		if (IsReservedClaim(name)) {
 			throw InvalidInputException("ALLOW must not return a column named \"%s\"", name);
 		}
 		// Names of columns ignore case. What the provider said must not stay beside this under another spelling.
 		auto claim = std::find_if(claims.begin(), claims.end(),
 		                          [&](const auto &known) { return StringUtil::CIEquals(known.first, name); });
-		auto value = user->GetValue(column, 0);
-		if (!value.IsNull()) {
-			claims[claim == claims.end() ? name : claim->first] = value.ToString();
+		if (!column.second.IsNull()) {
+			claims[claim == claims.end() ? name : claim->first] = column.second.ToString();
 		} else if (claim != claims.end()) {
 			claims.erase(claim);
 		}
 	}
-	return true;
+	return !user.empty();
 }
 
 //! Send the browser to the provider.
@@ -385,12 +314,13 @@ LoginStep Begin(DatabaseInstance &db, QuackapiLogin &login, const string &return
 		return Failed("the provider is not available: " + error);
 	}
 	const auto state = QuackapiRandomToken(), nonce = QuackapiRandomToken(), verifier = QuackapiRandomToken();
-	auto flow = QuackapiSignJwt(FlowSigner(options, session),
-	                            JsonOfStrings({{"state", state},
-	                                           {"nonce", nonce},
-	                                           {"verifier", verifier},
-	                                           {"return_to", IsLocalPath(return_to) ? return_to : options.return_to}}),
-	                            FLOW_SECONDS);
+	auto flow =
+	    QuackapiSignJwt(FlowSigner(options, session),
+	                    QuackapiClaimsJson({{"state", state},
+	                                        {"nonce", nonce},
+	                                        {"verifier", verifier},
+	                                        {"return_to", IsLocalPath(return_to) ? return_to : options.return_to}}),
+	                    FLOW_SECONDS);
 	LoginStep step;
 	step.ok = true;
 	step.cookies.push_back(CookieHeader(options, options.FlowCookie(), flow, FLOW_SECONDS));
@@ -434,12 +364,12 @@ string Exchange(ClientContext &context, const QuackapiLoginOptions &options, con
 		}
 	} else {
 		// RFC 6749 2.3.1: both halves are urlencoded first.
-		headers["Authorization"] = "Basic " + QuackapiBase64Encode(QuackapiUrlEncode(options.client_id) + ":" +
-		                                                           QuackapiUrlEncode(options.client_secret.value));
+		headers["Authorization"] = "Basic " + QuackapiBase64Encode(StringUtil::URLEncode(options.client_id) + ":" +
+		                                                           StringUtil::URLEncode(options.client_secret.value));
 	}
-	const auto form = FormEncode(fields);
-	auto response =
-	    QuackapiHttpFetch::Trusted(*context.db, endpoints.token, &form, headers, TimeLeft(context), MAX_PROVIDER_BYTES);
+	auto response = QuackapiHttpFetch::Trusted(
+	    *context.db, {"POST", endpoints.token, FormEncode(fields), "application/x-www-form-urlencoded", headers},
+	    TimeLeft(context), MAX_PROVIDER_BYTES);
 	if (!response.request_error.empty()) {
 		return "the token request failed: " + response.request_error;
 	}
@@ -482,14 +412,15 @@ string FindMember(unordered_map<string, string> &object, const string &path) {
 string CallApi(ClientContext &context, const string &url, const string &access_token, string &body) {
 	// GitHub refuses requests without a User-Agent.
 	auto response = QuackapiHttpFetch::Trusted(
-	    *context.db, url, nullptr,
-	    {{"Accept", "application/json"}, {"User-Agent", "quackapi"}, {"Authorization", "Bearer " + access_token}},
+	    *context.db,
+	    {"GET",
+	     url,
+	     "",
+	     "",
+	     {{"Accept", "application/json"}, {"User-Agent", "quackapi"}, {"Authorization", "Bearer " + access_token}}},
 	    TimeLeft(context), MAX_PROVIDER_BYTES);
-	if (!response.request_error.empty()) {
-		return url + ": " + response.request_error;
-	}
-	if (response.status != HTTPStatusCode::OK_200) {
-		return url + ": HTTP status " + std::to_string(static_cast<int>(response.status));
+	if (!response.Problem().empty()) {
+		return url + ": " + response.Problem();
 	}
 	body = std::move(response.body);
 	return "";
@@ -640,8 +571,7 @@ LoginStep Finish(ClientContext &context, QuackapiLogin &login, const CallbackQue
 		step.denied = true;
 		return step;
 	}
-	const auto session_token =
-	    QuackapiSignJwt(session, JsonOfStrings({kept.begin(), kept.end()}), options.expires_seconds);
+	const auto session_token = QuackapiSignJwt(session, QuackapiClaimsJson(kept), options.expires_seconds);
 	if (session.cookie.size() + 1 + session_token.size() > MAX_COOKIE_BYTES) {
 		return Failed("the session does not fit in a cookie (4 KB): name fewer CLAIMS");
 	}

@@ -479,7 +479,7 @@ void QuackapiMountTargets::Attempt::Failed(Failure failure, const string &error)
 QuackapiMountTargets::QuackapiMountTargets(const string &addresses) {
 	for (auto &address : StringUtil::Split(addresses, TARGET_SEPARATOR)) {
 		Target target;
-		target.address = address;
+		target.state.address = address;
 		SplitTarget(address, target.origin, target.path);
 		targets.push_back(std::move(target));
 	}
@@ -576,7 +576,6 @@ void QuackapiMountTargets::List(const string &mount, vector<QuackapiMountTargetS
 	for (auto &target : targets) {
 		result.push_back(target.state);
 		result.back().mount = mount;
-		result.back().address = target.address;
 		result.back().up = !target.unhealthy && target.pause.count() == 0;
 	}
 }
@@ -751,13 +750,12 @@ unique_ptr<QuackapiForwardedAnswer> QuackapiForwarder::SendTo(unique_ptr<Quackap
 	client->set_path_encode(false);
 	client->set_decompress(false);
 	client->set_payload_max_length(NumericLimits<size_t>::Maximum());
-	const auto connect_ms = tried.size() < mount.targets->Count()
-	                            ? MinValue<int64_t>(CONNECT_MS_WITH_OTHERS, MaxValue<int64_t>(1, timeout_ms / 2))
-	                            : MinValue<int64_t>(5, timeout_ms / 1000 + 1) * 1000;
-	client->set_connection_timeout(static_cast<time_t>(connect_ms / 1000),
-	                               static_cast<time_t>(connect_ms % 1000 * 1000));
-	client->set_read_timeout(static_cast<time_t>(timeout_ms / 1000), static_cast<time_t>(timeout_ms % 1000 * 1000));
-	client->set_write_timeout(static_cast<time_t>(timeout_ms / 1000), static_cast<time_t>(timeout_ms % 1000 * 1000));
+	const auto connect = tried.size() < mount.targets->Count()
+	                         ? MinValue<int64_t>(CONNECT_MS_WITH_OTHERS, MaxValue<int64_t>(1, timeout_ms / 2))
+	                         : MinValue<int64_t>(5, timeout_ms / 1000 + 1) * 1000;
+	client->set_connection_timeout(std::chrono::milliseconds(connect));
+	client->set_read_timeout(std::chrono::milliseconds(timeout_ms));
+	client->set_write_timeout(std::chrono::milliseconds(timeout_ms));
 	auto handle = client->open_stream(outgoing->method, target, {}, outgoing->headers, *outgoing->body, {},
 	                                  [this]() { return !stopped(); });
 	if (!handle.is_valid()) {

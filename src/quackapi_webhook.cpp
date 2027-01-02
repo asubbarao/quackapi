@@ -40,11 +40,6 @@ constexpr const char *WHAT = "a webhook address";
 //! How much of an answer quackapi_webhook_attempts keeps.
 constexpr idx_t KEPT_ANSWER_BYTES = 500;
 
-int64_t NowSeconds() {
-	return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
-	    .count();
-}
-
 //! The key in a "whsec_<base64>" secret.
 bool DecodeSecret(const string &secret, string &key) {
 	return StringUtil::StartsWith(secret, SECRET_PREFIX) &&
@@ -253,7 +248,7 @@ QuackapiAuthResult QuackapiVerifySignature(const QuackapiAuth &auth, const case_
 		if (timestamp.empty() || timestamp.size() > 12 || timestamp.find_first_not_of("0123456789") != string::npos) {
 			return refused;
 		}
-		const auto age = NowSeconds() - std::stoll(timestamp);
+		const auto age = QuackapiNowSeconds() - std::stoll(timestamp);
 		if (age > auth.tolerance_sec || age < -auth.tolerance_sec) {
 			return refused;
 		}
@@ -530,26 +525,19 @@ void SendPlain(const QuackapiAddress &address, const string &ip, const quackapi_
 //! the message: it would have to present a valid certificate for the public host first.
 void SendTls(DatabaseInstance &db, const string &url, const quackapi_httplib::Headers &headers, const string &body,
              int64_t timeout_ms, QuackapiWebhookOutcome &outcome) {
-	auto &http_util = HTTPUtil::Get(db);
-	if (http_util.GetName() == "Built-In") {
+	if (HTTPUtil::Get(db).GetName() == "Built-In") {
 		outcome.error = "https needs an HTTP client with TLS: LOAD httpfs or curl_httpfs";
 		return;
 	}
-	auto params = QuackapiCheckedHttpParams(db, http_util, url, timeout_ms);
-	HTTPHeaders http_headers(db);
-	for (auto &header : headers) {
-		http_headers.Insert(header.first, header.second);
-	}
-	unique_ptr<HTTPClient> client;
-	PostRequestInfo request(url, http_headers, *params, const_data_ptr_cast(body.data()), body.size());
-	request.try_request = true;
-	auto response = http_util.Request(request, client);
-	if (!response || response->HasRequestError()) {
-		outcome.error = "no answer: " + (response ? response->GetRequestError() : string("unknown error"));
+	QuackapiHttpRequest request {"POST", url, body, "application/json"};
+	request.headers.insert(headers.begin(), headers.end());
+	auto response = QuackapiHttpFetch::Trusted(db, request, timeout_ms, NumericLimits<idx_t>::Maximum());
+	if (!response.request_error.empty()) {
+		outcome.error = "no answer: " + response.request_error;
 		return;
 	}
-	outcome.status = static_cast<int>(response->status);
-	outcome.answer = response->body.substr(0, KEPT_ANSWER_BYTES);
+	outcome.status = static_cast<int>(response.status);
+	outcome.answer = response.body.substr(0, KEPT_ANSWER_BYTES);
 }
 
 } // namespace
@@ -614,7 +602,7 @@ QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobL
 	const auto id = "msg_" + QuackapiHashParts({"message", std::to_string(lease.delivery.job_id),
 	                                            created->Collection().GetValue(0, 0).ToString(), key})
 	                             .substr(0, 32);
-	const auto timestamp = std::to_string(NowSeconds());
+	const auto timestamp = std::to_string(QuackapiNowSeconds());
 	quackapi_httplib::Headers headers;
 	headers.emplace("Content-Type", "application/json");
 	headers.emplace("User-Agent", "quackapi");

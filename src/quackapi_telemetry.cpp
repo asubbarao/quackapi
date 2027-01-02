@@ -592,11 +592,11 @@ public:
 
 	void Export(const vector<QuackapiRequestRecord> &batch) override {
 		const auto body = QuackapiTracesJson(batch, service_name, service_version);
-		QuackapiSetCurrentDeadline(std::chrono::steady_clock::now() + std::chrono::seconds(EXPORT_TIMEOUT_SECONDS));
-		auto result = Post(body);
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(EXPORT_TIMEOUT_SECONDS);
+		auto result = Post(body, deadline);
 		if (!result.request_error.empty()) {
 			// A kept-alive connection that the collector closed meanwhile costs one more try.
-			result = Post(body);
+			result = Post(body, deadline);
 		}
 		if (!result.request_error.empty()) {
 			throw IOException(result.request_error);
@@ -611,7 +611,7 @@ private:
 	//! Also how long stopping a server can wait for a collector that does not answer.
 	static constexpr int64_t EXPORT_TIMEOUT_SECONDS = 5;
 
-	QuackapiHttpFetchResult Post(const string &body) const {
+	QuackapiHttpFetchResult Post(const string &body, std::chrono::steady_clock::time_point deadline) const {
 		QuackapiHttpRequest request;
 		request.method = "POST";
 		request.url = url;
@@ -619,13 +619,13 @@ private:
 		request.content_type = "application/json";
 		request.headers = headers;
 		if (StringUtil::StartsWith(url, "http://")) {
-			return QuackapiHttpFetch::SendPlain(request);
+			return QuackapiHttpFetch::SendPlain(request, deadline);
 		}
 		auto db = db_ptr.lock();
 		if (!db) {
 			throw InvalidInputException("database is shutting down");
 		}
-		return QuackapiHttpFetch::Send(*db, request);
+		return QuackapiHttpFetch::Send(*db, request, deadline);
 	}
 
 	const weak_ptr<DatabaseInstance> db_ptr;
