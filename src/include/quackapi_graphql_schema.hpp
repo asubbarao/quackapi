@@ -86,9 +86,6 @@ struct GraphqlType {
 	vector<GraphqlField> fields;
 	vector<GraphqlInput> inputs;
 	vector<GraphqlEnumValue> values;
-
-	const GraphqlField *FindField(const string &field) const;
-	const GraphqlInput *FindInput(const string &input) const;
 };
 
 struct GraphqlRelation {
@@ -102,8 +99,6 @@ struct GraphqlRelation {
 };
 
 struct GraphqlTable {
-	//! As the catalog spells it.
-	string name;
 	QuackapiTableShape shape;
 	//! Columns of the primary key; empty when there is none.
 	vector<idx_t> key;

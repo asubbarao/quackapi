@@ -32,8 +32,9 @@ struct QuackapiMcpServer {
 
 	//! Answer one request to /mcp. Returns true when it ran a route, which then logged the request itself.
 	bool Handle(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
-	//! Answer one JSON-RPC message, a yyjson object in `message`. Returns what Handle does.
-	bool HandleMessage(const quackapi_httplib::Request &req, void *message, quackapi_httplib::Response &res);
+	//! Answer one JSON-RPC message. Returns what Handle does.
+	bool HandleMessage(const quackapi_httplib::Request &req, duckdb_yyjson::yyjson_val *root,
+	                   quackapi_httplib::Response &res);
 	//! Answer a GET of the sign-in metadata. False when no tool needs an identity provider's token.
 	bool HandleMetadata(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 };

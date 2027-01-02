@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -22,20 +24,6 @@
 namespace duckdb {
 
 namespace {
-
-//! Path/query param names must be safe bare identifiers ($name).
-bool IsSafeParamName(const string &name) {
-	if (name.empty()) {
-		return false;
-	}
-	for (char c : name) {
-		if (!(StringUtil::CharacterIsAlpha(c) || StringUtil::CharacterIsDigit(c) || c == '_')) {
-			return false;
-		}
-	}
-	// leading digit is fine for path captures; DuckDB named params accept it
-	return true;
-}
 
 //! The write operations as WRITABLE (...) names them, in the order their routes are made.
 struct WriteOperation {
@@ -68,11 +56,6 @@ struct TableApiStatement {
 	string Apply(ClientContext &context);
 };
 
-//! Grammar:
-//!   CREATE [OR REPLACE] API FOR TABLE <table> [AT '<base>'] [KEY '<column>']
-//!     [WRITABLE [(CREATE, REPLACE, UPDATE, DELETE)]] [REQUIRE <auth>]
-//!     [SCOPE '<scopes>'] [READ SCOPE '<scopes>'] [WRITE SCOPE '<scopes>'] [[IN] GROUP <group>]
-//!   DROP API FOR TABLE <table>
 ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &query) {
 	auto rest = QuackapiTrim(query);
 	TableApiStatement statement;
@@ -109,59 +92,47 @@ ParserExtensionParseResult TableApiParse(ParserExtensionInfo *, const string &qu
 	// Optional clauses in any order.
 	QuackapiClausesSeen seen;
 	while (!rest.empty()) {
-		auto repeated = seen.Repeats(rest);
-		if (!repeated.empty()) {
-			return ParserExtensionParseResult("CREATE API FOR TABLE: " + repeated);
+		auto error = seen.Repeats(rest);
+		if (!error.empty()) {
+			return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
 		}
 		if (QuackapiConsumePrefix(rest, "AT")) {
 			if (!QuackapiConsumeQuoted(rest, statement.base_path) || statement.base_path.empty() ||
 			    statement.base_path[0] != '/') {
-				return ParserExtensionParseResult("CREATE API FOR TABLE: AT expects a quoted '/path'");
+				error = "AT expects a quoted '/path'";
 			}
 		} else if (QuackapiConsumePrefix(rest, "KEY")) {
 			if (!QuackapiConsumeQuoted(rest, statement.key) || statement.key.empty()) {
-				return ParserExtensionParseResult("CREATE API FOR TABLE: KEY expects a quoted 'column'");
+				error = "KEY expects a quoted 'column'";
 			}
 		} else if (QuackapiConsumeKeyword(rest, "WRITABLE")) {
 			if (!QuackapiParseTableWrites(rest, statement.writes)) {
-				return ParserExtensionParseResult(
-				    "CREATE API FOR TABLE: WRITABLE expects nothing, or any of (CREATE, REPLACE, UPDATE, DELETE)");
+				error = "WRITABLE expects nothing, or any of (CREATE, REPLACE, UPDATE, DELETE)";
 			}
 		} else if (QuackapiConsumePrefix(rest, "REQUIRE")) {
-			auto error = QuackapiConsumeName(rest, "REQUIRE", statement.require_auth);
-			if (!error.empty()) {
-				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
-			}
+			error = QuackapiConsumeName(rest, "REQUIRE", statement.require_auth);
 		} else if (QuackapiConsumePrefix(rest, "SCOPE")) {
 			string scopes;
-			auto error = QuackapiConsumeScopes(rest, scopes);
-			if (!error.empty()) {
-				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
-			}
+			error = QuackapiConsumeScopes(rest, scopes);
 			statement.read_scope = QuackapiNormalizeScopes(statement.read_scope + " " + scopes);
 			statement.write_scope = QuackapiNormalizeScopes(statement.write_scope + " " + scopes);
 		} else if (QuackapiConsumePrefix(rest, "READ SCOPE")) {
-			auto error = QuackapiConsumeScopes(rest, statement.read_scope);
-			if (!error.empty()) {
-				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
-			}
+			error = QuackapiConsumeScopes(rest, statement.read_scope);
 		} else if (QuackapiConsumePrefix(rest, "WRITE SCOPE")) {
-			auto error = QuackapiConsumeScopes(rest, statement.write_scope);
-			if (!error.empty()) {
-				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
-			}
+			error = QuackapiConsumeScopes(rest, statement.write_scope);
 		} else if (QuackapiConsumePrefix(rest, "GROUP") || QuackapiConsumePrefix(rest, "IN GROUP")) {
-			auto error = QuackapiConsumeName(rest, "GROUP", statement.group_name);
-			if (!error.empty()) {
-				return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
-			}
+			error = QuackapiConsumeName(rest, "GROUP", statement.group_name);
 		} else {
-			return ParserExtensionParseResult("CREATE API FOR TABLE: unexpected clause \"" + rest + "\"");
+			error = "unexpected clause \"" + rest + "\"";
+		}
+		if (!error.empty()) {
+			return ParserExtensionParseResult("CREATE API FOR TABLE: " + error);
 		}
 	}
 
-	// KEY is also the path-param / $name — must be a safe bare identifier.
-	if (!IsSafeParamName(statement.key)) {
+	// KEY is also the path-param / $name — must be a safe bare identifier. DuckDB takes one that starts with a digit.
+	if (std::any_of(statement.key.begin(), statement.key.end(),
+	                [](char c) { return !StringUtil::CharacterIsAlphaNumeric(c) && c != '_'; })) {
 		return ParserExtensionParseResult(
 		    "CREATE API FOR TABLE: KEY must be a bare identifier (letters, digits, underscore)");
 	}

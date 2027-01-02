@@ -620,12 +620,8 @@ private:
 
 } // namespace
 
-string GraphqlQuoteJson(const string &text) {
-	return "\"" + QuackapiJsonEscape(text) + "\"";
-}
-
 string GraphqlError::ToJson() const {
-	auto json = "{\"message\":" + GraphqlQuoteJson(message);
+	auto json = "{\"message\":" + QuackapiQuoteJson(message);
 	if (location.line > 0) {
 		json += ",\"locations\":[{\"line\":" + std::to_string(location.line) +
 		        ",\"column\":" + std::to_string(location.column) + "}]";
@@ -634,7 +630,7 @@ string GraphqlError::ToJson() const {
 		json += ",\"path\":" + path;
 	}
 	if (!code.empty()) {
-		json += ",\"extensions\":{\"code\":" + GraphqlQuoteJson(code) + "}";
+		json += ",\"extensions\":{\"code\":" + QuackapiQuoteJson(code) + "}";
 	}
 	return json + "}";
 }
@@ -657,9 +653,9 @@ string GraphqlTypeRef::ToString() const {
 	return (IsList() ? "[" + item[0].ToString() + "]" : name) + (non_null ? "!" : "");
 }
 
-const GraphqlValue *GraphqlValue::Find(const string &field) const {
-	for (auto &entry : fields) {
-		if (entry.first == field) {
+const GraphqlValue *GraphqlFindValue(const vector<std::pair<string, GraphqlValue>> &values, const string &name) {
+	for (auto &entry : values) {
+		if (entry.first == name) {
 			return &entry.second;
 		}
 	}
@@ -672,7 +668,7 @@ string GraphqlValue::ToString() const {
 	case GraphqlValueKind::VARIABLE:
 		return "$" + text;
 	case GraphqlValueKind::STRING:
-		return GraphqlQuoteJson(text);
+		return QuackapiQuoteJson(text);
 	case GraphqlValueKind::NULL_VALUE:
 		return "null";
 	case GraphqlValueKind::LIST:
@@ -695,7 +691,7 @@ string GraphqlValue::ToJson() const {
 	switch (kind) {
 	case GraphqlValueKind::STRING:
 	case GraphqlValueKind::ENUM:
-		return GraphqlQuoteJson(text);
+		return QuackapiQuoteJson(text);
 	case GraphqlValueKind::LIST:
 		for (auto &item : items) {
 			parts.push_back(item.ToJson());
@@ -703,21 +699,12 @@ string GraphqlValue::ToJson() const {
 		return "[" + StringUtil::Join(parts, ",") + "]";
 	case GraphqlValueKind::OBJECT:
 		for (auto &field : fields) {
-			parts.push_back(GraphqlQuoteJson(field.first) + ":" + field.second.ToJson());
+			parts.push_back(QuackapiQuoteJson(field.first) + ":" + field.second.ToJson());
 		}
 		return "{" + StringUtil::Join(parts, ",") + "}";
 	default:
 		return ToString();
 	}
-}
-
-const GraphqlDefinition *GraphqlDocument::FindFragment(const string &name) const {
-	for (auto &fragment : fragments) {
-		if (fragment.name == name) {
-			return &fragment;
-		}
-	}
-	return nullptr;
 }
 
 GraphqlDocument GraphqlParse(const string &text) {

@@ -1,3 +1,4 @@
+R"sql(
 -- quack_from_express_models — TS interfaces/classes/zod via sitting_duck
 -- Placeholder: __REPO__  (app root; C++ expands bare dirs to ts+js globs)
 -- Returns: model_name, field_name, field_type, is_required, is_optional, has_default,
@@ -122,3 +123,4 @@ SELECT model_name, field_name, field_type, is_required, is_optional, has_default
        default_expr, file, field_line
 FROM models
 ORDER BY model_name, field_line, field_name
+)sql"
