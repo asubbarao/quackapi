@@ -213,6 +213,20 @@ string QuackapiConsumeLastName(string &rest, const string &clause, string &name)
 	return error.empty() && !rest.empty() ? clause + " expects a single name, but \"" + rest + "\" follows it" : error;
 }
 
+bool QuackapiConsumeCreateOrDrop(string &rest, const string &noun, bool &drop, bool &or_replace, string &name,
+                                 string &error) {
+	drop = QuackapiConsumePrefix(rest, "DROP " + noun);
+	if (drop) {
+		error = QuackapiConsumeLastName(rest, "DROP " + noun, name);
+		return true;
+	}
+	if (!QuackapiConsumeCreate(rest, noun, or_replace)) {
+		return false;
+	}
+	error = QuackapiConsumeName(rest, "CREATE " + noun, name);
+	return true;
+}
+
 string QuackapiClausesSeen::Repeats(const string &rest) {
 	idx_t end = 0;
 	while (end < rest.size() && IsWordChar(rest[end])) {
@@ -352,6 +366,12 @@ string QuackapiParseFlag(const string &key, const string &value, bool &flag) {
 	}
 	flag = lower == "true";
 	return string();
+}
+
+string QuackapiParseNumber(const string &key, const string &value, int32_t least, int32_t most, int32_t &number) {
+	return QuackapiParseWholeNumber(value, number) && number >= least && number <= most
+	           ? string()
+	           : StringUtil::Format("%s must be between %d and %d", key, least, most);
 }
 
 bool QuackapiParseDuration(const string &raw, const QuackapiDurationRule &rule, int64_t &milliseconds, string &error) {

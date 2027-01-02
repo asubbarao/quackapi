@@ -2,6 +2,8 @@
 
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/execution/expression_executor_state.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/numeric_utils.hpp"
@@ -373,6 +375,39 @@ bool QuackapiIsWholeNumber(const LogicalType &type) {
 
 bool QuackapiMethodHasBody(const string &method) {
 	return method == "POST" || method == "PUT" || method == "PATCH";
+}
+
+unique_ptr<QueryResult> QuackapiChecked(unique_ptr<QueryResult> result) {
+	if (result->HasError()) {
+		result->ThrowError();
+	}
+	return result;
+}
+
+vector<vector<Value>> QuackapiRows(QueryResult &result) {
+	vector<vector<Value>> rows(result.RowCount());
+	for (idx_t row = 0; row < rows.size(); row++) {
+		for (idx_t column = 0; column < result.ColumnCount(); column++) {
+			rows[row].push_back(result.Collection().GetValue(column, row));
+		}
+	}
+	return rows;
+}
+
+void QuackapiCallPerRow(DataChunk &args, ExpressionState &state, Vector &result, idx_t required,
+                        Value (*call)(DatabaseInstance &db, const vector<Value> &arguments)) {
+	auto &db = *state.GetContext().db;
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	for (idx_t row = 0; row < args.size(); row++) {
+		state.GetContext().InterruptCheck();
+		vector<Value> arguments;
+		bool missing = false;
+		for (idx_t column = 0; column < args.ColumnCount(); column++) {
+			arguments.push_back(args.data[column].GetValue(row));
+			missing = missing || (column < required && arguments.back().IsNull());
+		}
+		result.SetValue(row, missing ? Value(result.GetType()) : call(db, arguments));
+	}
 }
 
 Value QuackapiTextOrNull(const string &text) {
