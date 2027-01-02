@@ -75,6 +75,13 @@ struct QuackapiHttpFetchResult {
 	double elapsed_ms = 0;
 	int32_t attempts = 0;
 
+	//! Why there is no answer with status 200; empty when there is one.
+	string Problem() const {
+		return !request_error.empty() || status == HTTPStatusCode::OK_200
+		           ? request_error
+		           : "HTTP status " + std::to_string(static_cast<int>(status));
+	}
+
 	void SetTiming(timestamp_t started_at_p, double elapsed_ms_p, int32_t attempts_p = 1) {
 		was_started = true;
 		started_at = started_at_p;

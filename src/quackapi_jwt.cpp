@@ -9,10 +9,11 @@
 
 #include "quackapi_auth.hpp"
 #include "quackapi_http_fetch.hpp"
+#include "quackapi_provider_document.hpp"
+#include "quackapi_yyjson.hpp"
 
 #include "mbedtls/rsa.h"
 #include "p256-m.h"
-#include "yyjson.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -26,20 +27,15 @@ using namespace duckdb_yyjson; // NOLINT
 
 namespace {
 
-using steady = std::chrono::steady_clock;
-
 //! Larger than any real token (httplib already caps a header line at 8 KiB); bounds the SQL entry point.
 constexpr idx_t MAX_TOKEN_BYTES = 16 * 1024;
 constexpr idx_t MAX_JWKS_BYTES = 512 * 1024;
 constexpr idx_t MAX_JWKS_KEYS = 64;
 constexpr int64_t JWKS_TIMEOUT_MS = 5000;
-//! A failed fetch is tried again no sooner than this.
-constexpr int64_t JWKS_RETRY_SECONDS = 5;
 //! A key ID we do not have causes a fetch no more often than this: anyone can send a made-up one.
 constexpr int64_t JWKS_UNKNOWN_KEY_SECONDS = 10;
 //! While the address is down, fetched keys stay usable for this many refresh periods.
 constexpr int64_t JWKS_STALE_PERIODS = 6;
-constexpr idx_t MAX_VERIFIED_TOKENS = 4096;
 constexpr idx_t RSA_MIN_BYTES = 256; // 2048 bits
 constexpr idx_t RSA_MAX_BYTES = 1024;
 
@@ -51,8 +47,7 @@ constexpr idx_t RSA_MAX_BYTES = 1024;
 //! signed token disagree about what it says.
 class JsonObject {
 public:
-	explicit JsonObject(const string &json) : doc(nullptr, yyjson_doc_free) {
-		doc.reset(yyjson_read(json.data(), json.size(), YYJSON_READ_NUMBER_AS_RAW));
+	explicit JsonObject(const string &json) : doc(QuackapiReadJson(json)) {
 		auto root = yyjson_doc_get_root(doc.get());
 		if (!yyjson_is_obj(root)) {
 			return;
@@ -61,7 +56,7 @@ public:
 		size_t index, count;
 		yyjson_val *key, *member;
 		yyjson_obj_foreach(root, index, count, key, member) {
-			if (!names.insert(Text(key)).second) {
+			if (!names.insert(QuackapiJsonString(key)).second) {
 				return;
 			}
 		}
@@ -81,52 +76,37 @@ public:
 		return doc.get();
 	}
 
-	static string Text(yyjson_val *value) {
-		return string(yyjson_get_str(value), yyjson_get_len(value));
-	}
-
 private:
-	std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc;
+	QuackapiJsonDocument doc;
 	yyjson_val *object = nullptr;
 };
 
 //! A string member's text; empty when the member is absent or is not a string.
 string StringMember(yyjson_val *object, const char *name) {
-	auto value = yyjson_obj_get(object, name);
-	return yyjson_is_str(value) ? JsonObject::Text(value) : string();
+	return QuackapiJsonString(yyjson_obj_get(object, name));
 }
 
 //! Every member as text: strings as they are, other values as JSON, nulls left out.
-bool ReadMembers(const JsonObject &object, unordered_map<string, string> &members) {
+void ReadMembers(const JsonObject &object, unordered_map<string, string> &members) {
 	size_t index, count;
 	yyjson_val *key, *member;
 	yyjson_obj_foreach(object.Root(), index, count, key, member) {
-		if (yyjson_is_null(member)) {
-			continue;
+		if (!yyjson_is_null(member)) {
+			members[QuackapiJsonString(key)] =
+			    yyjson_is_str(member) ? QuackapiJsonString(member) : QuackapiWriteJson(member);
 		}
-		if (yyjson_is_str(member)) {
-			members[JsonObject::Text(key)] = JsonObject::Text(member);
-			continue;
-		}
-		size_t size = 0;
-		std::unique_ptr<char, decltype(&free)> json(yyjson_val_write(member, 0, &size), free);
-		if (!json) {
-			return false;
-		}
-		members[JsonObject::Text(key)] = string(json.get(), size);
 	}
-	return true;
 }
 
 //! True when `value` is the string `expected`, or an array that has it.
 bool IsOrContains(yyjson_val *value, const string &expected) {
 	if (yyjson_is_str(value)) {
-		return JsonObject::Text(value) == expected;
+		return QuackapiJsonString(value) == expected;
 	}
 	size_t index, count;
 	yyjson_val *item;
 	yyjson_arr_foreach(value, index, count, item) {
-		if (yyjson_is_str(item) && JsonObject::Text(item) == expected) {
+		if (yyjson_is_str(item) && QuackapiJsonString(item) == expected) {
 			return true;
 		}
 	}
@@ -148,25 +128,9 @@ struct JwksKey {
 //! One fetched key set. Replaced as a whole, so what was verified with withdrawn keys goes with them.
 struct JwksKeySet {
 	vector<JwksKey> keys;
-	steady::time_point fetched_at;
-
 	//! Tokens whose signature these keys have verified (SHA-256 of the token). A client sends one token many
 	//! times and an ES256 check costs milliseconds. Claims and expiry are checked on every request regardless.
-	bool WasVerified(const string &digest) {
-		std::lock_guard<std::mutex> guard(verified_lock);
-		return verified.find(digest) != verified.end();
-	}
-	void MarkVerified(const string &digest) {
-		std::lock_guard<std::mutex> guard(verified_lock);
-		if (verified.size() >= MAX_VERIFIED_TOKENS) {
-			verified.clear();
-		}
-		verified.insert(digest);
-	}
-
-private:
-	std::mutex verified_lock;
-	unordered_set<string> verified;
+	QuackapiAcceptedDigests verified {4096};
 };
 
 const unsigned char *Bytes(const string &data) {
@@ -245,143 +209,45 @@ bool ReadKey(yyjson_val *jwk, JwksKey &key) {
 	return false;
 }
 
-//! The keys at one JWKS address, shared by every scheme that names it.
-class JwksSource {
-public:
-	explicit JwksSource(string url_p) : url(std::move(url_p)) {
+string ReadKeySet(const string &body, JwksKeySet &out) {
+	JsonObject document(body);
+	auto keys = document.Valid() ? document.Get("keys") : nullptr;
+	if (!yyjson_is_arr(keys)) {
+		return "the response is not a JSON Web Key Set";
 	}
+	size_t index, count;
+	yyjson_val *jwk;
+	yyjson_arr_foreach(keys, index, count, jwk) {
+		JwksKey key;
+		if (ReadKey(jwk, key)) {
+			out.keys.push_back(std::move(key));
+		}
+		if (out.keys.size() == MAX_JWKS_KEYS) {
+			break;
+		}
+	}
+	return out.keys.empty() ? "the key set has no RS256 or ES256 signing key" : string();
+}
 
-	//! The current keys, fetched first when they are due. Null when there are none young enough to trust.
-	shared_ptr<JwksKeySet> Current(DatabaseInstance &db, int64_t refresh_seconds) {
-		auto keys = Usable(refresh_seconds);
-		if (keys && !Due(refresh_seconds)) {
-			return keys;
-		}
-		std::unique_lock<std::mutex> fetching(fetch_lock, std::defer_lock);
-		if (keys) {
-			// One request renews the keys; the others carry on with the ones there are.
-			if (!fetching.try_lock()) {
-				return keys;
-			}
-		} else if (!fetching.try_lock()) {
-			if (SinceAttempt() != NumericLimits<int64_t>::Maximum()) {
-				// The provider did not answer before. Requests that all waited for it to fail again would take every
-				// worker from the routes that don't need it.
-				return nullptr;
-			}
-			fetching.lock();
-		}
-		if (Due(refresh_seconds) && SinceAttempt() >= MinValue(JWKS_RETRY_SECONDS, refresh_seconds)) {
-			Fetch(db);
-		}
-		return Usable(refresh_seconds);
-	}
+using JwksSource = QuackapiProviderDocument<JwksKeySet>;
 
-	//! For a key ID that `seen` lacks: the provider may have rotated its keys. Null when it is too soon to ask
-	//! again; `busy` when another request is asking now.
-	shared_ptr<JwksKeySet> Newer(DatabaseInstance &db, const shared_ptr<JwksKeySet> &seen, int64_t refresh_seconds,
-	                             bool &busy) {
-		busy = false;
-		std::unique_lock<std::mutex> fetching(fetch_lock, std::try_to_lock);
-		if (!fetching.owns_lock()) {
-			busy = true;
-			return nullptr;
+//! Reads the keys at `url`. Returns an error, or "".
+string FetchKeys(DatabaseInstance &db, const string &url, JwksKeySet &out) {
+	string failure;
+	try {
+		auto response = QuackapiHttpFetch::Trusted(db, {"GET", url}, JWKS_TIMEOUT_MS, MAX_JWKS_BYTES);
+		failure = response.Problem();
+		if (failure.empty()) {
+			failure = ReadKeySet(response.body, out);
 		}
-		auto keys = Usable(refresh_seconds);
-		if (keys != seen) {
-			return keys;
-		}
-		if (SinceAttempt() < MinValue(JWKS_UNKNOWN_KEY_SECONDS, refresh_seconds) || !Fetch(db)) {
-			return nullptr;
-		}
-		return Usable(refresh_seconds);
+	} catch (std::exception &ex) {
+		failure = ErrorData(ex).RawMessage();
 	}
-
-	QuackapiJwksState State() {
-		std::lock_guard<std::mutex> guard(state_lock);
-		QuackapiJwksState state;
-		state.keys = current ? current->keys.size() : 0;
-		state.error = error;
-		return state;
-	}
-
-private:
-	static int64_t SecondsSince(steady::time_point then) {
-		return std::chrono::duration_cast<std::chrono::seconds>(steady::now() - then).count();
-	}
-	shared_ptr<JwksKeySet> Usable(int64_t refresh_seconds) {
-		std::lock_guard<std::mutex> guard(state_lock);
-		return current && SecondsSince(current->fetched_at) < refresh_seconds * JWKS_STALE_PERIODS ? current : nullptr;
-	}
-	bool Due(int64_t refresh_seconds) {
-		std::lock_guard<std::mutex> guard(state_lock);
-		return !current || SecondsSince(current->fetched_at) >= refresh_seconds;
-	}
-	int64_t SinceAttempt() {
-		std::lock_guard<std::mutex> guard(state_lock);
-		return attempted ? SecondsSince(attempted_at) : NumericLimits<int64_t>::Maximum();
-	}
-
-	//! Fetch and read the key set. Call with fetch_lock held. A failure keeps the keys there were.
-	bool Fetch(DatabaseInstance &db) {
-		string failure;
-		auto fetched = make_shared_ptr<JwksKeySet>();
-		try {
-			auto response = QuackapiHttpFetch::Trusted(db, {"GET", url}, JWKS_TIMEOUT_MS, MAX_JWKS_BYTES);
-			if (!response.request_error.empty()) {
-				failure = response.request_error;
-			} else if (response.status != HTTPStatusCode::OK_200) {
-				failure = "HTTP status " + std::to_string(static_cast<int>(response.status));
-			} else {
-				failure = Read(response.body, *fetched);
-			}
-		} catch (std::exception &ex) {
-			failure = ErrorData(ex).RawMessage();
-		}
-		{
-			std::lock_guard<std::mutex> guard(state_lock);
-			attempted = true;
-			attempted_at = steady::now();
-			error = failure;
-			if (failure.empty()) {
-				fetched->fetched_at = attempted_at;
-				current = std::move(fetched);
-				return true;
-			}
-		}
+	if (!failure.empty()) {
 		fprintf(stderr, "quackapi auth: no keys from %s: %s\n", url.c_str(), failure.c_str());
-		return false;
 	}
-
-	static string Read(const string &body, JwksKeySet &out) {
-		JsonObject document(body);
-		auto keys = document.Valid() ? document.Get("keys") : nullptr;
-		if (!yyjson_is_arr(keys)) {
-			return "the response is not a JSON Web Key Set";
-		}
-		size_t index, count;
-		yyjson_val *jwk;
-		yyjson_arr_foreach(keys, index, count, jwk) {
-			JwksKey key;
-			if (ReadKey(jwk, key)) {
-				out.keys.push_back(std::move(key));
-			}
-			if (out.keys.size() == MAX_JWKS_KEYS) {
-				break;
-			}
-		}
-		return out.keys.empty() ? "the key set has no RS256 or ES256 signing key" : string();
-	}
-
-	const string url;
-	std::mutex fetch_lock;
-	//! Guards everything below; never held during a fetch.
-	std::mutex state_lock;
-	shared_ptr<JwksKeySet> current;
-	string error;
-	bool attempted = false;
-	steady::time_point attempted_at;
-};
+	return failure;
+}
 
 //! Every JWKS address of one database. In the object cache, like the middleware registry, and not part of
 //! QuackapiAuth: fetched keys are never saved with the scheme.
@@ -403,11 +269,12 @@ public:
 		}
 		return registry;
 	}
+	//! The keys at one address, shared by every scheme that names it.
 	shared_ptr<JwksSource> Source(const string &url) {
 		std::lock_guard<std::mutex> guard(lock);
 		auto &source = sources[url];
 		if (!source) {
-			source = make_shared_ptr<JwksSource>(url);
+			source = make_shared_ptr<JwksSource>();
 		}
 		return source;
 	}
@@ -432,11 +299,6 @@ const char *AlgorithmName(QuackapiAuthKind kind) {
 	default:
 		return "";
 	}
-}
-
-int64_t NowEpochSeconds() {
-	return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
-	    .count();
 }
 
 QuackapiJwtResult Invalid(const string &reason) {
@@ -474,17 +336,21 @@ QuackapiJwtResult VerifyWithJwks(DatabaseInstance &db, const QuackapiAuth &auth,
 		return Invalid("the token's kid is not a string");
 	}
 	const bool has_id = kid != nullptr;
-	const string id = has_id ? JsonObject::Text(kid) : string();
+	const string id = has_id ? QuackapiJsonString(kid) : string();
 
 	auto source = JwksRegistry::Get(db)->Source(auth.jwks_url);
-	auto keys = source->Current(db, auth.refresh_seconds);
+	const auto usable = auth.refresh_seconds * JWKS_STALE_PERIODS;
+	const auto fetch = [&](JwksKeySet &fetched) {
+		return FetchKeys(db, auth.jwks_url, fetched);
+	};
+	auto keys = source->Current(auth.refresh_seconds, usable, fetch);
 	if (!keys) {
-		return KeysUnavailable("the keys at " + auth.jwks_url + " are not available: " + source->State().error);
+		return KeysUnavailable("the keys at " + auth.jwks_url + " are not available: " + source->Error());
 	}
 	auto candidates = CandidateKeys(*keys, auth.kind, has_id, id);
 	if (candidates.empty()) {
 		bool busy;
-		auto newer = source->Newer(db, keys, auth.refresh_seconds, busy);
+		auto newer = source->Newer(keys, usable, MinValue(JWKS_UNKNOWN_KEY_SECONDS, auth.refresh_seconds), fetch, busy);
 		if (busy) {
 			return KeysUnavailable("the keys are being fetched again for a new key ID");
 		}
@@ -500,12 +366,12 @@ QuackapiJwtResult VerifyWithJwks(DatabaseInstance &db, const QuackapiAuth &auth,
 	QuackapiJwtResult verified;
 	verified.status = QuackapiJwtStatus::VALID;
 	const auto digest = QuackapiSha256(string(AlgorithmName(auth.kind)) + token);
-	if (keys->WasVerified(digest)) {
+	if (keys->verified.Has(digest)) {
 		return verified;
 	}
 	for (auto key : candidates) {
 		if (SignatureMatches(*key, signing_input, signature)) {
-			keys->MarkVerified(digest);
+			keys->verified.Add(digest);
 			return verified;
 		}
 	}
@@ -585,9 +451,7 @@ QuackapiJwtResult QuackapiVerifyJwt(DatabaseInstance &db, const QuackapiAuth &au
 		return Invalid("the token's claims are not a JSON object with unique names");
 	}
 	QuackapiJwtResult result;
-	if (!ReadMembers(payload, result.claims)) {
-		return Invalid("a claim cannot be read");
-	}
+	ReadMembers(payload, result.claims);
 
 	bool has_exp, has_nbf;
 	int64_t exp = 0, nbf = 0;
@@ -595,7 +459,7 @@ QuackapiJwtResult QuackapiVerifyJwt(DatabaseInstance &db, const QuackapiAuth &au
 	    !ReadTime(result.claims, payload, "nbf", has_nbf, nbf)) {
 		return Invalid("exp or nbf is not a whole number of seconds");
 	}
-	const auto now = NowEpochSeconds();
+	const auto now = QuackapiNowSeconds();
 	// RFC 7519 4.1.4: the time must be before exp, so exp == now is already too late.
 	if (has_exp && exp <= now - auth.leeway_seconds) {
 		return Invalid("the token has expired");
@@ -650,7 +514,7 @@ string QuackapiSignJwt(const QuackapiAuth &auth, const string &claims_json, int6
 	};
 	set_by_us("iat");
 	set_by_us("exp");
-	const auto now = NowEpochSeconds();
+	const auto now = QuackapiNowSeconds();
 	bool ok = yyjson_mut_obj_add_int(payload.get(), root, "iat", now) &&
 	          yyjson_mut_obj_add_int(payload.get(), root, "exp", now + expires_in_seconds);
 	if (!auth.issuer.empty()) {
@@ -706,11 +570,14 @@ bool QuackapiProviderUrlAllowed(const string &option, const string &url, string 
 
 bool QuackapiReadJsonObject(const string &json, unordered_map<string, string> &members) {
 	JsonObject object(json);
-	return object.Valid() && ReadMembers(object, members);
+	ReadMembers(object, members);
+	return object.Valid();
 }
 
 QuackapiJwksState QuackapiGetJwksState(DatabaseInstance &db, const string &url) {
-	return JwksRegistry::Get(db)->Source(url)->State();
+	auto source = JwksRegistry::Get(db)->Source(url);
+	auto latest = source->Latest();
+	return {latest ? latest->keys.size() : 0, source->Error()};
 }
 
 } // namespace duckdb

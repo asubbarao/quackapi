@@ -326,12 +326,6 @@ constexpr int64_t OUTBOUND_TIMEOUT_MS = 600000;
 constexpr std::chrono::seconds OUTBOUND_CONNECT_TIMEOUT {5};
 constexpr int64_t MAX_RETRIES = 10;
 
-void InsertExtraHeaders(HTTPHeaders &headers, const unordered_map<string, string> &extra) {
-	for (auto &kv : extra) {
-		headers.Insert(kv.first, kv.second);
-	}
-}
-
 QuackapiHttpFetchResult FromResponse(unique_ptr<HTTPResponse> response) {
 	QuackapiHttpFetchResult out;
 	if (!response) {

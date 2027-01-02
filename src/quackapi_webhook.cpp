@@ -40,11 +40,6 @@ constexpr const char *WHAT = "a webhook address";
 //! How much of an answer quackapi_webhook_attempts keeps.
 constexpr idx_t KEPT_ANSWER_BYTES = 500;
 
-int64_t NowSeconds() {
-	return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
-	    .count();
-}
-
 //! The key in a "whsec_<base64>" secret.
 bool DecodeSecret(const string &secret, string &key) {
 	return StringUtil::StartsWith(secret, SECRET_PREFIX) &&
@@ -261,7 +256,7 @@ QuackapiAuthResult QuackapiVerifySignature(const QuackapiAuth &auth, const case_
 		if (timestamp.empty() || timestamp.size() > 12 || timestamp.find_first_not_of("0123456789") != string::npos) {
 			return refused;
 		}
-		const auto age = NowSeconds() - std::stoll(timestamp);
+		const auto age = QuackapiNowSeconds() - std::stoll(timestamp);
 		if (age > auth.tolerance_sec || age < -auth.tolerance_sec) {
 			return refused;
 		}
@@ -696,7 +691,7 @@ QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobL
 	const auto id = "msg_" + QuackapiHashParts({"message", std::to_string(lease.delivery.job_id),
 	                                            created->Collection().GetValue(0, 0).ToString(), key})
 	                             .substr(0, 32);
-	const auto timestamp = std::to_string(NowSeconds());
+	const auto timestamp = std::to_string(QuackapiNowSeconds());
 	quackapi_httplib::Headers headers;
 	headers.emplace("Content-Type", "application/json");
 	headers.emplace("User-Agent", "quackapi");
