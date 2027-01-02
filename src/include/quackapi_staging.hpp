@@ -14,11 +14,9 @@
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/main/connection.hpp"
-#include "duckdb/storage/object_cache.hpp"
 
 namespace duckdb {
 
-class QuackapiMiddlewareRegistry;
 class QuackapiState;
 
 //===--------------------------------------------------------------------===//
@@ -29,21 +27,12 @@ class QuackapiState;
 // with: they are kept as a second copy until the last request that started with them has ended.
 //===--------------------------------------------------------------------===//
 
-struct QuackapiDefinitionCopy {
-	explicit QuackapiDefinitionCopy(DatabaseInstance &db);
-	~QuackapiDefinitionCopy();
-
-	unique_ptr<QuackapiState> state;
-	unique_ptr<QuackapiMiddlewareRegistry> middlewares;
-	shared_ptr<ObjectCacheEntry> logins;
-};
-
 //! The definitions between two swaps, as the requests that started in that time see them.
 struct QuackapiDefinitionView {
 	//! How many of them are running. The gate's mutex guards it.
 	idx_t requests = 0;
 	//! Set before `is_retired`, and never changed.
-	std::unique_ptr<QuackapiDefinitionCopy> old;
+	std::shared_ptr<QuackapiState> old;
 	std::atomic<bool> is_retired {false};
 	//! Views and macros changed under the requests that still run, because they took too long to wait for.
 	std::atomic<bool> catalog_moved {false};
@@ -61,7 +50,7 @@ public:
 	void WaitForRequests(std::chrono::milliseconds patience);
 	void Open();
 	//! The requests that have started so far read `old` from now on.
-	void Retire(std::unique_ptr<QuackapiDefinitionCopy> old);
+	void Retire(std::shared_ptr<QuackapiState> old);
 	//! Those that start from now on read the live definitions again.
 	void Renew();
 
@@ -95,7 +84,6 @@ public:
 
 	//! What a registry has to answer from instead, or null. Ask after reading: a swap marks the view first.
 	static QuackapiState *Old(const QuackapiState &state);
-	static QuackapiMiddlewareRegistry *Old(const QuackapiMiddlewareRegistry &registry);
 
 	//! The request of this thread, or null; Continue() is for a thread that goes on with it.
 	static QuackapiRequestDefinitions *Current();
@@ -142,7 +130,7 @@ struct QuackapiFilePlace {
 //! While it exists, statements on this thread change its copy of the definitions instead of the live ones.
 class QuackapiStaging {
 public:
-	QuackapiStaging(DatabaseInstance &db, Connection &connection, QuackapiDefinitionCopy &copy);
+	QuackapiStaging(DatabaseInstance &db, Connection &connection, QuackapiState &copy);
 	~QuackapiStaging();
 	QuackapiStaging(const QuackapiStaging &) = delete;
 	QuackapiStaging &operator=(const QuackapiStaging &) = delete;
@@ -152,7 +140,7 @@ public:
 	DatabaseInstance &db;
 	//! Has the open transaction with what the file changed in the catalog.
 	Connection &connection;
-	QuackapiDefinitionCopy &copy;
+	QuackapiState &copy;
 	//! Where the statement that runs is.
 	QuackapiFilePlace place;
 	//! The definitions the files have made so far, and where.

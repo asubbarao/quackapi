@@ -4,12 +4,16 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parser_extension.hpp"
 
+#include "quackapi_registry.hpp"
+
 namespace duckdb {
 class ClientContext;
 class DatabaseInstance;
 
 //! One statement registered via CREATE HOOK, run once for each server that starts or stops.
 struct QuackapiHook {
+	static constexpr QuackapiKind KIND {"hook", "Hook", "HOOK"};
+
 	string name;
 	bool on_stop = false;
 	//! One statement; $host, $port and $url bind to the server's.

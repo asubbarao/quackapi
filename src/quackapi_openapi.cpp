@@ -1539,7 +1539,7 @@ string SecurityScheme(const QuackapiAuth &auth) {
 
 string BuildOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
 	vector<QuackapiRoute> shown;
-	for (auto &route : QuackapiState::Get(db).SnapshotRoutes()) {
+	for (auto &route : QuackapiState::Get(db).Snapshot<QuackapiRoute>()) {
 		if (!route.docs.hidden) {
 			shown.push_back(route);
 		}
@@ -1589,7 +1589,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		    JobPaths(document, "[" + StringUtil::Join(job_security, ",") + "]", jobs_need_sign_in, operation_ids));
 	}
 	vector<string> schemes;
-	for (auto &auth : QuackapiState::Get(db).SnapshotAuths()) {
+	for (auto &auth : QuackapiState::Get(db).Snapshot<QuackapiAuth>()) {
 		schemes.push_back(JsonString(auth.name) + ":" + SecurityScheme(auth));
 	}
 
@@ -1659,7 +1659,7 @@ string QuackapiKeptDocuments::Get(DatabaseInstance &db, const string &key, const
 static string OtherDefinitions(DatabaseInstance &db) {
 	auto &state = QuackapiState::Get(db);
 	string result;
-	for (auto &handler : state.SnapshotErrorHandlers()) {
+	for (auto &handler : state.Snapshot<QuackapiErrorHandler>()) {
 		result += " " + handler.name;
 	}
 	std::set<string> quotas;

@@ -33,12 +33,16 @@ Value TypedResultForBudget(const Value &rows, const Value &columns) {
 	return Value::STRUCT(LogicalType::STRUCT(std::move(fields)), vector<Value> {columns, rows});
 }
 
+idx_t SaturatingAdd(idx_t lhs, idx_t rhs) {
+	const auto max_value = NumericLimits<idx_t>::Maximum();
+	return rhs > max_value - lhs ? max_value : lhs + rhs;
+}
+
 class TypedRowsCountStream : public WriteStream {
 public:
 	idx_t bytes = 0;
 	void WriteData(const_data_ptr_t, idx_t size) override {
-		const auto max_value = NumericLimits<idx_t>::Maximum();
-		bytes = size > max_value - bytes ? max_value : bytes + size;
+		bytes = SaturatingAdd(bytes, size);
 	}
 };
 
@@ -58,11 +62,6 @@ idx_t NativeSerializedBytes(const Value &value) {
 	TypedRowsCountStream counter;
 	BinarySerializer::Serialize(value, counter);
 	return counter.bytes;
-}
-
-idx_t SaturatingAdd(idx_t lhs, idx_t rhs) {
-	const auto max_value = NumericLimits<idx_t>::Maximum();
-	return rhs > max_value - lhs ? max_value : lhs + rhs;
 }
 
 } // namespace
@@ -171,22 +170,11 @@ string QuackapiTrim(const string &input) {
 
 bool QuackapiExecRouteParam(const string &handler_sql, string &param_name) {
 	auto handler = QuackapiTrim(handler_sql);
-	if (handler.size() < 2 || handler[0] != '$') {
+	if (handler.empty() || handler[0] != '$') {
 		return false;
-	}
-	auto is_start = [](char c) {
-		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
-	};
-	if (!is_start(handler[1])) {
-		return false;
-	}
-	for (idx_t i = 2; i < handler.size(); i++) {
-		if (!is_start(handler[i]) && !(handler[i] >= '0' && handler[i] <= '9')) {
-			return false;
-		}
 	}
 	auto name = handler.substr(1);
-	if (StringUtil::StartsWith(StringUtil::Lower(name), "claims_")) {
+	if (!QuackapiIsParameterName(name) || StringUtil::StartsWith(StringUtil::Lower(name), "claims_")) {
 		return false;
 	}
 	param_name = name;
@@ -275,8 +263,6 @@ ParserExtensionParseResult QuackapiParseTokens(ParserExtensionInfo *info, const 
 	return result;
 }
 
-//! Join group.prefix + route path once at CREATE time (flat registry at runtime).
-//! prefix='/api/v1' + '/items' or 'items' → '/api/v1/items'. Rejects double-prefix.
 string QuackapiJoinGroupPrefix(const string &prefix, const string &path) {
 	if (prefix.empty() || prefix[0] != '/') {
 		throw InvalidInputException("Group prefix must start with '/'");
@@ -287,7 +273,7 @@ string QuackapiJoinGroupPrefix(const string &prefix, const string &path) {
 	}
 	string r = path;
 	if (r.empty()) {
-		return p.empty() ? string("/") : p;
+		return p;
 	}
 	if (r[0] != '/') {
 		r = "/" + r;

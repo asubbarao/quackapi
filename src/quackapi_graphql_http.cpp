@@ -187,7 +187,7 @@ shared_ptr<const GraphqlSchema> SchemaOf(Connection &con, const QuackapiGraphqlR
 	parts.page_size = endpoint.limit;
 	parts.authenticated = authenticated;
 	parts.tables = endpoint.tables;
-	parts.relations = state.SnapshotGraphqlRelations();
+	parts.relations = state.Snapshot<QuackapiGraphqlRelation>();
 	parts.live_routes = state.LiveRoutes();
 	if (IsBuiltIn(endpoint) && GraphqlAllowsAll(*con.context)) {
 		parts.tables.erase(std::remove_if(parts.tables.begin(), parts.tables.end(),
@@ -217,10 +217,10 @@ shared_ptr<const GraphqlSchema> SchemaOf(Connection &con, const QuackapiGraphqlR
 		key.insert(key.end(), relation.columns.begin(), relation.columns.end());
 		key.insert(key.end(), relation.target_columns.begin(), relation.target_columns.end());
 	}
-	for (auto &binding : state.SnapshotRowAccessBindings()) {
+	for (auto &binding : state.Snapshot<QuackapiRowAccessBinding>()) {
 		key.insert(key.end(), {"p", binding.table_name, binding.policy_name});
 	}
-	for (auto &binding : state.SnapshotMaskingBindings()) {
+	for (auto &binding : state.Snapshot<QuackapiMaskingBinding>()) {
 		key.insert(key.end(), {"m", binding.table_name, binding.policy_name});
 		key.insert(key.end(), {binding.column_name});
 	}
@@ -299,7 +299,7 @@ bool GraphqlFindEndpoint(DatabaseInstance &db, const string &path, QuackapiGraph
 			endpoint = QuackapiGraphqlRoute();
 			endpoint.name = "graphql";
 			endpoint.path = BUILT_IN;
-			endpoint.tables = state.SnapshotGraphqlTables();
+			endpoint.tables = state.Snapshot<QuackapiGraphqlTable>();
 		} else if (!state.GetGraphqlRoute(candidate, endpoint)) {
 			return false;
 		}

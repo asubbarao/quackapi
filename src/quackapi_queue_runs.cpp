@@ -178,7 +178,8 @@ std::chrono::steady_clock::time_point QuackapiJobRunner::StartSqlJobs(const shar
 	auto next = std::chrono::steady_clock::time_point::max();
 	auto &state = QuackapiState::Get(*db);
 	// quackapi_selfdispatch refuses all SQL then. The jobs wait, and use up no attempts.
-	const bool refused = !state.SnapshotRowAccessBindings().empty() || !state.SnapshotMaskingBindings().empty();
+	const bool refused =
+	    !state.Snapshot<QuackapiRowAccessBinding>().empty() || !state.Snapshot<QuackapiMaskingBinding>().empty();
 	if (refused) {
 		return next;
 	}
@@ -190,7 +191,7 @@ std::chrono::steady_clock::time_point QuackapiJobRunner::StartSqlJobs(const shar
 			condition += " AND id NOT IN (SELECT job_id FROM quackapi_async_jobs)";
 		}
 	}
-	auto queues = state.SnapshotQueues();
+	auto queues = state.Snapshot<QuackapiQueue>();
 	const auto last = std::find_if(queues.begin(), queues.end(),
 	                               [&](const QuackapiQueue &queue) { return queue.name == last_sql_queue; });
 	if (last != queues.end()) {

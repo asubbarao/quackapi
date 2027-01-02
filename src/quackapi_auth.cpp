@@ -798,21 +798,6 @@ bool QuackapiReadSeconds(const unordered_map<string, string> &options, const str
 
 namespace {
 
-//! CREATE [OR REPLACE] AUTH / DROP AUTH. The secret stays inside the statement: quackapi_auths() and HTTP responses
-//! never show it.
-struct AuthStatement {
-	static constexpr const char *FUNCTION = "quackapi_apply_auth";
-
-	bool drop = false;
-	bool or_replace = false;
-	QuackapiAuth auth;
-
-	string ToString() const {
-		return (drop ? "DROP AUTH " : "CREATE AUTH ") + auth.name;
-	}
-	string Apply(ClientContext &context);
-};
-
 //! API_KEY [ ( HEADER '<name>' | QUERY '<name>' | COOKIE '<name>' | TENANT_CLAIM 'sub' [, ...] ) ]
 string ParseApiKey(string &rest, QuackapiAuth &auth) {
 	auth.kind = QuackapiAuthKind::API_KEY;
@@ -946,50 +931,29 @@ string ParseJwt(string &rest, QuackapiAuth &auth) {
 //!                                                    [, EXPIRES <seconds> ] [, TENANT_CLAIM '<claim>' ] );
 //!     <secret>: '<text>' | getenv('<NAME>')
 //!   DROP AUTH <name>;
-ParserExtensionParseResult AuthDdlParse(ParserExtensionInfo *, const string &query) {
-	auto rest = QuackapiTrim(query);
-	AuthStatement statement;
-	auto &auth = statement.auth;
-	if (QuackapiConsumePrefix(rest, "DROP AUTH")) {
-		auto error = QuackapiConsumeLastName(rest, "DROP AUTH", auth.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		statement.drop = true;
-		return QuackapiStatement<AuthStatement>::Parsed(std::move(statement));
-	}
-	if (!QuackapiConsumeCreate(rest, "AUTH", statement.or_replace)) {
-		return ParserExtensionParseResult();
-	}
-
-	auto error = QuackapiConsumeName(rest, "CREATE AUTH", auth.name);
-	if (!error.empty()) {
-		return ParserExtensionParseResult(error);
-	}
+string ParseAuth(string &rest, QuackapiAuth &auth) {
 	if (rest.empty()) {
-		return ParserExtensionParseResult(
-		    "CREATE AUTH <name> AS API_KEY | BASIC (...) | JWT (...) | HMAC (...) | OAUTH SERVER (...)");
+		return "CREATE AUTH <name> AS API_KEY | BASIC (...) | JWT (...) | HMAC (...) | OAUTH SERVER (...)";
 	}
 	if (!QuackapiConsumeKeyword(rest, "AS")) {
-		return ParserExtensionParseResult("Expected AS API_KEY | BASIC | JWT | HMAC | OAUTH SERVER after auth name");
+		return "Expected AS API_KEY | BASIC | JWT | HMAC | OAUTH SERVER after auth name";
 	}
 	if (QuackapiConsumeKeyword(rest, "API_KEY")) {
-		error = ParseApiKey(rest, auth);
-	} else if (QuackapiConsumeKeyword(rest, "JWT")) {
-		error = ParseJwt(rest, auth);
-	} else if (QuackapiConsumeKeyword(rest, "HMAC")) {
-		error = QuackapiParseHmacAuth(rest, auth);
-	} else if (QuackapiConsumeKeyword(rest, "BASIC")) {
-		error = ParseBasic(rest, auth);
-	} else if (QuackapiConsumeKeyword(rest, "OAUTH") && QuackapiConsumeKeyword(rest, "SERVER")) {
-		error = QuackapiParseOAuthServer(rest, auth);
-	} else {
-		error = "Unknown AUTH kind — expected API_KEY, BASIC, JWT, HMAC or OAUTH SERVER";
+		return ParseApiKey(rest, auth);
 	}
-	if (!error.empty()) {
-		return ParserExtensionParseResult(error);
+	if (QuackapiConsumeKeyword(rest, "JWT")) {
+		return ParseJwt(rest, auth);
 	}
-	return QuackapiStatement<AuthStatement>::Parsed(std::move(statement));
+	if (QuackapiConsumeKeyword(rest, "HMAC")) {
+		return QuackapiParseHmacAuth(rest, auth);
+	}
+	if (QuackapiConsumeKeyword(rest, "BASIC")) {
+		return ParseBasic(rest, auth);
+	}
+	if (QuackapiConsumeKeyword(rest, "OAUTH") && QuackapiConsumeKeyword(rest, "SERVER")) {
+		return QuackapiParseOAuthServer(rest, auth);
+	}
+	return "Unknown AUTH kind — expected API_KEY, BASIC, JWT, HMAC or OAUTH SERVER";
 }
 
 void CheckUsersQuery(DatabaseInstance &db, const QuackapiAuth &auth) {
@@ -1005,14 +969,8 @@ void CheckUsersQuery(DatabaseInstance &db, const QuackapiAuth &auth) {
 	}
 }
 
-string AuthStatement::Apply(ClientContext &context) {
+string CreateAuth(ClientContext &context, QuackapiAuth &auth, bool or_replace) {
 	auto &state = QuackapiState::Get(*context.db);
-	if (drop) {
-		if (!state.DropAuth(auth.name)) {
-			throw InvalidInputException("Auth \"%s\" does not exist", auth.name);
-		}
-		return StringUtil::Format("Dropped auth %s", auth.name);
-	}
 	if (auth.kind == QuackapiAuthKind::BASIC) {
 		CheckUsersQuery(*context.db, auth);
 	}
@@ -1024,14 +982,14 @@ string AuthStatement::Apply(ClientContext &context) {
 	if (!error.empty()) {
 		throw InvalidInputException(error);
 	}
-	state.AddAuth(auth, or_replace);
+	state.Add(auth, or_replace);
 	return StringUtil::Format("Auth %s: %s", auth.name, QuackapiAuthKindName(auth.kind));
 }
 
 } // namespace
 
 ParserExtension AuthDdlParserExtension() {
-	return QuackapiStatement<AuthStatement>::Extension<AuthDdlParse>();
+	return QuackapiNamedStatement<QuackapiAuth, ParseAuth, CreateAuth>::Extension();
 }
 
 //! The schemes and what is known of their keys. NEVER the secret.
@@ -1058,7 +1016,7 @@ TableFunction GetQuackapiAuthsFunction() {
 	     {"users", LogicalType::VARCHAR}},
 	    [](ClientContext &context, const vector<Value> &) {
 		    vector<AuthListing> listing;
-		    for (auto &auth : QuackapiState::Get(*context.db).SnapshotAuths()) {
+		    for (auto &auth : QuackapiState::Get(*context.db).Snapshot<QuackapiAuth>()) {
 			    // 0 keys and no error: nothing has needed them yet.
 			    listing.push_back({auth, auth.jwks_url.empty() ? QuackapiJwksState()
 			                                                   : QuackapiGetJwksState(*context.db, auth.jwks_url)});

@@ -57,19 +57,11 @@ string StandardSignature(const string &key, const string &id, const string &time
 	return "v1," + QuackapiBase64Encode(QuackapiHmacSha256(key, id + "." + timestamp + "." + body));
 }
 
-string ParseTrueFalse(const string &key, const string &value, bool &out) {
-	if (!StringUtil::CIEquals(value, "true") && !StringUtil::CIEquals(value, "false")) {
-		return key + " must be true or false";
-	}
-	out = StringUtil::CIEquals(value, "true");
-	return string();
-}
-
 string ParseSeconds(const string &key, const string &value, int64_t max_sec, int64_t &seconds) {
 	static const QuackapiDurationRule RULE {"duration", "duration must be positive", false, 86400};
 	int64_t milliseconds = 0;
-	string error;
-	if (!QuackapiParseDuration(value, RULE, milliseconds, error)) {
+	auto error = QuackapiParseDuration(value, RULE, milliseconds);
+	if (!error.empty()) {
 		return key + ": " + error;
 	}
 	seconds = milliseconds / 1000;
@@ -316,20 +308,6 @@ string CheckAddress(const QuackapiWebhook &webhook, const string &url) {
 // CREATE WEBHOOK
 //===--------------------------------------------------------------------===//
 
-struct WebhookStatement {
-	static constexpr const char *FUNCTION = "quackapi_apply_webhook";
-
-	bool drop = false;
-	bool or_replace = false;
-	QuackapiWebhook webhook;
-
-	//! Leaves the secret out.
-	string ToString() const {
-		return (drop ? "DROP WEBHOOK " : "CREATE WEBHOOK ") + webhook.name;
-	}
-	string Apply(ClientContext &context);
-};
-
 string ApplyWebhookOption(QuackapiWebhook &webhook, const string &key, const string &value) {
 	if (key == "timeout") {
 		return ParseSeconds(key, value, 300, webhook.timeout_sec);
@@ -339,10 +317,10 @@ string ApplyWebhookOption(QuackapiWebhook &webhook, const string &key, const str
 		return QuackapiIsDashedName(value) ? string() : "queue must be a queue name ([A-Za-z0-9_-]+)";
 	}
 	if (key == "allow_http") {
-		return ParseTrueFalse(key, value, webhook.allow_http);
+		return QuackapiParseFlag(key, value, webhook.allow_http);
 	}
 	if (key == "allow_private_addresses") {
-		return ParseTrueFalse(key, value, webhook.allow_private);
+		return QuackapiParseFlag(key, value, webhook.allow_private);
 	}
 	return "Unknown WEBHOOK option \"" + key + "\" — expected timeout, queue, allow_http, allow_private_addresses";
 }
@@ -351,55 +329,37 @@ string ApplyWebhookOption(QuackapiWebhook &webhook, const string &key, const str
 //!   CREATE [OR REPLACE] WEBHOOK <name> [URL '<address>'] SECRET 'whsec_...' | getenv('<NAME>')
 //!     [WITH ( timeout='10s' , queue=<name> , allow_http=true , allow_private_addresses=true )]
 //!   DROP WEBHOOK <name>
-ParserExtensionParseResult WebhookDdlParse(ParserExtensionInfo *, const string &query) {
-	auto rest = QuackapiTrim(query);
-	WebhookStatement statement;
-	auto &webhook = statement.webhook;
-	if (QuackapiConsumePrefix(rest, "DROP WEBHOOK")) {
-		auto error = QuackapiConsumeLastName(rest, "DROP WEBHOOK", webhook.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		statement.drop = true;
-		return QuackapiStatement<WebhookStatement>::Parsed(std::move(statement));
-	}
-	if (!QuackapiConsumeCreate(rest, "WEBHOOK", statement.or_replace)) {
-		return ParserExtensionParseResult();
-	}
-	auto name_error = QuackapiConsumeName(rest, "CREATE WEBHOOK", webhook.name);
-	if (!name_error.empty()) {
-		return ParserExtensionParseResult(name_error);
-	}
+string ParseWebhook(string &rest, QuackapiWebhook &webhook) {
 	if (!QuackapiIsDashedName(webhook.name)) {
-		return ParserExtensionParseResult("Webhook name must be an identifier ([A-Za-z0-9_-]+)");
+		return "Webhook name must be an identifier ([A-Za-z0-9_-]+)";
 	}
 	if (QuackapiConsumeKeyword(rest, "URL") && (!QuackapiConsumeQuoted(rest, webhook.url) || webhook.url.empty())) {
-		return ParserExtensionParseResult("URL expects a quoted address");
+		return "URL expects a quoted address";
 	}
 	if (!QuackapiConsumeKeyword(rest, "SECRET")) {
-		return ParserExtensionParseResult("CREATE WEBHOOK <name> [URL '<address>'] SECRET 'whsec_...' [WITH (...)]");
+		return "CREATE WEBHOOK <name> [URL '<address>'] SECRET 'whsec_...' [WITH (...)]";
 	}
 	auto secret_error = QuackapiConsumeSecret(rest, "SECRET", webhook.secret);
 	if (!secret_error.empty()) {
-		return ParserExtensionParseResult(secret_error);
+		return secret_error;
 	}
 	if (QuackapiConsumeKeyword(rest, "WITH")) {
 		auto error = QuackapiConsumeOptions(
 		    rest, [&](const string &key, const string &value) { return ApplyWebhookOption(webhook, key, value); });
 		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
+			return error;
 		}
 	}
 	if (!rest.empty()) {
-		return ParserExtensionParseResult("Expected WITH (...) after the secret, or end of statement");
+		return "Expected WITH (...) after the secret, or end of statement";
 	}
 	if (!webhook.url.empty()) {
 		auto error = CheckAddress(webhook, webhook.url);
 		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
+			return error;
 		}
 	}
-	return QuackapiStatement<WebhookStatement>::Parsed(std::move(statement));
+	return string();
 }
 
 void CreateAttemptsTable(Connection &con) {
@@ -412,14 +372,8 @@ void CreateAttemptsTable(Connection &con) {
 	}
 }
 
-string WebhookStatement::Apply(ClientContext &context) {
+string CreateWebhook(ClientContext &context, QuackapiWebhook &webhook, bool or_replace) {
 	auto &state = QuackapiState::Get(*context.db);
-	if (drop) {
-		if (!state.DropWebhook(webhook.name)) {
-			throw InvalidInputException("Webhook \"%s\" does not exist", webhook.name);
-		}
-		return StringUtil::Format("Dropped webhook %s", webhook.name);
-	}
 	webhook.secret.Read(*context.db);
 	string key;
 	if (!DecodeSecret(webhook.secret.value, key)) {
@@ -432,7 +386,7 @@ string WebhookStatement::Apply(ClientContext &context) {
 	queue.backoff_base_sec = 4;
 	QuackapiEnsureQueue(*context.db, queue);
 	CreateAttemptsTable(*QuackapiCheckConnection(*context.db));
-	state.AddWebhook(webhook, or_replace);
+	state.Add(webhook, or_replace);
 	QuackapiState::Live(*context.db).JobSignal()->Notify();
 	return StringUtil::Format("Webhook %s", webhook.name);
 }
@@ -443,7 +397,7 @@ string WebhookStatement::Apply(ClientContext &context) {
 
 QuackapiWebhook RequireWebhook(DatabaseInstance &db, const string &name) {
 	QuackapiWebhook webhook;
-	if (!QuackapiState::Get(db).GetWebhook(name, webhook)) {
+	if (!QuackapiState::Get(db).Find(name, webhook)) {
 		throw InvalidInputException("Webhook \"%s\" does not exist — CREATE WEBHOOK first", name);
 	}
 	return webhook;
@@ -489,7 +443,7 @@ int64_t EnqueueMessage(DatabaseInstance &db, const string &name, const string &p
 	}
 	auto &state = QuackapiState::Get(db);
 	QuackapiQueue queue;
-	if (!state.GetQueue(webhook.queue, queue)) {
+	if (!state.Find(webhook.queue, queue)) {
 		throw InvalidInputException("Queue \"%s\" does not exist — CREATE QUEUE first", webhook.queue);
 	}
 	// QUACKAPI_IS_WEBHOOK_MESSAGE depends on how this starts.
@@ -663,7 +617,7 @@ QuackapiWebhookOutcome QuackapiDeliverWebhook(DatabaseInstance &db, QuackapiJobL
 		return refuse("the \"endpoint\" of a webhook message must be a string that is not empty");
 	}
 	QuackapiWebhook webhook;
-	if (!QuackapiState::Get(db).GetWebhook(yyjson_get_str(name), webhook)) {
+	if (!QuackapiState::Get(db).Find(yyjson_get_str(name), webhook)) {
 		// Perhaps the app has not created it yet after a restart.
 		outcome.error = StringUtil::Format("webhook \"%s\" does not exist", yyjson_get_str(name));
 		return outcome;
@@ -763,7 +717,7 @@ idx_t QuackapiPurgeWebhookAttempts(Connection &con, idx_t limit) {
 }
 
 ParserExtension WebhookDdlParserExtension() {
-	return QuackapiStatement<WebhookStatement>::Extension<WebhookDdlParse>();
+	return QuackapiNamedStatement<QuackapiWebhook, ParseWebhook, CreateWebhook>::Extension();
 }
 
 void RegisterQuackapiWebhookFunctions(ExtensionLoader &loader) {
@@ -798,7 +752,7 @@ void RegisterQuackapiWebhookFunctions(ExtensionLoader &loader) {
 	                              {"allow_http", LogicalType::BOOLEAN},
 	                              {"allow_private_addresses", LogicalType::BOOLEAN}},
 	                             [](ClientContext &context, const vector<Value> &) {
-		                             return QuackapiState::Get(*context.db).SnapshotWebhooks();
+		                             return QuackapiState::Get(*context.db).Snapshot<QuackapiWebhook>();
 	                             },
 	                             [](const QuackapiWebhook &webhook) -> vector<Value> {
 		                             return {Value(webhook.name),

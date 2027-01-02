@@ -44,46 +44,12 @@ bool IsMiddlewareName(const string &name) {
 	return true;
 }
 
-//! CREATE [OR REPLACE] MIDDLEWARE / DROP MIDDLEWARE.
-struct MiddlewareStatement {
-	static constexpr const char *FUNCTION = "quackapi_apply_middleware";
-
-	bool drop = false;
-	bool or_replace = false;
-	QuackapiMiddleware middleware;
-
-	string ToString() const {
-		return (drop ? "DROP MIDDLEWARE " : "CREATE MIDDLEWARE ") + middleware.name;
-	}
-	string Apply(ClientContext &context);
-};
-
 //! Grammar:
 //!   CREATE [OR REPLACE] MIDDLEWARE <name> BEFORE | AFTER [ALL] [GROUP <name>] AS <sql>
 //!   DROP MIDDLEWARE <name>
-ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const string &query) {
-	auto rest = QuackapiTrim(query);
-	MiddlewareStatement statement;
-	auto &middleware = statement.middleware;
-	if (QuackapiConsumePrefix(rest, "DROP MIDDLEWARE")) {
-		auto error = QuackapiConsumeLastName(rest, "DROP MIDDLEWARE", middleware.name);
-		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
-		}
-		statement.drop = true;
-		return QuackapiStatement<MiddlewareStatement>::Parsed(std::move(statement));
-	}
-	if (!QuackapiConsumeCreate(rest, "MIDDLEWARE", statement.or_replace)) {
-		// Not ours; leave normal DuckDB parsing/error reporting intact.
-		return ParserExtensionParseResult();
-	}
-
-	auto error = QuackapiConsumeName(rest, "CREATE MIDDLEWARE", middleware.name);
-	if (!error.empty()) {
-		return ParserExtensionParseResult(error);
-	}
+string ParseMiddleware(string &rest, QuackapiMiddleware &middleware) {
 	if (!IsMiddlewareName(middleware.name)) {
-		return ParserExtensionParseResult("Middleware name must use [A-Za-z0-9_-] and be at most 128 bytes");
+		return "Middleware name must use [A-Za-z0-9_-] and be at most 128 bytes";
 	}
 	if (QuackapiConsumeKeyword(rest, "BEFORE")) {
 		middleware.phase = QuackapiMiddlewarePhase::BEFORE;
@@ -91,25 +57,25 @@ ParserExtensionParseResult MiddlewareDdlParse(ParserExtensionInfo *, const strin
 		middleware.phase =
 		    QuackapiConsumeKeyword(rest, "ALL") ? QuackapiMiddlewarePhase::AFTER_ALL : QuackapiMiddlewarePhase::AFTER;
 	} else {
-		return ParserExtensionParseResult("MIDDLEWARE phase must be BEFORE or AFTER");
+		return "MIDDLEWARE phase must be BEFORE or AFTER";
 	}
 	if (QuackapiConsumeKeyword(rest, "GROUP")) {
-		error = QuackapiConsumeName(rest, "GROUP", middleware.group_name);
+		auto error = QuackapiConsumeName(rest, "GROUP", middleware.group_name);
 		if (!error.empty()) {
-			return ParserExtensionParseResult(error);
+			return error;
 		}
 	}
 	if (!QuackapiConsumeKeyword(rest, "AS")) {
-		return ParserExtensionParseResult("CREATE MIDDLEWARE <name> BEFORE | AFTER [ALL] [GROUP <name>] AS <sql>");
+		return "CREATE MIDDLEWARE <name> BEFORE | AFTER [ALL] [GROUP <name>] AS <sql>";
 	}
 	if (rest.empty()) {
-		return ParserExtensionParseResult("MIDDLEWARE AS requires SQL");
+		return "MIDDLEWARE AS requires SQL";
 	}
 	if (rest.size() > QUACKAPI_MIDDLEWARE_MAX_SQL_BYTES) {
-		return ParserExtensionParseResult("MIDDLEWARE SQL exceeds the 16 KiB definition limit");
+		return "MIDDLEWARE SQL exceeds the 16 KiB definition limit";
 	}
 	middleware.handler_sql = rest;
-	return QuackapiStatement<MiddlewareStatement>::Parsed(std::move(statement));
+	return string();
 }
 
 bool IsClaimsParameter(const string &name, string &claim_key) {
@@ -197,18 +163,12 @@ LogicalType RequestValueType(const string &name) {
 	return StringUtil::CIEquals(name, "elapsed_ms") ? LogicalType::BIGINT : LogicalType::INVALID;
 }
 
-string MiddlewareStatement::Apply(ClientContext &context) {
-	auto &registry = QuackapiMiddlewareRegistry::Get(*context.db);
-	if (drop) {
-		if (!registry.Drop(middleware.name)) {
-			throw InvalidInputException("Middleware \"%s\" does not exist", middleware.name);
-		}
-		return StringUtil::Format("Dropped middleware %s", middleware.name);
-	}
+string CreateMiddleware(ClientContext &context, QuackapiMiddleware &middleware, bool or_replace) {
+	auto &state = QuackapiState::Get(*context.db);
 	if (!middleware.group_name.empty()) {
 		// The name as the group has it. A middleware on a misspelled group would never run.
 		QuackapiGroup group;
-		if (!QuackapiState::Get(*context.db).GetGroup(middleware.group_name, group)) {
+		if (!state.Find(middleware.group_name, group)) {
 			throw InvalidInputException("Group \"%s\" does not exist", middleware.group_name);
 		}
 		middleware.group_name = group.name;
@@ -219,7 +179,7 @@ string MiddlewareStatement::Apply(ClientContext &context) {
 	if (!problem.empty()) {
 		throw InvalidInputException("Invalid handler SQL for middleware \"%s\": %s", middleware.name, problem);
 	}
-	registry.Add(middleware, or_replace);
+	state.Add(middleware, or_replace);
 	return StringUtil::Format("Middleware %s: %s%s", middleware.name, QuackapiMiddlewarePhaseName(middleware.phase),
 	                          middleware.group_name.empty() ? "" : " GROUP " + middleware.group_name);
 }
@@ -271,118 +231,36 @@ string QuackapiMiddlewarePhaseName(QuackapiMiddlewarePhase phase) {
 	                                                 : "AFTER ALL";
 }
 
-QuackapiMiddlewareRegistry &QuackapiMiddlewareRegistry::Get(DatabaseInstance &db) {
-	if (auto staging = QuackapiStaging::Current(db)) {
-		return *staging->copy.middlewares;
-	}
-	auto state = db.GetObjectCache().GetOrCreate<QuackapiMiddlewareRegistry>(CACHE_KEY);
-	if (!state) {
-		throw InternalException("quackapi: failed to create middleware registry");
-	}
-	return *state;
-}
-
-void QuackapiMiddlewareRegistry::Add(const QuackapiMiddleware &middleware, bool or_replace) {
-	std::lock_guard<std::mutex> lock(mutex);
-	const bool exists = std::any_of(middlewares.begin(), middlewares.end(), [&](const QuackapiMiddleware &other) {
-		return QuackapiSameName(other.name, middleware.name);
-	});
-	or_replace = QuackapiMayReplace(typeid(QuackapiMiddleware), middleware.name, exists, or_replace);
-	for (auto it = middlewares.begin(); it != middlewares.end(); ++it) {
-		if (QuackapiSameName(it->name, middleware.name)) {
-			if (!or_replace) {
-				throw InvalidInputException("Middleware \"%s\" already exists — use CREATE OR REPLACE MIDDLEWARE",
-				                            middleware.name);
-			}
-			auto replacement = middleware;
-			replacement.name = it->name;
-			replacement.registration_order = it->registration_order;
-			*it = std::move(replacement);
-			return;
-		}
-	}
-	if (middlewares.size() >= QUACKAPI_MIDDLEWARE_MAX_DEFINITIONS) {
-		throw InvalidInputException("Middleware registry limit is %llu definitions",
-		                            (unsigned long long)QUACKAPI_MIDDLEWARE_MAX_DEFINITIONS);
-	}
-	auto added = middleware;
-	added.registration_order = next_registration_order++;
-	middlewares.push_back(std::move(added));
-}
-
-bool QuackapiMiddlewareRegistry::Drop(const string &name) {
-	std::lock_guard<std::mutex> lock(mutex);
-	for (auto it = middlewares.begin(); it != middlewares.end(); ++it) {
-		if (StringUtil::CIEquals(it->name, name)) {
-			middlewares.erase(it);
-			return true;
-		}
-	}
-	return false;
-}
-
 static bool RunsIn(const QuackapiMiddleware &middleware, QuackapiMiddlewarePhase phase) {
 	return middleware.phase == phase ||
 	       (phase == QuackapiMiddlewarePhase::AFTER && middleware.phase == QuackapiMiddlewarePhase::AFTER_ALL);
 }
 
-bool QuackapiMiddlewareRegistry::Has(QuackapiMiddlewarePhase phase, const string &group_name) {
-	const bool result = HasNow(phase, group_name);
-	auto old = QuackapiRequestDefinitions::Old(*this);
-	return old ? old->HasNow(phase, group_name) : result;
-}
-
-bool QuackapiMiddlewareRegistry::HasNow(QuackapiMiddlewarePhase phase, const string &group_name) {
-	std::lock_guard<std::mutex> lock(mutex);
-	return std::any_of(middlewares.begin(), middlewares.end(), [&](const QuackapiMiddleware &middleware) {
+bool QuackapiHasMiddleware(QuackapiState &state, QuackapiMiddlewarePhase phase, const string &group_name) {
+	const auto all = state.All<QuackapiMiddleware>();
+	return std::any_of(all->begin(), all->end(), [&](const QuackapiMiddleware &middleware) {
 		return RunsIn(middleware, phase) &&
 		       (middleware.group_name.empty() || StringUtil::CIEquals(middleware.group_name, group_name));
 	});
 }
 
-vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::Snapshot(QuackapiMiddlewarePhase phase,
-                                                                const string &group_name) {
-	auto result = SnapshotNow(phase, group_name);
-	auto old = QuackapiRequestDefinitions::Old(*this);
-	return old ? old->SnapshotNow(phase, group_name) : result;
-}
-
-void QuackapiMiddlewareRegistry::CopyDefinitions(QuackapiMiddlewareRegistry &from) {
-	std::scoped_lock locks(mutex, from.mutex);
-	middlewares = from.middlewares;
-	next_registration_order = from.next_registration_order;
-}
-
-vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::SnapshotNow(QuackapiMiddlewarePhase phase,
-                                                                   const string &group_name) {
-	std::lock_guard<std::mutex> lock(mutex);
+vector<QuackapiMiddleware> QuackapiMiddlewaresFor(QuackapiState &state, QuackapiMiddlewarePhase phase,
+                                                  const string &group_name) {
+	const auto all = state.All<QuackapiMiddleware>();
 	vector<QuackapiMiddleware> result;
-	result.reserve(middlewares.size());
-	auto append_scope = [&](bool global) {
-		for (auto &middleware : middlewares) {
-			if (RunsIn(middleware, phase) &&
-			    (global ? middleware.group_name.empty() : StringUtil::CIEquals(middleware.group_name, group_name))) {
+	auto append_scope = [&](const string &scope) {
+		for (auto &middleware : *all) {
+			if (RunsIn(middleware, phase) && StringUtil::CIEquals(middleware.group_name, scope)) {
 				result.push_back(middleware);
 			}
 		}
 	};
-	if (phase == QuackapiMiddlewarePhase::BEFORE) {
-		append_scope(true);
-		if (!group_name.empty()) {
-			append_scope(false);
-		}
-	} else {
-		if (!group_name.empty()) {
-			append_scope(false);
-		}
-		append_scope(true);
+	const bool before = phase == QuackapiMiddlewarePhase::BEFORE;
+	append_scope(before ? string() : group_name);
+	if (!group_name.empty()) {
+		append_scope(before ? group_name : string());
 	}
 	return result;
-}
-
-vector<QuackapiMiddleware> QuackapiMiddlewareRegistry::SnapshotAll() {
-	std::lock_guard<std::mutex> lock(mutex);
-	return middlewares;
 }
 
 //! What the request gives a middleware for the parameter `name`. False when it gives nothing under that name.
@@ -592,7 +470,7 @@ bool ExecuteQuackapiMiddleware(Connection &connection, DatabaseInstance &db, Qua
 		return false;
 	};
 	try {
-		for (auto &definition : QuackapiMiddlewareRegistry::Get(db).Snapshot(phase, group_name)) {
+		for (auto &definition : QuackapiMiddlewaresFor(QuackapiState::Get(db), phase, group_name)) {
 			running = definition.name;
 			if (!RunMiddleware(connection, db, definition, context, authenticated, claims)) {
 				return false;
@@ -615,7 +493,7 @@ bool QuackapiIsSafeResponseHeader(const string &name, const string &value) {
 }
 
 ParserExtension MiddlewareDdlParserExtension() {
-	return QuackapiStatement<MiddlewareStatement>::Extension<MiddlewareDdlParse>();
+	return QuackapiNamedStatement<QuackapiMiddleware, ParseMiddleware, CreateMiddleware>::Extension();
 }
 
 TableFunction GetQuackapiMiddlewaresFunction() {
@@ -627,7 +505,7 @@ TableFunction GetQuackapiMiddlewaresFunction() {
 	     {"handler_sql", LogicalType::VARCHAR},
 	     {"registration_order", LogicalType::UBIGINT}},
 	    [](ClientContext &context, const vector<Value> &) {
-		    return QuackapiMiddlewareRegistry::Get(*context.db).SnapshotAll();
+		    return QuackapiState::Get(*context.db).Snapshot<QuackapiMiddleware>();
 	    },
 	    [](const QuackapiMiddleware &middleware) -> vector<Value> {
 		    return {Value(middleware.name), Value(QuackapiMiddlewarePhaseName(middleware.phase)),

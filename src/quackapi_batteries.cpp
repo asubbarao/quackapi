@@ -206,26 +206,10 @@ static void SetUpLogging(ClientContext &context, Connection &con, const Quackapi
 	const auto log_config = context.db->GetLogManager().GetConfig();
 	if (opts.enable_logging && opts.log_level != QuackapiLogLevel::SILENT) {
 		const char *level = LogLevelDuckDBName(opts.log_level);
-		// Prefer CALL enable_logging (current DuckDB API) — sets storage + level.
-		auto call = con.Query(StringUtil::Format("CALL enable_logging(level:='%s', storage:='stdout')", level));
-		if (call->HasError()) {
-			// Fall back to SET surface if CALL signature differs.
-			RunSet(con, "SET enable_logging = true", err);
-			RunSet(con, StringUtil::Format("SET logging_level = '%s'", level), err);
-			RunSet(con, "SET logging_storage = 'stdout'", err);
-			applied.push_back(StringUtil::Format("enable_logging=true logging_level=%s logging_storage=stdout "
-			                                     "(WHY: built-in query/error capture for server ops; CALL failed: %s)",
-			                                     level, call->GetError()));
-		} else {
+		if (RunSet(con, StringUtil::Format("CALL enable_logging(level:='%s', storage:='stdout')", level), err)) {
 			applied.push_back(StringUtil::Format("CALL enable_logging(level:='%s', storage:='stdout') "
 			                                     "(WHY: DuckDB built-in logger ON — queries + errors to stdout)",
 			                                     level));
-		}
-		// Deprecated but still present: keep HTTP client logging on (already true
-		// by default on v1.5.4 — re-assert for older forks).
-		if (RunSet(con, "SET enable_http_logging = true", err)) {
-			applied.push_back("enable_http_logging=true (WHY: outbound HTTP client request log; "
-			                  "deprecated DuckDB setting, still effective)");
 		}
 	} else if (log_config.enabled && !opts.enable_logging_explicit) {
 		applied.push_back("enable_logging=<operator/prior> (WHY: non-clobber; left alone)");
@@ -242,7 +226,6 @@ static void SetUpLogging(ClientContext &context, Connection &con, const Quackapi
 		} else {
 			applied.push_back(StringUtil::Format("enable_logging=<could not disable: %s>", err));
 		}
-		RunSet(con, "SET enable_http_logging = false", err);
 	}
 }
 
@@ -423,7 +406,7 @@ static void DescribeTransport(const QuackapiServeOptions &opts, vector<string> &
 	                                     opts.health_routes ? "true" : "false"));
 }
 
-string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions &opts) {
+void ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions &opts) {
 	// Correct-by-default SETs/PRAGMAs for a long-lived HTTP server process.
 	// Each SET is documented (WHY) and overridable via serve() named params.
 	// NEVER disables safety (no allow_unsigned_extensions, no disabled checks).
@@ -520,19 +503,9 @@ string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions 
 	ChooseHttpClient(con, opts, applied);
 	DescribeTransport(opts, applied);
 
-	string summary = StringUtil::Join(applied, "\n");
 	if (opts.log_level >= QuackapiLogLevel::DEBUG_LEVEL) {
-		fprintf(stderr, "quackapi: server defaults applied:\n%s\n", summary.c_str());
+		fprintf(stderr, "quackapi: server defaults applied:\n%s\n", StringUtil::Join(applied, "\n").c_str());
 	}
-	return summary;
-}
-
-void ProbeQuackapiRequestIdSource(DatabaseInstance &db, QuackapiServeOptions &opts) {
-	// Request IDs are always core uuidv7 generated in C++ (see NextRequestId).
-	// Never INSTALL/LOAD/SELECT tsid at serve or per request — that path added
-	// a full SQL round-trip to every HTTP handler for no correctness gain.
-	(void)db;
-	opts.request_id_source = "uuidv7";
 }
 
 void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptions &opts) {
@@ -542,8 +515,8 @@ void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptio
 	if (!opts.health_routes) {
 		// Re-serve with health_routes:=false must drop prior auto-routes; a no-op
 		// left __quackapi_health* in the registry (and still HTTP-reachable).
-		state.DropRoute("__quackapi_health");
-		state.DropRoute("__quackapi_healthz");
+		state.Drop<QuackapiRoute>("__quackapi_health");
+		state.Drop<QuackapiRoute>("__quackapi_healthz");
 		return;
 	}
 
@@ -555,7 +528,7 @@ void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptio
 	// Handler is also answered in C++ (object body); SQL is the registry source of truth.
 	health.handler_sql = "SELECT 'ok' AS status";
 	health.status = 200;
-	state.AddRoute(health, true);
+	state.Add(health, true);
 
 	// Readiness: DB handle usable + version + uptime (C++ enriches the body).
 	QuackapiRoute healthz;
@@ -564,7 +537,7 @@ void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptio
 	healthz.pattern = "/healthz";
 	healthz.handler_sql = "SELECT 'ok' AS status, version() AS version";
 	healthz.status = 200;
-	state.AddRoute(healthz, true);
+	state.Add(healthz, true);
 }
 
 } // namespace duckdb

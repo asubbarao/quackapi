@@ -185,7 +185,7 @@ string TableApiStatement::Apply(ClientContext &context) {
 
 	auto scheme = require_auth;
 	QuackapiGroup group;
-	if (scheme.empty() && !group_name.empty() && state.GetGroup(group_name, group)) {
+	if (scheme.empty() && !group_name.empty() && state.Find(group_name, group)) {
 		scheme = group.require_auth;
 	}
 	if (StringUtil::StartsWith(StringUtil::Lower(key), "claims_")) {
