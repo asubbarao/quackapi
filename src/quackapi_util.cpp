@@ -1,4 +1,5 @@
 #include "quackapi_util.hpp"
+#include "quackapi_validation.hpp"
 
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -157,7 +158,6 @@ QuackapiTypedResult QuackapiTypedRowCollector::Finish() {
 	return result;
 }
 
-string QuackapiTrim(const string &input) {
 string QuackapiMediaType(const string &content_type) {
 	return StringUtil::Lower(QuackapiTrim(content_type.substr(0, content_type.find(';'))));
 }
@@ -166,6 +166,7 @@ bool QuackapiIsJsonMediaType(const string &media) {
 	return media == "application/json" || StringUtil::EndsWith(media, "+json");
 }
 
+string QuackapiTrim(const string &input) {
 	idx_t begin = 0;
 	idx_t end = input.size();
 	while (begin < end && StringUtil::CharacterIsSpace(input[begin])) {
@@ -389,6 +390,15 @@ Value QuackapiTextOrNull(const string &text) {
 
 Value QuackapiTextList(const vector<string> &texts) {
 	return Value::LIST(LogicalType::VARCHAR, vector<Value>(texts.begin(), texts.end()));
+}
+
+Value QuackapiTextMap(const vector<std::pair<string, string>> &pairs) {
+	vector<Value> keys, values;
+	for (auto &pair : pairs) {
+		keys.emplace_back(QuackapiValidUtf8(pair.first));
+		values.emplace_back(QuackapiValidUtf8(pair.second));
+	}
+	return Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values));
 }
 
 string QuackapiWithoutConnection(string error) {

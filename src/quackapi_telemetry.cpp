@@ -56,13 +56,7 @@ static Value HeadersValue(const QuackapiRequestRecord &record) {
 	if (!record.headers_logged) {
 		return Value();
 	}
-	vector<Value> keys;
-	vector<Value> values;
-	for (auto &header : record.headers) {
-		keys.emplace_back(header.first);
-		values.emplace_back(header.second);
-	}
-	return Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values));
+	return QuackapiTextMap({record.headers.begin(), record.headers.end()});
 }
 
 static Value PathValue(const QuackapiRequestRecord &record) {

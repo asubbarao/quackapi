@@ -645,13 +645,7 @@ vector<QuackapiColumn> StatusColumns() {
 Value TextMap(const unordered_map<string, string> &pairs) {
 	vector<std::pair<string, string>> sorted(pairs.begin(), pairs.end());
 	std::sort(sorted.begin(), sorted.end());
-	vector<Value> keys;
-	vector<Value> values;
-	for (auto &pair : sorted) {
-		keys.emplace_back(pair.first);
-		values.emplace_back(QuackapiValidUtf8(pair.second));
-	}
-	return Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values));
+	return QuackapiTextMap(sorted);
 }
 
 vector<Value> StatusRow(const QuackapiRecordingStatus &status) {

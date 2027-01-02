@@ -91,10 +91,9 @@ static TableFunction SpansFunction() {
 	    },
 	    [](const ListedSpan &entry) -> vector<Value> {
 		    auto &span = entry.span;
-		    vector<Value> keys, values;
+		    vector<std::pair<string, string>> attributes;
 		    for (auto &attribute : span.attributes) {
-			    keys.emplace_back(attribute.first);
-			    values.emplace_back(attribute.second.ToString());
+			    attributes.emplace_back(attribute.first, attribute.second.ToString());
 		    }
 		    return {Value(span.trace_id),
 		            Value(span.span_id),
@@ -104,7 +103,7 @@ static TableFunction SpansFunction() {
 		            Value::TIMESTAMPNS(timestamp_ns_t(span.start_ns)),
 		            Value::DOUBLE(static_cast<double>(span.end_ns - span.start_ns) / 1e6),
 		            Value::BOOLEAN(span.failed),
-		            Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values)),
+		            QuackapiTextMap(attributes),
 		            Value::BIGINT(entry.seq)};
 	    });
 	AddNamedParameter(function, "after", LogicalType::BIGINT);

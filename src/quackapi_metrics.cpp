@@ -206,14 +206,8 @@ void RegisterQuackapiMetricsFunctions(ExtensionLoader &loader) {
 	                              {"value", LogicalType::DOUBLE}},
 	                             [](ClientContext &context, const vector<Value> &) { return Collect(context); },
 	                             [](const Sample &sample) -> vector<Value> {
-		                             vector<Value> keys, values;
-		                             for (auto &label : sample.labels) {
-			                             keys.emplace_back(label.first);
-			                             values.emplace_back(label.second);
-		                             }
 		                             return {Value(sample.Name()), Value(sample.family.type), Value(sample.family.help),
-		                                     Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys),
-		                                                std::move(values)),
+		                                     QuackapiTextMap({sample.labels.begin(), sample.labels.end()}),
 		                                     Value::DOUBLE(sample.value)};
 	                             }));
 	ScalarFunction text("quackapi_metrics_text", {}, LogicalType::VARCHAR, TextExec);

@@ -1122,21 +1122,13 @@ LogicalType QuackapiReceiptType() {
 }
 
 Value QuackapiReceiptValue(const QuackapiHttpFetchResult &result) {
-	vector<Value> header_keys;
-	vector<Value> header_values;
-	for (auto &entry : result.headers) {
-		// The other server's bytes, which need not be UTF-8.
-		header_keys.emplace_back(QuackapiValidUtf8(entry.first));
-		header_values.emplace_back(QuackapiValidUtf8(entry.second));
-	}
 	child_list_t<Value> children;
 	children.emplace_back("status", Value::INTEGER(static_cast<int32_t>(result.status)));
 	children.emplace_back("reason", Value(QuackapiValidUtf8(result.reason)));
 	children.emplace_back("body", Utf8Proc::IsValid(result.body.data(), result.body.size())
 	                                  ? Value(result.body)
 	                                  : Value(LogicalType::VARCHAR));
-	children.emplace_back("headers", Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(header_keys),
-	                                            std::move(header_values)));
+	children.emplace_back("headers", QuackapiTextMap({result.headers.begin(), result.headers.end()}));
 	children.emplace_back("error",
 	                      result.request_error.empty() ? Value(LogicalType::VARCHAR) : Value(result.request_error));
 	children.emplace_back("reused_connection", Value::BOOLEAN(result.reused_connection));

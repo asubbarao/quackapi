@@ -150,6 +150,8 @@ bool QuackapiMethodHasBody(const string &method);
 //! A VARCHAR, NULL when `text` is empty.
 Value QuackapiTextOrNull(const string &text);
 Value QuackapiTextList(const vector<string> &texts);
+//! A MAP(VARCHAR, VARCHAR). Bytes that are not UTF-8 become '?'.
+Value QuackapiTextMap(const vector<std::pair<string, string>> &pairs);
 
 //! Reads one segment of a route's path. True for a capture: :name, {name}, or {name:path}, whose `rest` is set
 //! because it takes the rest of the path, slashes included.
