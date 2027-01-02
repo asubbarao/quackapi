@@ -95,6 +95,7 @@ Files deleted: 69. Lines of tests: about 10,000 fewer. Each deletion was tried a
 | `static`, `response_cache`, `resource_limits`, `outbound_binary_timeout`, `*_call`, `fetch`, `uploads`, `large_body`, `exec_route`, `cache_key`, `quack_bridge` | trimmed or tightened | Errors without an expected text; "400 or more"; a MySQL check that was always true. | themselves |
 | `test_http_pool_shutdown.py` | rewritten, 5 minutes to 3 s | Called the public httpbin.org in 20 rounds with a 15 s sleep each. | itself |
 | `test_error_paths.py`, `test_reliability.py`, `test_upload.py`, `test_cache_files_pages.py`, `test_api_keys.py`, `test_webhooks.py`, `test_mount*.py`, `test_background_jobs.py`, `test_identity_provider.py` and 14 more | trimmed | Checks that SQL tests make without a socket; "200 or 422"; sleeps; a handler that could never run. | the SQL test of the same name |
+| `test_from_x_sql_embed.py` | deleted | Compared the importer SQL with a copy of it in a header. The copy is gone. | `from_x_native` runs the SQL |
 
 ## Kept although it looks odd
 
