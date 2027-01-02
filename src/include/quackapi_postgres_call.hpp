@@ -81,8 +81,6 @@ public:
 	bool ForgetTables(DatabaseInstance &db, Clock::time_point since);
 	static constexpr std::chrono::seconds TABLES_LIFETIME = std::chrono::seconds(30);
 	bool Any();
-	//! Everything that is waiting, for the caller to give back to the pool.
-	vector<Kept> TakeAll();
 	//! Gives every waiting connection back to its extension's pool.
 	void CloseAll(ClientContext &context);
 

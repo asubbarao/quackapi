@@ -44,13 +44,8 @@ void ConsumeDirection(string &rest, bool &descending) {
 
 bool ConsumeRowCount(string &rest, int64_t &count) {
 	auto token = QuackapiConsumeToken(rest);
-	if (token.empty() || token.size() > 9) {
+	if (token.empty() || token.size() > 9 || token.find_first_not_of("0123456789") != string::npos) {
 		return false;
-	}
-	for (auto c : token) {
-		if (!StringUtil::CharacterIsDigit(c)) {
-			return false;
-		}
 	}
 	count = std::stoll(token);
 	return count > 0;
@@ -275,12 +270,9 @@ void QuackapiPaginateHandler(Connection &con, QuackapiRoute &route) {
 		same_so_far += column + " IS NOT DISTINCT FROM " + value + " AND ";
 		order += (i == 0 ? "" : ", ") + column + (key.descending ? " DESC" : " ASC") + " NULLS LAST";
 	}
-	string inner = QuackapiTrim(route.handler_sql);
-	while (!inner.empty() && inner.back() == ';') {
-		inner = QuackapiTrim(inner.substr(0, inner.size() - 1));
-	}
-	route.handler_sql = "SELECT * FROM (" + inner + "\n) AS page WHERE $after::VARCHAR IS NULL OR " + condition +
-	                    " ORDER BY " + order + " LIMIT $limit::BIGINT + 1";
+	route.handler_sql = "SELECT * FROM (" + QuackapiTrim(route.handler_sql) +
+	                    "\n) AS page WHERE $after::VARCHAR IS NULL OR " + condition + " ORDER BY " + order +
+	                    " LIMIT $limit::BIGINT + 1";
 }
 
 string QuackapiEncodeCursor(const vector<Value> &keys) {

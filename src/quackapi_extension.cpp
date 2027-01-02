@@ -1015,15 +1015,7 @@ static void RequestExec(ClientContext &context, TableFunctionInput &data_p, Data
 	output.SetValue(0, 0, Value::INTEGER(status));
 	output.SetValue(1, 0, Value::BLOB(const_data_ptr_cast(body.data()), body.size()));
 	output.SetValue(2, 0, Value(content_type));
-	vector<Value> hk;
-	vector<Value> hv;
-	hk.reserve(resp_headers.size());
-	hv.reserve(resp_headers.size());
-	for (auto &kv : resp_headers) {
-		hk.emplace_back(kv.first);
-		hv.emplace_back(kv.second);
-	}
-	output.SetValue(3, 0, Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, hk, hv));
+	output.SetValue(3, 0, QuackapiTextMap({resp_headers.begin(), resp_headers.end()}));
 	output.SetChildCardinality(1);
 	bind_data.finished = true;
 }

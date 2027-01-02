@@ -429,11 +429,6 @@ void ApplyRouteIoTimeout(time_t timeout_sec) {
 //! Content-Encoding choice after Accept-Encoding negotiation.
 enum class NegotiatedEncoding { IDENTITY, ZSTD, GZIP };
 
-//! A media type or a coding without its parameters, in lowercase.
-string WithoutParameters(const string &entry) {
-	return StringUtil::Lower(QuackapiTrim(entry.substr(0, entry.find(';'))));
-}
-
 //! Calls `visit` with each entry of a header that is a list, such as Accept.
 //! WHY: StringUtil::Split builds a string stream, which costs more than all the rest here for one short type.
 template <class VISIT>
@@ -475,7 +470,7 @@ NegotiatedEncoding NegotiateContentEncoding(const quackapi_httplib::Request &req
 	double gzip = -1.0;
 	double any = 0.0;
 	ForEachEntry(header->second, [&](const string &entry) {
-		const auto name = WithoutParameters(entry);
+		const auto name = QuackapiMediaType(entry);
 		auto q = ParseQ(entry);
 		q = q >= 0.0 && q <= 1.0 ? q : 0.0;
 		if (name == "zstd") {
@@ -520,7 +515,7 @@ bool IsAlreadyCompressedContentType(const string &content_type) {
 	                                                 "font/woff2",
 	                                                 "application/font-woff",
 	                                                 "application/font-woff2"};
-	const auto type = WithoutParameters(content_type);
+	const auto type = QuackapiMediaType(content_type);
 	// Treat the image media type as opaque. Some formats compress further, but
 	// callers may serve already-encoded assets and expect byte-for-byte identity.
 	return StringUtil::StartsWith(type, "image/") || StringUtil::StartsWith(type, "audio/") ||
@@ -742,11 +737,7 @@ struct JsonBodyField {
 //! Media type from Content-Type (strip parameters; lowercased).
 string ContentTypeMedia(const case_insensitive_map_t<string> &headers) {
 	auto it = headers.find("Content-Type");
-	return it == headers.end() ? string() : WithoutParameters(it->second);
-}
-
-bool IsJsonMediaType(const string &media) {
-	return media == "application/json" || StringUtil::EndsWith(media, "+json");
+	return it == headers.end() ? string() : QuackapiMediaType(it->second);
 }
 
 // Text a route can take whole as $body: SDP for WebRTC (WHIP, RFC 9725), XML, YAML, CSV and other text/ types.
@@ -758,7 +749,7 @@ bool IsTextBodyMediaType(const string &media) {
 
 //! Also a body without a type that looks like JSON.
 bool IsJsonBody(const string &media, const string &body) {
-	return IsJsonMediaType(media) || (media.empty() && !body.empty() && (body[0] == '{' || body[0] == '['));
+	return QuackapiIsJsonMediaType(media) || (media.empty() && !body.empty() && (body[0] == '{' || body[0] == '['));
 }
 
 bool IsFormUrlEncodedMediaType(const string &media) {
@@ -1316,11 +1307,12 @@ bool ResolveVariantTypedBodyTypes(Connection &con, const string &body_type, Logi
 		return false;
 	}
 	auto types = result->GetTypes();
-	if (types.empty() || !QuackapiDuckdbTransformRestoreVariantLeaves(types[0], body_type, target_type)) {
+	if (types.empty()) {
 		error = "BODY TYPE does not describe a DuckDB value type";
 		return false;
 	}
 	intermediate_type = types[0];
+	target_type = QuackapiDuckdbTransformRestoreVariantLeaves(intermediate_type, body_type);
 	return true;
 }
 
@@ -2447,7 +2439,7 @@ static BodyFormat NegotiateBodyFormat(const QuackapiRoute &route, const quackapi
 	bool best_is_wildcard = false;
 	ForEachEntry(accept->second, [&](const string &entry) {
 		const auto q = ParseQ(entry);
-		const auto media = WithoutParameters(entry);
+		const auto media = QuackapiMediaType(entry);
 		BodyFormat format;
 		if (q <= 0.0 || !MediaTypeToBodyFormat(media, format)) {
 			return;
@@ -5464,7 +5456,7 @@ bool QuackapiHttpServer::ServeGraphql(QuackapiRequestRun &run) {
 		request.tenant_database = std::move(auth_result.tenant_database);
 	}
 	const auto media = ContentTypeMedia(headers);
-	if (req.method == "POST" && (media.empty() ? req.has_header("Origin") : !IsJsonMediaType(media))) {
+	if (req.method == "POST" && (media.empty() ? req.has_header("Origin") : !QuackapiIsJsonMediaType(media))) {
 		// Also what keeps a page on another site from sending a mutation: a browser asks first before it sends JSON,
 		// but not before it sends a body without a type. It always says where that comes from.
 		return run.Refuse(415, "Send GraphQL requests as application/json");
@@ -6551,7 +6543,7 @@ bool QuackapiHttpServer::StartRoute(QuackapiRequestRun &run, QuackapiRouteRun &r
 		}
 		const auto body_media = ContentTypeMedia(route.headers);
 		auto plan = QuackapiPlanTableRequest(con, *match.route, match.path_params,
-		                                     {query, req.body, body_media.empty() || IsJsonMediaType(body_media),
+		                                     {query, req.body, body_media.empty() || QuackapiIsJsonMediaType(body_media),
 		                                      route.authenticated, route.auth_result.claims});
 		if (plan.status != 0) {
 			return run.FinishWith(plan.status, std::move(plan.error_body));
@@ -7174,7 +7166,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 			return run.Finish();
 		}
 	} else if (in.body_method) {
-		if (IsJsonMediaType(media) || (!options.edge.strict_content_type && IsJsonBody(media, req.body))) {
+		if (QuackapiIsJsonMediaType(media) || (!options.edge.strict_content_type && IsJsonBody(media, req.body))) {
 			if (req.body.empty() && !needs_body_fields) {
 				// The query and the path have everything.
 				return PrepareRouteHandler(run, route);

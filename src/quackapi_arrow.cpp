@@ -55,6 +55,23 @@ LogicalType WireType(const LogicalType &type) {
 	});
 }
 
+struct ArrayView {
+	ArrayView() {
+		ArrowArrayViewInitFromType(&view, NANOARROW_TYPE_UNINITIALIZED);
+	}
+	~ArrayView() {
+		ArrowArrayViewReset(&view);
+	}
+	//! Points the view at the values of `array`.
+	void Set(ArrowArray &array, const ArrowSchema &schema, const char *operation) {
+		ArrowError error;
+		ArrowErrorInit(&error);
+		CheckArrow(ArrowArrayViewInitFromSchema(&view, &schema, &error), error, operation);
+		CheckArrow(ArrowArrayViewSetArray(&view, &array, &error), error, operation);
+	}
+	ArrowArrayView view;
+};
+
 void AppendBuffer(const ArrowBuffer &buffer, string &out) {
 	out.append(reinterpret_cast<const char *>(buffer.data), NumericCast<size_t>(buffer.size_bytes));
 }
@@ -74,7 +91,6 @@ bool QuackapiIsArrowMediaType(const string &media) {
 QuackapiArrowWriter::QuackapiArrowWriter(ClientContext &context_p, const vector<string> &names,
                                          const vector<LogicalType> &all_types, const vector<idx_t> &columns_p)
     : context(context_p), properties(context.GetClientProperties()), columns(columns_p) {
-	schema.Init();
 	encoder.private_data = nullptr;
 	ArrowBufferInit(&header);
 	ArrowBufferInit(&body);
@@ -88,9 +104,8 @@ QuackapiArrowWriter::QuackapiArrowWriter(ClientContext &context_p, const vector<
 		types.push_back(WireType(all_types[column]));
 	}
 	extension_types = ArrowTypeExtensionData::GetExtensionTypes(context, types);
-	ArrowConverter::ToArrowSchema(&schema, types, column_names, properties);
+	ArrowConverter::ToArrowSchema(&schema.arrow_schema, types, column_names, properties);
 	if (ArrowIpcEncoderInit(&encoder) != NANOARROW_OK) {
-		schema.release(&schema);
 		throw InvalidInputException("Arrow encoder could not start");
 	}
 }
@@ -101,9 +116,6 @@ QuackapiArrowWriter::~QuackapiArrowWriter() {
 	}
 	ArrowBufferReset(&header);
 	ArrowBufferReset(&body);
-	if (schema.release) {
-		schema.release(&schema);
-	}
 }
 
 void QuackapiArrowWriter::WriteSchema(string &out) {
@@ -113,7 +125,7 @@ void QuackapiArrowWriter::WriteSchema(string &out) {
 	schema_written = true;
 	ArrowError error;
 	ArrowErrorInit(&error);
-	CheckArrow(ArrowIpcEncoderEncodeSchema(&encoder, &schema, &error), error, "schema encoding");
+	CheckArrow(ArrowIpcEncoderEncodeSchema(&encoder, &schema.arrow_schema, &error), error, "schema encoding");
 	CheckArrow(ArrowBufferResize(&header, 0, 0), error, "schema encoding");
 	CheckArrow(ArrowIpcEncoderFinalizeBuffer(&encoder, 1, &header), error, "schema encoding");
 	AppendBuffer(header, out);
@@ -123,25 +135,14 @@ void QuackapiArrowWriter::WriteBatch(string &out) {
 	if (!batch) {
 		return;
 	}
-	struct Batch {
-		~Batch() {
-			ArrowArrayViewReset(&view);
-			if (array.release) {
-				array.release(&array);
-			}
-		}
-		ArrowArray array;
-		ArrowArrayView view;
-	} rows;
-	rows.array.Init();
-	ArrowArrayViewInitFromType(&rows.view, NANOARROW_TYPE_UNINITIALIZED);
-	rows.array = batch->Finalize();
+	ArrowArrayWrapper array;
+	array.arrow_array = batch->Finalize();
 	batch.reset();
+	ArrayView rows;
+	rows.Set(array.arrow_array, schema.arrow_schema, "batch encoding");
 
 	ArrowError error;
 	ArrowErrorInit(&error);
-	CheckArrow(ArrowArrayViewInitFromSchema(&rows.view, &schema, &error), error, "batch encoding");
-	CheckArrow(ArrowArrayViewSetArray(&rows.view, &rows.array, &error), error, "batch encoding");
 	CheckArrow(ArrowBufferResize(&body, 0, 0), error, "batch encoding");
 	CheckArrow(ArrowIpcEncoderEncodeSimpleRecordBatch(&encoder, &rows.view, &body, &error), error, "batch encoding");
 	CheckArrow(ArrowBufferResize(&header, 0, 0), error, "batch encoding");
@@ -407,26 +408,9 @@ void TrustOnlyBitmaps(const ArrowArrayView &view, ArrowArray &array) {
 	}
 }
 
-struct StreamHolder {
-	StreamHolder() {
-		stream.release = nullptr;
-	}
-	~StreamHolder() {
-		if (stream.release) {
-			stream.release(&stream);
-		}
-	}
-	string Error() {
-		auto message = stream.get_last_error(&stream);
-		return message && *message ? message : "the data ends early or is not Arrow IPC";
-	}
-	ArrowArrayStream stream;
-};
-
 } // namespace
 
 QuackapiArrowBody::QuackapiArrowBody(const string &body, idx_t max_bytes) {
-	schema.Init();
 	const char *data = body.data();
 	auto size = body.size();
 	// An IPC file is a stream between two magic strings, with an index behind it.
@@ -448,75 +432,57 @@ QuackapiArrowBody::QuackapiArrowBody(const string &body, idx_t max_bytes) {
 	if (ArrowIpcInputStreamInitBuffer(&source, &input) != NANOARROW_OK) {
 		throw InvalidInputException("could not read the Arrow data");
 	}
-	StreamHolder reader;
+	ArrowArrayStreamWrapper reader;
+	auto &stream = reader.arrow_array_stream;
+	auto fail = [&]() {
+		auto message = stream.get_last_error(&stream);
+		throw InvalidInputException("%s", message && *message ? message : "the data ends early or is not Arrow IPC");
+	};
 	ArrowIpcArrayStreamReaderOptions options;
 	options.field_index = -1;
 	options.validation_level = NANOARROW_VALIDATION_LEVEL_FULL;
 	options.use_shared_buffers = ArrowSharedBufferIsThreadSafe();
-	if (ArrowIpcArrayStreamReaderInit(&reader.stream, &source, &options) != NANOARROW_OK) {
+	if (ArrowIpcArrayStreamReaderInit(&stream, &source, &options) != NANOARROW_OK) {
 		source.release(&source);
 		throw InvalidInputException("could not read the Arrow data");
 	}
-	try {
-		if (reader.stream.get_schema(&reader.stream, &schema) != 0) {
-			throw InvalidInputException("%s", reader.Error());
-		}
-		if (schema.n_children == 0) {
-			throw InvalidInputException("the data has no columns");
-		}
-		DropUncheckedExtensions(schema);
-		SchemaCheck check;
-		for (int64_t column = 0; column < schema.n_children; column++) {
-			auto name = schema.children[column]->name;
-			check.Column(*schema.children[column], name ? name : "");
-		}
-		idx_t empty_values = max_bytes;
-		while (true) {
-			auto batch = make_shared_ptr<ArrowArrayWrapper>();
-			if (reader.stream.get_next(&reader.stream, &batch->arrow_array) != 0) {
-				throw InvalidInputException("%s", reader.Error());
-			}
-			if (!batch->arrow_array.release) {
-				break;
-			}
-			struct View {
-				View() {
-					ArrowArrayViewInitFromType(&view, NANOARROW_TYPE_UNINITIALIZED);
-				}
-				~View() {
-					ArrowArrayViewReset(&view);
-				}
-				ArrowArrayView view;
-			} rows;
-			ArrowError error;
-			ArrowErrorInit(&error);
-			CheckArrow(ArrowArrayViewInitFromSchema(&rows.view, &schema, &error), error, "check");
-			CheckArrow(ArrowArrayViewSetArray(&rows.view, &batch->arrow_array, &error), error, "check");
-			for (int64_t column = 0; column < rows.view.n_children; column++) {
-				auto name = schema.children[column]->name;
-				CheckRanges(*rows.view.children[column], *schema.children[column], name ? name : "");
-			}
-			CountEmptyValues(rows.view, empty_values);
-			TrustOnlyBitmaps(rows.view, batch->arrow_array);
-			batches.push_back(std::move(batch));
-		}
-	} catch (...) {
-		if (schema.release) {
-			schema.release(&schema);
-		}
-		throw;
+	auto &arrow_schema = schema.arrow_schema;
+	if (stream.get_schema(&stream, &arrow_schema) != 0) {
+		fail();
 	}
-}
-
-QuackapiArrowBody::~QuackapiArrowBody() {
-	if (schema.release) {
-		schema.release(&schema);
+	if (arrow_schema.n_children == 0) {
+		throw InvalidInputException("the data has no columns");
+	}
+	DropUncheckedExtensions(arrow_schema);
+	SchemaCheck check;
+	for (int64_t column = 0; column < arrow_schema.n_children; column++) {
+		auto name = arrow_schema.children[column]->name;
+		check.Column(*arrow_schema.children[column], name ? name : "");
+	}
+	idx_t empty_values = max_bytes;
+	while (true) {
+		auto batch = make_shared_ptr<ArrowArrayWrapper>();
+		if (stream.get_next(&stream, &batch->arrow_array) != 0) {
+			fail();
+		}
+		if (!batch->arrow_array.release) {
+			break;
+		}
+		ArrayView rows;
+		rows.Set(batch->arrow_array, arrow_schema, "check");
+		for (int64_t column = 0; column < rows.view.n_children; column++) {
+			auto name = arrow_schema.children[column]->name;
+			CheckRanges(*rows.view.children[column], *arrow_schema.children[column], name ? name : "");
+		}
+		CountEmptyValues(rows.view, empty_values);
+		TrustOnlyBitmaps(rows.view, batch->arrow_array);
+		batches.push_back(std::move(batch));
 	}
 }
 
 bool QuackapiArrowBody::HasColumn(const string &name) const {
-	for (int64_t column = 0; column < schema.n_children; column++) {
-		auto column_name = schema.children[column]->name;
+	for (int64_t column = 0; column < Schema().n_children; column++) {
+		auto column_name = Schema().children[column]->name;
 		if (column_name && StringUtil::CIEquals(column_name, name)) {
 			return true;
 		}

@@ -852,10 +852,6 @@ string QueryText(const Request &req) {
 	return start == string::npos ? string() : req.target.substr(start + 1);
 }
 
-string MediaType(const string &header) {
-	return StringUtil::Lower(QuackapiTrim(header.substr(0, header.find(';'))));
-}
-
 //===--------------------------------------------------------------------===//
 // The endpoints
 //===--------------------------------------------------------------------===//
@@ -956,7 +952,7 @@ private:
 			return Refuse(res, 429, "temporarily_unavailable", "Too many registrations; try again later");
 		}
 		auto document =
-		    req.body.size() <= MAX_BODY_BYTES && MediaType(req.get_header_value("Content-Type")) == "application/json"
+		    req.body.size() <= MAX_BODY_BYTES && QuackapiMediaType(req.get_header_value("Content-Type")) == "application/json"
 		        ? QuackapiReadJson(req.body)
 		        : QuackapiReadJson("");
 		auto root = document ? yyjson_doc_get_root(document.get()) : nullptr;
@@ -1029,12 +1025,13 @@ private:
 			answer.status = HTTPStatusCode::INVALID;
 		}
 		registry->fetching--;
-		const auto type = MediaType(
-		    answer.headers.HasHeader("Content-Type") ? answer.headers.GetHeaderValue("Content-Type") : string());
-		auto document = answer.request_error.empty() && answer.status == HTTPStatusCode::OK_200 &&
-		                        (type == "application/json" || StringUtil::EndsWith(type, "+json"))
-		                    ? QuackapiReadJson(answer.body)
-		                    : QuackapiReadJson("");
+		const auto media =
+		    answer.headers.HasHeader("Content-Type") ? answer.headers.GetHeaderValue("Content-Type") : "";
+		const auto type = QuackapiMediaType(media);
+		auto document =
+		    answer.request_error.empty() && answer.status == HTTPStatusCode::OK_200 && QuackapiIsJsonMediaType(type)
+		        ? QuackapiReadJson(answer.body)
+		        : QuackapiReadJson("");
 		auto root = document ? yyjson_doc_get_root(document.get()) : nullptr;
 		if (!yyjson_is_obj(root) || QuackapiJsonString(yyjson_obj_get(root, "client_id")) != url) {
 			return "The description of the assistant at its client ID could not be read.";
@@ -1202,7 +1199,7 @@ private:
 		const bool answered = req.method == "POST";
 		if (!query.Read(QueryText(req)) ||
 		    (answered && (req.body.size() > MAX_BODY_BYTES || !form.Read(req.body) ||
-		                  MediaType(req.get_header_value("Content-Type")) != "application/x-www-form-urlencoded"))) {
+		                  QuackapiMediaType(req.get_header_value("Content-Type")) != "application/x-www-form-urlencoded"))) {
 			return Stop(res, 400, "The request cannot be read.");
 		}
 		if (answered && !FromThisSite()) {
@@ -1421,7 +1418,7 @@ private:
 			Refuse(res, 429, "temporarily_unavailable", "Too many requests; try again later");
 			return false;
 		}
-		if (MediaType(req.get_header_value("Content-Type")) != "application/x-www-form-urlencoded" ||
+		if (QuackapiMediaType(req.get_header_value("Content-Type")) != "application/x-www-form-urlencoded" ||
 		    req.body.size() > MAX_BODY_BYTES || !form.Read(req.body)) {
 			Refuse(res, 400, "invalid_request", "Expected a form with each field at most once");
 			return false;

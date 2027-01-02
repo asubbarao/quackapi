@@ -133,14 +133,16 @@ bool QuackapiAnswerForError(const ErrorData &error, QuackapiErrorAnswer &answer,
 		return true;
 	}
 
-	// DuckDB raises a constraint error; Postgres' comes back as text from its extension.
+	// DuckDB raises a constraint error; those of Postgres, MySQL and SQLite come back as text from their extensions.
 	const auto message = QuackapiWithoutSql(error.RawMessage());
 	auto lower = StringUtil::Lower(message);
 	const bool constraint = error.Type() == ExceptionType::CONSTRAINT;
 	if ((constraint && (StringUtil::Contains(lower, "duplicate key") || StringUtil::Contains(lower, "foreign key"))) ||
 	    StringUtil::Contains(lower, "violates unique constraint") ||
 	    StringUtil::Contains(lower, "violates foreign key constraint") ||
-	    StringUtil::Contains(lower, "violates exclusion constraint")) {
+	    StringUtil::Contains(lower, "violates exclusion constraint") ||
+	    (StringUtil::Contains(lower, ": duplicate entry '") && StringUtil::Contains(lower, "' for key '")) ||
+	    StringUtil::StartsWith(lower, "unique constraint failed: ")) {
 		answer.status = 409;
 		// DuckDB's last sentence sends the reader to its own documentation.
 		const auto hint = message.find(" If this is an unexpected constraint violation");

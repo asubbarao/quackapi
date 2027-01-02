@@ -91,10 +91,9 @@ static TableFunction SpansFunction() {
 	    },
 	    [](const ListedSpan &entry) -> vector<Value> {
 		    auto &span = entry.span;
-		    vector<Value> keys, values;
+		    vector<std::pair<string, string>> attributes;
 		    for (auto &attribute : span.attributes) {
-			    keys.emplace_back(attribute.first);
-			    values.emplace_back(attribute.second.ToString());
+			    attributes.emplace_back(attribute.first, attribute.second.ToString());
 		    }
 		    return {Value(span.trace_id),
 		            Value(span.span_id),
@@ -104,7 +103,7 @@ static TableFunction SpansFunction() {
 		            Value::TIMESTAMPNS(timestamp_ns_t(span.start_ns)),
 		            Value::DOUBLE(static_cast<double>(span.end_ns - span.start_ns) / 1e6),
 		            Value::BOOLEAN(span.failed),
-		            Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values)),
+		            QuackapiTextMap(attributes),
 		            Value::BIGINT(entry.seq)};
 	    });
 	AddNamedParameter(function, "after", LogicalType::BIGINT);
@@ -136,43 +135,25 @@ static TableFunction TelemetryStatusFunction() {
 	    });
 }
 
-struct TelemetryFlushBindData : public TableFunctionData {
-	int32_t port = 0;
-	bool finished = false;
-};
-
-static unique_ptr<FunctionData> TelemetryFlushBind(ClientContext &, TableFunctionBindInput &input,
-                                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto bind_data = make_uniq<TelemetryFlushBindData>();
-	bind_data->port = OptionalPort(input.inputs, "quackapi_telemetry_flush");
-	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("status");
-	return std::move(bind_data);
-}
-
-static void TelemetryFlushExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &bind_data = data_p.bind_data->CastNoConst<TelemetryFlushBindData>();
-	if (bind_data.finished) {
-		return;
-	}
-	if (!QuackapiState::Get(*context.db).FlushTelemetry(bind_data.port)) {
-		output.SetValue(0, 0, Value("No quackapi server to flush"));
-	} else if (bind_data.port == 0) {
-		output.SetValue(0, 0, Value("Flushed telemetry for all quackapi servers"));
-	} else {
-		output.SetValue(0, 0,
-		                Value(StringUtil::Format("Flushed telemetry for quackapi server on port %d", bind_data.port)));
-	}
-	output.SetChildCardinality(1);
-	bind_data.finished = true;
+static TableFunction TelemetryFlushFunction() {
+	return QuackapiListing<string>::Function(
+	    "quackapi_telemetry_flush", {LogicalType::INTEGER}, {{"status", LogicalType::VARCHAR}},
+	    [](ClientContext &context, const vector<Value> &arguments) -> vector<string> {
+		    const auto port = OptionalPort(arguments, "quackapi_telemetry_flush");
+		    if (!QuackapiState::Get(*context.db).FlushTelemetry(port)) {
+			    return {"No quackapi server to flush"};
+		    }
+		    return {port == 0 ? "Flushed telemetry for all quackapi servers"
+		                      : StringUtil::Format("Flushed telemetry for quackapi server on port %d", port)};
+	    },
+	    [](const string &status) -> vector<Value> { return {Value(status)}; });
 }
 
 void RegisterQuackapiTelemetryFunctions(ExtensionLoader &loader) {
 	RegisterWithOptionalPort(loader, RequestsFunction());
 	RegisterWithOptionalPort(loader, SpansFunction());
 	RegisterWithOptionalPort(loader, TelemetryStatusFunction());
-	RegisterWithOptionalPort(loader, TableFunction("quackapi_telemetry_flush", {LogicalType::INTEGER},
-	                                               TelemetryFlushExec, TelemetryFlushBind));
+	RegisterWithOptionalPort(loader, TelemetryFlushFunction());
 }
 
 } // namespace duckdb
