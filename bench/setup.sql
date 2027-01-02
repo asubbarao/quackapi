@@ -7,11 +7,11 @@
 CREATE OR REPLACE VIEW project AS
 SELECT 'Quackapi against FastAPI' AS title, 'Quackapi' AS subject, 'FastAPI' AS baseline,
        'Benchmark dashboard comparing the Quackapi web server with FastAPI, route by route: which is faster, by how much, how certain that is, latency, errors, where the time goes, and change by build. Tap a test to open its details.' AS about,
-       $$psql "$PG_DSN" -qc 'TRUNCATE writes'                     # the table that the Postgres insert test fills
+       $$[ -z "$PG_DSN" ] || psql "$PG_DSN" -qc 'TRUNCATE writes'                     # the table that the Postgres insert test fills
          mkdir -p "$RESULTS_DIR/public/static"; words() { seq 300000 | tr '\n' ' ' | head -c "$1"; }
          for size in 1000 100000 1000000; do { printf '{"note":"'; words $size; printf '"}'; } > "$RESULTS_DIR/body-$size.json"; done
          words 1000000 > "$RESULTS_DIR/blob.txt"; words 100000 > "$RESULTS_DIR/public/static/page.txt"$$ AS before_run,
-       $$psql "$PG_DSN" -Atc 'SELECT version()'; "$PYTHON_BIN" -c 'import sys, importlib.metadata as m; print("python", sys.version.split()[0]); [print(p, m.version(p)) for p in ("fastapi", "uvicorn", "uvloop", "httptools", "pydantic", "asyncpg", "psycopg", "duckdb", "aiohttp")]'$$ AS versions_command;
+       $$[ -z "$PG_DSN" ] || psql "$PG_DSN" -Atc 'SELECT version()'; "$PYTHON_BIN" -c 'import sys, importlib.metadata as m; print("python", sys.version.split()[0]); [print(p, m.version(p)) for p in ("fastapi", "uvicorn", "uvloop", "httptools", "pydantic", "asyncpg", "psycopg", "duckdb", "aiohttp")]'$$ AS versions_command;
 
 -- One row per server. Every server has its own port, so any set of them can be compared.
 -- `against` is the server that a row is compared with. `threads` is request handlers per process, the best for each side in the tuning run.
@@ -30,6 +30,7 @@ WITH listed AS (
     ], recursive := true)
     UNION ALL BY NAME FROM data_servers
 ), compared AS (
+    SELECT * REPLACE (CASE WHEN getenv('COMPARE_BUILDS') <> '' AND starts_with(server, 'quackapi') THEN 'quackapi' ELSE against END AS against)      -- check_speed.sh: the new build against the old one
     FROM listed WHERE server <> 'quackapi candidate' OR concat(getenv('CANDIDATE_BIN'), getenv('LOAD_CANDIDATE')) <> ''
 ), declared AS (
     SELECT *, server AS setup, CASE server WHEN 'fastapi sync' THEN 'extra' ELSE 'compare' END AS kind FROM compared
