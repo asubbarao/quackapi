@@ -7,6 +7,10 @@ query and returns JSON. There is no separate web server or application code to r
 If you know [FastAPI](https://fastapi.tiangolo.com): this is the same idea with SQL instead of Python. It returns
 the same validation errors and has the same `/docs` page.
 
+[![Every benchmark test as a column standing in water. The water is FastAPI's speed: 135 of 147 columns stand clear of it and 5 are under it.](bench/site/card.jpg)](bench/RESULTS.md)
+
+*Each column is one test, and the water level is FastAPI's speed. [How it was measured, and every number](bench/RESULTS.md).*
+
 ## Quickstart
 
 You need [DuckDB 2.0](https://duckdb.org/install). Start it with `duckdb`, then enter:
