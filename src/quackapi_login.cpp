@@ -137,7 +137,7 @@ private:
 			base.pop_back();
 		}
 		const auto url = base + "/.well-known/openid-configuration";
-		auto response = QuackapiHttpFetch::Trusted(db, url, nullptr, {}, PROVIDER_TIMEOUT_MS, MAX_PROVIDER_BYTES);
+		auto response = QuackapiHttpFetch::Trusted(db, {"GET", url}, PROVIDER_TIMEOUT_MS, MAX_PROVIDER_BYTES);
 		if (!response.request_error.empty()) {
 			return url + ": " + response.request_error;
 		}
@@ -491,9 +491,9 @@ string Exchange(ClientContext &context, const QuackapiLoginOptions &options, con
 		headers["Authorization"] = "Basic " + QuackapiBase64Encode(QuackapiUrlEncode(options.client_id) + ":" +
 		                                                           QuackapiUrlEncode(options.client_secret.value));
 	}
-	const auto form = FormEncode(fields);
-	auto response =
-	    QuackapiHttpFetch::Trusted(*context.db, endpoints.token, &form, headers, TimeLeft(context), MAX_PROVIDER_BYTES);
+	auto response = QuackapiHttpFetch::Trusted(
+	    *context.db, {"POST", endpoints.token, FormEncode(fields), "application/x-www-form-urlencoded", headers},
+	    TimeLeft(context), MAX_PROVIDER_BYTES);
 	if (!response.request_error.empty()) {
 		return "the token request failed: " + response.request_error;
 	}
@@ -536,8 +536,12 @@ string FindMember(unordered_map<string, string> &object, const string &path) {
 string CallApi(ClientContext &context, const string &url, const string &access_token, string &body) {
 	// GitHub refuses requests without a User-Agent.
 	auto response = QuackapiHttpFetch::Trusted(
-	    *context.db, url, nullptr,
-	    {{"Accept", "application/json"}, {"User-Agent", "quackapi"}, {"Authorization", "Bearer " + access_token}},
+	    *context.db,
+	    {"GET",
+	     url,
+	     "",
+	     "",
+	     {{"Accept", "application/json"}, {"User-Agent", "quackapi"}, {"Authorization", "Bearer " + access_token}}},
 	    TimeLeft(context), MAX_PROVIDER_BYTES);
 	if (!response.request_error.empty()) {
 		return url + ": " + response.request_error;

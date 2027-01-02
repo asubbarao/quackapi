@@ -327,7 +327,7 @@ private:
 		string failure;
 		auto fetched = make_shared_ptr<JwksKeySet>();
 		try {
-			auto response = QuackapiHttpFetch::Trusted(db, url, nullptr, {}, JWKS_TIMEOUT_MS, MAX_JWKS_BYTES);
+			auto response = QuackapiHttpFetch::Trusted(db, {"GET", url}, JWKS_TIMEOUT_MS, MAX_JWKS_BYTES);
 			if (!response.request_error.empty()) {
 				failure = response.request_error;
 			} else if (response.status != HTTPStatusCode::OK_200) {

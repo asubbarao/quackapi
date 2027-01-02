@@ -1032,7 +1032,7 @@ private:
 		QuackapiHttpFetchResult answer;
 		try {
 			if (!address.https || QuackapiIsPublicHttps(url)) {
-				answer = QuackapiHttpFetch::Trusted(db, url, nullptr, {{"Accept", "application/json"}},
+				answer = QuackapiHttpFetch::Trusted(db, {"GET", url, "", "", {{"Accept", "application/json"}}},
 				                                    DOCUMENT_TIMEOUT_MS, MAX_DOCUMENT_BYTES);
 			}
 		} catch (std::exception &) {

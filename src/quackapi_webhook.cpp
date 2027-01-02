@@ -615,26 +615,19 @@ SendResult SendPlain(const QuackapiAddress &address, const string &ip, const qua
 SendResult SendTls(DatabaseInstance &db, const string &url, const quackapi_httplib::Headers &headers,
                    const string &body, int64_t timeout_ms) {
 	SendResult result;
-	auto &http_util = HTTPUtil::Get(db);
-	if (http_util.GetName() == "Built-In") {
+	if (HTTPUtil::Get(db).GetName() == "Built-In") {
 		result.error = "https needs an HTTP client with TLS: LOAD httpfs or curl_httpfs";
 		return result;
 	}
-	auto params = QuackapiCheckedHttpParams(db, http_util, url, timeout_ms);
-	HTTPHeaders http_headers(db);
-	for (auto &header : headers) {
-		http_headers.Insert(header.first, header.second);
-	}
-	unique_ptr<HTTPClient> client;
-	PostRequestInfo request(url, http_headers, *params, const_data_ptr_cast(body.data()), body.size());
-	request.try_request = true;
-	auto response = http_util.Request(request, client);
-	if (!response || response->HasRequestError()) {
-		result.error = "no answer: " + (response ? response->GetRequestError() : string("unknown error"));
+	QuackapiHttpRequest request {"POST", url, body, "application/json"};
+	request.headers.insert(headers.begin(), headers.end());
+	auto response = QuackapiHttpFetch::Trusted(db, request, timeout_ms, NumericLimits<idx_t>::Maximum());
+	if (!response.request_error.empty()) {
+		result.error = "no answer: " + response.request_error;
 		return result;
 	}
-	result.status = static_cast<int>(response->status);
-	result.answer = response->body.substr(0, KEPT_ANSWER_BYTES);
+	result.status = static_cast<int>(response.status);
+	result.answer = response.body.substr(0, KEPT_ANSWER_BYTES);
 	return result;
 }
 
