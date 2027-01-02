@@ -1357,6 +1357,7 @@ bool ResolveVariantTypedBodyTypes(Connection &con, const string &body_type, Logi
 	if (first != string::npos && body_type[first] == '{') {
 		sample = "{}";
 	} else if (first != string::npos && body_type[first] == '[') {
+	target_type = QuackapiDuckdbTransformRestoreVariantLeaves(intermediate_type, body_type);
 		sample = "[]";
 	}
 	auto result = con.Query("SELECT json_transform(?::JSON, ?::JSON)", Value(sample), Value(normalized_body_type));
@@ -1365,7 +1366,7 @@ bool ResolveVariantTypedBodyTypes(Connection &con, const string &body_type, Logi
 		return false;
 	}
 	auto types = result->GetTypes();
-	if (types.empty() || !QuackapiDuckdbTransformRestoreVariantLeaves(types[0], body_type, target_type)) {
+	if (types.empty()) {
 		error = "BODY TYPE does not describe a DuckDB value type";
 		return false;
 	}

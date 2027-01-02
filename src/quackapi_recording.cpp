@@ -7,7 +7,6 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "httplib.hpp"
-#include "yyjson.hpp"
 
 #include "quackapi_auth.hpp"
 #include "quackapi_listing.hpp"
@@ -15,6 +14,7 @@
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
 
+#include "quackapi_yyjson.hpp"
 namespace duckdb {
 
 using namespace duckdb_yyjson; // NOLINT
@@ -163,8 +163,7 @@ void VisitJson(yyjson_mut_val *value, const string &name,
 		yyjson_mut_obj_iter iter;
 		yyjson_mut_obj_iter_init(value, &iter);
 		while (auto key = yyjson_mut_obj_iter_next(&iter)) {
-			VisitJson(yyjson_mut_obj_iter_get_val(key), string(yyjson_mut_get_str(key), yyjson_mut_get_len(key)),
-			          visit);
+			VisitJson(yyjson_mut_obj_iter_get_val(key), QuackapiJsonString(key), visit);
 		}
 	} else if (yyjson_mut_is_arr(value)) {
 		yyjson_mut_arr_iter iter;
@@ -173,10 +172,6 @@ void VisitJson(yyjson_mut_val *value, const string &name,
 			VisitJson(child, name, visit);
 		}
 	}
-}
-
-string JsonText(yyjson_mut_val *value) {
-	return string(yyjson_mut_get_str(value), yyjson_mut_get_len(value));
 }
 
 } // namespace
@@ -243,8 +238,7 @@ bool QuackapiRedactor::Json(const string &text, const string &where, string &res
 		return false;
 	}
 	// Numbers stay as written: 1.0 and 1 are different answers.
-	std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> parsed(
-	    yyjson_read(text.data(), text.size(), YYJSON_READ_NUMBER_AS_RAW), yyjson_doc_free);
+	auto parsed = QuackapiReadJson(text);
 	if (!parsed) {
 		return false;
 	}
@@ -259,20 +253,19 @@ bool QuackapiRedactor::Json(const string &text, const string &where, string &res
 		}
 		const bool secret_name =
 		    !name.empty() && IsSecretName(name) && !(yyjson_mut_is_raw(value) && IsCountName(name));
-		if (!secret_name && !(yyjson_mut_is_str(value) && LooksSecret(JsonText(value)))) {
+		if (!secret_name && !(yyjson_mut_is_str(value) && LooksSecret(QuackapiJsonString(value)))) {
 			// A JSON column arrives as text.
-			const auto nested = yyjson_mut_is_str(value) ? JsonText(value) : string();
+			const auto nested = QuackapiJsonString(value);
 			string redacted;
 			if (!nested.empty() && (nested[0] == '{' || nested[0] == '[') && Json(nested, where, redacted) &&
 			    StringUtil::Contains(redacted, QUACKAPI_LEFT_OUT) && !StringUtil::Contains(nested, QUACKAPI_LEFT_OUT)) {
-				auto copy = yyjson_mut_strncpy(document.get(), redacted.data(), redacted.size());
-				yyjson_mut_set_strn(value, yyjson_mut_get_str(copy), redacted.size());
+				QuackapiSetJsonString(document.get(), value, redacted);
 			}
 			return true;
 		}
 		VisitJson(value, name, [&](yyjson_mut_val *part, const string &) {
 			if (yyjson_mut_is_str(part) || yyjson_mut_is_raw(part)) {
-				Remember(yyjson_mut_is_str(part) ? JsonText(part)
+				Remember(yyjson_mut_is_str(part) ? QuackapiJsonString(part)
 				                                 : string(yyjson_mut_get_raw(part), yyjson_mut_get_len(part)));
 			}
 			return true;
@@ -286,11 +279,10 @@ bool QuackapiRedactor::Json(const string &text, const string &where, string &res
 	}
 	VisitJson(root, string(), [&](yyjson_mut_val *value, const string &) {
 		if (yyjson_mut_is_str(value)) {
-			auto before = JsonText(value);
+			auto before = QuackapiJsonString(value);
 			auto after = Scrub(before);
 			if (after != before) {
-				auto copy = yyjson_mut_strncpy(document.get(), after.data(), after.size());
-				yyjson_mut_set_strn(value, yyjson_mut_get_str(copy), after.size());
+				QuackapiSetJsonString(document.get(), value, after);
 			}
 		} else if (yyjson_mut_is_raw(value) &&
 		           std::find(values.begin(), values.end(),
@@ -299,13 +291,7 @@ bool QuackapiRedactor::Json(const string &text, const string &where, string &res
 		}
 		return true;
 	});
-	size_t size = 0;
-	std::unique_ptr<char, decltype(&free)> written(yyjson_mut_write(document.get(), YYJSON_WRITE_NOFLAG, &size), free);
-	if (!written) {
-		return false;
-	}
-	result.assign(written.get(), size);
-	return true;
+	return QuackapiWriteJson(document.get(), result);
 }
 
 string QuackapiRedactor::Pairs(const string &text, const string &where, const string &key_name) {
