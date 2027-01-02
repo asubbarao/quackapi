@@ -1,5 +1,5 @@
 # name: test/sql/quackapi_uploads.test
-# description: PARAM UPLOAD, files without it, and the types of BODY TYPE fields under their own names
+# description: PARAM UPLOAD, repeated headers, typed body fields and long forms
 # group: [sql]
 
 require quackapi
@@ -177,6 +177,24 @@ SELECT decode(body) FROM quackapi_request('POST', '/typed', '{"id":7,"price":1.5
 ----
 [{"id":7,"price":1.50,"tags":["a","b\"c"],"kind":"INTEGER"}]
 
+query I
+SELECT status FROM quackapi_request('POST', '/typed', '{"id":"x","price":1.5,"tags":[]}');
+----
+422
+
+# ---------------------------------------------------------------------------
+# A form may be longer than 8 KB
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE ROUTE essay POST '/essay' AS SELECT length($text) AS n;
+
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/essay', 'text=' || repeat('a', 50000),
+  headers := MAP {'Content-Type': 'application/x-www-form-urlencoded'});
+----
+[{"n":50000}]
+
 # Of several parts with one name it is the last, name and content together.
 statement ok
 CREATE ROUTE repeated POST '/repeated' AS SELECT $v::VARCHAR AS v, $file::VARCHAR AS content, $file_filename::VARCHAR AS file_filename, $filename::VARCHAR AS filename;
@@ -185,3 +203,12 @@ query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/repeated', '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="v"' || chr(13) || chr(10) || '' || chr(13) || chr(10) || 'a' || chr(13) || chr(10) || '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="v"' || chr(13) || chr(10) || '' || chr(13) || chr(10) || 'b' || chr(13) || chr(10) || '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="file"; filename="a.txt"' || chr(13) || chr(10) || '' || chr(13) || chr(10) || 'A' || chr(13) || chr(10) || '--XX' || chr(13) || chr(10) || 'Content-Disposition: form-data; name="file"; filename="b.txt"' || chr(13) || chr(10) || '' || chr(13) || chr(10) || 'B' || chr(13) || chr(10) || '--XX--', headers := as_form());
 ----
 200	[{"v":"b","content":"B","file_filename":"b.txt","filename":"b.txt"}]
+
+# A form in which nothing was filled in is only its closing boundary.
+statement ok
+CREATE ROUTE blank POST '/blank' PARAM a VARCHAR DEFAULT 'none' AS SELECT $a AS a;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/blank', '--XX--', headers := as_form());
+----
+200	[{"a":"none"}]

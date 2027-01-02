@@ -10,8 +10,6 @@
 //    DuckDB clears an interrupt as each statement starts.
 // 4. Closing the database while an abandoned row is still blocked waits for that
 //    row: when the close returns, the database is gone.
-// 5. As 1, for the table function.
-// 6. max_execution_time of the caller ends the inner query too.
 // 7. Closing the database right after an interrupt, on a busy machine, never leaves a
 //    scheduler thread holding the last reference to it: the database would then be
 //    destroyed from its own thread, which cannot join itself, and the process aborts.

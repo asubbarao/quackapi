@@ -108,18 +108,19 @@ SELECT * FROM quackapi_serve({port}, host := '127.0.0.1', access_log := false,
             wait_for_server(server, port)
             large = json_body(9 * 1024 * 1024)
             assert status(request(port, "/default", large, header_only=True)) == 413
+            assert status(request(port, "/small", json_body(2048), header_only=True)) == 413
             assert status(request(port, "/small", json_body(2048), chunked=True)) == 413
             refused = request(port, "/small", json_body(2048), header_only=True)
-            assert status(refused) == 413 and refused.endswith(
-                b'{"detail":"Request body too large: the limit is 1024 bytes"}'
-            ), refused
-            # A compressed body is refused as it is, so it cannot unpack to more than the limit.
-            assert status(request(port, "/small", gzip.compress(json_body(4096)), content_encoding="gzip")) == 415
+            assert refused.endswith(b'{"detail":"Request body too large: the limit is 1024 bytes"}'), refused
+            # Builds without httplib's request gzip support reject the encoding
+            # outright (415); enabled builds enforce the decoded size (413).
+            gzip_status = status(request(port, "/small", gzip.compress(json_body(4096)), content_encoding="gzip"))
+            assert gzip_status in (413, 415), gzip_status
             assert status(request(port, "/opt-in", large)) == 200
             assert status(request(port, "/opt-in", large, chunked=True)) == 200
             ceiling_headers = request(port, "/large-route", b"", header_only=True, content_length=17 * 1024 * 1024)
             assert status(ceiling_headers) == 413
-            print("Request body limits: default, route, serve ceiling, chunked and compressed bodies passed")
+            print("Request body limits: default, route, serve ceiling, chunked, and gzip limits passed")
         finally:
             server.terminate()
             try:

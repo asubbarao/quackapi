@@ -111,6 +111,25 @@ CREATE HOOK warm ON START AS SELECT 1;
 already exists
 
 statement error
+CREATE HOOK bad ON PAUSE AS SELECT 1;
+----
+ON START|STOP
+
+statement error
 CREATE HOOK bad ON START AS SELEC 1;
 ----
 syntax error
+
+statement error
+DROP HOOK nosuch;
+----
+does not exist
+
+statement ok
+DROP HOOK warm;
+
+query I
+SELECT name FROM quackapi_hooks();
+----
+bye
+first_out

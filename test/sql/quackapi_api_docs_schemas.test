@@ -54,7 +54,7 @@ foreach accept application/json text/csv application/x-ndjson application/vnd.ap
 
 query II
 SELECT status, decode(body) LIKE '%NULL in column id, which RETURNS declares NOT NULL%'
-FROM quackapi_request('GET', '/promised?n=0', headers := MAP {'Accept': '{accept}'});
+FROM quackapi_request('GET', '/promised?n=0', headers := MAP {'Accept': '${accept}'});
 ----
 500	true
 
@@ -93,6 +93,11 @@ SELECT doc('"/optional".post.requestBody.content."application/json".schema.prope
        doc('"/optional".post.requestBody.content."application/json".schema.properties.l');
 ----
 {"type":["integer","null"],"minimum":1,"default":null}	{"type":["array","null"],"items":{"type":"integer"},"default":null}
+
+query I
+SELECT decode(body) LIKE '%"nullable"%' FROM quackapi_request('GET', '/openapi.json');
+----
+false
 
 # Only the list itself can be left out, not a list inside it.
 statement ok

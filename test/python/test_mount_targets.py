@@ -164,6 +164,7 @@ CREATE MOUNT alone AT '/alone' TO 'http://127.0.0.1:{ALONE}';
 CREATE ROUTE targets GET '/targets' AS
   SELECT mount, target[-1:]::INTEGER - {FIRST % 10} AS nr, up, open_requests, requests, failures, last_error
   FROM quackapi_mount_targets();
+CREATE ROUTE metrics GET '/metrics' AS SELECT quackapi_metrics_text() AS text;
 CREATE ROUTE cancel POST '/cancel/:id' AS SELECT quackapi_cancel_request($id) AS cancelled;
 CREATE ROUTE active GET '/active' AS SELECT request_id FROM quackapi_active_requests() WHERE path = '/plain/slow';
 """
@@ -315,6 +316,15 @@ def left_out(fleet):
     # At once, after 1 second, and after 2 more.
     tries = after["requests"] - before["requests"]
     check(1 <= tries <= 3 and after["failures"] - before["failures"] == tries, f"{tries} tries in {count} requests")
+    text = ask("GET", "/metrics")[1].decode()
+    target = f'mount="plain",target="http://127.0.0.1:{FIRST + 1}"'
+    for name, value in (
+        ("up", 0),
+        ("open_requests", 0),
+        ("requests_total", after["requests"]),
+        ("failures_total", after["failures"]),
+    ):
+        check(f"quackapi_mount_target_{name}{{{target}}} {value}.0\n" in text, f"{name} in the metrics: {text}")
 
     fleet.kill(0)
     fleet.kill(2)

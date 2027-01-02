@@ -24,9 +24,6 @@ statement ok
 CREATE ROUTE items GET '/items' AS SELECT id, name FROM items ORDER BY id;
 
 statement ok
-CREATE ROUTE found GET '/found' PARAM id INTEGER AS SELECT name FROM items WHERE id = $id;
-
-statement ok
 CREATE ROUTE clock GET '/clock' AS SELECT uuid()::VARCHAR AS now, 1 AS one;
 
 statement ok
@@ -66,7 +63,7 @@ statement ok
 FROM quackapi_request('GET', '/mine', headers := MAP {'Authorization': 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbm4ifQ.r5GQw8kp_pkQdJv9gY73OOpt_nq2QMY5QurdeZTiSq0'});
 
 statement ok
-FROM quackapi_request('GET', '/found?id=2');
+FROM quackapi_request('GET', '/items/99');
 
 statement ok
 FROM quackapi_record_stop();
@@ -81,7 +78,7 @@ SELECT id, route, outcome, detail FROM quackapi_replay();
 5	item	same	NULL
 6	login	skipped	recorded without its secrets: body password
 7	mine	same	NULL
-8	found	same	NULL
+8	item	same	NULL
 
 # Nothing was written, and replaying again and again does not run into the rate limit or get recorded.
 query I
@@ -89,11 +86,10 @@ SELECT count(*) FROM items;
 ----
 3
 
-query IIII
-SELECT outcome, status, method, path FROM quackapi_replay() WHERE route IN ('mine', 'found') ORDER BY id;
+query II
+SELECT outcome, status FROM quackapi_replay() WHERE route = 'mine';
 ----
-same	200	GET	/mine
-same	200	GET	/found?id=2
+same	200
 
 query I
 SELECT requests FROM quackapi_record_status();
@@ -119,7 +115,7 @@ SELECT id, route, outcome, status FROM quackapi_replay(writes := true) WHERE rou
 5	item	same	200
 6	login	skipped	NULL
 7	mine	same	200
-8	found	same	200
+8	item	same	200
 
 query I
 SELECT count(*) FROM items;

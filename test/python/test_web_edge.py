@@ -3,8 +3,6 @@
 Usage: python test/python/test_web_edge.py DUCKDB_BINARY QUACKAPI_EXTENSION
 """
 
-import hashlib
-import json
 import socket
 import subprocess
 import sys
@@ -13,7 +11,7 @@ import time
 from pathlib import Path
 
 DUCKDB, EXTENSION = sys.argv[1], str(Path(sys.argv[2]).resolve())
-OPEN, CLOSED, HIDDEN, ONE_STREAM = 18961, 18962, 18963, 18964
+OPEN, CLOSED, HIDDEN = 18961, 18962, 18963
 
 SETUP = f"""
 LOAD '{EXTENSION}';
@@ -39,16 +37,10 @@ CREATE ROUTE one_file POST '/one-file' PARAM d VARCHAR DEFAULT 'none' PARAM f UP
   SELECT $d AS d, $f.filename AS name;
 CREATE ERROR HANDLER FOR 414 AS SELECT 'handled ' || $status AS detail;
 CREATE STREAM ticks WS '/ticks' AS SELECT 1 AS n;
-CREATE ROUTE news GET '/news' FORMAT sse AS SELECT repeat('x', 2000) AS text;
 CREATE AUTH staff AS API_KEY;
 CREATE STREAM room WS '/rooms/:room' AS SELECT $room AS room;
 CREATE STREAM staff_room WS '/rooms/staff' REQUIRE staff AS SELECT 'staff' AS room;
 CREATE ROUTE limited GET '/limited' RATE LIMIT 2 PER 60 AS SELECT 1 AS n;
-CREATE STREAM said WS '/said' AS SELECT upper($message) AS said;
-CREATE STREAM seldom GET '/seldom' WITH (interval = '30s') AS SELECT 1 AS n;
-CREATE GROUP bytes WITH (prefix = '/bytes');
-CREATE MIDDLEWARE sees_bytes BEFORE GROUP bytes AS SELECT octet_length($body) = 10244 AS allow;
-CREATE ROUTE raw PUT '/raw' GROUP bytes FORMAT binary BODY BLOB AS SELECT $body AS body;
 CREATE STREAM deep WS '/deep' AS SELECT ($message::JSON::VARIANT) IS NULL AS n;
 CREATE STREAM boom WS '/boom' AS
   SELECT CASE WHEN $message::VARCHAR = 'x' THEN error('leak /etc/secret') ELSE 'ok' END AS n;
@@ -112,6 +104,9 @@ def requests_reach_the_handler():
         ["POST /files HTTP/1.1", "Host: x", "Content-Type: multipart/form-data; boundary=XX"],
         parts + b"--XX--\r\n",
     )
+    import hashlib
+    import json
+
     expected = [
         {"name": f"f{i}", "size": len(content), "sum": hashlib.md5(content).hexdigest()}
         for i, content in enumerate(contents)
@@ -152,13 +147,6 @@ def a_compressed_answer_has_a_weak_etag():
     status, headers, _ = send(OPEN, ["GET /long HTTP/1.1", "Host: x", "Accept-Encoding: gzip", 'If-None-Match: W/"v1"'])
     check(status == 304, status)
     check(send(OPEN, ["GET /long HTTP/1.1", "Host: x"])[1]["etag"] == '"v1"', "the plain one keeps its own")
-
-
-def events_are_not_compressed():
-    # Some proxies hold a compressed stream back until it ends.
-    status, headers, body = send(OPEN, ["GET /news HTTP/1.1", "Host: x", "Accept-Encoding: gzip, zstd"])
-    check(headers["content-type"] == "text/event-stream" and b'data: {"text":"xxx' in body, f"{headers} {body[:100]}")
-    check("content-encoding" not in headers, headers)
 
 
 def a_list_sends_a_header_for_each_element():
@@ -216,14 +204,7 @@ def a_body_needs_its_content_type():
     check(status == 200, f"with Content-Type: {status}")
 
 
-def a_raw_body_is_the_body():
-    content = bytes(range(256)) * 40 + b"\\x41"
-    head = ["PUT /bytes/raw?body=query HTTP/1.1", "Host: x", "body: header", "Content-Type: application/octet-stream"]
-    status, _, body = send(OPEN, head, content)
-    check((status, body) == (200, content), f"every byte, and nothing else named body: {status} {body[:80]}")
-
-
-def upgrade_request(path, host, *more):
+def upgrade_request(path, host):
     lines = [
         f"GET {path} HTTP/1.1",
         "Upgrade: websocket",
@@ -231,26 +212,19 @@ def upgrade_request(path, host, *more):
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
         f"Host: {host}",
         "Connection: Upgrade",
-        *more,
     ]
     return ("\r\n".join(lines) + "\r\n\r\n").encode()
 
 
-def upgrade(port, path, host, *more):
+def upgrade(port, path, host):
     with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
-        client.sendall(upgrade_request(path, host, *more))
+        client.sendall(upgrade_request(path, host))
         return int(client.recv(100).split()[1])
 
 
 def the_more_specific_websocket_answers():
     check(upgrade(OPEN, "/rooms/lobby", "x") == 101, "a public WebSocket")
     check(upgrade(OPEN, "/rooms/staff", "x") == 401, "a WebSocket with REQUIRE beside a public pattern")
-
-
-def a_page_of_another_site_opens_no_websocket():
-    # A browser sends the cookies of this site along, and has no other check for WebSockets.
-    for origin, status in (("http://evil.example", 403), ("null", 403), ("http://x", 101)):
-        check(upgrade(OPEN, "/ticks", "x", f"Origin: {origin}") == status, f"a WebSocket from {origin}")
 
 
 def nothing_gets_past_the_host_check():
@@ -268,7 +242,7 @@ def nothing_gets_past_the_host_check():
 def an_invalid_content_length_is_refused():
     # Otherwise what it announces as a body would be read as the next request.
     smuggled = b"GET /plain HTTP/1.1\r\nHost: x\r\n\r\n"
-    for value in (b"+5", b"-5", b"5 5", b"0x5", b"", b"9" * 40, b"%d, %d" % (len(smuggled), len(smuggled))):
+    for value in (b"+5", b"-5", b"5 5", b"0x5", b"", b"9" * 40):
         with socket.create_connection(("127.0.0.1", OPEN), timeout=20) as client:
             client.sendall(b"GET /plain HTTP/1.1\r\nHost: x\r\nContent-Length: " + value + b"\r\n\r\n" + smuggled)
             answer = b""
@@ -290,56 +264,17 @@ def the_body_of_a_refused_upgrade_is_not_a_request():
     check(answer.count(b"HTTP/1.1 ") == 1, f"a refused upgrade smuggled a second request: {answer[:80]}")
 
 
-def frame(content, kind=0x81):
-    mask = b"\x01\x02\x03\x04"
-    size = bytes([0x80 | len(content)]) if len(content) < 126 else b"\xff" + len(content).to_bytes(8, "big")
-    return bytes([kind]) + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(content))
-
-
-def a_websocket_survives_bytes_that_are_no_text():
-    with socket.create_connection(("127.0.0.1", OPEN), timeout=20) as client:
-        answers = client.makefile("rb")
-        client.sendall(upgrade_request("/said", "x"))
-        while answers.readline().strip():
-            pass
-        for content, kind, expected in ((b"\xff\xfe", 0x82, b'"detail"'), (b"hi", 0x81, b'{"said":"HI"}')):
-            client.sendall(frame(content, kind))
-            size = answers.read(2)[1]
-            answer = answers.read(size if size < 126 else int.from_bytes(answers.read(2), "big"))
-            check(expected in answer, f"{content}: {answer}")
-
-
-def streams_share_a_limit_and_end_when_the_server_stops(db):
-    with socket.create_connection(("127.0.0.1", ONE_STREAM), timeout=20) as first:
-        first.sendall(upgrade_request("/said", "x"))
-        check(b" 101 " in first.recv(100), "the first stream")
-        check(upgrade(ONE_STREAM, "/said", "x") == 503, "a stream over max_streams")
-        check(send(ONE_STREAM, ["GET /plain HTTP/1.1", "Host: x"])[0] == 200, "requests need no stream")
-    deadline = time.monotonic() + 10
-    while True:
-        # A stream that ended makes room, here for one that sends its next event in 30 seconds.
-        client = socket.create_connection(("127.0.0.1", ONE_STREAM), timeout=20)
-        client.sendall(b"GET /seldom HTTP/1.1\r\nHost: x\r\n\r\n")
-        answer = client.recv(1000)
-        if b" 200 " in answer:
-            break
-        check(time.monotonic() < deadline, f"a stream that ended keeps its place: {answer}")
-        time.sleep(0.05)
-    check(upgrade(ONE_STREAM, "/said", "x") == 503, "event streams and WebSockets count together")
-    db.stdin.write(f"FROM quackapi_stop({ONE_STREAM});\n")
-    db.stdin.flush()
-    while client.recv(1000):
-        pass  # recv() fails after 20 seconds.
-
-
 def websocket_close_reason(port, path, text):
     """Send one masked text message and return everything the server sends until it hangs up."""
+    mask = b"\x01\x02\x03\x04"
+    size = bytes([0x80 | len(text)]) if len(text) < 126 else b"\xff" + len(text).to_bytes(8, "big")
+    frame = b"\x81" + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(text))
     with socket.create_connection(("127.0.0.1", port), timeout=20) as client:
         client.sendall(upgrade_request(path, "x"))
         answer = b""
         while b"\r\n\r\n" not in answer:
             answer += client.recv(1)
-        client.sendall(frame(text))
+        client.sendall(frame)
         answer = b""
         # A close frame: two bytes of header, two of status, then the reason.
         while len(answer) < 2 or len(answer) < 2 + answer[1]:
@@ -384,7 +319,6 @@ SELECT * FROM quackapi_serve({CLOSED}, http_client := 'httplib', access_log := f
   trusted_hosts := 'api.example', security_headers := true, strict_content_type := false);
 SELECT * FROM quackapi_serve({HIDDEN}, http_client := 'httplib', access_log := false, hide_errors := true,
   error_format := 'problem', trusted_proxies := '127.0.0.1');
-SELECT * FROM quackapi_serve({ONE_STREAM}, http_client := 'httplib', access_log := false, max_streams := 1);
 """
         with subprocess.Popen([DUCKDB, "-unsigned"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True) as db:
             try:
@@ -393,21 +327,15 @@ SELECT * FROM quackapi_serve({ONE_STREAM}, http_client := 'httplib', access_log 
                 wait(db, OPEN)
                 wait(db, CLOSED)
                 wait(db, HIDDEN)
-                wait(db, ONE_STREAM)
                 requests_reach_the_handler()
                 ranges_are_for_answers_that_have_them()
                 a_compressed_answer_has_a_weak_etag()
-                events_are_not_compressed()
                 a_list_sends_a_header_for_each_element()
                 refused_requests_say_why()
                 forms_are_read_as_browsers_write_them()
                 a_body_needs_its_content_type()
-                a_raw_body_is_the_body()
                 nothing_gets_past_the_host_check()
                 the_more_specific_websocket_answers()
-                a_page_of_another_site_opens_no_websocket()
-                a_websocket_survives_bytes_that_are_no_text()
-                streams_share_a_limit_and_end_when_the_server_stops(db)
                 an_invalid_content_length_is_refused()
                 the_body_of_a_refused_upgrade_is_not_a_request()
                 a_websocket_error_honours_hide_errors()

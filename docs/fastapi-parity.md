@@ -229,14 +229,16 @@ Strawberry has these and Quackapi does not:
 
 ## How this is tested
 
-CI starts both shops on every change, asks them the questions of the first table, and fails if quackapi gets one wrong:
+`test/conformance/` sends real HTTP requests to a running server and compares each answer with what FastAPI's
+documentation says. It covers parameters, validation, routing, methods, status codes, content types, sign-in,
+OpenAPI and SQL endpoints. CI runs it on every change.
 
 ```sh
-uv run --with-requirements test/side_by_side/requirements.txt python test/side_by_side/compare.py DUCKDB QUACKAPI_EXTENSION
+bash test/conformance/run.sh
+python3 test/conformance/render_scorecard.py
 ```
 
-[`bench/check_answers.sh`](../bench/check_answers.sh) does the same with every request of the benchmark, and there both
-sides have to give the same answer.
+`test/ultra/` sends the same requests to a FastAPI app and a quackapi server side by side and compares the answers.
 
 To bring over an existing app, start with [reading its routes and models](from-fastapi.md).
 [`examples/from-fastapi`](../examples/from-fastapi/README.md) is a FastAPI app of 19 endpoints next to its port, with a

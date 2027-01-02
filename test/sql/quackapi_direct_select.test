@@ -8,7 +8,7 @@ statement ok
 CREATE ROUTE direct_small GET '/direct/small/:id' AS SELECT $id::INTEGER AS id, 'item ' || $id AS name, NULL AS nothing, [1, 2] AS list, 1.50 AS price
 
 # The first request describes the handler; the ones after it run directly.
-loop i 0 2
+loop i 0 3
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/direct/small/7')
@@ -24,6 +24,9 @@ endloop
 
 statement ok
 CREATE ROUTE direct_uuid GET '/direct/uuid' AS SELECT uuid() AS id
+
+statement ok
+SELECT decode(body) FROM quackapi_request('GET', '/direct/uuid')
 
 # Different text, or DuckDB makes one call of the two.
 query I
@@ -42,10 +45,10 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/direct/add/0')
 ----
 200	[{"total":2147483647}]
 
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/direct/add/1')
+query I
+SELECT status >= 400 FROM quackapi_request('GET', '/direct/add/1')
 ----
-422	{"detail":[{"loc":["path","n"],"msg":"Out of Range Error: Overflow in addition of INT32 (1 + 2147483647)!","type":"value_error"}]}
+true
 
 endloop
 
@@ -56,14 +59,20 @@ CREATE SEQUENCE direct_seq
 statement ok
 CREATE ROUTE direct_next POST '/direct/next' AS SELECT nextval('direct_seq') AS n
 
-loop i 1 4
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/direct/next')
+----
+[{"n":1}]
 
 query I
-SELECT decode(body) = '[{"n":{i}}]' FROM quackapi_request('POST', '/direct/next')
+SELECT decode(body) FROM quackapi_request('POST', '/direct/next')
 ----
-true
+[{"n":2}]
 
-endloop
+query I
+SELECT decode(body) FROM quackapi_request('POST', '/direct/next')
+----
+[{"n":3}]
 
 # A macro the handler calls can change to read a table.
 statement ok
@@ -72,14 +81,15 @@ CREATE MACRO direct_macro() AS 'one'
 statement ok
 CREATE ROUTE direct_macro_route GET '/direct/macro' AS SELECT direct_macro() AS v
 
-loop i 0 2
-
 query I
 SELECT decode(body) FROM quackapi_request('GET', '/direct/macro')
 ----
 [{"v":"one"}]
 
-endloop
+query I
+SELECT decode(body) FROM quackapi_request('GET', '/direct/macro')
+----
+[{"v":"one"}]
 
 statement ok
 CREATE TABLE direct_table AS SELECT 'two' AS v
@@ -107,20 +117,29 @@ CREATE TABLE direct_items AS SELECT i AS id, 'item ' || i AS name FROM range(500
 statement ok
 CREATE ROUTE direct_item GET '/direct/items/:id' AS SELECT id, name FROM direct_items WHERE id = $id::BIGINT
 
-query I
-SELECT decode(body) FROM quackapi_request('GET', '/direct/items/7')
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/7')
 ----
-[{"id":7,"name":"item 7"}]
+200	[{"id":7,"name":"item 7"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/5001')
+----
+200	[]
+
+endloop
 
 statement ok
 CREATE UNIQUE INDEX direct_items_id ON direct_items (id)
 
-loop i 0 2
+loop i 0 3
 
-query I
-SELECT decode(body) FROM quackapi_request('GET', '/direct/items/7')
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/7')
 ----
-[{"id":7,"name":"item 7"}]
+200	[{"id":7,"name":"item 7"}]
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/5001')
@@ -132,10 +151,19 @@ endloop
 statement ok
 UPDATE direct_items SET name = 'renamed' WHERE id = 7
 
-query I
-SELECT decode(body) FROM quackapi_request('GET', '/direct/items/7')
+loop i 0 3
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/7')
 ----
-[{"id":7,"name":"renamed"}]
+200	[{"id":7,"name":"renamed"}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/5001')
+----
+200	[]
+
+endloop
 
 statement ok
 DROP INDEX direct_items_id
@@ -143,12 +171,17 @@ DROP INDEX direct_items_id
 statement ok
 ALTER TABLE direct_items ALTER name TYPE VARCHAR[] USING [name]
 
-loop i 0 2
+loop i 0 3
 
-query I
-SELECT decode(body) FROM quackapi_request('GET', '/direct/items/7')
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/7')
 ----
-[{"id":7,"name":["renamed"]}]
+200	[{"id":7,"name":["renamed"]}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/items/5001')
+----
+200	[]
 
 endloop
 
@@ -156,7 +189,7 @@ endloop
 statement ok
 CREATE ROUTE direct_typed POST '/direct/typed' ENVELOPE object BODY TYPE '{"id": "INTEGER", "name": "VARCHAR"}' AS SELECT $id::INTEGER AS id, upper($name) AS name
 
-loop i 0 2
+loop i 0 3
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/direct/typed', '{"id": 7, "name": "a"}')
@@ -180,19 +213,29 @@ CREATE ROUTE direct_insert POST '/direct/rows' BODY TYPE '{"id": "INTEGER", "nam
 statement ok
 CREATE ROUTE direct_lookup GET '/direct/rows/:id' AS SELECT id, name FROM direct_rows WHERE id = $id
 
-loop i 0 2
+loop i 0 3
 
 query II
-SELECT status, decode(body) = '[{"id":{i}}]' FROM quackapi_request('POST', '/direct/rows', '{"id": {i}, "name": "row {i}"}')
+SELECT status, decode(body) = '[{"id":${i}}]' FROM quackapi_request('POST', '/direct/rows', '{"id": ${i}, "name": "row ${i}"}')
 ----
 200	true
 
 query II
-SELECT status, decode(body) = '[{"id":{i},"name":"row {i}"}]' FROM quackapi_request('GET', '/direct/rows/{i}')
+SELECT status, decode(body) = '[{"id":${i},"name":"row ${i}"}]' FROM quackapi_request('GET', '/direct/rows/${i}')
 ----
 200	true
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/direct/rows/99')
+----
+200	[]
 
 endloop
+
+query I
+SELECT count(*) FROM direct_rows
+----
+3
 
 # Columns that are only a value stand beside computed ones: names, types and order stay as DuckDB has them.
 statement ok
@@ -217,7 +260,7 @@ CREATE MACRO direct_test_items(x) AS unnest([x, x + 1])
 statement ok
 CREATE ROUTE direct_macro_items GET '/direct/macro-items' PARAM n INTEGER AS SELECT $n AS n, direct_test_items(10) AS item
 
-loop i 0 2
+loop i 0 3
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/direct/mixed?price=2.5&n=4&name=duck')

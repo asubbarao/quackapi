@@ -1,10 +1,13 @@
 # name: test/sql/quackapi_variant.test
-# description: VARIANT values keep their JSON types in parameters, answers and the API description
+# description: DuckDB 2.0 VARIANT values retain JSON types in exec and HTTP results
 # group: [sql]
 
 require quackapi
 
 require json
+
+# This suite decodes a real Arrow IPC response; keep nanoarrow explicit in CI.
+require nanoarrow
 
 statement ok
 CREATE ROUTE variant_sql POST '/sql' AS $sql;
@@ -23,6 +26,9 @@ CREATE ROUTE variant_default_string GET '/variant-default-string' PARAM value VA
 
 statement ok
 CREATE ROUTE variant_inferred_default GET '/variant-inferred-default' PARAM value DEFAULT 123 AS SELECT $value::VARIANT AS value;
+
+statement ok
+CREATE ROUTE variant_null_default POST '/variant-null-default' PARAM value VARIANT DEFAULT NULL AS SELECT $value AS value;
 
 statement ok
 CREATE ROUTE variant_numeric_bound POST '/variant-numeric-bound' PARAM value VARIANT GE 10 AS SELECT $value AS value;
@@ -53,8 +59,10 @@ CREATE ROUTE variant_decimal_input POST '/variant-decimal-input'
   AS SELECT ($body::STRUCT(d DECIMAL(24,4), value VARIANT)).d::VARCHAR AS d,
             ($body::STRUCT(d DECIMAL(24,4), value VARIANT)).value AS value;
 
-statement ok
-FROM quackapi_serve(29324, host := '127.0.0.1', access_log := false);
+query I
+SELECT * FROM quackapi_serve(29324, host := '127.0.0.1', access_log := false);
+----
+http://127.0.0.1:29324
 
 # JSON body tokens retain their native VARIANT type and nested nulls.
 query II
@@ -77,15 +85,40 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/variant-input', '{"v
 ----
 200	[{"value":null}]
 
+query IIII
+SELECT status, error IS NULL, columns[1].type = get_type(NULL::VARIANT), rows[1].value IS NULL
+FROM quackapi_post('http://127.0.0.1:29324/variant-input', '{"value":null}', response_format := 'arrow');
+----
+200	true	true	true
+
 query I
 SELECT status FROM quackapi_request('POST', '/variant-input', '{}');
 ----
 422
 
 query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant-null-default', '{"value":null}');
+----
+200	[{"value":null}]
+
+query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/variant-typed-input', '{"value":{"nested":[1,null]}}');
 ----
 200	[{"value":{"nested":[1,null]}}]
+
+# Replacing only VARIANT leaves preserves exact native DECIMAL values.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant-decimal-input',
+  '{"d":12345678901234567890.1234,"value":{"nested":[1,null]}}');
+----
+200	[{"d":"12345678901234567890.1234","value":{"nested":[1,null]}}]
+
+# Replacing only VARIANT leaves preserves exact native DECIMAL values.
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/variant-decimal-input',
+  '{"d":12345678901234567890.1234,"value":{"nested":[1,null]}}');
+----
+200	[{"d":"12345678901234567890.1234","value":{"nested":[1,null]}}]
 
 # Replacing only VARIANT leaves preserves exact native DECIMAL values.
 query II
@@ -223,17 +256,15 @@ FROM receipts ORDER BY document;
 200	200	true	true
 200	200	true	true
 
-query IIII
-SELECT status, error IS NULL, columns[1].type = get_type(NULL::VARIANT), rows[1].value IS NULL
-FROM quackapi_post('http://127.0.0.1:29324/variant-input', '{"value":null}', response_format := 'arrow');
+query I
+SELECT (quackapi_selfdispatch('SELECT NULL::VARIANT AS value')).body;
 ----
-200	true	true	true
+[{"value":null}]
 
-statement ok
-FROM quackapi_stop(29324);
-
-# Arrow: a real IPC response, read by another implementation.
-require nanoarrow
+query I
+SELECT * FROM quackapi_stop(29324);
+----
+Stopped quackapi server on port 29324
 
 # Dynamic VARIANT values are encoded in Arrow without collapsing their JSON types.
 statement ok
@@ -246,6 +277,11 @@ SELECT unnest([
 statement ok
 COPY (SELECT body FROM quackapi_request('GET', '/variant-arrow'))
 TO '__TEST_DIR__/quackapi_variant_arrow.ipc' (FORMAT BLOB);
+
+query I
+SELECT status FROM quackapi_request('GET', '/variant-arrow');
+----
+200
 
 query II
 WITH decoded AS (
@@ -278,6 +314,11 @@ SELECT 1::INTEGER AS "select",
 statement ok
 COPY (SELECT body FROM quackapi_request('GET', '/arrow-special'))
 TO '__TEST_DIR__/quackapi_arrow_special.ipc' (FORMAT BLOB);
+
+query I
+SELECT status FROM quackapi_request('GET', '/arrow-special');
+----
+200
 
 query TTTT
 WITH decoded AS (

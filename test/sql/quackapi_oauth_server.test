@@ -118,10 +118,10 @@ statement ok
 CREATE ROUTE hello GET '/hello' REQUIRE ai SCOPE 'greet' MCP TOOL 'Says hello' AS SELECT $claims_sub AS who;
 
 query I
-SELECT decode(body)::JSON ->> ['$.issuer', '$.token_endpoint', '$.scopes_supported']
+SELECT decode(body)::JSON ->> ['$.issuer', '$.token_endpoint', '$.scopes_supported', '$.client_id_metadata_document_supported']
 FROM quackapi_request('GET', '/.well-known/oauth-authorization-server');
 ----
-['https://orders.example', 'https://orders.example/oauth/token', '["greet"]']
+['https://orders.example', 'https://orders.example/oauth/token', '["greet"]', false]
 
 query II
 SELECT status, headers['WWW-Authenticate'] FROM quackapi_request('POST', '/mcp', '{}');

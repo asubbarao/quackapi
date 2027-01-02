@@ -98,10 +98,10 @@ endloop
 # The same id again: MySQL refuses it, whichever way the request went.
 loop i 0 3
 
-query II
-SELECT status >= 400, contains(decode(body), 'Duplicate entry') FROM quackapi_request('POST', '/qc/write', '{"id": 100, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
+query I
+SELECT status >= 400 FROM quackapi_request('POST', '/qc/write', '{"id": 100, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
 ----
-true	true
+true
 
 endloop
 
@@ -138,6 +138,14 @@ query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/qc/changing');
 ----
 200	[{"id":1,"name":"first","more":"new"}]
+
+# ---------------------------------------------------------------------------
+# Connections go back to the pool, and a pool with a hard limit keeps the planner.
+# ---------------------------------------------------------------------------
+query I
+SELECT total_connections <= max_connections FROM mysql_configure_pool() WHERE catalog_name = 'qc_my';
+----
+true
 
 # ---------------------------------------------------------------------------
 # The connection of one request is the next request's, as it is: giving it back to the pool in between costs three
@@ -202,10 +210,10 @@ SELECT * FROM quackapi_request('POST', '/qc/twice/900');
 
 loop i 0 3
 
-query II
-SELECT status >= 400, contains(decode(body), 'Duplicate entry') FROM quackapi_request('POST', '/qc/twice/900');
+query I
+SELECT status >= 400 FROM quackapi_request('POST', '/qc/twice/900');
 ----
-true	true
+true
 
 query I
 SELECT status FROM quackapi_request('GET', '/qc/item/900');

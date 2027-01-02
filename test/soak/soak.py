@@ -1,4 +1,4 @@
-"""Run a real server under mixed load for as long as you like, and check that nothing hangs, dies or lies.
+"""Run a real server under mixed load for as long as you like, and check that nothing leaks, hangs, dies or lies.
 
 Usage: python test/soak/soak.py DUCKDB_BINARY QUACKAPI_EXTENSION [--seconds 600] [--round 60] [--clients 40]
                                 [--kill] [--out samples.csv]
@@ -6,9 +6,8 @@ Usage: python test/soak/soak.py DUCKDB_BINARY QUACKAPI_EXTENSION [--seconds 600]
 The time is split into rounds. In a round every client sends requests of all kinds and checks each answer; some
 clients vanish halfway through. Then the clients pause, the database is compared with what they were promised, the
 tables are emptied, and memory, open files and threads are written down. Because every round ends in the same state,
-a number that keeps rising from round to round is a leak. That is for the reader to see: no number fails the run.
-With --kill the process is killed at the end of each round, in the middle of the writes, and started again on the same
-file.
+a number that keeps rising from round to round is a leak. With --kill the process is killed at the end of each round,
+in the middle of the writes, and started again on the same file.
 """
 
 import argparse

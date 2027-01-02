@@ -15,46 +15,56 @@ statement ok
 CREATE GROUP api_v1 WITH (prefix='/api/v1', auth=api);
 
 # ---------------------------------------------------------------------------
-# Middleware runs in the order it was made, and OR REPLACE keeps its place.
+# Definitions are introspectable and OR REPLACE preserves creation order.
 # ---------------------------------------------------------------------------
-statement ok
-CREATE ROUTE plain GET '/plain' AS SELECT 1 AS n;
-
-statement ok
-CREATE MIDDLEWARE earlier BEFORE AS SELECT false AS allow, 418 AS status;
-
-statement ok
-CREATE MIDDLEWARE later BEFORE AS SELECT false AS allow, 429 AS status;
+query I
+CREATE MIDDLEWARE global_trace BEFORE AS
+  SELECT true AS allow,
+         NULL::INTEGER AS status,
+         NULL::VARCHAR AS body,
+         'X-Request-Id' AS header_name,
+         $request_id AS header_value;
+----
+Middleware global_trace: BEFORE
 
 query I
-SELECT status FROM quackapi_request('GET', '/plain');
+CREATE MIDDLEWARE group_trace BEFORE GROUP api_v1 AS
+  SELECT true AS allow,
+         NULL::INTEGER AS status,
+         NULL::VARCHAR AS body,
+         'X-Group-Middleware' AS header_name,
+         'api_v1' AS header_value;
 ----
-418
+Middleware group_trace: BEFORE GROUP api_v1
 
-statement ok
-CREATE OR REPLACE MIDDLEWARE earlier BEFORE AS SELECT false AS allow, 451 AS status;
+query IIII
+SELECT name, phase, CASE WHEN group_name = '' THEN 'global' ELSE group_name END AS scope, registration_order
+FROM quackapi_middlewares()
+ORDER BY registration_order;
+----
+global_trace	BEFORE	global	1
+group_trace	BEFORE	api_v1	2
 
 query I
-SELECT status FROM quackapi_request('GET', '/plain');
+CREATE OR REPLACE MIDDLEWARE global_trace BEFORE AS
+  SELECT true AS allow,
+         NULL::INTEGER AS status,
+         NULL::VARCHAR AS body,
+         'X-Request-Id' AS header_name,
+         $request_id AS header_value;
 ----
-451
+Middleware global_trace: BEFORE
 
 query II
-SELECT name, registration_order FROM quackapi_middlewares() ORDER BY name;
+SELECT name, registration_order FROM quackapi_middlewares() ORDER BY registration_order;
 ----
-earlier	1
-later	2
+global_trace	1
+group_trace	2
 
 statement error
-CREATE MIDDLEWARE earlier BEFORE AS SELECT true AS allow;
+CREATE MIDDLEWARE global_trace BEFORE AS SELECT true AS allow;
 ----
 already exists
-
-statement ok
-DROP MIDDLEWARE earlier;
-
-statement ok
-DROP MIDDLEWARE later;
 
 statement error
 CREATE MIDDLEWARE invalid_phase DURING AS SELECT true AS allow;
@@ -130,7 +140,8 @@ FROM quackapi_request('GET', '/api/v1/guarded', headers := MAP {'X-API-Key': 'mi
 statement ok
 DROP MIDDLEWARE malformed;
 
-# AFTER middleware can replace the answer of a route.
+# AFTER hooks can add timing/security headers or deliberately replace a route
+# response. Group hook ordering is covered by the registry order above.
 statement ok
 CREATE MIDDLEWARE after_replace AFTER GROUP api_v1 AS
   SELECT false AS allow,
@@ -151,6 +162,9 @@ CREATE TABLE audit (path VARCHAR);
 
 statement ok
 CREATE MIDDLEWARE audited AFTER AS INSERT INTO audit VALUES ($path);
+
+statement ok
+CREATE ROUTE plain GET '/plain' AS SELECT 1 AS n;
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/plain');

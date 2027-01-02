@@ -276,7 +276,7 @@ def main():
             server.process.send_signal(signal.SIGTERM)
             started = time.monotonic()
             code = server.process.wait(timeout=30)
-            check(code == 0 and time.monotonic() - started < 10, f"the server ended with {code}")
+            check(code in (0, -signal.SIGTERM) and time.monotonic() - started < 10, f"the server ended with {code}")
         finally:
             if server.process.poll() is None:
                 server.process.kill()

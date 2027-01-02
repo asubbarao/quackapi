@@ -1,32 +1,95 @@
 # name: test/sql/quackapi_native_validation.test
-# description: BODY TYPE and BODY SCHEMA: what reaches the handler, and where a body that does not fit is wrong
+# description: Native DuckDB typed request bodies, null/default distinction, and SQL-safe body parameter discovery
 # group: [sql]
 
 require quackapi
 
 require json
 
-# $body has the declared type, whatever its root is.
-statement ok
-CREATE ROUTE numbers POST '/numbers' BODY TYPE '["INTEGER"]' AS SELECT typeof($body) AS type, list_sum($body) AS sum;
+require httpfs
 
 statement ok
-CREATE ROUTE increment POST '/increment' BODY TYPE '"INTEGER"' AS SELECT typeof($body) AS type, $body + 1 AS sum;
+CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm WITH PREFIX 'https://duckdb-extensions.query.farm';
+
+# BODY TYPE uses DuckDB json_transform structure syntax. It needs no optional
+# json_schema extension; the declared type is injected for $body at prepare time.
+query I
+CREATE ROUTE typed_cart POST '/typed-cart'
+  BODY TYPE '{"items":[{"sku":"VARCHAR","qty":"INTEGER"}]}'
+  AS SELECT array_length($body.items) AS item_count;
+----
+Route typed_cart: POST /typed-cart
 
 query II
-SELECT status, decode(body) FROM quackapi_request('POST', '/numbers', '[1,2,3]');
+SELECT status,
+       contains(decode(body), '"items":{"type":"array"') AND
+       contains(decode(body), '"sku":{"type":["string","null"]') AND
+       contains(decode(body), '"qty":{"type":["integer","null"]') AND
+       contains(decode(body), '"x-duckdb-json-transform"')
+FROM quackapi_request('GET', '/openapi.json');
 ----
-200	[{"type":"INTEGER[]","sum":6}]
+200	true
 
 query II
-SELECT status, decode(body) FROM quackapi_request('POST', '/increment', '41');
+SELECT status, decode(body)
+FROM quackapi_request('POST', '/typed-cart', '{"items":[{"sku":"a", "qty":2},{"sku":"b","qty":3}]}');
 ----
-200	[{"type":"INTEGER","sum":42}]
+200	[{"item_count":2}]
+
+# json_transform_strict rejects an invalid nested scalar before handler SQL.
+query I
+SELECT status
+FROM quackapi_request('POST', '/typed-cart', '{"items":[{"sku":"a","qty":"nope"}]}');
+----
+422
 
 query I
-SELECT decode(body)::JSON->>'$.detail[0].loc' FROM quackapi_request('POST', '/numbers', '[1,"nope"]');
+DROP ROUTE typed_cart;
 ----
-["body",1]
+Dropped route typed_cart
+
+# BODY TYPE also accepts a root LIST with no STRUCT wrapper. The handler
+# receives a native DuckDB list from the one declaration.
+query I
+CREATE ROUTE typed_numbers POST '/typed-numbers'
+  BODY TYPE '["INTEGER"]'
+  AS SELECT array_length($body) AS item_count;
+----
+Route typed_numbers: POST /typed-numbers
+
+query II
+SELECT status, decode(body)
+FROM quackapi_request('POST', '/typed-numbers', '[1,2,3]');
+----
+200	[{"item_count":3}]
+
+query I
+SELECT status FROM quackapi_request('POST', '/typed-numbers', '[1,"nope"]');
+----
+422
+
+query I
+DROP ROUTE typed_numbers;
+----
+Dropped route typed_numbers
+
+# Root scalar transforms receive their concrete type too.
+query I
+CREATE ROUTE typed_increment POST '/typed-increment'
+  BODY TYPE '"INTEGER"'
+  AS SELECT $body + 1 AS value;
+----
+Route typed_increment: POST /typed-increment
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/typed-increment', '41');
+----
+200	[{"value":42}]
+
+query I
+DROP ROUTE typed_increment;
+----
+Dropped route typed_increment
 
 # A body that doesn't fit names the part that is wrong, as FastAPI does.
 statement ok
@@ -91,67 +154,158 @@ SELECT status, decode(body) FROM quackapi_request('POST', '/variant-rows', '{"ro
 ----
 422	{"detail":[{"loc":["body","rows",1,"amount"],"msg":"Input should be a valid decimal","type":"decimal_parsing"}]}
 
-# A missing field takes the default, null is NULL, and the text "null" is a text.
 statement ok
-CREATE ROUTE nullable POST '/nullable' PARAM n INTEGER DEFAULT 5 PARAM m INTEGER DEFAULT NULL AS SELECT $n AS n, $m AS m;
+DROP ROUTE moves;
+
+statement ok
+DROP ROUTE sql_leaves;
+
+statement ok
+DROP ROUTE variant_rows;
+
+# JSON Pointer numeric segments use the actual payload container: object keys
+# remain JSON strings, including a leading-zero key, while array indexes are numbers.
+query I
+CREATE ROUTE numeric_object_key POST '/numeric-object-key'
+  BODY SCHEMA '{"type":"object","properties":{"01":{"type":"integer","maximum":1}}}'
+  AS SELECT 1 AS ok;
+----
+Route numeric_object_key: POST /numeric-object-key
 
 query II
-SELECT status, decode(body) FROM quackapi_request('POST', '/nullable', '{}');
+SELECT status, CASE WHEN contains(decode(body), '"loc":["body","01"]') THEN true ELSE error(decode(body)) END
+FROM quackapi_request('POST', '/numeric-object-key', '{"01":2}');
 ----
-200	[{"n":5,"m":null}]
-
-query II
-SELECT status, decode(body) FROM quackapi_request('POST', '/nullable', '{"n":17,"m":null}');
-----
-200	[{"n":17,"m":null}]
-
-# A flat object is read by a shorter way, which refuses the same: text after the object, and an escape that is none.
-foreach body {"m":"null"} {"m":17}trailing {"m":"\uZZZZ"}
+422	true
 
 query I
-SELECT status FROM quackapi_request('POST', '/nullable', '{body}');
+DROP ROUTE numeric_object_key;
+----
+Dropped route numeric_object_key
+
+# Both json_schema message formats preserve payload-aware array indexes.
+query I
+CREATE ROUTE schema_array_index POST '/schema-array-index'
+  BODY SCHEMA '{"type":"array","items":{"type":"integer","maximum":1}}'
+  AS SELECT 1 AS ok;
+----
+Route schema_array_index: POST /schema-array-index
+
+query II
+SELECT status, CASE WHEN contains(decode(body), '"loc":["body",0]') THEN true ELSE error(decode(body)) END
+FROM quackapi_request('POST', '/schema-array-index', '[2]');
+----
+422	true
+
+query I
+DROP ROUTE schema_array_index;
+----
+Dropped route schema_array_index
+
+# Error-location parsing bounds its own JSON walk. A hostile deeply nested body
+# still returns a normal 422 instead of recursing on the request stack.
+query I
+CREATE ROUTE deeply_nested_body POST '/deeply-nested-body'
+  BODY SCHEMA '{"type":"array","items":{"type":"integer"}}'
+  AS SELECT 1 AS ok;
+----
+Route deeply_nested_body: POST /deeply-nested-body
+
+query I
+SELECT status
+FROM quackapi_request('POST', '/deeply-nested-body', repeat('[', 129) || '0' || repeat(']', 129));
 ----
 422
 
-endloop
+query I
+DROP ROUTE deeply_nested_body;
+----
+Dropped route deeply_nested_body
 
-# A $name inside a text is no parameter.
-statement ok
-CREATE ROUTE quoted_param POST '/quoted-param' AS SELECT '$phantom' AS literal_value;
+# Missing input takes DEFAULT NULL; explicit JSON null takes the separate native
+# null path; the string "null" is still a string and fails INTEGER conversion.
+query I
+CREATE ROUTE nullable_body POST '/nullable-body'
+  PARAM optional INTEGER DEFAULT NULL
+  AS SELECT $optional::INTEGER AS optional;
+----
+Route nullable_body: POST /nullable-body
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/nullable-body', '{}');
+----
+200	[{"optional":null}]
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/nullable-body', '{"optional":null}');
+----
+200	[{"optional":null}]
+
+query II
+SELECT status, contains(decode(body), '"type":"int_parsing"')
+FROM quackapi_request('POST', '/nullable-body', '{"optional":"null"}');
+----
+422	true
+
+query II
+SELECT status, decode(body) FROM quackapi_request('POST', '/nullable-body', '{"optional":17}');
+----
+200	[{"optional":17}]
+
+# Malformed JSON must not take the flat-object fast path. Trailing input and
+# invalid escapes are rejected before handler SQL executes.
+query I
+SELECT status FROM quackapi_request('POST', '/nullable-body', '{"optional":17} trailing');
+----
+422
+
+query I
+SELECT status FROM quackapi_request('POST', '/nullable-body', '{"optional":"\\uZZZZ"}');
+----
+422
+
+query I
+DROP ROUTE nullable_body;
+----
+Dropped route nullable_body
+
+# Route binding aggregates independent body field failures in one FastAPI-style
+# detail array and preserves body locations for both entries.
+query I
+CREATE ROUTE aggregate_body_errors POST '/aggregate-body-errors'
+  AS SELECT $name::INTEGER AS name, $count::INTEGER AS count;
+----
+Route aggregate_body_errors: POST /aggregate-body-errors
+
+query II
+SELECT status,
+       contains(decode(body), '"body","name"') AND contains(decode(body), '"body","count"')
+FROM quackapi_request('POST', '/aggregate-body-errors', '{"name":"nope","count":null}');
+----
+422	true
+
+query I
+DROP ROUTE aggregate_body_errors;
+----
+Dropped route aggregate_body_errors
+
+# A '$body' spelling inside SQL text is not a request parameter. The DuckDB
+# lexer protects literals/comments/dollar-quoted text before body scanning.
+query I
+CREATE ROUTE quoted_param POST '/quoted-param'
+  AS SELECT '$phantom' AS literal_value;
+----
+Route quoted_param: POST /quoted-param
 
 query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/quoted-param');
 ----
 200	[{"literal_value":"$phantom"}]
 
-# BODY SCHEMA needs json_schema, which needs the network. What is above runs without it.
-require httpfs
-
-statement ok
-CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm WITH PREFIX 'https://duckdb-extensions.query.farm';
-
-# The place of an error: a key that looks like a number stays a text, the index of a list is a number.
-statement ok
-CREATE ROUTE numeric_key POST '/numeric-key' BODY SCHEMA '{"type":"object","properties":{"01":{"type":"integer","maximum":1}}}' AS SELECT 1 AS ok;
-
-statement ok
-CREATE ROUTE numeric_index POST '/numeric-index' BODY SCHEMA '{"type":"array","items":{"type":"integer","maximum":1}}' AS SELECT 1 AS ok;
-
-query II
-SELECT status, decode(body)::JSON->>'$.detail[0].loc' FROM quackapi_request('POST', '/numeric-key', '{"01":2}');
-----
-422	["body","01"]
-
-query II
-SELECT status, decode(body)::JSON->>'$.detail[0].loc' FROM quackapi_request('POST', '/numeric-index', '[2]');
-----
-422	["body",0]
-
-# The place is looked for without recursion, so a deeply nested body is an ordinary 422.
 query I
-SELECT status FROM quackapi_request('POST', '/numeric-index', repeat('[', 129) || '0' || repeat(']', 129));
+DROP ROUTE quoted_param;
 ----
-422
+Dropped route quoted_param
 
 # A field that BODY SCHEMA takes from another schema only comes from the checked body as well: not from the query, and
 # not from another spelling, which the schema knows nothing about. A field further down is not one of the body's.
@@ -181,3 +335,6 @@ query II
 SELECT status, decode(body) FROM quackapi_request('POST', '/combined-schema?age=40', '{}');
 ----
 200	[{"age":40}]
+
+statement ok
+DROP ROUTE combined_schema;

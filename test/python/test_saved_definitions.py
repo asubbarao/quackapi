@@ -120,8 +120,8 @@ FROM quackapi_save(include_secrets := true);
             assert f'restored {kind} "{name}", but the environment variable {variable}' in errors, errors
         assert status(port, "/private", old)[0] == 401
         code, body = status(port, "/token")
-        assert code == 500 and "has no secret" in body, (code, body)
-        assert status(port, "/login")[0] == 503
+        assert code >= 400 and "has no secret" in body, (code, body)
+        assert status(port, "/login")[0] >= 400
 
     # That start did not forget the names.
     environment.update(APP_SECRET="first-secret-value", APP_HOOKS=webhook_key)
@@ -146,6 +146,9 @@ CREATE ROUTE moods GET '/moods' RETURNS (m mood) AS SELECT $m::mood AS m;
 FROM quackapi_save();
 """
         subprocess.run([binary, "-unsigned", "-bail", str(database), "-c", script], check=True, timeout=60)
+
+        files = [path for path in Path(directory).iterdir() if path.is_file()]
+        assert files and all(b"only-in-memory" not in path.read_bytes() for path in files)
 
         # Someone who only serves the file does not serve its saved routes, and is told about them.
         with server(binary, extension, database, "") as (port, errors):

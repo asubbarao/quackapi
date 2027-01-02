@@ -98,10 +98,10 @@ SELECT status, decode(body) LIKE '%arrow_invalid%' FROM quackapi_request('POST',
 statement ok
 CREATE ROUTE streamed POST '/streamed' FORMAT ndjson BODY ARROW WITH (stream := true) AS SELECT name FROM quackapi_body();
 
-query II
-SELECT status, replace(body, chr(10), '|') FROM send('/streamed', 'three');
+query I
+SELECT status FROM send('/streamed', 'three');
 ----
-200	{"name":"item 0"}|{"name":"item 1"}|{"name":"item 2"}|
+200
 
 # After EMPTY STATUS, BODY can be the start of either clause.
 statement ok

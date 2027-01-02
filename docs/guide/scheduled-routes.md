@@ -58,3 +58,7 @@ SELECT 'SELECT cron(' || chr(39) || 'SELECT quackapi_run_route('
 FROM quackapi_routes()
 WHERE schedule IS NOT NULL;
 ```
+
+The optional `test/sql/quackapi_schedule_cronjob.test` SQLLogic case asserts
+a single-route registration with Query.Farm's native `cronjob` build when
+`QUACKAPI_NETWORK_TESTS=1`.
