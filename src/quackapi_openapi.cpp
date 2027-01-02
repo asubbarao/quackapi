@@ -60,21 +60,14 @@ vector<string> PathParamNames(const string &pattern) {
 
 //! Convert /items/:id → /items/{id} for OpenAPI paths.
 string OasPath(const string &pattern) {
-	auto segments = QuackapiSplitPath(pattern);
 	string out;
-	if (pattern.empty() || pattern[0] != '/') {
-		out = "/";
-	}
-	for (auto &ps : segments) {
+	for (auto &ps : QuackapiSplitPath(pattern)) {
 		out += "/";
 		string name;
 		bool rest;
 		out += QuackapiPathCapture(ps, name, rest) ? "{" + name + "}" : ps;
 	}
-	if (out.empty()) {
-		out = "/";
-	}
-	return out;
+	return out.empty() ? "/" : out;
 }
 
 bool IsClaimsParamName(const string &param_name) {
@@ -306,6 +299,12 @@ private:
 	vector<Entry> entries;
 };
 
+//! {"type":"object","properties":{...},"required":[...]} from finished members and names. `more` goes last.
+string ObjectToOas(const vector<string> &properties, const vector<string> &required, const string &more = string()) {
+	return "{\"type\":\"object\",\"properties\":{" + StringUtil::Join(properties, ",") + "}" +
+	       (required.empty() ? "" : ",\"required\":[" + StringUtil::Join(required, ",") + "]") + more + "}";
+}
+
 string UnnamedTypeToOas(const LogicalType &type, OasSchemas &schemas, bool null_inside);
 
 //! DuckDB LogicalType → OpenAPI 3.1 schema fragment (JSON object body). What is inside a list, a struct or a map can be
@@ -382,15 +381,11 @@ string UnnamedTypeToOas(const LogicalType &type, OasSchemas &schemas, bool null_
 		return "{\"type\":\"array\",\"prefixItems\":[" + items + "]}";
 	}
 	case LogicalTypeId::STRUCT: {
-		auto &children = StructType::GetChildTypes(type);
-		string properties = "{";
-		for (idx_t i = 0; i < children.size(); i++) {
-			if (i > 0) {
-				properties += ",";
-			}
-			properties += JsonString(children[i].first.GetIdentifierName()) + ":" + inside(children[i].second);
+		vector<string> properties;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			properties.push_back(JsonString(child.first.GetIdentifierName()) + ":" + inside(child.second));
 		}
-		return "{\"type\":\"object\",\"properties\":" + properties + "}}";
+		return ObjectToOas(properties, {});
 	}
 	case LogicalTypeId::MAP:
 		return "{\"type\":\"object\",\"additionalProperties\":" + inside(MapType::ValueType(type)) + "}";
@@ -399,29 +394,11 @@ string UnnamedTypeToOas(const LogicalType &type, OasSchemas &schemas, bool null_
 		// A UNION is sent as its current member's value. VARIANT accepts any JSON value: object, array, scalar, or
 		// null.
 		return "{}";
-	case LogicalTypeId::VARCHAR:
-	case LogicalTypeId::BLOB:
-		return "{\"type\":\"string\"}";
 	case LogicalTypeId::UUID:
 		return "{\"type\":\"string\",\"format\":\"uuid\"}";
-	case LogicalTypeId::BIT:
-	default: {
-		// JSON extension type and other aliases fall through as string/object-ish.
-		auto name = StringUtil::Lower(type.ToString());
-		if (name == "json" || StringUtil::StartsWith(name, "struct") || StringUtil::StartsWith(name, "map")) {
-			return "{\"type\":\"object\"}";
-		}
+	default:
 		return "{\"type\":\"string\"}";
 	}
-	}
-}
-
-string ParamTypeToOas(const LogicalType &type, OasSchemas &schemas) {
-	// Path/query params are always strings on the wire; surface concrete types when known.
-	if (type.id() == LogicalTypeId::UNKNOWN || (type.id() == LogicalTypeId::VARCHAR && !type.IsJSONType())) {
-		return "{\"type\":\"string\"}";
-	}
-	return DuckTypeToOas(type, schemas);
 }
 
 void AppendOasProperty(string &schema, const string &name, const string &json_value) {
@@ -429,12 +406,6 @@ void AppendOasProperty(string &schema, const string &name, const string &json_va
 		schema += ",";
 	}
 	schema += JsonString(name) + ":" + json_value;
-}
-
-//! {"type":"object","properties":{...},"required":[...]} from finished members and names. `more` goes last.
-string ObjectToOas(const vector<string> &properties, const vector<string> &required, const string &more = string()) {
-	return "{\"type\":\"object\",\"properties\":{" + StringUtil::Join(properties, ",") + "}" +
-	       (required.empty() ? "" : ",\"required\":[" + StringUtil::Join(required, ",") + "]") + more + "}";
 }
 
 //! The schema for the columns or body fields of a table route.
@@ -571,30 +542,15 @@ string VariantDefaultJson(const QuackapiParamSpec &spec) {
 		return string();
 	}
 	auto value = VariantValue::GetValue(*variant);
-	switch (value.type().id()) {
-	case LogicalTypeId::VARCHAR:
+	if (value.type().id() == LogicalTypeId::VARCHAR) {
 		return JsonString(value.GetValue<string>());
-	case LogicalTypeId::BOOLEAN:
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::UHUGEINT:
-	case LogicalTypeId::FLOAT:
-	case LogicalTypeId::DOUBLE:
-	case LogicalTypeId::DECIMAL: {
-		auto text = StringUtil::Lower(value.ToString());
-		return text == "nan" || text == "inf" || text == "-inf" ? string() : text;
 	}
-	default:
+	if (!value.type().IsNumeric() && value.type().id() != LogicalTypeId::BOOLEAN) {
 		// Don't misrepresent non-scalar defaults as JSON text.
 		return string();
 	}
+	auto text = StringUtil::Lower(value.ToString());
+	return text == "nan" || text == "inf" || text == "-inf" ? string() : text;
 }
 
 //! DESCRIPTION, EXAMPLE and DEPRECATED of a PARAM, as members after another one.
@@ -730,8 +686,8 @@ string ParamSchema(LogicalType type, const QuackapiParamSpec *spec, bool text_wi
 	const bool variant = type.id() == LogicalTypeId::VARIANT;
 	// JSON in a query, header or form is text that spells it. In a JSON body it is any value.
 	auto schema = variant                          ? VariantToOas(spec, text_wire)
-	              : text_wire && type.IsJSONType() ? ParamTypeToOas(LogicalType::VARCHAR, schemas)
-	                                               : ParamTypeToOas(type, schemas);
+	              : text_wire && type.IsJSONType() ? string("{\"type\":\"string\"}")
+	                                               : DuckTypeToOas(type, schemas);
 	if (!spec) {
 		return schema;
 	}
@@ -761,6 +717,17 @@ static const char *const JOB_ACCEPTED_SCHEMA =
 
 namespace {
 
+//! The API key schemes with a key that has a quota, in lower case.
+std::set<string> QuotaSchemes(QuackapiState &state) {
+	std::set<string> schemes;
+	for (auto &key : state.ApiKeys().Snapshot()) {
+		if (key.quota_period != QuackapiQuotaPeriod::NONE && key.revoked_at == 0) {
+			schemes.insert(StringUtil::Lower(key.auth_name));
+		}
+	}
+	return schemes;
+}
+
 //! What the operations of one document share.
 struct OasDocument {
 	OasDocument(DatabaseInstance &db, const QuackapiApiInfo &info, bool inline_types)
@@ -772,15 +739,10 @@ struct OasDocument {
 		if (auth.kind != QuackapiAuthKind::API_KEY) {
 			return false;
 		}
-		if (!quotas_known) {
-			quotas_known = true;
-			for (auto &key : state.ApiKeys().Snapshot()) {
-				if (key.quota_period != QuackapiQuotaPeriod::NONE && key.revoked_at == 0) {
-					quota_schemes.insert(key.auth_name);
-				}
-			}
+		if (!quota_schemes) {
+			quota_schemes = make_uniq<std::set<string>>(QuotaSchemes(state));
 		}
-		return quota_schemes.count(auth.name) > 0;
+		return quota_schemes->count(StringUtil::Lower(auth.name)) > 0;
 	}
 
 	//! An error that quackapi answers, in the server's error format. `schema` is its body in the other format, by name
@@ -803,9 +765,8 @@ struct OasDocument {
 	OasSchemas schemas;
 
 private:
-	//! The API key schemes with a key that has a quota.
-	case_insensitive_set_t quota_schemes;
-	bool quotas_known = false;
+	//! Read when the first API key scheme comes up.
+	unique_ptr<std::set<string>> quota_schemes;
 };
 
 //! GET /jobs/{job_id} and GET /jobs/{job_id}/result, which exist once a route has ASYNC. `security` lists the schemes
@@ -1121,17 +1082,10 @@ private:
 		}
 		for (auto &name : ClientParameters(false)) {
 			auto spec = FindSpec(name);
-			string place = "query";
-			auto wire_name = name;
-			if (spec && spec->source == QuackapiParamSource::HEADER) {
-				place = "header";
-				wire_name = WireName(*spec);
-			} else if (spec && spec->source == QuackapiParamSource::COOKIE) {
-				place = "cookie";
-				wire_name = WireName(*spec);
-			} else if (spec && !spec->external_name.empty()) {
-				wire_name = spec->external_name;
-			}
+			const bool header = spec && spec->source == QuackapiParamSource::HEADER;
+			const bool cookie = spec && spec->source == QuackapiParamSource::COOKIE;
+			const auto place = header ? "header" : cookie ? "cookie" : "query";
+			const auto wire_name = header || cookie || (spec && !spec->external_name.empty()) ? WireName(*spec) : name;
 			const bool required = !(spec && spec->has_default) && !IsVariantBodyField(spec);
 			result.push_back(Parameter(wire_name, place, required, ParamNotes(spec, ParameterDescription(name, spec)),
 			                           ParamSchema(ExpectedType(name), spec, true, schemas)));
@@ -1662,14 +1616,8 @@ static string OtherDefinitions(DatabaseInstance &db) {
 	for (auto &handler : state.SnapshotErrorHandlers()) {
 		result += " " + handler.name;
 	}
-	std::set<string> quotas;
-	for (auto &key : state.ApiKeys().Snapshot()) {
-		if (key.quota_period != QuackapiQuotaPeriod::NONE && key.revoked_at == 0) {
-			quotas.insert(JsonString(key.auth_name));
-		}
-	}
-	for (auto &scheme : quotas) {
-		result += scheme;
+	for (auto &scheme : QuotaSchemes(state)) {
+		result += JsonString(scheme);
 	}
 	return result;
 }

@@ -56,7 +56,6 @@ constexpr int MCP_INTERNAL_ERROR = -32603;
 constexpr int MCP_HEADER_MISMATCH = -32020;
 constexpr int MCP_UNSUPPORTED_VERSION = -32022;
 
-//! Numbers stay as the text the client sent, so a DECIMAL or a 64-bit ID reaches the route unchanged.
 string Quote(const string &text) {
 	return "\"" + QuackapiJsonEscape(text) + "\"";
 }
@@ -328,24 +327,14 @@ string QuackapiMcpToolError(const QuackapiRoute &route) {
 }
 
 bool QuackapiMcpEnabled(QuackapiState &state) {
-	bool has_tool = false;
 	const auto routes = state.LiveRoutes();
-	for (auto &route : *routes) {
-		if (route.pattern == QUACKAPI_MCP_PATH) {
-			return false;
-		}
-		has_tool = has_tool || !route.mcp_description.empty();
-	}
-	if (!has_tool) {
-		return false;
-	}
 	const auto streams = state.LiveStreams();
-	for (auto &stream : *streams) {
-		if (stream.pattern == QUACKAPI_MCP_PATH) {
-			return false;
-		}
-	}
-	return true;
+	return std::any_of(routes->begin(), routes->end(),
+	                   [](const QuackapiRoute &route) { return !route.mcp_description.empty(); }) &&
+	       std::none_of(routes->begin(), routes->end(),
+	                    [](const QuackapiRoute &route) { return route.pattern == QUACKAPI_MCP_PATH; }) &&
+	       std::none_of(streams->begin(), streams->end(),
+	                    [](const QuackapiStream &stream) { return stream.pattern == QUACKAPI_MCP_PATH; });
 }
 
 bool QuackapiMcpServer::HandleMetadata(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
@@ -456,9 +445,8 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 	return ran_route;
 }
 
-bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, void *message,
+bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, yyjson_val *root,
                                       quackapi_httplib::Response &res) {
-	auto root = static_cast<yyjson_val *>(message);
 	auto id_value = yyjson_obj_get(root, "id");
 	const bool id_usable = yyjson_is_str(id_value) || yyjson_is_raw(id_value);
 	const string id = id_usable ? QuackapiWriteJson(id_value) : "null";
