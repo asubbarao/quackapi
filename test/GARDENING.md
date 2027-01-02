@@ -49,17 +49,6 @@ Before deleting something that looks odd, look up its history (`git log -S'text'
 One trap hid two broken tests for weeks: DuckDB's test runner reports a file as *skipped* when a statement fails with a
 message that contains "HTTP". CI sets `DUCKDB_TEST_CONFIG` to [sql_errors_fail.json](sql_errors_fail.json) against it.
 
-## When the next round is due
-
-When 3,000 lines of code were added in `src/` and `test/` since the last round, not by the calendar. This prints how many
-there are, and the number of files; `COMMIT` is where main stood after the last round, the newest entry in the log below:
-
-```sh
-gh api "repos/asubbarao/quackapi/compare/COMMIT...main" --jq '[([.files[]|select(.filename|test("^(src|test)/.*[.](cpp|hpp|test|py|sql|sh)$"))|.additions]|add // 0), (.files|length)]'
-```
-
-GitHub lists at most 300 files, so 300 means due as well.
-
 ## Log
 
 ### 2027-01-02, round 1
