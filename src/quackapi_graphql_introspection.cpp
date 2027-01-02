@@ -39,9 +39,9 @@ private:
 		for (auto &field : selected.selections) {
 			out += separator;
 			separator = ",";
-			out += QuackapiQuoteJson(field.key) + ":";
+			out += GraphqlQuoteJson(field.key) + ":";
 			if (field.field->kind == GraphqlFieldKind::TYPENAME) {
-				out += QuackapiQuoteJson(field.parent);
+				out += GraphqlQuoteJson(field.parent);
 			} else {
 				write(field);
 			}
@@ -60,7 +60,7 @@ private:
 	}
 
 	void Text(const string &text) {
-		out += text.empty() ? "null" : QuackapiQuoteJson(text);
+		out += text.empty() ? "null" : GraphqlQuoteJson(text);
 	}
 
 	void SchemaField(const GraphqlSelected &selected) {

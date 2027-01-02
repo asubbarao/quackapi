@@ -30,7 +30,7 @@ l {"type":["array","null"],"items":{"type":["integer","null"]}}
 s {"type":["object","null"],"properties":{"a":{"type":["string","null"]}}}
 m {"type":["object","null"],"additionalProperties":{"type":["integer","null"]}}
 j {}
-h {"type":["integer","null"],"format":"bigint"}
+h {"type":["integer","null"]}
 a {"type":["array","null"],"items":{"type":["integer","null"]},"minItems":2,"maxItems":2}
 t {"type":["array","null"],"prefixItems":[{"type":["integer","null"]},{"type":["string","null"]}]}
 

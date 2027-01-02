@@ -192,8 +192,9 @@ private:
 
 //! Whether a route may run, decided once per route.
 struct RouteDecision {
-	//! Why it may not. No outcome: it runs.
-	Verdict refusal;
+	bool run = false;
+	string outcome;
+	string detail;
 	//! Safe to send twice.
 	bool repeatable = false;
 };
@@ -350,8 +351,11 @@ unique_ptr<GlobalTableFunctionState> ReplayInit(ClientContext &context, TableFun
 	return std::move(state);
 }
 
-RouteDecision Refuse(string detail, string outcome = "skipped") {
-	return {{std::move(outcome), std::move(detail)}};
+RouteDecision Refuse(string detail) {
+	RouteDecision decision;
+	decision.outcome = "skipped";
+	decision.detail = std::move(detail);
+	return decision;
 }
 
 RouteDecision DecideHandler(const ReplayBindData &bind_data, ReplayState &state, Connection &requests,
@@ -368,7 +372,10 @@ RouteDecision DecideHandler(const ReplayBindData &bind_data, ReplayState &state,
 		plan.detail = error;
 	}
 	if (plan.status == QuackapiPlanStatus::BROKEN) {
-		return Refuse(subject + plan.detail, "broken");
+		RouteDecision decision;
+		decision.outcome = "broken";
+		decision.detail = subject + plan.detail;
+		return decision;
 	}
 	if (plan.status == QuackapiPlanStatus::UNKNOWN) {
 		return Refuse(subject + plan.detail);
@@ -397,8 +404,11 @@ RouteDecision DecideHandler(const ReplayBindData &bind_data, ReplayState &state,
 			}
 		}
 	}
+	RouteDecision decision;
+	decision.run = true;
 	// Trusted or not, a function that DuckDB cannot vouch for is called once.
-	return {{}, plan.read_only && plan.outside_functions.empty()};
+	decision.repeatable = plan.read_only && plan.outside_functions.empty();
+	return decision;
 }
 
 //! The route and every middleware around it.
@@ -411,7 +421,9 @@ RouteDecision Decide(const ReplayBindData &bind_data, ReplayState &state, Databa
 		return Refuse("IDEMPOTENT: it would answer from, or add to, the answers kept for clients");
 	}
 	Connection requests(db);
-	RouteDecision decision {{}, true};
+	RouteDecision decision;
+	decision.run = true;
+	decision.repeatable = true;
 	for (auto &handler : QuackapiRegisteredHandlers(db)) {
 		const bool applies = handler.kind == "route" ? handler.name == route.name
 		                                             : handler.kind == "middleware" &&
@@ -421,7 +433,7 @@ RouteDecision Decide(const ReplayBindData &bind_data, ReplayState &state, Databa
 			continue;
 		}
 		auto part = DecideHandler(bind_data, state, requests, handler);
-		if (!part.refusal.outcome.empty()) {
+		if (!part.run) {
 			return part;
 		}
 		decision.repeatable = decision.repeatable && part.repeatable;
@@ -544,11 +556,12 @@ void ReplayOne(DatabaseInstance &db, const ReplayBindData &bind_data, ReplayStat
 				known = state.decisions.emplace(key, Decide(bind_data, state, db, route)).first;
 			}
 			decision = known->second;
-			return decision.refusal.outcome.empty();
+			return decision.run;
 		};
 		answer = Send(db, state.nesting, replayed);
 		if (replayed.refused) {
-			verdict = decision.refusal.outcome.empty() ? Verdict {"skipped", "is a stream now"} : decision.refusal;
+			verdict = {decision.outcome.empty() ? "skipped" : decision.outcome,
+			           decision.detail.empty() ? "is a stream now" : decision.detail};
 			answer = Answer();
 		} else {
 			verdict = CompareAnswers(bind_data, recorded, answer);

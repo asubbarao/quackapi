@@ -27,6 +27,13 @@ namespace {
 //! The answer of a run is kept up to this size. A longer one belongs in a table, which the SQL itself can write.
 constexpr idx_t MAX_KEPT_ANSWER = 65536;
 
+unique_ptr<QueryResult> Checked(unique_ptr<QueryResult> result) {
+	if (result->HasError()) {
+		result->ThrowError();
+	}
+	return result;
+}
+
 //! One try at a job.
 struct QueueRun {
 	//! 0 when it was stopped before it had an answer.
@@ -58,11 +65,11 @@ struct QueueRun {
 void KeepRun(DatabaseInstance &db, const QuackapiDelivery &delivery, const QueueRun &run) {
 	QuackapiEnsureQueueRunsTable(db);
 	Connection con(db);
-	QuackapiChecked(con.Query("INSERT INTO quackapi_queue_runs SELECT ?, ?, ?, ?::TIMESTAMPTZ, ?, ?, ?, ?",
-	                          Value::BIGINT(delivery.job_id), Value(delivery.queue.name),
-	                          Value::INTEGER(delivery.attempt), run.started_at, run.elapsed_ms,
-	                          run.status == 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(run.status),
-	                          QuackapiTextOrNull(run.error), run.answer));
+	Checked(con.Query("INSERT INTO quackapi_queue_runs SELECT ?, ?, ?, ?::TIMESTAMPTZ, ?, ?, ?, ?",
+	                  Value::BIGINT(delivery.job_id), Value(delivery.queue.name), Value::INTEGER(delivery.attempt),
+	                  run.started_at, run.elapsed_ms,
+	                  run.status == 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(run.status),
+	                  run.error.empty() ? Value(LogicalType::VARCHAR) : Value(run.error), run.answer));
 }
 
 } // namespace
@@ -72,15 +79,15 @@ void QuackapiEnsureQueueRunsTable(DatabaseInstance &db) {
 	if (con.TableInfo("quackapi_queue_runs")) {
 		return;
 	}
-	QuackapiChecked(
-	    con.Query("CREATE TABLE IF NOT EXISTS quackapi_queue_runs (job_id BIGINT NOT NULL, queue VARCHAR NOT NULL, "
-	              "attempt INTEGER NOT NULL, started_at TIMESTAMPTZ, elapsed_ms DOUBLE, status INTEGER, "
-	              "error VARCHAR, answer VARCHAR)"));
+	Checked(con.Query("CREATE TABLE IF NOT EXISTS quackapi_queue_runs (job_id BIGINT NOT NULL, queue VARCHAR NOT NULL, "
+	                  "attempt INTEGER NOT NULL, started_at TIMESTAMPTZ, elapsed_ms DOUBLE, status INTEGER, "
+	                  "error VARCHAR, answer VARCHAR)"));
 }
 
 void QuackapiJobRunner::RunSqlJob(const shared_ptr<DatabaseInstance> &db,
                                   const std::shared_ptr<QuackapiJobLease> &lease, QuackapiLaneTurn &turn) {
 	const auto &delivery = lease->delivery;
+	const LeaseEnd end {*this, lease};
 	QueueRun run;
 	const bool started = !lease->Stopped();
 	if (started) {
@@ -103,25 +110,28 @@ void QuackapiJobRunner::RunSqlJob(const shared_ptr<DatabaseInstance> &db,
 			const bool may_begin =
 			    StringUtil::Contains(text, "begin") || StringUtil::Contains(text, "start transaction");
 			// The table form, which needs none of DuckDB's threads while its SQL waits.
-			const auto receipts = QuackapiRows(*QuackapiChecked(con.Query(StringUtil::Format(
+			auto receipt = Checked(con.Query(StringUtil::Format(
 			    "SELECT status, started_at, elapsed_ms, error, body FROM quackapi_selfdispatch([%s%s], timeout_ms := "
 			    "%lld, params := {job_id: %lld::BIGINT, attempt: %d})",
 			    QuackapiQuoteLiteral(delivery.payload), may_begin ? ", 'COMMIT'" : "",
 			    static_cast<long long>(delivery.queue.timeout_ms), static_cast<long long>(delivery.job_id),
-			    delivery.attempt))));
-			auto &receipt = receipts[0];
-			run.status = receipt[0].GetValue<int32_t>();
-			run.started_at = receipt[1];
-			run.elapsed_ms = receipt[2];
-			run.error = receipt[3].IsNull() ? string() : receipt[3].GetValue<string>();
-			if (run.Succeeded() && !receipt[4].IsNull() && StringValue::Get(receipt[4]).size() <= MAX_KEPT_ANSWER) {
-				run.answer = receipt[4];
+			    delivery.attempt)));
+			auto get = [&](idx_t column) {
+				return receipt->Collection().GetValue(column, 0);
+			};
+			run.status = get(0).GetValue<int32_t>();
+			run.started_at = get(1);
+			run.elapsed_ms = get(2);
+			run.error = get(3).IsNull() ? string() : get(3).GetValue<string>();
+			if (run.Succeeded() && !get(4).IsNull() && StringValue::Get(get(4)).size() <= MAX_KEPT_ANSWER) {
+				run.answer = get(4);
 			}
 			if (may_begin && run.Succeeded()) {
-				auto &commit = receipts[1];
-				if (!commit[3].IsNull() && !StringUtil::Contains(commit[3].ToString(), "no transaction is active")) {
-					run.status = commit[0].GetValue<int32_t>();
-					run.error = commit[3].ToString();
+				const auto commit_error = receipt->Collection().GetValue(3, 1);
+				if (!commit_error.IsNull() &&
+				    !StringUtil::Contains(commit_error.ToString(), "no transaction is active")) {
+					run.status = receipt->Collection().GetValue(0, 1).GetValue<int32_t>();
+					run.error = commit_error.ToString();
 				}
 			}
 		} catch (const std::exception &ex) {
@@ -142,38 +152,33 @@ void QuackapiJobRunner::RunSqlJob(const shared_ptr<DatabaseInstance> &db,
 	if (lease->Lost()) {
 		return;
 	}
-	const auto error = Conclude(*lease, [&]() {
-		// One that stops the server has done that. It would do it again after each restart.
-		if (run.Succeeded() || (started && lease->Stopped() &&
-		                        StringUtil::Contains(StringUtil::Lower(delivery.payload), "quackapi_stop"))) {
-			QuackapiFinishJob(*db, delivery, nullptr);
-		} else if (lease->Stopped()) {
-			GiveBack(*db, delivery, started);
-		} else {
-			QuackapiFailJob(*db, delivery, run.RetryHelps(), run.error);
-		}
-	});
-	if (!error.empty()) {
+	string error;
+	const bool written = Conclude(
+	    *lease,
+	    [&]() {
+		    // One that stops the server has done that. It would do it again after each restart.
+		    if (run.Succeeded() || (started && lease->Stopped() &&
+		                            StringUtil::Contains(StringUtil::Lower(delivery.payload), "quackapi_stop"))) {
+			    QuackapiFinishJob(*db, delivery, nullptr);
+		    } else if (lease->Stopped()) {
+			    GiveBack(*db, delivery, started);
+		    } else {
+			    QuackapiFailJob(*db, delivery, run.RetryHelps(), run.error);
+		    }
+	    },
+	    error);
+	if (!written) {
 		fprintf(stderr, "quackapi: could not write down how job %lld of queue %s ended: %s\n",
 		        static_cast<long long>(delivery.job_id), delivery.queue.name.c_str(), error.c_str());
 	}
 }
 
-quackapi_time_t QuackapiJobRunner::StartSqlJobs(const shared_ptr<DatabaseInstance> &db,
-                                                std::vector<std::unique_ptr<SqlRun>> &runs) {
-	for (auto run = runs.begin(); run != runs.end();) {
-		if ((*run)->ended) {
-			(*run)->thread.join();
-			run = runs.erase(run);
-		} else {
-			++run;
-		}
-	}
-	auto next = quackapi_time_t::max();
+std::chrono::steady_clock::time_point QuackapiJobRunner::StartSqlJobs(const shared_ptr<DatabaseInstance> &db,
+                                                                      std::vector<std::unique_ptr<SqlRun>> &runs) {
+	auto next = std::chrono::steady_clock::time_point::max();
 	auto &state = QuackapiState::Get(*db);
 	// quackapi_selfdispatch refuses all SQL then. The jobs wait, and use up no attempts.
-	const bool refused =
-	    !state.Snapshot<QuackapiRowAccessBinding>().empty() || !state.Snapshot<QuackapiMaskingBinding>().empty();
+	const bool refused = !state.SnapshotRowAccessBindings().empty() || !state.SnapshotMaskingBindings().empty();
 	if (refused) {
 		return next;
 	}
@@ -185,7 +190,7 @@ quackapi_time_t QuackapiJobRunner::StartSqlJobs(const shared_ptr<DatabaseInstanc
 			condition += " AND id NOT IN (SELECT job_id FROM quackapi_async_jobs)";
 		}
 	}
-	auto queues = state.Snapshot<QuackapiQueue>();
+	auto queues = state.SnapshotQueues();
 	const auto last = std::find_if(queues.begin(), queues.end(),
 	                               [&](const QuackapiQueue &queue) { return queue.name == last_sql_queue; });
 	if (last != queues.end()) {
@@ -219,7 +224,7 @@ quackapi_time_t QuackapiJobRunner::StartSqlJobs(const shared_ptr<DatabaseInstanc
 		if (gate && wanted > 0) {
 			// Others use the lane too, so no more turns are taken than there are jobs, even for a moment.
 			Connection con(*db);
-			auto waiting = QuackapiChecked(con.Query(
+			auto waiting = Checked(con.Query(
 			    "SELECT count(*) FROM (FROM quackapi_jobs WHERE queue = " + QuackapiQuoteLiteral(queue.name) + " AND " +
 			    QuackapiJobsToClaim(*db) + " AND " + condition + " LIMIT " + std::to_string(wanted) + ")"));
 			wanted = waiting->Collection().GetValue(0, 0).GetValue<uint64_t>();
@@ -227,7 +232,7 @@ quackapi_time_t QuackapiJobRunner::StartSqlJobs(const shared_ptr<DatabaseInstanc
 		std::vector<QuackapiLaneTurn> turns;
 		while (turns.size() < wanted) {
 			if (gate) {
-				quackapi_time_t look_again;
+				std::chrono::steady_clock::time_point look_again;
 				if (!gate->TryStart(look_again)) {
 					next = std::min(next, look_again);
 					break;
@@ -282,6 +287,7 @@ quackapi_time_t QuackapiJobRunner::StartSqlJobs(const shared_ptr<DatabaseInstanc
 				turn->NotUsed();
 				for (; i < leases_taken.size(); i++) {
 					GiveBack(*db, leases_taken[i]->delivery, false);
+					Release(leases_taken[i]);
 				}
 				return std::chrono::steady_clock::now() + std::chrono::seconds(1);
 			}
@@ -295,7 +301,41 @@ quackapi_time_t QuackapiJobRunner::StartSqlJobs(const shared_ptr<DatabaseInstanc
 
 void QuackapiJobRunner::RunSqlQueues() {
 	std::vector<std::unique_ptr<SqlRun>> runs;
-	Work([&](const shared_ptr<DatabaseInstance> &db) { return StartSqlJobs(db, runs); }, true);
+	uint64_t seen = 0;
+	uint64_t seen_ended = 0;
+	while (!stopping) {
+		{
+			std::lock_guard<std::mutex> guard(signal->mutex);
+			seen = signal->count;
+			seen_ended = signal->sql_ended;
+		}
+		for (auto run = runs.begin(); run != runs.end();) {
+			if ((*run)->ended) {
+				(*run)->thread.join();
+				run = runs.erase(run);
+			} else {
+				++run;
+			}
+		}
+		auto next = std::chrono::steady_clock::time_point::max();
+		{
+			auto db = db_ptr.lock();
+			if (!db) {
+				break;
+			}
+			try {
+				next = StartSqlJobs(db, runs);
+			} catch (const std::exception &ex) {
+				fprintf(stderr, "quackapi: background worker: %s\n", ErrorData(ex).Message().c_str());
+			}
+		}
+		std::unique_lock<std::mutex> guard(signal->mutex);
+		// KeepLeases() looks for jobs that nobody announced, such as a retry that is due. The hour keeps the clock's
+		// arithmetic away from its end.
+		signal->changed.wait_until(
+		    guard, std::min(next, std::chrono::steady_clock::now() + std::chrono::hours(1)),
+		    [&]() { return stopping || signal->sql_ended != seen_ended || signal->count != seen; });
+	}
 	for (auto &run : runs) {
 		run->thread.join();
 	}
@@ -311,19 +351,28 @@ vector<vector<Value>> ListQueueRuns(ClientContext &context, const vector<Value> 
 	if (!QuackapiGetTenant(context).empty()) {
 		QuackapiThrowAnswer(403, "quackapi_queue_runs() lists the jobs of every tenant");
 	}
+	vector<vector<Value>> runs;
 	Connection con(*context.db);
 	if (!con.TableInfo("quackapi_queue_runs")) {
-		return {};
+		return runs;
 	}
 	const string only = arguments.empty() ? "true"
 	                    : arguments[0].IsNull()
 	                        ? "false"
 	                        : "lower(r.queue) = lower(" + QuackapiQuoteLiteral(StringValue::Get(arguments[0])) + ")";
-	return QuackapiRows(*QuackapiChecked(
-	    con.Query("SELECT r.job_id, r.queue, r.attempt, r.started_at, r.elapsed_ms, r.status, r.error, "
-	              "r.answer, j.payload, j.status, j.key FROM quackapi_queue_runs r LEFT JOIN "
-	              "quackapi_jobs j ON j.id = r.job_id WHERE " +
-	              only + " ORDER BY r.started_at, r.job_id, r.attempt")));
+	auto result =
+	    Checked(con.Query("SELECT r.job_id, r.queue, r.attempt, r.started_at, r.elapsed_ms, r.status, r.error, "
+	                      "r.answer, j.payload, j.status, j.key FROM quackapi_queue_runs r LEFT JOIN "
+	                      "quackapi_jobs j ON j.id = r.job_id WHERE " +
+	                      only + " ORDER BY r.started_at, r.job_id, r.attempt"));
+	for (idx_t row = 0; row < result->RowCount(); row++) {
+		vector<Value> run;
+		for (idx_t column = 0; column < result->ColumnCount(); column++) {
+			run.push_back(result->Collection().GetValue(column, row));
+		}
+		runs.push_back(std::move(run));
+	}
+	return runs;
 }
 
 } // namespace

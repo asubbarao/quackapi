@@ -1,4 +1,3 @@
-R"sql(
 -- quack_from_express routes — Express HTTP routes via sitting_duck
 -- Placeholder: __REPO__  (app root; C++ expands bare dirs to ts+js globs)
 -- Returns: method, path, handler_name, file, start_line, evidence
@@ -127,4 +126,3 @@ LEFT JOIN file_prefixes fp
   OR rb.file_path LIKE '%' || fp.source_key || '.ts'
   OR rb.file_path LIKE '%' || fp.source_key || '.js'
 ORDER BY file, start_line, method, path
-)sql"

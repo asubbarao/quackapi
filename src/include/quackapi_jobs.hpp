@@ -182,16 +182,12 @@ public:
 	void Stop();
 
 private:
-	//! Calls `look`, which does what there is to do and answers when to look again, until the server stops. It is
-	//! called earlier when there is news of a job, or with `also_when_sql_ends` of a run of RunSqlQueues() that has
-	//! ended.
-	void Work(const std::function<quackapi_time_t(const shared_ptr<DatabaseInstance> &)> &look,
-	          bool also_when_sql_ends = false);
+	void Work(const std::function<bool(const shared_ptr<DatabaseInstance> &)> &run_one);
 	void KeepLeases();
-	//! Renews the leases that are due for it.
-	void Renew(const std::vector<std::shared_ptr<QuackapiJobLease>> &held);
-	quackapi_time_t RunAsyncJob(const shared_ptr<DatabaseInstance> &db);
-	quackapi_time_t SendWebhook(const shared_ptr<DatabaseInstance> &db);
+	//! Renews the leases that are due for it. False when that failed for one.
+	bool Renew(const std::vector<std::shared_ptr<QuackapiJobLease>> &held);
+	bool RunAsyncJob(const shared_ptr<DatabaseInstance> &db);
+	bool SendWebhook(const shared_ptr<DatabaseInstance> &db);
 	//! One thread for all queues WITH (run = 'sql'). It gives each job it claims a thread of its own, because these
 	//! jobs mostly wait: for another server, a shell command or a lane.
 	void RunSqlQueues();
@@ -200,19 +196,24 @@ private:
 		std::atomic<bool> ended {false};
 	};
 	//! Starts what may start now. Returns when a lane allows the next one.
-	quackapi_time_t StartSqlJobs(const shared_ptr<DatabaseInstance> &db, std::vector<std::unique_ptr<SqlRun>> &runs);
+	std::chrono::steady_clock::time_point StartSqlJobs(const shared_ptr<DatabaseInstance> &db,
+	                                                   std::vector<std::unique_ptr<SqlRun>> &runs);
 	//! The queue after which the next look begins, so that queues in one lane take turns.
 	string last_sql_queue;
 	void RunSqlJob(const shared_ptr<DatabaseInstance> &db, const std::shared_ptr<QuackapiJobLease> &lease,
 	               QuackapiLaneTurn &turn);
 	static void GiveBack(DatabaseInstance &db, const QuackapiDelivery &delivery, bool started);
 	std::shared_ptr<QuackapiJobLease> Hold(QuackapiDelivery delivery);
-	//! Claims and holds one job of this queue that meets `condition`. Nothing when there is none.
-	std::shared_ptr<QuackapiJobLease> Claim(DatabaseInstance &db, const string &queue_name, const string &condition);
-	//! The leases that a worker still has.
-	std::vector<std::shared_ptr<QuackapiJobLease>> Held();
-	//! Calls `write` until it succeeds. Returns its last error when the lease is lost, or after some time.
-	string Conclude(const QuackapiJobLease &lease, const std::function<void()> &write);
+	void Release(const std::shared_ptr<QuackapiJobLease> &lease);
+	struct LeaseEnd {
+		QuackapiJobRunner &runner;
+		const std::shared_ptr<QuackapiJobLease> lease;
+		~LeaseEnd() {
+			runner.Release(lease);
+		}
+	};
+	//! Calls `write` until it succeeds. False when the lease is lost, or after some time; `error` is the last one.
+	bool Conclude(QuackapiJobLease &lease, const std::function<void()> &write, string &error);
 	//! Deletes what has been kept long enough.
 	void DeleteOld();
 	//! Looks after the connections to other databases (QuackapiKeptConnections::Tend).
@@ -234,8 +235,7 @@ private:
 	uint64_t leases_changed_count = 0;
 	//! Threads that may still claim a job.
 	std::atomic<idx_t> working {0};
-	//! A lease ends when its worker lets go of it.
-	std::vector<std::weak_ptr<QuackapiJobLease>> leases;
+	std::vector<std::shared_ptr<QuackapiJobLease>> leases;
 	std::vector<std::thread> threads;
 };
 

@@ -73,28 +73,22 @@ shared_ptr<const QuackapiHandlerSignature> QuackapiHandlerCache::Find(Connection
 	return entry->second;
 }
 
-template <class T>
-shared_ptr<const T> QuackapiHandlerCache::Remember(unordered_map<string, shared_ptr<const T>> &known, const string &key,
-                                                   const std::function<T()> &make) {
+shared_ptr<const QuackapiHandlerNames>
+QuackapiHandlerCache::ParameterNames(const string &sql, QuackapiHandlerNames (*scan)(const string &)) {
 	{
 		std::lock_guard<std::mutex> guard(mutex);
-		auto entry = known.find(key);
-		if (entry != known.end()) {
+		auto entry = parameter_names.find(sql);
+		if (entry != parameter_names.end()) {
 			return entry->second;
 		}
 	}
-	auto made = make_shared_ptr<const T>(make());
+	auto names = make_shared_ptr<const QuackapiHandlerNames>(scan(sql));
 	std::lock_guard<std::mutex> guard(mutex);
-	if (known.size() >= MAX_ENTRIES) {
-		known.clear();
+	if (parameter_names.size() >= MAX_ENTRIES) {
+		parameter_names.clear();
 	}
-	known[key] = made;
-	return made;
-}
-
-shared_ptr<const QuackapiHandlerNames>
-QuackapiHandlerCache::ParameterNames(const string &sql, QuackapiHandlerNames (*scan)(const string &)) {
-	return Remember<QuackapiHandlerNames>(parameter_names, sql, [&]() { return scan(sql); });
+	parameter_names[sql] = names;
+	return names;
 }
 
 shared_ptr<const QuackapiUploadFields>
@@ -107,7 +101,20 @@ QuackapiHandlerCache::UploadFields(const string &sql, const vector<string> &uplo
 		key += '\0';
 	}
 	key += sql;
-	return Remember<QuackapiUploadFields>(upload_fields, key, [&]() { return split(sql, uploads); });
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		auto entry = upload_fields.find(key);
+		if (entry != upload_fields.end()) {
+			return entry->second;
+		}
+	}
+	auto fields = make_shared_ptr<const QuackapiUploadFields>(split(sql, uploads));
+	std::lock_guard<std::mutex> guard(mutex);
+	if (upload_fields.size() >= MAX_ENTRIES) {
+		upload_fields.clear();
+	}
+	upload_fields[key] = fields;
+	return fields;
 }
 
 enum class CatalogTracking : uint8_t { VERSIONED, TIMED, NONE };

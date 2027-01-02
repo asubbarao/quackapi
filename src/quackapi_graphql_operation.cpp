@@ -171,7 +171,7 @@ private:
 		unordered_set<string> seen;
 		for (auto &field : value.fields) {
 			auto field_path = path.empty() ? field.first : path + "." + field.first;
-			auto input = GraphqlFind(named.inputs, field.first);
+			auto input = named.FindInput(field.first);
 			if (!seen.insert(field.first).second) {
 				report("There can be only one input field named " + Quote(field.first) + ".", field.second.location);
 			} else if (!input) {
@@ -368,8 +368,9 @@ private:
 	}
 
 	void CheckVariableUse(const GraphqlDefinition &operation, const VariableUse &use) {
-		auto variable = GraphqlFind(operation.variables, use.name);
-		if (!variable) {
+		auto variable = std::find_if(operation.variables.begin(), operation.variables.end(),
+		                             [&](const GraphqlVariable &entry) { return entry.name == use.name; });
+		if (variable == operation.variables.end()) {
 			Report("Variable " + Quote("$" + use.name) + " is not defined" +
 			           (operation.name.empty() ? "." : " by operation " + Quote(operation.name) + "."),
 			       use.location);
@@ -439,7 +440,7 @@ private:
 				break;
 			case GraphqlSelectionKind::FRAGMENT_SPREAD: {
 				CheckDirectives(selection.directives, "FRAGMENT_SPREAD");
-				auto fragment = GraphqlFind(document.fragments, selection.name);
+				auto fragment = document.FindFragment(selection.name);
 				if (!fragment) {
 					Report("Unknown fragment " + Quote(selection.name) + ".", selection.location);
 					break;
@@ -524,10 +525,11 @@ private:
 	                    const string &owner, GraphqlLocation location) {
 		unordered_set<string> seen;
 		for (auto &argument : arguments) {
-			auto definition = GraphqlFind(definitions, argument.name);
+			auto definition = std::find_if(definitions.begin(), definitions.end(),
+			                               [&](const GraphqlInput &input) { return input.name == argument.name; });
 			if (!seen.insert(argument.name).second) {
 				Report("There can be only one argument named " + Quote(argument.name) + ".", argument.location);
-			} else if (!definition) {
+			} else if (definition == definitions.end()) {
 				Report("Unknown argument " + Quote(argument.name) + " on " + owner + ".", argument.location);
 			} else {
 				ValueChecker checker(schema, report);
@@ -547,9 +549,11 @@ private:
 	void CheckDirectives(const vector<GraphqlDirective> &directives, const char *location) {
 		unordered_set<string> seen;
 		for (auto &directive : directives) {
-			auto definition = GraphqlFind(schema.directives, directive.name);
+			auto definition =
+			    std::find_if(schema.directives.begin(), schema.directives.end(),
+			                 [&](const GraphqlDirectiveDefinition &entry) { return entry.name == directive.name; });
 			auto name = Quote("@" + directive.name);
-			if (!definition) {
+			if (definition == schema.directives.end()) {
 				Report("Unknown directive " + name + ".", directive.location);
 				continue;
 			}
@@ -659,7 +663,7 @@ private:
 				AddSelections(type, selection.selections, groups);
 			} else if (selection.kind == GraphqlSelectionKind::FRAGMENT_SPREAD) {
 				if (groups.fragments.insert(selection.name).second) {
-					AddSelections(type, GraphqlFind(document.fragments, selection.name)->selections, groups);
+					AddSelections(type, document.FindFragment(selection.name)->selections, groups);
 				}
 			} else {
 				AddField(type, selection, groups);
@@ -705,7 +709,7 @@ private:
 			auto other = &b.fields[i].second;
 			if (b.fields[i].first != field.first) {
 				budget.Check(b.location, b.fields.size());
-				other = GraphqlFindValue(b.fields, field.first);
+				other = b.Find(field.first);
 			}
 			if (!other || !SameValue(field.second, *other)) {
 				return false;
@@ -716,8 +720,9 @@ private:
 
 	bool SameArguments(const vector<GraphqlArgument> &a, const vector<GraphqlArgument> &b) const {
 		return a.size() == b.size() && std::all_of(a.begin(), a.end(), [&](const GraphqlArgument &argument) {
-			       auto other = GraphqlFind(b, argument.name);
-			       return other && SameValue(argument.value, other->value);
+			       return std::any_of(b.begin(), b.end(), [&](const GraphqlArgument &other) {
+				       return other.name == argument.name && SameValue(argument.value, other.value);
+			       });
 		       });
 	}
 
@@ -737,9 +742,10 @@ private:
 	                                                        GraphqlLocation location) const {
 		vector<std::pair<string, GraphqlValue>> result;
 		for (auto &definition : definitions) {
-			auto argument = GraphqlFind(arguments, definition.name);
+			auto argument = std::find_if(arguments.begin(), arguments.end(),
+			                             [&](const GraphqlArgument &entry) { return entry.name == definition.name; });
 			GraphqlValue value;
-			if (argument && Coerce(argument->value, definition.type, value)) {
+			if (argument != arguments.end() && Coerce(argument->value, definition.type, value)) {
 				result.emplace_back(definition.name, std::move(value));
 			} else if (!definition.default_value.empty()) {
 				result.emplace_back(definition.name, DefaultValue(definition));
@@ -814,7 +820,7 @@ private:
 			Coerce(item, ANYTHING, result.items.back());
 		}
 		for (auto &field : value.fields) {
-			auto input = GraphqlFind(named.inputs, field.first);
+			auto input = named.FindInput(field.first);
 			auto &type = input ? input->type : ANYTHING;
 			GraphqlValue entry;
 			if (Coerce(field.second, type, entry)) {
@@ -843,12 +849,12 @@ const GraphqlDefinition &PickOperation(const GraphqlDocument &document, const st
 		}
 		return document.operations[0];
 	}
-	auto operation = GraphqlFind(document.operations, name);
-	if (!operation) {
-		throw GraphqlException("Unknown operation named " + Quote(name) + ".", GraphqlLocation(),
-		                       GRAPHQL_BAD_USER_INPUT);
+	for (auto &operation : document.operations) {
+		if (operation.name == name) {
+			return operation;
+		}
 	}
-	return *operation;
+	throw GraphqlException("Unknown operation named " + Quote(name) + ".", GraphqlLocation(), GRAPHQL_BAD_USER_INPUT);
 }
 
 unordered_map<string, GraphqlValue> CoerceVariables(const GraphqlSchema &schema, const FieldCollector &collector,
@@ -897,6 +903,15 @@ unordered_map<string, GraphqlValue> CoerceVariables(const GraphqlSchema &schema,
 }
 
 } // namespace
+
+const GraphqlValue *GraphqlSelected::Argument(const string &name) const {
+	for (auto &argument : arguments) {
+		if (argument.first == name) {
+			return &argument.second;
+		}
+	}
+	return nullptr;
+}
 
 GraphqlOperation GraphqlPrepareOperation(const GraphqlSchema &schema, const GraphqlDocument &document,
                                          const string &operation_name, const GraphqlValue &sent_variables,

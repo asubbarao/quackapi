@@ -56,6 +56,11 @@ constexpr int MCP_INTERNAL_ERROR = -32603;
 constexpr int MCP_HEADER_MISMATCH = -32020;
 constexpr int MCP_UNSUPPORTED_VERSION = -32022;
 
+//! Numbers stay as the text the client sent, so a DECIMAL or a 64-bit ID reaches the route unchanged.
+string Quote(const string &text) {
+	return "\"" + QuackapiJsonEscape(text) + "\"";
+}
+
 bool IsLegacyVersion(const string &version) {
 	for (auto &legacy : MCP_LEGACY_VERSIONS) {
 		if (version == legacy) {
@@ -66,10 +71,10 @@ bool IsLegacyVersion(const string &version) {
 }
 
 string SupportedVersionsJson(bool with_legacy) {
-	string json = "[" + QuackapiQuoteJson(MCP_VERSION);
+	string json = "[" + Quote(MCP_VERSION);
 	if (with_legacy) {
 		for (auto &legacy : MCP_LEGACY_VERSIONS) {
-			json += "," + QuackapiQuoteJson(legacy);
+			json += "," + Quote(legacy);
 		}
 	}
 	return json + "]";
@@ -82,13 +87,12 @@ string SupportedVersionsJson(bool with_legacy) {
 string ToolJson(const QuackapiRouteCall &tool, bool read_only) {
 	string properties, required;
 	for (auto &argument : tool.arguments) {
-		properties += (properties.empty() ? "" : ",") + QuackapiQuoteJson(argument.name) + ":" + argument.schema;
+		properties += (properties.empty() ? "" : ",") + Quote(argument.name) + ":" + argument.schema;
 		if (argument.required) {
-			required += (required.empty() ? "" : ",") + QuackapiQuoteJson(argument.name);
+			required += (required.empty() ? "" : ",") + Quote(argument.name);
 		}
 	}
-	return "{\"name\":" + QuackapiQuoteJson(tool.route.name) +
-	       ",\"description\":" + QuackapiQuoteJson(tool.route.mcp_description) +
+	return "{\"name\":" + Quote(tool.route.name) + ",\"description\":" + Quote(tool.route.mcp_description) +
 	       ",\"inputSchema\":{\"type\":\"object\",\"properties\":{" + properties + "}" +
 	       (required.empty() ? string() : ",\"required\":[" + required + "]") +
 	       ",\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":" + (read_only ? "true" : "false") +
@@ -117,7 +121,7 @@ string ToolsJson(DatabaseInstance &db) {
 
 //! A tool result's members. Failures the model can act on are results with isError, not protocol errors.
 string ToolResult(const string &text, bool is_error) {
-	return "\"content\":[{\"type\":\"text\",\"text\":" + QuackapiQuoteJson(text) +
+	return "\"content\":[{\"type\":\"text\",\"text\":" + Quote(text) +
 	       "}],\"isError\":" + (is_error ? "true" : "false");
 }
 
@@ -170,7 +174,7 @@ void SetError(quackapi_httplib::Response &res, int status, const string &id, int
               const string &data = string()) {
 	SetBody(res, status,
 	        "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + std::to_string(code) +
-	            ",\"message\":" + QuackapiQuoteJson(message) + (data.empty() ? string() : ",\"data\":" + data) + "}}");
+	            ",\"message\":" + Quote(message) + (data.empty() ? string() : ",\"data\":" + data) + "}}");
 }
 
 //! Mcp-Name may arrive as =?base64?…?= when the name is not plain ASCII.
@@ -324,14 +328,24 @@ string QuackapiMcpToolError(const QuackapiRoute &route) {
 }
 
 bool QuackapiMcpEnabled(QuackapiState &state) {
+	bool has_tool = false;
 	const auto routes = state.LiveRoutes();
+	for (auto &route : *routes) {
+		if (route.pattern == QUACKAPI_MCP_PATH) {
+			return false;
+		}
+		has_tool = has_tool || !route.mcp_description.empty();
+	}
+	if (!has_tool) {
+		return false;
+	}
 	const auto streams = state.LiveStreams();
-	return std::any_of(routes->begin(), routes->end(),
-	                   [](const QuackapiRoute &route) { return !route.mcp_description.empty(); }) &&
-	       std::none_of(routes->begin(), routes->end(),
-	                    [](const QuackapiRoute &route) { return route.pattern == QUACKAPI_MCP_PATH; }) &&
-	       std::none_of(streams->begin(), streams->end(),
-	                    [](const QuackapiStream &stream) { return stream.pattern == QUACKAPI_MCP_PATH; });
+	for (auto &stream : *streams) {
+		if (stream.pattern == QUACKAPI_MCP_PATH) {
+			return false;
+		}
+	}
+	return true;
 }
 
 bool QuackapiMcpServer::HandleMetadata(const quackapi_httplib::Request &req, quackapi_httplib::Response &res) {
@@ -341,19 +355,19 @@ bool QuackapiMcpServer::HandleMetadata(const quackapi_httplib::Request &req, qua
 	}
 	vector<string> issuers, scopes;
 	for (auto &provider : sign_in.providers) {
-		const auto issuer = QuackapiQuoteJson(provider.issuer);
+		const auto issuer = Quote(provider.issuer);
 		if (std::find(issuers.begin(), issuers.end(), issuer) == issuers.end()) {
 			issuers.push_back(issuer);
 		}
 	}
 	for (auto &scope : sign_in.Scopes()) {
-		scopes.push_back(QuackapiQuoteJson(scope));
+		scopes.push_back(Quote(scope));
 	}
 	// The answer can depend on the Host header, so no cache may hand it to someone else.
 	res.set_header("Cache-Control", "no-store");
 	SetBody(res, 200,
-	        "{\"resource\":" + QuackapiQuoteJson(ResourceAddress(sign_in, req, listen_address)) +
-	            ",\"authorization_servers\":[" + StringUtil::Join(issuers, ",") + "]" +
+	        "{\"resource\":" + Quote(ResourceAddress(sign_in, req, listen_address)) + ",\"authorization_servers\":[" +
+	            StringUtil::Join(issuers, ",") + "]" +
 	            (scopes.empty() ? string() : ",\"scopes_supported\":[" + StringUtil::Join(scopes, ",") + "]") +
 	            ",\"bearer_methods_supported\":[\"header\"]}");
 	return true;
@@ -442,8 +456,9 @@ bool QuackapiMcpServer::Handle(const quackapi_httplib::Request &req, quackapi_ht
 	return ran_route;
 }
 
-bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, yyjson_val *root,
+bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, void *message,
                                       quackapi_httplib::Response &res) {
+	auto root = static_cast<yyjson_val *>(message);
 	auto id_value = yyjson_obj_get(root, "id");
 	const bool id_usable = yyjson_is_str(id_value) || yyjson_is_raw(id_value);
 	const string id = id_usable ? QuackapiWriteJson(id_value) : "null";
@@ -472,8 +487,7 @@ bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, yyjs
 	const auto requested = modern ? body_version : header_version;
 	if (modern ? requested != MCP_VERSION : !requested.empty() && !IsLegacyVersion(requested)) {
 		SetError(res, 400, id, MCP_UNSUPPORTED_VERSION, "Unsupported protocol version",
-		         "{\"supported\":" + SupportedVersionsJson(true) + ",\"requested\":" + QuackapiQuoteJson(requested) +
-		             "}");
+		         "{\"supported\":" + SupportedVersionsJson(true) + ",\"requested\":" + Quote(requested) + "}");
 		return false;
 	}
 	const auto tool_name = QuackapiJsonString(yyjson_obj_get(params, "name"));
@@ -488,8 +502,7 @@ bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, yyjs
 		}
 	}
 
-	const string server_info =
-	    "{\"name\":\"quackapi\",\"version\":" + QuackapiQuoteJson(QuackapiExtension().Version()) + "}";
+	const string server_info = "{\"name\":\"quackapi\",\"version\":" + Quote(QuackapiExtension().Version()) + "}";
 	const string cacheable =
 	    modern ? ",\"ttlMs\":" + std::to_string(MCP_LIST_TTL_MS) + ",\"cacheScope\":\"public\"" : string();
 	bool ran_route = false;
@@ -547,9 +560,8 @@ bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, yyjs
 			          cacheable;
 		} else if (!modern && method == "initialize") {
 			const auto wanted = QuackapiJsonString(yyjson_obj_get(params, "protocolVersion"));
-			members =
-			    "\"protocolVersion\":" + QuackapiQuoteJson(IsLegacyVersion(wanted) ? wanted : MCP_LEGACY_VERSIONS[0]) +
-			    ",\"capabilities\":{\"tools\":{}},\"serverInfo\":" + server_info;
+			members = "\"protocolVersion\":" + Quote(IsLegacyVersion(wanted) ? wanted : MCP_LEGACY_VERSIONS[0]) +
+			          ",\"capabilities\":{\"tools\":{}},\"serverInfo\":" + server_info;
 		} else if (!modern && method == "ping") {
 			members = string();
 		} else {

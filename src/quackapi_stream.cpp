@@ -26,6 +26,20 @@ const char *StreamTransportName(QuackapiStreamTransport transport) {
 	return transport == QuackapiStreamTransport::WS ? "WS" : "SSE";
 }
 
+//! CREATE [OR REPLACE] STREAM / DROP STREAM.
+struct StreamStatement {
+	static constexpr const char *FUNCTION = "quackapi_apply_stream";
+
+	bool drop = false;
+	bool or_replace = false;
+	QuackapiStream stream;
+
+	string ToString() const {
+		return (drop ? "DROP STREAM " : "CREATE STREAM ") + stream.name;
+	}
+	string Apply(ClientContext &context);
+};
+
 //! WITH (interval = 30 | '30s' | '500ms' | '1m' | '1h')
 string ParseStreamOptions(string &rest, QuackapiStream &stream) {
 	static const int64_t DAY_MS = 86400LL * 1000;
@@ -34,8 +48,8 @@ string ParseStreamOptions(string &rest, QuackapiStream &stream) {
 		if (key != "interval") {
 			return "Unknown STREAM option \"" + key + "\" — expected interval";
 		}
-		auto error = QuackapiParseDuration(value, RULE, stream.interval_ms);
-		if (!error.empty()) {
+		string error;
+		if (!QuackapiParseDuration(value, RULE, stream.interval_ms, error)) {
 			return "interval: " + error;
 		}
 		return stream.interval_ms > DAY_MS ? "interval: interval max is 24 hours" : string();
@@ -86,65 +100,91 @@ string ParseStreamAccess(string &rest, QuackapiStream &stream, QuackapiClausesSe
 //!     [CORS '<origins>'|'none']
 //!     AS <select>
 //!   DROP STREAM <name>
-string ParseStream(string &rest, QuackapiStream &stream) {
+ParserExtensionParseResult StreamDdlParse(ParserExtensionInfo *, const string &query) {
+	auto rest = QuackapiTrim(query);
+	StreamStatement statement;
+	auto &stream = statement.stream;
+	if (QuackapiConsumePrefix(rest, "DROP STREAM")) {
+		auto error = QuackapiConsumeLastName(rest, "DROP STREAM", stream.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
+		}
+		statement.drop = true;
+		return QuackapiStatement<StreamStatement>::Parsed(std::move(statement));
+	}
+	if (!QuackapiConsumeCreate(rest, "STREAM", statement.or_replace)) {
+		return ParserExtensionParseResult();
+	}
+
+	// <name> <METHOD>
+	auto name_error = QuackapiConsumeName(rest, "CREATE STREAM", stream.name);
+	if (!name_error.empty()) {
+		return ParserExtensionParseResult(name_error);
+	}
 	if (rest.empty()) {
-		return "CREATE STREAM <name> GET | WS '<path>' AS <select>";
+		return ParserExtensionParseResult("CREATE STREAM <name> GET | WS '<path>' AS <select>");
 	}
 	if (!QuackapiIsDashedName(stream.name)) {
-		return "Stream name must be an identifier ([A-Za-z0-9_-]+)";
+		return ParserExtensionParseResult("Stream name must be an identifier ([A-Za-z0-9_-]+)");
 	}
 	auto method = StringUtil::Upper(QuackapiConsumeToken(rest));
 	if (rest.empty()) {
-		return "Expected GET or WS '<path>' after stream name";
+		return ParserExtensionParseResult("Expected GET or WS '<path>' after stream name");
 	}
 	if (method == "WEBSOCKET") {
 		method = "WS";
 	}
 	if (method == "WSS") {
-		return "Use WS: wss:// is TLS in front of the same WebSocket stream";
+		return ParserExtensionParseResult("Use WS: wss:// is TLS in front of the same WebSocket stream");
 	}
 	if (method != "GET" && method != "WS") {
-		return "CREATE STREAM supports GET (Server-Sent Events) or WS (WebSocket). "
-		       "Unknown method \"" +
-		       method + "\"";
+		return ParserExtensionParseResult("CREATE STREAM supports GET (Server-Sent Events) or WS (WebSocket). "
+		                                  "Unknown method \"" +
+		                                  method + "\"");
 	}
 	stream.method = method;
 	stream.transport = method == "WS" ? QuackapiStreamTransport::WS : QuackapiStreamTransport::SSE;
 
 	if (!QuackapiConsumeQuoted(rest, stream.pattern)) {
-		return "Expected quoted '<path>' after " + method;
+		return ParserExtensionParseResult("Expected quoted '<path>' after " + method);
 	}
 	// A stream in a group may leave the slash out, as a route may; checked again at CREATE.
 	if (stream.pattern.empty()) {
-		return "Stream path must start with '/'";
+		return ParserExtensionParseResult("Stream path must start with '/'");
 	}
 	QuackapiClausesSeen seen;
 	auto access_error = ParseStreamAccess(rest, stream, seen);
 	if (!access_error.empty()) {
-		return access_error;
+		return ParserExtensionParseResult(access_error);
 	}
 	if (QuackapiConsumeKeyword(rest, "WITH")) {
 		auto error = ParseStreamOptions(rest, stream);
 		if (!error.empty()) {
-			return error;
+			return ParserExtensionParseResult(error);
 		}
 		access_error = ParseStreamAccess(rest, stream, seen);
 		if (!access_error.empty()) {
-			return access_error;
+			return ParserExtensionParseResult(access_error);
 		}
 	}
 	if (!QuackapiConsumeKeyword(rest, "AS")) {
-		return QuackapiUnexpectedClause(rest, "CREATE STREAM");
+		return ParserExtensionParseResult(QuackapiUnexpectedClause(rest, "CREATE STREAM"));
 	}
 	if (rest.empty()) {
-		return "Expected AS <select> in CREATE STREAM";
+		return ParserExtensionParseResult("Expected AS <select> in CREATE STREAM");
 	}
 	stream.handler_sql = rest;
-	return string();
+	return QuackapiStatement<StreamStatement>::Parsed(std::move(statement));
 }
 
-string CreateStream(ClientContext &context, QuackapiStream &stream, bool or_replace) {
+string StreamStatement::Apply(ClientContext &context) {
 	auto &state = QuackapiState::Get(*context.db);
+	if (drop) {
+		if (!state.DropStream(stream.name)) {
+			throw InvalidInputException("Stream \"%s\" does not exist", stream.name);
+		}
+		return StringUtil::Format("Dropped stream %s", stream.name);
+	}
 	if (!stream.group_name.empty()) {
 		QuackapiJoinGroup(state, stream);
 	} else if (stream.pattern[0] != '/') {
@@ -156,7 +196,7 @@ string CreateStream(ClientContext &context, QuackapiStream &stream, bool or_repl
 	if (prepared->HasError()) {
 		throw InvalidInputException("Invalid handler SQL for stream \"%s\": %s", stream.name, prepared->GetError());
 	}
-	state.Add(stream, or_replace);
+	state.AddStream(stream, or_replace);
 	auto message = StringUtil::Format("Stream %s: %s %s %s", stream.name, stream.method, stream.pattern,
 	                                  StreamTransportName(stream.transport));
 	if (stream.interval_ms > 0) {
@@ -168,7 +208,7 @@ string CreateStream(ClientContext &context, QuackapiStream &stream, bool or_repl
 } // namespace
 
 ParserExtension StreamDdlParserExtension() {
-	return QuackapiNamedStatement<QuackapiStream, ParseStream, CreateStream>::Extension();
+	return QuackapiStatement<StreamStatement>::Extension<StreamDdlParse>();
 }
 
 void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
@@ -186,7 +226,7 @@ void RegisterQuackapiStreamFunctions(ExtensionLoader &loader) {
 	                              {"cors", LogicalType::VARCHAR},
 	                              {"auth_optional", LogicalType::BOOLEAN}},
 	                             [](ClientContext &context, const vector<Value> &) {
-		                             return QuackapiState::Get(*context.db).Snapshot<QuackapiStream>();
+		                             return QuackapiState::Get(*context.db).SnapshotStreams();
 	                             },
 	                             [](const QuackapiStream &stream) -> vector<Value> {
 		                             return {Value(stream.name),

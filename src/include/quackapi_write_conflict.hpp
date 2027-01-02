@@ -8,8 +8,6 @@
 
 namespace duckdb {
 
-class LogicalGet;
-
 class Connection;
 class ErrorData;
 class QueryResult;
@@ -17,10 +15,6 @@ class QueryResult;
 //! What a client reads when its request still met a write conflict after the last run.
 constexpr const char *QUACKAPI_WRITE_CONFLICT_DETAIL =
     "Another request was writing the same data at the same time. Send this request again";
-
-//! Whether a scan gives the same rows again within one state of the database: a table, or a table function of its
-//! arguments alone.
-bool QuackapiScanIsRepeatable(const LogicalGet &get);
 
 //! True when DuckDB rolled the statement back because another transaction changed the same data first, or
 //! because another transaction held an attached SQLite file.

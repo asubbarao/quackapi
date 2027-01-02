@@ -24,9 +24,7 @@ struct GraphqlSelected {
 	vector<GraphqlSelected> selections;
 	GraphqlLocation location;
 
-	const GraphqlValue *Argument(const string &name) const {
-		return GraphqlFindValue(arguments, name);
-	}
+	const GraphqlValue *Argument(const string &name) const;
 };
 
 struct GraphqlOperation {

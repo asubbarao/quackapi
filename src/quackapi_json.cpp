@@ -42,11 +42,12 @@ string QuackapiMergeJson(const string &json, const string &patch) {
 	                                                                    yyjson_mut_doc_free);
 	auto merged = yyjson_merge_patch(doc.get(), original.Root(), change.Root());
 	yyjson_mut_doc_set_root(doc.get(), merged);
-	string result;
-	if (!QuackapiWriteJson(doc.get(), result)) {
+	size_t length = 0;
+	std::unique_ptr<char, decltype(&free)> text(yyjson_mut_write(doc.get(), 0, &length), free);
+	if (!text) {
 		throw InternalException("Failed to write merged JSON");
 	}
-	return result;
+	return string(text.get(), length);
 }
 
 QuackapiJsonDocument QuackapiReadJson(const string &text) {
@@ -61,32 +62,9 @@ string QuackapiWriteJson(duckdb_yyjson::yyjson_val *value) {
 	return text ? string(text.get(), size) : string("null");
 }
 
-bool QuackapiWriteJson(duckdb_yyjson::yyjson_mut_doc *document, string &result) {
-	size_t size = 0;
-	std::unique_ptr<char, decltype(&free)> text(
-	    duckdb_yyjson::yyjson_mut_write(document, duckdb_yyjson::YYJSON_WRITE_NOFLAG, &size), free);
-	if (!text) {
-		return false;
-	}
-	result.assign(text.get(), size);
-	return true;
-}
-
 string QuackapiJsonString(duckdb_yyjson::yyjson_val *value) {
 	using namespace duckdb_yyjson; // NOLINT
 	return yyjson_is_str(value) ? string(yyjson_get_str(value), yyjson_get_len(value)) : string();
-}
-
-string QuackapiJsonString(duckdb_yyjson::yyjson_mut_val *value) {
-	using namespace duckdb_yyjson; // NOLINT
-	return yyjson_mut_is_str(value) ? string(yyjson_mut_get_str(value), yyjson_mut_get_len(value)) : string();
-}
-
-void QuackapiSetJsonString(duckdb_yyjson::yyjson_mut_doc *document, duckdb_yyjson::yyjson_mut_val *value,
-                           const string &text) {
-	using namespace duckdb_yyjson; // NOLINT
-	auto copy = yyjson_mut_strncpy(document, text.data(), text.size());
-	yyjson_mut_set_strn(value, yyjson_mut_get_str(copy), text.size());
 }
 
 vector<duckdb_yyjson::yyjson_val *> QuackapiSchemasInPlace(duckdb_yyjson::yyjson_doc *document,

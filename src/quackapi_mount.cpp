@@ -303,6 +303,19 @@ public:
 	bool ends_by_closing = false;
 };
 
+struct MountStatement {
+	static constexpr const char *FUNCTION = "quackapi_apply_mount";
+
+	bool drop = false;
+	bool or_replace = false;
+	QuackapiMount mount;
+
+	string ToString() const {
+		return (drop ? "DROP MOUNT " : "CREATE MOUNT ") + mount.name;
+	}
+	string Apply(ClientContext &context);
+};
+
 //! Returns an error message, or an empty string.
 string CheckTarget(const string &target) {
 	const auto host = StringUtil::StartsWith(target, "http://") ? target.substr(7) : string();
@@ -330,11 +343,6 @@ bool ConsumeComma(string &rest) {
 	return true;
 }
 
-//! Grammar:
-//!   CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]' [, ...]
-//!     [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scopes>'] [CORS '<origins>'|'none']
-//!     [WITH (header = '<name>: <value>' [, ...], forward_credential = true, health = '<path>')];
-//!   DROP MOUNT <name>;
 string ParseMount(string &rest, QuackapiMount &mount) {
 	if (!QuackapiConsumeKeyword(rest, "AT") || !QuackapiConsumeQuoted(rest, mount.path)) {
 		return "CREATE MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]' [, ...]";
@@ -416,8 +424,44 @@ string ParseMount(string &rest, QuackapiMount &mount) {
 	return "";
 }
 
-string CreateMount(ClientContext &context, QuackapiMount &mount, bool or_replace) {
-	QuackapiState::Get(*context.db).Add(mount, or_replace);
+//! Grammar:
+//!   CREATE [OR REPLACE] MOUNT <name> AT '<path>' TO 'http://<host>[:<port>][/<path>]' [, ...]
+//!     [REQUIRE <auth> [OPTIONAL]] [SCOPE '<scopes>'] [CORS '<origins>'|'none']
+//!     [WITH (header = '<name>: <value>' [, ...], forward_credential = true, health = '<path>')];
+//!   DROP MOUNT <name>;
+ParserExtensionParseResult MountParse(ParserExtensionInfo *, const string &query) {
+	auto rest = QuackapiTrim(query);
+	MountStatement statement;
+	if (QuackapiConsumePrefix(rest, "DROP MOUNT")) {
+		auto error = QuackapiConsumeLastName(rest, "DROP MOUNT", statement.mount.name);
+		if (!error.empty()) {
+			return ParserExtensionParseResult(error);
+		}
+		statement.drop = true;
+		return QuackapiStatement<MountStatement>::Parsed(std::move(statement));
+	}
+	if (!QuackapiConsumeCreate(rest, "MOUNT", statement.or_replace)) {
+		return ParserExtensionParseResult();
+	}
+	auto error = QuackapiConsumeName(rest, "CREATE MOUNT", statement.mount.name);
+	if (error.empty()) {
+		error = ParseMount(rest, statement.mount);
+	}
+	if (!error.empty()) {
+		return ParserExtensionParseResult(error);
+	}
+	return QuackapiStatement<MountStatement>::Parsed(std::move(statement));
+}
+
+string MountStatement::Apply(ClientContext &context) {
+	auto &state = QuackapiState::Get(*context.db);
+	if (drop) {
+		if (!state.DropMount(mount.name)) {
+			throw InvalidInputException("Mount \"%s\" does not exist", mount.name);
+		}
+		return StringUtil::Format("Dropped mount %s", mount.name);
+	}
+	state.AddMount(mount, or_replace);
 	return StringUtil::Format("Mount %s: %s to %s", mount.name, mount.path, mount.target);
 }
 
@@ -479,7 +523,7 @@ void QuackapiMountTargets::Attempt::Failed(Failure failure, const string &error)
 QuackapiMountTargets::QuackapiMountTargets(const string &addresses) {
 	for (auto &address : StringUtil::Split(addresses, TARGET_SEPARATOR)) {
 		Target target;
-		target.state.address = address;
+		target.address = address;
 		SplitTarget(address, target.origin, target.path);
 		targets.push_back(std::move(target));
 	}
@@ -576,13 +620,14 @@ void QuackapiMountTargets::List(const string &mount, vector<QuackapiMountTargetS
 	for (auto &target : targets) {
 		result.push_back(target.state);
 		result.back().mount = mount;
+		result.back().address = target.address;
 		result.back().up = !target.unhealthy && target.pause.count() == 0;
 	}
 }
 
 vector<QuackapiMountTargetState> QuackapiListMountTargets(DatabaseInstance &db) {
 	vector<QuackapiMountTargetState> result;
-	for (auto &mount : QuackapiState::Get(db).Snapshot<QuackapiMount>()) {
+	for (auto &mount : QuackapiState::Get(db).SnapshotMounts()) {
 		mount.targets->List(mount.name, result);
 	}
 	return result;
@@ -613,7 +658,7 @@ void QuackapiMountHealth::Run(const std::shared_ptr<Shared> &shared, const weak_
 				if (!open) {
 					return;
 				}
-				mounts = QuackapiState::Get(*open).Snapshot<QuackapiMount>();
+				mounts = QuackapiState::Get(*open).SnapshotMounts();
 			}
 			for (auto &mount : mounts) {
 				if (!mount.health.empty()) {
@@ -750,12 +795,13 @@ unique_ptr<QuackapiForwardedAnswer> QuackapiForwarder::SendTo(unique_ptr<Quackap
 	client->set_path_encode(false);
 	client->set_decompress(false);
 	client->set_payload_max_length(NumericLimits<size_t>::Maximum());
-	const auto connect = tried.size() < mount.targets->Count()
-	                         ? MinValue<int64_t>(CONNECT_MS_WITH_OTHERS, MaxValue<int64_t>(1, timeout_ms / 2))
-	                         : MinValue<int64_t>(5, timeout_ms / 1000 + 1) * 1000;
-	client->set_connection_timeout(std::chrono::milliseconds(connect));
-	client->set_read_timeout(std::chrono::milliseconds(timeout_ms));
-	client->set_write_timeout(std::chrono::milliseconds(timeout_ms));
+	const auto connect_ms = tried.size() < mount.targets->Count()
+	                            ? MinValue<int64_t>(CONNECT_MS_WITH_OTHERS, MaxValue<int64_t>(1, timeout_ms / 2))
+	                            : MinValue<int64_t>(5, timeout_ms / 1000 + 1) * 1000;
+	client->set_connection_timeout(static_cast<time_t>(connect_ms / 1000),
+	                               static_cast<time_t>(connect_ms % 1000 * 1000));
+	client->set_read_timeout(static_cast<time_t>(timeout_ms / 1000), static_cast<time_t>(timeout_ms % 1000 * 1000));
+	client->set_write_timeout(static_cast<time_t>(timeout_ms / 1000), static_cast<time_t>(timeout_ms % 1000 * 1000));
 	auto handle = client->open_stream(outgoing->method, target, {}, outgoing->headers, *outgoing->body, {},
 	                                  [this]() { return !stopped(); });
 	if (!handle.is_valid()) {
@@ -800,7 +846,7 @@ unique_ptr<QuackapiForwardedAnswer> QuackapiForwarder::SendTo(unique_ptr<Quackap
 }
 
 ParserExtension MountDdlParserExtension() {
-	return QuackapiNamedStatement<QuackapiMount, ParseMount, CreateMount>::Extension();
+	return QuackapiStatement<MountStatement>::Extension<MountParse>();
 }
 
 void RegisterQuackapiMountFunctions(ExtensionLoader &loader) {
@@ -817,7 +863,7 @@ void RegisterQuackapiMountFunctions(ExtensionLoader &loader) {
 	                              {"forward_credential", LogicalType::BOOLEAN},
 	                              {"health", LogicalType::VARCHAR}},
 	                             [](ClientContext &context, const vector<Value> &) {
-		                             return QuackapiState::Get(*context.db).Snapshot<QuackapiMount>();
+		                             return QuackapiState::Get(*context.db).SnapshotMounts();
 	                             },
 	                             [](const QuackapiMount &mount) -> vector<Value> {
 		                             // Their values may be secrets.

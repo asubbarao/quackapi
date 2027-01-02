@@ -80,10 +80,15 @@ struct QuackapiFilterName {
 const vector<QuackapiFilterName> &QuackapiFilters();
 bool QuackapiAllowsFilter(const LogicalType &type, QuackapiFilterOperator op);
 
-//! The problem with a value for a column, without a location; an empty `message` when there is none.
+//! The problem with a value for a column, or an empty `message`.
+struct QuackapiValueProblem {
+	string message;
+	string type;
+};
+
 //! `text` is what a cast to the type reads. With `is_json`, it is cast to JSON first. `kind` is what the client wrote.
-QuackapiValidationIssue QuackapiCheckValue(ClientContext &context, const LogicalType &type, const string &text,
-                                           bool is_json = false, QuackapiInputKind kind = QuackapiInputKind::TEXT);
+QuackapiValueProblem QuackapiCheckValue(ClientContext &context, const LogicalType &type, const string &text,
+                                        bool is_json = false, QuackapiInputKind kind = QuackapiInputKind::TEXT);
 //! Text that DuckDB casts to the type as the client meant it: a TIMESTAMP with an offset becomes UTC, for example.
 string QuackapiCastableText(const LogicalType &type, const string &text);
 //! Checks a value that a column will store and rewrites `text` so that the cast loses nothing of it. Unlike a value to
@@ -91,8 +96,8 @@ string QuackapiCastableText(const LogicalType &type, const string &text);
 bool QuackapiReadStored(ClientContext &context, const LogicalType &type, string &text, QuackapiInputKind kind,
                         bool is_json, const string &loc_json, vector<QuackapiValidationIssue> &issues);
 //! `values` holds one value, or for IN the whole list.
-QuackapiValidationIssue QuackapiCheckFilter(ClientContext &context, const QuackapiTableColumn &column,
-                                            QuackapiFilterOperator op, const vector<string> &values);
+QuackapiValueProblem QuackapiCheckFilter(ClientContext &context, const QuackapiTableColumn &column,
+                                         QuackapiFilterOperator op, const vector<string> &values);
 
 //! Collects the parameters of a statement. Every one is bound as text, and the SQL says what it is cast to.
 class QuackapiTableParameters {

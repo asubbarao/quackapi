@@ -1,10 +1,7 @@
 #include "quackapi_util.hpp"
-#include "quackapi_validation.hpp"
 
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/execution/expression_executor_state.hpp"
-#include "duckdb/main/client_context.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/numeric_utils.hpp"
@@ -36,16 +33,12 @@ Value TypedResultForBudget(const Value &rows, const Value &columns) {
 	return Value::STRUCT(LogicalType::STRUCT(std::move(fields)), vector<Value> {columns, rows});
 }
 
-idx_t SaturatingAdd(idx_t lhs, idx_t rhs) {
-	const auto max_value = NumericLimits<idx_t>::Maximum();
-	return rhs > max_value - lhs ? max_value : lhs + rhs;
-}
-
 class TypedRowsCountStream : public WriteStream {
 public:
 	idx_t bytes = 0;
 	void WriteData(const_data_ptr_t, idx_t size) override {
-		bytes = SaturatingAdd(bytes, size);
+		const auto max_value = NumericLimits<idx_t>::Maximum();
+		bytes = size > max_value - bytes ? max_value : bytes + size;
 	}
 };
 
@@ -65,6 +58,11 @@ idx_t NativeSerializedBytes(const Value &value) {
 	TypedRowsCountStream counter;
 	BinarySerializer::Serialize(value, counter);
 	return counter.bytes;
+}
+
+idx_t SaturatingAdd(idx_t lhs, idx_t rhs) {
+	const auto max_value = NumericLimits<idx_t>::Maximum();
+	return rhs > max_value - lhs ? max_value : lhs + rhs;
 }
 
 } // namespace
@@ -159,14 +157,6 @@ QuackapiTypedResult QuackapiTypedRowCollector::Finish() {
 	return result;
 }
 
-string QuackapiMediaType(const string &content_type) {
-	return StringUtil::Lower(QuackapiTrim(content_type.substr(0, content_type.find(';'))));
-}
-
-bool QuackapiIsJsonMediaType(const string &media) {
-	return media == "application/json" || StringUtil::EndsWith(media, "+json");
-}
-
 string QuackapiTrim(const string &input) {
 	idx_t begin = 0;
 	idx_t end = input.size();
@@ -181,11 +171,22 @@ string QuackapiTrim(const string &input) {
 
 bool QuackapiExecRouteParam(const string &handler_sql, string &param_name) {
 	auto handler = QuackapiTrim(handler_sql);
-	if (handler.empty() || handler[0] != '$') {
+	if (handler.size() < 2 || handler[0] != '$') {
 		return false;
 	}
+	auto is_start = [](char c) {
+		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+	};
+	if (!is_start(handler[1])) {
+		return false;
+	}
+	for (idx_t i = 2; i < handler.size(); i++) {
+		if (!is_start(handler[i]) && !(handler[i] >= '0' && handler[i] <= '9')) {
+			return false;
+		}
+	}
 	auto name = handler.substr(1);
-	if (!QuackapiIsParameterName(name) || StringUtil::StartsWith(StringUtil::Lower(name), "claims_")) {
+	if (StringUtil::StartsWith(StringUtil::Lower(name), "claims_")) {
 		return false;
 	}
 	param_name = name;
@@ -274,6 +275,8 @@ ParserExtensionParseResult QuackapiParseTokens(ParserExtensionInfo *info, const 
 	return result;
 }
 
+//! Join group.prefix + route path once at CREATE time (flat registry at runtime).
+//! prefix='/api/v1' + '/items' or 'items' → '/api/v1/items'. Rejects double-prefix.
 string QuackapiJoinGroupPrefix(const string &prefix, const string &path) {
 	if (prefix.empty() || prefix[0] != '/') {
 		throw InvalidInputException("Group prefix must start with '/'");
@@ -284,7 +287,7 @@ string QuackapiJoinGroupPrefix(const string &prefix, const string &path) {
 	}
 	string r = path;
 	if (r.empty()) {
-		return p;
+		return p.empty() ? string("/") : p;
 	}
 	if (r[0] != '/') {
 		r = "/" + r;
@@ -335,10 +338,6 @@ string QuackapiJsonEscape(const string &input) {
 	return result;
 }
 
-string QuackapiQuoteJson(const string &text) {
-	return "\"" + QuackapiJsonEscape(text) + "\"";
-}
-
 string QuackapiSingleSlashes(const string &path) {
 	string result;
 	for (auto c : path) {
@@ -376,54 +375,12 @@ bool QuackapiMethodHasBody(const string &method) {
 	return method == "POST" || method == "PUT" || method == "PATCH";
 }
 
-unique_ptr<QueryResult> QuackapiChecked(unique_ptr<QueryResult> result) {
-	if (result->HasError()) {
-		result->ThrowError();
-	}
-	return result;
-}
-
-vector<vector<Value>> QuackapiRows(QueryResult &result) {
-	vector<vector<Value>> rows(result.RowCount());
-	for (idx_t row = 0; row < rows.size(); row++) {
-		for (idx_t column = 0; column < result.ColumnCount(); column++) {
-			rows[row].push_back(result.Collection().GetValue(column, row));
-		}
-	}
-	return rows;
-}
-
-void QuackapiCallPerRow(DataChunk &args, ExpressionState &state, Vector &result, idx_t required,
-                        Value (*call)(DatabaseInstance &db, const vector<Value> &arguments)) {
-	auto &db = *state.GetContext().db;
-	result.SetVectorType(VectorType::FLAT_VECTOR);
-	for (idx_t row = 0; row < args.size(); row++) {
-		state.GetContext().InterruptCheck();
-		vector<Value> arguments;
-		bool missing = false;
-		for (idx_t column = 0; column < args.ColumnCount(); column++) {
-			arguments.push_back(args.data[column].GetValue(row));
-			missing = missing || (column < required && arguments.back().IsNull());
-		}
-		result.SetValue(row, missing ? Value(result.GetType()) : call(db, arguments));
-	}
-}
-
 Value QuackapiTextOrNull(const string &text) {
 	return text.empty() ? Value(LogicalType::VARCHAR) : Value(text);
 }
 
 Value QuackapiTextList(const vector<string> &texts) {
 	return Value::LIST(LogicalType::VARCHAR, vector<Value>(texts.begin(), texts.end()));
-}
-
-Value QuackapiTextMap(const vector<std::pair<string, string>> &pairs) {
-	vector<Value> keys, values;
-	for (auto &pair : pairs) {
-		keys.emplace_back(QuackapiValidUtf8(pair.first));
-		values.emplace_back(QuackapiValidUtf8(pair.second));
-	}
-	return Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(keys), std::move(values));
 }
 
 string QuackapiWithoutConnection(string error) {

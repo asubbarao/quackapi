@@ -212,6 +212,7 @@ string AbsolutePath(FileSystem &fs, const string &path) {
 	return (full[0] == '/' ? "/" : "") + StringUtil::Join(parts, "/");
 }
 
+//! A file that can't be read has a state too: when it is back, it has another one.
 constexpr idx_t MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 string ReadText(FileHandle &file, idx_t size) {
@@ -229,8 +230,8 @@ string ReadText(FileHandle &file, idx_t size) {
 	return text;
 }
 
-//! Differs when the file does. A file that can't be read has a state too: when it is back, it has another one. DuckDB
-//! knows the time of a change to the second only, so that alone misses a second save.
+//! Differs when the file does. DuckDB knows the time of a change to the second only, so that alone misses a second
+//! save.
 string StateOf(FileSystem &fs, const string &path) {
 	try {
 		auto file = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
@@ -308,7 +309,7 @@ private:
 	//! `place` is the .read, or without a line the file itself.
 	void ReadFile(FileSystem &fs, const QuackapiFilePlace &place, const string &path, vector<string> &open) {
 		constexpr idx_t MAX_DEPTH = 32;
-		const auto shown = open.empty() ? place.shown : include_names.at(path);
+		const auto shown = open.empty() ? place.shown : ShownInclude(place, path);
 		if (open.size() >= MAX_DEPTH || std::find(open.begin(), open.end(), path) != open.end()) {
 			throw LoadError(place, ErrorData(ExceptionType::INVALID_INPUT, shown + " reads itself with .read"));
 		}
@@ -354,6 +355,9 @@ private:
 			    ReadFile(fs, {place.path, shown, line}, AbsolutePath(fs, name), open);
 		    });
 		open.pop_back();
+	}
+	string ShownInclude(const QuackapiFilePlace &, const string &path) const {
+		return include_names.at(path);
 	}
 
 	std::map<string, string> include_names;
@@ -540,7 +544,10 @@ private:
 	}
 
 	void Execute(unique_ptr<SQLStatement> statement) {
-		QuackapiChecked(con.Query(std::move(statement)));
+		auto result = con.Query(std::move(statement));
+		if (result->HasError()) {
+			result->ThrowError();
+		}
 	}
 
 	bool IsNew(const FileStatement &statement) const {
@@ -667,8 +674,8 @@ private:
 		PrepareProcess();
 		Parse();
 
-		auto &live = QuackapiState::Live(db);
-		std::unique_lock<std::recursive_mutex> statement_lock(live.StatementMutex(), std::defer_lock);
+		std::unique_lock<std::recursive_mutex> statement_lock(QuackapiState::Live(db).StatementMutex(),
+		                                                      std::defer_lock);
 		while (!statement_lock.try_lock()) {
 			CheckGoOn();
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -677,8 +684,7 @@ private:
 		const auto before = QuackapiDescribeDefinitions(db);
 		con.BeginTransaction();
 		try {
-			QuackapiState copy;
-			copy.CopyDefinitions(live);
+			QuackapiDefinitionCopy copy(db);
 			const auto after = RunStatements(copy);
 			DescribeChanges(before, after);
 			CheckBroken();
@@ -710,7 +716,7 @@ private:
 		return covered;
 	}
 
-	vector<QuackapiDescribedDefinition> RunStatements(QuackapiState &copy) {
+	vector<QuackapiDescribedDefinition> RunStatements(QuackapiDefinitionCopy &copy) {
 		QuackapiStaging staging(db, con, copy);
 		std::set<QuackapiDefinitionKey> owned;
 		const auto covered = Covered(files);
@@ -730,7 +736,7 @@ private:
 			At(*statement.source, [&]() { RunStatement(*statement.source, std::move(statement.statement)); });
 		}
 		places.Restore();
-		CheckLeftBehind(copy);
+		CheckLeftBehind(*copy.state);
 		made = staging.made;
 		FindBroken();
 		return QuackapiDescribeDefinitions(db);
@@ -876,18 +882,30 @@ private:
 		auto refuse = [&](const string &message) {
 			throw LoadError(WholeFile(), ErrorData(ExceptionType::INVALID_INPUT, message));
 		};
-		auto check = [&](const auto &bindings, const auto &policies, const char *kind) {
+		auto check = [&](auto bindings, auto has_policy, const char *kind) {
 			for (auto &binding : bindings) {
-				if (QuackapiFindNamed(policies, binding.policy_name) == policies.end()) {
+				if (!has_policy(binding.policy_name)) {
 					refuse(StringUtil::Format("the %s policy \"%s\" is gone, and the table %s still has it. Drop it "
 					                          "from the table first",
 					                          kind, binding.policy_name, binding.table_name));
 				}
 			}
 		};
-		check(state.Snapshot<QuackapiRowAccessBinding>(), state.Snapshot<QuackapiRowAccessPolicy>(), "row access");
-		check(state.Snapshot<QuackapiMaskingBinding>(), state.Snapshot<QuackapiMaskingPolicy>(), "masking");
-		for (auto &queue : state.Snapshot<QuackapiQueue>()) {
+		check(
+		    state.SnapshotRowAccessBindings(),
+		    [&](const string &name) {
+			    QuackapiRowAccessPolicy policy;
+			    return state.GetRowAccessPolicy(name, policy);
+		    },
+		    "row access");
+		check(
+		    state.SnapshotMaskingBindings(),
+		    [&](const string &name) {
+			    QuackapiMaskingPolicy policy;
+			    return state.GetMaskingPolicy(name, policy);
+		    },
+		    "masking");
+		for (auto &queue : state.SnapshotQueues()) {
 			if (!queue.lane.empty() && !state.Lanes().Find(queue.lane) &&
 			    QuackapiState::Live(db).Lanes().Find(queue.lane)) {
 				refuse(StringUtil::Format("the lane \"%s\" is gone, and the queue \"%s\" runs in it. Drop or replace "
@@ -950,9 +968,9 @@ private:
 		};
 		check_auth("route", *state.LiveRoutes());
 		check_auth("stream", *state.LiveStreams());
-		check_auth("static folder", *state.All<QuackapiStaticFolder>());
-		check_auth("mount", state.Snapshot<QuackapiMount>());
-		check_auth("graphql", state.Snapshot<QuackapiGraphqlRoute>());
+		check_auth("static folder", *state.LiveStatics());
+		check_auth("mount", state.SnapshotMounts());
+		check_auth("graphql", state.SnapshotGraphqlRoutes());
 	}
 
 	//! Refuses the load when it broke something. What was broken before does not stop anyone.
@@ -1018,7 +1036,7 @@ private:
 		rows.insert(rows.begin(), changes.begin(), changes.end());
 	}
 
-	void Publish(QuackapiState &copy, const vector<QuackapiDescribedDefinition> &before,
+	void Publish(QuackapiDefinitionCopy &copy, const vector<QuackapiDescribedDefinition> &before,
 	             const vector<QuackapiDescribedDefinition> &after) {
 		auto &live = QuackapiState::Live(db);
 		const bool same =
@@ -1027,17 +1045,26 @@ private:
 		               [](const QuackapiDescribedDefinition &left, const QuackapiDescribedDefinition &right) {
 			               return left.key == right.key && left.text == right.text;
 		               });
+		std::set<string> same_logins;
 		vector<string> names;
 		for (auto &definition : before) {
 			if (definition.key.first == typeid(QuackapiRoute)) {
 				names.push_back(definition.name);
 			}
+			if (changed.count(definition.key) > 0) {
+				continue;
+			}
+			if (definition.key.first == typeid(QuackapiAuth)) {
+				copy.state->KeepAuthVersion(definition.name, live);
+			} else if (definition.key.first == typeid(QuackapiMount)) {
+				copy.state->KeepMountTargets(definition.name, live);
+			} else if (definition.key.first == typeid(QuackapiLoginOptions)) {
+				same_logins.insert(definition.key.second);
+			}
 		}
-		copy.KeepKnown(live, changed);
 		if (!same || catalog_changed) {
-			auto old = std::make_shared<QuackapiState>();
-			old->CopyDefinitions(live);
-			old->Lanes().Share(live.Lanes());
+			auto old = std::make_unique<QuackapiDefinitionCopy>(db);
+			old->state->Lanes().Share(live.Lanes());
 			auto &gate = *live.DefinitionGate();
 			struct Opener {
 				QuackapiDefinitionGate &gate;
@@ -1053,10 +1080,12 @@ private:
 			}
 			con.Commit();
 			gate.Retire(std::move(old));
-			for (auto &auth : copy.Snapshot<QuackapiAuth>()) {
+			for (auto &auth : copy.state->SnapshotAuths()) {
 				live.ApiKeys().RenameScheme(auth.name, auth.name);
 			}
-			live.CopyDefinitions(copy);
+			live.CopyDefinitions(*copy.state);
+			QuackapiMiddlewareRegistry::Get(db).CopyDefinitions(*copy.middlewares);
+			QuackapiPutLogins(db, *copy.logins, same_logins);
 			gate.Renew();
 		} else {
 			con.Commit();

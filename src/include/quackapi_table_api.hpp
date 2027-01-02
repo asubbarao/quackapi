@@ -7,8 +7,7 @@
 namespace duckdb {
 
 //! `CREATE [OR REPLACE] API FOR TABLE <table> [AT '<base_path>'] [KEY '<column>']
-//!    [WRITABLE [(CREATE, REPLACE, UPDATE, DELETE)]] [REQUIRE <auth>]
-//!    [SCOPE '<scopes>'] [READ SCOPE '<scopes>'] [WRITE SCOPE '<scopes>'] [[IN] GROUP <group>]`
+//!    [WRITABLE [(CREATE, REPLACE, UPDATE, DELETE)]] [REQUIRE <auth>] [GROUP <group>]`
 //! `DROP API FOR TABLE <table>`
 //!
 //! `<table>` is a bare identifier or a SQL double-quoted identifier

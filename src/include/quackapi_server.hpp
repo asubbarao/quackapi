@@ -230,11 +230,18 @@ struct QuackapiServeOptions {
 	//! "curl_httpfs_unavailable" when auto fell back (never silent).
 	string http_client_reason;
 
+	//! Request-id source for X-Request-ID. Always **uuidv7** (C++ core, no SQL)
+	//! so the hot path never pays a SELECT per request. Probe may still record
+	//! "tsid" only if an operator forces a future path; default is uuidv7.
+	string request_id_source;
+
 	// --- Compression (auto by default) ---
 	//! AUTO honors Accept-Encoding; GZIP/ZSTD restrict the negotiated coding.
 	QuackapiCompressionMode compression = QuackapiCompressionMode::AUTO;
 	//! Bodies smaller than this many bytes are left uncompressed (default 1024).
 	idx_t compression_min_bytes = 1024;
+
+	// --- Native Postgres (optional; same shape as FastAPI+psycopg) ---
 };
 
 //! One completed request, shared by the stderr and table access-log sinks.
@@ -434,20 +441,17 @@ public:
 	idx_t AccessLogOverflowCount() const;
 
 private:
-	friend struct QuackapiRequestRun;
 	static void ListenThread(QuackapiHttpServer *server);
 	//! `keep_refusals` is for callers that read an error's own "detail": below 500, no error handler replaces it.
 	void HandleRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
 	                   bool keep_refusals = false);
-	//! On every way out of HandleRequest: limits, headers, compression and the access log.
-	void FinishRequest(struct QuackapiRequestRun &run);
 	//! The stages of HandleRequest, in order. The request state they share is defined in quackapi_server.cpp.
 	bool ServeBuiltInRoute(struct QuackapiRequestRun &run);
 	bool ServeGraphql(struct QuackapiRequestRun &run);
 	bool MatchJob(struct QuackapiRequestRun &run);
 	bool MatchRoute(struct QuackapiRequestRun &run);
 	bool ServeStream(struct QuackapiRequestRun &run);
-	bool ServeRoute(struct QuackapiRequestRun &run);
+	void ServeRoute(struct QuackapiRequestRun &run);
 	bool RouteHangs(const string &route_name);
 	//! The stages of ServeRoute. Each calls the next; true means the request was answered and finished.
 	bool StartRoute(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
@@ -464,15 +468,14 @@ private:
 	bool PrepareRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool BindRouteParameters(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	bool AnswerFromCache(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
-	bool ServeStaticFolder(struct QuackapiRequestRun &run);
+	void ServeStaticFolder(struct QuackapiRequestRun &run);
 	unique_ptr<QueryResult> AnswerThenCommit(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route,
 	                                         const std::function<unique_ptr<QueryResult>()> &execute);
 	bool ExecuteRouteHandler(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
-	bool StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
-	bool SendInPieces(struct QuackapiRequestRun &run, shared_ptr<class QuackapiBodySource> source,
+	void StreamRouteRows(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
+	void SendInPieces(struct QuackapiRequestRun &run, shared_ptr<class QuackapiBodySource> source,
 	                  shared_ptr<void> place, string first, bool more);
-	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route, QueryResult *result,
-	                        class QuackapiDirectResult *direct);
+	bool WriteRouteResponse(struct QuackapiRequestRun &run, struct QuackapiRouteRun &route);
 	//! Whether a handler that met a write conflict must not run again: no time, no client or no server is left.
 	bool StopsRetrying(const struct QuackapiRouteRun &route) const;
 	//! Runs a registered route for the protocols that offer routes under another shape.
@@ -482,8 +485,9 @@ private:
 	//! Answer a request to an endpoint of CREATE AUTH ... AS OAUTH SERVER. Returns false when there is none.
 	bool HandleOAuth(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	//! Request ID, CORS, compression and the access log for these two.
-	void FinishOwnEndpoint(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
-	                       struct QuackapiRequestEntry &entry, bool log);
+	void FinishOwnEndpoint(DatabaseInstance &db, const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
+	                       const string &name, std::chrono::steady_clock::time_point started, int64_t received_at,
+	                       bool log);
 	//! Before a WebSocket upgrade: match a WS stream, check policy/Origin and bind
 	//! its parameters. Returns true after answering 4xx over HTTP instead.
 	bool RejectWebSocket(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
@@ -492,7 +496,7 @@ private:
 	//! Rewrites an error body when the server answers with problem details.
 	void ApplyErrorFormat(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
 	const string &Origins(const string &route_cors) const {
-		return route_cors.empty() ? options.cors_origins : route_cors;
+		return route_cors.empty() ? cors_origins : route_cors;
 	}
 	bool OriginAllowed(const quackapi_httplib::Request &req, const string &route_cors) const;
 	bool OriginNamed(const quackapi_httplib::Request &req, const string &route_cors) const;
@@ -500,7 +504,7 @@ private:
 	QuackapiAuthResult Authenticate(DatabaseInstance &db, const string &require_auth,
 	                                const quackapi_httplib::Request &req, const case_insensitive_map_t<string> &headers,
 	                                const string &route_cors = string(), bool optional = false) const;
-	bool ServeMount(QuackapiRequestRun &run, const QuackapiMount &mount);
+	void ServeMount(QuackapiRequestRun &run, const QuackapiMount &mount);
 	//! Passes a WebSocket on to the server behind a mount, until it ends. False when `res` holds a refusal.
 	bool ServeMountSocket(DatabaseInstance &db, const QuackapiMount &mount, QuackapiPendingWebSocket &pending,
 	                      const quackapi_httplib::Request &req, quackapi_httplib::Response &res, bool &let_in);
@@ -516,20 +520,19 @@ private:
 	void WatchMountHealth();
 	//! Answers a request that httplib refused while it read it, so that no route ever saw it.
 	void AnswerUnreadRequest(const quackapi_httplib::Request &req, quackapi_httplib::Response &res);
-	bool AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
-	                   const QuackapiRequestEntry &entry, const string &tenant) const;
+	bool AnswerFailure(const quackapi_httplib::Request &req, quackapi_httplib::Response &res, const string &request_id,
+	                   const string &route_name, const string &tenant) const;
 	bool OpenStream(DatabaseInstance &db, const QuackapiStream &stream, const quackapi_httplib::Request &req,
 	                const vector<std::pair<string, string>> &path_params, const string &request_id,
 	                QuackapiStreamAccess &access, quackapi_httplib::Response &res, bool &own_answer) const;
-	void RecordRefusal(DatabaseInstance &db, const QuackapiRequestEntry &entry, const string &group,
-	                   const quackapi_httplib::Request &req, int status,
-	                   const vector<std::pair<string, string>> &path_params, const QuackapiAuthResult *auth) const;
-	//! One of the max_streams, free again once the last copy is gone. Null when all are taken.
-	shared_ptr<void> TakeStreamPlace();
+	void RecordRefusal(DatabaseInstance &db, struct QuackapiMiddlewareContext &context,
+	                   const quackapi_httplib::Request &req, const vector<std::pair<string, string>> &path_params,
+	                   const QuackapiAuthResult *auth, std::chrono::steady_clock::time_point started) const;
 	void CloseStream(DatabaseInstance &db, QuackapiStreamAccess &access, int status) const;
 	//! `route_cors` is what the route or stream says about CORS; empty leaves it to the server's cors_origins.
 	void ApplyCorsHeaders(const quackapi_httplib::Request &req, quackapi_httplib::Response &res,
 	                      const string &route_cors = string());
+	string NextRequestId(DatabaseInstance &db);
 	//! Hand one finished request to the log sinks and the request ring.
 	void EmitAccessLog(QuackapiRequestRecord entry);
 	void ExportAccessLog(const QuackapiRequestRecord &entry);
@@ -542,11 +545,14 @@ private:
 	const std::shared_ptr<QuackapiDefinitionGate> definition_gate;
 	string host;
 	int port;
+	string cors_origins;
 	QuackapiServeOptions options;
 	//! The folder of static_dir. Its directory is empty without one.
 	QuackapiStaticFolder static_root;
 	std::chrono::steady_clock::time_point started_at;
 	const int64_t started_at_micros = Timestamp::GetCurrentTimestamp().value;
+	QuackapiCompressionMode compression = QuackapiCompressionMode::AUTO;
+	idx_t compression_min_bytes = 1024;
 	unique_ptr<quackapi_httplib::Server> server;
 	std::vector<std::thread> listen_threads;
 	std::atomic<bool> cancel_requests {false};
@@ -638,13 +644,17 @@ void ApplyQuackapiServeThreads(ClientContext &context, const string &threads);
 
 //! Apply batteries-included DuckDB SETs / logging at quackapi_serve() time.
 //! Overridable via QuackapiServeOptions; never disables safety features.
-//! log_level := 'debug' prints what was applied.
-void ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions &opts);
+//! Returns a human-readable summary of what was applied (for docs / debugging).
+string ApplyQuackapiServerDefaults(ClientContext &context, QuackapiServeOptions &opts);
 
 //! Auto-register GET /health + GET /healthz into the route registry (OR REPLACE
 //! reserved names). When opts.health_routes is false, drops those reserved
 //! routes so a prior serve(true) → stop → serve(false) does not leave them.
 void RegisterQuackapiHealthRoutes(DatabaseInstance &db, const QuackapiServeOptions &opts);
+
+//! Probe community tsid extension once; set opts.request_id_source to "tsid" or
+//! "uuidv7". Compose-only (LOAD); never fails serve.
+void ProbeQuackapiRequestIdSource(DatabaseInstance &db, QuackapiServeOptions &opts);
 
 //! TCP connect probe: true when host:port accepts a connection (any HTTP
 //! response, including 404). Used by quackapi_wait for readiness.

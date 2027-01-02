@@ -16,7 +16,7 @@ statement ok
 ATTACH '{QUACKAPI_TEST_PG_DSN}' AS qc_pg (TYPE postgres);
 
 statement ok
-CALL postgres_execute('qc_pg', 'DROP TABLE IF EXISTS qc_ruled, qc_items, qc_later');
+CALL postgres_execute('qc_pg', 'DROP TABLE IF EXISTS qc_items, qc_later');
 
 statement ok
 CALL postgres_execute('qc_pg', 'CREATE TABLE qc_items (id INTEGER PRIMARY KEY, name TEXT, price NUMERIC(12,2), at TIMESTAMP, raw BYTEA)');
@@ -116,30 +116,6 @@ endloop
 # ---------------------------------------------------------------------------
 statement ok
 CREATE ROUTE qc_write POST '/qc/write' AS SELECT * FROM postgres_query('qc_pg', 'INSERT INTO qc_items (id, name) VALUES ($1, $2) RETURNING id', params := row($id::INTEGER, $name::VARCHAR));
-
-# What the table's other rules refuse: the same answers as for a table of DuckDB.
-statement ok
-CALL postgres_execute('qc_pg', 'CREATE TABLE qc_ruled (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER CHECK (age > 0))');
-
-statement ok
-CREATE ROUTE qc_ruled POST '/qc/insert-ruled' AS INSERT INTO qc_pg.qc_ruled VALUES ($id::INTEGER, nullif($name::VARCHAR, ''), $age::INTEGER);
-
-statement ok
-CREATE ROUTE qc_ruled_call POST '/qc/call-ruled' AS SELECT * FROM postgres_query('qc_pg', 'INSERT INTO qc_ruled VALUES ($1, $2, $3) RETURNING id', params := row($id::INTEGER, nullif($name::VARCHAR, ''), $age::INTEGER));
-
-foreach path call insert
-
-query III
-SELECT status, decode(body)::JSON->'$.detail[0].loc', decode(body)::JSON->>'$.detail[0].type' FROM quackapi_request('POST', '/qc/{path}-ruled', '{"id": 1, "name": "", "age": 3}', headers := MAP {'Content-Type': 'application/json'});
-----
-422	["body","name"]	not_null
-
-query III
-SELECT status, decode(body)::JSON->'$.detail[0].loc', decode(body)::JSON->>'$.detail[0].type' FROM quackapi_request('POST', '/qc/{path}-ruled', '{"id": 1, "name": "a", "age": 0}', headers := MAP {'Content-Type': 'application/json'});
-----
-422	["body"]	value_error
-
-endloop
 
 # DuckDB cannot read a two-dimensional array as INTEGER[], so reading the response fails after Postgres ran the INSERT.
 statement ok
@@ -576,4 +552,4 @@ SELECT decode(body) FROM quackapi_request('GET', '/qc/waits');
 endloop
 
 statement ok
-CALL postgres_execute('qc_pg', 'DROP TABLE qc_ruled, qc_items, qc_later');
+CALL postgres_execute('qc_pg', 'DROP TABLE qc_items, qc_later');

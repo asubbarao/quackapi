@@ -50,7 +50,7 @@ private:
 	vector<LogicalType> source_types;
 	vector<LogicalType> types;
 	unordered_map<idx_t, const shared_ptr<ArrowTypeExtensionData>> extension_types;
-	ArrowSchemaWrapper schema;
+	ArrowSchema schema;
 	ArrowIpcEncoder encoder;
 	ArrowBuffer header;
 	ArrowBuffer body;
@@ -64,11 +64,12 @@ public:
 	//! Reads an IPC stream or file. Throws InvalidInputException when it is not valid, or when it holds more than
 	//! `max_bytes` after decompression.
 	QuackapiArrowBody(const string &body, idx_t max_bytes);
+	~QuackapiArrowBody();
 	QuackapiArrowBody(const QuackapiArrowBody &) = delete;
 	QuackapiArrowBody &operator=(const QuackapiArrowBody &) = delete;
 
 	const ArrowSchema &Schema() const {
-		return schema.arrow_schema;
+		return schema;
 	}
 	const vector<shared_ptr<ArrowArrayWrapper>> &Batches() const {
 		return batches;
@@ -76,7 +77,7 @@ public:
 	bool HasColumn(const string &name) const;
 
 private:
-	ArrowSchemaWrapper schema;
+	ArrowSchema schema;
 	vector<shared_ptr<ArrowArrayWrapper>> batches;
 };
 

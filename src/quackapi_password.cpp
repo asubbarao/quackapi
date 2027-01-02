@@ -159,6 +159,13 @@ void VerifyPasswordFunction(DataChunk &args, ExpressionState &state, Vector &res
 
 } // namespace
 
+QuackapiPasswordChecker::QuackapiPasswordChecker() {
+	std::random_device device;
+	for (idx_t i = 0; i < 8; i++) {
+		digest_key += StringUtil::Format("%08x", static_cast<uint32_t>(device()));
+	}
+}
+
 bool QuackapiPasswordChecker::Verify(const string &password, const string &hash) {
 	uint32_t spent = 0;
 	// Django writes '!' and random text for an account without a password.
@@ -179,16 +186,24 @@ bool QuackapiPasswordChecker::Verify(const string &password, const string &hash)
 }
 
 bool QuackapiPasswordChecker::Check(const string &password, const string &hash) {
+	static constexpr idx_t MAX_REMEMBERED = 10000;
 	// A hash never holds a line break, so the two cannot run into each other.
 	const auto digest = QuackapiHmacSha256(digest_key, hash + "\n" + password);
-	if (accepted.Has(digest)) {
-		return true;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (accepted.count(digest)) {
+			return true;
+		}
 	}
-	const bool matches = Verify(password, hash);
-	if (matches) {
-		accepted.Add(digest);
+	if (!Verify(password, hash)) {
+		return false;
 	}
-	return matches;
+	std::lock_guard<std::mutex> guard(lock);
+	if (accepted.size() >= MAX_REMEMBERED) {
+		accepted.clear();
+	}
+	accepted.insert(digest);
+	return true;
 }
 
 void RegisterQuackapiPasswordFunctions(ExtensionLoader &loader) {
