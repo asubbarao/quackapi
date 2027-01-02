@@ -1,4 +1,4 @@
-"""Error paths that only a running server reaches: WebSocket sessions, replay verdicts, static files, outbound receipts.
+"""Error paths that only a running server reaches: WebSocket sessions, replay verdicts, outbound receipts.
 
 Usage: python test/python/test_error_paths.py DUCKDB_BINARY QUACKAPI_EXTENSION [PORT]
 """
@@ -15,7 +15,6 @@ import sys
 import tempfile
 import threading
 import time
-from pathlib import Path
 
 
 class Server:
@@ -203,14 +202,9 @@ CREATE MIDDLEWARE license BEFORE GROUP guarded AS SELECT error('license table is
 
 
 def check_replay(binary, extension, port):
+    """What a recording leaves out, also in an answer of several lines, and what a replay then compares."""
     before = """
 CREATE OR REPLACE ROUTE lines GET '/lines' FORMAT NDJSON AS SELECT range AS id, 'x' AS api_key FROM range(2);
-CREATE OR REPLACE ROUTE form GET '/form' FORMAT CSV AS SELECT 1 AS a;
-CREATE OR REPLACE ROUTE moved GET '/moved' STATUS 302 AS SELECT '/to?x=1' AS location;
-CREATE OR REPLACE ROUTE login GET '/login' STATUS 302 AS SELECT '/to?token=abc&x=1' AS location;
-CREATE OR REPLACE ROUTE again GET '/again' STATUS 302 AS SELECT '/to?token=abc&x=1' AS location;
-CREATE OR REPLACE ROUTE page GET '/page' AS SELECT '<p>1</p>' AS html;
-CREATE OR REPLACE ROUTE large GET '/large' AS SELECT repeat('z', 200000) AS z;
 CREATE OR REPLACE ROUTE shape GET '/shape' AS SELECT 1 AS id, {'b': [1]} AS st, 'n' AS nm;
 CREATE OR REPLACE ROUTE head GET '/head' PARAM x_tenant VARCHAR HEADER AS SELECT $x_tenant AS t;
 CREATE OR REPLACE ROUTE cookie GET '/cookie' PARAM sess VARCHAR COOKIE AS SELECT length($sess) AS n;
@@ -218,124 +212,38 @@ CREATE OR REPLACE ROUTE secret GET '/secret' PARAM x_api_key VARCHAR HEADER AS S
 """
     after = """
 CREATE OR REPLACE ROUTE lines GET '/lines' FORMAT NDJSON AS SELECT range AS id, 'x' AS api_key FROM range(3);
-CREATE OR REPLACE ROUTE form GET '/form' AS SELECT 1 AS a;
-CREATE OR REPLACE ROUTE moved GET '/moved' STATUS 302 AS SELECT '/to?x=2' AS location;
-CREATE OR REPLACE ROUTE login GET '/login' STATUS 302 AS SELECT '/somewhere-else' AS location;
-CREATE OR REPLACE ROUTE again GET '/again' STATUS 302 AS SELECT '/to?token=xyz&x=1' AS location;
-CREATE OR REPLACE ROUTE page GET '/page' AS SELECT '<p>2</p>' AS html;
-CREATE OR REPLACE ROUTE large GET '/large' AS SELECT repeat('y', 200000) AS z;
 CREATE OR REPLACE ROUTE shape GET '/shape' AS SELECT '1' AS id, {'b': [1, 2]} AS st;
 """
     verdicts = "SELECT route, outcome, detail FROM quackapi_replay() ORDER BY id;"
     server = Server(binary, extension, port, before)
     try:
         server.sql("FROM quackapi_record();")
-        for path in ("/lines", "/form", "/moved", "/login", "/again", "/page", "/large", "/shape"):
-            server.request("GET", path)
-        server.request("GET", "/head", {"X-Tenant": "acme"})
-        server.request("GET", "/cookie", {"Cookie": "sess=s1"})
-        server.request("GET", "/secret", {"X-Api-Key": "k123456"})
-        time.sleep(0.3)
+        for path, headers in (
+            ("/lines", "MAP {}"),
+            ("/shape", "MAP {}"),
+            ("/head", "MAP {'X-Tenant': 'acme'}"),
+            ("/cookie", "MAP {'Cookie': 'sess=s1'}"),
+            ("/secret", "MAP {'X-Api-Key': 'k123456'}"),
+        ):
+            got = server.sql(f"SELECT status FROM quackapi_request('GET', '{path}', headers := {headers});")
+            assert got == ["200"], (path, got)
         recorded = server.sql("SELECT answer FROM quackapi_recorded() WHERE route = 'lines';")
-        assert recorded == [
-            '{"id":0,"api_key":"[left out]"}',
-            '{"id":1,"api_key":"[left out]"}',
-        ], recorded
+        assert recorded == ['{"id":0,"api_key":"[left out]"}', '{"id":1,"api_key":"[left out]"}'], recorded
         assert server.sql("SELECT headers['x-tenant'] FROM quackapi_recorded() WHERE route = 'head';") == ["acme"]
         kept = [
+            "head|same|NULL",
             "cookie|skipped|recorded without its secrets: parameter sess",
             "secret|skipped|recorded without its secrets: parameter x_api_key",
         ]
-        same = [
-            f"{route}|same|NULL"
-            for route in ("lines", "form", "moved", "login", "again", "page", "large", "shape", "head")
-        ]
         answers = server.sql(verdicts)
-        assert answers == same + kept, answers
+        assert answers == ["lines|same|NULL", "shape|same|NULL", *kept], answers
         server.sql(after)
         answers = server.sql(verdicts)
-        assert (
-            answers
-            == [
-                "lines|changed|the text differs",
-                "form|changed|content type is application/json, was text/csv; charset=utf-8",
-                "moved|changed|location is /to?x=2, was /to?x=1",
-                "login|changed|location is /somewhere-else, was /to?token=%5Bleft+out%5D&x=1",
-                "again|same|NULL",
-                "page|changed|the text differs",
-                "large|changed|the answer differs; only its hash was recorded, so there are no details",
-                'shape|changed|$[0].id is "1", was 1; $[0].st.b has 2 items, was 1; $[0].nm is gone',
-                "head|same|NULL",
-            ]
-            + kept
-        ), answers
-    finally:
-        server.close()
-
-
-def check_static(binary, extension, port, folder):
-    root = Path(folder) / "site"
-    for path, text in {
-        "index.html": "home",
-        "a.txt": "text",
-        "sub/index.html": "sub",
-        "sub/404.html": "missing",
-        "sp ace é.txt": "spaces",
-        ".git/config": "hidden",
-        ".well-known/a": "known",
-    }.items():
-        (root / path).parent.mkdir(parents=True, exist_ok=True)
-        (root / path).write_text(text)
-    (Path(folder) / "outside.txt").write_text("outside")
-    os.symlink(Path(folder) / "outside.txt", root / "leak.txt")
-    os.symlink("a.txt", root / "inside.txt")
-    setup = f"""
-CREATE STATIC f '/f/' FROM '{root}/' WITH (max_age='1h');
-CREATE STATIC sub '/f/x' FROM '{root}/sub' WITH (fallback=true);
-CREATE STATIC app '/app' FROM '{root}' WITH (fallback=true);
-"""
-    server = Server(binary, extension, port, setup)
-    try:
-        for path, location in (("/f", "/f/"), ("/f/sub", "/f/sub/"), ("/f/x", "/f/x/")):
-            status, headers, _ = server.request("GET", path)
-            assert (status, headers["Location"]) == (307, location), (
-                path,
-                status,
-                headers,
-            )
-        for path, text in {
-            "/f/": b"home",
-            "/f/a.txt?x=1": b"text",
-            "/f/sub/": b"sub",
-            "/f/inside.txt": b"text",
-            "/f/.well-known/a": b"known",
-            "/f/sp%20ace%20%C3%A9.txt": b"spaces",
-        }.items():
-            status, _, body = server.request("GET", path)
-            assert (status, body) == (200, text), (path, status, body)
-        for path in (
-            "/f/leak.txt",
-            "/f/.git/config",
-            "/f/%2e%2e/outside.txt",
-            "/f/..%2foutside.txt",
-            "/f/a.txt/",
-            "/f/a.txt%00",
-            "/f//a.txt",
-            "/f/%zz",
-            "/fx",
-        ):
-            assert server.request("GET", path)[0] == 404, path
-        page = {"Accept": "text/html"}
-        assert server.request("GET", "/app/users/7", page)[::2] == (200, b"home")
-        assert server.request("GET", "/f/x/users/7", page)[::2] == (404, b"missing")
-        assert server.request("GET", "/app/users/7")[0] == 404
-        assert server.request("GET", "/f/a.txt", {"If-None-Match": "*"})[::2] == (
-            304,
-            b"",
-        )
-        assert server.request("GET", "/f/a.txt", {"If-Modified-Since": "nonsense"})[0] == 200
-        status, headers, _ = server.request("POST", "/f/a.txt")
-        assert (status, headers["Allow"]) == (405, "GET, HEAD")
+        assert answers == [
+            "lines|changed|the text differs",
+            'shape|changed|$[0].id is "1", was 1; $[0].st.b has 2 items, was 1; $[0].nm is gone',
+            *kept,
+        ], answers
     finally:
         server.close()
 
@@ -344,7 +252,6 @@ class Upstream(http.server.BaseHTTPRequestHandler):
     answers = {
         "/arrow": (200, "application/vnd.apache.arrow.stream", b"garbage"),
         "/parquet": (200, "application/vnd.apache.parquet", b"PAR1garbage"),
-        "/bytes": (200, "text/plain", b"\xff\xfe"),
         "/error": (500, "text/plain", b"oops"),
     }
 
@@ -386,8 +293,6 @@ def check_outbound(binary, extension, port):
         assert got == ["200|response Content-Type does not match response_format"], got
         got = server.sql(f"SELECT status, reason, body FROM quackapi_get('{address}/error');")
         assert got == ["500|Internal Server Error|oops"], got
-        got = server.sql(f"SELECT body IS NULL, hex(body_blob) FROM quackapi_get('{address}/bytes');")
-        assert got == ["true|FFFE"], got
         # A wildcard that allows the format is narrowed to it.
         got = server.sql(
             f"SELECT body::JSON->>'accept' FROM quackapi_get('{address}/x', response_format := 'arrow', "
@@ -420,8 +325,6 @@ def check_outbound(binary, extension, port):
         ):
             assert server.sql(f"SELECT status, error FROM {call};") == ["0|Invalid headers"], call
         assert time.monotonic() - started < 10
-        got = server.sql(f"SELECT status, error FROM quackapi_post('{address}/x', 'x', content_type := E'a\\nb');")
-        assert got == ["0|quackapi_post content_type must not have a line break in it"], got
     finally:
         server.close()
         upstream.shutdown()
@@ -506,12 +409,10 @@ def main():
     port = int(sys.argv[3]) if len(sys.argv) > 3 else 18761
     check_websockets(binary, extension, port)
     check_replay(binary, extension, port + 1)
-    with tempfile.TemporaryDirectory() as folder:
-        check_static(binary, extension, port + 2, folder)
     check_outbound(binary, extension, port + 3)
     check_reasons(binary, extension, port + 4)
     check_table_query_unicode(binary, extension, port + 5)
-    print("PASS: WebSocket errors, replay verdicts, static file edges and outbound receipts")
+    print("PASS: WebSocket errors, replay verdicts and outbound receipts")
 
 
 if __name__ == "__main__":

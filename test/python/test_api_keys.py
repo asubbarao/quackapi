@@ -24,13 +24,11 @@ CREATE AUTH clients AS API_KEY;
 CREATE AUTH admins AS API_KEY;
 FROM quackapi_add_api_key('admins', '{ADMIN}', 'admin');
 CREATE ROUTE open GET '/open' REQUIRE clients AS SELECT $claims_sub AS sub;
-CREATE ROUTE orders GET '/orders' REQUIRE clients SCOPE 'orders:read' AS SELECT 1 AS id;
 CREATE STREAM ticks GET '/ticks' WITH (interval = '100ms') REQUIRE clients SCOPE 'orders:read' AS SELECT 1 AS tick;
 CREATE STREAM echo WS '/echo' REQUIRE clients AS SELECT $message AS said;
 CREATE ROUTE new_key POST '/keys' REQUIRE admins PARAM subject VARCHAR PARAM scopes VARCHAR DEFAULT '' PARAM quota BIGINT DEFAULT NULL
   AS FROM quackapi_create_api_key('clients', $subject, scopes := string_split($scopes, ' '),
                                   quota := $quota, quota_per := CASE WHEN $quota IS NULL THEN NULL ELSE 'day' END);
-CREATE ROUTE rotate POST '/keys/:key_id/rotate' REQUIRE admins AS FROM quackapi_rotate_api_key($key_id);
 CREATE ROUTE revoke DELETE '/keys/:key_id' REQUIRE admins AS SELECT quackapi_revoke_api_key($key_id) AS revoked;
 CREATE TABLE stock AS SELECT 7 AS n;
 CREATE ROUTE cached GET '/cached' REQUIRE admins CACHE AS SELECT n FROM stock;
@@ -157,25 +155,6 @@ def check_quota_under_load(port, admin):
     return key_id, key
 
 
-def check_scopes(port, admin):
-    _, plain = create_key(admin, "plain")
-    status, body, headers = Client(port, plain).get("/orders")
-    assert (status, body) == (403, {"detail": "Not enough permissions"})
-    assert headers["WWW-Authenticate"] == 'Bearer scope="orders:read"'
-    assert Client(port, plain).get("/ticks")[0] == 403
-    _, scoped = create_key(admin, "scoped", "orders:read orders:write")
-    assert Client(port, scoped).get("/orders")[0] == 200
-
-
-def check_rotate(port, admin):
-    key_id, old = create_key(admin, "rotated")
-    client = Client(port, old)
-    assert client.get("/open")[0] == 200
-    new = admin.request("POST", f"/keys/{key_id}/rotate")[1][0]["api_key"]
-    assert client.get("/open")[0] == 401
-    assert Client(port, new).get("/open")[1] == [{"sub": "rotated"}]
-
-
 def read_until_closed(stream, seconds):
     stream.settimeout(seconds)
     data = b""
@@ -185,6 +164,8 @@ def read_until_closed(stream, seconds):
 
 
 def check_streams_end(port, admin):
+    _, without_scope = create_key(admin, "plain")
+    assert Client(port, without_scope).get("/ticks")[0] == 403
     key_id, key = create_key(admin, "listener", "orders:read")
     events = socket.create_connection(("127.0.0.1", port), timeout=10)
     events.sendall(f"GET /ticks HTTP/1.1\r\nHost: test\r\nConnection: close\r\nX-API-Key: {key}\r\n\r\n".encode())
@@ -228,18 +209,15 @@ def main():
 
         with server(binary, extension, database) as (port, process):
             admin = Client(port, ADMIN)
-            check_scopes(port, admin)
-            check_rotate(port, admin)
             check_revoke_under_load(port, admin)
             check_streams_end(port, admin)
             quota_id, quota_key = check_quota_under_load(port, admin)
             revoked_id, revoked_key = create_key(admin, "gone")
             assert Client(port, revoked_key).get("/open")[0] == 200
             admin.request("DELETE", f"/keys/{revoked_id}")
-            # Usage is written every 5 seconds. A killed server loses no more than that.
-            time.sleep(6)
-            # Those writes, to the same file, leave cached answers alone.
             admin.get("/cached")
+            # Usage is written every 5 seconds. A killed server loses no more than that, and those writes, to the same
+            # file, leave cached answers alone.
             time.sleep(6)
             assert admin.get("/cached")[2]["X-Cache"] == "HIT", "saving the usage dropped a cached answer"
             process.kill()

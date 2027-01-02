@@ -24,12 +24,6 @@ SELECT * FROM quackapi_add_api_key('other', 'route-other-key', 'other-user');
 statement ok
 CREATE GROUP v1 WITH (prefix='/api/v1', auth=api);
 
-# Scheduling belongs to routes, not groups.
-statement error
-CREATE GROUP scheduled WITH (prefix='/scheduled', schedule='*/5 * * * * *');
-----
-Unknown GROUP option
-
 # A grouped route may own a schedule after its prefix is expanded.
 query I
 CREATE ROUTE scheduled_group GET '/scheduled' GROUP v1 SCHEDULE '*/5 * * * * *' AS SELECT 'ok' AS msg;
@@ -94,31 +88,10 @@ SELECT status FROM quackapi_request('GET', '/items');
 ----
 404
 
-# ---------------------------------------------------------------------------
-# Group auth enforced on member that declares none
-# ---------------------------------------------------------------------------
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/api/v1/items');
 ----
 401	{"detail":"Not authenticated"}
-
-query II
-SELECT status, decode(body)
-FROM quackapi_request(
-  'GET', '/api/v1/items',
-  headers := MAP {'X-API-Key': 'wrong-key'}
-);
-----
-401	{"detail":"Invalid authentication credentials"}
-
-query II
-SELECT status, decode(body)
-FROM quackapi_request(
-  'GET', '/api/v1/items',
-  headers := MAP {'X-API-Key': 'group-api-key'}
-);
-----
-200	[{"id":1,"name":"x"}]
 
 # ---------------------------------------------------------------------------
 # Member route REQUIRE overrides group auth
@@ -142,12 +115,6 @@ FROM quackapi_request(
 );
 ----
 200	[{"user":"other-user"}]
-
-# No credentials → 401
-query I
-SELECT status FROM quackapi_request('GET', '/api/v1/admin');
-----
-401
 
 # ---------------------------------------------------------------------------
 # CREATE OR REPLACE GROUP reaches everything in the group

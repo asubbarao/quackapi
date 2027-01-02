@@ -262,7 +262,7 @@ SELECT headers['X-Frame-Options'] FROM quackapi_request('GET', '/framed', securi
 SAMEORIGIN
 
 # ---------------------------------------------------------------------------
-# hide_errors and strict_content_type
+# hide_errors
 # ---------------------------------------------------------------------------
 
 statement ok

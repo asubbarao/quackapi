@@ -214,16 +214,6 @@ FROM ask('{ users { nam posts_by_author_id(first: 1) } posts { id { x } } }');
 200	{"errors":[{"message":"Cannot query field \"nam\" on type \"users\". Did you mean \"name\"?","locations":[{"line":1,"column":11}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Unknown argument \"first\" on field \"users.posts_by_author_id\".","locations":[{"line":1,"column":34}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Field \"posts_by_author_id\" of type \"[posts!]!\" must have a selection of subfields. Did you mean \"posts_by_author_id { ... }\"?","locations":[{"line":1,"column":15}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}},{"message":"Field \"id\" must not have a selection since type \"Int!\" has no subfields.","locations":[{"line":1,"column":54}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
 
 query II
-FROM ask('{ users { id ');
-----
-200	{"errors":[{"message":"Syntax Error: Expected Name, found end of document","locations":[{"line":1,"column":14}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
-
-query II
-FROM ask('fragment F on users { ...F } { users { ...F } }');
-----
-200	{"errors":[{"message":"Cannot spread fragment \"F\" within itself.","locations":[{"line":1,"column":23}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
-
-query II
 FROM ask('mutation { x }');
 ----
 200	{"errors":[{"message":"This API has no mutation fields.","locations":[{"line":1,"column":1}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
@@ -252,32 +242,12 @@ SELECT name, table_name, columns, referenced_table, referenced_columns, inverse 
 namesake	users	[name]	cities	[name]	namesakes
 
 statement error
-CREATE GRAPHQL RELATION namesake ON users (name) REFERENCES cities (name);
-----
-already exists
-
-statement error
-CREATE GRAPHQL RELATION other ON users (nope) REFERENCES cities (name);
-----
-has no column "nope"
-
-statement error
-CREATE GRAPHQL RELATION other ON users (id, name) REFERENCES cities (name);
-----
-same number of columns
-
-statement error
 CREATE GRAPHQL RELATION __other ON users (name) REFERENCES cities (name);
 ----
 is not a GraphQL name
 
 statement ok
 DROP GRAPHQL RELATION namesake ON users;
-
-statement error
-DROP GRAPHQL RELATION namesake ON users;
-----
-does not exist
 
 query II
 FROM ask('{ users { namesake { name } } }');

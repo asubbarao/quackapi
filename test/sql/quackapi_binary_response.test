@@ -1,5 +1,5 @@
 # name: test/sql/quackapi_binary_response.test
-# description: Exact raw BLOB responses
+# description: FORMAT binary sends one BLOB as it is, and what cannot be one answer is an error
 # group: [sql]
 
 require quackapi
@@ -20,18 +20,27 @@ SELECT status, hex(body), content_type FROM quackapi_request('GET', '/binary-def
 ----
 200	0001FF	application/octet-stream
 
+# Not text, and not two rows.
 statement ok
 CREATE ROUTE binary_invalid GET '/binary-invalid' FORMAT binary AS SELECT 'not a blob' AS body;
-
-query I
-SELECT status FROM quackapi_request('GET', '/binary-invalid');
-----
-500
 
 statement ok
 CREATE ROUTE binary_multiple GET '/binary-multiple' FORMAT binary AS SELECT unhex('00') AS body FROM range(2);
 
+foreach path invalid multiple
+
 query I
-SELECT status FROM quackapi_request('GET', '/binary-multiple');
+SELECT status FROM quackapi_request('GET', '/binary-{path}');
 ----
 500
+
+endloop
+
+# An object that is not there is null, without EMPTY STATUS.
+statement ok
+CREATE ROUTE no_object GET '/no-object' ENVELOPE object AS SELECT 1 AS id WHERE false;
+
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/no-object');
+----
+200	null

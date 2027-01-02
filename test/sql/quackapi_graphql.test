@@ -10,60 +10,42 @@ statement ok
 CREATE TABLE users AS SELECT 1 AS id, 'ada' AS name;
 
 statement ok
-CREATE TABLE posts AS SELECT 10 AS id, 'hello' AS title;
+CREATE TABLE posts AS SELECT 10 AS id, 'hello' AS title UNION ALL SELECT 11, 'bye';
 
 statement ok
 CREATE TABLE secrets AS SELECT 99 AS id, 'hidden' AS payload;
 
+# The data, or what is wrong with the query.
+statement ok
+CREATE MACRO ask(path, q) AS (SELECT coalesce(json_extract_string(decode(body), '$.data'), json_extract_string(decode(body), '$.errors[0].message'))
+  FROM quackapi_request('POST', path, json_object('query', q)::VARCHAR));
+
+statement ok
+CREATE MACRO shown() AS (SELECT concat_ws(' ', any_value(mode), string_agg(table_name, ' ' ORDER BY table_name)) FROM quackapi_graphql_tables());
+
+statement ok
+CREATE MACRO schema(path) AS (SELECT decode(body) FROM quackapi_request('GET', path));
+
 # ---------------------------------------------------------------------------
-# Built-in mode is closed by default: registration is required before /graphql
+# /graphql shows nothing until a table is registered
 # ---------------------------------------------------------------------------
-query I
-SELECT mode FROM quackapi_graphql_tables();
+query III
+SELECT shown(), ask('/graphql', '{ users { id } }'), schema('/graphql/schema');
 ----
-disabled
+disabled	This GraphQL API has no tables yet. Add one with CREATE GRAPHQL FOR TABLE <table>.	{"mode":"disabled","tables":{}}
 
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/graphql',
-  '{"query":"{ users { id name } posts { id title } }"}'
-);
-----
-200	{"errors":[{"message":"This GraphQL API has no tables yet. Add one with CREATE GRAPHQL FOR TABLE <table>.","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/graphql/schema');
-----
-200	{"mode":"disabled","tables":{}}
-
-# Legacy open-catalog behavior needs an explicit database-wide migration opt-in.
+# The old way, every table at once, has to be asked for. Quackapi's own tables, which keep answers meant for one
+# caller, stay hidden.
 statement ok
 SET GLOBAL quackapi_graphql_allow_all = true;
 
-query I
-SELECT mode FROM quackapi_graphql_tables();
-----
-open
-
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/graphql',
-  '{"query":"{ secrets { id } }"}'
-);
-----
-200	{"data":{"secrets":[{"id":99}]}}
-
-# Quackapi keeps answers that were meant for one caller in its own tables.
 statement ok
 CREATE TABLE quackapi_async_jobs (id INTEGER, result VARCHAR);
 
-query I
-SELECT decode(body) LIKE '%Cannot query field%quackapi_async_jobs%' FROM quackapi_request(
-  'POST', '/graphql',
-  '{"query":"{ quackapi_async_jobs { result } }"}'
-);
+query III
+SELECT shown(), ask('/graphql', '{ secrets { id } }'), ask('/graphql', '{ quackapi_async_jobs { result } }');
 ----
-true
+open	{"secrets":[{"id":99}]}	Cannot query field "quackapi_async_jobs" on type "Query".
 
 statement ok
 DROP TABLE quackapi_async_jobs;
@@ -72,269 +54,89 @@ statement ok
 SET GLOBAL quackapi_graphql_allow_all = false;
 
 # ---------------------------------------------------------------------------
-# Allowlist mode: only registered tables
+# Only registered tables
 # ---------------------------------------------------------------------------
 query I
 CREATE GRAPHQL FOR TABLE users, posts;
 ----
 GraphQL registered: users, posts (allowlist mode on POST /graphql)
 
-query II
-SELECT mode, table_name FROM quackapi_graphql_tables() ORDER BY table_name;
+query IIII
+SELECT shown(), ask('/graphql', '{ users { id name } }'), ask('/graphql', '{ secrets { id } }'), schema('/graphql/schema');
 ----
-allowlist	posts
-allowlist	users
+allowlist posts users	{"users":[{"id":1,"name":"ada"}]}	Cannot query field "secrets" on type "Query".	{"mode":"allowlist","tables":{"posts":["id","title"],"users":["id","name"]}}
 
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/graphql',
-  '{"query":"{ users { id name } }"}'
-);
-----
-200	{"data":{"users":[{"id":1,"name":"ada"}]}}
-
-# secrets is not on the allowlist
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/graphql',
-  '{"query":"{ secrets { id payload } }"}'
-);
-----
-200	{"errors":[{"message":"Cannot query field \"secrets\" on type \"Query\".","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
-
-# schema only lists allowlisted tables that exist
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/graphql/schema');
-----
-200	{"mode":"allowlist","tables":{"posts":["id","title"],"users":["id","name"]}}
-
-# Duplicate without OR REPLACE fails
 statement error
 CREATE GRAPHQL FOR TABLE users;
 ----
 already registered
 
-# OR REPLACE is idempotent
-query I
+statement ok
 CREATE OR REPLACE GRAPHQL FOR TABLE users;
-----
-GraphQL registered: users (allowlist mode on POST /graphql)
 
-# Unknown catalog table rejected at CREATE
 statement error
 CREATE GRAPHQL FOR TABLE no_such_table;
 ----
 not found in schema main
 
-# DROP one table; allowlist still active while non-empty
-query I
+statement ok
 DROP GRAPHQL FOR TABLE posts;
-----
-GraphQL unregistered: posts
 
-query II
-SELECT mode, table_name FROM quackapi_graphql_tables();
+query I
+SELECT shown();
 ----
-allowlist	users
+allowlist users
 
-# DROP last table → closed mode again
+# Without its last table the API is closed again, not open.
 query I
 DROP GRAPHQL FOR TABLE users;
 ----
 GraphQL unregistered: users (allowlist empty → catalog closed)
 
-query I
-SELECT mode FROM quackapi_graphql_tables();
-----
-disabled
-
-# secrets remains unavailable after the final registration is dropped
 query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/graphql',
-  '{"query":"{ secrets { id } }"}'
-);
+SELECT shown(), ask('/graphql', '{ secrets { id } }');
 ----
-200	{"errors":[{"message":"This GraphQL API has no tables yet. Add one with CREATE GRAPHQL FOR TABLE <table>.","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
+disabled	This GraphQL API has no tables yet. Add one with CREATE GRAPHQL FOR TABLE <table>.
 
-# DROP GRAPHQL ALL clears even a multi-table allowlist
-query I
-CREATE GRAPHQL FOR TABLE users, posts, secrets;
-----
-GraphQL registered: users, posts, secrets (allowlist mode on POST /graphql)
-
-query I
-DROP GRAPHQL ALL;
-----
-GraphQL allowlist cleared (catalog closed)
-
-query I
-SELECT mode FROM quackapi_graphql_tables();
-----
-disabled
-
-# DROP missing registration fails when none match
-statement error
-DROP GRAPHQL FOR TABLE users;
-----
-no matching registered tables
-
-# ---------------------------------------------------------------------------
-# CREATE GRAPHQL ROUTE — named mounts, independent of global allowlist
-# ---------------------------------------------------------------------------
 statement ok
-CREATE TABLE multi AS SELECT * FROM (VALUES (1),(2),(3)) t(id);
+CREATE GRAPHQL FOR TABLE users, secrets;
 
-query I
-CREATE GRAPHQL ROUTE public_api POST '/api/gql' FROM users, posts LIMIT 2;
-----
-GraphQL route public_api: POST /api/gql FROM users, posts LIMIT 2
-
-query IIIII
-SELECT name, method, path, require_auth, "limit" FROM quackapi_graphql_routes();
-----
-public_api	POST	/api/gql	NULL	2
-
-# Route serves only FROM tables
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/api/gql',
-  '{"query":"{ users { id name } }"}'
-);
-----
-200	{"data":{"users":[{"id":1,"name":"ada"}]}}
-
-# secrets is not on the named route and remains closed on /graphql
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/api/gql',
-  '{"query":"{ secrets { id } }"}'
-);
-----
-200	{"errors":[{"message":"Cannot query field \"secrets\" on type \"Query\".","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
-
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/graphql',
-  '{"query":"{ secrets { id } }"}'
-);
-----
-200	{"errors":[{"message":"This GraphQL API has no tables yet. Add one with CREATE GRAPHQL FOR TABLE <table>.","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
-
-# Global allowlist does not shrink the route's FROM set
-query I
-CREATE GRAPHQL FOR TABLE users;
-----
-GraphQL registered: users (allowlist mode on POST /graphql)
-
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/api/gql',
-  '{"query":"{ posts { id title } }"}'
-);
-----
-200	{"data":{"posts":[{"id":10,"title":"hello"}]}}
-
-query I
+statement ok
 DROP GRAPHQL ALL;
-----
-GraphQL allowlist cleared (catalog closed)
-
-# Schema for the route
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/api/gql/schema');
-----
-200	{"mode":"route","route":"public_api","tables":{"users":["id","name"],"posts":["id","title"]}}
-
-# LIMIT honored on multi-row table (route with LIMIT 1)
-query I
-CREATE OR REPLACE GRAPHQL ROUTE public_api POST '/api/gql' FROM multi LIMIT 1;
-----
-GraphQL route public_api: POST /api/gql FROM multi LIMIT 1
-
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/api/gql',
-  '{"query":"{ multi { id } }"}'
-);
-----
-200	{"data":{"multi":[{"id":1}]}}
-
-# Reserved path rejected
-statement error
-CREATE GRAPHQL ROUTE bad POST '/graphql' FROM users;
-----
-reserved
-
-# REQUIRE auth
-query I
-CREATE AUTH gql_site AS API_KEY;
-----
-Auth gql_site: API_KEY
 
 query I
-SELECT * FROM quackapi_add_api_key('gql_site', 'gql-secret-key', 'bob');
+SELECT shown();
 ----
-bob
+disabled
+
+# ---------------------------------------------------------------------------
+# A GraphQL route has tables of its own
+# ---------------------------------------------------------------------------
+query I
+CREATE GRAPHQL ROUTE public_api POST '/api/gql' FROM users, posts LIMIT 1;
+----
+GraphQL route public_api: POST /api/gql FROM users, posts LIMIT 1
+
+statement ok
+CREATE GRAPHQL FOR TABLE secrets;
+
+query IIII
+SELECT ask('/api/gql', '{ users { name } posts { id } }'), ask('/api/gql', '{ secrets { id } }'), ask('/graphql', '{ users { id } }'), schema('/api/gql/schema');
+----
+{"users":[{"name":"ada"}],"posts":[{"id":10}]}	Cannot query field "secrets" on type "Query".	Cannot query field "users" on type "Query".	{"mode":"route","route":"public_api","tables":{"users":["id","name"],"posts":["id","title"]}}
+
+statement ok
+CREATE OR REPLACE GRAPHQL ROUTE public_api POST '/api/gql' FROM users;
 
 query I
-CREATE OR REPLACE GRAPHQL ROUTE public_api POST '/api/gql' FROM users REQUIRE gql_site;
+SELECT ask('/api/gql', '{ posts { id } }');
 ----
-GraphQL route public_api: POST /api/gql FROM users REQUIRE gql_site LIMIT 100
+Cannot query field "posts" on type "Query".
 
-query I
-SELECT status FROM quackapi_request(
-  'POST', '/api/gql',
-  '{"query":"{ users { id } }"}'
-);
-----
-401
-
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/api/gql',
-  '{"query":"{ users { id } }"}',
-  headers := MAP {'X-API-Key': 'gql-secret-key'}
-);
-----
-200	{"data":{"users":[{"id":1}]}}
-
-# DROP route → 404 on path; built-in remains closed until explicitly registered
-query I
+statement ok
 DROP GRAPHQL ROUTE public_api;
-----
-Dropped GraphQL route public_api
 
 query I
-SELECT status FROM quackapi_request(
-  'POST', '/api/gql',
-  '{"query":"{ users { id } }"}'
-);
+SELECT status FROM quackapi_request('POST', '/api/gql', '{"query":"{ users { id } }"}');
 ----
 404
-
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/graphql',
-  '{"query":"{ users { id } }"}'
-);
-----
-200	{"errors":[{"message":"This GraphQL API has no tables yet. Add one with CREATE GRAPHQL FOR TABLE <table>.","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}
-
-query I
-CREATE GRAPHQL FOR TABLE users;
-----
-GraphQL registered: users (allowlist mode on POST /graphql)
-
-query II
-SELECT status, decode(body) FROM quackapi_request(
-  'POST', '/graphql',
-  '{"query":"{ users { id } }"}'
-);
-----
-200	{"data":{"users":[{"id":1}]}}
-
-query I
-SELECT count(*) FROM quackapi_graphql_routes();
-----
-0

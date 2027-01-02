@@ -10,26 +10,12 @@ load {TEST_DIR}/quackapi_rollback.db
 
 statement ok
 CREATE TABLE t (id INTEGER, owner VARCHAR);
-
-statement ok
 INSERT INTO t VALUES (1, 'ann'), (2, 'bob');
-
-statement ok
 CREATE AUTH k AS API_KEY;
-
-statement ok
-FROM quackapi_add_api_key('k', 'secret-1', 'ann', quota := 5, quota_per := 'day');
-
-statement ok
+FROM quackapi_add_api_key('k', 'secret-1', 'ann', quota := 2, quota_per := 'day');
 CREATE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (owner = $claims_sub);
-
-statement ok
 ALTER TABLE t ADD ROW ACCESS POLICY own ON (owner);
-
-statement ok
 CREATE ROUTE t GET '/t' REQUIRE k AS SELECT * FROM t;
-
-statement ok
 SET VARIABLE key = MAP {'X-API-Key': 'secret-1'};
 
 query I
@@ -39,19 +25,18 @@ SELECT decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('k
 
 statement ok
 FROM quackapi_save();
-
-statement ok
 CREATE TEMP TABLE before AS FROM quackapi_saved();
 
-# Every way to make the table more open, rolled back. The answer, the listings and the saved copy are as before.
+# Every way to make the table more open, rolled back. The answer and the saved copy are as before. Nothing below brings
+# back what a ROLLBACK above has missed.
 statement ok
-BEGIN;
-
-statement ok
-ALTER TABLE t DROP ROW ACCESS POLICY own;
-
-statement ok
-ROLLBACK;
+BEGIN; ALTER TABLE t DROP ROW ACCESS POLICY own; ROLLBACK;
+BEGIN; DROP ROW ACCESS POLICY own; ROLLBACK;
+BEGIN; CREATE OR REPLACE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (true); ROLLBACK;
+BEGIN; CREATE OR REPLACE AUTH k AS JWT (SECRET 'x'); ROLLBACK;
+BEGIN; DROP AUTH k; ROLLBACK;
+BEGIN; CREATE OR REPLACE ROUTE t GET '/t' AS SELECT 7 AS id; ROLLBACK;
+BEGIN; DROP ROUTE t; ROLLBACK;
 
 query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
@@ -59,64 +44,7 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvar
 200	[{"id":1,"owner":"ann"}]
 
 query I
-SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
-----
-0
-
-statement ok
-BEGIN;
-
-statement ok
-DROP ROW ACCESS POLICY own;
-
-statement ok
-ROLLBACK;
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
-----
-200	[{"id":1,"owner":"ann"}]
-
-query I
-SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
-----
-0
-
-statement ok
-BEGIN;
-
-statement ok
-CREATE OR REPLACE ROW ACCESS POLICY own AS (owner VARCHAR) RETURNS BOOLEAN USING (true);
-
-statement ok
-ROLLBACK;
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
-----
-200	[{"id":1,"owner":"ann"}]
-
-query I
-SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
-----
-0
-
-statement ok
-BEGIN;
-
-statement ok
-DROP AUTH k;
-
-statement ok
-ROLLBACK;
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
-----
-200	[{"id":1,"owner":"ann"}]
-
-query I
-SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
+SELECT count(*) FROM ((FROM quackapi_saved() EXCEPT FROM before) UNION ALL (FROM before EXCEPT FROM quackapi_saved()));
 ----
 0
 
@@ -125,72 +53,6 @@ query II
 SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
 ----
 429	{"detail":"API key quota exceeded"}
-
-statement ok
-CREATE OR REPLACE AUTH k AS API_KEY;
-
-statement ok
-FROM quackapi_add_api_key('k', 'secret-1', 'ann');
-
-statement ok
-CREATE OR REPLACE TEMP TABLE before AS FROM quackapi_saved();
-
-statement ok
-BEGIN;
-
-statement ok
-CREATE OR REPLACE AUTH k AS JWT (SECRET 'x');
-
-statement ok
-ROLLBACK;
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
-----
-200	[{"id":1,"owner":"ann"}]
-
-query I
-SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
-----
-0
-
-statement ok
-BEGIN;
-
-statement ok
-CREATE OR REPLACE ROUTE t GET '/t' AS SELECT 7 AS id;
-
-statement ok
-ROLLBACK;
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
-----
-200	[{"id":1,"owner":"ann"}]
-
-query I
-SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
-----
-0
-
-statement ok
-BEGIN;
-
-statement ok
-DROP ROUTE t;
-
-statement ok
-ROLLBACK;
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/t', headers := getvariable('key'));
-----
-200	[{"id":1,"owner":"ann"}]
-
-query I
-SELECT count(*) FROM (FROM quackapi_saved() EXCEPT FROM before);
-----
-0
 
 # Several statements at once, with the order of what stays. Requests see them before the end of the transaction.
 statement ok

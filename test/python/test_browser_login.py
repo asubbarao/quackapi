@@ -370,7 +370,6 @@ def check_forged_callbacks():
         query = dict(parse_qsl(url.query))
         answer = browser.get(f"{url.path}?{urlencode({**query, changed: 'x' + query[changed]})}")
         refused(f"a changed {changed}", answer, "basic", reason, browser)
-        browser.cookies = {**browser.cookies}
         answer = browser.get(f"{url.path}?{urlencode({k: v for k, v in query.items() if k != changed})}")
         refused(f"no {changed}", answer, "basic", {"state": "the state", "code": "no code"}[changed], browser)
 

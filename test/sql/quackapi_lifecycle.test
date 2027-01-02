@@ -1,96 +1,48 @@
 # name: test/sql/quackapi_lifecycle.test
-# description: DDL lifecycle correctness — REPLACE/DROP/re-serve bugs with observable wrong survival
+# description: What a REPLACE, a DROP, a failed CREATE or a second quackapi_serve leaves behind
 # group: [sql]
 
 require quackapi
 
-# ---------------------------------------------------------------------------
-# Bug: CREATE OR REPLACE AUTH API_KEY → JWT leaves hashed keys that resurrect
-# when replaced back to API_KEY (DropAuth clears keys; AddAuth did not).
-# ---------------------------------------------------------------------------
-statement ok
-CREATE AUTH site AS API_KEY;
-
-statement ok
-SELECT * FROM quackapi_add_api_key('site', 'super-secret-key', 'alice');
-
-# Avoid $claims_* here — sqllogictest treats $name as a test variable.
-statement ok
-CREATE ROUTE secure GET '/secure' REQUIRE site AS SELECT 'ok' AS msg;
-
-query I
-SELECT status FROM quackapi_request(
-  'GET', '/secure',
-  headers := MAP {'X-API-Key': 'super-secret-key'}
-);
-----
-200
-
-statement ok
-CREATE OR REPLACE AUTH site AS JWT ( SECRET 'new-secret' );
-
-statement ok
-CREATE OR REPLACE AUTH site AS API_KEY;
-
-# Old key must NOT authenticate after the kind cycle (keys cleared on leave API_KEY).
-query I
-SELECT status FROM quackapi_request(
-  'GET', '/secure',
-  headers := MAP {'X-API-Key': 'super-secret-key'}
-);
-----
-401
-
-statement ok
-DROP ROUTE secure;
-
-statement ok
-DROP AUTH site;
-
-# ---------------------------------------------------------------------------
-# Bug: DROP AUTH was case-sensitive while REQUIRE / GetAuth are CIEquals —
-# DROP AUTH site failed for CREATE AUTH Site and the scheme kept working.
-# ---------------------------------------------------------------------------
+# The keys of a scheme go when it becomes another kind: they do not come back when it is API_KEY again.
 statement ok
 CREATE AUTH Site AS API_KEY;
 
 statement ok
-SELECT * FROM quackapi_add_api_key('Site', 'k-case', 'bob');
+CREATE ROUTE secure GET '/secure' REQUIRE site AS SELECT 'ok' AS msg;
 
 statement ok
-CREATE ROUTE secure_case GET '/secure-case' REQUIRE site AS SELECT 'ok' AS msg;
+FROM quackapi_add_api_key('site', 'key-1', 'alice');
 
 query I
-SELECT status FROM quackapi_request(
-  'GET', '/secure-case',
-  headers := MAP {'X-API-Key': 'k-case'}
-);
+SELECT status FROM quackapi_request('GET', '/secure', headers := MAP {'X-API-Key': 'key-1'});
 ----
 200
 
 statement ok
-DROP AUTH site;
+CREATE OR REPLACE AUTH site AS JWT (SECRET 'new-secret');
+
+statement ok
+CREATE OR REPLACE AUTH site AS API_KEY;
 
 query I
-SELECT count(*) FROM quackapi_auths();
-----
-0
-
-query I
-SELECT status FROM quackapi_request(
-  'GET', '/secure-case',
-  headers := MAP {'X-API-Key': 'k-case'}
-);
+SELECT status FROM quackapi_request('GET', '/secure', headers := MAP {'X-API-Key': 'key-1'});
 ----
 401
 
+# DROP AUTH finds a scheme under any spelling, as REQUIRE does.
 statement ok
-DROP ROUTE secure_case;
+FROM quackapi_add_api_key('site', 'key-2', 'bob');
 
-# ---------------------------------------------------------------------------
-# Bug: OR REPLACE ROUTE onto another route's METHOD+pattern left both entries
-# (last registry match won; OpenAPI could emit duplicate method keys).
-# ---------------------------------------------------------------------------
+statement ok
+DROP AUTH sITE;
+
+query II
+SELECT status, (SELECT count(*) FROM quackapi_auths()) FROM quackapi_request('GET', '/secure', headers := MAP {'X-API-Key': 'key-2'});
+----
+401	0
+
+# OR REPLACE cannot take the address of another route: both would stay, and the last one would answer.
 statement ok
 CREATE ROUTE keeper GET '/x' AS SELECT 'keeper' AS msg;
 
@@ -102,26 +54,12 @@ CREATE OR REPLACE ROUTE mover GET '/x' AS SELECT 'hijack' AS msg;
 ----
 already used by route
 
-query I
-SELECT count(*) FROM quackapi_routes() WHERE method = 'GET' AND pattern = '/x';
+query II
+SELECT (SELECT decode(body) FROM quackapi_request('GET', '/x')), (SELECT decode(body) FROM quackapi_request('GET', '/y'));
 ----
-1
+[{"msg":"keeper"}]	[{"msg":"mover"}]
 
-query I
-SELECT decode(body) FROM quackapi_request('GET', '/x');
-----
-[{"msg":"keeper"}]
-
-statement ok
-DROP ROUTE keeper;
-
-statement ok
-DROP ROUTE mover;
-
-# ---------------------------------------------------------------------------
-# Bug: CREATE GRAPHQL FOR TABLE a, b half-applied when a later name failed
-# (missing table or duplicate) — earlier tables stayed on the allowlist.
-# ---------------------------------------------------------------------------
+# CREATE GRAPHQL FOR TABLE takes every table of its list or none.
 statement ok
 CREATE TABLE users AS SELECT 1 AS id;
 
@@ -134,9 +72,9 @@ CREATE GRAPHQL FOR TABLE users, no_such_table;
 not found
 
 query I
-SELECT count(*) FROM quackapi_graphql_tables() WHERE table_name = 'users';
+SELECT mode FROM quackapi_graphql_tables();
 ----
-0
+disabled
 
 statement ok
 CREATE GRAPHQL FOR TABLE users;
@@ -147,106 +85,69 @@ CREATE GRAPHQL FOR TABLE posts, users;
 already registered
 
 query I
-SELECT count(*) FROM quackapi_graphql_tables() WHERE table_name = 'posts';
+SELECT list(table_name) FROM quackapi_graphql_tables();
 ----
-0
+[users]
 
-statement ok
-DROP GRAPHQL FOR TABLE users;
-
-# ---------------------------------------------------------------------------
-# Bug: CREATE API FOR TABLE skipped handler validation — missing table still
-# registered list/get routes that 500'd on first request.
-# ---------------------------------------------------------------------------
+# No table, no routes: they used to answer 500.
 statement error
 CREATE API FOR TABLE no_such_table;
 ----
 there is no table "no_such_table"
 
-query I
-SELECT count(*) FROM quackapi_routes() WHERE name IN ('no_such_table_list', 'no_such_table_get');
-----
-0
+# The built-in /health and /healthz go when the next server does not want them.
+foreach wanted,found true,2 false,0
 
-# ---------------------------------------------------------------------------
-# Bug: serve(health_routes=true) → stop → serve(health_routes=false) left
-# __quackapi_health* in the registry (RegisterQuackapiHealthRoutes no-op).
-# ---------------------------------------------------------------------------
 statement ok
-SELECT * FROM quackapi_serve(29451, host := '127.0.0.1');
+FROM quackapi_serve(29451, host := '127.0.0.1', http_client := 'httplib', access_log := false, health_routes := {wanted});
 
 query I
-SELECT count(*) FROM quackapi_routes() WHERE starts_with(name, '__quackapi_health');
-----
-2
-
-statement ok
-SELECT * FROM quackapi_stop(29451);
-
-statement ok
-SELECT * FROM quackapi_serve(29451, host := '127.0.0.1', health_routes := false);
-
-query I
-SELECT count(*) FROM quackapi_routes() WHERE starts_with(name, '__quackapi_health');
-----
-0
-
-statement ok
-SELECT * FROM quackapi_stop(29451);
-
-# An app's own GET /health takes the place of the built-in one, whichever comes first.
-statement ok
-SELECT * FROM quackapi_serve(29451, host := '127.0.0.1');
-
-statement ok
-CREATE ROUTE health GET '/health' AS SELECT 'mine' AS status;
-
-query II
-SELECT status, contains(body, 'mine') FROM quackapi_get('http://127.0.0.1:29451/health');
-----
-200	true
-
-query I
-SELECT name FROM quackapi_routes() WHERE starts_with(pattern, '/health') ORDER BY pattern;
-----
-health
-__quackapi_healthz
-
-statement ok
-SELECT * FROM quackapi_stop(29451);
-
-statement ok
-SELECT * FROM quackapi_serve(29451, host := '127.0.0.1');
-
-query II
-SELECT status, contains(body, 'mine') FROM quackapi_get('http://127.0.0.1:29451/health');
-----
-200	true
-
-query II
-SELECT status, contains(body, 'uptime_sec') FROM quackapi_get('http://127.0.0.1:29451/healthz');
-----
-200	true
-
-statement ok
-SELECT * FROM quackapi_stop(29451);
-
-statement ok
-DROP ROUTE health;
-
-# OpenAPI after DROP ROUTE: path must vanish (live snapshot — regression lock).
-statement ok
-CREATE ROUTE oa GET '/oa' AS SELECT 1 AS n;
-
-query I
-SELECT contains(decode(body), '"/oa"') FROM quackapi_request('GET', '/openapi.json');
+SELECT count(*) = {found} FROM quackapi_routes() WHERE starts_with(name, '__quackapi_health');
 ----
 true
 
 statement ok
-DROP ROUTE oa;
+FROM quackapi_stop(29451);
+
+endloop
+
+# An app's own GET /health takes the place of the built-in one, whichever comes first.
+statement ok
+FROM quackapi_serve(29451, host := '127.0.0.1', http_client := 'httplib', access_log := false);
+
+statement ok
+CREATE ROUTE health GET '/health' AS SELECT 'mine' AS status;
+
+loop i 0 2
+
+query III
+SELECT (SELECT body FROM quackapi_get('http://127.0.0.1:29451/health')),
+       (SELECT body LIKE '%uptime_sec%' FROM quackapi_get('http://127.0.0.1:29451/healthz')),
+       (SELECT list(name ORDER BY pattern) FROM quackapi_routes() WHERE starts_with(pattern, '/health'));
+----
+[{"status":"mine"}]	true	[health, __quackapi_healthz]
+
+statement ok
+FROM quackapi_stop(29451);
+
+statement ok
+FROM quackapi_serve(29451, host := '127.0.0.1', http_client := 'httplib', access_log := false);
+
+endloop
+
+statement ok
+FROM quackapi_stop(29451);
+
+# The API description follows DROP ROUTE.
+query I
+SELECT contains(decode(body), '"/y"') FROM quackapi_request('GET', '/openapi.json');
+----
+true
+
+statement ok
+DROP ROUTE mover;
 
 query I
-SELECT contains(decode(body), '"/oa"') FROM quackapi_request('GET', '/openapi.json');
+SELECT contains(decode(body), '"/y"') FROM quackapi_request('GET', '/openapi.json');
 ----
 false

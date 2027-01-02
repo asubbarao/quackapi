@@ -41,9 +41,6 @@ SELECT * FROM quackapi_stop(29323);
 # quackapi_request runs the handler inside the caller's query too, so a route
 # that requests itself, or a statement sent back to an exec route, also ends.
 statement ok
-CREATE TABLE warm AS SELECT 1 AS x;
-
-statement ok
 CREATE ROUTE again GET '/again' AS SELECT status AS inner_status FROM quackapi_request('GET', '/again');
 
 query II

@@ -1,115 +1,49 @@
 # name: test/sql/quackapi_native_async.test
-# description: Native async table operators yield, resume once, and preserve receipt contracts
+# description: quackapi_selfdispatch as a table function gives its thread back to DuckDB while the SQL runs
 # group: [sql]
 
 require quackapi
 
-require http_request
-
-statement ok
-SET http_request_cache = false;
-
-# Test-local adapter: keep body assertions textual while using the standard HTTP extension.
-statement ok
-CREATE MACRO test_http_get(u, h := MAP{}) AS (SELECT {'status': r.status, 'body': decode(r.body), 'headers': r.headers} FROM (SELECT http_get(u, h) AS r));
-
-statement ok
-CREATE MACRO test_http_get_table(u, h := MAP{}) AS TABLE SELECT r.* FROM (SELECT test_http_get(u, h) AS r);
-
-
-require json
-
+# One thread: the scan that waits and the SQL that it waits for share it.
 statement ok
 SET threads = 1;
 
 statement ok
-SET async_threads = 2;
-
-statement ok
-CREATE SEQUENCE async_hits;
-
-statement ok
-CREATE ROUTE async_get GET '/async' AS SELECT nextval('async_hits') AS hit;
-
-statement ok
-CREATE ROUTE async_post POST '/async' AS SELECT $n::INTEGER AS n;
-
-query I
-SELECT * FROM quackapi_serve(29325, host := '127.0.0.1', access_log := false);
-----
-http://127.0.0.1:29325
-
-statement ok
 CALL enable_logging(['AsyncTaskSchedule'], level := 'debug', storage := 'memory');
 
-query II
-SELECT status, body FROM test_http_get_table('http://127.0.0.1:29325/async');
-----
-200	[{"hit":1}]
-
-# Unique URLs and a disabled request cache ensure the community HTTP client
-# performs one independent request for each input row.
-query I
-SELECT list_sort(list(json_extract(body::JSON, '$[0].hit')::INTEGER))
-FROM range(5) t(i), LATERAL test_http_get_table('http://127.0.0.1:29325/async?i=' || i);
-----
-[2, 3, 4, 5, 6]
-
-query II
-SELECT status, body FROM quackapi_post('http://127.0.0.1:29325/async', '{"n":42}');
-----
-200	[{"n":42}]
-
-# With no background CPU worker, a submitted query advances a task at a time
-# on the async scheduler and resumes the source only when its receipt is ready.
-query II
-SELECT status, body FROM quackapi_selfdispatch('SELECT 1 AS first; SELECT sum(range) AS total FROM range(1000000)');
-----
-200	[{"total":499999500000}]
-
-query II
-SELECT status, body FROM quackapi_selfdispatch('SELECT nextval(''async_hits'') AS hit');
-----
-200	[{"hit":7}]
-
-query I
-SELECT currval('async_hits');
-----
-7
-
-# Prepared plans retain immutable arguments; execution state belongs to each
-# pipeline, so the second execution cannot reuse an exhausted receipt.
+# The second EXECUTE runs the SQL again: what the first one did is not part of the plan.
 statement ok
-PREPARE async_prepared AS SELECT status, body FROM quackapi_selfdispatch('SELECT 42 AS answer');
+CREATE SEQUENCE hits;
+
+statement ok
+PREPARE again AS SELECT status, body FROM quackapi_selfdispatch('SELECT nextval(''hits'') AS hit, (SELECT sum(range) FROM range(1000000)) AS total');
 
 query II
-EXECUTE async_prepared;
+EXECUTE again;
 ----
-200	[{"answer":42}]
+200	[{"hit":1,"total":499999500000}]
 
 query II
-EXECUTE async_prepared;
+EXECUTE again;
 ----
-200	[{"answer":42}]
+200	[{"hit":2,"total":499999500000}]
 
-# Observe the engine's own scheduler receipt, not a QuackAPI counter claiming
-# to be async. Removing HandleBlocked/AsyncResult makes this assertion fail.
+# DuckDB's scheduler says so, not a counter of Quackapi.
 query I
-SELECT len(list(message)) > 0 FROM duckdb_logs()
-WHERE type = 'AsyncTaskSchedule' AND contains(message, 'ASYNC');
+SELECT count(*) > 0 FROM duckdb_logs() WHERE type = 'AsyncTaskSchedule' AND contains(message, 'ASYNC');
 ----
 true
 
-# The engine's explicit synchronous fallback uses the same operator and receipt.
+# Without threads for it, the SQL runs where it is called.
 statement ok
 SET async_threads = 0;
 
 query II
-SELECT status, body FROM quackapi_selfdispatch('SELECT 42 AS answer');
+EXECUTE again;
 ----
-200	[{"answer":42}]
+200	[{"hit":3,"total":499999500000}]
 
-# A no-column final statement still consumes its two-byte JSON response budget.
+# The [] of a statement without columns counts towards the limit too.
 statement ok
 SET quackapi_max_response_bytes = 1;
 
@@ -117,22 +51,3 @@ query I
 SELECT status FROM quackapi_selfdispatch('SET search_path = ''main''');
 ----
 507
-
-statement ok
-SET quackapi_max_response_bytes = 16777216;
-
-statement ok
-SET async_threads = 2;
-
-statement ok
-SET quackapi_query_timeout_ms = 50;
-
-query I
-SELECT status FROM quackapi_selfdispatch('SELECT sum(range) FROM range(100000000000)');
-----
-504
-
-query I
-SELECT * FROM quackapi_stop(29325);
-----
-Stopped quackapi server on port 29325

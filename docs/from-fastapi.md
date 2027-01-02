@@ -71,8 +71,7 @@ side effects; WebSockets use [CREATE STREAM … WS](guide/stream.md#websocket).
 ## Source and evidence
 
 - [Bridge implementation and fixtures](../bridges/from_x/README.md)
-- `test/sql/quackapi_from_x_bridge.test` and the framework-specific SQL suites
-- `test/sql/quackapi_pydantic_contract.test` for required/default semantics
+- `test/sql/quackapi_from_x_native.test`
 
 Original corpus studies in `bridges/from_x/docs/` are historical experiments.
 Their temporary scripts, coverage percentages, and end-to-end facade results

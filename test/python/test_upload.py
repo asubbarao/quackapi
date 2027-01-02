@@ -26,22 +26,12 @@ def wait_for_server(process, port):
             time.sleep(0.05)
 
 
-def multipart(content, filename, note):
-    return (
-        (
-            f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="note"\r\n\r\n{note}\r\n'
-            f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n"
-        ).encode()
-        + content
-        + f"\r\n--{BOUNDARY}--\r\n".encode()
-    )
-
-
-def files(*parts):
-    """A multipart body of files only: (field name, file name, content) for each."""
+def multipart(*files, note=None):
+    """A form of files, (field name, file name, content) for each, after an optional text field."""
     body = b""
-    for name, filename, content in parts:
+    if note:
+        body += f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="note"\r\n\r\n{note}\r\n'.encode()
+    for name, filename, content in files:
         body += (
             f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
             "Content-Type: application/octet-stream\r\n\r\n"
@@ -96,56 +86,48 @@ SELECT * FROM quackapi_serve({port}, host := '127.0.0.1', access_log := false, b
     ) as server:
         try:
             wait_for_server(server, port)
-            # Text that looks like a number at the start, at the end, or not at all: the file is text either way.
+            # A file is text here, also when it looks like a number.
             contents = {
-                "words.txt": b"lorem ipsum dolor sit amet " * 40000,
                 "digits.txt": b"1234567890" * 100000,
-                "numbers-and-spaces.txt": b"1 2 3 45 678 " * 70000,
                 "starts-like-a-number.txt": b"1.5 " + b"apples and pears " * 60000,
                 "empty.txt": b"",
-                "one-byte.txt": b"x",
                 "one-number.txt": b"1.5",
                 "padded-number.txt": b" 12 ",
                 "exponent.txt": b"1e3\n",
             }
             for filename, content in contents.items():
-                for chunked in (False, True):
-                    for piece in (65536, 1000):
-                        code, payload = upload(port, multipart(content, filename, "beside the file"), chunked, piece)
-                        assert code == 201, (filename, chunked, piece, code, payload[:200])
-                        answer = json.loads(payload)
-                        assert answer == {
-                            "filename": filename,
-                            "bytes": len(content),
-                            "digest": hashlib.md5(content).hexdigest(),
-                            "note": "beside the file",
-                        }, (filename, chunked, piece, answer)
+                body = multipart(("file", filename, content), note="beside the file")
+                for chunked, piece in ((False, 65536), (True, 1000)):
+                    code, payload = upload(port, body, chunked, piece)
+                    assert code == 201, (filename, chunked, code, payload[:200])
+                    answer = json.loads(payload)
+                    assert answer == {
+                        "filename": filename,
+                        "bytes": len(content),
+                        "digest": hashlib.md5(content).hexdigest(),
+                        "note": "beside the file",
+                    }, (filename, chunked, answer)
             # The file's bytes are read where they arrived, so check each way a field can be named or typed.
             big = b"row of the big file\n" * 50000
             not_text = b"\xff\xfe" + big
             cases = [
-                ("/bytes", files(("file", "raw.bin", not_text)), 200,
+                ("/bytes", multipart(("file", "raw.bin", not_text)),
                  [{"bytes": len(not_text), "digest": hashlib.md5(not_text).hexdigest()}]),
-                ("/named-sql", files(("sql", "query.txt", b"SELECT 1")), 200, [{"sql": "SELECT 1", "name": "query.txt"}]),
+                ("/named-sql", multipart(("sql", "query.txt", b"SELECT 1")), [{"sql": "SELECT 1", "name": "query.txt"}]),
                 # A file's name wins over another file whose field is called <field>_filename, in either order.
-                ("/pair", files(("x", "first.txt", b"one"), ("x_filename", "second.txt", b"two")), 200,
+                ("/pair", multipart(("x", "first.txt", b"one"), ("x_filename", "second.txt", b"two")),
                  [{"x": "one", "x_filename": "first.txt"}]),
-                ("/pair", files(("x_filename", "second.txt", b"two"), ("x", "first.txt", b"one")), 200,
+                ("/pair", multipart(("x_filename", "second.txt", b"two"), ("x", "first.txt", b"one")),
                  [{"x": "one", "x_filename": "first.txt"}]),
-                ("/pair", files(("x", "first.txt", big)), 200, [{"x": big.decode(), "x_filename": "first.txt"}]),
+                ("/pair", multipart(("x", "first.txt", big)), [{"x": big.decode(), "x_filename": "first.txt"}]),
             ]  # fmt: skip
-            for path, body, expected_code, expected in cases:
+            for path, body, expected in cases:
                 code, payload = upload(port, body, path=path)
-                assert code == expected_code, (path, code, payload[:200])
-                assert json.loads(payload) == expected, (path, payload[:200])
-            code, payload = upload(port, multipart(not_text, "raw.bin", "beside the file"))
-            assert code == 422 and json.loads(payload)["detail"][0]["msg"] == (
-                "Input should be a valid string, unable to parse raw data as a unicode string"
-            ), (
-                code,
-                payload[:200],
-            )
-            print("Uploads: files up to 1 MB arrive whole, by length and chunked, in large and small pieces")
+                assert (code, json.loads(payload)) == (200, expected), (path, code, payload[:200])
+            code, payload = upload(port, multipart(("file", "raw.bin", not_text), note="x"))
+            message = "Input should be a valid string, unable to parse raw data as a unicode string"
+            assert (code, json.loads(payload)["detail"][0]["msg"]) == (422, message), (code, payload[:200])
+            print("Uploads: files up to 1 MB arrive whole, by length and chunked, in small pieces")
         finally:
             server.terminate()
             try:

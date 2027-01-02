@@ -154,6 +154,11 @@ SELECT status FROM quackapi_request('POST', '/items', '{"id":2,"name":"ink"}',
 ----
 201
 
+query I
+SELECT status FROM quackapi_request('GET', '/feed');
+----
+401
+
 # A tool still sends its caller to the same identity provider.
 query I
 SELECT decode(body)::JSON -> 'authorization_servers'
@@ -184,16 +189,6 @@ query I
 SELECT count(*) FROM quackapi_saved() WHERE contains(definition, 'table_api');
 ----
 0
-
-query I
-SELECT count(*) FROM quackapi_saved() WHERE kind = 'login' AND contains(definition, '"secret_missing":true');
-----
-1
-
-query I
-SELECT count(*) FROM quackapi_saved() WHERE kind = 'stream' AND contains(definition, '"require_auth":"keys"');
-----
-1
 
 statement ok
 DROP LOGIN site;

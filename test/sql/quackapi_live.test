@@ -1,19 +1,19 @@
 # name: test/sql/quackapi_live.test
-# description: quackapi_servers, quackapi_active_requests, quackapi_route_stats and quackapi_cancel_request
+# description: quackapi_wait, quackapi_servers, quackapi_active_requests, quackapi_route_stats and quackapi_cancel_request
 # group: [sql]
 
 require quackapi
 
 # Nothing is served yet.
-query I
-SELECT count(*) FROM quackapi_active_requests();
+query III
+SELECT (SELECT count(*) FROM quackapi_active_requests()), (SELECT count(*) FROM quackapi_route_stats()), (SELECT count(*) FROM quackapi_servers());
 ----
-0
+0	0	0
 
-query I
-SELECT count(*) FROM quackapi_route_stats();
+query II
+SELECT ready, listen_url FROM quackapi_wait(29372, 100);
 ----
-0
+false	NULL
 
 query II
 SELECT quackapi_cancel_request('unknown'), quackapi_cancel_request(NULL);
@@ -33,6 +33,11 @@ query I
 SELECT * FROM quackapi_serve(29372, host := '127.0.0.1', http_client := 'httplib', access_log := false, worker_threads := 3);
 ----
 http://127.0.0.1:29372
+
+query II
+SELECT ready, listen_url FROM quackapi_wait(29372, timeout_ms := 2000, host := '127.0.0.1');
+----
+true	http://127.0.0.1:29372
 
 query IIII
 SELECT worker_threads, busy_workers, streaming_sessions, coalesce(rejected_connections, 0) FROM quackapi_servers() WHERE port = 29372;

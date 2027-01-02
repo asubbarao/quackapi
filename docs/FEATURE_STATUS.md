@@ -9,12 +9,12 @@ Each row names the test that proves it. Test names without a folder are in `test
 
 | Feature | Guide | Test |
 |---|---|---|
-| Routes: GET, POST, PUT, PATCH, DELETE, HEAD, path and query values | [Routes](guide/routes-and-params.md) | `quackapi_routes.test`, `test/conformance/` |
-| Typed parameters with defaults and limits, 422 errors | [Routes](guide/routes-and-params.md) | `quackapi_native_validation.test`, `test/conformance/` |
+| Routes: GET, POST, PUT, PATCH, DELETE, HEAD, path and query values | [Routes](guide/routes-and-params.md) | `quackapi_request.test`, `quackapi_param_types.test` |
+| Typed parameters with defaults and limits, 422 errors | [Routes](guide/routes-and-params.md) | `quackapi_native_validation.test`, `quackapi_error_types.test` |
 | JSON, form, multipart and raw binary bodies | [Request bodies](guide/request-bodies.md) | `quackapi_request.test`, `quackapi_raw_blob.test` |
-| Whole-body checks with `BODY TYPE` and `BODY SCHEMA` | [Request bodies](guide/request-bodies.md) | `quackapi_native_validation.test`, `quackapi_batteries.test` |
-| Headers, cookies, redirects, status codes | [Headers](guide/headers-cookies-redirects.md) | `test/conformance/` |
-| JSON, NDJSON, CSV, Parquet, Arrow, HTML and text answers | [Response formats](guide/response-formats.md) | `quackapi_format.test`, `quackapi_arrow.test`, `quackapi_parquet_native.test` |
+| Whole-body checks with `BODY TYPE` and `BODY SCHEMA` | [Request bodies](guide/request-bodies.md) | `quackapi_native_validation.test` |
+| Headers, cookies, redirects, status codes | [Headers](guide/headers-cookies-redirects.md) | `quackapi_handler_answers.test`, `test/side_by_side/compare.py` |
+| JSON, NDJSON, CSV, Parquet, Arrow, HTML and text answers | [Response formats](guide/response-formats.md) | `quackapi_answer_values.test`, `quackapi_exec_route.test`, `quackapi_parquet_native.test`, `test_arrow.py` |
 | One object instead of a list, and a status for "no rows" | [Response formats](guide/response-formats.md) | `quackapi_envelope.test` |
 | Any DuckDB type as a parameter, patterns, repeated values, the rest of a path | [Routes](guide/routes-and-params.md) | `quackapi_param_types.test` |
 | Status, headers and errors decided by the handler; 409 and 422 for broken constraints | [Errors](guide/headers-cookies-redirects.md#errors-from-a-handler) | `quackapi_handler_answers.test` |
@@ -29,7 +29,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Many rows in one request as Arrow, from pyarrow, pandas, Polars or JavaScript | [Request bodies](guide/request-bodies.md#arrow-many-rows-at-once) | `quackapi_arrow_body.test`, `test/python/test_arrow.py` |
 | Secrets from environment variables | [Auth](guide/auth.md#keep-the-secret-out-of-your-sql) | `quackapi_secret_env.test`, `test/python/test_saved_definitions.py` |
 | Password hashing | [Auth](guide/auth.md#passwords) | `quackapi_passwords.test` |
-| Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_jwt_claims.test` |
+| Sign-in by API key and JWT (HS256) | [Auth](guide/auth.md) | `quackapi_auth.test`, `quackapi_auth_edge_cases.test` |
 | Sign-in with a name and password, optional sign-in, API keys in the address or a cookie | [Auth](guide/auth.md#user-name-and-password-http-basic) | `quackapi_sign_in.test` |
 | API keys that expire, with scopes, quotas and usage; rotating and revoking them | [API keys](guide/api-keys.md) | `quackapi_api_keys.test`, `test/python/test_api_keys.py` |
 | Scopes for keys and tokens on routes, groups, streams, GraphQL and table APIs | [API keys](guide/api-keys.md#scopes) | `quackapi_api_keys.test` |
@@ -43,7 +43,7 @@ Each row names the test that proves it. Test names without a folder are in `test
 | A whole API made from a table: list, filter, sort, get, create, replace, update, delete | [Table API](guide/table-api.md) | `quackapi_table_api*.test`, `test/python/test_write_conflicts.py` |
 | SQL before and after each request | [Middleware](MIDDLEWARE.md) | `quackapi_middleware.test` |
 | Rate limits | [DDL reference](reference/ddl.md) | `quackapi_rate_limit.test` |
-| Server-sent events and WebSockets | [Streams](guide/stream.md) | `quackapi_stream.test`, `test/cpp/quackapi_websocket_test.cpp` |
+| Server-sent events and WebSockets | [Streams](guide/stream.md) | `quackapi_stream.test`, `test/python/test_streams.py`, `test/python/test_web_edge.py` |
 | Events from ordinary routes, named events | [Streams](guide/stream.md#events-from-a-route) | `quackapi_events.test` |
 | Sending the rest of an API to another running server | [Moving over](guide/from-fastapi.md) | `quackapi_mount.test`, `test/python/test_mount.py` |
 | Several servers behind one mount, and WebSockets through it | [Moving over](guide/from-fastapi.md#several-servers-behind-one-mount) | `quackapi_mount.test`, `test/python/test_mount_targets.py` |
@@ -56,15 +56,15 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Running programs without a shell, with their output line by line (Linux and macOS) | [Running programs](guide/run-programs.md) | `test/python/test_run_programs.py`, `quackapi_run.test` |
 | Checking signed webhooks from Stripe, GitHub, Slack and Standard Webhooks | [Webhooks](guide/webhooks.md#receiving) | `test/python/test_webhooks.py`, `quackapi_webhooks.test` |
 | Signed outgoing webhooks, retried, refused to internal addresses. Sending over https is not covered by a test | [Webhooks](guide/webhooks.md#sending) | `test/python/test_webhooks.py`, `quackapi_webhooks.test` |
-| Routes that also run on a schedule | [Schedules](guide/scheduled-routes.md) | `quackapi_schedule_cronjob.test` |
+| Routes that also run on a schedule | [Schedules](guide/scheduled-routes.md) | `quackapi_routes.test` |
 | Endpoints that run the SQL they are sent | [SQL over HTTP](guide/sql-over-http.md) | `quackapi_exec_route.test`, `quackapi_selfdispatch.test` |
 | What a server is doing now, cancelling a request, numbers per route | [Running a server](guide/running-a-server.md) | `quackapi_live.test`, `test/python/test_live_requests.py` |
 | Admin page | [The admin page](guide/admin-page.md) | `quackapi_admin.test`, `test/python/test_admin_page.py`, `test/python/test_admin_page_browser.py` |
-| Calls to other services: any method, retries, answers passed on while they arrive | [Calling other services](guide/call-other-services.md) | `quackapi_fetch.test`, `quackapi_get.test`, `quackapi_post_typed_rows.test`, `test_fetch.py` |
+| Calls to other services: any method, retries, answers passed on while they arrive | [Calling other services](guide/call-other-services.md) | `quackapi_fetch.test`, `quackapi_post_typed_rows.test`, `test_fetch.py` |
 | SQL functions from another service's OpenAPI document | [Calling other services](guide/call-other-services.md#sql-functions-from-an-openapi-document) | `quackapi_openapi_macros.test` |
 | GraphQL over chosen tables: relations, filters, paging, totals, writes, introspection | [GraphQL](guide/graphql.md) | `quackapi_graphql*.test`, `test/python/test_graphql_spec.py` |
 | Routes as GraphQL fields | [GraphQL](guide/graphql.md#routes-as-fields) | `quackapi_graphql_route_fields.test` |
-| `/openapi.json`, `/docs`, `/redoc` | [OpenAPI](guide/openapi.md) | `quackapi_openapi_contract_regression.test` |
+| `/openapi.json`, `/docs`, `/redoc` | [OpenAPI](guide/openapi.md) | `quackapi_api_docs.test` |
 | Summaries, tags, limits and body fields in the API description | [OpenAPI](guide/openapi.md) | `quackapi_api_docs.test` |
 | The errors of each route and named types in the API description | [OpenAPI](guide/openapi.md#errors) | `quackapi_api_docs_errors.test` |
 | Hidden routes, extra OpenAPI, other addresses and assets for the docs pages | [OpenAPI](guide/openapi.md#move-or-change-the-pages) | `quackapi_api_extras.test` |
@@ -75,8 +75,8 @@ Each row names the test that proves it. Test names without a folder are in `test
 | Routes as tools for AI assistants (MCP) | [Routes as tools](guide/mcp-tools.md) | `quackapi_mcp.test`, `test/python/test_mcp_tools.py` |
 | OAuth sign-in for AI assistants, with an identity provider | [Routes as tools](guide/mcp-tools.md#with-an-identity-provider) | `test/python/test_mcp_sign_in.py` |
 | OAuth sign-in for AI assistants without one: quackapi asks for a password or a browser login, and issues the tokens | [Routes as tools](guide/mcp-tools.md#signing-in-with-oauth) | `test/python/test_oauth_server.py`, `quackapi_oauth_server.test` |
-| Folders of files under a path, with sign-in, ranges and single-page apps | [Static files](guide/static-files.md) | `quackapi_static.test`, `quackapi_static_precedence.test`, `test/python/test_cache_files_pages.py` |
-| CORS | [Functions](reference/functions.md) | `test/ultra/` |
+| Folders of files under a path, with sign-in, ranges and single-page apps | [Static files](guide/static-files.md) | `quackapi_static.test`, `test/python/test_cache_files_pages.py` |
+| CORS | [Functions](reference/functions.md) | `quackapi_edge.test` |
 | SQL at server start and stop, and a limit on how long a stop takes | [Hooks](guide/hooks.md) | `quackapi_hooks.test`, `test/python/test_cache_files_pages.py` |
 | gzip and zstd | [Compression](guide/compression.md) | `quackapi_compression.test` |
 | Stage times, `/metrics`, traces, live tail | [Monitoring](guide/monitoring.md) | `test/python/test_monitoring.py` |

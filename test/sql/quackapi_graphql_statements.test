@@ -150,6 +150,11 @@ CREATE GRAPHQL ROUTE g POST '/g' FROM authors WITH (max_depth = 0);
 CREATE GRAPHQL ROUTE: max_depth must be between 1 and 100
 
 statement error
+CREATE GRAPHQL ROUTE g POST '/g' FROM authors WITH (max_rows = 0);
+----
+CREATE GRAPHQL ROUTE: max_rows must be between
+
+statement error
 CREATE GRAPHQL ROUTE g POST '/g' FROM authors WITH (introspection = maybe);
 ----
 CREATE GRAPHQL ROUTE: introspection must be true or false

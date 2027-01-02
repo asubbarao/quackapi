@@ -142,19 +142,19 @@ SELECT count(*) FROM postgres_query('qc_pg', 'SELECT 1 FROM qc_items WHERE id = 
 
 # A duplicate key fails, and the connection it failed on still works afterwards.
 query I
-SELECT status >= 400 FROM quackapi_request('POST', '/qc/write', '{"id": {i}, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
+SELECT status FROM quackapi_request('POST', '/qc/write', '{"id": {i}, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
 ----
-true
+409
 
 query I
-SELECT status >= 400 FROM quackapi_request('POST', '/qc/unreadable', '{"id": 500}', headers := MAP {'Content-Type': 'application/json'});
+SELECT status FROM quackapi_request('POST', '/qc/unreadable', '{"id": 500}', headers := MAP {'Content-Type': 'application/json'});
 ----
-true
+500
 
 query I
-SELECT status >= 400 FROM quackapi_request('POST', '/qc/deferred');
+SELECT status FROM quackapi_request('POST', '/qc/deferred');
 ----
-true
+409
 
 endloop
 
@@ -457,9 +457,9 @@ endloop
 loop i 0 3
 
 query II
-SELECT status >= 400, contains(decode(body), 'EXECUTE') FROM quackapi_request('POST', '/qc/changes/7');
+SELECT status, contains(decode(body), 'EXECUTE') FROM quackapi_request('POST', '/qc/changes/7');
 ----
-true	false
+409	false
 
 endloop
 

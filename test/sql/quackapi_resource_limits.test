@@ -1,23 +1,33 @@
 # name: test/sql/quackapi_resource_limits.test
-# description: Finite query budgets, response caps and normalized rate-limit identity
+# description: The byte limit of an answer, the time limit of a handler, and who shares a rate limit BY token
 # group: [sql]
 
 require quackapi
 
+# An answer of many chunks is whole, and the limit is exact.
 statement ok
-CREATE ROUTE resource_large GET '/resource-large' AS SELECT repeat('x', 4096) AS text;
+CREATE ROUTE large GET '/large' AS SELECT range AS id FROM range(10000);
+
+query III
+SELECT status, octet_length(body), decode(body)::JSON->'$[9999]' FROM quackapi_request('GET', '/large', max_response_bytes := 118891);
+----
+200	118891	{"id":9999}
 
 query I
-SELECT status FROM quackapi_request('GET', '/resource-large', max_response_bytes := 1024);
+SELECT status FROM quackapi_request('GET', '/large', max_response_bytes := 118890);
 ----
 507
 
-query I
-SELECT status FROM quackapi_request('GET', '/resource-large', max_response_bytes := 8192);
-----
-200
+# The handler's SQL has as long as TIMEOUT says, more or less than the server's query_timeout_ms.
+statement ok
+CREATE ROUTE stopped_sooner GET '/stopped-sooner' TIMEOUT 1 AS SELECT sleep_ms(20000) IS NULL AS slept;
 
-# --- The handler's SQL has as long as TIMEOUT says, more or less than the server's query_timeout_ms ---
+query II
+SELECT status, decode(body) FROM quackapi_request('GET', '/stopped-sooner', query_timeout_ms := 60000);
+----
+504	{"detail":"Query execution deadline exceeded"}
+
+# The stopped request leaves nothing behind that stops these.
 statement ok
 CREATE ROUTE takes_longer GET '/takes-longer' TIMEOUT 60 AS SELECT sleep_ms(400) IS NULL AS slept;
 
@@ -27,7 +37,7 @@ SELECT status, decode(body) FROM quackapi_request('GET', '/takes-longer', query_
 200	[{"slept":true}]
 
 statement ok
-CREATE ROUTE streams_longer GET '/streams-longer' TIMEOUT 60 FORMAT csv WITH (stream := true) AS SELECT sleep_ms(400) IS NULL AS slept;
+CREATE ROUTE streams_longer GET '/streams-longer' FORMAT csv WITH (stream := true, timeout_sec := 60) AS SELECT sleep_ms(400) IS NULL AS slept;
 
 query I
 SELECT status FROM quackapi_request('GET', '/streams-longer', query_timeout_ms := 100);
@@ -35,39 +45,22 @@ SELECT status FROM quackapi_request('GET', '/streams-longer', query_timeout_ms :
 200
 
 statement ok
-CREATE ROUTE stopped_sooner GET '/stopped-sooner' TIMEOUT 1 AS SELECT sleep_ms(20000) IS NULL AS slept;
-
-query II
-SELECT status, decode(body) FROM quackapi_request('GET', '/stopped-sooner', query_timeout_ms := 60000);
-----
-504	{"detail":"Query execution deadline exceeded"}
-
-statement ok
-CREATE ROUTE resource_slow GET '/resource-slow' AS SELECT sum(i * random()) AS n FROM range(1000000000) t(i);
+CREATE ROUTE three_minutes GET '/three-minutes' TIMEOUT '3m' AS SELECT 1 AS n;
 
 query I
-SELECT status FROM quackapi_request('GET', '/resource-slow', query_timeout_ms := 10);
+SELECT timeout_sec FROM quackapi_routes() WHERE name = 'three_minutes';
 ----
-504
-
-# Cancellation must never poison the next request.
-statement ok
-CREATE ROUTE resource_ok GET '/resource-ok' AS SELECT 42 AS answer;
-
-query I
-SELECT status FROM quackapi_request('GET', '/resource-ok');
-----
-200
+180
 
 statement error
-SELECT * FROM quackapi_request('GET', '/resource-ok', query_timeout_ms := 0);
+CREATE ROUTE bad GET '/bad' TIMEOUT 0 AS SELECT 1;
 ----
-query_timeout_ms must be between
+timeout must be a positive
 
 statement error
-SELECT * FROM quackapi_request('GET', '/resource-ok', max_response_bytes := -1);
+CREATE ROUTE bad GET '/bad' WITH (timeout_sec := 180, response := 'json') AS SELECT 1;
 ----
-max_response_bytes must be between
+Unknown WITH option "response"
 
 statement ok
 CREATE AUTH resource_auth AS API_KEY;

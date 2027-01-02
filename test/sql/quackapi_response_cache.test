@@ -214,9 +214,13 @@ a change could go unnoticed
 
 endloop
 
+statement ok
+COPY (SELECT 1 AS a) TO '{TEST_DIR}/quackapi_response_cache.csv';
+
 statement error
-CREATE ROUTE bad GET '/bad' CACHE AS FROM read_csv('/tmp/nothing-*.csv', columns := {'a': 'INTEGER'});
+CREATE ROUTE bad GET '/bad' CACHE AS FROM read_csv('{TEST_DIR}/quackapi_response_cache.csv');
 ----
+a change could go unnoticed
 
 statement error
 CREATE ROUTE bad GET '/bad' CACHE AS FROM items USING SAMPLE 1;
@@ -322,10 +326,15 @@ SELECT body, control FROM ask_as('alice', '/me');
 ----
 [{"me":"alice"}]	private, no-cache
 
+# Nor can bob say that he is someone else.
+foreach path /me /me?claims_sub=alice
+
 query I
-SELECT body FROM ask_as('bob', '/me');
+SELECT body FROM ask_as('bob', '{path}');
 ----
 [{"me":"bob"}]
+
+endloop
 
 query I
 SELECT body FROM ask_as('alice', '/notes');
@@ -442,9 +451,18 @@ statement ok
 CREATE TABLE log(path VARCHAR, status INTEGER);
 
 statement ok
+CREATE ROUTE logged GET '/logged' CACHE AS SELECT count(*) AS n FROM log;
+
+statement ok
 SELECT * FROM ask('/items?low=1');
 
 loop i 0 3
+
+# But an answer that reads the log is made again.
+query II
+SELECT body = '[{"n":' || {i} || '}]', cache FROM ask('/logged');
+----
+true	MISS
 
 query II
 SELECT headers['X-Cache'], headers['ETag'] IS NOT NULL
@@ -454,10 +472,10 @@ HIT	true
 
 endloop
 
-query I
-SELECT count(*) FROM log;
+query II
+SELECT body, cache FROM ask('/logged');
 ----
-3
+[{"n":3}]	MISS
 
 # What is kept, and how to drop it.
 statement ok

@@ -6,7 +6,6 @@ Usage: python test/python/test_body_field_collisions.py DUCKDB_BINARY QUACKAPI_E
 """
 
 import http.client
-import socket
 import subprocess
 import sys
 import time
@@ -65,9 +64,8 @@ def main():
         text=True,
     )
     try:
-        load = "" if extension == "-" else f"LOAD '{extension}';"
         server.stdin.write(
-            f"{load}\n{SETUP}\nFROM quackapi_serve({PORT}, block := false, "
+            f"LOAD '{extension}';\n{SETUP}\nFROM quackapi_serve({PORT}, block := false, "
             "access_log := false, max_request_bytes := 200000000);\n"
         )
         server.stdin.flush()
@@ -75,7 +73,7 @@ def main():
             try:
                 http.client.HTTPConnection("127.0.0.1", PORT, timeout=1).request("GET", "/health")
                 break
-            except (ConnectionError, socket.timeout, OSError):
+            except OSError:
                 time.sleep(0.1)
 
         keys = colliding_keys()
@@ -90,8 +88,7 @@ def main():
             status = post("/fields", body, content_type)
             elapsed = time.monotonic() - start
             assert elapsed < LIMIT_SECONDS, f"{name}: {len(keys)} colliding fields took {elapsed:.1f}s"
-            assert status in (200, 422), f"{name}: unexpected {status}"
-            assert server.poll() is None, f"{name}: the server ended"
+            assert status == 422, f"{name}: a and b are missing, but the answer is {status}"
         print("Body field collisions: OK")
     finally:
         server.kill()
