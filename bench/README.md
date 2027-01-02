@@ -9,7 +9,7 @@ git clone https://github.com/asubbarao/bench-runner ../bench-runner
 ../bench-runner/bench-runner run bench --tests "test = 'json'" --servers "backend = 'duckdb' AND kind = 'compare'"
 ```
 
-The latest full comparison is in [RESULTS.md](RESULTS.md).
+The latest full comparison is in [RESULTS.md](RESULTS.md). The same run as a page with charts: [asubbarao.github.io/quackapi](https://asubbarao.github.io/quackapi/), kept in [site/](site/index.html) and published when a change to it reaches main.
 
 ## What may be published
 
