@@ -409,6 +409,45 @@ jobs:
       - name: Verify real HTTP contracts
         run: bash test/conformance/run.sh
 
+  # The build of this pull request beside the newest build of main, both made by the job above, on one machine. Fails if a test is clearly more than 3% slower.
+  # If a pull request is meant to cost speed, or main can't read a route that it adds to bench/, give it the label "skip speed check" and push again.
+  speed:
+    name: No slower than main
+    needs: duckdb-stable-build
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'skip speed check')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: asubbarao/bench-runner
+          ref: 6c02e13d512df1e767ea0dc4992b218634de70bf
+          path: build/bench-runner
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Fetch both builds
+        run: |
+          main=$(gh run list --workflow MainDistributionPipeline.yml --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$main" --name quackapi-v2.0.0-extension-linux_amd64 --dir build/main
+          gh run download "$GITHUB_RUN_ID" --name quackapi-v2.0.0-extension-linux_amd64 --dir build/pull-request
+          ls -l build/main build/pull-request
+
+      - name: Compare their speed
+        run: |
+          uv pip install --target build/duckdb duckdb-cli==2.0.0
+          export RUNNER_BIN=$PWD/build/duckdb/duckdb_cli/duckdb
+          old=$(find "$PWD/build/main" -name quackapi.duckdb_extension) new=$(find "$PWD/build/pull-request" -name quackapi.duckdb_extension)
+          EXTENSIONS_DIR=$(dirname "$old") build/bench-runner/bench-runner install
+          OHA_BIN=$PWD/build/bench-runner/tools/oha bench/check_speed.sh "$RUNNER_BIN" "$old" "$new" build/bench-runner/bench-runner
+
   publish-github-release:
     name: Publish GitHub Release assets
     needs: [duckdb-stable-build, code-quality-check, linux-amd64-pg-sqllogic]
