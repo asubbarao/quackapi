@@ -338,6 +338,10 @@ string QuackapiJsonEscape(const string &input) {
 	return result;
 }
 
+string QuackapiQuoteJson(const string &text) {
+	return "\"" + QuackapiJsonEscape(text) + "\"";
+}
+
 string QuackapiSingleSlashes(const string &path) {
 	string result;
 	for (auto c : path) {

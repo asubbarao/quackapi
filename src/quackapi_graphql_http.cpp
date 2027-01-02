@@ -231,16 +231,16 @@ shared_ptr<const GraphqlSchema> SchemaOf(Connection &con, const QuackapiGraphqlR
 
 //! Tables and columns, for scripts that have no use for the whole schema language.
 string SchemaJson(const GraphqlSchema &schema, const string &mode, const string &route) {
-	string json = "{\"mode\":" + GraphqlQuoteJson(mode);
+	string json = "{\"mode\":" + QuackapiQuoteJson(mode);
 	if (!route.empty()) {
-		json += ",\"route\":" + GraphqlQuoteJson(route);
+		json += ",\"route\":" + QuackapiQuoteJson(route);
 	}
 	json += ",\"tables\":{";
 	for (idx_t i = 0; i < schema.tables.size(); i++) {
-		json += (i ? "," : "") + GraphqlQuoteJson(schema.tables[i].shape.name) + ":[";
+		json += (i ? "," : "") + QuackapiQuoteJson(schema.tables[i].shape.name) + ":[";
 		auto &columns = schema.tables[i].shape.columns;
 		for (idx_t c = 0; c < columns.size(); c++) {
-			json += (c ? "," : "") + GraphqlQuoteJson(columns[c].name);
+			json += (c ? "," : "") + QuackapiQuoteJson(columns[c].name);
 		}
 		json += "]";
 	}
@@ -248,7 +248,7 @@ string SchemaJson(const GraphqlSchema &schema, const string &mode, const string 
 	if (!schema.routes.empty()) {
 		json += ",\"routes\":[";
 		for (idx_t i = 0; i < schema.routes.size(); i++) {
-			json += (i ? "," : "") + GraphqlQuoteJson(schema.routes[i].call.route.name);
+			json += (i ? "," : "") + QuackapiQuoteJson(schema.routes[i].call.route.name);
 		}
 		json += "]";
 	}

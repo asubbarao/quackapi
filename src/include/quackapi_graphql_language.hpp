@@ -180,7 +180,4 @@ GraphqlTypeRef GraphqlParseType(const string &text);
 //! /[_A-Za-z][_0-9A-Za-z]*/
 bool GraphqlIsName(const string &text);
 
-//! `text` as a JSON string.
-string GraphqlQuoteJson(const string &text);
-
 } // namespace duckdb

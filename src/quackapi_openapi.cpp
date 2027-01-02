@@ -41,10 +41,6 @@ namespace duckdb {
 
 namespace {
 
-string JsonString(const string &s) {
-	return "\"" + QuackapiJsonEscape(s) + "\"";
-}
-
 //! Extract path parameter names from :name / {name} segments.
 vector<string> PathParamNames(const string &pattern) {
 	vector<string> names;
@@ -183,7 +179,7 @@ public:
 	string Named(const string &type_name, string schema) {
 		if (inline_types) {
 			schema.pop_back();
-			return schema + ",\"title\":" + JsonString(type_name) + "}";
+			return schema + ",\"title\":" + QuackapiQuoteJson(type_name) + "}";
 		}
 		string base;
 		for (char c : type_name) {
@@ -243,7 +239,7 @@ public:
 	string Json() const {
 		vector<string> result;
 		for (auto &entry : entries) {
-			result.push_back(JsonString(entry.first) + ":" + entry.second);
+			result.push_back(QuackapiQuoteJson(entry.first) + ":" + entry.second);
 		}
 		return result.empty() ? string() : "{" + StringUtil::Join(result, ",") + "}";
 	}
@@ -362,7 +358,7 @@ string UnnamedTypeToOas(const LogicalType &type, OasSchemas &schemas, bool null_
 	case LogicalTypeId::ENUM: {
 		string values;
 		for (idx_t i = 0; i < EnumType::GetSize(type); i++) {
-			values += (i > 0 ? "," : "") + JsonString(EnumType::GetString(type, i).GetString());
+			values += (i > 0 ? "," : "") + QuackapiQuoteJson(EnumType::GetString(type, i).GetString());
 		}
 		return "{\"type\":\"string\",\"enum\":[" + values + "]}";
 	}
@@ -383,7 +379,7 @@ string UnnamedTypeToOas(const LogicalType &type, OasSchemas &schemas, bool null_
 	case LogicalTypeId::STRUCT: {
 		vector<string> properties;
 		for (auto &child : StructType::GetChildTypes(type)) {
-			properties.push_back(JsonString(child.first.GetIdentifierName()) + ":" + inside(child.second));
+			properties.push_back(QuackapiQuoteJson(child.first.GetIdentifierName()) + ":" + inside(child.second));
 		}
 		return ObjectToOas(properties, {});
 	}
@@ -405,7 +401,7 @@ void AppendOasProperty(string &schema, const string &name, const string &json_va
 	if (schema.size() > 1) {
 		schema += ",";
 	}
-	schema += JsonString(name) + ":" + json_value;
+	schema += QuackapiQuoteJson(name) + ":" + json_value;
 }
 
 //! The schema for the columns or body fields of a table route.
@@ -418,12 +414,12 @@ string TableFieldsToOas(const vector<QuackapiTableField> &fields, bool is_body, 
 		}
 		if (!field.description.empty()) {
 			schema.pop_back();
-			AppendOasProperty(schema, "description", JsonString(field.description));
+			AppendOasProperty(schema, "description", QuackapiQuoteJson(field.description));
 			schema += "}";
 		}
-		properties.push_back(JsonString(field.name) + ":" + schema);
+		properties.push_back(QuackapiQuoteJson(field.name) + ":" + schema);
 		if (field.required) {
-			required.push_back(JsonString(field.name));
+			required.push_back(QuackapiQuoteJson(field.name));
 		}
 	}
 	return ObjectToOas(properties, required, is_body ? ",\"additionalProperties\":false" : "");
@@ -432,12 +428,12 @@ string TableFieldsToOas(const vector<QuackapiTableField> &fields, bool is_body, 
 //! "requestBody":{...}, for the member list of an operation. `media_types` is the finished "content".
 string RequestBodyOas(bool required, const string &media_types, const string &description = string()) {
 	return "\"requestBody\":{\"required\":" + string(required ? "true" : "false") +
-	       (description.empty() ? string() : ",\"description\":" + JsonString(description)) + ",\"content\":{" +
+	       (description.empty() ? string() : ",\"description\":" + QuackapiQuoteJson(description)) + ",\"content\":{" +
 	       media_types + "}},";
 }
 
 string MediaTypeOas(const string &content_type, const string &schema) {
-	return JsonString(content_type) + ":{\"schema\":" + schema + "}";
+	return QuackapiQuoteJson(content_type) + ":{\"schema\":" + schema + "}";
 }
 
 //! What an operation can answer, one entry per status.
@@ -471,7 +467,7 @@ public:
 	//! A header of an answer that was added. `type` is a JSON type.
 	void AddHeader(const string &status, const string &name, const string &type) {
 		for (auto &entry : entries) {
-			auto header = JsonString(name) + ":{\"schema\":{\"type\":" + JsonString(type) + "}}";
+			auto header = QuackapiQuoteJson(name) + ":{\"schema\":{\"type\":" + QuackapiQuoteJson(type) + "}}";
 			if (entry.status == status && !ListContains(entry.headers, header)) {
 				entry.headers.push_back(std::move(header));
 			}
@@ -498,7 +494,7 @@ public:
 				content.push_back(MediaTypeOas(body.first, body.second));
 			}
 			result.push_back(
-			    JsonString(entry.status) + ":{\"description\":" + JsonString(entry.description) +
+			    QuackapiQuoteJson(entry.status) + ":{\"description\":" + QuackapiQuoteJson(entry.description) +
 			    (entry.headers.empty() ? "" : ",\"headers\":{" + StringUtil::Join(entry.headers, ",") + "}") +
 			    (content.empty() ? "" : ",\"content\":{" + StringUtil::Join(content, ",") + "}") + "}");
 		}
@@ -543,7 +539,7 @@ string VariantDefaultJson(const QuackapiParamSpec &spec) {
 	}
 	auto value = VariantValue::GetValue(*variant);
 	if (value.type().id() == LogicalTypeId::VARCHAR) {
-		return JsonString(value.GetValue<string>());
+		return QuackapiQuoteJson(value.GetValue<string>());
 	}
 	if (!value.type().IsNumeric() && value.type().id() != LogicalTypeId::BOOLEAN) {
 		// Don't misrepresent non-scalar defaults as JSON text.
@@ -560,12 +556,13 @@ string ParamNotes(const QuackapiParamSpec *spec, string description) {
 		description = spec->description + (description.empty() ? "" : " " + description);
 	}
 	if (!description.empty()) {
-		notes += ",\"description\":" + JsonString(description);
+		notes += ",\"description\":" + QuackapiQuoteJson(description);
 	}
 	if (spec && !spec->example.empty()) {
 		// A number, a boolean or an object when it reads as one, unless the parameter is text.
 		const bool text = spec->type.id() == LogicalTypeId::VARCHAR;
-		notes += ",\"example\":" + (!text && QuackapiIsJson(spec->example) ? spec->example : JsonString(spec->example));
+		notes += ",\"example\":" +
+		         (!text && QuackapiIsJson(spec->example) ? spec->example : QuackapiQuoteJson(spec->example));
 	}
 	if (spec && spec->deprecated) {
 		notes += ",\"deprecated\":true";
@@ -613,7 +610,7 @@ void AppendValueLimits(string &schema, const QuackapiParamSpec &spec) {
 		AppendOasProperty(schema, "multipleOf", spec.multiple_of.ToString());
 	}
 	if (!spec.pattern.empty()) {
-		AppendOasProperty(schema, "pattern", JsonString(spec.pattern));
+		AppendOasProperty(schema, "pattern", QuackapiQuoteJson(spec.pattern));
 	}
 }
 
@@ -625,13 +622,13 @@ string DefaultJson(const QuackapiParamSpec &spec, const LogicalType &type, bool 
 	if (type.id() == LogicalTypeId::VARIANT) {
 		auto value = VariantDefaultJson(spec);
 		// Outside a body every value is text.
-		return text_wire && !value.empty() && value[0] != '"' ? JsonString(value) : value;
+		return text_wire && !value.empty() && value[0] != '"' ? QuackapiQuoteJson(value) : value;
 	}
 	if (type.IsJSONType() && !text_wire && QuackapiIsJson(spec.default_raw)) {
 		return spec.default_raw;
 	}
 	if (type.id() == LogicalTypeId::VARCHAR) {
-		return JsonString(spec.default_raw);
+		return QuackapiQuoteJson(spec.default_raw);
 	}
 	auto cast = Value(spec.default_raw).DefaultTryCastAs(type);
 	// Quoted unless the type is a JSON number, boolean or container. NaN and the infinities have no JSON form and
@@ -787,8 +784,9 @@ string JobPaths(OasDocument &document, const string &security, bool sign_in, vec
 			id = name + "_" + std::to_string(number);
 		}
 		operation_ids.push_back(id);
-		return "\"" + method + "\":{\"operationId\":" + JsonString(id) + ",\"summary\":" + JsonString(summary) + "," +
-		       PARAMETER + ",\"responses\":" + responses.Json() + ",\"security\":" + security + "}";
+		return "\"" + method + "\":{\"operationId\":" + QuackapiQuoteJson(id) +
+		       ",\"summary\":" + QuackapiQuoteJson(summary) + "," + PARAMETER + ",\"responses\":" + responses.Json() +
+		       ",\"security\":" + security + "}";
 	};
 	const string job =
 	    R"({"type":"object","properties":{"job_id":{"type":"string"},"route":{"type":"string"},)"
@@ -846,10 +844,10 @@ public:
 
 	string Write() const {
 		const auto &docs = route.docs;
-		string result = "{\"operationId\":" + JsonString(route.name) +
-		                ",\"summary\":" + JsonString(docs.summary.empty() ? route.name : docs.summary) + ",";
+		string result = "{\"operationId\":" + QuackapiQuoteJson(route.name) +
+		                ",\"summary\":" + QuackapiQuoteJson(docs.summary.empty() ? route.name : docs.summary) + ",";
 		if (!docs.description.empty()) {
-			result += "\"description\":" + JsonString(docs.description) + ",";
+			result += "\"description\":" + QuackapiQuoteJson(docs.description) + ",";
 		}
 		if (docs.deprecated) {
 			result += "\"deprecated\":true,";
@@ -858,7 +856,7 @@ public:
 		for (auto &tag : StringUtil::Split(docs.tags, ',')) {
 			StringUtil::Trim(tag);
 			if (!tag.empty()) {
-				tags.push_back(JsonString(tag));
+				tags.push_back(QuackapiQuoteJson(tag));
 			}
 		}
 		if (!tags.empty()) {
@@ -1050,7 +1048,7 @@ private:
 		             !spec->external_name.empty() || IsVariantBodyField(spec))) {
 			return false;
 		}
-		auto key = JsonString(name);
+		auto key = QuackapiQuoteJson(name);
 		return !described_body || StringUtil::Contains(route.body_schema, key) ||
 		       StringUtil::Contains(route.body_type, key);
 	}
@@ -1069,7 +1067,7 @@ private:
 
 	static string Parameter(const string &name, const string &place, bool required, const string &notes,
 	                        const string &schema) {
-		return "{\"name\":" + JsonString(name) + ",\"in\":" + JsonString(place) +
+		return "{\"name\":" + QuackapiQuoteJson(name) + ",\"in\":" + QuackapiQuoteJson(place) +
 		       ",\"required\":" + (required ? "true" : "false") + notes + ",\"schema\":" + schema + "}";
 	}
 
@@ -1091,7 +1089,8 @@ private:
 			                           ParamSchema(ExpectedType(name), spec, true, schemas)));
 		}
 		for (auto &field : table.query) {
-			result.push_back(Parameter(field.name, "query", false, ",\"description\":" + JsonString(field.description),
+			result.push_back(Parameter(field.name, "query", false,
+			                           ",\"description\":" + QuackapiQuoteJson(field.description),
 			                           DuckTypeToOas(field.type, schemas)));
 		}
 		if (!route.idempotency_header.empty()) {
@@ -1170,7 +1169,7 @@ private:
 				parts = {"{\"allOf\":[" + StringUtil::Join(parts, ",") + "]}"};
 			}
 			parts[0].pop_back();
-			AppendOasProperty(parts[0], "x-duckdb-json-transform", JsonString(route.body_type));
+			AppendOasProperty(parts[0], "x-duckdb-json-transform", QuackapiQuoteJson(route.body_type));
 			parts[0] += "}";
 		}
 		const bool declared = !parts.empty();
@@ -1181,12 +1180,12 @@ private:
 			if (!IsVariantBodyField(&spec)) {
 				continue;
 			}
-			properties.push_back(JsonString(spec.name) + ":" +
+			properties.push_back(QuackapiQuoteJson(spec.name) + ":" +
 			                     ParamSchema(LogicalType::VARIANT(), &spec, false, schemas));
 			if (!spec.has_default) {
 				has_required = true;
 				if (HasNumericParamBounds(spec)) {
-					required.push_back(JsonString(spec.name));
+					required.push_back(QuackapiQuoteJson(spec.name));
 				}
 			}
 		}
@@ -1220,9 +1219,9 @@ private:
 			if (!notes.empty() && schema.size() > 2) {
 				schema.insert(schema.size() - 1, notes);
 			}
-			properties.push_back(JsonString(field) + ":" + schema);
+			properties.push_back(QuackapiQuoteJson(field) + ":" + schema);
 			if (!spec || !spec->has_default) {
-				required.push_back(JsonString(field));
+				required.push_back(QuackapiQuoteJson(field));
 			}
 		}
 		return RequestBodyOas(
@@ -1286,7 +1285,7 @@ private:
 		vector<string> properties, required;
 		for (idx_t i = 0; i < columns.names.size(); i++) {
 			// Every row has every column; one without a value is null.
-			required.push_back(JsonString(columns.names[i]));
+			required.push_back(QuackapiQuoteJson(columns.names[i]));
 			const auto type = DuckTypeToOas(columns.types[i], schemas);
 			properties.push_back(required.back() + ":" + (columns.not_null[i] ? type : OrNull(type)));
 		}
@@ -1443,10 +1442,10 @@ private:
 		}
 		vector<string> scopes;
 		for (auto &scope : StringUtil::Split(route.require_scope, ' ')) {
-			scopes.push_back(JsonString(scope));
+			scopes.push_back(QuackapiQuoteJson(scope));
 		}
 		// An empty alternative is OpenAPI's way to say optional.
-		return "[{" + JsonString(route.require_auth) + ":[" + StringUtil::Join(scopes, ",") + "]}" +
+		return "[{" + QuackapiQuoteJson(route.require_auth) + ":[" + StringUtil::Join(scopes, ",") + "]}" +
 		       (route.auth_optional ? ",{}]" : "]");
 	}
 
@@ -1475,7 +1474,7 @@ string SecurityScheme(const QuackapiAuth &auth) {
 		return "{\"type\":\"http\",\"scheme\":\"basic\"}";
 	}
 	if (!auth.token_url.empty()) {
-		return "{\"type\":\"oauth2\",\"flows\":{\"password\":{\"tokenUrl\":" + JsonString(auth.token_url) +
+		return "{\"type\":\"oauth2\",\"flows\":{\"password\":{\"tokenUrl\":" + QuackapiQuoteJson(auth.token_url) +
 		       ",\"scopes\":{}}}}";
 	}
 	if (QuackapiAuthIsJwt(auth.kind)) {
@@ -1483,7 +1482,7 @@ string SecurityScheme(const QuackapiAuth &auth) {
 	}
 	const auto &name = !auth.header.empty() ? auth.header : !auth.query_param.empty() ? auth.query_param : auth.cookie;
 	const auto place = !auth.header.empty() ? "header" : !auth.query_param.empty() ? "query" : "cookie";
-	return string("{\"type\":\"apiKey\",\"in\":\"") + place + "\",\"name\":" + JsonString(name) +
+	return string("{\"type\":\"apiKey\",\"in\":\"") + place + "\",\"name\":" + QuackapiQuoteJson(name) +
 	       (auth.kind == QuackapiAuthKind::HMAC
 	            ? ",\"description\":\"A signature of the request body, made by the sender\"}"
 	            : "}");
@@ -1524,11 +1523,12 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 		if (entry == operations.end()) {
 			entry = operations.insert(operations.end(), {path, {}});
 		}
-		entry->second.push_back(JsonString(StringUtil::Lower(route.method)) + ":" +
+		entry->second.push_back(QuackapiQuoteJson(StringUtil::Lower(route.method)) + ":" +
 		                        OpenApiOperation(con, route, document).Write());
 		if (!route.async_queue.empty()) {
 			jobs_need_sign_in = jobs_need_sign_in || !route.require_auth.empty();
-			const auto scheme = route.require_auth.empty() ? "{}" : "{" + JsonString(route.require_auth) + ":[]}";
+			const auto scheme =
+			    route.require_auth.empty() ? "{}" : "{" + QuackapiQuoteJson(route.require_auth) + ":[]}";
 			if (std::find(job_security.begin(), job_security.end(), scheme) == job_security.end()) {
 				job_security.push_back(scheme);
 			}
@@ -1536,7 +1536,7 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 	}
 	vector<string> paths;
 	for (auto &item : operations) {
-		paths.push_back(JsonString(item.first) + ":{" + StringUtil::Join(item.second, ",") + "}");
+		paths.push_back(QuackapiQuoteJson(item.first) + ":{" + StringUtil::Join(item.second, ",") + "}");
 	}
 	if (!job_security.empty()) {
 		paths.push_back(
@@ -1544,18 +1544,18 @@ string BuildOpenApiDocument(DatabaseInstance &db, const vector<QuackapiRoute> &r
 	}
 	vector<string> schemes;
 	for (auto &auth : QuackapiState::Get(db).SnapshotAuths()) {
-		schemes.push_back(JsonString(auth.name) + ":" + SecurityScheme(auth));
+		schemes.push_back(QuackapiQuoteJson(auth.name) + ":" + SecurityScheme(auth));
 	}
 
 	string doc =
-	    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":" + JsonString(info.title.empty() ? "quackapi" : info.title);
-	doc += ",\"version\":" + JsonString(info.version.empty() ? "0.2.0" : info.version);
+	    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":" + QuackapiQuoteJson(info.title.empty() ? "quackapi" : info.title);
+	doc += ",\"version\":" + QuackapiQuoteJson(info.version.empty() ? "0.2.0" : info.version);
 	doc += ",\"description\":" +
-	       JsonString(!info.description.empty()
-	                      ? info.description
-	                      : "Generated from the live quackapi_routes() + quackapi_auths() registries. "
-	                        "Response schemas come from Prepare() column metadata. Path params :id → {id}. "
-	                        "require_auth maps to security schemes.");
+	       QuackapiQuoteJson(!info.description.empty()
+	                             ? info.description
+	                             : "Generated from the live quackapi_routes() + quackapi_auths() registries. "
+	                               "Response schemas come from Prepare() column metadata. Path params :id → {id}. "
+	                               "require_auth maps to security schemes.");
 	// The host the document came from, so that "Try it out" also works behind a proxy or a public name.
 	doc += "},\"servers\":[{\"url\":\"/\"}],\"paths\":{" + StringUtil::Join(paths, ",") + "}";
 	doc += ",\"components\":{\"securitySchemes\":{" + StringUtil::Join(schemes, ",") + "}";
@@ -1617,14 +1617,15 @@ static string OtherDefinitions(DatabaseInstance &db) {
 		result += " " + handler.name;
 	}
 	for (auto &scheme : QuotaSchemes(state)) {
-		result += JsonString(scheme);
+		result += QuackapiQuoteJson(scheme);
 	}
 	return result;
 }
 
 string QuackapiOpenApiDocument(DatabaseInstance &db, const QuackapiApiInfo &info) {
-	const auto key = "openapi" + JsonString(info.title) + JsonString(info.version) + JsonString(info.description) +
-	                 JsonString(info.openapi) + (info.problem_errors ? "problem" : "") + OtherDefinitions(db);
+	const auto key = "openapi" + QuackapiQuoteJson(info.title) + QuackapiQuoteJson(info.version) +
+	                 QuackapiQuoteJson(info.description) + QuackapiQuoteJson(info.openapi) +
+	                 (info.problem_errors ? "problem" : "") + OtherDefinitions(db);
 	return QuackapiState::Get(db).Documents().Get(db, key, [&]() { return BuildOpenApiDocument(db, info); });
 }
 
@@ -1644,7 +1645,7 @@ static string ScriptJson(const string &json) {
 //! The page's own path, without its last part, plus the description's: right wherever a proxy has put the server.
 static string DescriptionUrlScript(const string &page_path, const QuackapiApiInfo &info) {
 	return "window.location.pathname.replace(/\\/$/, \"\").slice(0, -" + std::to_string(page_path.size()) + ") + " +
-	       ScriptJson(JsonString(info.openapi_url));
+	       ScriptJson(QuackapiQuoteJson(info.openapi_url));
 }
 
 static string FillPage(string page, const string &page_path, const QuackapiApiInfo &info, const string &assets) {

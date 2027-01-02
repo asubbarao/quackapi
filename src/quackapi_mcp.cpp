@@ -56,10 +56,6 @@ constexpr int MCP_INTERNAL_ERROR = -32603;
 constexpr int MCP_HEADER_MISMATCH = -32020;
 constexpr int MCP_UNSUPPORTED_VERSION = -32022;
 
-string Quote(const string &text) {
-	return "\"" + QuackapiJsonEscape(text) + "\"";
-}
-
 bool IsLegacyVersion(const string &version) {
 	for (auto &legacy : MCP_LEGACY_VERSIONS) {
 		if (version == legacy) {
@@ -70,10 +66,10 @@ bool IsLegacyVersion(const string &version) {
 }
 
 string SupportedVersionsJson(bool with_legacy) {
-	string json = "[" + Quote(MCP_VERSION);
+	string json = "[" + QuackapiQuoteJson(MCP_VERSION);
 	if (with_legacy) {
 		for (auto &legacy : MCP_LEGACY_VERSIONS) {
-			json += "," + Quote(legacy);
+			json += "," + QuackapiQuoteJson(legacy);
 		}
 	}
 	return json + "]";
@@ -86,12 +82,13 @@ string SupportedVersionsJson(bool with_legacy) {
 string ToolJson(const QuackapiRouteCall &tool, bool read_only) {
 	string properties, required;
 	for (auto &argument : tool.arguments) {
-		properties += (properties.empty() ? "" : ",") + Quote(argument.name) + ":" + argument.schema;
+		properties += (properties.empty() ? "" : ",") + QuackapiQuoteJson(argument.name) + ":" + argument.schema;
 		if (argument.required) {
-			required += (required.empty() ? "" : ",") + Quote(argument.name);
+			required += (required.empty() ? "" : ",") + QuackapiQuoteJson(argument.name);
 		}
 	}
-	return "{\"name\":" + Quote(tool.route.name) + ",\"description\":" + Quote(tool.route.mcp_description) +
+	return "{\"name\":" + QuackapiQuoteJson(tool.route.name) +
+	       ",\"description\":" + QuackapiQuoteJson(tool.route.mcp_description) +
 	       ",\"inputSchema\":{\"type\":\"object\",\"properties\":{" + properties + "}" +
 	       (required.empty() ? string() : ",\"required\":[" + required + "]") +
 	       ",\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":" + (read_only ? "true" : "false") +
@@ -120,7 +117,7 @@ string ToolsJson(DatabaseInstance &db) {
 
 //! A tool result's members. Failures the model can act on are results with isError, not protocol errors.
 string ToolResult(const string &text, bool is_error) {
-	return "\"content\":[{\"type\":\"text\",\"text\":" + Quote(text) +
+	return "\"content\":[{\"type\":\"text\",\"text\":" + QuackapiQuoteJson(text) +
 	       "}],\"isError\":" + (is_error ? "true" : "false");
 }
 
@@ -173,7 +170,7 @@ void SetError(quackapi_httplib::Response &res, int status, const string &id, int
               const string &data = string()) {
 	SetBody(res, status,
 	        "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + std::to_string(code) +
-	            ",\"message\":" + Quote(message) + (data.empty() ? string() : ",\"data\":" + data) + "}}");
+	            ",\"message\":" + QuackapiQuoteJson(message) + (data.empty() ? string() : ",\"data\":" + data) + "}}");
 }
 
 //! Mcp-Name may arrive as =?base64?…?= when the name is not plain ASCII.
@@ -344,19 +341,19 @@ bool QuackapiMcpServer::HandleMetadata(const quackapi_httplib::Request &req, qua
 	}
 	vector<string> issuers, scopes;
 	for (auto &provider : sign_in.providers) {
-		const auto issuer = Quote(provider.issuer);
+		const auto issuer = QuackapiQuoteJson(provider.issuer);
 		if (std::find(issuers.begin(), issuers.end(), issuer) == issuers.end()) {
 			issuers.push_back(issuer);
 		}
 	}
 	for (auto &scope : sign_in.Scopes()) {
-		scopes.push_back(Quote(scope));
+		scopes.push_back(QuackapiQuoteJson(scope));
 	}
 	// The answer can depend on the Host header, so no cache may hand it to someone else.
 	res.set_header("Cache-Control", "no-store");
 	SetBody(res, 200,
-	        "{\"resource\":" + Quote(ResourceAddress(sign_in, req, listen_address)) + ",\"authorization_servers\":[" +
-	            StringUtil::Join(issuers, ",") + "]" +
+	        "{\"resource\":" + QuackapiQuoteJson(ResourceAddress(sign_in, req, listen_address)) +
+	            ",\"authorization_servers\":[" + StringUtil::Join(issuers, ",") + "]" +
 	            (scopes.empty() ? string() : ",\"scopes_supported\":[" + StringUtil::Join(scopes, ",") + "]") +
 	            ",\"bearer_methods_supported\":[\"header\"]}");
 	return true;
@@ -475,7 +472,8 @@ bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, yyjs
 	const auto requested = modern ? body_version : header_version;
 	if (modern ? requested != MCP_VERSION : !requested.empty() && !IsLegacyVersion(requested)) {
 		SetError(res, 400, id, MCP_UNSUPPORTED_VERSION, "Unsupported protocol version",
-		         "{\"supported\":" + SupportedVersionsJson(true) + ",\"requested\":" + Quote(requested) + "}");
+		         "{\"supported\":" + SupportedVersionsJson(true) + ",\"requested\":" + QuackapiQuoteJson(requested) +
+		             "}");
 		return false;
 	}
 	const auto tool_name = QuackapiJsonString(yyjson_obj_get(params, "name"));
@@ -490,7 +488,8 @@ bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, yyjs
 		}
 	}
 
-	const string server_info = "{\"name\":\"quackapi\",\"version\":" + Quote(QuackapiExtension().Version()) + "}";
+	const string server_info =
+	    "{\"name\":\"quackapi\",\"version\":" + QuackapiQuoteJson(QuackapiExtension().Version()) + "}";
 	const string cacheable =
 	    modern ? ",\"ttlMs\":" + std::to_string(MCP_LIST_TTL_MS) + ",\"cacheScope\":\"public\"" : string();
 	bool ran_route = false;
@@ -548,8 +547,9 @@ bool QuackapiMcpServer::HandleMessage(const quackapi_httplib::Request &req, yyjs
 			          cacheable;
 		} else if (!modern && method == "initialize") {
 			const auto wanted = QuackapiJsonString(yyjson_obj_get(params, "protocolVersion"));
-			members = "\"protocolVersion\":" + Quote(IsLegacyVersion(wanted) ? wanted : MCP_LEGACY_VERSIONS[0]) +
-			          ",\"capabilities\":{\"tools\":{}},\"serverInfo\":" + server_info;
+			members =
+			    "\"protocolVersion\":" + QuackapiQuoteJson(IsLegacyVersion(wanted) ? wanted : MCP_LEGACY_VERSIONS[0]) +
+			    ",\"capabilities\":{\"tools\":{}},\"serverInfo\":" + server_info;
 		} else if (!modern && method == "ping") {
 			members = string();
 		} else {

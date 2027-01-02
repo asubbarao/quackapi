@@ -68,11 +68,11 @@ const QuackapiTableColumn *ParseFilter(const QuackapiTableShape &shape, const st
 }
 
 string Location(const char *place, const string &name) {
-	return "[\"" + string(place) + "\",\"" + QuackapiJsonEscape(name) + "\"]";
+	return "[\"" + string(place) + "\"," + QuackapiQuoteJson(name) + "]";
 }
 
 string Detail(const string &message) {
-	return "{\"detail\":\"" + QuackapiJsonEscape(message) + "\"}";
+	return "{\"detail\":" + QuackapiQuoteJson(message) + "}";
 }
 
 //! Declared as VARCHAR, so that text which happens to look like a number is left alone.

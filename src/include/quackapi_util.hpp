@@ -22,6 +22,8 @@ string QuackapiTrim(const string &input);
 
 //! JSON string escape including control bytes as \u00XX (auth + OpenAPI + responses).
 string QuackapiJsonEscape(const string &input);
+//! `text` as a JSON string.
+string QuackapiQuoteJson(const string &text);
 
 bool QuackapiIsJson(const string &text);
 bool QuackapiIsJsonObject(const string &text);
