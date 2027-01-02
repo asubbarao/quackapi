@@ -2,6 +2,13 @@
 
 What changed for people who use quackapi, newest first. Numbers in brackets are pull requests.
 
+## Not released yet
+
+### Fixed
+
+- `quackapi_selfdispatch` over the rows of a query often ran one statement less at once than DuckDB has threads: one after
+  another with two threads.
+
 ## 0.4.1 (2026-12-31)
 
 For DuckDB 2.0.0 and 2.0.1. The builds of 0.2.2 and 0.3.0 failed in the community repository and 0.4.0 was not sent, so

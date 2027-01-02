@@ -27,4 +27,6 @@ bool QuackapiInsideRequest(ClientContext &context);
 void QuackapiBeginSqlSubmission(Connection &con, const string &origin,
                                 idx_t parent_query_id = DConstants::INVALID_INDEX,
                                 idx_t parent_connection_id = DConstants::INVALID_INDEX);
+//! Whether this thread asked for the query that runs. DuckDB evaluates parts of it on other threads.
+bool QuackapiAskedForQuery(ClientContext &context);
 } // namespace duckdb

@@ -125,6 +125,15 @@ struct ExecRow {
 };
 
 struct ExecCall {
+	~ExecCall() {
+		JoinStandIn();
+	}
+	void JoinStandIn() {
+		if (stand_in.joinable()) {
+			stand_in.join();
+		}
+	}
+
 	idx_t parent_query_id = DConstants::INVALID_INDEX;
 	idx_t parent_connection_id = DConstants::INVALID_INDEX;
 	shared_ptr<DatabaseInstance> db;
@@ -153,6 +162,8 @@ struct ExecCall {
 	//! Rows that may start. Guarded by the mutex.
 	std::deque<idx_t> ready;
 	unique_ptr<TaskExecutor> executor;
+	//! Runs one of the tasks in place of a thread of DuckDB that idles. See ExecRunner::StandIn.
+	std::thread stand_in;
 };
 
 QuackapiExecResponse ExecTooDeepResponse(const ExecCall &call) {
@@ -218,6 +229,7 @@ struct ExecAbandonedRows : public ClientContextState {
 		for (auto &call : calls) {
 			if (call->executor) {
 				call->executor->CancelAndDrain();
+				call->JoinStandIn();
 			}
 		}
 	}
@@ -876,8 +888,11 @@ public:
 			if (wanted > 0) {
 				call->ready.assign(rows.begin(), rows.end());
 			}
+			const bool one_idles = wanted > 1 && wanted >= threads - 1 && !QuackapiAskedForQuery(context);
 			for (idx_t i = 0; i < wanted; i++) {
-				AddTask(wanted - i);
+				if (i > 0 || !one_idles || !StandIn()) {
+					AddTask(wanted - i);
+				}
 			}
 		}
 		if (tasks == 0 && look_again == quackapi_time_t::max()) {
@@ -902,6 +917,28 @@ private:
 			RunExecRow(*call, i, context);
 		}
 		CheckInterrupt();
+	}
+
+	//! The thread that asked for the query takes tasks of its own query only. When another one evaluates this call, it
+	//! idles meanwhile, and one statement less than DuckDB has threads would run. The threads that DuckDB has for
+	//! waiting must stay free for what the statements read from elsewhere, so this takes a thread of its own.
+	//! False when there is no thread to be had.
+	bool StandIn() {
+		try {
+			call->stand_in = std::thread([call = call, lease = lease]() mutable {
+				auto &executor = *call->executor;
+				ExecExecutorTask task(executor, std::move(call), std::move(lease));
+				try {
+					while (task.ExecuteTaskStep() == TaskExecutionResult::TASK_NOT_FINISHED) {
+					}
+				} catch (...) { // NOLINT: the caller runs a row that is not done
+				}
+			});
+		} catch (const std::exception &) {
+			return false;
+		}
+		tasks++;
+		return true;
 	}
 
 	//! Makes a task, for which there is a reservation. Gives back `reserved` of them if it cannot.

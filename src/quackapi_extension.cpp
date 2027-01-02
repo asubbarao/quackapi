@@ -1197,6 +1197,7 @@ void RegisterQuackapiMetricsFunctions(ExtensionLoader &loader);
 class QuackapiStatementMetrics : public ClientContextState {
 public:
 	void QueryBegin(ClientContext &context) override {
+		asked_by = std::this_thread::get_id();
 		LoggingContext logging_context(LogContextScope::CONNECTION);
 		logging_context.connection_id = context.GetConnectionId();
 		logging_context.transaction_id = context.transaction.ActiveTransaction().global_transaction_id;
@@ -1253,6 +1254,9 @@ public:
 		sql.clear();
 	}
 
+	//! The thread that asked for the query that runs.
+	std::atomic<std::thread::id> asked_by;
+
 private:
 	shared_ptr<Logger> logger;
 	idx_t submission_id = DConstants::INVALID_INDEX;
@@ -1263,6 +1267,11 @@ private:
 	timestamp_t started_at;
 	std::chrono::steady_clock::time_point started;
 };
+
+bool QuackapiAskedForQuery(ClientContext &context) {
+	auto state = context.registered_state->Get<QuackapiStatementMetrics>("quackapi.statement_metrics");
+	return !state || state->asked_by.load() == std::this_thread::get_id();
+}
 
 class QuackapiQueryMetrics : public ExtensionCallback {
 public:
