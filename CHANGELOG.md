@@ -8,6 +8,7 @@ What changed for people who use quackapi, newest first. Numbers in brackets are 
 
 - `quackapi_selfdispatch` over the rows of a query often ran one statement less at once than DuckDB has threads: one after
   another with two threads.
+- A duplicate key in a MySQL or SQLite table answered 500. It answers 409 now, as it does for DuckDB and PostgreSQL.
 
 ## 0.4.1 (2026-12-31)
 

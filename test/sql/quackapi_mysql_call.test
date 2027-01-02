@@ -95,13 +95,20 @@ SELECT count(*) FROM mysql_query('qc_my', 'SELECT 1 FROM qc_items WHERE id = {i}
 
 endloop
 
-# The same id again: MySQL refuses it, whichever way the request went.
+# The same id again: a conflict, whichever way the request went and through the attached table as well.
+statement ok
+CREATE ROUTE qc_insert POST '/qc/insert' AS INSERT INTO qc_my.qc_items (id, name) VALUES ($id::INTEGER, $name::VARCHAR);
+
 loop i 0 3
 
+foreach path write insert
+
 query II
-SELECT status >= 400, contains(decode(body), 'Duplicate entry') FROM quackapi_request('POST', '/qc/write', '{"id": 100, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
+SELECT status, contains(decode(body), 'Duplicate entry') FROM quackapi_request('POST', '/qc/{path}', '{"id": 100, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
 ----
-true	true
+409	true
+
+endloop
 
 endloop
 
@@ -203,9 +210,9 @@ SELECT * FROM quackapi_request('POST', '/qc/twice/900');
 loop i 0 3
 
 query II
-SELECT status >= 400, contains(decode(body), 'Duplicate entry') FROM quackapi_request('POST', '/qc/twice/900');
+SELECT status, contains(decode(body), 'Duplicate entry') FROM quackapi_request('POST', '/qc/twice/900');
 ----
-true	true
+409	true
 
 query I
 SELECT status FROM quackapi_request('GET', '/qc/item/900');

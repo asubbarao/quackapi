@@ -181,6 +181,32 @@ SELECT count(*) FROM sqlite_query('qc_lite', 'SELECT 1 FROM items WHERE id = {i}
 
 endloop
 
+# An id that is taken: a conflict, whichever way the request went and through the attached table as well.
+statement ok
+CREATE TABLE qc_lite.numbered (id BIGINT PRIMARY KEY, name VARCHAR);
+
+statement ok
+INSERT INTO qc_lite.numbered VALUES (100, 'n');
+
+statement ok
+CREATE ROUTE qc_insert POST '/qc/insert' AS INSERT INTO qc_lite.numbered VALUES ($id::BIGINT, $name::VARCHAR);
+
+statement ok
+CREATE ROUTE qc_call POST '/qc/call' AS SELECT * FROM sqlite_query('qc_lite', 'INSERT INTO numbered VALUES (?1, ?2) RETURNING id', params := row($id::BIGINT, $name::VARCHAR));
+
+loop i 0 3
+
+foreach path call insert
+
+query II
+SELECT status, contains(decode(body), 'UNIQUE constraint failed') FROM quackapi_request('POST', '/qc/{path}', '{"id": 100, "name": "again"}', headers := MAP {'Content-Type': 'application/json'});
+----
+409	true
+
+endloop
+
+endloop
+
 # ---------------------------------------------------------------------------
 # A table that changes between requests: the next request reads it as it is.
 # ---------------------------------------------------------------------------
