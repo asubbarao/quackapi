@@ -758,6 +758,11 @@ bool IsTextBodyMediaType(const string &media) {
 	       media == "application/xml" || media == "application/yaml" || StringUtil::EndsWith(media, "+xml");
 }
 
+//! Also a body without a type that looks like JSON.
+bool IsJsonBody(const string &media, const string &body) {
+	return IsJsonMediaType(media) || (media.empty() && !body.empty() && (body[0] == '{' || body[0] == '['));
+}
+
 bool IsFormUrlEncodedMediaType(const string &media) {
 	return media == "application/x-www-form-urlencoded";
 }
@@ -1361,6 +1366,10 @@ bool TransformVariantTypedBody(Connection &con, const string &body_type, const s
 bool IsNumericType(const LogicalType &type) {
 	return QuackapiIsWholeNumber(type) || type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE ||
 	       type.id() == LogicalTypeId::DECIMAL;
+}
+
+bool IsHeaderOrCookie(const QuackapiParamSpec &spec) {
+	return spec.source == QuackapiParamSource::HEADER || spec.source == QuackapiParamSource::COOKIE;
 }
 
 //! Look up a PARAM spec by name (case-insensitive).
@@ -2363,16 +2372,6 @@ case_insensitive_map_t<string> ParseCookieHeader(const string &cookie_header) {
 		}
 	}
 	return out;
-}
-
-//! Case-insensitive header lookup by wire name.
-bool FindHeaderValue(const case_insensitive_map_t<string> &headers, const string &wire_name, string &out) {
-	auto it = headers.find(wire_name);
-	if (it != headers.end()) {
-		out = it->second;
-		return true;
-	}
-	return false;
 }
 
 void SetJson(quackapi_httplib::Response &res, int status, string body) {
@@ -4949,6 +4948,12 @@ struct QuackapiRouteInput {
 	case_insensitive_map_t<std::pair<string, const string *>> bound_raw;
 };
 
+static bool ReadBodyType(Connection &con, QuackapiHandlerCache &cache, const QuackapiRouteInput &in,
+                         const string &body_type, const string &raw, Value &out, string &err_json) {
+	return in.body_type_has_variant ? TransformVariantTypedBody(con, body_type, raw, out, err_json)
+	                                : TransformTypedBody(con, cache, in.catalog_stamp, body_type, raw, out, err_json);
+}
+
 //! The values the stages of a route request hand on.
 struct QuackapiRouteRun {
 	case_insensitive_map_t<string> headers;
@@ -6034,9 +6039,9 @@ bool QuackapiHttpServer::ServeStream(QuackapiRequestRun &run) {
 
 		auto provided = StreamProvidedParams(req, path_params, run.request_id, run.trace);
 		// A browser that reconnects asks for the same address as before, so the header is the newer of the two.
-		string last_event_id;
-		if (FindHeaderValue(headers, "Last-Event-ID", last_event_id) && !last_event_id.empty()) {
-			provided["last_id"] = last_event_id;
+		auto last_event_id = headers.find("Last-Event-ID");
+		if (last_event_id != headers.end() && !last_event_id->second.empty()) {
+			provided["last_id"] = last_event_id->second;
 		}
 
 		// Optional last_id: missing → SQL NULL so WHERE id > $last_id works with COALESCE.
@@ -6351,9 +6356,8 @@ bool QuackapiHttpServer::ServeRoute(QuackapiRequestRun &run) {
 			return run.Finish();
 		}
 	}
-	const bool json_body = !match.route->body_blob && !match.route->body_rows && !to_disk &&
-	                       (IsJsonMediaType(body_media) ||
-	                        (body_media.empty() && !req.body.empty() && (req.body[0] == '{' || req.body[0] == '[')));
+	const bool json_body =
+	    !match.route->body_blob && !match.route->body_rows && !to_disk && IsJsonBody(body_media, req.body);
 	if (json_body && !QuackapiIsValidUtf8(req.body)) {
 		return run.FinishWith(422, ValidationErrorJsonBody("JSON must be UTF-8 text", "json_invalid"));
 	}
@@ -7010,7 +7014,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 	    QuackapiMethodHasBody(req.method) ? DescribedBodyFields(*match.route) : case_insensitive_map_t<string>();
 	for (auto &spec : match.route->params) {
 		// PARAM ... QUERY <name> asks for the query's value.
-		if (spec.source != QuackapiParamSource::HEADER && spec.source != QuackapiParamSource::COOKIE) {
+		if (!IsHeaderOrCookie(spec)) {
 			described.erase(spec.external_name);
 		}
 	}
@@ -7022,8 +7026,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 	auto is_signed = [&](const string &name) {
 		for (auto &spec : match.route->params) {
 			// PARAM ... QUERY <name> asks for the query's value.
-			if (spec.source != QuackapiParamSource::HEADER && spec.source != QuackapiParamSource::COOKIE &&
-			    StringUtil::CIEquals(spec.external_name, name)) {
+			if (!IsHeaderOrCookie(spec) && StringUtil::CIEquals(spec.external_name, name)) {
 				return false;
 			}
 		}
@@ -7081,32 +7084,24 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 	// Declared via PARAM <name> HEADER [wire] | COOKIE [wire]. Wire defaults:
 	// HEADER: underscore→hyphen (x_token → x-token); COOKIE: param name.
 	case_insensitive_map_t<string> cookies;
-	bool cookies_parsed = false;
-	for (auto &pspec : match.route->params) {
-		if (pspec.source == QuackapiParamSource::HEADER) {
-			string wire = ParamWireName(pspec);
-			string val;
-			if (FindHeaderValue(route.headers, wire, val)) {
-				// Header fills only if not already path-bound (path still wins).
-				if (provided.find(pspec.name) == provided.end() || provided[pspec.name].first != "path") {
-					provided[pspec.name] = {"header", val};
-				}
+	// Header and cookie fill only if not already path-bound (path still wins).
+	auto provide_unless_path = [&](const string &name, const char *source, const case_insensitive_map_t<string> &from,
+	                               const string &wire_name) {
+		auto value = from.find(wire_name);
+		auto existing = provided.find(name);
+		if (value != from.end() && (existing == provided.end() || existing->second.first != "path")) {
+			provided[name] = {source, value->second};
+		}
+	};
+	for (auto &spec : match.route->params) {
+		if (spec.source == QuackapiParamSource::HEADER) {
+			provide_unless_path(spec.name, "header", route.headers, ParamWireName(spec));
+		} else if (spec.source == QuackapiParamSource::COOKIE) {
+			auto cookie_header = route.headers.find("Cookie");
+			if (cookies.empty() && cookie_header != route.headers.end()) {
+				cookies = ParseCookieHeader(cookie_header->second);
 			}
-		} else if (pspec.source == QuackapiParamSource::COOKIE) {
-			if (!cookies_parsed) {
-				string cookie_hdr;
-				if (FindHeaderValue(route.headers, "Cookie", cookie_hdr)) {
-					cookies = ParseCookieHeader(cookie_hdr);
-				}
-				cookies_parsed = true;
-			}
-			string wire = ParamWireName(pspec);
-			auto cit = cookies.find(wire);
-			if (cit != cookies.end()) {
-				if (provided.find(pspec.name) == provided.end() || provided[pspec.name].first != "path") {
-					provided[pspec.name] = {"cookie", cit->second};
-				}
-			}
+			provide_unless_path(spec.name, "cookie", cookies, ParamWireName(spec));
 		}
 	}
 
@@ -7122,7 +7117,8 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 	bool has_body_named = false;
 	bool needs_json_field_extraction =
 	    match.route->forbid_extra && !req.body.empty() && QuackapiTrim(req.body.substr(0, 64))[0] == '{';
-	bool needs_body_fields = !match.route->body_schema.empty() || !match.route->body_type.empty();
+	const bool declares_body = !match.route->body_schema.empty() || !match.route->body_type.empty();
+	bool needs_body_fields = declares_body;
 	{
 		// Use DuckDB's lexer so quoted literals/comments cannot create phantom
 		// $body/$field request parameters.
@@ -7146,7 +7142,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 			if (IsPathParam(match.route->pattern, pname)) {
 				return;
 			}
-			if (ps && (ps->source == QuackapiParamSource::HEADER || ps->source == QuackapiParamSource::COOKIE)) {
+			if (ps && (IsHeaderOrCookie(*ps))) {
 				return;
 			}
 			if (ps && ps->has_default) {
@@ -7206,56 +7202,49 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 			return run.Finish();
 		}
 	} else if (in.body_method) {
-		if (IsJsonMediaType(media) || (!options.edge.strict_content_type && media.empty() && !req.body.empty() &&
-		                               (req.body[0] == '{' || req.body[0] == '['))) {
-			if (req.body.empty() && !needs_body_fields && match.route->body_schema.empty() &&
-			    match.route->body_type.empty()) {
-				// Empty JSON body with fully-bound query/path params — ignore.
-			} else {
-				case_insensitive_tree_t<JsonBodyField> body_fields;
-				string err_json;
-				// A native BODY TYPE bound only through $body can be an object or
-				// array. It does not need the flat-field extractor; the native
-				// transform below validates the complete payload directly.
-				if (needs_json_field_extraction && !ExtractJsonBodyFields(req.body, described, body_fields, err_json)) {
+		if (IsJsonMediaType(media) || (!options.edge.strict_content_type && IsJsonBody(media, req.body))) {
+			if (req.body.empty() && !needs_body_fields) {
+				// The query and the path have everything.
+				return PrepareRouteHandler(run, route);
+			}
+			case_insensitive_tree_t<JsonBodyField> body_fields;
+			string err_json;
+			// A native BODY TYPE bound only through $body can be an object or
+			// array. It does not need the flat-field extractor; the native
+			// transform below validates the complete payload directly.
+			if (needs_json_field_extraction && !ExtractJsonBodyFields(req.body, described, body_fields, err_json)) {
+				return run.FinishWith(422, err_json);
+			}
+			if (!match.route->body_schema.empty()) {
+				if (!ValidateBodySchema(con, match.route->body_schema, req.body, err_json)) {
 					return run.FinishWith(422, err_json);
 				}
-				if (!match.route->body_schema.empty()) {
-					if (!ValidateBodySchema(con, match.route->body_schema, req.body, err_json)) {
-						return run.FinishWith(422, err_json);
-					}
+			}
+			if (!match.route->body_type.empty()) {
+				if (!ReadBodyType(con, qa_state.HandlerCache(), in, match.route->body_type, req.body,
+				                  in.validated_typed_body, err_json)) {
+					return run.FinishWith(422, err_json);
 				}
-				if (!match.route->body_type.empty()) {
-					bool transformed =
-					    in.body_type_has_variant
-					        ? TransformVariantTypedBody(con, match.route->body_type, req.body, in.validated_typed_body,
-					                                    err_json)
-					        : TransformTypedBody(con, qa_state.HandlerCache(), in.catalog_stamp, match.route->body_type,
-					                             req.body, in.validated_typed_body, err_json);
-					if (!transformed) {
-						return run.FinishWith(422, err_json);
+				in.has_validated_typed_body = true;
+			}
+			// Body fields fill missing names only (path/query win), unless the body is signed.
+			for (auto &kv : body_fields) {
+				auto existing = provided.find(kv.first);
+				if (existing == provided.end() || (existing->second.first == "query" && is_signed(kv.first))) {
+					// body_fields is done with after this loop, and a field can be the whole body.
+					provided[kv.first] = {"body", std::move(kv.second.value)};
+					in.json_body_values[kv.first] = std::move(kv.second.json_value);
+					if (kv.second.explicit_null) {
+						in.explicit_json_nulls[kv.first] = true;
 					}
-					in.has_validated_typed_body = true;
-				}
-				// Body fields fill missing names only (path/query win), unless the body is signed.
-				for (auto &kv : body_fields) {
-					auto existing = provided.find(kv.first);
-					if (existing == provided.end() || (existing->second.first == "query" && is_signed(kv.first))) {
-						// body_fields is done with after this loop, and a field can be the whole body.
-						provided[kv.first] = {"body", std::move(kv.second.value)};
-						in.json_body_values[kv.first] = std::move(kv.second.json_value);
-						if (kv.second.explicit_null) {
-							in.explicit_json_nulls[kv.first] = true;
-						}
-					}
-				}
-				if (provide_whole_body()) {
-					in.json_body_values["body"] = req.body;
-					in.explicit_json_nulls.erase("body");
 				}
 			}
+			if (provide_whole_body()) {
+				in.json_body_values["body"] = req.body;
+				in.explicit_json_nulls.erase("body");
+			}
 		} else if (form_ct || multipart_ct) {
-			if (!match.route->body_schema.empty() || !match.route->body_type.empty()) {
+			if (declares_body) {
 				return run.FinishWith(
 				    422, ValidationErrorJsonBody("BODY SCHEMA and BODY TYPE require JSON", "model_attributes_type"));
 			}
@@ -7309,8 +7298,7 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 				}
 				provide_whole_body();
 			}
-		} else if (has_body_named && !needs_json_field_extraction && match.route->body_schema.empty() &&
-		           match.route->body_type.empty() && IsTextBodyMediaType(media)) {
+		} else if (has_body_named && !needs_json_field_extraction && !declares_body && IsTextBodyMediaType(media)) {
 			// A route that reads only $body takes a text body of its own kind as it was sent.
 			if (!Value::StringIsValid(req.body)) {
 				return run.FinishWith(422,
@@ -7322,13 +7310,9 @@ bool QuackapiHttpServer::CollectRouteParameters(QuackapiRequestRun &run, Quackap
 			return run.FinishWith(422,
 			                      ValidationErrorJsonBody("The body has no Content-Type. Send it with application/json",
 			                                              "model_attributes_type"));
-		} else if (!media.empty() && !req.body.empty() && needs_body_fields) {
-			// Wrong Content-Type for a body-expecting route (FastAPI model_attributes_type).
-			return run.FinishWith(
-			    422, ValidationErrorJsonBody("Input should be a valid dictionary or object to extract fields from",
-			                                 "model_attributes_type"));
-		} else if (!match.route->body_schema.empty() || !match.route->body_type.empty()) {
-			// BODY SCHEMA / BODY TYPE require JSON.
+		} else if (declares_body || (!req.body.empty() && needs_body_fields)) {
+			// The wrong Content-Type for a route that expects fields, or none for BODY SCHEMA and BODY TYPE, which
+			// require JSON (FastAPI model_attributes_type).
 			return run.FinishWith(
 			    422, ValidationErrorJsonBody("Input should be a valid dictionary or object to extract fields from",
 			                                 "model_attributes_type"));
@@ -7568,16 +7552,13 @@ static void FindExtraInputs(const quackapi_httplib::Request &req, const Quackapi
 	for (auto &entry : named_parameters) {
 		auto &name = entry.first.GetIdentifierName();
 		auto spec = FindParamSpec(route.params, name);
-		read.insert(spec && spec->source != QuackapiParamSource::HEADER &&
-		                    spec->source != QuackapiParamSource::COOKIE && !spec->external_name.empty()
-		                ? spec->external_name
-		                : name);
+		read.insert(spec && !IsHeaderOrCookie(*spec) && !spec->external_name.empty() ? spec->external_name : name);
 		uses_whole_body = uses_whole_body || (!spec && StringUtil::CIEquals(name, "body"));
 	}
 	// A handler that reads all of $body may use any field of it, unless the route says which fields there are.
 	bool declares_fields = false;
 	for (auto &spec : route.params) {
-		if (spec.source == QuackapiParamSource::HEADER || spec.source == QuackapiParamSource::COOKIE) {
+		if (IsHeaderOrCookie(spec)) {
 			continue;
 		}
 		read.insert(ParamWireName(spec));
@@ -7723,7 +7704,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 
 		auto it = provided.find(param_name);
 		// A declared header or cookie cannot be satisfied by another source.
-		if (spec && (spec->source == QuackapiParamSource::HEADER || spec->source == QuackapiParamSource::COOKIE)) {
+		if (spec && (IsHeaderOrCookie(*spec))) {
 			const string required_source = spec->source == QuackapiParamSource::HEADER ? "header" : "cookie";
 			if (it != provided.end() && it->second.first != required_source) {
 				it = provided.end();
@@ -7742,8 +7723,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			loc_kind = "header";
 		} else if (spec && spec->source == QuackapiParamSource::COOKIE) {
 			loc_kind = "cookie";
-		} else if (in.body_method && (IsJsonMediaType(in.media) || (in.media.empty() && !req.body.empty() &&
-		                                                            (req.body[0] == '{' || req.body[0] == '[')))) {
+		} else if (in.body_method && IsJsonBody(in.media, req.body)) {
 			// An undeclared handler parameter is body-bound for JSON requests;
 			// preserve that source for missing/type errors rather than reporting
 			// an invented query location.
@@ -7764,7 +7744,7 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 		const string *raw_source = nullptr;
 		bool from_default = false;
 		bool from_file = false;
-		bool has_native_variant_default = false;
+		bool has_native_variant = false;
 		Value native_variant;
 
 		if (it == provided.end()) {
@@ -7776,12 +7756,10 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 					// Constraints on absent optional NULL: skip (FastAPI).
 					continue;
 				}
+				raw_source = &spec->default_raw;
 				if (expected.id() == LogicalTypeId::VARIANT) {
-					raw_source = &spec->default_raw;
 					native_variant = spec->default_variant.DefaultCastAs(LogicalType::VARIANT());
-					has_native_variant_default = true;
-				} else {
-					raw_source = &spec->default_raw;
+					has_native_variant = true;
 				}
 				// Defaults keep the declared source loc for error shape.
 			} else {
@@ -7917,11 +7895,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 						others |= !digit & (c != '-') & (c != '+');
 					}
 				}
-				const bool has_digit = digits != 0;
-				const bool has_non_digit = others != 0;
 				Value as_int;
-				string cerr;
-				if (has_digit && has_non_digit && QuackapiTryCast(Value(raw), LogicalType::INTEGER, as_int, &cerr)) {
+				if (digits && others && QuackapiTryCast(Value(raw), LogicalType::INTEGER, as_int)) {
 					validation_issues.push_back(QuackapiTypeIssue(loc_json(), LogicalType::INTEGER, input_kind(), raw));
 					continue;
 				}
@@ -7937,12 +7912,8 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			Value typed_body = in.validated_typed_body;
 			if (!in.has_validated_typed_body) {
 				string err_json;
-				bool transformed =
-				    in.body_type_has_variant
-				        ? TransformVariantTypedBody(con, match.route->body_type, raw, typed_body, err_json)
-				        : TransformTypedBody(con, qa_state.HandlerCache(), in.catalog_stamp, match.route->body_type,
-				                             raw, typed_body, err_json);
-				if (!transformed) {
+				if (!ReadBodyType(con, qa_state.HandlerCache(), in, match.route->body_type, raw, typed_body,
+				                  err_json)) {
 					return run.FinishWith(422, err_json);
 				}
 			}
@@ -7960,7 +7931,6 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			continue;
 		}
 
-		bool has_native_variant = false;
 		if (expected.id() == LogicalTypeId::VARIANT && loc_kind == "body") {
 			auto json_it = in.json_body_values.find(param_name);
 			if (json_it != in.json_body_values.end()) {
@@ -7985,16 +7955,12 @@ bool QuackapiHttpServer::BindRouteParameters(QuackapiRequestRun &run, QuackapiRo
 			}
 		}
 		if (expected.id() == LogicalTypeId::VARIANT && !has_native_variant) {
-			if (has_native_variant_default) {
+			try {
+				native_variant = Value(raw).CastAs(*con.context, LogicalType::VARIANT());
 				has_native_variant = true;
-			} else {
-				try {
-					native_variant = Value(raw).CastAs(*con.context, LogicalType::VARIANT());
-					has_native_variant = true;
-				} catch (std::exception &) {
-					validation_issues.push_back(QuackapiTypeIssue(loc_json(), expected, input_kind(), raw));
-					continue;
-				}
+			} catch (std::exception &) {
+				validation_issues.push_back(QuackapiTypeIssue(loc_json(), expected, input_kind(), raw));
+				continue;
 			}
 		}
 		Value value;
