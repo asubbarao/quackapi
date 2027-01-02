@@ -55,16 +55,17 @@ static bool ReadConstant(const ParsedExpression &expression, Value &result) {
 	return true;
 }
 
+//! Built-in types only: a type someone created can be dropped or changed later.
+static bool ReadCastType(const CastExpression &cast, LogicalType &type) {
+	type = UnboundType::TryDefaultBind(cast.TargetType());
+	return !cast.IsTryCast() && type.id() != LogicalTypeId::INVALID && type.id() != LogicalTypeId::UNBOUND;
+}
+
 static bool ReadArgument(const ParsedExpression &expression, QuackapiPostgresCall::Argument &result) {
 	reference<const ParsedExpression> inner(expression);
 	if (expression.GetExpressionClass() == ExpressionClass::CAST) {
 		auto &cast = expression.Cast<CastExpression>();
-		if (cast.IsTryCast()) {
-			return false;
-		}
-		// Built-in types only: a type someone created can be dropped or changed later.
-		result.cast_type = UnboundType::TryDefaultBind(cast.TargetType());
-		if (result.cast_type.id() == LogicalTypeId::INVALID || result.cast_type.id() == LogicalTypeId::UNBOUND) {
+		if (!ReadCastType(cast, result.cast_type)) {
 			return false;
 		}
 		inner = cast.Child();
@@ -95,18 +96,20 @@ static bool ReadArguments(const ParsedExpression &expression, QuackapiPostgresCa
 	return !call.arguments.empty();
 }
 
+//! Neither of one table only, nor with EXCLUDE, REPLACE or RENAME.
+static bool IsPlainStar(const StarExpression &star) {
+	return star.RelationName().empty() && star.ExcludeList().empty() && star.ReplaceList().empty() &&
+	       star.RenameList().empty();
+}
+
 //! One item of a select list that only names, casts and renames the function's columns.
 static bool ReadColumn(const ParsedExpression &expression, QuackapiPostgresCall::Column &result) {
 	reference<const ParsedExpression> inner(expression);
 	if (expression.GetExpressionClass() == ExpressionClass::CAST) {
 		auto &cast = expression.Cast<CastExpression>();
 		// Without a name of its own, DuckDB names the column after the whole cast, unless the cast is of COLUMNS(...).
-		if (cast.IsTryCast() ||
+		if (!ReadCastType(cast, result.cast_type) ||
 		    (!expression.HasAlias() && cast.Child().GetExpressionClass() != ExpressionClass::STAR)) {
-			return false;
-		}
-		result.cast_type = UnboundType::TryDefaultBind(cast.TargetType());
-		if (result.cast_type.id() == LogicalTypeId::INVALID || result.cast_type.id() == LogicalTypeId::UNBOUND) {
 			return false;
 		}
 		inner = cast.Child();
@@ -115,8 +118,7 @@ static bool ReadColumn(const ParsedExpression &expression, QuackapiPostgresCall:
 		// COLUMNS('pattern'), which keeps the columns' names. An alias can rewrite them, so that is the planner's.
 		auto &star = inner.get().Cast<StarExpression>();
 		Value pattern;
-		if (!star.IsColumns() || expression.HasAlias() || inner.get().HasAlias() || !star.RelationName().empty() ||
-		    !star.ExcludeList().empty() || !star.ReplaceList().empty() || !star.RenameList().empty() ||
+		if (!star.IsColumns() || expression.HasAlias() || inner.get().HasAlias() || !IsPlainStar(star) ||
 		    !star.Expression() || !ReadConstant(*star.Expression(), pattern) || pattern.IsNull() ||
 		    pattern.type().id() != LogicalTypeId::VARCHAR) {
 			return false;
@@ -160,8 +162,7 @@ static optional_ptr<const FunctionExpression> OnlyTableFunction(const SQLStateme
 	if (node.select_list.size() == 1 && node.select_list[0]->GetExpressionClass() == ExpressionClass::STAR &&
 	    !node.select_list[0]->Cast<StarExpression>().IsColumns()) {
 		auto &star = node.select_list[0]->Cast<StarExpression>();
-		if (!star.RelationName().empty() || !star.ExcludeList().empty() || !star.ReplaceList().empty() ||
-		    !star.RenameList().empty() || star.Expression()) {
+		if (!IsPlainStar(star) || star.Expression()) {
 			return nullptr;
 		}
 	} else {
@@ -230,9 +231,8 @@ static bool IsHarmlessBeforeParenthesis(const string &word) {
 	return WORDS.count(word) != 0;
 }
 
-//! A statement that starts as a read can only read, except WITH, which may come before a write.
-static bool MayWrite(const string &sql) {
-	auto text = StringUtil::Lower(sql);
+//! The word that a statement in lower case starts with, whatever parentheses stand before it.
+static string FirstWord(const string &text) {
 	idx_t start = 0;
 	while (start < text.size() && (StringUtil::CharacterIsSpace(text[start]) || text[start] == '(')) {
 		start++;
@@ -241,7 +241,13 @@ static bool MayWrite(const string &sql) {
 	while (stop < text.size() && StringUtil::CharacterIsAlpha(text[stop])) {
 		stop++;
 	}
-	const auto first = text.substr(start, stop - start);
+	return text.substr(start, stop - start);
+}
+
+//! A statement that starts as a read can only read, except WITH, which may come before a write.
+static bool MayWrite(const string &sql) {
+	const auto text = StringUtil::Lower(sql);
+	const auto first = FirstWord(text);
 	if (first == "with") {
 		return text.find("insert") != string::npos || text.find("update") != string::npos ||
 		       text.find("delete") != string::npos || text.find("replace") != string::npos;
@@ -261,17 +267,9 @@ static bool LeavesSessionAlone(const string &sql, bool mysql) {
 	// Every statement that sets, prepares, locks or begins something starts with its own keyword, so a statement
 	// that starts as a read or a write of rows, and stands alone, is none of them wherever else such a word occurs:
 	// OFFSET, UPDATE ... SET and a column called "begin" are no reason for a reset.
-	idx_t start = 0;
-	while (start < text.size() && (text[start] == ' ' || text[start] == '(')) {
-		start++;
-	}
-	idx_t stop = start;
-	while (stop < text.size() && StringUtil::CharacterIsAlpha(text[stop])) {
-		stop++;
-	}
 	static const unordered_set<string> ROW_STATEMENTS {"select", "insert", "update",  "delete",
 	                                                   "with",   "values", "replace", "table"};
-	if (ROW_STATEMENTS.count(text.substr(start, stop - start)) == 0) {
+	if (ROW_STATEMENTS.count(FirstWord(text)) == 0) {
 		return false;
 	}
 	auto semicolon = text.find(';');
@@ -443,10 +441,7 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 		return nullptr;
 	}
 	auto limits = pool->Fetch();
-	auto usable = limits->GetValue(0, 0);
-	if (!usable.IsNull() && BooleanValue::Get(usable)) {
-		call->kept_limit = NumericCast<idx_t>(limits->GetValue(1, 0).GetValue<int64_t>()) / 2;
-	}
+	const auto usable = limits->GetValue(0, 0);
 	if (usable.IsNull() || !BooleanValue::Get(usable)) {
 		// Connections that earlier requests left waiting would count against the limit this pool now has.
 		auto &context = *con.context;
@@ -456,6 +451,7 @@ shared_ptr<const QuackapiPostgresCall> QuackapiPostgresCall::TryCreate(Connectio
 		}
 		return nullptr;
 	}
+	call->kept_limit = NumericCast<idx_t>(limits->GetValue(1, 0).GetValue<int64_t>()) / 2;
 	return std::move(call);
 }
 
@@ -506,39 +502,20 @@ public:
 	//! Has Scan() return `columns` of the function's result. False when one of them names no column, or several.
 	bool Select(const vector<QuackapiPostgresCall::Column> &columns) {
 		for (auto &column : columns) {
-			if (column.pattern) {
-				// As DuckDB expands it: in the result's order, and an error when nothing matches.
-				const auto before = sources.size();
-				for (idx_t i = 0; i < names.size(); i++) {
-					if (!duckdb_re2::RE2::PartialMatch(names[i].GetIdentifierName(), *column.pattern)) {
-						continue;
-					}
-					sources.push_back(i);
-					selected_types.push_back(column.cast_type.id() == LogicalTypeId::INVALID ? types[i]
-					                                                                         : column.cast_type);
-					selected_names.push_back(names[i]);
-				}
-				if (sources.size() == before) {
-					return false;
-				}
-				continue;
-			}
-			optional_idx source;
+			const auto before = sources.size();
 			for (idx_t i = 0; i < names.size(); i++) {
-				if (names[i] == column.source) {
-					if (source.IsValid()) {
-						return false;
-					}
-					source = i;
+				// As DuckDB expands a pattern: in the result's order, and an error when nothing matches.
+				if (column.pattern ? !duckdb_re2::RE2::PartialMatch(names[i].GetIdentifierName(), *column.pattern)
+				                   : names[i] != column.source) {
+					continue;
 				}
+				sources.push_back(i);
+				selected_types.push_back(column.cast_type.id() == LogicalTypeId::INVALID ? types[i] : column.cast_type);
+				selected_names.push_back(column.pattern ? names[i] : column.name);
 			}
-			if (!source.IsValid()) {
+			if (sources.size() == before || (!column.pattern && sources.size() > before + 1)) {
 				return false;
 			}
-			sources.push_back(source.GetIndex());
-			selected_types.push_back(column.cast_type.id() == LogicalTypeId::INVALID ? types[source.GetIndex()]
-			                                                                         : column.cast_type);
-			selected_names.push_back(column.name);
 		}
 		return true;
 	}
@@ -828,13 +805,13 @@ bool QuackapiKeptConnections::Any() {
 	return !waiting.empty();
 }
 
-vector<QuackapiKeptConnections::Kept> QuackapiKeptConnections::TakeAll() {
-	std::lock_guard<std::mutex> guard(mutex);
-	return std::move(waiting);
-}
-
 void QuackapiKeptConnections::CloseAll(ClientContext &context) {
-	for (auto &kept : TakeAll()) {
+	vector<Kept> closing;
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		closing.swap(waiting);
+	}
+	for (auto &kept : closing) {
 		BackToPool(context, kept);
 	}
 }
