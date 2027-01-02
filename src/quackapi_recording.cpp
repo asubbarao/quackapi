@@ -9,12 +9,13 @@
 #include "httplib.hpp"
 
 #include "quackapi_auth.hpp"
+#include "quackapi_jobs.hpp"
 #include "quackapi_listing.hpp"
 #include "quackapi_state.hpp"
 #include "quackapi_util.hpp"
 #include "quackapi_validation.hpp"
-
 #include "quackapi_yyjson.hpp"
+
 namespace duckdb {
 
 using namespace duckdb_yyjson; // NOLINT
@@ -376,14 +377,7 @@ string QuackapiRedactLocation(QuackapiRedactor &redactor, const string &location
 }
 
 string QuackapiAnswerHash(const string &answer) {
-	constexpr const char *DIGITS = "0123456789abcdef";
-	string result;
-	for (auto c : QuackapiSha256(answer)) {
-		const auto byte = static_cast<unsigned char>(c);
-		result += DIGITS[byte >> 4];
-		result += DIGITS[byte & 0xF];
-	}
-	return result;
+	return QuackapiHex(QuackapiSha256(answer));
 }
 
 idx_t QuackapiRecordedRequest::Bytes() const {
@@ -660,11 +654,6 @@ vector<Value> StatusRow(const QuackapiRecordingStatus &status) {
 	        Value::BIGINT(status.skipped)};
 }
 
-struct RecordBindData : public TableFunctionData {
-	QuackapiRecordingOptions options;
-	bool finished = false;
-};
-
 vector<string> TextArguments(const Value &list, const string &parameter) {
 	vector<string> texts;
 	if (list.IsNull()) {
@@ -679,11 +668,9 @@ vector<string> TextArguments(const Value &list, const string &parameter) {
 	return texts;
 }
 
-unique_ptr<FunctionData> RecordBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
-                                    vector<Identifier> &names) {
-	auto bind_data = make_uniq<RecordBindData>();
-	auto &options = bind_data->options;
-	for (auto &parameter : input.named_parameters) {
+vector<QuackapiRecordingStatus> StartRecording(ClientContext &context, const QuackapiListingCall &call) {
+	QuackapiRecordingOptions options;
+	for (auto &parameter : call.named) {
 		const auto name = StringUtil::Lower(parameter.first.GetIdentifierName());
 		if (name == "routes") {
 			options.routes = TextArguments(parameter.second, name);
@@ -698,39 +685,23 @@ unique_ptr<FunctionData> RecordBind(ClientContext &, TableFunctionBindInput &inp
 			(name == "max_bytes" ? options.max_bytes : options.max_body_bytes) = parameter.second.GetValue<int64_t>();
 		}
 	}
-	for (auto &column : StatusColumns()) {
-		names.emplace_back(column.name);
-		return_types.push_back(column.type);
-	}
-	return std::move(bind_data);
-}
-
-void RecordExec(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-	auto &bind_data = input.bind_data->CastNoConst<RecordBindData>();
-	if (bind_data.finished) {
-		return;
-	}
 	auto &state = QuackapiState::Get(*context.db);
 	auto routes = state.LiveRoutes();
-	for (auto &name : bind_data.options.routes) {
+	for (auto &name : options.routes) {
 		if (std::none_of(routes->begin(), routes->end(),
 		                 [&](const QuackapiRoute &route) { return StringUtil::CIEquals(route.name, name); })) {
 			throw InvalidInputException("quackapi_record: there is no route \"%s\"", name);
 		}
 	}
-	state.Recorder().Start(bind_data.options);
-	auto row = StatusRow(state.Recorder().Status());
-	for (idx_t column = 0; column < row.size(); column++) {
-		output.SetValue(column, 0, row[column]);
-	}
-	output.SetChildCardinality(1);
-	bind_data.finished = true;
+	state.Recorder().Start(std::move(options));
+	return {state.Recorder().Status()};
 }
 
 } // namespace
 
 void RegisterQuackapiRecordingFunctions(ExtensionLoader &loader) {
-	TableFunction record("quackapi_record", {}, RecordExec, RecordBind);
+	auto record = QuackapiListing<QuackapiRecordingStatus, QuackapiListingCall>::Function(
+	    "quackapi_record", {}, StatusColumns(), StartRecording, StatusRow);
 	AddNamedParameter(record, "routes", LogicalType::LIST(LogicalType::VARCHAR));
 	AddNamedParameter(record, "secrets", LogicalType::LIST(LogicalType::VARCHAR));
 	AddNamedParameter(record, "max_bytes", LogicalType::BIGINT);
